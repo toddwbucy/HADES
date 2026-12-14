@@ -1,7 +1,7 @@
 mod common;
 
 use common::pdf_fixture::{PageSpec, write_pdf};
-use hades_extractor::scanned::{ScanError, detect};
+use hades_extractor::scanned::{ScanError, detect, detect_with_limit};
 
 const FULL: [f64; 6] = [612.0, 0.0, 0.0, 792.0, 0.0, 0.0];
 const HALF: [f64; 6] = [612.0, 0.0, 0.0, 396.0, 0.0, 0.0];
@@ -81,4 +81,26 @@ fn garbage_bytes_are_a_parse_error() {
     let path = dir.path().join("junk.pdf");
     std::fs::write(&path, b"not a pdf").unwrap();
     assert!(matches!(detect(&path), Err(ScanError::Parse(_))));
+}
+
+#[test]
+fn oversized_content_stream_is_unreadable_not_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1 MiB of spaces deflates to about a kilobyte; the cap is 4 KiB.
+    let bomb = PageSpec::letter().with_inflated_content(1024 * 1024);
+    let path = write_pdf(dir.path(), "bomb.pdf", &[bomb, PageSpec::scanned()]);
+    let v = detect_with_limit(&path, 4096).unwrap();
+    assert_eq!((v.pages, v.scanned_pages, v.unreadable_pages), (2, 1, 1));
+    // Under the default cap the same file reads fine.
+    let v = detect(&path).unwrap();
+    assert_eq!(v.unreadable_pages, 0);
+}
+
+#[test]
+fn undecodable_content_is_counted_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = PageSpec::letter().with_raw_content(b"BI /W 1 /H 1 ID \x00\x01\x02");
+    let path = write_pdf(dir.path(), "bad.pdf", &[bad]);
+    let v = detect(&path).unwrap();
+    assert_eq!((v.pages, v.scanned_pages, v.unreadable_pages), (1, 0, 1));
 }

@@ -5,6 +5,7 @@
 //! service forces full-page OCR when this module calls the PDF scanned. The
 //! detector reads content streams and never renders a page.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use lopdf::content::Content;
@@ -14,6 +15,9 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 const COVERAGE: f64 = 0.9;
 /// Form XObjects are followed this many levels deep (one, per the design).
 const MAX_FORM_DEPTH: usize = 1;
+/// Cap on the decompressed content of one page, its Form XObjects included.
+/// A small Flate bomb must not be able to exhaust the daemon's memory.
+pub const MAX_PAGE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 /// Bound on `Parent` hops when resolving inherited page attributes.
 const MAX_PARENT_HOPS: usize = 32;
 
@@ -22,6 +26,9 @@ const MAX_PARENT_HOPS: usize = 32;
 pub struct ScanVerdict {
     pub pages: usize,
     pub scanned_pages: usize,
+    /// Pages whose content exceeded the cap, failed to decompress or failed
+    /// to decode. They count toward `pages` and never toward `scanned_pages`.
+    pub unreadable_pages: usize,
 }
 
 impl ScanVerdict {
@@ -41,18 +48,31 @@ pub enum ScanError {
 
 /// Classify every page of the PDF at `path`.
 pub fn detect(path: &Path) -> Result<ScanVerdict, ScanError> {
+    detect_with_limit(path, MAX_PAGE_CONTENT_BYTES)
+}
+
+/// `detect` with an explicit per-page decompressed-content cap.
+pub fn detect_with_limit(path: &Path, max_page_bytes: usize) -> Result<ScanVerdict, ScanError> {
     let doc = Document::load(path).map_err(|e| ScanError::Parse(e.to_string()))?;
     if doc.is_encrypted() {
         return Err(ScanError::Encrypted);
     }
     let pages = doc.get_pages();
-    let scanned_pages = pages
-        .values()
-        .filter(|id| page_is_scanned(&doc, **id))
-        .count();
+    let (mut scanned_pages, mut unreadable_pages) = (0, 0);
+    for (number, id) in &pages {
+        match page_is_scanned(&doc, *id, max_page_bytes) {
+            Ok(true) => scanned_pages += 1,
+            Ok(false) => {}
+            Err(reason) => {
+                unreadable_pages += 1;
+                tracing::warn!(page = *number, %reason, "PDF page content unreadable; not counted as scanned");
+            }
+        }
+    }
     Ok(ScanVerdict {
         pages: pages.len(),
         scanned_pages,
+        unreadable_pages,
     })
 }
 
@@ -159,21 +179,32 @@ struct PageFacts {
 
 struct Walk<'a> {
     doc: &'a Document,
+    /// Decompressed bytes this page may still consume (page + forms).
+    budget: Cell<usize>,
     /// MediaBox size and lower-left corner.
     size: (f64, f64),
     origin: (f64, f64),
 }
 
-fn page_is_scanned(doc: &Document, page_id: ObjectId) -> bool {
+fn page_is_scanned(doc: &Document, page_id: ObjectId, cap: usize) -> Result<bool, String> {
     let Some((origin, size)) = media_box(doc, page_id) else {
-        return false;
+        // No usable MediaBox means no page area to cover, so the page is not
+        // scanned; it still counts toward `pages` in the caller's total.
+        return Ok(false);
     };
-    let walk = Walk { doc, size, origin };
+    let content = doc
+        .get_page_content_with_limit(page_id, cap)
+        .map_err(|e| format!("page content: {e}"))?;
+    let walk = Walk {
+        doc,
+        budget: Cell::new(cap.saturating_sub(content.len())),
+        size,
+        origin,
+    };
     let mut facts = PageFacts::default();
     let resources = inherited(doc, page_id, b"Resources").and_then(|o| o.as_dict().ok());
-    let content = doc.get_page_content(page_id);
-    walk.run(&content, resources, IDENTITY, 0, 0, &mut facts);
-    facts.max_coverage >= COVERAGE && !facts.visible_text
+    walk.run(&content, resources, IDENTITY, 0, 0, &mut facts)?;
+    Ok(facts.max_coverage >= COVERAGE && !facts.visible_text)
 }
 
 impl Walk<'_> {
@@ -188,11 +219,10 @@ impl Walk<'_> {
         render_mode: i64,
         depth: usize,
         facts: &mut PageFacts,
-    ) {
-        // An undecodable stream yields no evidence either way.
-        let Ok(content) = Content::decode(bytes) else {
-            return;
-        };
+    ) -> Result<(), String> {
+        // Undecodable content yields no evidence; the caller reports the page
+        // as unreadable instead of silently calling it not scanned.
+        let content = Content::decode(bytes).map_err(|e| format!("content decode: {e}"))?;
         // (ctm, render mode) pairs saved by `q`.
         let mut stack: Vec<(Matrix, i64)> = Vec::new();
         let (mut ctm, mut mode) = (base_ctm, render_mode);
@@ -223,11 +253,12 @@ impl Walk<'_> {
                     let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
                         continue;
                     };
-                    self.paint(name, resources, &ctm, mode, depth, facts);
+                    self.paint(name, resources, &ctm, mode, depth, facts)?;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn paint(
@@ -238,7 +269,7 @@ impl Walk<'_> {
         mode: i64,
         depth: usize,
         facts: &mut PageFacts,
-    ) {
+    ) -> Result<(), String> {
         let doc = self.doc;
         let Some(xobject) = resources
             .and_then(|r| r.get(b"XObject").ok())
@@ -248,7 +279,7 @@ impl Walk<'_> {
             .and_then(|o| doc.dereference(o).ok())
             .and_then(|(_, o)| o.as_stream().ok())
         else {
-            return;
+            return Ok(());
         };
         match xobject.dict.get(b"Subtype").and_then(Object::as_name) {
             Ok(b"Image") => {
@@ -274,9 +305,10 @@ impl Walk<'_> {
                     .ok()
                     .and_then(|o| doc.dereference(o).ok())
                     .and_then(|(_, o)| o.as_dict().ok());
-                let Ok(bytes) = xobject.decompressed_content() else {
-                    return;
-                };
+                let bytes = xobject
+                    .decompressed_content_with_limit(self.budget.get())
+                    .map_err(|e| format!("form content: {e}"))?;
+                self.budget.set(self.budget.get() - bytes.len());
                 self.run(
                     &bytes,
                     own.or(resources),
@@ -284,10 +316,11 @@ impl Walk<'_> {
                     mode,
                     depth + 1,
                     facts,
-                );
+                )?;
             }
             _ => {}
         }
+        Ok(())
     }
 }
 

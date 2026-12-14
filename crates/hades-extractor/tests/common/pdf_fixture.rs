@@ -19,6 +19,11 @@ pub struct PageSpec {
     /// Draw the image from inside a Form XObject whose `/Matrix` is
     /// `image_ctm`, instead of directly on the page.
     pub form_wrapped: bool,
+    /// Replace the page content stream with these raw bytes (uncompressed).
+    pub raw_content: Option<Vec<u8>>,
+    /// Replace the page content stream with a Flate stream of this many
+    /// spaces, which inflates far past its compressed size.
+    pub inflated_len: Option<usize>,
 }
 
 impl PageSpec {
@@ -30,7 +35,19 @@ impl PageSpec {
             image_ctm: None,
             text_mode: None,
             form_wrapped: false,
+            raw_content: None,
+            inflated_len: None,
         }
+    }
+
+    pub fn with_raw_content(mut self, bytes: &[u8]) -> Self {
+        self.raw_content = Some(bytes.to_vec());
+        self
+    }
+
+    pub fn with_inflated_content(mut self, len: usize) -> Self {
+        self.inflated_len = Some(len);
+        self
     }
 
     pub fn with_image(mut self, ctm: [f64; 6]) -> Self {
@@ -135,10 +152,18 @@ pub fn build_pdf(pages: &[PageSpec]) -> Vec<u8> {
             ops.extend(text_ops(mode));
         }
 
-        let content_id = doc.add_object(Stream::new(
-            Dictionary::new(),
-            Content { operations: ops }.encode().unwrap(),
-        ));
+        let content_id = if let Some(len) = spec.inflated_len {
+            let mut stream = Stream::new(Dictionary::new(), vec![b' '; len]);
+            stream.compress().unwrap();
+            doc.add_object(stream)
+        } else if let Some(raw) = &spec.raw_content {
+            doc.add_object(Stream::new(Dictionary::new(), raw.clone()))
+        } else {
+            doc.add_object(Stream::new(
+                Dictionary::new(),
+                Content { operations: ops }.encode().unwrap(),
+            ))
+        };
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
