@@ -103,40 +103,95 @@ fn gunzip(path: &Path, cap: u64) -> Result<Vec<u8>, ArchiveError> {
     }
 }
 
-/// True when the first block is a tar header with a valid checksum. Plain
-/// gzipped sources fail this, which is how `.gz` and `.tar.gz` are told apart
-/// without trusting the file name.
-fn looks_like_tar(buf: &[u8]) -> bool {
-    if buf.len() < BLOCK {
-        return false;
+/// Decide whether a decompressed stream is a tar. Ustar or GNU magic at offset
+/// 257 means tar: a bad checksum is then an error, never a fallback to plain
+/// source (that would hand raw tar bytes to the converter). A `.tar.gz`/`.tgz`
+/// name that carries no tar magic is refused too; only other names may be a
+/// plain gzipped `.tex`.
+fn detect_tar(path: &Path, buf: &[u8]) -> Result<bool, ArchiveError> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let named_tar = name.ends_with(".tar.gz") || name.ends_with(".tgz");
+    // "ustar\0" (POSIX) and "ustar " (GNU) share the first five bytes.
+    let has_magic = buf.len() >= BLOCK && &buf[257..262] == b"ustar";
+    if !has_magic {
+        return if named_tar {
+            Err(ArchiveError::Malformed("not a tar archive".into()))
+        } else {
+            Ok(false)
+        };
     }
     let block = &buf[..BLOCK];
-    let Ok(stored) = tar::Header::from_byte_slice(block).cksum() else {
-        return false;
-    };
-    // The checksum field (148..156) counts as spaces while summing.
-    let sum: u32 = block
+    let stored = tar::Header::from_byte_slice(block).cksum().ok();
+    let fields_as_spaces = |i: usize| (148..156).contains(&i);
+    let unsigned: u32 = block
         .iter()
         .enumerate()
         .map(|(i, &b)| {
-            if (148..156).contains(&i) {
+            if fields_as_spaces(i) {
                 32
             } else {
                 u32::from(b)
             }
         })
         .sum();
-    sum != 32 * 8 && sum == stored
+    let signed: i64 = block
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            if fields_as_spaces(i) {
+                32
+            } else {
+                i64::from(b as i8)
+            }
+        })
+        .sum();
+    // The tar crate accepts either sum, so detection must as well.
+    if stored.is_some_and(|c| c == unsigned || i64::from(c) == signed) {
+        Ok(true)
+    } else {
+        Err(ArchiveError::Malformed(
+            "tar header checksum mismatch".into(),
+        ))
+    }
+}
+
+/// The `size=` record the tar crate would apply (same lenient parse as the
+/// crate: any malformed record before it means no override).
+fn pax_size(payload: &[u8]) -> Option<u64> {
+    for ext in tar::PaxExtensions::new(payload) {
+        let ext = ext.ok()?;
+        if ext.key() == Ok("size") {
+            return ext.value().ok()?.parse().ok();
+        }
+    }
+    None
 }
 
 /// Walk raw headers and enforce member and metadata limits. This must run
 /// before `tar::Archive` so a forged 1 GiB extended header fails here instead of
 /// inside the crate's payload read.
-fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<(), ArchiveError> {
+///
+/// The stride mirrors the tar crate exactly, because any disagreement hides
+/// headers from these limits: a PAX `size=` record overrides the ustar size of
+/// the next member, GNU sparse (`S`) headers carry extension blocks outside
+/// `size` (refused outright), and a header without ustar/GNU magic is read by
+/// the crate as a pre-ustar header (refused). Anything truncated or out of range
+/// fails closed. Returns the offset of every header seen so the entry loop can
+/// verify the crate never yields a header the scan did not.
+fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<HashSet<u64>, ArchiveError> {
+    let malformed = |m: &str| ArchiveError::Malformed(m.into());
+    let mut positions = HashSet::new();
     let mut offset = 0usize;
     let mut count = 0usize;
     let mut metadata = 0u64;
-    while offset + BLOCK <= buf.len() {
+    let mut pending_pax_size: Option<u64> = None;
+    while offset < buf.len() {
+        if offset + BLOCK > buf.len() {
+            return Err(malformed("truncated tar header"));
+        }
         let block = &buf[offset..offset + BLOCK];
         if block.iter().all(|&b| b == 0) {
             break;
@@ -145,26 +200,79 @@ fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<(), ArchiveError> {
         if count > limits.members {
             return Err(ArchiveError::MemberLimit(limits.members));
         }
-        let size = tar::Header::from_byte_slice(block)
+        positions.insert(offset as u64);
+        let header = tar::Header::from_byte_slice(block);
+        if header.as_gnu().is_none() && header.as_ustar().is_none() {
+            return Err(malformed("tar header without ustar or GNU magic"));
+        }
+        let flag = block[156];
+        if flag == b'S' {
+            return Err(malformed("GNU sparse members are not supported"));
+        }
+        let header_size = header
             .entry_size()
             .map_err(|e| ArchiveError::Malformed(e.to_string()))?;
         // x PAX, g global PAX, X Solaris PAX, L GNU long name, K GNU long link.
-        if matches!(block[156], b'x' | b'g' | b'X' | b'L' | b'K') {
-            if size > limits.header_bytes {
+        let is_extension = matches!(flag, b'x' | b'g' | b'X' | b'L' | b'K');
+        if is_extension {
+            if header_size > limits.header_bytes {
                 return Err(ArchiveError::HeaderLimit);
             }
-            metadata = metadata.saturating_add(size);
+            metadata = metadata.saturating_add(header_size);
             if metadata > limits.metadata_bytes {
                 return Err(ArchiveError::MetadataLimit);
             }
         }
-        let next = (offset as u64)
-            .saturating_add(BLOCK as u64)
-            .saturating_add(size.div_ceil(BLOCK as u64).saturating_mul(BLOCK as u64));
-        if next > buf.len() as u64 {
-            break; // truncated; the tar crate reports it
+        // Extension headers are never overridden; a member takes any pending
+        // PAX size, exactly as the crate does.
+        let stride_size = if is_extension {
+            header_size
+        } else {
+            pending_pax_size.take().unwrap_or(header_size)
+        };
+        let data_start = offset as u64 + BLOCK as u64;
+        let next = stride_size
+            .div_ceil(BLOCK as u64)
+            .checked_mul(BLOCK as u64)
+            .and_then(|padded| data_start.checked_add(padded))
+            .ok_or_else(|| malformed("tar member size overflow"))?;
+        // The last member may omit padding only if nothing follows; require the
+        // payload itself to be present.
+        if data_start.saturating_add(stride_size) > buf.len() as u64 {
+            return Err(malformed("truncated tar member"));
         }
-        offset = next as usize;
+        if flag == b'x' {
+            if pending_pax_size.is_some() {
+                return Err(malformed("two pax extensions describe one member"));
+            }
+            let start = data_start as usize;
+            pending_pax_size = pax_size(&buf[start..start + header_size as usize]);
+        } else if flag == b'g' && pending_pax_size.is_some() {
+            return Err(malformed("pax global header between extension and member"));
+        }
+        offset = usize::try_from(next).map_err(|_| malformed("tar offset overflow"))?;
+        // Padding after the final member may be absent in sloppy archives.
+        offset = offset.min(buf.len());
+    }
+    Ok(positions)
+}
+
+/// Defense in depth: every entry the crate yields must start at a header the
+/// prescan walked, and the yielded count stays inside the member limit.
+fn check_entry(
+    entry_pos: u64,
+    yielded: &mut usize,
+    positions: &HashSet<u64>,
+    limits: &ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    *yielded += 1;
+    if *yielded > limits.members {
+        return Err(ArchiveError::MemberLimit(limits.members));
+    }
+    if !positions.contains(&entry_pos) {
+        return Err(ArchiveError::Malformed(
+            "tar entry at an offset the header scan did not see".into(),
+        ));
     }
     Ok(())
 }
@@ -201,14 +309,21 @@ fn write_new(root: &Path, rel: &Path, data: &[u8]) -> Result<(), ArchiveError> {
 /// everything else, including a plain gzip that is not a tar, is LaTeX.
 pub fn probe(path: &Path, limits: &ArchiveLimits) -> Result<ArchiveKind, ArchiveError> {
     let buf = gunzip(path, limits.stream_bytes)?;
-    if !looks_like_tar(&buf) {
+    if !detect_tar(path, &buf)? {
         return Ok(ArchiveKind::Latex);
     }
-    prescan(&buf, limits)?;
+    let positions = prescan(&buf, limits)?;
     let (mut images, mut ocr) = (false, false);
+    let mut yielded = 0usize;
     let mut archive = tar::Archive::new(Cursor::new(buf.as_slice()));
     for entry in archive.entries()? {
         let entry = entry?;
+        check_entry(
+            entry.raw_header_position(),
+            &mut yielded,
+            &positions,
+            limits,
+        )?;
         let name = entry.path()?.to_string_lossy().to_ascii_lowercase();
         let ext = name.rsplit('.').next().unwrap_or("");
         images |= matches!(ext, "tif" | "tiff");
@@ -226,7 +341,7 @@ pub fn unpack_latex(path: &Path, limits: &ArchiveLimits) -> Result<UnpackedSourc
     let buf = gunzip(path, limits.stream_bytes)?;
     let dir = tempfile::tempdir()?;
 
-    if !looks_like_tar(&buf) {
+    if !detect_tar(path, &buf)? {
         if buf.len() as u64 > limits.source_bytes {
             return Err(ArchiveError::SourceLimit(limits.source_bytes));
         }
@@ -235,7 +350,8 @@ pub fn unpack_latex(path: &Path, limits: &ArchiveLimits) -> Result<UnpackedSourc
         return Ok(UnpackedSource { dir, main_tex });
     }
 
-    prescan(&buf, limits)?;
+    let positions = prescan(&buf, limits)?;
+    let mut yielded = 0usize;
     // (relative path, has \documentclass) for each .tex written.
     let mut tex_files: Vec<(PathBuf, bool)> = Vec::new();
     let mut seen = HashSet::new();
@@ -243,6 +359,12 @@ pub fn unpack_latex(path: &Path, limits: &ArchiveLimits) -> Result<UnpackedSourc
     let mut archive = tar::Archive::new(Cursor::new(buf.as_slice()));
     for entry in archive.entries()? {
         let mut entry = entry?;
+        check_entry(
+            entry.raw_header_position(),
+            &mut yielded,
+            &positions,
+            limits,
+        )?;
         // Directories, links and special files are skipped (never created or
         // followed); they were already counted by the prescan.
         if !entry.header().entry_type().is_file() {
@@ -309,11 +431,11 @@ mod tests {
     /// One raw ustar header. The name is written as bytes because the `tar`
     /// builder refuses `..` and `./` names, which are exactly what we test.
     fn header(name: &str, typeflag: u8, size: u64) -> [u8; BLOCK] {
-        let mut h = tar::Header::new_old();
-        h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        // GNU headers, so the tar crate really applies x/L/K extensions.
+        let mut h = tar::Header::new_gnu();
+        h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
         h.set_size(size);
         h.set_mode(0o644);
-        h.as_old_mut().linkname[..0].copy_from_slice(b"");
         let mut block = [0u8; BLOCK];
         block.copy_from_slice(h.as_bytes());
         block[156] = typeflag;
@@ -544,6 +666,96 @@ mod tests {
         assert!(
             err_of(unpack_latex(&two, &ArchiveLimits::default())).contains("no main .tex file")
         );
+    }
+
+    /// Ten members (first one carries a documentclass) laid out back to back.
+    fn hidden_region() -> Vec<u8> {
+        let mut hidden = Vec::new();
+        for i in 0..10 {
+            let body: &[u8] = if i == 0 {
+                b"\\documentclass{article}"
+            } else {
+                b""
+            };
+            append(&mut hidden, &format!("f{i}.tex"), b'0', body);
+        }
+        hidden.extend_from_slice(&[0u8; 2 * BLOCK]);
+        hidden
+    }
+
+    #[test]
+    fn pax_size_override_cannot_hide_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hidden = hidden_region();
+        let mut raw = Vec::new();
+        // PAX size=0 tells the tar crate the cover member is empty, so it walks
+        // into the region the ustar size says is payload.
+        append(&mut raw, "pax", b'x', b"9 size=0\n");
+        raw.extend_from_slice(&header("cover.tex", b'0', hidden.len() as u64));
+        raw.extend_from_slice(&hidden);
+        raw.extend_from_slice(&[0u8; 2 * BLOCK]);
+        let path = write_gz(tmp.path(), "a.tar.gz", &raw);
+        let limits = ArchiveLimits {
+            members: 2,
+            ..Default::default()
+        };
+        assert!(err_of(unpack_latex(&path, &limits)).contains("member count exceeds limit"));
+        assert!(probe(&path, &limits).is_err());
+        // With room for every header the crate's view is the one that counts.
+        let roomy = ArchiveLimits {
+            members: 100,
+            ..Default::default()
+        };
+        let unpacked = unpack_latex(&path, &roomy).unwrap();
+        assert!(unpacked.main_tex.ends_with("f0.tex"));
+    }
+
+    #[test]
+    fn gnu_sparse_extension_cannot_hide_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sparse = header("sp", b'S', 0);
+        let mut h = tar::Header::from_byte_slice(&sparse).clone();
+        let gnu = h.as_gnu_mut().unwrap();
+        gnu.isextended[0] = 1;
+        gnu.realsize = *b"00000000000\0";
+        h.set_cksum();
+        sparse.copy_from_slice(h.as_bytes());
+        let mut raw = sparse.to_vec();
+        raw.extend_from_slice(&[0u8; BLOCK]); // extension block, not end-of-archive
+        raw.extend_from_slice(&hidden_region());
+        let path = write_gz(tmp.path(), "b.tar.gz", &raw);
+        let limits = ArchiveLimits {
+            members: 2,
+            ..Default::default()
+        };
+        assert!(unpack_latex(&path, &limits).is_err());
+        assert!(unpack_latex(&path, &ArchiveLimits::default()).is_err());
+        assert!(probe(&path, &limits).is_err());
+    }
+
+    #[test]
+    fn truncated_member_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = header("a.tex", b'0', 4096).to_vec();
+        raw.extend_from_slice(&[b'x'; 512]);
+        let path = write_gz(tmp.path(), "t.tar.gz", &raw);
+        assert!(unpack_latex(&path, &ArchiveLimits::default()).is_err());
+    }
+
+    #[test]
+    fn corrupt_tarball_is_refused_not_read_as_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = tar_bytes(&[("main.tex", b"hello")]);
+        raw[148] ^= 1; // flip a checksum bit
+        let path = write_gz(tmp.path(), "c.tar.gz", &raw);
+        assert!(err_of(unpack_latex(&path, &ArchiveLimits::default())).contains("checksum"));
+        assert!(probe(&path, &ArchiveLimits::default()).is_err());
+        // Same bytes under a plain .gz name still carry the magic: refused.
+        let plain_name = write_gz(tmp.path(), "c.gz", &raw);
+        assert!(unpack_latex(&plain_name, &ArchiveLimits::default()).is_err());
+        // A .tgz that is not a tar at all is refused too.
+        let not_tar = write_gz(tmp.path(), "n.tgz", b"\\documentclass{article}");
+        assert!(unpack_latex(&not_tar, &ArchiveLimits::default()).is_err());
     }
 
     #[test]
