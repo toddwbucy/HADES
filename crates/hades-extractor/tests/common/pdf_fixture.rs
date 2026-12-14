@@ -24,6 +24,11 @@ pub struct PageSpec {
     /// Replace the page content stream with a Flate stream of this many
     /// spaces, which inflates far past its compressed size.
     pub inflated_len: Option<usize>,
+    /// Replace the page content stream with one that claims FlateDecode but
+    /// holds bytes that are not valid zlib.
+    pub corrupt_flate: bool,
+    /// How many times a form-wrapped image is drawn (default 1).
+    pub form_draws: usize,
 }
 
 impl PageSpec {
@@ -37,11 +42,23 @@ impl PageSpec {
             form_wrapped: false,
             raw_content: None,
             inflated_len: None,
+            corrupt_flate: false,
+            form_draws: 1,
         }
     }
 
     pub fn with_raw_content(mut self, bytes: &[u8]) -> Self {
         self.raw_content = Some(bytes.to_vec());
+        self
+    }
+
+    pub fn with_corrupt_flate(mut self) -> Self {
+        self.corrupt_flate = true;
+        self
+    }
+
+    pub fn with_form_draws(mut self, n: usize) -> Self {
+        self.form_draws = n;
         self
     }
 
@@ -139,7 +156,9 @@ pub fn build_pdf(pages: &[PageSpec]) -> Vec<u8> {
                     inner.encode().unwrap(),
                 ));
                 xobjects.set("Fm0", form_id);
-                ops.push(Operation::new("Do", vec!["Fm0".into()]));
+                for _ in 0..spec.form_draws {
+                    ops.push(Operation::new("Do", vec!["Fm0".into()]));
+                }
             } else {
                 xobjects.set("Im0", image_id);
                 ops.push(Operation::new("q", vec![]));
@@ -152,7 +171,12 @@ pub fn build_pdf(pages: &[PageSpec]) -> Vec<u8> {
             ops.extend(text_ops(mode));
         }
 
-        let content_id = if let Some(len) = spec.inflated_len {
+        let content_id = if spec.corrupt_flate {
+            doc.add_object(Stream::new(
+                dictionary! { "Filter" => "FlateDecode" },
+                b"this is not zlib data".to_vec(),
+            ))
+        } else if let Some(len) = spec.inflated_len {
             let mut stream = Stream::new(Dictionary::new(), vec![b' '; len]);
             stream.compress().unwrap();
             doc.add_object(stream)

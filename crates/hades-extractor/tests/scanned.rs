@@ -104,3 +104,34 @@ fn undecodable_content_is_counted_unreadable() {
     let v = detect(&path).unwrap();
     assert_eq!((v.pages, v.scanned_pages, v.unreadable_pages), (1, 0, 1));
 }
+
+#[test]
+fn corrupt_flate_content_is_counted_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_pdf(
+        dir.path(),
+        "corrupt.pdf",
+        &[PageSpec::letter().with_corrupt_flate()],
+    );
+    let v = detect(&path).unwrap();
+    assert_eq!((v.pages, v.scanned_pages, v.unreadable_pages), (1, 0, 1));
+}
+
+#[test]
+fn repeated_form_draws_share_the_page_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let form_page = |draws| {
+        PageSpec::letter()
+            .with_image(FULL)
+            .form_wrapped()
+            .with_form_draws(draws)
+    };
+    let one = write_pdf(dir.path(), "one.pdf", &[form_page(1)]);
+    let many = write_pdf(dir.path(), "many.pdf", &[form_page(10)]);
+    // Roomy enough for one draw of the form, not for ten.
+    let cap = 150;
+    let v = detect_with_limit(&one, cap).unwrap();
+    assert_eq!((v.scanned_pages, v.unreadable_pages), (1, 0));
+    let v = detect_with_limit(&many, cap).unwrap();
+    assert_eq!((v.scanned_pages, v.unreadable_pages), (0, 1));
+}

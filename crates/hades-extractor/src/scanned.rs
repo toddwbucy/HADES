@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 /// Fraction of the MediaBox one image must cover for the page to count.
 const COVERAGE: f64 = 0.9;
@@ -155,6 +155,46 @@ fn inherited<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a
 }
 
 /// MediaBox as (lower-left corner, width and height).
+/// Smallest zlib stream is 8 bytes (an empty one); a filtered stream longer
+/// than that cannot legitimately decode to nothing.
+const EMPTY_ZLIB_LEN: usize = 8;
+
+/// Decode one stream under `limit`. lopdf's Flate path swallows corrupt data
+/// and returns `Ok` with empty (or truncated) output, so a non-trivial filtered
+/// stream that decodes to nothing is reported as a failure here.
+fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>, String> {
+    let data = stream
+        .decompressed_content_with_limit(limit)
+        .map_err(|e| e.to_string())?;
+    if data.is_empty() && stream.filters().is_ok() && stream.content.len() > EMPTY_ZLIB_LEN {
+        return Err("stream decoded to nothing (corrupt or unsupported data)".into());
+    }
+    Ok(data)
+}
+
+/// The page's content streams, decompressed and joined with newlines so an
+/// operator cannot run into the next stream's first token. Lopdf's own
+/// `get_page_content_with_limit` falls back to raw bytes when a stream fails
+/// to decode, which would hand garbage to the parser as if it were content;
+/// any failure here makes the page unreadable instead.
+fn page_content(doc: &Document, page_id: ObjectId, cap: usize) -> Result<Vec<u8>, String> {
+    let mut content = Vec::new();
+    for id in doc.get_page_contents(page_id) {
+        let stream = doc
+            .get_object(id)
+            .and_then(Object::as_stream)
+            .map_err(|e| format!("page content: {e}"))?;
+        let remaining = cap.saturating_sub(content.len());
+        let data = decode_stream(stream, remaining).map_err(|e| format!("page content: {e}"))?;
+        content.extend_from_slice(&data);
+        content.push(b'\n');
+        if content.len() > cap {
+            return Err("page content: exceeds the size cap".into());
+        }
+    }
+    Ok(content)
+}
+
 fn media_box(doc: &Document, page_id: ObjectId) -> Option<((f64, f64), (f64, f64))> {
     let arr = inherited(doc, page_id, b"MediaBox")?.as_array().ok()?;
     if arr.len() != 4 {
@@ -192,12 +232,10 @@ fn page_is_scanned(doc: &Document, page_id: ObjectId, cap: usize) -> Result<bool
         // scanned; it still counts toward `pages` in the caller's total.
         return Ok(false);
     };
-    let content = doc
-        .get_page_content_with_limit(page_id, cap)
-        .map_err(|e| format!("page content: {e}"))?;
+    let content = page_content(doc, page_id, cap)?;
     let walk = Walk {
         doc,
-        budget: Cell::new(cap.saturating_sub(content.len())),
+        budget: Cell::new(cap - content.len()),
         size,
         origin,
     };
@@ -305,8 +343,7 @@ impl Walk<'_> {
                     .ok()
                     .and_then(|o| doc.dereference(o).ok())
                     .and_then(|(_, o)| o.as_dict().ok());
-                let bytes = xobject
-                    .decompressed_content_with_limit(self.budget.get())
+                let bytes = decode_stream(xobject, self.budget.get())
                     .map_err(|e| format!("form content: {e}"))?;
                 self.budget.set(self.budget.get() - bytes.len());
                 self.run(
