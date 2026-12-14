@@ -2,4 +2,6 @@
 
 pub mod archive;
 pub mod config;
+pub mod mapping;
+pub mod reading;
 pub mod scanned;
