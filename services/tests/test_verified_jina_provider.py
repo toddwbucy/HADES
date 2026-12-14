@@ -47,8 +47,13 @@ def provider(source, registry, monkeypatch):
             """Define real parameter precision and portable model configuration."""
             super().__init__()
             self.weight = torch.nn.Parameter(torch.ones(1))
+            self.lm_head = torch.nn.Linear(2, 3, bias=False)
             self.config = PretrainedConfig(**config)
             self.config._attn_implementation = "eager"
+
+        def get_last_hidden_states(self, *args, **kwargs):
+            """Exist for the loader to replace; this stub's forward never reaches it."""
+            raise AssertionError("stub forward does not route through this")
 
         def forward(self, input_ids, attention_mask, task_label, output_vlm_last_hidden_states, **kwargs):
             """Record real token IDs and return deterministic hidden states on CPU."""
