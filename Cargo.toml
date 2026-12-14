@@ -136,7 +136,7 @@ rand = "0.9"
 # Document extraction (hades-extractor). Pinned exactly: docling.rs is a
 # fast-moving crate and the service's output contract depends on its behavior.
 # default-features off keeps its HTTP-capable features out of the tree.
-docling = { version = "=2.100.1", default-features = false, features = ["preserve-order", "pdf"] }
+docling = { version = "=2.100.1", default-features = false, features = ["pdf"] }
 lopdf = "0.45"
 tar = "0.4"
 
