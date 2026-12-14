@@ -1,0 +1,1148 @@
+//! Contract tests: the HADES `ExtractionClient` against `ExtractorService`,
+//! with a fake converter, over a private Unix socket.
+//!
+//! The client is the contract, so every field it reads is asserted through it.
+//! The lifecycle tests (cancellation, drain, idle unload) also call the
+//! service directly, where a dropped handler future can be made deterministic.
+
+mod common;
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use common::pdf_fixture::{PageSpec, build_pdf, write_pdf};
+use hades_core::ingest_routing::document_extensions;
+use hades_core::persephone::extraction::{ExtractOptions, ExtractionClient, ExtractionError};
+use hades_extractor::config::{Config, REQUIRED_MODELS};
+use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter};
+use hades_extractor::route::{Route, route};
+use hades_extractor::service::{ExtractorService, READING_EXTENSIONS, capabilities, grpc_server};
+use hades_proto::extraction::extraction_service_server::ExtractionService;
+use hades_proto::extraction::{ExtractRequest, SourceType};
+use tonic::Code;
+
+const FIXTURE: &str = include_str!("fixtures/doc-small.json");
+const MARKDOWN: &str = "# A Small Paper\n\nThe first paragraph.\n";
+const FAKE_VERSION: &str = "fake-2.100.1";
+const MIB: usize = 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// The fake converter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+enum Mode {
+    #[default]
+    Ok,
+    Fail(String),
+    /// Wait on the gate before answering.
+    Block,
+    /// Answer with this many bytes of markdown.
+    Large(usize),
+    /// Panic inside `convert`, as a converter bug would.
+    Panic,
+}
+
+/// What one `convert` call saw, recorded when it starts.
+#[derive(Clone, Debug)]
+struct Seen {
+    path: PathBuf,
+    full_page_ocr: bool,
+    existed: bool,
+    bytes: Option<u64>,
+}
+
+/// A release gate with a timeout, so a failing test cannot hang its runtime on
+/// a blocking thread that never returns.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> bool {
+        let open = self.open.lock().unwrap();
+        let (open, _) = self
+            .cv
+            .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+            .unwrap();
+        *open
+    }
+}
+
+/// State shared by the test and every fake worker the service owns.
+#[derive(Default)]
+struct Shared {
+    mode: Mutex<Mode>,
+    calls: Mutex<Vec<Seen>>,
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    converting: AtomicUsize,
+    delay_ms: AtomicU64,
+    /// Worker id per `unload` call, in order.
+    unloads: Mutex<Vec<usize>>,
+    /// Set by tests in which no conversion may follow an unload.
+    no_reload: AtomicBool,
+    violations: Mutex<Vec<String>>,
+    gate: Gate,
+}
+
+impl Shared {
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+    fn calls(&self) -> Vec<Seen> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn unloads(&self) -> Vec<usize> {
+        self.unloads.lock().unwrap().clone()
+    }
+    fn violations(&self) -> Vec<String> {
+        self.violations.lock().unwrap().clone()
+    }
+    fn violate(&self, what: &str) {
+        self.violations.lock().unwrap().push(what.to_string());
+    }
+}
+
+struct FakeConverter {
+    id: usize,
+    shared: Arc<Shared>,
+}
+
+impl Converter for FakeConverter {
+    fn convert(&self, req: &ConvertRequest) -> Result<Converted, ConvertError> {
+        let s = &self.shared;
+        if matches!(*s.mode.lock().unwrap(), Mode::Panic) {
+            s.calls.lock().unwrap().push(Seen {
+                path: req.path.clone(),
+                full_page_ocr: req.full_page_ocr,
+                existed: req.path.exists(),
+                bytes: None,
+            });
+            panic!("fixture converter panic");
+        }
+        if s.no_reload.load(Ordering::SeqCst) && !s.unloads().is_empty() {
+            s.violate("convert after unload");
+        }
+        s.converting.fetch_add(1, Ordering::SeqCst);
+        s.calls.lock().unwrap().push(Seen {
+            path: req.path.clone(),
+            full_page_ocr: req.full_page_ocr,
+            existed: req.path.exists(),
+            bytes: std::fs::metadata(&req.path).ok().map(|m| m.len()),
+        });
+        s.started.fetch_add(1, Ordering::SeqCst);
+        let delay = s.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let mode = s.mode.lock().unwrap().clone();
+        let result = match mode {
+            Mode::Ok => Ok(MARKDOWN.to_string()),
+            Mode::Fail(msg) => Err(ConvertError(msg)),
+            Mode::Block => {
+                if s.gate.wait() {
+                    Ok(MARKDOWN.to_string())
+                } else {
+                    Err(ConvertError("fixture gate timed out".into()))
+                }
+            }
+            Mode::Large(n) => Ok("x".repeat(n)),
+            Mode::Panic => unreachable!("handled above"),
+        };
+        s.converting.fetch_sub(1, Ordering::SeqCst);
+        s.finished.fetch_add(1, Ordering::SeqCst);
+        result.map(|markdown| Converted {
+            markdown,
+            document: serde_json::from_str(FIXTURE).unwrap(),
+            num_pages: 2,
+        })
+    }
+
+    fn unload(&self) {
+        if self.shared.converting.load(Ordering::SeqCst) != 0 {
+            self.shared.violate("unload during conversion");
+        }
+        self.shared.unloads.lock().unwrap().push(self.id);
+    }
+
+    fn version(&self) -> &'static str {
+        FAKE_VERSION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+fn config(models: &Path, extra: &[(&str, &str)]) -> Config {
+    let mut env: HashMap<String, String> = extra
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    env.insert(
+        "DOCLING_RS_MODELS_DIR".into(),
+        models.to_str().unwrap().into(),
+    );
+    Config::from_lookup(|k| env.get(k).cloned()).unwrap()
+}
+
+fn models_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for m in REQUIRED_MODELS {
+        let p = d.path().join(m);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"").unwrap();
+    }
+    d
+}
+
+struct Service {
+    service: Arc<ExtractorService<FakeConverter>>,
+    shared: Arc<Shared>,
+    config: Config,
+    work: tempfile::TempDir,
+    _models: tempfile::TempDir,
+}
+
+impl Service {
+    fn new(extra: &[(&str, &str)]) -> Self {
+        let models = models_dir();
+        let config = config(models.path(), extra);
+        let shared = Arc::new(Shared::default());
+        let workers = (0..config.workers)
+            .map(|id| FakeConverter {
+                id,
+                shared: shared.clone(),
+            })
+            .collect();
+        let service = Arc::new(ExtractorService::new(config.clone(), workers).unwrap());
+        Self {
+            service,
+            shared,
+            config,
+            work: tempfile::tempdir().unwrap(),
+            _models: models,
+        }
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.work.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn upload_dir_is_empty(&self) -> bool {
+        std::fs::read_dir(self.service.upload_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    }
+}
+
+struct Harness {
+    svc: Service,
+    client: ExtractionClient,
+    server: tokio::task::JoinHandle<()>,
+    _sock: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = Service;
+    fn deref(&self) -> &Service {
+        &self.svc
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn harness(extra: &[(&str, &str)]) -> Harness {
+    let svc = Service::new(extra);
+    let sock = tempfile::tempdir().unwrap();
+    let path = sock.path().join("extract.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let next = listener.accept().await.map(|(stream, _)| stream);
+        Some((next, listener))
+    });
+    let grpc = grpc_server(svc.service.clone());
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(grpc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let client = ExtractionClient::connect_unix_at(&path).await.unwrap();
+    Harness {
+        svc,
+        client,
+        server,
+        _sock: sock,
+    }
+}
+
+fn status(err: ExtractionError) -> tonic::Status {
+    match err {
+        ExtractionError::Status(s) => *s,
+        other => panic!("expected a gRPC status, got {other}"),
+    }
+}
+
+async fn until(what: &str, f: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn upload(name: &str, content: &[u8]) -> ExtractRequest {
+    ExtractRequest {
+        file_path: name.into(),
+        content: content.to_vec(),
+        extract_tables: true,
+        extract_equations: true,
+        extract_images: true,
+        ..Default::default()
+    }
+}
+
+fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *data).unwrap();
+    }
+    gzip(&builder.into_inner().unwrap())
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+const PAPER_TEX: &[u8] =
+    b"\\documentclass{article}\n\\begin{document}\nHello $x^2$.\n\\end{document}\n";
+
+fn keys(meta: &HashMap<String, String>) -> BTreeSet<&str> {
+    meta.keys().map(String::as_str).collect()
+}
+
+const CONVERTED_KEYS: [&str; 11] = [
+    "conversion_status",
+    "docling_rs_version",
+    "extractor",
+    "format",
+    "formula_enrichment",
+    "num_pages",
+    "ocr",
+    "ocr_mode",
+    "picture_ocr",
+    "scanned",
+    "source",
+];
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn route_by_lowercase_extension() {
+    let cases = [
+        ("paper.pdf", Route::DoclingPdf),
+        ("PAPER.PDF", Route::DoclingPdf),
+        ("guide.rst", Route::Passthrough),
+        ("src.tar.gz", Route::LatexArchive),
+        ("SRC.TAR.GZ", Route::LatexArchive),
+        ("src.tgz", Route::LatexArchive),
+        ("main.tex.gz", Route::LatexArchive),
+        ("notes.md", Route::Docling),
+        ("notes.markdown", Route::Docling),
+        ("notes.txt", Route::Docling),
+        ("paper.tex", Route::Docling),
+        ("deck.pptx", Route::Docling),
+        ("song.wav", Route::Docling),
+        ("unknown.xyz", Route::Docling),
+        ("Makefile", Route::Docling),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(route(Path::new(name)), expected, "{name}");
+    }
+    for ext in ["py", "rs", "cu", "cpp", "c", "js", "ts", "go", "java"] {
+        let name = format!("code.{ext}");
+        assert_eq!(route(Path::new(&name)), Route::Passthrough, "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The response contract
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn extract_maps_every_field_the_client_reads() {
+    let h = harness(&[]).await;
+    let path = h.file("paper.md", b"# A Small Paper\n");
+    let opts = ExtractOptions {
+        include_reading_document: true,
+        ..ExtractOptions::all()
+    };
+    let r = h.client.extract_file(&path, opts).await.unwrap();
+
+    assert_eq!(r.full_text, MARKDOWN);
+    assert_eq!(r.source_type, SourceType::Markdown);
+    assert_eq!(r.tables.len(), 1);
+    assert_eq!(r.tables[0].caption, "Table 1: Results.");
+    assert!(r.tables[0].content.starts_with("| "));
+    assert_eq!(r.equations.len(), 2);
+    assert_eq!(r.equations[0].latex, "E = mc^2");
+    assert_eq!(r.images.len(), 1);
+    assert_eq!(r.images[0].path, "");
+
+    let m = &r.metadata;
+    assert_eq!(keys(m), CONVERTED_KEYS.into_iter().collect());
+    assert_eq!(m["extractor"], "docling-rs");
+    assert_eq!(m["docling_rs_version"], FAKE_VERSION);
+    assert_eq!(m["source"], path.to_str().unwrap());
+    assert_eq!(m["format"], "md");
+    assert_eq!(m["ocr"], "true");
+    assert_eq!(m["ocr_mode"], "auto");
+    assert_eq!(m["scanned"], "false");
+    assert_eq!(m["picture_ocr"], "true");
+    assert_eq!(m["formula_enrichment"], "true");
+    assert_eq!(m["conversion_status"], "success");
+    assert_eq!(m["num_pages"], "2");
+
+    let reading: serde_json::Value = serde_json::from_str(&r.reading_document_json).unwrap();
+    assert_eq!(reading["format"], "docling-blocks-v1");
+    assert!(!reading["blocks"].as_array().unwrap().is_empty());
+    assert_eq!(reading["page_count"], 2);
+
+    let calls = h.shared.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, path);
+    assert!(!calls[0].full_page_ocr);
+
+    // The reading view is opt-in.
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.reading_document_json.is_empty());
+}
+
+#[tokio::test]
+async fn pdf_route_passes_scanned_verdict() {
+    let h = harness(&[]).await;
+    let scan = write_pdf(
+        h.work.path(),
+        "scan.pdf",
+        &[PageSpec::scanned(), PageSpec::scanned()],
+    );
+    let r = h
+        .client
+        .extract_file(&scan, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.source_type, SourceType::Pdf);
+    assert_eq!(r.metadata["scanned"], "true");
+    assert_eq!(r.metadata["ocr_mode"], "full_page");
+    assert_eq!(r.metadata["format"], "pdf");
+
+    let born = write_pdf(h.work.path(), "born.pdf", &[PageSpec::born_digital()]);
+    let r = h
+        .client
+        .extract_file(&born, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.metadata["scanned"], "false");
+    assert_eq!(r.metadata["ocr_mode"], "auto");
+
+    let calls = h.shared.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].full_page_ocr,
+        "scanned PDF must force full-page OCR"
+    );
+    assert!(!calls[1].full_page_ocr);
+}
+
+#[tokio::test]
+async fn undetectable_pdf_converts_with_auto_ocr() {
+    let h = harness(&[]).await;
+    let path = h.file("garbage.pdf", b"this is not a PDF at all");
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.metadata["scanned"], "unknown");
+    assert_eq!(r.metadata["ocr_mode"], "auto");
+    let calls = h.shared.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].full_page_ocr);
+}
+
+#[tokio::test]
+async fn rst_and_code_pass_through_without_converter() {
+    let h = harness(&[]).await;
+    let rst = h.file("guide.rst", b"caf\xe9 notes\n");
+    let r = h
+        .client
+        .extract_file(&rst, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text, "caf\u{FFFD} notes\n");
+    assert_eq!(r.source_type, SourceType::Text);
+    assert_eq!(
+        keys(&r.metadata),
+        BTreeSet::from(["conversion_status", "extractor", "format", "source"])
+    );
+    assert_eq!(r.metadata["extractor"], "docling-rs");
+    assert_eq!(r.metadata["format"], "rst");
+    assert_eq!(r.metadata["conversion_status"], "success");
+
+    let code = h.file("kernel.py", b"def f():\n    return 1\n");
+    let r = h
+        .client
+        .extract_file(&code, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text, "def f():\n    return 1\n");
+    assert_eq!(r.source_type, SourceType::Code);
+
+    let r = h
+        .client
+        .extract_bytes("up.rs", b"fn main() {}\n".to_vec(), ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text, "fn main() {}\n");
+
+    assert!(h.shared.calls().is_empty(), "passthrough must not convert");
+    assert!(h.upload_dir_is_empty());
+}
+
+#[tokio::test]
+async fn latex_archive_converts_main_tex() {
+    let h = harness(&[]).await;
+    let archive = h.file(
+        "src.tar.gz",
+        &tar_gz(&[("paper.tex", PAPER_TEX), ("fig.txt", b"figure")]),
+    );
+    let r = h
+        .client
+        .extract_file(&archive, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.source_type, SourceType::Latex);
+    assert_eq!(r.full_text, MARKDOWN);
+    assert_eq!(r.metadata["format"], "gz");
+    assert_eq!(r.metadata["source"], archive.to_str().unwrap());
+
+    let calls = h.shared.calls();
+    assert_eq!(calls.len(), 1);
+    let main = &calls[0].path;
+    assert!(main.ends_with("paper.tex"), "{}", main.display());
+    assert!(calls[0].existed);
+    assert!(!main.exists(), "unpacked source must be removed");
+    assert!(
+        !main.parent().unwrap().exists(),
+        "unpack dir must be removed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review Focus 1: hostile upload names
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn hostile_upload_name_stays_in_private_dir() {
+    let h = harness(&[]).await;
+    let pdf = build_pdf(&[PageSpec::born_digital()]);
+    let cases: [(&str, &[u8], Option<&str>); 4] = [
+        ("../../etc/evil.pdf", &pdf, Some("pdf")),
+        ("/etc/evil.pdf", &pdf, Some("pdf")),
+        ("../../etc/evil", b"plain words", None),
+        ("..", b"plain words", None),
+    ];
+    for (name, content, ext) in cases {
+        h.client
+            .extract_bytes(name, content.to_vec(), ExtractOptions::all())
+            .await
+            .unwrap();
+        let seen = h.shared.calls().pop().unwrap();
+        assert_eq!(
+            seen.path.parent().unwrap(),
+            h.service.upload_dir(),
+            "{name} escaped the private dir"
+        );
+        assert_eq!(
+            seen.path.extension().and_then(|e| e.to_str()),
+            ext,
+            "{name}"
+        );
+        assert!(seen.existed);
+        assert_eq!(seen.bytes, Some(content.len() as u64));
+        assert!(!seen.path.exists(), "upload must be removed");
+    }
+    assert!(h.upload_dir_is_empty());
+}
+
+/// R12(a): archive detection reads the name, so an upload keeps `.tar.gz`.
+#[tokio::test]
+async fn upload_keeps_compound_tar_gz_suffix() {
+    let h = harness(&[]).await;
+    let archive = tar_gz(&[("paper.tex", PAPER_TEX)]);
+    let r = h
+        .client
+        .extract_bytes("../../etc/evil.tar.gz", archive, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.source_type, SourceType::Latex);
+    assert!(h.shared.calls()[0].path.ends_with("paper.tex"));
+
+    // A gzipped non-tar named .tar.gz is refused as "not a tar archive". Had
+    // the temp file kept only ".gz", it would have been read as a lone .tex.
+    let plain = gzip(PAPER_TEX);
+    let err = h
+        .client
+        .extract_bytes("fake.tar.gz", plain.clone(), ExtractOptions::all())
+        .await
+        .unwrap_err();
+    let s = status(err);
+    assert_eq!(s.code(), Code::Internal);
+    assert!(s.message().contains("not a tar archive"), "{}", s.message());
+
+    h.client
+        .extract_bytes("main.tex.gz", plain, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(h.shared.calls()[1].path.ends_with("main.tex"));
+    assert!(h.upload_dir_is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Review Focus 2 and 3: path errors and converter errors fail closed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn missing_directory_and_unreadable_paths_fail() {
+    let h = harness(&[]).await;
+    for ext in ["md", "rst", "pdf"] {
+        let missing = h.work.path().join(format!("missing.{ext}"));
+        let s = status(
+            h.client
+                .extract_file(&missing, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(s.code(), Code::Internal, "{ext}");
+        assert!(s.message().contains("File not found"), "{}", s.message());
+
+        let dir = h.work.path().join(format!("dir.{ext}"));
+        std::fs::create_dir(&dir).unwrap();
+        let s = status(
+            h.client
+                .extract_file(&dir, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(s.code(), Code::Internal, "{ext}");
+        assert!(
+            s.message().contains("not a regular file"),
+            "{}",
+            s.message()
+        );
+
+        let locked = h.file(&format!("locked.{ext}"), b"secret");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything, so the permission case only holds for a user.
+        if std::fs::read(&locked).is_err() {
+            let s = status(
+                h.client
+                    .extract_file(&locked, ExtractOptions::all())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(s.code(), Code::Internal, "{ext}");
+            assert!(s.message().contains("Permission denied"), "{}", s.message());
+        }
+    }
+    assert!(h.shared.calls().is_empty());
+    assert_eq!(h.service.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn converter_error_is_internal_not_success() {
+    let h = harness(&[]).await;
+    h.shared
+        .set_mode(Mode::Fail("fixture converter failure".into()));
+    let path = h.file("paper.md", b"# x\n");
+    let s = status(
+        h.client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Internal);
+    assert!(
+        s.message().contains("fixture converter failure"),
+        "{}",
+        s.message()
+    );
+    assert_eq!(h.service.in_flight(), 0);
+
+    // The worker went back to the pool: the next request converts.
+    h.shared.set_mode(Mode::Ok);
+    h.client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+}
+
+/// In-flight accounting, the worker and the upload survive a converter panic:
+/// guards release them during unwinding, not a decrement on the happy path.
+#[tokio::test]
+async fn converter_panic_releases_worker_and_count() {
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
+    h.shared.set_mode(Mode::Panic);
+    let s = status(
+        h.client
+            .extract_bytes("boom.md", b"# x\n".to_vec(), ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Internal);
+    assert!(s.message().contains("panicked"), "{}", s.message());
+    let upload = h.shared.calls()[0].path.clone();
+    assert!(!upload.exists(), "upload must be removed after a panic");
+    assert_eq!(h.service.in_flight(), 0);
+
+    // The only worker went back to the pool.
+    h.shared.set_mode(Mode::Ok);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .extract_bytes("again.md", b"# x\n".to_vec(), ExtractOptions::all()),
+    )
+    .await
+    .expect("worker lost after a panic")
+    .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Review Focus 4: cancellation and lifecycle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn client_disconnect_does_not_cancel_work() {
+    let h = harness(&[]).await;
+    h.shared.set_mode(Mode::Block);
+    let client = h.client.clone();
+    let call = tokio::spawn(async move {
+        client
+            .extract_bytes("upload.md", b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+    });
+    until("conversion to start", || {
+        h.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let upload = h.shared.calls()[0].path.clone();
+    assert!(upload.exists());
+    assert_eq!(h.service.in_flight(), 1);
+
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    // Let the server see the reset stream and drop its handler future.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.service.in_flight(), 1, "admitted work was cancelled");
+    assert!(upload.exists(), "upload removed while still converting");
+    assert_eq!(h.shared.finished.load(Ordering::SeqCst), 0);
+
+    h.shared.gate.release();
+    until("abandoned work to finish", || {
+        h.shared.finished.load(Ordering::SeqCst) == 1 && h.service.in_flight() == 0
+    })
+    .await;
+    assert!(
+        !upload.exists(),
+        "upload must be removed after the work ends"
+    );
+
+    // The worker went back to the pool.
+    h.shared.set_mode(Mode::Ok);
+    h.client
+        .extract_bytes("again.md", b"# hi\n".to_vec(), ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(h.upload_dir_is_empty());
+}
+
+/// The same property without a transport in between: the handler future is
+/// polled until the work starts, then dropped.
+#[tokio::test]
+async fn dropped_handler_future_does_not_cancel_work() {
+    let s = Service::new(&[]);
+    s.shared.set_mode(Mode::Block);
+    let service = s.service.clone();
+    let mut fut = Box::pin(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("u.md", b"# hi\n"))).await
+    });
+    tokio::select! {
+        biased;
+        _ = &mut fut => panic!("blocked request finished"),
+        _ = until("conversion to start", || s.shared.started.load(Ordering::SeqCst) == 1) => {}
+    }
+    drop(fut);
+    let upload_path = s.shared.calls()[0].path.clone();
+    assert_eq!(s.service.in_flight(), 1);
+    assert!(upload_path.exists());
+
+    s.shared.gate.release();
+    until("dropped work to finish", || {
+        s.shared.finished.load(Ordering::SeqCst) == 1 && s.service.in_flight() == 0
+    })
+    .await;
+    assert!(!upload_path.exists());
+}
+
+#[tokio::test]
+async fn admission_closes_and_drain_waits() {
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "2")]).await;
+    h.shared.set_mode(Mode::Block);
+    let client = h.client.clone();
+    let first = tokio::spawn(async move {
+        client
+            .extract_bytes("first.md", b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+    });
+    until("conversion to start", || {
+        h.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    h.service.stop_admission();
+    let s = status(
+        h.client
+            .extract_bytes("late.md", b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Unavailable);
+
+    let service = h.service.clone();
+    let drain = tokio::spawn(async move { service.drain_and_unload().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!drain.is_finished(), "drain returned with work in flight");
+    assert!(
+        h.shared.unloads().is_empty(),
+        "unloaded under admitted work"
+    );
+
+    h.shared.gate.release();
+    let r = first.await.unwrap().unwrap();
+    assert_eq!(r.full_text, MARKDOWN);
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("drain must finish once work ends")
+        .unwrap();
+    let mut unloads = h.shared.unloads();
+    unloads.sort_unstable();
+    assert_eq!(unloads, vec![0, 1], "unload once per worker");
+
+    // A second drain is a no-op.
+    h.service.drain_and_unload().await;
+    assert_eq!(h.shared.unloads().len(), 2);
+    assert!(
+        h.shared.violations().is_empty(),
+        "{:?}",
+        h.shared.violations()
+    );
+}
+
+/// `stop_admission` and `drain_and_unload` racing requests admitted at the
+/// same moment: every request either is refused or completes before any
+/// unload, and nothing converts after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_does_not_race_admission() {
+    for round in 0..25u64 {
+        let s = Service::new(&[("HADES_EXTRACTOR_WORKERS", "2")]);
+        s.shared.no_reload.store(true, Ordering::SeqCst);
+        s.shared.delay_ms.store(2, Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for i in 0..12 {
+            let service = s.service.clone();
+            tasks.push(tokio::spawn(async move {
+                let name = format!("r{i}.md");
+                ExtractionService::extract(&*service, tonic::Request::new(upload(&name, b"# x\n")))
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(round % 5)).await;
+        s.service.stop_admission();
+        s.service.drain_and_unload().await;
+
+        assert_eq!(s.service.in_flight(), 0, "round {round}");
+        let (started, finished) = (
+            s.shared.started.load(Ordering::SeqCst),
+            s.shared.finished.load(Ordering::SeqCst),
+        );
+        assert_eq!(started, finished, "round {round}: drain returned mid-work");
+
+        let mut ok = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(status) => assert_eq!(status.code(), Code::Unavailable, "round {round}"),
+            }
+        }
+        assert_eq!(ok, finished, "round {round}");
+        let mut unloads = s.shared.unloads();
+        unloads.sort_unstable();
+        assert_eq!(unloads, vec![0, 1], "round {round}");
+        assert!(
+            s.shared.violations().is_empty(),
+            "{:?}",
+            s.shared.violations()
+        );
+        assert!(s.upload_dir_is_empty());
+    }
+}
+
+#[tokio::test]
+async fn idle_monitor_unloads_only_when_idle() {
+    let h = harness(&[("HADES_EXTRACTOR_IDLE_TIMEOUT", "1")]).await;
+    let monitor = tokio::spawn(h.service.clone().idle_monitor());
+
+    // Nothing has loaded yet, so there is nothing to unload.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(h.shared.unloads().is_empty(), "unloaded before any load");
+
+    h.shared.set_mode(Mode::Block);
+    let client = h.client.clone();
+    let call = tokio::spawn(async move {
+        client
+            .extract_bytes("slow.md", b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+    });
+    until("conversion to start", || {
+        h.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        h.shared.unloads().is_empty(),
+        "unloaded under a running request"
+    );
+
+    h.shared.gate.release();
+    call.await.unwrap().unwrap();
+    let workers = h.config.workers;
+    until("idle unload", || h.shared.unloads().len() == workers).await;
+
+    // Each worker unloaded once; it stays unloaded until a request loads it again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.shared.unloads().len(), workers, "one unload per worker");
+    assert!(
+        h.shared.violations().is_empty(),
+        "{:?}",
+        h.shared.violations()
+    );
+
+    // Closing admission ends the monitor.
+    h.service.stop_admission();
+    tokio::time::timeout(Duration::from_secs(5), monitor)
+        .await
+        .expect("idle monitor must stop once the service closes")
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Policy, size limits and capabilities
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ocr_policy_mismatch_is_refused() {
+    let h = harness(&[("HADES_EXTRACTOR_OCR", "false")]).await;
+    let md = h.file("paper.md", b"# x\n");
+    let ocr = ExtractOptions {
+        use_ocr: true,
+        ..ExtractOptions::all()
+    };
+    let s = status(h.client.extract_file(&md, ocr.clone()).await.unwrap_err());
+    assert_eq!(s.code(), Code::Internal);
+    assert!(
+        s.message().contains("OCR differs from service policy"),
+        "{}",
+        s.message()
+    );
+    assert!(h.shared.calls().is_empty());
+
+    // `false` defers to the service policy, as Python's falsy check did.
+    let r = h
+        .client
+        .extract_file(&md, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.metadata["ocr"], "false");
+    // Python's plain-text path never consulted the OCR policy.
+    let rst = h.file("guide.rst", b"plain\n");
+    h.client.extract_file(&rst, ocr.clone()).await.unwrap();
+
+    // OCR on in the service: a request asking for it matches.
+    let on = harness(&[]).await;
+    let md = on.file("paper.md", b"# x\n");
+    on.client.extract_file(&md, ocr).await.unwrap();
+}
+
+#[tokio::test]
+async fn full_8_mib_upload_and_12_mib_response_succeed() {
+    let h = harness(&[]).await;
+    h.shared.set_mode(Mode::Large(12 * MIB));
+    let r = h
+        .client
+        .extract_bytes("large.md", vec![b'x'; 8 * MIB], ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text.len(), 12 * MIB);
+    assert_eq!(h.shared.calls()[0].bytes, Some(8 * MIB as u64));
+}
+
+#[tokio::test]
+async fn capabilities_report_the_pinned_lists() {
+    let h = harness(&[]).await;
+    let info = h.client.capabilities().await.unwrap();
+    assert!(h.client.health_check().await);
+    assert_eq!(
+        info.features,
+        [
+            "tables",
+            "equations",
+            "images",
+            "ocr",
+            "latex",
+            "docling-fail-closed",
+            "formula-enrichment:true",
+            "picture-ocr:true",
+            "extractor:docling-rs",
+        ]
+    );
+    assert!(!info.gpu_available);
+    assert_eq!(READING_EXTENSIONS.len(), 75);
+    assert_eq!(info.reading_extensions, READING_EXTENSIONS);
+    let sorted: Vec<&str> = {
+        let mut v = READING_EXTENSIONS.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    assert_eq!(
+        READING_EXTENSIONS,
+        sorted.as_slice(),
+        "pinned list is sorted"
+    );
+
+    let supported = &info.supported_extensions;
+    let mut expected: BTreeSet<&str> = READING_EXTENSIONS.iter().copied().collect();
+    expected.extend([
+        ".pdf",
+        ".tex",
+        ".gz",
+        ".tar.gz",
+        ".tgz",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".text",
+        ".rst",
+        ".py",
+        ".rs",
+        ".cu",
+        ".cpp",
+        ".c",
+        ".js",
+        ".ts",
+        ".go",
+        ".java",
+    ]);
+    assert_eq!(
+        supported.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected.into_iter().collect::<Vec<_>>(),
+        "sorted, deduplicated union"
+    );
+    assert_eq!(
+        info.supported_types,
+        [
+            SourceType::Pdf,
+            SourceType::Latex,
+            SourceType::Code,
+            SourceType::Markdown,
+            SourceType::Text,
+        ]
+        .map(i32::from)
+    );
+
+    let off = config(
+        h._models.path(),
+        &[
+            ("HADES_EXTRACTOR_FORMULA_ENRICHMENT", "false"),
+            ("HADES_EXTRACTOR_PICTURE_OCR", "0"),
+        ],
+    );
+    let features = capabilities(&off).features;
+    assert!(features.contains(&"formula-enrichment:false".to_string()));
+    assert!(features.contains(&"picture-ocr:false".to_string()));
+}
+
+/// Port of `test_pinned_registry_and_rust_routing_agree`: what HADES routes
+/// to the extractor is exactly what the extractor says it reads.
+#[test]
+fn document_extensions_are_all_supported() {
+    let models = models_dir();
+    let info = capabilities(&config(models.path(), &[]));
+    let supported: BTreeSet<&str> = info
+        .supported_extensions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for ext in document_extensions() {
+        let dotted = format!(".{ext}");
+        assert!(
+            supported.contains(dotted.as_str()),
+            "{dotted} is routed to the extractor but not supported"
+        );
+    }
+    // The Python test's stronger form: the registry plus the HADES-native
+    // spellings, no more and no less.
+    let declared: BTreeSet<String> = document_extensions()
+        .iter()
+        .map(|e| format!(".{e}"))
+        .collect();
+    let mut expected: BTreeSet<String> = READING_EXTENSIONS.iter().map(|e| e.to_string()).collect();
+    expected.extend([".rst", ".gz", ".tgz"].map(String::from));
+    assert_eq!(declared, expected);
+}

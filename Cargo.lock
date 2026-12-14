@@ -1675,6 +1675,7 @@ dependencies = [
  "docling",
  "flate2",
  "futures",
+ "hades-core",
  "hades-proto",
  "lopdf",
  "prost",
