@@ -37,31 +37,49 @@ pub struct Mapped {
     pub reading_document_json: String,
 }
 
-/// Resolve a `{"$ref": "#/texts/3"}` (or `{"cref": ...}`) pointer into the
-/// document's top-level arrays. `#/body` resolves to the body node.
-pub(crate) fn resolve<'a>(doc: &'a Value, reference: &Value) -> Option<&'a Value> {
+/// Largest `num_rows * num_cols` a table may declare. XLSX sheets map to
+/// tables, so this is generous; it exists so a hostile size is refused
+/// before anything is allocated.
+pub const MAX_TABLE_CELLS: usize = 1_000_000;
+/// The gRPC message limit. Span-filling copies one cell's text into every
+/// position it covers, so the bound is on the bytes written, not the cells.
+pub const MAX_TABLE_MARKDOWN_BYTES: usize = 16 * 1024 * 1024;
+/// Deepest nesting the reading view walks; deeper is a malformed document.
+pub const MAX_TREE_DEPTH: usize = 64;
+
+/// Resolve a `{"$ref": "#/texts/3"}` (or `{"cref": ...}`) pointer. It reaches
+/// the top-level arrays (`#/texts/N`, `#/tables/N`, ...) and `#/body`.
+/// An unresolvable ref is an error: dropping it would silently lose content.
+pub(crate) fn resolve<'a>(doc: &'a Value, reference: &Value) -> Result<&'a Value, MapError> {
     let path = reference
         .get("$ref")
         .or_else(|| reference.get("cref"))
-        .and_then(Value::as_str)?;
-    let rest = path.strip_prefix("#/")?;
-    let (collection, index) = rest.split_once('/')?;
-    doc.get(collection)?
-        .as_array()?
-        .get(index.parse::<usize>().ok()?)
+        .and_then(Value::as_str)
+        .ok_or_else(|| MapError::Schema(format!("reference has no $ref/cref: {reference}")))?;
+    let dangling = || MapError::Schema(format!("dangling reference {path}"));
+    if path == "#/body" {
+        return doc.get("body").ok_or_else(dangling);
+    }
+    let rest = path.strip_prefix("#/").ok_or_else(dangling)?;
+    let (collection, index) = rest.split_once('/').ok_or_else(dangling)?;
+    let index = index.parse::<usize>().map_err(|_| dangling())?;
+    doc.get(collection)
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(index))
+        .ok_or_else(dangling)
 }
 
 /// The `text` of each caption ref, joined by one space.
-pub(crate) fn caption_text(doc: &Value, item: &Value) -> String {
+pub(crate) fn caption_text(doc: &Value, item: &Value) -> Result<String, MapError> {
     let Some(captions) = item.get("captions").and_then(Value::as_array) else {
-        return String::new();
+        return Ok(String::new());
     };
-    captions
-        .iter()
-        .filter_map(|c| resolve(doc, c))
-        .filter_map(|t| t.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut parts = Vec::with_capacity(captions.len());
+    for c in captions {
+        let node = resolve(doc, c)?;
+        parts.push(node.get("text").and_then(Value::as_str).unwrap_or(""));
+    }
+    Ok(parts.join(" "))
 }
 
 pub(crate) fn page_count(doc: &Value) -> usize {
@@ -70,62 +88,112 @@ pub(crate) fn page_count(doc: &Value) -> usize {
         .map_or(0, |p| p.len())
 }
 
+fn schema<T>(msg: impl Into<String>) -> Result<T, MapError> {
+    Err(MapError::Schema(msg.into()))
+}
+
 /// `num_rows x num_cols` grid; a spanning cell's text fills every position it covers.
-pub(crate) fn table_grid(table: &Value) -> Vec<Vec<String>> {
+pub(crate) fn table_grid(table: &Value) -> Result<Vec<Vec<String>>, MapError> {
+    table_grid_capped(table, MAX_TABLE_MARKDOWN_BYTES)
+}
+
+pub(crate) fn table_grid_capped(
+    table: &Value,
+    max_bytes: usize,
+) -> Result<Vec<Vec<String>>, MapError> {
     let Some(data) = table.get("data") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let idx = |cell: &Value, key: &str| cell.get(key).and_then(Value::as_u64).map(|v| v as usize);
+    let declared = |key: &str| -> Result<usize, MapError> {
+        match data.get(key) {
+            None => Ok(0),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or_else(|| schema(format!("table {key} is not a size")), Ok),
+        }
+    };
+    let (rows, cols) = (declared("num_rows")?, declared("num_cols")?);
+    match rows.checked_mul(cols) {
+        Some(n) if n <= MAX_TABLE_CELLS => {}
+        _ => {
+            return schema(format!(
+                "table declares {rows} x {cols} cells, over the cap"
+            ));
+        }
+    }
     let cells: &[Value] = data
         .get("table_cells")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
-    let declared = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
-    // Trust the cells over the declared size so a cell is never dropped.
-    let mut rows = declared("num_rows");
-    let mut cols = declared("num_cols");
-    for c in cells {
-        rows = rows.max(idx(c, "end_row_offset_idx").unwrap_or(0));
-        cols = cols.max(idx(c, "end_col_offset_idx").unwrap_or(0));
-    }
+    let idx = |cell: &Value, key: &str| -> Result<usize, MapError> {
+        cell.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or_else(|| schema(format!("table cell has no valid {key}")), Ok)
+    };
     let mut grid = vec![vec![String::new(); cols]; rows];
+    let mut written = 0usize;
     for c in cells {
         let text = c.get("text").and_then(Value::as_str).unwrap_or("");
-        let (Some(r0), Some(c0)) = (
-            idx(c, "start_row_offset_idx"),
-            idx(c, "start_col_offset_idx"),
-        ) else {
-            continue;
-        };
-        let r1 = idx(c, "end_row_offset_idx").unwrap_or(r0 + 1).max(r0 + 1);
-        let c1 = idx(c, "end_col_offset_idx").unwrap_or(c0 + 1).max(c0 + 1);
+        let (r0, r1) = (
+            idx(c, "start_row_offset_idx")?,
+            idx(c, "end_row_offset_idx")?,
+        );
+        let (c0, c1) = (
+            idx(c, "start_col_offset_idx")?,
+            idx(c, "end_col_offset_idx")?,
+        );
+        if r1 <= r0 || c1 <= c0 || r1 > rows || c1 > cols {
+            return schema(format!(
+                "table cell rows {r0}..{r1} cols {c0}..{c1} outside the declared {rows} x {cols}"
+            ));
+        }
+        // Checked before the fill so a wide span cannot multiply the text.
+        let copies = (r1 - r0).saturating_mul(c1 - c0);
+        written = written.saturating_add(copies.saturating_mul(text.len()));
+        if written > max_bytes {
+            return schema("table text exceeds the size cap once spans are filled");
+        }
         for row in grid.iter_mut().take(r1).skip(r0) {
             for slot in row.iter_mut().take(c1).skip(c0) {
                 *slot = text.to_string();
             }
         }
     }
-    grid
+    Ok(grid)
 }
 
 /// A GitHub table with row 0 as the header.
-pub fn table_markdown(table: &Value) -> String {
-    let grid = table_grid(table);
+pub fn table_markdown(table: &Value) -> Result<String, MapError> {
+    let grid = table_grid(table)?;
     let cols = grid.first().map_or(0, Vec::len);
     if cols == 0 {
-        return String::new();
+        return Ok(String::new());
     }
-    let line = |row: &[String]| {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|c| c.replace('|', "\\|").replace(['\n', '\r'], " "))
-            .collect();
-        format!("| {} |", cells.join(" | "))
+    let mut out = String::new();
+    let push_row = |out: &mut String, row: &[String]| -> Result<(), MapError> {
+        out.push('|');
+        for c in row {
+            out.push(' ');
+            out.push_str(&c.replace('|', "\\|").replace(['\n', '\r'], " "));
+            out.push_str(" |");
+            if out.len() > MAX_TABLE_MARKDOWN_BYTES {
+                return schema("table markdown exceeds the size cap");
+            }
+        }
+        out.push('\n');
+        Ok(())
     };
-    let mut lines = vec![line(&grid[0])];
-    lines.push(format!("|{}", " --- |".repeat(cols)));
-    lines.extend(grid[1..].iter().map(|r| line(r)));
-    lines.join("\n")
+    push_row(&mut out, &grid[0])?;
+    out.push('|');
+    out.push_str(&" --- |".repeat(cols));
+    out.push('\n');
+    for r in &grid[1..] {
+        push_row(&mut out, r)?;
+    }
+    out.pop();
+    Ok(out)
 }
 
 pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> {
@@ -144,8 +212,8 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
     if opts.extract_tables {
         for (i, table) in array("tables").iter().enumerate() {
             mapped.tables.push(Table {
-                content: table_markdown(table),
-                caption: caption_text(doc, table),
+                content: table_markdown(table)?,
+                caption: caption_text(doc, table)?,
                 index: i as u32,
             });
         }
@@ -170,16 +238,11 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
     }
     if opts.extract_images {
         for (i, pic) in array("pictures").iter().enumerate() {
-            // A data: URI would put the whole image into a path field; the
-            // Python service always sent an empty path, so keep that for it.
-            let uri = pic
-                .pointer("/image/uri")
-                .and_then(Value::as_str)
-                .filter(|u| !u.starts_with("data:"))
-                .unwrap_or("");
+            // Images are not persisted, so there is no path to give; Python
+            // sent "" too, and a path into a temp dir would mislead the client.
             mapped.images.push(ImageRef {
-                path: uri.to_string(),
-                caption: caption_text(doc, pic),
+                path: String::new(),
+                caption: caption_text(doc, pic)?,
                 index: i as u32,
             });
         }
@@ -248,17 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn image_uri_is_a_path_but_data_uris_are_not() {
-        let mut doc = fixture();
-        doc["pictures"][0]["image"] = json!({"uri": "file:///x/fig.png"});
-        let m = map_document(&doc, &opts()).unwrap();
-        assert_eq!(m.images[0].path, "file:///x/fig.png");
-        doc["pictures"][0]["image"] = json!({"uri": "data:image/png;base64,AAAA"});
-        let m = map_document(&doc, &opts()).unwrap();
-        assert_eq!(m.images[0].path, "");
-    }
-
-    #[test]
     fn flags_off_give_empty_lists() {
         let off = MapOptions {
             extract_tables: false,
@@ -317,7 +369,10 @@ mod tests {
         let table = &blocks[5];
         assert_eq!(table["rows"], json!([["Results", "Results"], ["a", "b"]]));
         assert_eq!(table["caption"], "Table 1: Results.");
-        assert_eq!(table["text"], table_markdown(&fixture()["tables"][0]));
+        assert_eq!(
+            table["text"],
+            table_markdown(&fixture()["tables"][0]).unwrap()
+        );
 
         let pic = &blocks[6];
         assert_eq!(pic["image_available"], false);
@@ -346,5 +401,106 @@ mod tests {
             reading_document(&doc),
             Err(MapError::ReadingTooLarge(_))
         ));
+    }
+
+    fn doc_with_body(children: Value, extra: Value) -> Value {
+        let mut d = fixture();
+        d["body"]["children"] = children;
+        for (k, v) in extra.as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        d
+    }
+
+    fn schema_err(r: Result<impl std::fmt::Debug, MapError>) -> String {
+        match r {
+            Err(MapError::Schema(m)) => m,
+            other => panic!("expected Schema error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangling_ref_is_a_schema_error() {
+        let doc = doc_with_body(json!([{"$ref": "#/texts/99"}]), json!({}));
+        assert!(schema_err(reading_document(&doc)).contains("#/texts/99"));
+        let mut doc = fixture();
+        doc["tables"][0]["captions"] = json!([{"$ref": "#/texts/77"}]);
+        assert!(schema_err(map_document(&doc, &opts())).contains("#/texts/77"));
+    }
+
+    #[test]
+    fn missing_self_ref_is_a_schema_error() {
+        let mut doc = fixture();
+        doc["texts"][2].as_object_mut().unwrap().remove("self_ref");
+        schema_err(reading_document(&doc));
+        let mut doc = fixture();
+        doc["texts"][2].as_object_mut().unwrap().remove("label");
+        assert!(schema_err(reading_document(&doc)).contains("label"));
+    }
+
+    #[test]
+    fn cell_outside_declared_size_is_a_schema_error() {
+        let mut doc = fixture();
+        doc["tables"][0]["data"]["table_cells"][1]["end_row_offset_idx"] = json!(3);
+        schema_err(map_document(&doc, &opts()));
+        let mut doc = fixture();
+        doc["tables"][0]["data"]["table_cells"][1]["end_col_offset_idx"] = json!(0);
+        schema_err(map_document(&doc, &opts()));
+        let mut doc = fixture();
+        doc["tables"][0]["data"]["table_cells"][1]["start_row_offset_idx"] = json!(u64::MAX);
+        schema_err(map_document(&doc, &opts()));
+    }
+
+    #[test]
+    fn huge_declared_table_is_refused_before_allocating() {
+        let mut doc = fixture();
+        doc["tables"][0]["data"]["num_rows"] = json!(1_000_000_000_000u64);
+        doc["tables"][0]["data"]["num_cols"] = json!(1_000_000_000_000u64);
+        schema_err(map_document(&doc, &opts()));
+        doc["tables"][0]["data"]["num_cols"] = json!(2);
+        schema_err(map_document(&doc, &opts()));
+    }
+
+    #[test]
+    fn span_fill_past_byte_cap_is_refused() {
+        let mut doc = fixture();
+        doc["tables"][0]["data"]["table_cells"][0]["text"] = json!("x".repeat(100));
+        // The header spans two columns: 200 bytes written against a 150 cap.
+        schema_err(table_grid_capped(&doc["tables"][0], 150));
+        assert!(table_grid_capped(&doc["tables"][0], 1000).is_ok());
+    }
+
+    #[test]
+    fn ref_cycle_is_a_schema_error() {
+        let mut doc = fixture();
+        doc["groups"][0]["children"] = json!([{"$ref": "#/groups/0"}]);
+        assert!(schema_err(reading_document(&doc)).contains("cycle"));
+    }
+
+    #[test]
+    fn nesting_past_max_depth_is_a_schema_error() {
+        let n = MAX_TREE_DEPTH + 5;
+        let groups: Vec<Value> = (0..n)
+            .map(|i| {
+                let children = if i + 1 < n {
+                    json!([{"$ref": format!("#/groups/{}", i + 1)}])
+                } else {
+                    json!([])
+                };
+                json!({"self_ref": format!("#/groups/{i}"), "children": children, "label": "list"})
+            })
+            .collect();
+        let doc = doc_with_body(json!([{"$ref": "#/groups/0"}]), json!({"groups": groups}));
+        assert!(schema_err(reading_document(&doc)).contains("deeper"));
+    }
+
+    #[test]
+    fn node_referenced_twice_is_emitted_twice() {
+        let doc = doc_with_body(
+            json!([{"$ref": "#/texts/2"}, {"$ref": "#/texts/2"}]),
+            json!({}),
+        );
+        let v: Value = serde_json::from_str(&reading_document(&doc).unwrap()).unwrap();
+        assert_eq!(v["blocks"].as_array().unwrap().len(), 2);
     }
 }

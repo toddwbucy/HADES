@@ -3,9 +3,8 @@
 //! invented page or image content.
 
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
-use crate::mapping::{MapError, caption_text, resolve, table_grid, table_markdown};
+use crate::mapping::{MAX_TREE_DEPTH, MapError, caption_text, resolve, table_grid, table_markdown};
 
 pub use crate::mapping::MAX_READING_BYTES;
 
@@ -18,7 +17,9 @@ struct Walk<'a> {
     doc: &'a Value,
     blocks: Vec<Value>,
     warnings: Vec<&'static str>,
-    seen: HashSet<String>,
+    /// Refs from the root to the node being visited. A node met again on
+    /// its own path is a cycle; one referenced from two places is not.
+    path: Vec<String>,
 }
 
 impl Walk<'_> {
@@ -28,34 +29,43 @@ impl Walk<'_> {
         }
     }
 
-    fn visit_children(&mut self, node: &Value, level: u32) {
+    fn visit_children(&mut self, node: &Value, level: usize) -> Result<(), MapError> {
         let Some(children) = node.get("children").and_then(Value::as_array) else {
-            return;
+            return Ok(());
         };
-        for child in children {
-            let Some(item) = resolve(self.doc, child) else {
-                continue;
-            };
-            let Some(self_ref) = item.get("self_ref").and_then(Value::as_str) else {
-                continue;
-            };
-            // A malformed document could cycle; each node is emitted once.
-            if !self.seen.insert(self_ref.to_string()) {
-                continue;
-            }
-            let is_group = self_ref.starts_with("#/groups/");
-            if is_group {
-                self.visit_children(item, level + 1);
-                continue;
-            }
-            self.emit(item, self_ref, level);
-            // Pictures' children are walked, as `traverse_pictures` does.
-            self.visit_children(item, level + 1);
+        if level > MAX_TREE_DEPTH {
+            return Err(MapError::Schema(format!(
+                "document nests deeper than {MAX_TREE_DEPTH} levels"
+            )));
         }
+        for child in children {
+            let item = resolve(self.doc, child)?;
+            let self_ref = item
+                .get("self_ref")
+                .and_then(Value::as_str)
+                .ok_or_else(|| MapError::Schema(format!("node {child} has no self_ref")))?
+                .to_string();
+            if self.path.contains(&self_ref) {
+                return Err(MapError::Schema(format!("reference cycle at {self_ref}")));
+            }
+            self.path.push(self_ref.clone());
+            if self_ref.starts_with("#/groups/") {
+                self.visit_children(item, level + 1)?;
+            } else {
+                self.emit(item, &self_ref, level)?;
+                // Pictures' children are walked, as `traverse_pictures` does.
+                self.visit_children(item, level + 1)?;
+            }
+            self.path.pop();
+        }
+        Ok(())
     }
 
-    fn emit(&mut self, item: &Value, self_ref: &str, level: u32) {
-        let kind = item.get("label").and_then(Value::as_str).unwrap_or("group");
+    fn emit(&mut self, item: &Value, self_ref: &str, level: usize) -> Result<(), MapError> {
+        let kind = item
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MapError::Schema(format!("node {self_ref} has no label")))?;
         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
         let mut locations = Vec::new();
         if let Some(prov) = item.get("prov").and_then(Value::as_array) {
@@ -70,12 +80,12 @@ impl Walk<'_> {
             "id": self_ref, "kind": kind, "level": level, "text": text, "locations": locations,
         });
         if self_ref.starts_with("#/tables/") {
-            block["caption"] = json!(caption_text(self.doc, item));
-            block["text"] = json!(table_markdown(item));
-            block["rows"] = json!(table_grid(item));
+            block["caption"] = json!(caption_text(self.doc, item)?);
+            block["text"] = json!(table_markdown(item)?);
+            block["rows"] = json!(table_grid(item)?);
         }
         if self_ref.starts_with("#/pictures/") {
-            let caption = caption_text(self.doc, item);
+            let caption = caption_text(self.doc, item)?;
             block["text"] = json!(caption);
             block["caption"] = json!(caption);
             // Images are not rendered; keep the caption rather than a false reconstruction.
@@ -86,6 +96,7 @@ impl Walk<'_> {
             self.warn(W_EQUATION);
         }
         self.blocks.push(block);
+        Ok(())
     }
 }
 
@@ -98,9 +109,9 @@ pub fn reading_document(doc: &Value) -> Result<String, MapError> {
         doc,
         blocks: Vec::new(),
         warnings: vec![W_DERIVED],
-        seen: HashSet::new(),
+        path: vec!["#/body".to_string()],
     };
-    walk.visit_children(body, 1);
+    walk.visit_children(body, 1)?;
     let page_count = crate::mapping::page_count(doc);
     let out = serde_json::to_string(&json!({
         "format": "docling-blocks-v1",
