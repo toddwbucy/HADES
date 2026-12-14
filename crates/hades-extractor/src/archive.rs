@@ -174,12 +174,16 @@ fn pax_size(payload: &[u8]) -> Option<u64> {
 /// before `tar::Archive` so a forged 1 GiB extended header fails here instead of
 /// inside the crate's payload read.
 ///
-/// The stride mirrors the tar crate exactly, because any disagreement hides
-/// headers from these limits: a PAX `size=` record overrides the ustar size of
-/// the next member, GNU sparse (`S`) headers carry extension blocks outside
-/// `size` (refused outright), and a header without ustar/GNU magic is read by
-/// the crate as a pre-ustar header (refused). Anything truncated or out of range
-/// fails closed. Returns the offset of every header seen so the entry loop can
+/// The stride mirrors tar 0.4.47 exactly, because any disagreement hides
+/// headers from these limits. Mirrored: a PAX `size=` record from an `x` header
+/// overrides the ustar size of the next header the crate treats as a member,
+/// and only `x`, `g`, `L` and `K` are exempt from that override (they keep
+/// their own size). Refused outright, since arXiv sources never need them and
+/// the crate handles them in ways we do not model: GNU sparse (`S`, extension
+/// blocks outside `size`), Solaris `X` (the crate treats it as an ordinary
+/// member, so it consumes a pending PAX size), and any header without
+/// ustar/GNU magic (read as pre-ustar, ignoring extensions). Anything
+/// truncated or out of range fails closed. Returns the offset of every header seen so the entry loop can
 /// verify the crate never yields a header the scan did not.
 fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<HashSet<u64>, ArchiveError> {
     let malformed = |m: &str| ArchiveError::Malformed(m.into());
@@ -215,6 +219,7 @@ fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<HashSet<u64>, ArchiveEr
         // x PAX, g global PAX, X Solaris PAX, L GNU long name, K GNU long link.
         let is_extension = matches!(flag, b'x' | b'g' | b'X' | b'L' | b'K');
         if is_extension {
+            // Size limits apply to X as well, so a forged one reports the limit.
             if header_size > limits.header_bytes {
                 return Err(ArchiveError::HeaderLimit);
             }
@@ -223,8 +228,11 @@ fn prescan(buf: &[u8], limits: &ArchiveLimits) -> Result<HashSet<u64>, ArchiveEr
                 return Err(ArchiveError::MetadataLimit);
             }
         }
-        // Extension headers are never overridden; a member takes any pending
-        // PAX size, exactly as the crate does.
+        if flag == b'X' {
+            return Err(malformed("Solaris X extended headers are not supported"));
+        }
+        // Exactly x, g, L and K keep their own size; every other header takes
+        // (and clears) a pending PAX size, as in the crate.
         let stride_size = if is_extension {
             header_size
         } else {
@@ -731,6 +739,26 @@ mod tests {
         assert!(unpack_latex(&path, &limits).is_err());
         assert!(unpack_latex(&path, &ArchiveLimits::default()).is_err());
         assert!(probe(&path, &limits).is_err());
+    }
+
+    #[test]
+    fn solaris_x_header_is_refused() {
+        // x(size=512), X, m.tex, a K header of 4 MiB + 512 the crate would read
+        // but a prescan that exempts X would never see, then a 4 MiB member.
+        let tmp = tempfile::tempdir().unwrap();
+        let n = 4 * MIB as usize;
+        let mut raw = Vec::new();
+        append(&mut raw, "pax", b'x', b"12 size=512\n");
+        raw.extend_from_slice(&header("solaris", b'X', 0));
+        raw.extend_from_slice(&header("m.tex", b'0', 0));
+        raw.extend_from_slice(&header("././@LongLink", b'K', (BLOCK + n) as u64));
+        raw.extend_from_slice(&header("b.bin", b'0', n as u64));
+        raw.extend(std::iter::repeat_n(b'a', n));
+        append(&mut raw, "main.tex", b'0', b"\\documentclass{article}");
+        raw.extend_from_slice(&[0u8; 2 * BLOCK]);
+        let path = write_gz(tmp.path(), "x.tar.gz", &raw);
+        assert!(unpack_latex(&path, &ArchiveLimits::default()).is_err());
+        assert!(probe(&path, &ArchiveLimits::default()).is_err());
     }
 
     #[test]
