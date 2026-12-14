@@ -1,0 +1,328 @@
+//! Scanned-PDF detection from page structure alone.
+//!
+//! A scan is a page-sized raster under invisible OCR text. Docling's `auto`
+//! OCR mode skips such a page because it already carries a text layer, so the
+//! service forces full-page OCR when this module calls the PDF scanned. The
+//! detector reads content streams and never renders a page.
+
+use std::path::Path;
+
+use lopdf::content::Content;
+use lopdf::{Dictionary, Document, Object, ObjectId};
+
+/// Fraction of the MediaBox one image must cover for the page to count.
+const COVERAGE: f64 = 0.9;
+/// Form XObjects are followed this many levels deep (one, per the design).
+const MAX_FORM_DEPTH: usize = 1;
+/// Bound on `Parent` hops when resolving inherited page attributes.
+const MAX_PARENT_HOPS: usize = 32;
+
+/// How many pages a PDF has and how many of them look scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanVerdict {
+    pub pages: usize,
+    pub scanned_pages: usize,
+}
+
+impl ScanVerdict {
+    /// A PDF is scanned when more than half of its pages are.
+    pub fn scanned(&self) -> bool {
+        self.scanned_pages * 2 > self.pages
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum ScanError {
+    #[error("cannot parse PDF: {0}")]
+    Parse(String),
+    #[error("PDF is encrypted")]
+    Encrypted,
+}
+
+/// Classify every page of the PDF at `path`.
+pub fn detect(path: &Path) -> Result<ScanVerdict, ScanError> {
+    let doc = Document::load(path).map_err(|e| ScanError::Parse(e.to_string()))?;
+    if doc.is_encrypted() {
+        return Err(ScanError::Encrypted);
+    }
+    let pages = doc.get_pages();
+    let scanned_pages = pages
+        .values()
+        .filter(|id| page_is_scanned(&doc, **id))
+        .count();
+    Ok(ScanVerdict {
+        pages: pages.len(),
+        scanned_pages,
+    })
+}
+
+type Matrix = [f64; 6];
+const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// `m` applied first, then `then` (PDF row-vector convention).
+fn mul(m: &Matrix, then: &Matrix) -> Matrix {
+    [
+        m[0] * then[0] + m[1] * then[2],
+        m[0] * then[1] + m[1] * then[3],
+        m[2] * then[0] + m[3] * then[2],
+        m[2] * then[1] + m[3] * then[3],
+        m[4] * then[0] + m[5] * then[2] + then[4],
+        m[4] * then[1] + m[5] * then[3] + then[5],
+    ]
+}
+
+fn apply(m: &Matrix, x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// Area of the unit square under `ctm`, clipped to `[0,w] x [0,h]`
+/// (the MediaBox, normalised to the origin).
+fn clipped_unit_square_area(ctm: &Matrix, w: f64, h: f64) -> f64 {
+    let mut poly = vec![
+        apply(ctm, 0.0, 0.0),
+        apply(ctm, 1.0, 0.0),
+        apply(ctm, 1.0, 1.0),
+        apply(ctm, 0.0, 1.0),
+    ];
+    // Sutherland-Hodgman against each MediaBox edge; `inside` and the
+    // intersection coordinate are per axis.
+    for (axis, bound, keep_above) in [(0, 0.0, true), (0, w, false), (1, 0.0, true), (1, h, false)]
+    {
+        let pick = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
+        let inside = |p: (f64, f64)| {
+            if keep_above {
+                pick(p) >= bound
+            } else {
+                pick(p) <= bound
+            }
+        };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for i in 0..poly.len() {
+            let (cur, prev) = (poly[i], poly[(i + poly.len() - 1) % poly.len()]);
+            if inside(cur) != inside(prev) {
+                let t = (bound - pick(prev)) / (pick(cur) - pick(prev));
+                out.push((prev.0 + t * (cur.0 - prev.0), prev.1 + t * (cur.1 - prev.1)));
+            }
+            if inside(cur) {
+                out.push(cur);
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            return 0.0;
+        }
+    }
+    let twice: f64 = (0..poly.len())
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    twice.abs() / 2.0
+}
+
+/// Inherited page attribute (`MediaBox`, `Resources`), nearest ancestor wins.
+fn inherited<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    let mut id = page_id;
+    for _ in 0..MAX_PARENT_HOPS {
+        let dict = doc.get_dictionary(id).ok()?;
+        if let Ok(v) = dict.get(key) {
+            return doc.dereference(v).ok().map(|(_, o)| o);
+        }
+        id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
+    }
+    None
+}
+
+/// MediaBox as (lower-left corner, width and height).
+fn media_box(doc: &Document, page_id: ObjectId) -> Option<((f64, f64), (f64, f64))> {
+    let arr = inherited(doc, page_id, b"MediaBox")?.as_array().ok()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let mut v = [0.0f64; 4];
+    for (slot, o) in v.iter_mut().zip(arr) {
+        let (_, o) = doc.dereference(o).ok()?;
+        *slot = f64::from(o.as_float().ok()?);
+    }
+    let (w, h) = ((v[2] - v[0]).abs(), (v[3] - v[1]).abs());
+    (w > 0.0 && h > 0.0).then_some(((v[0].min(v[2]), v[1].min(v[3])), (w, h)))
+}
+
+#[derive(Default)]
+struct PageFacts {
+    /// Largest fraction of the MediaBox any single image covers.
+    max_coverage: f64,
+    /// Some text-showing operator ran under a render mode other than 3.
+    visible_text: bool,
+}
+
+struct Walk<'a> {
+    doc: &'a Document,
+    /// MediaBox size and lower-left corner.
+    size: (f64, f64),
+    origin: (f64, f64),
+}
+
+fn page_is_scanned(doc: &Document, page_id: ObjectId) -> bool {
+    let Some((origin, size)) = media_box(doc, page_id) else {
+        return false;
+    };
+    let walk = Walk { doc, size, origin };
+    let mut facts = PageFacts::default();
+    let resources = inherited(doc, page_id, b"Resources").and_then(|o| o.as_dict().ok());
+    let content = doc.get_page_content(page_id);
+    walk.run(&content, resources, IDENTITY, 0, 0, &mut facts);
+    facts.max_coverage >= COVERAGE && !facts.visible_text
+}
+
+impl Walk<'_> {
+    /// Interpret one content stream, accumulating image coverage and whether
+    /// any text is visible. `render_mode` is inherited by a form from its
+    /// caller, as graphics state is.
+    fn run(
+        &self,
+        bytes: &[u8],
+        resources: Option<&Dictionary>,
+        base_ctm: Matrix,
+        render_mode: i64,
+        depth: usize,
+        facts: &mut PageFacts,
+    ) {
+        // An undecodable stream yields no evidence either way.
+        let Ok(content) = Content::decode(bytes) else {
+            return;
+        };
+        // (ctm, render mode) pairs saved by `q`.
+        let mut stack: Vec<(Matrix, i64)> = Vec::new();
+        let (mut ctm, mut mode) = (base_ctm, render_mode);
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "q" => stack.push((ctm, mode)),
+                "Q" => {
+                    if let Some((c, m)) = stack.pop() {
+                        (ctm, mode) = (c, m);
+                    }
+                }
+                "cm" => {
+                    if let Some(m) = numbers::<6>(&op.operands) {
+                        ctm = mul(&m, &ctm);
+                    }
+                }
+                "Tr" => {
+                    if let Some(Ok(m)) = op.operands.first().map(|o| o.as_i64()) {
+                        mode = m;
+                    }
+                }
+                "Tj" | "TJ" | "'" | "\"" => {
+                    if mode != 3 {
+                        facts.visible_text = true;
+                    }
+                }
+                "Do" => {
+                    let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
+                        continue;
+                    };
+                    self.paint(name, resources, &ctm, mode, depth, facts);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn paint(
+        &self,
+        name: &[u8],
+        resources: Option<&Dictionary>,
+        ctm: &Matrix,
+        mode: i64,
+        depth: usize,
+        facts: &mut PageFacts,
+    ) {
+        let doc = self.doc;
+        let Some(xobject) = resources
+            .and_then(|r| r.get(b"XObject").ok())
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_dict().ok())
+            .and_then(|d| d.get(name).ok())
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_stream().ok())
+        else {
+            return;
+        };
+        match xobject.dict.get(b"Subtype").and_then(Object::as_name) {
+            Ok(b"Image") => {
+                // Shift so the MediaBox lower-left corner is the origin.
+                let shifted = mul(ctm, &[1.0, 0.0, 0.0, 1.0, -self.origin.0, -self.origin.1]);
+                let area = clipped_unit_square_area(&shifted, self.size.0, self.size.1);
+                let coverage = area / (self.size.0 * self.size.1);
+                facts.max_coverage = facts.max_coverage.max(coverage);
+            }
+            Ok(b"Form") if depth < MAX_FORM_DEPTH => {
+                let matrix = xobject
+                    .dict
+                    .get(b"Matrix")
+                    .ok()
+                    .and_then(|o| doc.dereference(o).ok())
+                    .and_then(|(_, o)| o.as_array().ok())
+                    .and_then(|a| numbers::<6>(a))
+                    .unwrap_or(IDENTITY);
+                // A form without its own /Resources uses the caller's.
+                let own = xobject
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|o| doc.dereference(o).ok())
+                    .and_then(|(_, o)| o.as_dict().ok());
+                let Ok(bytes) = xobject.decompressed_content() else {
+                    return;
+                };
+                self.run(
+                    &bytes,
+                    own.or(resources),
+                    mul(&matrix, ctm),
+                    mode,
+                    depth + 1,
+                    facts,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn numbers<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
+    if operands.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (slot, o) in out.iter_mut().zip(operands) {
+        *slot = f64::from(o.as_float().ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_square_clipped_to_page() {
+        let full = [612.0, 0.0, 0.0, 792.0, 0.0, 0.0];
+        let a = clipped_unit_square_area(&full, 612.0, 792.0);
+        assert!((a - 612.0 * 792.0).abs() < 1e-6);
+        let half = [612.0, 0.0, 0.0, 396.0, 0.0, 0.0];
+        let a = clipped_unit_square_area(&half, 612.0, 792.0);
+        assert!((a - 612.0 * 396.0).abs() < 1e-6);
+        let off = [10.0, 0.0, 0.0, 10.0, 1000.0, 1000.0];
+        assert_eq!(clipped_unit_square_area(&off, 612.0, 792.0), 0.0);
+    }
+
+    #[test]
+    fn cm_applies_to_the_existing_ctm() {
+        let scale = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let shift = [1.0, 0.0, 0.0, 1.0, 5.0, 0.0];
+        // Shift then scale: the shift is scaled too.
+        assert_eq!(mul(&shift, &scale)[4], 10.0);
+    }
+}
