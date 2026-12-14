@@ -1,0 +1,33 @@
+[package]
+name = "hades-extractor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Rust gRPC extraction service linking docling.rs"
+
+[lib]
+name = "hades_extractor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hades-extractor"
+path = "src/main.rs"
+
+[dependencies]
+hades-proto.workspace = true
+docling.workspace = true
+lopdf.workspace = true
+tar.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
+tonic.workspace = true
+prost.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
