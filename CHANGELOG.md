@@ -19,6 +19,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Add the design for `hades-extractor`, a Rust gRPC extraction service that links
+  docling.rs and replaces the Python Docling service behind the same socket and
+  contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files
+  it was measured with (`scripts/install/docling-models.sha256`).
 - Add `scripts/install/thinkpad-managed-workspace.sh` (#225), which turns the laptop's
   managed workspace runbook into an installation script both operators can re-run:
   `check` (read-only state), then `install-main`, `register`, `configure`,
