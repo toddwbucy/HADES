@@ -8,6 +8,7 @@ Updated for audit [#20](https://github.com/toddwbucy/HADES/issues/20).
 |---|---|---|
 | Rust build/test/lint | Workspace library and binary tests, rustfmt, all-target Clippy | Pinned Rust toolchain, protoc |
 | Service-free contracts | `proto_types`, `pipeline`, `config_integration`, embedding contract/client, extraction client, training client | Private mock sockets; no installed ML services |
+| Extractor contracts | `hades-extractor` `contract`, `scanned`, `socket`, `binary`; `formats` skips without models | Private sockets and temp dirs, empty model files; real-model cases need `HADES_TEST_DOCLING_MODELS` |
 | Python CPU contracts | Training topology, metrics, checkpoint/schema/RPC validation, models, subset export, adapter scope | Python 3.12.14 and hashed CPU dependency lock; generated protobufs |
 | Isolated database contracts | CRUD/index/query/transport/cache, graph loader/contract, cursor cancellation, codebase invariants, file identity, full CLI lifecycle | Disposable ArangoDB with vector indexes enabled |
 | Profile selection | Persistent enablement, switching, simulated reboot, failure/rollback | Mock systemctl/curl only |
