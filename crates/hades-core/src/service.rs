@@ -461,7 +461,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::InsertFailed { .. } => "INSERT_FAILED",
         HandlerError::MaterializationFailed { .. } => "MATERIALIZATION_FAILED",
         HandlerError::SearchOverloaded => "SEARCH_OVERLOADED",
-        HandlerError::ServiceError(_) | HandlerError::ServiceCaused { .. } => "SERVICE_ERROR",
+        HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
     }
 }
@@ -1623,12 +1623,36 @@ mod compliance_outcome_tests {
         .await;
     }
 
+    /// A fallback-on config whose two configured sockets exist but refuse
+    /// every connection: each is bound and its listener dropped, so the file
+    /// stays. Resolution takes an existing configured socket before the
+    /// direct one, so no request can reach an arangod running on the test
+    /// machine at /run/arangodb3/arangodb.sock. Asserted, not assumed.
+    fn fallback_on_refusing(dir: &Path) -> (HadesConfig, PathBuf, PathBuf) {
+        let (mut config, ro, rw) = pinned_config(dir);
+        config.database.sockets.fallback = true;
+        for path in [&ro, &rw] {
+            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            assert!(path.exists());
+        }
+        let mut system = config.clone();
+        system.database.name = Some("_system".into());
+        for (cfg, read_only, path) in [
+            (&config, true, &ro),
+            (&config, false, &rw),
+            (&system, false, &rw),
+        ] {
+            let client = crate::db::ArangoClient::from_config(cfg, read_only).unwrap();
+            assert_eq!(client.socket_path(), Some(path.as_path()));
+        }
+        (config, ro, rw)
+    }
+
     /// Fallback on keeps today's codes: the named errors are never produced.
     #[tokio::test]
     async fn fallback_on_keeps_existing_code() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut config, _ro, _rw) = pinned_config(dir.path());
-        config.database.sockets.fallback = true;
+        let (config, _ro, _rw) = fallback_on_refusing(dir.path());
         let resp = code_for(
             &config,
             json!({"command":"db.insert","params":{"collection":"c","data":{"a":1}}}),
@@ -1637,17 +1661,26 @@ mod compliance_outcome_tests {
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
     }
 
-    /// Ruling S9, request path: with fallback on, create_database keeps
-    /// SERVICE_ERROR and the old "failed to create database" text.
+    /// Ruling S19, request path: with fallback on, create_database answers
+    /// exactly what main answered, `HandlerError::ServiceError` rendered as
+    /// `service error: failed to create database '<name>': <e>`, with nothing
+    /// appended from a source chain.
     #[tokio::test]
     async fn fallback_on_create_database_request_failure_keeps_service_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = HadesConfig::with_database("s12b_codes");
-        config.database.sockets.readonly = None;
-        config.database.sockets.readwrite =
-            Some(dir.path().join("none.sock").display().to_string());
-        config.database.host = "127.0.0.1".into();
-        config.database.port = 1;
+        let (config, _ro, _rw) = fallback_on_refusing(dir.path());
+        let mut system = config.clone();
+        system.database.name = Some("_system".into());
+        let inner = crate::db::ArangoClient::from_config(&system, false)
+            .unwrap()
+            .post("database", &json!({ "name": "s12b_check_x" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(inner, crate::db::ArangoError::Transport(_)),
+            "{inner:?}"
+        );
+
         let resp = code_for(
             &config,
             json!({"command":"db.create_database","params":{"name":"s12b_check_x"}}),
@@ -1658,20 +1691,21 @@ mod compliance_outcome_tests {
             Some("SERVICE_ERROR"),
             "{resp:?}"
         );
-        let msg = resp.error.unwrap_or_default();
-        assert!(
-            msg.starts_with("failed to create database 's12b_check_x': "),
-            "{msg}"
+        assert_eq!(
+            resp.error.as_deref(),
+            Some(
+                format!("service error: failed to create database 's12b_check_x': {inner}")
+                    .as_str()
+            )
         );
-        assert!(msg.len() > "failed to create database 's12b_check_x': ".len());
     }
 
     /// Connect path. `from_config` cannot fail here with fallback on: the
     /// handler sets the database to `_system`, so the only fallible steps
     /// (database name, URL) succeed, and the sockets are not probed. It can
     /// fail pinned, with `ArangoError::Config` (a missing socket setting),
-    /// which is not a proxy code, so the answer is SERVICE_ERROR with the
-    /// old "ArangoDB connect failed: {e}" text.
+    /// which is not a proxy code, so the answer is main's ServiceError text,
+    /// `service error: ArangoDB connect failed: <e>` (ruling S19).
     #[tokio::test]
     async fn create_database_connect_failure_is_service_error_with_old_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -1705,7 +1739,53 @@ mod compliance_outcome_tests {
         );
         assert_eq!(
             resp.error.as_deref(),
-            Some(format!("ArangoDB connect failed: {inner}").as_str())
+            Some(format!("service error: ArangoDB connect failed: {inner}").as_str())
+        );
+    }
+
+    /// Ruling S19, pinned: the two proxy errors still win over SERVICE_ERROR
+    /// for create_database, and the message names the proxy failure.
+    #[tokio::test]
+    async fn create_database_pinned_proxy_codes_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _ro, rw) = pinned_config(dir.path());
+        let mut system = config.clone();
+        system.database.name = Some("_system".into());
+        let client = crate::db::ArangoClient::from_config(&system, false).unwrap();
+        let command = json!({"command":"db.create_database","params":{"name":"s12b_check_x"}});
+
+        let inner = client
+            .post("database", &json!({ "name": "s12b_check_x" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(inner, crate::db::ArangoError::EndpointUnavailable { .. }),
+            "{inner:?}"
+        );
+        let missing = code_for(&config, command.clone()).await;
+        assert_eq!(
+            missing.error_code.as_deref(),
+            Some("DATABASE_UNAVAILABLE"),
+            "{missing:?}"
+        );
+        assert_eq!(
+            missing.error.as_deref(),
+            Some(format!("failed to create database 's12b_check_x': {inner}").as_str())
+        );
+
+        let server = serve_refusals(&rw);
+        let refused = code_for(&config, command).await;
+        server.abort();
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("PROXY_REFUSED"),
+            "{refused:?}"
+        );
+        let text = refused.error.unwrap_or_default();
+        assert!(
+            text.starts_with("failed to create database 's12b_check_x': ")
+                && !text.starts_with("service error: "),
+            "{text}"
         );
     }
 

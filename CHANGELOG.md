@@ -33,8 +33,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 - `DATABASE_UNAVAILABLE` and `PROXY_REFUSED` error codes for a pinned client,
   found by walking the error's source chain (`service::arango_code_in_chain`)
-  before the existing arms. `db.create_database` now keeps its `ArangoError`
-  as a source instead of returning `SERVICE_ERROR`. The CLI prints
+  before the existing arms. `db.create_database` answers those two codes for
+  a pinned proxy failure; every other failure keeps `SERVICE_ERROR` and the
+  exact `service error: ...` text it had before. The CLI prints
   `error_code: <CODE>` ahead of the error, and the JSON/JSONL error envelope
   carries `error_code`. Ingest job records store `error_code` read from the
   child's stderr tail, so `ingest.status` reports it (s12b).

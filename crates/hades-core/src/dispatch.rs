@@ -134,18 +134,6 @@ pub enum HandlerError {
     #[error("service error: {0}")]
     ServiceError(String),
 
-    /// A [`Self::ServiceError`] that keeps the database error under it as a
-    /// source, so `service::arango_code_in_chain` can still find a proxy code
-    /// while every other case answers `SERVICE_ERROR` exactly as before
-    /// (ruling S9: with fallback on, no code changes). `message` is the full
-    /// text the string variant used to carry.
-    #[error("{message}")]
-    ServiceCaused {
-        message: String,
-        #[source]
-        source: ArangoError,
-    },
-
     /// The operation would destroy existing state it was not told to replace.
     #[error("{0}")]
     Conflict(String),
@@ -1663,22 +1651,35 @@ mod handlers {
 
         let mut system_config = config.clone();
         system_config.database.name = Some("_system".to_string());
-        let client = crate::db::ArangoClient::from_config(&system_config, false).map_err(|e| {
-            HandlerError::ServiceCaused {
-                message: format!("ArangoDB connect failed: {e}"),
-                source: e,
-            }
-        })?;
+        let client = crate::db::ArangoClient::from_config(&system_config, false)
+            .map_err(|e| create_database_error("ArangoDB connect failed".into(), e))?;
 
         let resp = client
             .post("database", &json!({ "name": name }))
             .await
-            .map_err(|e| HandlerError::ServiceCaused {
-                message: format!("failed to create database '{name}': {e}"),
-                source: e,
-            })?;
+            .map_err(|e| create_database_error(format!("failed to create database '{name}'"), e))?;
 
         Ok(json!({ "created": true, "name": name, "response": resp }))
+    }
+
+    /// The error `db_create_database` answers for a database failure.
+    ///
+    /// Every `ArangoError` but the two proxy ones becomes the
+    /// `ServiceError(format!("{context}: {e}"))` main has always returned, so
+    /// the code (`SERVICE_ERROR`) and the text (`service error: ...`, with no
+    /// source chain appended) are unchanged byte for byte (ruling S19, after
+    /// S9). Only a pinned client produces `EndpointUnavailable` or
+    /// `ProxyRefused`; those keep the error as a source so
+    /// `service::arango_code_in_chain` answers `DATABASE_UNAVAILABLE` or
+    /// `PROXY_REFUSED` (spec 2.4).
+    fn create_database_error(context: String, e: crate::db::ArangoError) -> HandlerError {
+        match e {
+            crate::db::ArangoError::EndpointUnavailable { .. }
+            | crate::db::ArangoError::ProxyRefused { .. } => {
+                HandlerError::Query { context, source: e }
+            }
+            other => HandlerError::ServiceError(format!("{context}: {other}")),
+        }
     }
 
     /// Start an ingest as a detached job and return its id.

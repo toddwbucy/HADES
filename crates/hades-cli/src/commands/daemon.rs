@@ -494,7 +494,23 @@ mod route_check_tests {
 
     #[tokio::test]
     async fn startup_check_skipped_with_fallback_on() {
-        let pool = ArangoPool::from_config(&HadesConfig::with_database("route_db")).unwrap();
+        // Both configured sockets exist but refuse connections (bound, then
+        // the listener dropped), so fallback-on resolution takes them before
+        // the direct socket: if the check ever ran with fallback on, it would
+        // health-check these dead files, never an arangod on this machine.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("route_db");
+        assert!(config.database.sockets.fallback);
+        let ro = dir.path().join("ro.sock");
+        let rw = dir.path().join("rw.sock");
+        for path in [&ro, &rw] {
+            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+        }
+        config.database.sockets.readonly = Some(ro.display().to_string());
+        config.database.sockets.readwrite = Some(rw.display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        assert_eq!(pool.reader().socket_path(), Some(ro.as_path()));
+        assert_eq!(pool.writer().socket_path(), Some(rw.as_path()));
         assert_eq!(warn_unhealthy_routes(&pool).await, 0);
     }
 }
