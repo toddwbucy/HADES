@@ -31,6 +31,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 # The HADES client is the contract this service serves, so the contract tests

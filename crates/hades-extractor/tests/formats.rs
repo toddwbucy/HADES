@@ -341,6 +341,43 @@ async fn audio_fails_closed() {
     assert!(s.message().contains("audio"), "{}", s.message());
 }
 
+/// The start of an MP4: an `ftyp` box naming the ISO base media brands, then
+/// an empty `mdat`. Enough for any reader to call it video.
+fn mp4() -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&24u32.to_be_bytes());
+    b.extend_from_slice(b"ftypisom");
+    b.extend_from_slice(&0x200u32.to_be_bytes());
+    b.extend_from_slice(b"isommp41");
+    b.extend_from_slice(&8u32.to_be_bytes());
+    b.extend_from_slice(b"mdat");
+    b
+}
+
+#[tokio::test]
+async fn video_fails_closed() {
+    let Some(models) = models() else { return };
+    let h = harness(&models).await;
+    let path = h.work.path().join("source.mp4");
+    std::fs::write(&path, mp4()).unwrap();
+
+    let err = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .expect_err("video is not compiled in and must not succeed");
+    let s = status(err);
+    eprintln!("format      mp4: refused: {}", s.message());
+    assert_eq!(s.code(), Code::Internal);
+    assert!(
+        s.message().contains("Docling extraction failed"),
+        "{}",
+        s.message()
+    );
+    // The refusal names the format, as the spec asks.
+    assert!(s.message().contains("video"), "{}", s.message());
+}
+
 #[tokio::test]
 async fn truncated_pdf_fails_closed() {
     let Some(models) = models() else { return };

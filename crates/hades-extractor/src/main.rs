@@ -3,9 +3,12 @@
 //! Ported from `serve()` in `services/extraction/server.py`: validate the
 //! configuration, bind the socket group-connectable, serve until SIGTERM or
 //! SIGINT, then stop admission, drain admitted work, unload the models and
-//! remove the socket.
+//! remove the socket. A second signal during the drain exits at once (143 for
+//! SIGTERM, 130 for SIGINT) after removing the socket.
 
-use std::io::IsTerminal;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsFd, AsRawFd};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,21 +18,64 @@ use hades_extractor::config::Config;
 use hades_extractor::docling_converter::DoclingConverter;
 use hades_extractor::service::{ExtractorService, grpc_server};
 use hades_extractor::socket::{bind_socket, remove_socket};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 /// A configuration error: distinct from a runtime failure (1) because
 /// restarting the service cannot fix it.
 const EXIT_CONFIG: u8 = 2;
 
-fn init_tracing() {
+/// Point fd 2 at `/dev/null` and return a duplicate of the original stderr,
+/// which the log writes to instead.
+///
+/// docling.rs (and ONNX Runtime) write warnings straight to stderr with
+/// `eprintln!`, outside tracing, and some quote the document: an xlsx sheet's
+/// name, an epub part, the encoding a file was guessed to be in. Under
+/// systemd stderr is the journal, which must not hold document content, and
+/// none of those call sites can be switched off. So the process's fd 2 goes
+/// to `/dev/null`, and only the service's own tracing output, through the
+/// duplicate, reaches the original stderr.
+///
+/// Returns the log file, if the duplicate could be made, and the error that
+/// left library output undiverted, if any.
+fn divert_stderr() -> (Option<File>, Option<io::Error>) {
+    // `try_clone_to_owned` is `F_DUPFD_CLOEXEC`: a duplicate no child inherits.
+    let log = match io::stderr().as_fd().try_clone_to_owned() {
+        Ok(fd) => File::from(fd),
+        Err(e) => return (None, Some(e)),
+    };
+    let diverted = OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .and_then(|null| {
+            // SAFETY: `dup2` only changes which open file descriptor 2 names;
+            // no Rust value owns fd 2 (std's `Stderr` refers to it by number),
+            // and `null` stays owned by its `File`, which closes its own fd.
+            if unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    (Some(log), diverted.err())
+}
+
+fn init_tracing(log: Option<File>) {
+    // Colour codes only on a terminal: under systemd stderr is the journal,
+    // where they arrive as literal escape sequences.
+    let (writer, ansi) = match log {
+        Some(file) => {
+            let ansi = file.is_terminal();
+            (BoxMakeWriter::new(Arc::new(file)), ansi)
+        }
+        None => (BoxMakeWriter::new(io::stderr), io::stderr().is_terminal()),
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        .with_writer(std::io::stderr)
-        // Colour codes only on a terminal: under systemd stderr is the
-        // journal, where they arrive as literal escape sequences.
-        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(writer)
+        .with_ansi(ansi)
         .init();
 }
 
@@ -55,8 +101,12 @@ fn install_panic_hook() {
 }
 
 fn main() -> ExitCode {
-    init_tracing();
+    let (log, undiverted) = divert_stderr();
+    init_tracing(log);
     install_panic_hook();
+    if let Some(e) = undiverted {
+        tracing::warn!("library stderr output is not diverted from the log: {e}");
+    }
 
     let config = match Config::from_lookup(|k| std::env::var(k).ok()) {
         Ok(config) => config,
@@ -79,6 +129,14 @@ fn main() -> ExitCode {
     // `#[tokio::main]`.
     unsafe { std::env::set_var("DOCLING_RS_MODELS_DIR", &config.models_dir) };
 
+    // Defense in depth for the socket, which `bind_socket` already creates
+    // unreachable and moves into place at 0770: nothing this process creates
+    // is world-accessible, with or without systemd's `UMask=0007`. Set here,
+    // before any thread exists, because the umask is process-wide.
+    //
+    // SAFETY: `umask` cannot fail and touches no memory.
+    unsafe { libc::umask(0o007) };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -98,22 +156,42 @@ fn main() -> ExitCode {
     }
 }
 
-/// Resolves with the name of the first shutdown signal.
-async fn shutdown_signal(
-    mut term: tokio::signal::unix::Signal,
-    mut int: tokio::signal::unix::Signal,
-) -> &'static str {
+/// A shutdown signal.
+#[derive(Debug, Clone, Copy)]
+enum Shutdown {
+    Term,
+    Int,
+}
+
+impl Shutdown {
+    fn name(self) -> &'static str {
+        match self {
+            Shutdown::Term => "SIGTERM",
+            Shutdown::Int => "SIGINT",
+        }
+    }
+
+    /// The shell's convention for a process ended by the signal: 128 + n.
+    fn exit_code(self) -> i32 {
+        128 + match self {
+            Shutdown::Term => libc::SIGTERM,
+            Shutdown::Int => libc::SIGINT,
+        }
+    }
+}
+
+async fn next_signal(term: &mut Signal, int: &mut Signal) -> Shutdown {
     tokio::select! {
-        _ = term.recv() => "SIGTERM",
-        _ = int.recv() => "SIGINT",
+        _ = term.recv() => Shutdown::Term,
+        _ = int.recv() => Shutdown::Int,
     }
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     // Handlers first, so a signal during startup is not the default
     // terminate that would leave the socket behind.
-    let term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
-    let int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+    let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+    let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
 
     let workers: Vec<DoclingConverter> = (0..config.workers)
         .map(|_| DoclingConverter::new(&config))
@@ -145,14 +223,45 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     });
 
     let idle = tokio::spawn(service.clone().idle_monitor());
-    let admission = service.clone();
+
+    // The handlers stay installed for the whole run, so the signals are
+    // watched by one task: the first closes admission and starts the drain,
+    // a second ends a drain that is taking too long.
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let service = service.clone();
+        let socket = socket_path.clone();
+        tokio::spawn(async move {
+            let first = next_signal(&mut term, &mut int).await;
+            tracing::info!(
+                signal = first.name(),
+                "shutdown signal received; refusing new requests"
+            );
+            service.stop_admission();
+            let _ = first_tx.send(());
+
+            let second = next_signal(&mut term, &mut int).await;
+            tracing::error!(
+                signal = second.name(),
+                in_flight = service.in_flight(),
+                "second shutdown signal during drain; exiting without waiting for admitted work"
+            );
+            if let Err(e) = remove_socket(&socket) {
+                tracing::warn!(socket = %socket.display(), "failed to remove socket: {e}");
+            }
+            // `_exit`, not `process::exit`: conversions may still be running
+            // inside ONNX Runtime on blocking threads, and running C++ static
+            // destructors under them can crash the exit itself. The log is
+            // written unbuffered, so nothing is lost.
+            //
+            // SAFETY: `_exit` ends the process at once and returns to nothing.
+            unsafe { libc::_exit(second.exit_code()) }
+        });
+    }
     let shutdown = async move {
-        let name = shutdown_signal(term, int).await;
-        tracing::info!(
-            signal = name,
-            "shutdown signal received; refusing new requests"
-        );
-        admission.stop_admission();
+        // An error means the signal task is gone; shut down rather than
+        // serve on without a way to stop.
+        let _ = first_rx.await;
     };
 
     tracing::info!("extraction service ready");

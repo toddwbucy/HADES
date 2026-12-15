@@ -1,0 +1,213 @@
+//! The `hades-extractor` binary as systemd runs it: a child process, signals,
+//! and what reaches its stderr (the journal).
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::pdf_fixture::{PageSpec, build_pdf};
+use hades_core::persephone::extraction::{ExtractOptions, ExtractionClient};
+use hades_extractor::config::REQUIRED_MODELS;
+
+/// The running binary, its stderr collected by a reader thread. Dropping it
+/// kills the child, so a failed assertion cannot leave it running.
+struct Service {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+    socket: PathBuf,
+}
+
+impl Service {
+    fn start(models: &Path, socket: &Path) -> Service {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hades-extractor"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HADES_EXTRACTOR_SOCKET", socket)
+            .env("DOCLING_RS_MODELS_DIR", models)
+            .env("HADES_EXTRACTOR_WORKERS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let pipe = child.stderr.take().unwrap();
+        let sink = stderr.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                let Ok(line) = line else { break };
+                let mut s = sink.lock().unwrap();
+                s.push_str(&line);
+                s.push('\n');
+            }
+        });
+        let service = Service {
+            child,
+            stderr,
+            socket: socket.to_path_buf(),
+        };
+        service.wait_for_log("extraction service ready");
+        service
+    }
+
+    fn log(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    fn wait_for_log(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.log().contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?}; stderr so far:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn signal(&self, sig: libc::c_int) {
+        // SAFETY: `kill` on the PID of our own child, which has not been
+        // reaped (`wait` has not returned), so the PID cannot be reused.
+        let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, sig) };
+        assert_eq!(rc, 0, "kill failed");
+    }
+
+    /// The exit code, or `None` if the child is still running at `within`.
+    fn exit_within(&mut self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status.code().expect("exited, not killed by a signal"));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Empty files where the models would be: enough for the startup check, and
+/// for conversions that never load a model (text, Office, HTML).
+fn fake_models() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for m in REQUIRED_MODELS {
+        let p = dir.path().join(m);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"").unwrap();
+    }
+    dir
+}
+
+/// Library `eprintln!` output (docling.rs, ONNX Runtime) can quote document
+/// content and must not reach the journal; the service's own tracing output
+/// must. A windows-1252 text file makes docling.rs print its encoding guess.
+// Multi-threaded: the waits below block the test's thread, and the client's
+// connection tasks must keep running meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn library_stderr_is_discarded_and_tracing_is_kept() {
+    let models = fake_models();
+    let work = tempfile::tempdir().unwrap();
+    let socket = work.path().join("run").join("extractor.sock");
+    let mut service = Service::start(models.path(), &socket);
+
+    let text = work.path().join("latin1.txt");
+    // "café" in windows-1252: not UTF-8, so docling.rs guesses the encoding
+    // and says so on stderr.
+    std::fs::write(&text, b"HADES format parity caf\xe9 sentence\n").unwrap();
+    let client = ExtractionClient::connect_unix_at(&socket).await.unwrap();
+    let r = client
+        .extract_file(&text, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.full_text.contains("caf\u{e9}"), "{}", r.full_text);
+
+    // The client keeps its connection open: an idle connection must not hold
+    // the shutdown up.
+    service.signal(libc::SIGTERM);
+    assert_eq!(service.exit_within(Duration::from_secs(30)), Some(0));
+    drop(client);
+    let log = service.log();
+    assert!(log.contains("extraction service ready"), "{log}");
+    assert!(log.contains("extract request"), "{log}");
+    assert!(log.contains("extraction service stopped"), "{log}");
+    assert!(
+        !log.contains("not UTF-8"),
+        "library output reached stderr:\n{log}"
+    );
+    assert!(!socket.exists(), "the socket is removed on shutdown");
+    eprintln!("child stderr:\n{log}");
+}
+
+/// A page of 40 visible lines, so that a 40-page PDF keeps the layout model
+/// busy for a long time on CPU.
+fn text_page() -> PageSpec {
+    let mut ops = String::from("BT /F1 12 Tf 14 TL 72 720 Td\n");
+    for _ in 0..40 {
+        ops.push_str("(HADES second signal sentence) Tj T*\n");
+    }
+    ops.push_str("ET\n");
+    PageSpec::letter().with_raw_content(ops.as_bytes())
+}
+
+/// A second SIGTERM or SIGINT while the drain waits on a conversion exits at
+/// once with the conventional code, removing the socket. Needs the real
+/// models (opt in with `HADES_TEST_DOCLING_MODELS`), because only a model
+/// conversion is slow enough to hold the drain open.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_signal_during_drain_exits_at_once() {
+    let Some(models) = std::env::var_os("HADES_TEST_DOCLING_MODELS") else {
+        eprintln!("skipped: set HADES_TEST_DOCLING_MODELS to a docling.rs models directory");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let pdf = work.path().join("long.pdf");
+    std::fs::write(&pdf, build_pdf(&vec![text_page(); 40])).unwrap();
+
+    for (second, name, code) in [
+        (libc::SIGTERM, "SIGTERM", 143),
+        (libc::SIGINT, "SIGINT", 130),
+    ] {
+        let socket = work.path().join(format!("{name}.sock"));
+        let mut service = Service::start(Path::new(&models), &socket);
+        let client = ExtractionClient::connect_unix_at(&socket).await.unwrap();
+        let pdf = pdf.clone();
+        let request =
+            tokio::spawn(async move { client.extract_file(&pdf, ExtractOptions::all()).await });
+        service.wait_for_log("extract request");
+
+        service.signal(libc::SIGTERM);
+        service.wait_for_log("shutdown signal received");
+        assert_eq!(
+            service.exit_within(Duration::from_secs(1)),
+            None,
+            "the drain waits for the conversion"
+        );
+
+        service.signal(second);
+        assert_eq!(
+            service.exit_within(Duration::from_secs(10)),
+            Some(code),
+            "second {name}; stderr:\n{}",
+            service.log()
+        );
+        let log = service.log();
+        assert!(log.contains("second shutdown signal"), "{log}");
+        assert!(!service.socket.exists(), "the socket is removed");
+        // The client sees the connection go away, not a success.
+        assert!(request.await.unwrap().is_err());
+        eprintln!("second {name}: exit {code}; stderr:\n{log}");
+    }
+}
