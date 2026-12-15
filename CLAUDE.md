@@ -133,7 +133,9 @@ envelope rather than dropped — silently skipping half a mixed tree is the fail
 this module exists to end. Adding an extension to `DOCUMENT_EXTENSIONS` means
 teaching the extraction service first: `DOCUMENT_EXTENSIONS` is the list, and
 `hades-extractor` converts what docling.rs reads except audio and video, which
-fail closed. Claiming a file it will refuse is worse than declining it.
+fail closed. `.json` is read as plain text, never parsed by docling.rs, because
+docling's JSON reader opens files a document names. Claiming a file it will
+refuse is worse than declining it.
 
 Ingest is incremental by content hash. Both code file rows and document rows
 carry `content_hash`; an unchanged file is skipped, a changed one is re-ingested
