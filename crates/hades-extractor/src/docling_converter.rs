@@ -105,6 +105,15 @@ impl DoclingConverter {
 
 impl Converter for DoclingConverter {
     fn convert(&self, req: &ConvertRequest) -> Result<Converted, ConvertError> {
+        // With ONNX Runtime's arena off (`main`), a conversion's tensors and
+        // page bitmaps are plain mallocs, and glibc keeps what they free in
+        // its per-thread arenas. Trimming when the conversion's scope ends,
+        // on every exit path, hands those pages back: on VM 180 a warm
+        // worker rested at 2.8 GiB after two passes over the s8 corpus
+        // without it and 2.1 GiB with it, the same as after one pass.
+        // Declared first, so it drops last, after the buffers below are gone.
+        let _trim = docling::memory::TrimOnDrop;
+
         // docling.rs picks the format from the extension, and its table maps
         // `.markdown` to Markdown (docling#4306), so the caller's file is read
         // as it is: no `.md` copy is needed (R15(a)).
@@ -161,6 +170,11 @@ impl Converter for DoclingConverter {
         // unload already emptied, leaves `None` in place.
         let dropped = self.lock().take();
         drop(dropped);
+        // The models' weights and sessions are freed now; hand the pages
+        // back to the OS rather than leave them in glibc's arenas: on VM
+        // 180 an unloaded worker rested at 1.3 GiB without the trim and 0.1
+        // GiB with it.
+        docling::memory::release_free_memory();
     }
 
     fn version(&self) -> &'static str {

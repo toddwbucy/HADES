@@ -129,6 +129,24 @@ fn main() -> ExitCode {
     // `#[tokio::main]`.
     unsafe { std::env::set_var("DOCLING_RS_MODELS_DIR", &config.models_dir) };
 
+    // ONNX Runtime's CPU memory arena off, whatever the environment says.
+    // The arena keeps a slab for every tensor shape a session has seen and
+    // never returns it, and a PDF's pages all differ, so a long-lived worker
+    // ratchets up with every document it serves. On VM 180 one worker held
+    // 13.4 GiB after one pass over the s8 corpus and 15.1 GiB after two,
+    // above the 12 GiB budget and the unit's MemoryMax=16G, although no single
+    // file peaked above 6.9 GiB on a fresh process. Unloading the pipeline
+    // gave the memory back (1.3 GiB), so it was held by the sessions, not
+    // leaked; malloc_trim alone and swapping the Rust allocator (mimalloc,
+    // jemalloc) left it in place. With the arena off the same two passes
+    // peaked at 3.8 GiB. docling.rs reads this flag (`docling_onnx`'s
+    // `memory_opts`) as each session is built, so it must be set before the
+    // first conversion; its own `serve` turns it on by default for the same
+    // reason. Measured in docs/evidence/rust-extractor-acceptance-2026-12-14.json.
+    //
+    // SAFETY: as above; still no other thread.
+    unsafe { std::env::set_var("DOCLING_RS_NO_ARENA", "1") };
+
     // Defense in depth for the socket, which `bind_socket` already creates
     // unreachable and moves into place at 0770: nothing this process creates
     // is world-accessible, with or without systemd's `UMask=0007`. Set here,

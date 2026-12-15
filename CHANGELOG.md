@@ -25,6 +25,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `docling-models.sha256` (about 2.1 GB, because that list is the only place the
   exact set the pipeline loads is pinned), verifies each hash, deletes a mismatch,
   and skips what is already verified, so a re-run makes no network calls.
+  The service turns ONNX Runtime's CPU memory arena off and trims glibc's heap
+  after every conversion: with the arena on, one worker held 15 GiB after two
+  passes over the acceptance corpus and kept growing; with both changes it peaks
+  at 3.7 GiB and rests at 2.1 GiB.
 - Add the design for `hades-extractor`, a Rust gRPC extraction service that links
   docling.rs and replaces the Python Docling service behind the same socket and
   contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files
