@@ -19,6 +19,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `database.sockets.fallback` (env `ARANGO_SOCKET_FALLBACK`, default `true`).
+  With it off, `ArangoClient::from_config` refuses an unset, relative or
+  duplicated `readonly`/`readwrite` socket with the new `ArangoError::Config`,
+  so HADES can be pinned to the two proxy sockets. Resolution and runtime
+  errors follow separately (s12b).
+
 - Add `scripts/install/thinkpad-managed-workspace.sh` (#225), which turns the laptop's
   managed workspace runbook into an installation script both operators can re-run:
   `check` (read-only state), then `install-main`, `register`, `configure`,

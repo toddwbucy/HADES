@@ -103,6 +103,9 @@ impl ArangoClient {
     ///
     /// `read_only` selects the read-only or read-write socket path.
     pub fn from_config(config: &HadesConfig, read_only: bool) -> Result<Self, ArangoError> {
+        if !config.database.sockets.fallback {
+            check_pinned_sockets(config)?;
+        }
         let socket_path = resolve_socket(config, read_only);
         let database = config
             .effective_database()
@@ -408,6 +411,45 @@ impl ArangoClient {
 const DIRECT_SOCKET: &str = "/run/arangodb3/arangodb.sock";
 
 /// Resolve the best available socket path from config and filesystem probing.
+/// Build-time checks for `database.sockets.fallback = false`.
+///
+/// Pinning only means something if both sockets are named, are distinct and
+/// cannot be resolved against a changing cwd, so each is refused here, before
+/// any client exists, rather than surfacing later as a confusing request error.
+/// Deliberately no existence check: a proxy that is down must fail at request
+/// time (and recover when it returns), not stop the daemon from starting.
+fn check_pinned_sockets(config: &HadesConfig) -> Result<(), ArangoError> {
+    let sockets = &config.database.sockets;
+    let readonly = sockets.readonly.as_deref().ok_or_else(|| {
+        ArangoError::Config(
+            "database.sockets.fallback is false, so database.sockets.readonly \
+             (ARANGO_RO_SOCKET) must name the read-only proxy socket"
+                .into(),
+        )
+    })?;
+    let readwrite = sockets.readwrite.as_deref().ok_or_else(|| {
+        ArangoError::Config(
+            "database.sockets.fallback is false, so database.sockets.readwrite \
+             (ARANGO_RW_SOCKET) must name the read-write proxy socket"
+                .into(),
+        )
+    })?;
+    for (key, path) in [("readonly", readonly), ("readwrite", readwrite)] {
+        if !Path::new(path).is_absolute() {
+            return Err(ArangoError::Config(format!(
+                "database.sockets.{key} must be an absolute path when fallback is off, got '{path}'"
+            )));
+        }
+    }
+    if readonly == readwrite {
+        return Err(ArangoError::Config(format!(
+            "database.sockets.readonly and readwrite both name '{readonly}'. \
+             With fallback off they must be the two proxy sockets"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_socket(config: &HadesConfig, read_only: bool) -> Option<PathBuf> {
     // 1. Explicit socket from config (set via YAML or env override)
     if let Some(socket) = config.effective_socket(read_only) {
@@ -579,5 +621,68 @@ mod tests {
         assert_eq!(client.database(), "test_db");
         // No password in default config → no auth header
         assert!(client.auth_header.is_none());
+    }
+
+    fn pinned(ro: Option<&str>, rw: Option<&str>) -> HadesConfig {
+        let mut config = HadesConfig::with_database("test_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = ro.map(str::to_owned);
+        config.database.sockets.readwrite = rw.map(str::to_owned);
+        config
+    }
+
+    fn config_message(config: &HadesConfig) -> String {
+        match ArangoClient::from_config(config, true) {
+            Err(e @ ArangoError::Config(_)) => {
+                assert_eq!(e.kind(), crate::db::error::ArangoErrorKind::Client);
+                e.to_string()
+            }
+            other => panic!("expected ArangoError::Config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinned_readonly_unset() {
+        assert_eq!(
+            config_message(&pinned(None, Some("/run/rw.sock"))),
+            "database.sockets.fallback is false, so database.sockets.readonly \
+             (ARANGO_RO_SOCKET) must name the read-only proxy socket"
+        );
+    }
+
+    #[test]
+    fn pinned_readwrite_unset() {
+        assert_eq!(
+            config_message(&pinned(Some("/run/ro.sock"), None)),
+            "database.sockets.fallback is false, so database.sockets.readwrite \
+             (ARANGO_RW_SOCKET) must name the read-write proxy socket"
+        );
+    }
+
+    #[test]
+    fn pinned_relative_paths() {
+        assert_eq!(
+            config_message(&pinned(Some("x"), Some("/run/rw.sock"))),
+            "database.sockets.readonly must be an absolute path when fallback is off, got 'x'"
+        );
+        assert_eq!(
+            config_message(&pinned(Some("/run/ro.sock"), Some("y"))),
+            "database.sockets.readwrite must be an absolute path when fallback is off, got 'y'"
+        );
+    }
+
+    #[test]
+    fn pinned_same_path() {
+        assert_eq!(
+            config_message(&pinned(Some("/run/x.sock"), Some("/run/x.sock"))),
+            "database.sockets.readonly and readwrite both name '/run/x.sock'. \
+             With fallback off they must be the two proxy sockets"
+        );
+    }
+
+    #[test]
+    fn pinned_valid_config_builds_without_socket_existing() {
+        let config = pinned(Some("/run/ro.sock"), Some("/run/rw.sock"));
+        assert!(ArangoClient::from_config(&config, true).is_ok());
     }
 }

@@ -27,6 +27,11 @@ pub enum ArangoError {
     #[error("request error: {0}")]
     Request(String),
 
+    /// The HADES configuration cannot build a client (checked before any
+    /// connection is attempted).
+    #[error("{0}")]
+    Config(String),
+
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -47,7 +52,7 @@ impl ArangoError {
             },
             Self::Transport(_) => ArangoErrorKind::Transport,
             Self::Request(_) => ArangoErrorKind::Transport,
-            Self::Json(_) => ArangoErrorKind::Client,
+            Self::Json(_) | Self::Config(_) => ArangoErrorKind::Client,
         }
     }
 
