@@ -935,7 +935,9 @@ unit runs `python -m embedding.verified_server` from the checkout while its temp
 comes from the script's own tree. That commit must contain `09df08f`, whose executables
 are installed, with those paths committed; otherwise the step is blocked. When the
 script runs from another tree, the step fetches `origin` and fast-forwards the checkout
-to that commit, refusing local changes under those two paths only. It is done when
+to that commit, refusing local changes under those two paths. A local change elsewhere
+does not block it unless that commit changes the same file; the step then refuses
+before merging and names the files, and changes nothing. It is done when
 `09df08f` is an ancestor of `HEAD` and those paths equal the script's commit, committed
 and in the working tree. Between `ca37c93` and the script's commit the legacy
 embedder's modules and the Python dependencies are unchanged, so the running legacy

@@ -386,6 +386,26 @@ checkout_at_installer() {
       2>/dev/null &&
     [[ -z $(git -C "$CHECKOUT" status --short -- "${CHECKOUT_PATHS[@]}") ]]
 }
+# Print, comma-separated, the checkout's local changes (tracked or untracked) to paths
+# the fast-forward to this script's commit would write; fail if that commit is missing.
+# A local edit outside CHECKOUT_PATHS is allowed only while the commit leaves that file
+# alone: where both touch it, `git merge --ff-only` aborts mid-step with git's message
+# (PR 263 review). The step refuses up front, naming the files, rather than stashing the
+# edits around the merge: a stash that does not re-apply cleanly leaves conflict
+# markers in a tracked file halfway through an install, and one that does is merged
+# into a version of the file the operator has not read. Refusing changes nothing, so
+# no edit is lost, and the operator decides what to keep.
+sync_overlap() {
+  local changed=() dirty=() path text=""
+  git -C "$CHECKOUT" cat-file -e "$INSTALLER_COMMIT^{commit}" 2>/dev/null || return 1
+  mapfile -d '' changed < <(git -C "$CHECKOUT" diff -z --name-only --no-renames HEAD \
+    "$INSTALLER_COMMIT")
+  ((${#changed[@]})) || return 0
+  mapfile -t dirty < <(git -C "$CHECKOUT" --literal-pathspecs status --porcelain=v1 \
+    --untracked-files=all -- "${changed[@]}" | cut -c4-)
+  for path in "${dirty[@]}"; do text+="${text:+, }$path"; done
+  printf '%s' "$text"
+}
 
 # The executables count as installed once the post-install checks passed and were
 # marked; a later upgrade then leaves the step done rather than blocked.
@@ -714,6 +734,15 @@ roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
         "scripts/check_daemon_ready.py"
     fi
     run git -C "$CHECKOUT" fetch origin
+    if ((!DRY_RUN)); then
+      local overlap
+      overlap=$(sync_overlap) ||
+        refuse "the checkout cannot compare its HEAD with this script's commit" \
+          "$INSTALLER_COMMIT after fetching origin"
+      [[ -z $overlap ]] ||
+        refuse "the checkout has local changes to files this script's commit changes:" \
+          "$overlap; commit them, stash them or move them aside, then re-run"
+    fi
     run git -C "$CHECKOUT" merge --ff-only "$INSTALLER_COMMIT"
     if ((!DRY_RUN)); then
       checkout_at_installer ||

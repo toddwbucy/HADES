@@ -178,6 +178,21 @@ class CheckoutPin(ScriptRun):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.head(), self.installer_commit)
 
+    def test_a_local_change_the_installer_commit_also_changes_is_refused_by_name(self):
+        """A local edit to a file the sync would rewrite is named, kept, and not merged."""
+        helper = "scripts/install/managed_workspace.py"
+        self.installer_commit = self.commit(self.repo, {helper: "# the installer's\n"})
+        self.git(self.checkout, "reset", "-q", "--hard", self.main_commit)
+        (self.checkout / helper).write_text("# edited\n")
+        (self.checkout / "notes.txt").write_text("untracked, unrelated\n")
+        code, out = self.install_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"local changes to files this script's commit changes: {helper}", out)
+        self.assertNotIn("notes.txt", out)
+        self.assertEqual(self.head(), self.main_commit)
+        self.assertEqual((self.checkout / helper).read_text(), "# edited\n")
+        self.assertEqual(self.git(self.checkout, "stash", "list"), "")
+
     def test_local_changes_under_services_are_refused(self):
         """An uncommitted change to the checkout's services/ is a refusal, not a merge."""
         self.git(self.checkout, "reset", "-q", "--hard", self.main_commit)
