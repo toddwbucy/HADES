@@ -158,6 +158,104 @@ claude mcp add --transport http hades http://<lan-ip>:10443/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
+## Protocol, Origin and shutdown behavior
+
+The endpoint runs on rmcp 3.14 and is **stateless in both protocol eras**. It
+serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; the
+2024-11-05 HTTP+SSE era is not served. No `Mcp-Session-Id` is minted or echoed,
+and a request that carries one is served, not refused. Each POST is complete in
+itself, so a restart or a dropped connection loses only the request in flight.
+Plain tool calls answer `application/json`. A modern client opens with
+`server/discover`; a legacy client may still send `initialize`, which is answered
+without a session, and its `notifications/initialized` gets 202.
+
+Authority comes from the bearer middleware, once per request. Nothing in the
+body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
+
+### Status codes
+
+| Condition | Status |
+|---|---|
+| No or wrong bearer token | 401, `WWW-Authenticate: Bearer` |
+| HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read |
+| `Host` not localhost or the bind address | 403 |
+| `Origin` present but not on the allowlist, malformed, or not UTF-8 | 403, plain-text body |
+| `Origin` absent | passes this check |
+| Body over 16 MiB | 413 |
+| Body not received within 15 s | 408 |
+| Missing `Accept` types / wrong `Content-Type` | 406 / 415 |
+| Unsupported protocol version | 400, JSON-RPC -32022 |
+| Header and body disagree, or a required header is missing | 400, JSON-RPC -32020 |
+| `GET` or `DELETE` | 405, `Allow: POST` |
+| Serialized result over 2 MiB | JSON-RPC internal error `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB`, original request id |
+
+The token check runs before rmcp, so a request with no token and a foreign
+Origin gets 401, not 403.
+
+### Origin allowlist
+
+The list is **empty and enforced by default**: any request that carries an
+`Origin` header is refused with 403. Requests with no `Origin` (Claude Code,
+Codex, the checker script, curl) are unaffected and still need the token. Sources,
+highest first; the first non-empty one replaces the others, they are not merged:
+
+1. `--mcp-allowed-origin ORIGIN`, repeatable or comma-delimited (needs `--mcp-bind`).
+2. `HADES_MCP_ALLOWED_ORIGINS`, comma-separated.
+3. `mcp.allowed_origins` in `hades.yaml`:
+
+```yaml
+mcp:
+  allowed_origins:
+    - "http://app.example:8080"
+    - "https://tools.example:*"
+```
+
+Each entry is `scheme://host:port`, `scheme://host:*` (any port) or the literal
+`null` (a sandboxed page; almost never wanted). Scheme and host are lowercased
+before use. A port-less or unparseable entry stops startup. The effective list is
+logged once at startup.
+
+When a client gets a 403 it should not, the daemon log has an rmcp `warn` line
+naming the refused Origin. Copy that value into one of the sources above and
+restart the daemon.
+
+### Dispatch budget and shutdown
+
+Tool calls run on a task detached from the HTTP request, so a client that hangs up
+does not cut a write such as `kg_add_edge` or `ingest_start` short. Each dispatch
+still ends within the 60 s request timeout. At most 64 dispatches run at once,
+process-wide. A call over that limit is not dispatched and gets a tool result with
+`isError` true and `error_code` `MCP_BUSY` ("64 calls in flight; retry with
+backoff"). This is reachable mainly when clients abandon calls and retry in a loop.
+
+On shutdown the daemon first refuses new calls (`isError` with
+`MCP_SHUTTING_DOWN`), stops the listener and waits up to 5 s, then waits up to
+30 s for running dispatches. If any remain it logs one `warn` with their count and
+tool names, which is the cue to check what they were writing. The ingest-job
+shutdown wait that follows has no bound of its own, so a long ingest can pass
+systemd's default 90 s stop timeout (the unit sets no `TimeoutStopSec`) and be
+killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that long.
+
+### Changes for existing clients (the rmcp 3 port)
+
+- No `Mcp-Session-Id` is returned. A client that sends one is not refused.
+- `GET` and `DELETE` on `/mcp` answer 405. Nothing was ever sent on the GET stream.
+- SSE resume is gone. A dropped response loses the request; resend it under a new
+  id. For `ingest_start` that can start a second job over the same tree, and the
+  client does not learn the first job id.
+- `notifications/cancelled` stops nothing. Started work runs to its end.
+- An unsupported protocol version gets 400 with -32022 and the supported list; a
+  modern request with a missing or mismatched `Mcp-Method`, `Mcp-Name` or
+  `MCP-Protocol-Version` gets 400 with -32020.
+- Responses to plain tool calls are `application/json`, not a one-event SSE stream.
+- A request whose `Origin` is not on the allowlist gets 403.
+- Anything but HTTP/1.0 and 1.1 gets 505.
+- The request body cap is 16 MiB (rmcp 2.x allowed 4 MiB).
+- The 25 tools keep their names, descriptions and input schemas.
+
+The deployed workflow checker speaks `2026-07-28` by default; pass `--legacy` for a
+server that only speaks `2025-11-25`.
+
 ## Provisioning: letting a client build its own graph
 
 Off by default. With it on, an MCP client can create a database and ingest a

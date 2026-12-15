@@ -204,6 +204,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `Mcp-Name`, and carries the protocol version and client capabilities in `_meta`. The
   new `--legacy` flag keeps the `2025-11-25` `initialize` handshake for older servers.
   Neither mode stores or sends `Mcp-Session-Id`.
+- Document the stateless rmcp 3 MCP endpoint (s10): `docs/mcp-deployment.md` now
+  covers the protocol eras, the status-code table, the Origin allowlist and how to
+  read a refusal, the 64-permit dispatch budget, the shutdown drain and the list of
+  changes for existing clients. It also records that the ingest-job shutdown wait is
+  unbounded, so a long ingest can outlast systemd's default 90 s stop timeout.
+  `daemon-protocol.md` states that MCP authority is attached per request.
 - Port the LAN MCP endpoint to rmcp 3.14, stateless in both protocol eras (s10).
   It serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; no
   `Mcp-Session-Id` is minted, and a request that carries one is served rather than
@@ -224,8 +230,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `service::handle_request`, which lets the new protocol tests
   (`mcp_protocol_tests.rs`) drive the real router without ArangoDB.
 - MCP tool calls now dispatch on a task detached from the HTTP request (s10),
-  so a client that hangs up no longer risks cutting a write such as
-  `kg_add_edge` or `ingest_start` short; every dispatch still ends within the
+  so a client that hangs up cannot cut a write such as
+  `kg_add_edge` or `ingest_start` short. rmcp 3.14 only cancels a token that no
+  HADES tool reads, and HADES detaches dispatch anyway so that no rmcp change can
+  change this; every dispatch still ends within the
   60 s request timeout. A process-wide budget of 64 dispatch permits, taken
   before the pool lookup and held until the dispatch ends, bounds that work: a
   call over it gets a tool result with `isError` true and the envelope code

@@ -198,14 +198,20 @@ Inside `mcp_server.rs`:
 
 3. **Authority from the HTTP layer.** See the next subsection.
 
-4. **Dispatch detached from the HTTP request.** In stateless mode rmcp cancels the
-   handler when the client disconnects (rmcp #857). The Unix transport does not do
-   that: `handle_request` runs to its timeout whatever the peer does. An agent that
-   gives up on a slow `kg_add_edge` or on `ingest_start` while it records the child
-   must not leave a write half done. `run` therefore spawns `handle_request` on its
-   own task and awaits the join handle. Dropping the HTTP future then drops only the
-   wait. Every dispatch still ends within the 60-second `REQUEST_TIMEOUT`. The
-   in-flight budget and shutdown are described next.
+4. **Dispatch detached from the HTTP request.** rmcp 3.14 runs each handler on its
+   own task, and a client hang-up only cancels the request's cancellation token,
+   which no HADES tool reads. rmcp therefore does not cut a write short by itself,
+   and no rmcp change, nor any future tool that reads that token, may do so either.
+   (The first draft of this design assumed rmcp cancelled the handler, after rmcp
+   #857. The ported code showed otherwise.) The Unix transport has no such token:
+   `handle_request` runs to its timeout whatever the peer does. HADES detaches
+   dispatch anyway, so the guarantee is HADES's own and does not rest on rmcp:
+   `run` spawns `handle_request` on its own task and awaits the join handle.
+   Dropping the HTTP future then drops only the wait, as the test
+   `dropped_run_future_does_not_cancel_dispatch` shows. An agent that gives up on a
+   slow `kg_add_edge` or on `ingest_start` while it records the child leaves no
+   write half done. Every dispatch still ends within the 60-second
+   `REQUEST_TIMEOUT`. The in-flight budget and shutdown are described next.
 
 5. **The in-flight budget.** **The planner's call.** A process-wide semaphore of
    64 dispatch permits bounds the spawned tasks. It replaces the request budget that
@@ -217,8 +223,12 @@ Inside `mcp_server.rs`:
    Three limits of 64 then apply, and they count different things. The listener
    cap counts open TCP connections. The body permit in `enforce_body_limit` is held
    across `next.run`, so it counts HTTP requests on `/mcp` that have not returned a
-   response. The dispatch permit counts dispatches that have not finished. The axum
-   server here speaks HTTP/1.1 only, so a connection carries one request at a time.
+   response. The dispatch permit counts dispatches that have not finished. In this build axum's
+   `serve` also accepts HTTP/2 with prior knowledge (h2c), because feature unification
+   enables hyper-util's `http2`. Left alone, one admitted connection could multiplex
+   many requests past the 64-connection cap, each buffering up to 2 MiB. So `/mcp`
+   answers 505 to anything but HTTP/1.0 and 1.1, before the bearer check and before
+   the body is read, and a connection carries one request at a time.
    While every client stays connected, the first two limits keep dispatches at 64
    or fewer, and the third never refuses. It refuses only when clients abandon
    dispatches. A client that disconnects frees its connection and body permit at
@@ -253,7 +263,10 @@ Inside `mcp_server.rs`:
    The bound is shorter than the 60-second request timeout on purpose. With the
    5-second serve wait and the ingest-job drain that already follows, the daemon
    still stops inside systemd's default 90-second stop timeout. The daemon unit
-   sets no `TimeoutStopSec` of its own.
+   sets no `TimeoutStopSec` of its own. One
+   pre-existing gap remains: the ingest-job shutdown wait has no bound of its own, so
+   after the MCP drain (5 s plus up to 30 s) a long ingest can still run past that
+   90-second timeout and be killed by SIGKILL. This design does not change that.
 
 7. **Response bound.** `run` measures the serialized result against the same
    2 MiB limit and, when it is over, returns the same JSON-RPC internal error with
