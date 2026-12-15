@@ -209,6 +209,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB` for an over-size
   result. The request body cap is now the intended 16 MiB (rmcp 2.x allowed 4 MiB).
   The 25 tools keep their names, descriptions and input schemas.
+- The MCP endpoint's policy now travels on each request (s10). The bearer
+  middleware attaches an `Authority` extension after it accepts the token, and
+  every tool reads it from the request rather than from a field set when the
+  server was built, so s11 can choose a policy per credential in the middleware
+  alone. A call that reaches a tool without one is refused with a JSON-RPC
+  internal error and is never dispatched. Tool calls go through a `Dispatcher`
+  seam whose production implementation is the pool cache plus
+  `service::handle_request`, which lets the new protocol tests
+  (`mcp_protocol_tests.rs`) drive the real router without ArangoDB.
 
 ### Removed
 

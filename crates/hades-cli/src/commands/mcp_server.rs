@@ -23,11 +23,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{Request, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig,
@@ -41,10 +44,11 @@ use tokio_util::sync::CancellationToken;
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::{
-    DaemonCommand, DbCountParams, DbCreateDatabaseParams, DbGetParams, DbGraphNeighborsParams,
-    DbGraphTraverseParams, DbListParams, DbSchemaInitParams, IngestStartParams, IngestStatusParams,
-    KgAddEdgeParams, KgAddNodeParams, KgCreateParams, OrientParams, SmellReportParams,
-    TaskCreateParams, TaskListParams, TaskShowParams, TaskUpdateParams,
+    DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbGetParams,
+    DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
+    IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams, KgCreateParams,
+    OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
+    TaskUpdateParams,
 };
 use hades_core::service::{self, ConnectionPolicy};
 
@@ -52,12 +56,16 @@ use hades_core::service::{self, ConnectionPolicy};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
-/// Largest serialized tool result the endpoint will send (2 MiB). The
-/// transport now answers with plain JSON, so a response is buffered whole in
-/// memory and again in each socket queue until a slow reader drains it; with
-/// up to 64 calls in flight, an unbounded result would let one client pin
-/// gigabytes. The bound carried over from the retired session layer, whose
-/// memory benchmark was measured at this size.
+/// Largest serialized tool result the endpoint will send (2 MiB). It covers
+/// tool results returned through `HadesMcpServer::run` only, not every server
+/// message as the retired session layer did; the other results (`tools/list`,
+/// `server/discover`, `initialize`) are fixed and small. The transport answers
+/// with plain JSON, so a response is buffered whole in memory and again in
+/// each socket queue until a slow reader drains it; with up to 64 calls in
+/// flight, an unbounded result would let one client pin gigabytes. The value
+/// is the limit the session layer enforced, kept so clients see no change. It
+/// is not a measured figure for this transport: the opt-in memory benchmark
+/// defaults to 1 MiB results and accepts nothing at or above this bound.
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 
 /// A `Write` sink that counts bytes and fails once past a budget, so
@@ -150,10 +158,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Axum middleware: require a valid `Authorization: Bearer <token>` header.
+/// Axum middleware: require a valid `Authorization: Bearer <token>` header,
+/// then attach the [`Authority`] the request runs under.
+///
+/// This is the only writer of that extension. Extensions are server-side
+/// request state, not headers, so no byte a client sends can supply or widen
+/// one. In s10 every accepted token gets the startup policy; s11 will select a
+/// policy per credential here, at or below that ceiling, without touching the
+/// tools.
 async fn require_bearer(
-    State(tokens): State<Arc<TokenSet>>,
-    request: Request,
+    State((tokens, policy)): State<(Arc<TokenSet>, ConnectionPolicy)>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let authorized = request
@@ -165,6 +180,7 @@ async fn require_bearer(
         .unwrap_or(false);
 
     if authorized {
+        request.extensions_mut().insert(Authority { policy });
         next.run(request).await
     } else {
         (
@@ -309,6 +325,68 @@ impl PoolCache {
         let entry = (Arc::new(config), Arc::new(pool));
         pools.insert(name.to_string(), entry.clone());
         Ok(entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authority and dispatch
+// ---------------------------------------------------------------------------
+
+/// The authority one request runs under, carried as an HTTP request extension.
+///
+/// Stateless mode has no session to pin a policy to, so each request carries
+/// its own. It is written only by [`require_bearer`] and read by
+/// [`HadesMcpServer::run`]; the body, `_meta` and headers never feed it.
+#[derive(Clone)]
+pub(crate) struct Authority {
+    pub policy: ConnectionPolicy,
+}
+
+/// Why a dispatch produced no daemon response.
+#[derive(Debug)]
+pub(crate) enum DispatchError {
+    /// The pool lookup refused the target database. Carries the message
+    /// `PoolCache::entry_for` wrote, which names what is served.
+    Refused(String),
+}
+
+/// What `run` hands a serialized command to.
+///
+/// The production implementation is [`ArangoDispatcher`]. The seam exists so
+/// protocol tests can record the policy and frame a call produced without an
+/// ArangoDB behind them.
+pub(crate) trait Dispatcher: Send + Sync + 'static {
+    fn dispatch(
+        &self,
+        db: Option<String>,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>>;
+}
+
+/// Resolves the database through the pool cache and runs the frame through
+/// the shared service layer, the same parse/authorize/dispatch path as the
+/// Unix socket.
+struct ArangoDispatcher {
+    pools: Arc<PoolCache>,
+}
+
+impl Dispatcher for ArangoDispatcher {
+    fn dispatch(
+        &self,
+        db: Option<String>,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+        let pools = self.pools.clone();
+        async move {
+            let (config, pool) = pools
+                .entry_for(db.as_deref())
+                .await
+                .map_err(DispatchError::Refused)?;
+            Ok(service::handle_request(&pool, &config, policy, &payload, REQUEST_TIMEOUT).await)
+        }
+        .boxed()
     }
 }
 
@@ -690,43 +768,49 @@ struct TaskUpdateArgs {
 /// The HADES MCP tool server: a curated agent-tier surface over the
 /// shared daemon service layer.
 pub struct HadesMcpServer {
-    pools: Arc<PoolCache>,
+    /// Shared by every request; holds no per-client state, since the policy
+    /// travels on each request as an [`Authority`] extension.
+    dispatcher: Arc<dyn Dispatcher>,
     tool_router: ToolRouter<Self>,
-    /// The authority this endpoint grants. Constructed from the daemon's flags
-    /// at startup, never from a request, so a client cannot widen it.
-    policy: ConnectionPolicy,
 }
 
 impl HadesMcpServer {
-    fn new(pools: Arc<PoolCache>, policy: ConnectionPolicy) -> Self {
+    fn new(dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
-            pools,
+            dispatcher,
             tool_router: Self::tool_router(),
-            policy,
         }
     }
 
-    /// Route a command through the shared service layer under the
-    /// network policy and wrap the response envelope as a tool result.
+    /// Route a command through the dispatcher under the request's transport
+    /// authority and wrap the response envelope as a tool result.
+    ///
+    /// The frame is built from typed tool arguments and never carries a
+    /// top-level `session`, so the service layer resolves the session to the
+    /// policy ceiling; a tool argument named `session` lands under `params`.
     async fn run(
         &self,
+        parts: &Parts,
         db: Option<String>,
         cmd: DaemonCommand,
     ) -> Result<CallToolResult, McpError> {
-        let (config, pool) = match self.pools.entry_for(db.as_deref()).await {
-            Ok(entry) => entry,
-            Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+        // Fail closed: a `/mcp` mounted without the authentication middleware
+        // has no authority to act under, so it must not fall back to one.
+        let Some(Authority { policy }) = parts.extensions.get::<Authority>().cloned() else {
+            tracing::error!("MCP tool call reached run without transport authority");
+            return Err(McpError::internal_error(
+                "MCP_NO_AUTHORITY: the request carries no transport authority",
+                None,
+            ));
         };
         let payload =
             serde_json::to_vec(&cmd).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let resp = service::handle_request(
-            &pool,
-            &config,
-            self.policy.clone(),
-            &payload,
-            REQUEST_TIMEOUT,
-        )
-        .await;
+        let resp = match self.dispatcher.dispatch(db, policy, payload).await {
+            Ok(resp) => resp,
+            Err(DispatchError::Refused(msg)) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+            }
+        };
         let success = resp.success;
         let text = serde_json::to_string(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -745,9 +829,11 @@ impl HadesMcpServer {
     )]
     async fn reading_exchange_context(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingExchangeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::ReadingExchangeContext {
                 exchange_id: a.exchange_id,
@@ -760,9 +846,11 @@ impl HadesMcpServer {
     )]
     async fn reading_context(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingReadArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::ReadingRead(hades_core::reading::ReadRequest {
                 session: a.session,
@@ -777,10 +865,12 @@ impl HadesMcpServer {
     )]
     async fn reading_propose(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingProposeArgs>,
     ) -> Result<CallToolResult, McpError> {
         let action = a.action.into();
         self.run(
+            &parts,
             a.db,
             DaemonCommand::ReadingPropose(hades_core::reading::Mutation {
                 session: a.session,
@@ -798,9 +888,11 @@ impl HadesMcpServer {
     )]
     async fn db_collections(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbOnlyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::DbCollections {}).await
+        self.run(&parts, a.db, DaemonCommand::DbCollections {})
+            .await
     }
 
     #[tool(
@@ -808,9 +900,10 @@ impl HadesMcpServer {
     )]
     async fn graph_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbOnlyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::DbGraphList {}).await
+        self.run(&parts, a.db, DaemonCommand::DbGraphList {}).await
     }
 
     #[tool(
@@ -818,9 +911,11 @@ impl HadesMcpServer {
     )]
     async fn db_schema_init(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<SchemaInitArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbSchemaInit(DbSchemaInitParams {
                 seed: a.seed,
@@ -835,12 +930,14 @@ impl HadesMcpServer {
     )]
     async fn create_database(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<CreateDatabaseArgs>,
     ) -> Result<CallToolResult, McpError> {
         // Resolved against the endpoint's own database on purpose: the handler
         // talks to `_system` through a second client, and the database being
         // created cannot be in the pool cache yet.
         self.run(
+            &parts,
             None,
             DaemonCommand::DbCreateDatabase(DbCreateDatabaseParams { name: a.name }),
         )
@@ -853,9 +950,11 @@ impl HadesMcpServer {
     )]
     async fn kg_create(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgCreateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::KgCreate(KgCreateParams { name: a.name }),
         )
@@ -868,9 +967,11 @@ impl HadesMcpServer {
     )]
     async fn kg_add_node(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgAddNodeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::KgAddNode(KgAddNodeParams {
                 graph: a.graph,
@@ -887,9 +988,11 @@ impl HadesMcpServer {
     )]
     async fn kg_add_edge(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgAddEdgeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::KgAddEdge(KgAddEdgeParams {
                 graph: a.graph,
@@ -907,9 +1010,11 @@ impl HadesMcpServer {
     )]
     async fn ingest_start(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<IngestStartArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::IngestStart(IngestStartParams {
                 path: a.path,
@@ -925,9 +1030,11 @@ impl HadesMcpServer {
     )]
     async fn ingest_status(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<IngestStatusArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::IngestStatus(IngestStatusParams { job_id: a.job_id }),
         )
@@ -939,9 +1046,11 @@ impl HadesMcpServer {
     )]
     async fn orient(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<OrientArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::Orient(OrientParams {
                 collection: a.collection,
@@ -955,9 +1064,11 @@ impl HadesMcpServer {
     )]
     async fn db_query(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbQuery {
                 text: a.text,
@@ -978,9 +1089,11 @@ impl HadesMcpServer {
     )]
     async fn db_lookup(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbLookupArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbLookup(hades_core::dispatch::DbLookupParams {
                 collection: a.collection,
@@ -996,9 +1109,11 @@ impl HadesMcpServer {
     #[tool(description = "Fetch a single document by collection and _key.")]
     async fn db_get(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbGetArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbGet(DbGetParams {
                 fields: a.fields,
@@ -1014,9 +1129,11 @@ impl HadesMcpServer {
     )]
     async fn db_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbListArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbList(DbListParams {
                 collection: a.collection,
@@ -1031,9 +1148,11 @@ impl HadesMcpServer {
     #[tool(description = "Count documents in a collection.")]
     async fn db_count(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbCountArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbCount(DbCountParams {
                 collection: a.collection,
@@ -1047,9 +1166,11 @@ impl HadesMcpServer {
     )]
     async fn graph_neighbors(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<GraphNeighborsArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbGraphNeighbors(DbGraphNeighborsParams {
                 fields: a.fields,
@@ -1067,9 +1188,11 @@ impl HadesMcpServer {
     )]
     async fn graph_traverse(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<GraphTraverseArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::DbGraphTraverse(DbGraphTraverseParams {
                 fields: a.fields,
@@ -1089,9 +1212,11 @@ impl HadesMcpServer {
     )]
     async fn smell_report(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<SmellReportArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::SmellStoredReport(SmellReportParams { path: a.path }),
         )
@@ -1101,9 +1226,11 @@ impl HadesMcpServer {
     #[tool(description = "List tasks on the kanban board, filterable by status, type, or parent.")]
     async fn task_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskListArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::TaskList(TaskListParams {
                 status: a.status,
@@ -1118,18 +1245,25 @@ impl HadesMcpServer {
     #[tool(description = "Show one task in full, including its log and relationships.")]
     async fn task_show(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskShowArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::TaskShow(TaskShowParams { key: a.key }))
-            .await
+        self.run(
+            &parts,
+            a.db,
+            DaemonCommand::TaskShow(TaskShowParams { key: a.key }),
+        )
+        .await
     }
 
     #[tool(description = "Create a task on the kanban board.")]
     async fn task_create(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskCreateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::TaskCreate(TaskCreateParams {
                 title: a.title,
@@ -1146,9 +1280,11 @@ impl HadesMcpServer {
     #[tool(description = "Update a task's title, description, status, priority, or tags.")]
     async fn task_update(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskUpdateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            &parts,
             a.db,
             DaemonCommand::TaskUpdate(TaskUpdateParams {
                 key: a.key,
@@ -1292,36 +1428,69 @@ fn build_router(
         extra_dbs,
         policy.provisioning.database_prefixes.clone(),
     )?);
-    let mcp_service: StreamableHttpService<HadesMcpServer, NeverSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(HadesMcpServer::new(pools.clone(), policy.clone())),
-            Default::default(),
-            StreamableHttpServerConfig::default()
-                // Stateless in both protocol eras: no `Mcp-Session-Id` is minted
-                // or required, so a restart or a second replica loses nothing.
-                .with_legacy_session_mode(false)
-                // Plain `application/json`: nothing holds a stream open.
-                .with_json_response(true)
-                .with_allowed_hosts(allowed_hosts)
-                // Origin enforcement lands with its allowlist (Task 5); an
-                // empty list without `enforce_origin_validation()` checks nothing.
-                .with_allowed_origins(Vec::<String>::new())
-                .with_max_request_body_bytes(MAX_BODY)
-                // Shutdown wiring arrives with the detached dispatcher (Task 4).
-                .with_cancellation_token(CancellationToken::new()),
-        );
+    Ok(build_router_with(
+        Arc::new(ArangoDispatcher { pools }),
+        tokens,
+        allowed_hosts,
+        Vec::new(),
+        policy,
+    ))
+}
 
+/// [`build_router`] over any [`Dispatcher`], so protocol tests can drive the
+/// real router and middleware without ArangoDB. `policy` reaches the tools only
+/// through [`require_bearer`], which attaches it to each accepted request.
+fn build_router_with(
+    dispatcher: Arc<dyn Dispatcher>,
+    tokens: Arc<TokenSet>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    policy: ConnectionPolicy,
+) -> Router {
     let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
+        .nest_service(
+            "/mcp",
+            mcp_service(dispatcher, allowed_hosts, allowed_origins),
+        )
         .layer(middleware::from_fn(enforce_body_limit))
-        .layer(middleware::from_fn_with_state(tokens, require_bearer));
+        .layer(middleware::from_fn_with_state(
+            (tokens, policy),
+            require_bearer,
+        ));
 
-    Ok(Router::new()
+    Router::new()
         .route(
             "/healthz",
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
         )
-        .merge(mcp_router))
+        .merge(mcp_router)
+}
+
+/// The rmcp service mounted at `/mcp`, without the authentication middleware.
+/// Kept separate so a test can mount it bare and prove a call without an
+/// [`Authority`] is refused.
+fn mcp_service(
+    dispatcher: Arc<dyn Dispatcher>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+) -> StreamableHttpService<HadesMcpServer, NeverSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(HadesMcpServer::new(dispatcher.clone())),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            // Stateless in both protocol eras: no `Mcp-Session-Id` is minted
+            // or required, so a restart or a second replica loses nothing.
+            .with_legacy_session_mode(false)
+            // Plain `application/json`: nothing holds a stream open.
+            .with_json_response(true)
+            .with_allowed_hosts(allowed_hosts)
+            // Origin enforcement lands with its allowlist (Task 5); until
+            // `enforce_origin_validation()` is set, this list checks nothing.
+            .with_allowed_origins(allowed_origins)
+            .with_max_request_body_bytes(MAX_BODY)
+            // Shutdown wiring arrives with the detached dispatcher (Task 4).
+            .with_cancellation_token(CancellationToken::new()),
+    )
 }
 
 /// Build the full application for a bound listener: host allowlist from
@@ -1414,6 +1583,16 @@ mod tests {
         .unwrap()
     }
 
+    /// The request context a tool sees behind `require_bearer` on an
+    /// agent-only endpoint: request parts carrying that `Authority`.
+    fn agent_parts() -> Parts {
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts.extensions.insert(Authority {
+            policy: ConnectionPolicy::agent_only(),
+        });
+        parts
+    }
+
     #[tokio::test]
     async fn mcp_smell_report_dispatches_database_only_under_agent_policy() {
         let mut mock = cursor_mock::Mock::new(vec![cursor_mock::Reply::page(
@@ -1426,12 +1605,15 @@ mod tests {
             "fixture".into(),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
-        let server = HadesMcpServer::new(cache, ConnectionPolicy::agent_only());
+        let server = HadesMcpServer::new(Arc::new(ArangoDispatcher { pools: cache }));
         let result = server
-            .smell_report(Parameters(SmellReportArgs {
-                db: None,
-                path: "nonexistent/stored-file.rs".into(),
-            }))
+            .smell_report(
+                Extension(agent_parts()),
+                Parameters(SmellReportArgs {
+                    db: None,
+                    path: "nonexistent/stored-file.rs".into(),
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1459,16 +1641,19 @@ mod tests {
             "fixture".into(),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
-        let server = HadesMcpServer::new(cache, ConnectionPolicy::agent_only());
+        let server = HadesMcpServer::new(Arc::new(ArangoDispatcher { pools: cache }));
         let result = server
-            .db_lookup(Parameters(DbLookupArgs {
-                db: None,
-                collection: "nodes".into(),
-                field: "ident".into(),
-                value: serde_json::json!("wanted"),
-                limit: Some(2),
-                fields: Some(vec!["ident".into(), "full_text".into()]),
-            }))
+            .db_lookup(
+                Extension(agent_parts()),
+                Parameters(DbLookupArgs {
+                    db: None,
+                    collection: "nodes".into(),
+                    field: "ident".into(),
+                    value: serde_json::json!("wanted"),
+                    limit: Some(2),
+                    fields: Some(vec!["ident".into(), "full_text".into()]),
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1853,20 +2038,26 @@ mod tests {
             .unwrap()
     }
 
-    /// The JSON-RPC message in a response, whether the transport answered
-    /// with plain JSON or a single SSE event.
+    /// The JSON-RPC message in a response. Only plain JSON is accepted:
+    /// `json_response(true)` promises `application/json`, and reading an SSE
+    /// event here would let a regression to event streams pass unnoticed.
     async fn rpc_body(resp: Response) -> serde_json::Value {
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected application/json, got {content_type:?}"
+        );
         let bytes = http_body_util::BodyExt::collect(resp.into_body())
             .await
             .unwrap()
             .to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
-        let json = text
-            .lines()
-            .find_map(|l| l.strip_prefix("data:"))
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or(&text);
-        serde_json::from_str(json.trim()).unwrap_or_else(|e| panic!("{e}: {text}"))
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
     }
 
     #[tokio::test]
@@ -1989,3 +2180,7 @@ mod tests {
 #[cfg(test)]
 #[path = "mcp_memory_benchmark.rs"]
 mod memory_benchmark;
+
+#[cfg(test)]
+#[path = "mcp_protocol_tests.rs"]
+mod protocol_tests;
