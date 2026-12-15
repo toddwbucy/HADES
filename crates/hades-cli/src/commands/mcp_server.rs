@@ -29,7 +29,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig,
+};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use tokio::sync::RwLock;
@@ -49,6 +52,43 @@ use hades_core::service::{self, ConnectionPolicy};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Largest serialized tool result the endpoint will send (2 MiB). The
+/// transport now answers with plain JSON, so a response is buffered whole in
+/// memory and again in each socket queue until a slow reader drains it; with
+/// up to 64 calls in flight, an unbounded result would let one client pin
+/// gigabytes. The bound carried over from the retired session layer, whose
+/// memory benchmark was measured at this size.
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+/// A `Write` sink that counts bytes and fails once past a budget, so
+/// measuring a result never allocates the oversized buffer it is guarding.
+struct ByteBudget(usize);
+
+impl std::io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("response over budget"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Refuse a tool result whose serialized form exceeds [`MAX_RESPONSE`]. The
+/// id is attached by rmcp from the request, so the error carries the
+/// original request id on the wire.
+fn bound_response(result: CallToolResult) -> Result<CallToolResult, McpError> {
+    if serde_json::to_writer(ByteBudget(MAX_RESPONSE), &result).is_err() {
+        return Err(McpError::internal_error(
+            "MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB",
+            None,
+        ));
+    }
+    Ok(result)
+}
 
 // ---------------------------------------------------------------------------
 // Bearer tokens
@@ -690,11 +730,11 @@ impl HadesMcpServer {
         let success = resp.success;
         let text = serde_json::to_string(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        if success {
-            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        bound_response(if success {
+            CallToolResult::success(vec![ContentBlock::text(text)])
         } else {
-            Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
-        }
+            CallToolResult::error(vec![ContentBlock::text(text)])
+        })
     }
 }
 
@@ -1126,8 +1166,20 @@ impl HadesMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for HadesMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    // The eras this endpoint serves, newest first. 2024-11-05 (HTTP+SSE) is
+    // not served: it needs a held-open stream, which a stateless endpoint
+    // cannot offer.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Owned(vec![
+            ProtocolVersion::V_2026_07_28,
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_03_26,
+        ])
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 rmcp::model::Implementation::new("hades", env!("CARGO_PKG_VERSION"))
                     .with_title("HADES knowledge graph"),
@@ -1240,14 +1292,24 @@ fn build_router(
         extra_dbs,
         policy.provisioning.database_prefixes.clone(),
     )?);
-    let mcp_service: StreamableHttpService<
-        HadesMcpServer,
-        super::mcp_sessions::BoundedSessionManager,
-    > = StreamableHttpService::new(
-        move || Ok(HadesMcpServer::new(pools.clone(), policy.clone())),
-        Default::default(),
-        StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
-    );
+    let mcp_service: StreamableHttpService<HadesMcpServer, NeverSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(HadesMcpServer::new(pools.clone(), policy.clone())),
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                // Stateless in both protocol eras: no `Mcp-Session-Id` is minted
+                // or required, so a restart or a second replica loses nothing.
+                .with_legacy_session_mode(false)
+                // Plain `application/json`: nothing holds a stream open.
+                .with_json_response(true)
+                .with_allowed_hosts(allowed_hosts)
+                // Origin enforcement lands with its allowlist (Task 5); an
+                // empty list without `enforce_origin_validation()` checks nothing.
+                .with_allowed_origins(Vec::<String>::new())
+                .with_max_request_body_bytes(MAX_BODY)
+                // Shutdown wiring arrives with the detached dispatcher (Task 4).
+                .with_cancellation_token(CancellationToken::new()),
+        );
 
     let mcp_router = Router::new()
         .nest_service("/mcp", mcp_service)
@@ -1763,4 +1825,167 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
     }
+
+    // --- stateless protocol surface (s10) ---------------------------------
+
+    /// A request in the 2026-07-28 era: the version travels in a header and
+    /// in `_meta`, and the method is mirrored in `Mcp-Method`.
+    fn modern_request(method: &str, pad: usize) -> HttpRequest<Body> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "pad": "x".repeat(pad),
+            }},
+        });
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", "Bearer tok")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// The JSON-RPC message in a response, whether the transport answered
+    /// with plain JSON or a single SSE event.
+    async fn rpc_body(resp: Response) -> serde_json::Value {
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let json = text
+            .lines()
+            .find_map(|l| l.strip_prefix("data:"))
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or(&text);
+        serde_json::from_str(json.trim()).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    #[tokio::test]
+    async fn legacy_initialize_has_no_session_id() {
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+        let resp = test_router()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", "Bearer tok")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+        let body = rpc_body(resp).await;
+        assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[tokio::test]
+    async fn stale_session_id_is_ignored() {
+        let resp = test_router()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", "Bearer tok")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .header("mcp-session-id", "made-up")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_are_405() {
+        for method in ["GET", "DELETE"] {
+            let resp = test_router()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri("/mcp")
+                        .header("authorization", "Bearer tok")
+                        .header("host", "127.0.0.1")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_list_matches_pre_port_fixture() {
+        let resp = test_router()
+            .oneshot(modern_request("tools/list", 0))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = rpc_body(resp).await;
+        let mut tools: Vec<serde_json::Value> = body["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t["name"], "description": t["description"],
+                    "inputSchema": t["inputSchema"],
+                })
+            })
+            .collect();
+        tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        assert_eq!(tools.len(), 25);
+        let fixture: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
+        assert_eq!(tools, fixture);
+    }
+
+    #[tokio::test]
+    async fn body_between_4_and_16_mib_is_accepted() {
+        // rmcp 2.x capped bodies at 4 MiB; the endpoint promises 16 MiB.
+        let resp = test_router()
+            .oneshot(modern_request("tools/list", 6 * 1024 * 1024))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn response_over_2_mib_becomes_too_large_error() {
+        let big = CallToolResult::success(vec![ContentBlock::text("x".repeat(3 * 1024 * 1024))]);
+        let err = bound_response(big).unwrap_err();
+        assert_eq!(
+            err.message,
+            "MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB"
+        );
+        let small = CallToolResult::success(vec![ContentBlock::text("ok")]);
+        assert!(bound_response(small).is_ok());
+    }
 }
+
+#[cfg(test)]
+#[path = "mcp_memory_benchmark.rs"]
+mod memory_benchmark;

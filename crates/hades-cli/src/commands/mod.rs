@@ -40,8 +40,6 @@ pub mod tools;
 
 mod transport_limits;
 
-mod mcp_sessions;
-
 #[cfg(test)]
 use hades_core::db::{ArangoClient, ArangoPool};
 #[cfg(test)]

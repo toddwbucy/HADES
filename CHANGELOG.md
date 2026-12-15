@@ -197,6 +197,19 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Document four compliance and linking command contracts, including verdict,
   filesystem, and partial-write limitations for the full audit (#12).
 
+### Changed
+
+- Port the LAN MCP endpoint to rmcp 3.14, stateless in both protocol eras (s10).
+  It serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; no
+  `Mcp-Session-Id` is minted, and a request that carries one is served rather than
+  refused. `GET` and `DELETE` on `/mcp` now answer 405, SSE resume is gone, and
+  tool responses are `application/json`. The 898-line session layer
+  (`mcp_sessions.rs`) is deleted; its 2 MiB response bound moves into
+  `mcp_server.rs` as `bound_response`, which returns
+  `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB` for an over-size
+  result. The request body cap is now the intended 16 MiB (rmcp 2.x allowed 4 MiB).
+  The 25 tools keep their names, descriptions and input schemas.
+
 ### Removed
 
 - Remove duplicate command-local format definitions, preserving the global
