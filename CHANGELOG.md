@@ -206,6 +206,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- Raise the `gpu2` load profile (RTX 2000 Ada, 16 GiB) from 11,900 to 32,768
+  tokens, Jina v4's documented maximum, and set its batch size to 1 (s6). Since the
+  embedder stopped holding the logits and layer outputs it discards (#208), 32,760
+  tokens pass on the card itself with plain and late chunking (card peak 15,596 of
+  16,380 MiB), and page images followed by a 32k text peak at 15,828 MiB. Batch 1
+  matches the A6000 profiles at the same ceiling: late chunking packs windows up to
+  the ceiling, so a batch of four could need four times the measured activations.
+  An installed profile changes only when it is re-copied from the template.
 - `scripts/check_mcp_workflow.py` speaks `2026-07-28` by default (s10): it opens with
   `server/discover`, sends `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
   `Mcp-Name`, and carries the protocol version and client capabilities in `_meta`. The
