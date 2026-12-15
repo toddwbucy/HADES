@@ -1,7 +1,7 @@
 {
   "recorded": "2026-12-13",
   "purpose": "Measure the Jina v4 memory ceiling after the loader (1) replaces the unused lm_head with an identity and (2) stops retaining all 37 layer outputs, and prove both changes alter no embedding bit.",
-  "scope": "Quick feasibility test on the laptop GPU. The development target is a VM with an RTX 2000 Ada (16 GB); the simulation section caps the allocator to that card's size, but the profile ceiling must be re-bisected on the card itself.",
+  "scope": "Quick feasibility test on the laptop GPU. The development target is a VM with an RTX 2000 Ada (16 GB); the simulation section caps the allocator to that card's size, but the profile ceiling must be re-bisected on the card itself. The real_card_rtx2000ada section, recorded 2026-12-14, adds the same harness run on that card.",
   "gpu": "NVIDIA RTX PRO 5000 Blackwell Generation Laptop GPU, 24463 MiB",
   "code": {
     "base_commit": "0a972dfe6cd6d99192abaf3b85e1c135898fc8b8",
@@ -676,5 +676,160 @@
     ],
     "result": "Both changes pass 32,768 tokens (plain and late 500/200) under the cap; allocated peak 12,970 MiB (late), ~2.9 GiB below the cap.",
     "caveat": "A simulation, not the card: the 2026-09-13 note records 12.03 GiB held after load on that card versus 7,993 MiB allocated here, so re-bisect on the VM before setting a profile ceiling."
+  },
+  "real_card_rtx2000ada": {
+    "recorded": "2026-12-14",
+    "purpose": "Replace the allocator-cap simulation with measurements on the card itself: shipped code at and above the old ceiling, and both changes at Jina v4's documented 32,768 tokens.",
+    "machine": "the deployment VM (RTX 2000 Ada, 16 GiB; 16,380 MiB visible)",
+    "method": "The same harness, corpus, prefix rule, 8-token reserve and 100 ms whole-card sampling as the laptop runs above, run one fresh process per candidate with no allocator cap (allocator_cap_mib null). Raw per-candidate results were kept outside the repo; the three candidates below are copied from them unchanged.",
+    "result": {
+      "shipped_code": {
+        "highest_pass": null,
+        "plain_oom_at_prefix_tokens": [
+          11892,
+          12192
+        ],
+        "note": "Both plain requests ran out of memory, allocating the logits (3.37 and 3.45 GiB). Neither candidate passed, so no highest pass was measured here; the 2026-09-13 bisect on this card set 11,900."
+      },
+      "both_changes": {
+        "highest_pass": 32768,
+        "prefix_tokens": 32760,
+        "plain_and_late_both_ok": true,
+        "late_vectors": 109,
+        "allocated_peak_mib": 12946,
+        "card_peak_mib": 15596,
+        "card_total_mib": 16380,
+        "over_request": "refused by name with PE_INPUT_TOO_LARGE, not truncated"
+      },
+      "gpu_mib_after_load": 8176
+    },
+    "candidates": [
+      {
+        "candidate": 11900,
+        "mode": "keep",
+        "allocator_cap_mib": null,
+        "lm_head": "Linear",
+        "prefix_tokens": 11892,
+        "over_tokens": 12100,
+        "load_s": 6.36,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.37 GiB",
+          "seconds": 5.6,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14756,
+          "torch_peak_allocated_mib": 12551,
+          "torch_peak_reserved_mib": 14632
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 39,
+          "finite_2048": true,
+          "seconds": 5.34,
+          "gpu_mib_before": 12472,
+          "sampled_peak_mib": 15926,
+          "torch_peak_allocated_mib": 13168,
+          "torch_peak_reserved_mib": 15796
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 12100 tokens, which exceeds this profile's 11892-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 15926,
+          "sampled_peak_mib": 15926,
+          "torch_peak_allocated_mib": 8001,
+          "torch_peak_reserved_mib": 15796
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 12200,
+        "mode": "keep",
+        "allocator_cap_mib": null,
+        "lm_head": "Linear",
+        "prefix_tokens": 12192,
+        "over_tokens": 12400,
+        "load_s": 6.62,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.45 GiB",
+          "seconds": 4.96,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14664,
+          "torch_peak_allocated_mib": 12671,
+          "torch_peak_reserved_mib": 14540
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 40,
+          "finite_2048": true,
+          "seconds": 5.53,
+          "gpu_mib_before": 12852,
+          "sampled_peak_mib": 13726,
+          "torch_peak_allocated_mib": 13302,
+          "torch_peak_reserved_mib": 13596
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 12400 tokens, which exceeds this profile's 12192-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 13726,
+          "sampled_peak_mib": 13726,
+          "torch_peak_allocated_mib": 8002,
+          "torch_peak_reserved_mib": 13596
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 32768,
+        "mode": "drop",
+        "allocator_cap_mib": null,
+        "lm_head": "Identity",
+        "prefix_tokens": 32760,
+        "over_tokens": 32968,
+        "load_s": 6.75,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "ok",
+          "vectors": 1,
+          "finite_2048": true,
+          "seconds": 15.23,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14214,
+          "torch_peak_allocated_mib": 11829,
+          "torch_peak_reserved_mib": 14090
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 109,
+          "finite_2048": true,
+          "seconds": 16.95,
+          "gpu_mib_before": 14214,
+          "sampled_peak_mib": 15596,
+          "torch_peak_allocated_mib": 12946,
+          "torch_peak_reserved_mib": 15466
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 32968 tokens, which exceeds this profile's 32760-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.05,
+          "gpu_mib_before": 15598,
+          "sampled_peak_mib": 15598,
+          "torch_peak_allocated_mib": 8001,
+          "torch_peak_reserved_mib": 15466
+        },
+        "passed": true,
+        "over_ok": true
+      }
+    ],
+    "relation_to_simulation": "The simulation predicted a 32,768-token pass at 15,929 MiB card peak and 12,970 MiB allocated; the card measured 15,596 and 12,946. The shipped-code OOM allocations on the card (3.37 and 3.45 GiB at 11,892 and 12,192 tokens) match the simulation's 3.37 GiB at 11,892.",
+    "not_measured": "The profile ceiling in deploy/systemd is unchanged. No bisect between 11,900 and 32,768 was run, and mixed image and text batches are not in this file."
   }
 }

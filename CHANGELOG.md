@@ -274,9 +274,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   rendered PDF page through the image path, and no weights, parameter names,
   precision digest or embedding-space identity change. Peak allocation at 17,840
   tokens fell from 18,947 to 10,112 MiB; 32,768 tokens now peak at 12,970 MiB and pass
-  under an allocator cap simulating the 16 GB RTX 2000 Ada, whose ceiling was 11,900.
-  A model whose head or method is not where expected is refused, not served at full
-  cost. Profile ceilings are unchanged until re-bisected on the card.
+  under an allocator cap simulating the 16 GB RTX 2000 Ada, whose ceiling was 11,900,
+  and on the card itself 32,760 tokens pass at a 15,596 MiB card peak of 16,380 MiB
+  while the shipped code ran out of memory at 11,892. A model whose head or method is
+  not where expected is refused, not served at full cost. Profile ceilings are
+  unchanged until bisected with the change.
 - Admit the next ingest job over a tree as soon as the previous job's outcome is
   readable (#225). The daemon held the tree's admission until the terminal record's
   write returned, so a client that read `completed` or `failed` and started again at
