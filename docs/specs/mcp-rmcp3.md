@@ -7,8 +7,8 @@ Plan position: goal g4, "MCP endpoint on the 2026-07-28 spec (rmcp 3.x)". Step s
 ports the endpoint. Step s11 adds OAuth authorization and runs `ingest_start` as an
 MCP Task. This design leaves room for s11 and does not build it.
 
-Authority: CLAUDE.md, the sections "One dispatch layer, two front doors" and
-"Provisioning", and rules 1 to 4. Related documents are
+Authority: CLAUDE.md, the section "One dispatch layer, two front doors" with its
+"Provisioning" subsection, and rules 1 to 4. Related documents are
 [daemon-protocol.md](../daemon-protocol.md),
 [model-operation-vocabulary.md](../model-operation-vocabulary.md),
 [mcp-deployment.md](../mcp-deployment.md) and the
@@ -28,6 +28,13 @@ Authority: CLAUDE.md, the sections "One dispatch layer, two front doors" and
   The 3.x line began with 3.0.0 on 2026-07-28. The GitHub repository is
   modelcontextprotocol/rust-sdk.
 - rmcp 2.2.0, the version in `Cargo.lock` today, read the same way for comparison.
+
+Every claim this design makes about rmcp 3.14 behavior was **read from source,
+not run**. Section 2 opens the implementation with a spike that runs them, and
+names the fallback for each one that fails.
+
+Decisions marked **the planner's call** were made in this design, not by the
+operator. They are the ones to check while reading.
 
 ## 1. Today
 
@@ -106,7 +113,7 @@ read. No request depends on an earlier one. The only state shared between reques
 is process state that does not belong to any client: the per-database pool cache
 and the admission budgets.
 
-### Decision: one stateless server for both protocol eras
+### Decision: one stateless server for both protocol eras (the planner's call)
 
 The spec calls a server that answers both modern and legacy clients "dual-era".
 HADES will be dual-era and stateless in both eras. A modern client gets
@@ -119,6 +126,31 @@ Supported versions, overriding `ServerHandler::supported_protocol_versions`:
 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. The 2024-11-05 HTTP+SSE era is
 not served, as today.
 
+### First step: a spike that runs the rmcp claims
+
+**The planner's call.** The implementation PR starts with a throwaway spike. It
+proves the rmcp 3.14 behavior this design relies on before any HADES code moves.
+The spike serves a stub `ServerHandler` with one tool through
+`StreamableHttpService` and the configuration below. It drives that stub with two
+real clients. The legacy client is rmcp 3.14's client pinned to 2025-11-25, and
+the repository's Python checker in legacy mode. The modern client is rmcp 3.14's
+client at 2026-07-28.
+
+The table lists each claim, where this design got it, and the fallback if the
+spike shows it false.
+
+| Claim | Read from source | Fallback if the spike fails it |
+|---|---|---|
+| With `legacy_session_mode(false)`, a legacy `initialize` is answered with no `Mcp-Session-Id` | The stateless branch of `handle_post` in `transport/streamable_http_server/tower.rs` | Modern-only. Drop the legacy versions and tell legacy clients to upgrade. |
+| Legacy follow-up requests with no session ID are served | The same branch, through `NegotiatingStatelessHttpService` | Modern-only, as above. |
+| `Extension<http::request::Parts>` is present on every stateless path, modern and legacy | Both `serve_negotiated_request_directly` and the legacy stateless path insert `Parts` into the request extensions | Keep the policy on the server struct for s10, as today, and move it onto the request in s11. |
+| `with_max_request_body_bytes` raises the 4 MiB default to 16 MiB | `DEFAULT_MAX_REQUEST_BODY_BYTES` and `expect_json` | Keep HADES's outer 16 MiB layer and record 4 MiB as the new MCP limit, under Changed. |
+| A listed Origin passes. An unlisted, `null` or malformed one gets 403. A missing one passes. An empty list with `enforce_origin_validation()` refuses every present Origin. | `validate_origin_header` and `origin_is_allowed` | Write the Origin check as HADES's own tower layer, the alternative in section 5. |
+| `NeverSessionManager` never mints a session ID, and GET and DELETE get 405 | `session/never.rs` and `StreamableHttpService::handle` | Stop and re-plan. This is the core of the port. |
+
+The spike's evidence goes in the implementation PR description. Its code is not
+merged.
+
 ### API changes, file by file
 
 | File | Change |
@@ -128,7 +160,7 @@ not served, as today.
 | `crates/hades-cli/src/commands/mcp_sessions.rs` | Delete. Its response-size bound moves into `mcp_server.rs`. Remove `mod mcp_sessions` from `commands/mod.rs`. |
 | `crates/hades-cli/src/commands/mcp_memory_benchmark.rs` | Keep the opt-in, ignored benchmark, retargeted at stateless JSON responses. It is included from `mcp_server.rs` instead of `mcp_sessions.rs`. |
 | `crates/hades-cli/src/commands/transport_limits.rs` | Behavior unchanged. Rewrite the `MCP_CONNECTION_LIFETIME` comment, which explains the lifetime in terms of sessions. |
-| `crates/hades-cli/src/commands/daemon.rs` | Pass the resolved Origin allowlist and the MCP shutdown token into `build_app`. |
+| `crates/hades-cli/src/commands/daemon.rs` | Pass the resolved Origin allowlist and the MCP shutdown token into `build_app`. Drain in-flight dispatches on shutdown, as described below. |
 | `crates/hades-cli/src/main.rs` | New `--mcp-allowed-origin` flag. See section 3. |
 | `crates/hades-core/src/config/types.rs` | New optional `mcp` section holding `allowed_origins`, with `#[serde(default)]` so existing YAML still loads. |
 | `config/hades.yaml` | Commented example of the `mcp` section. |
@@ -172,17 +204,63 @@ Inside `mcp_server.rs`:
    gives up on a slow `kg_add_edge` or on `ingest_start` while it records the child
    must not leave a write half done. `run` therefore spawns `handle_request` on its
    own task and awaits the join handle. Dropping the HTTP future then drops only the
-   wait. A process-wide semaphore of 64 in-flight dispatches bounds the spawned
-   tasks and replaces the request budget that `mcp_sessions.rs` held. When it is
-   full the tool answers with an error that says the endpoint is busy and to retry
-   with backoff. Every dispatch still ends within the 60-second `REQUEST_TIMEOUT`.
+   wait. Every dispatch still ends within the 60-second `REQUEST_TIMEOUT`. The
+   in-flight budget and shutdown are described next.
 
-5. **Response bound.** `run` measures the serialized result against the same
+5. **The in-flight budget.** **The planner's call.** A process-wide semaphore of
+   64 dispatch permits bounds the spawned tasks. It replaces the request budget that
+   `mcp_sessions.rs` held. `run` takes a permit first, before
+   `PoolCache::entry_for`, so a refused call costs nothing, not even a pool lookup.
+   The permit moves into the spawned task and is released only when the dispatch
+   ends, whether or not anyone is still waiting for it.
+
+   Three limits of 64 then apply, and they count different things. The listener
+   cap counts open TCP connections. The body permit in `enforce_body_limit` is held
+   across `next.run`, so it counts HTTP requests on `/mcp` that have not returned a
+   response. The dispatch permit counts dispatches that have not finished. The axum
+   server here speaks HTTP/1.1 only, so a connection carries one request at a time.
+   While every client stays connected, the first two limits keep dispatches at 64
+   or fewer, and the third never refuses. It refuses only when clients abandon
+   dispatches. A client that disconnects frees its connection and body permit at
+   once, but its dispatch runs on to completion. A client that disconnects and
+   retries in a loop can therefore fill the 64 dispatch permits while holding few
+   connections. So the busy refusal is reachable, and it is the limit that stops
+   that loop from piling up work.
+
+   A busy refusal is a tool result, not a JSON-RPC error, in the existing tool
+   error style: `isError` is true and the text is the HADES envelope with
+   `success: false`, the stable code `MCP_BUSY`, and a message that says the
+   endpoint has 64 calls in flight and to retry with backoff. The dispatcher is
+   never called.
+
+6. **Shutdown drains in-flight dispatches.** **The planner's call.** Today
+   `daemon.rs` cancels the MCP token and waits 5 seconds for the serve task. Detached
+   dispatch tasks would outlive that wait. So the spawned tasks are tracked in a
+   `tokio_util::task::TaskTracker`, and shutdown runs in this order:
+
+   1. Stop admitting. A shared flag flips, and any call that arrives after it gets a
+      tool result with `isError` true and the code `MCP_SHUTTING_DOWN`. Then the
+      MCP token is cancelled, so axum stops accepting connections, and the
+      existing 5-second wait for the serve task runs.
+   2. Close the tracker and wait for it, bounded by **30 seconds**. Each dispatch
+      holds its permit until it ends, so the wait ends when the last one does.
+   3. If 30 seconds pass, log one `warn` with the number of dispatches still running
+      and the tool name of each, then return. The tokio runtime drops those tasks
+      when the daemon exits. A dispatch dropped that way is cut short exactly as one
+      that reaches its own timeout, and the log is how an operator knows to check
+      what it was writing.
+
+   The bound is shorter than the 60-second request timeout on purpose. With the
+   5-second serve wait and the ingest-job drain that already follows, the daemon
+   still stops inside systemd's default 90-second stop timeout. The daemon unit
+   sets no `TimeoutStopSec` of its own.
+
+7. **Response bound.** `run` measures the serialized result against the same
    2 MiB limit and, when it is over, returns the same JSON-RPC internal error with
    the message `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB`. A
    client sees the same error as today.
 
-6. **A dispatcher seam.** `run` calls a small `Dispatcher` trait instead of
+8. **A dispatcher seam.** `run` calls a small `Dispatcher` trait instead of
    `PoolCache` plus `service::handle_request`. The production implementation is
    exactly those two. Tests supply a fake that records the policy and payload it
    was given. This is what lets the protocol tests in section 4 run without
@@ -238,9 +316,17 @@ Concretely:
 - The `Authority` extension is written only by the middleware. It is never parsed
   from the body or from `_meta`. A client cannot add an HTTP extension, because
   extensions are server-side request state, not headers.
-- `run` builds the daemon frame from the typed tool arguments. The frame has no
-  `session` field, so the service layer resolves the session to the policy
-  ceiling. The tool argument schemas have no `session` field either.
+- `run` builds the daemon frame from the typed tool arguments. The authority
+  field is the top-level `session` on the frame, beside `command` and `params`.
+  `run` never sets it, so the service layer resolves the session to the policy
+  ceiling.
+- Two tools do take an argument named `session`, and it is a different thing.
+  `reading_context` (`ReadingReadArgs`, optional) and `reading_propose`
+  (`ReadingProposeArgs`, required) take a guided-reading session id. It goes into
+  the command's own parameters, `ReadRequest.session` and `Mutation.session`,
+  which `DaemonCommand` serializes under `params`. The service layer reads
+  authority only from the frame's top-level `session`, so a reading-session id can
+  never be read as an authority claim, whatever its value.
 - `clientInfo` and `clientCapabilities` from `_meta` are labels. HADES may log
   them. It never uses them to authorize anything.
 - The tier check and the provisioning limits stay in `hades-core::service`,
@@ -313,10 +399,12 @@ authenticate every connection.
 The spec's MUST is conditioned on the header being present. A request with no
 Origin is not from a browser page. Browsers attach `Origin` to every POST, and
 every MCP message is a POST, so the attack the check exists for always carries the
-header. The clients HADES serves are agent processes such as Claude Code and Codex,
-the repository's checker, and curl. None of them send `Origin`. Refusing a missing
-header would lock all of them out and block no browser. rmcp 3.x behaves the same
-way: a missing Origin passes and a present one must match.
+header. The clients HADES is known to serve are agent processes such as Claude
+Code and Codex, the repository's checker, and curl. As far as this design knows,
+none of them sends `Origin`. Open question 1 asks the operator to confirm that for
+the builds in use. Refusing a missing header would lock these clients out and
+block no browser. rmcp 3.x behaves the same way: a missing Origin passes and a
+present one must match.
 
 ### The allowlist
 
@@ -332,9 +420,19 @@ A higher source replaces a lower one. Lists are not merged, so the operator can
 always see the effective list in one place. The daemon logs that list once at
 startup.
 
-The default is an empty list, and an empty list refuses every present Origin. That
-is what rmcp's `enforce_origin_validation()` does. Without that call rmcp treats an
-empty list as "validation off", which is today's state.
+**The planner's call:** the default is an empty list, enforced from the first
+release, and an empty list refuses every present Origin. That is what rmcp's
+`enforce_origin_validation()` does. Without that call rmcp treats an empty list as
+"validation off", which is today's state. rmcp logs each refusal at `warn` with
+the refused Origin's value. That log line is how an operator learns what to add to
+the list when a client starts getting 403. The implementation PR checks that the
+line carries the value and adds a HADES log line if it does not.
+
+A warn-only first release, which logs a would-be refusal but serves the request,
+was considered and rejected. The spec's rule is a MUST, so warn-only would ship a
+release that is knowingly out of spec on the one check this step exists to add.
+And the refusal is cheap to undo: the operator adds the logged Origin to the list
+and restarts.
 
 Each entry is an RFC 6454 origin: a scheme, a host and an explicit port, or `:*`
 for any port. The literal `null` matches a sandboxed page's `Origin: null` and
@@ -417,11 +515,15 @@ Each case states what it proves:
   recorded policy equals the startup policy, and the payload is the expected
   daemon frame with no `session` field. A refusal from the fake comes back as
   `isError` with the envelope intact.
-- **Authority comes from the transport.** The same call carrying
-  `"session": "admin"` in its arguments, extra `_meta` keys and an
-  `X-Hades-Session: admin` header still records the startup policy. A router
-  built without the authority middleware refuses the call and the fake records
-  nothing.
+- **Authority comes from the transport.** This case uses `orient`, which has no
+  argument named `session`, never a reading tool. An `orient` call that adds an
+  unknown `"session": "admin"` argument, extra `_meta` keys and an
+  `X-Hades-Session: admin` header still records the startup policy, and the
+  recorded frame has no top-level `session`. A router built without the authority
+  middleware refuses the call and the fake records nothing.
+- **A reading-session id is not authority.** A `reading_context` call with
+  `"session": "admin"` records the startup policy. The value appears only as
+  `params.session` in the recorded frame, never as the top-level `session`.
 - **Origin.** A disallowed Origin with a valid token gets 403 and the fake is never
   called. So do `Origin: null` and a malformed Origin. An allowed Origin gets 200.
   No Origin gets 200. With the default empty list, any Origin gets 403. Startup
@@ -434,14 +536,33 @@ Each case states what it proves:
   and a `supported` list. A header that disagrees with `_meta` gets 400 with
   -32020. A modern `tools/call` without `Mcp-Name` gets 400 with -32020.
 - **Bounds.** A dispatch result over 2 MiB becomes the `MCP_RESPONSE_TOO_LARGE`
-  error with the original id. A full in-flight budget gives the busy error. A
-  dropped HTTP future does not cancel a dispatch the fake is still running.
+  error with the original id. A dropped HTTP future does not cancel a dispatch the
+  fake is still running.
+- **Busy.** The test holds the fake's dispatches open and fills a budget sized to
+  2 for the test. The next `tools/call` returns HTTP 200 with a tool result whose
+  `isError` is true and whose text is an envelope with `error_code` `MCP_BUSY`. It
+  is not a JSON-RPC error, and the fake records no third call. Releasing one
+  dispatch lets the next call through.
+- **Shutdown.** After the admission flag flips, a call gets `isError` with
+  `MCP_SHUTTING_DOWN` and the fake records nothing. A drain over a dispatch that
+  ends in time returns at once. A drain over one that never ends returns at the
+  bound, which the test shortens, and logs the warning with the tool name.
 
 The tests already in `mcp_server.rs` stay: bearer 401, Host 403, body 413 and 408,
-`/healthz`, token-file parsing, the bind policy and the database allowlist. The two
-tests built on the ArangoDB HTTP mock (`cursor_mock`) also stay, so one path still
-runs the real service layer under the agent policy without a database. The
+`/healthz`, token-file parsing, the bind policy and the database allowlist. The
 `mcp_sessions.rs` tests go with that file.
+
+The two tests built on the ArangoDB HTTP mock (`cursor_mock`),
+`mcp_smell_report_dispatches_database_only_under_agent_policy` and
+`mcp_lookup_forwards_indexed_query_at_network_agent_ceiling`, also stay, so one
+path still runs the real service layer under the agent policy without a database.
+**The planner's call:** they keep calling the tool methods directly and do not move
+to the router. The tool methods now take `Extension<http::request::Parts>`, so a
+small test helper builds `Parts` with an `Authority` for `agent_only()` in its
+extensions and passes it in. That is the test request context. `HadesMcpServer::new`
+takes the production dispatcher built from the mocked pool cache and no longer
+takes a policy. The router-level path is already
+covered by the fake-dispatcher tests above.
 
 ### How CI runs them
 
@@ -473,7 +594,7 @@ about 900 lines of the hardest code in the crate and turns its budgets into one
 semaphore. The cost is that legacy clients lose SSE resume and session-scoped
 cancellation, which section 2 covers.
 
-**Recommendation: stateless now.**
+**Recommendation, the planner's call: stateless now.**
 
 ### Modern-only, or dual-era
 
@@ -485,7 +606,7 @@ on the client machines speak. Dual-era costs nothing extra in rmcp: it is the sa
 configuration with legacy versions left in the supported list. A later change can
 drop the legacy versions once the clients are known to be modern.
 
-**Recommendation: dual-era, stateless in both eras.**
+**Recommendation, the planner's call: dual-era, stateless in both eras.**
 
 ### rmcp's Origin check, or our own tower layer
 
@@ -496,7 +617,7 @@ silently and that it runs after HADES's bearer layer. A layer of our own could r
 first and also cover `/healthz`. But it would duplicate the matcher, and two
 matchers can disagree. `/healthz` returns a constant and needs no protection.
 
-**Recommendation: rmcp's built-in check**, with HADES validating the list at
+**Recommendation, the planner's call: rmcp's built-in check**, with HADES validating the list at
 startup and passing `enforce_origin_validation()` so that an empty list is strict.
 
 ### Policy on the server struct, or on the request
@@ -506,7 +627,7 @@ have to rebuild the factory and touch every tool anyway. Moving it to a request
 extension now is mechanical, adds one fail-closed check, and makes s11 a change
 to the middleware only.
 
-**Recommendation: on the request, in s10.**
+**Recommendation, the planner's call: on the request, in s10.**
 
 ### Honor client disconnect, or detach dispatch
 
@@ -517,7 +638,7 @@ leaves partial state with no record. Detaching matches the Unix transport. Real
 cancellation for long work arrives in s11 as `tasks/cancel`, which is explicit and
 reaches the job, not the HTTP request.
 
-**Recommendation: detach, bounded by a semaphore and the existing timeout.**
+**Recommendation, the planner's call: detach, bounded by the dispatch budget, the existing timeout and the shutdown drain.**
 
 ## 6. What s11 needs, and where it plugs in
 
@@ -572,12 +693,21 @@ reaches the job, not the HTTP request.
 
 ## 7. Open questions for the operator
 
-1. **Which protocol do the agent clients actually speak?** The design is
-   dual-era. If every client in use (the Claude Code installs on the client
-   machines, and the Codex build behind the reading desk) already speaks
-   2026-07-28, s10 can be modern-only. That drops the legacy versions, the legacy
-   tests and the checker's `--legacy` mode. If any client is legacy, dual-era
-   stays.
+1. **What do the clients in use actually send?** This covers the Claude Code
+   installs on the client machines, the Codex build behind the reading desk, and
+   anything else pointed at `/mcp`. There are two parts.
+   - Protocol version. The design is dual-era. If every client already speaks
+     2026-07-28, s10 can be modern-only. That drops the legacy versions, the legacy
+     tests and the checker's `--legacy` mode. If any client is legacy, dual-era
+     stays.
+   - Origin header. Does any client send `Origin` to `/mcp`? Candidates are a
+     browser-hosted client, MCP Inspector, or an Electron-based Codex. With the
+     empty default allowlist, such a client gets 403 after the upgrade.
+
+   Recommendation: keep dual-era. Keep Origin enforcement on with an empty
+   default, and rely on the `warn` line that names each refused Origin so the
+   operator can add it. A warn-only first release would knowingly break the
+   spec's MUST.
 2. **Should a client disconnect cancel read-only calls?** The design detaches
    every dispatch, so nothing a client abandons is cut short. Cancelling
    Agent-tier reads on disconnect would free capacity sooner, but it would need a
