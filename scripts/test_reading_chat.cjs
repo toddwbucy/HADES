@@ -41,7 +41,7 @@ async function main() {
   }
   async function tool(name, args) {const result = await rpc('tools/call', {name, arguments:{db:database,...args}}); assert(!result.isError, JSON.stringify(result)); const data = JSON.parse(result.content.find(c => c.type === 'text').text); assert(data.success, JSON.stringify(data)); return data.data;}
   await rpc('initialize', {protocolVersion:'2024-11-05', capabilities:{}, clientInfo:{name:'reading-chat-contract', version:'1'}});
-  await fetch(mcp, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'application/json', Accept:'application/json, text/event-stream', 'Mcp-Session-Id':session}, body:JSON.stringify({jsonrpc:'2.0', method:'notifications/initialized'})});
+  await fetch(mcp, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'application/json', Accept:'application/json, text/event-stream', ...(session ? {'Mcp-Session-Id':session} : {})}, body:JSON.stringify({jsonrpc:'2.0', method:'notifications/initialized'})});
   assert((await rpc('tools/list', {})).tools.some(t => t.name === 'reading_exchange_context'));
   const denied = await rpc('tools/call', {name:'kg_create', arguments:{db:database, name:'must_not_create'}});
   assert(denied.isError && JSON.stringify(denied).includes('guided reading'));
