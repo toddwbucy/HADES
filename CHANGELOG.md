@@ -514,6 +514,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Documentation
 
+- Add the plan step s10 design `docs/specs/mcp-rmcp3.md`: port the MCP endpoint to
+  rmcp 3.14 and the 2026-07-28 specification, stateless for both protocol eras, with
+  per-request authority from the HTTP layer and a startup-validated Origin allowlist.
+
 - Refresh the README around the human-agent workspace, guided reading, MCP,
   graphable import, and source retrieval. Separate system installation into its
   own guide and distinguish mapped content from semantic retrieval readiness.
