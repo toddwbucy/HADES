@@ -214,13 +214,14 @@ fn docling_json() -> Vec<u8> {
 }
 
 /// Every fixture of the Python test, `.markdown` included, keyed by extension.
+/// `json` is not here: docling JSON is refused (security fix F1), and
+/// `docling_json_is_refused` holds Python's fixture to that.
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let text = |s: String| s.into_bytes();
     vec![
         ("docx", docx()),
         ("pptx", pptx()),
         ("xlsx", xlsx()),
-        ("json", docling_json()),
         (
             "html",
             text(format!(
@@ -339,6 +340,29 @@ async fn audio_fails_closed() {
     );
     // The refusal names the format, as the spec asks.
     assert!(s.message().contains("audio"), "{}", s.message());
+}
+
+/// Python converted a DoclingDocument JSON; this service refuses one, because
+/// docling.rs's docling-JSON backend reads any file a picture's `uri` names
+/// (security fix F1). The refusal is fixed text, as INTERNAL.
+#[tokio::test]
+async fn docling_json_is_refused() {
+    let Some(models) = models() else { return };
+    let h = harness(&models).await;
+    let path = h.work.path().join("source.json");
+    std::fs::write(&path, docling_json()).unwrap();
+    let s = status(
+        h.client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .expect_err("docling JSON must not convert"),
+    );
+    eprintln!("format     json: refused: {}", s.message());
+    assert_eq!(s.code(), Code::Internal);
+    assert_eq!(
+        s.message(),
+        "Docling extraction failed: Unsupported format: docling JSON input is not accepted"
+    );
 }
 
 /// The start of an MP4: an `ftyp` box naming the ISO base media brands, then

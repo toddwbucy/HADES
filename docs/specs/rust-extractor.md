@@ -129,10 +129,24 @@ sends Office files, HTML, CSV, AsciiDoc, VTT, JSON, XML, email, EPUB, images,
 audio and video to the extractor, not only PDF, text and LaTeX. The rule for
 s8 is parity:
 
-- **Every format the Python service converts today keeps converting.** The
-  gate is `services/tests/test_docling_formats.py`, ported to Rust: docx,
-  pptx, xlsx, json, html, md, txt, csv, adoc and vtt, each through gRPC,
-  each with non-empty `full_text` that contains the fixture sentence.
+- **Every format the Python service converts today keeps converting,** except
+  docling JSON (below). The gate is `services/tests/test_docling_formats.py`,
+  ported to Rust: docx, pptx, xlsx, html, md, txt, csv, adoc and vtt, each
+  through gRPC, each with non-empty `full_text` that contains the fixture
+  sentence.
+- **Docling JSON is refused** (security fix F1). docling.rs's
+  docling-JSON backend reads every file a picture's `image.uri` names, absolute
+  or relative to the JSON, and ignores `fetch_images(false)`; picture OCR then
+  puts that file's text into `full_text`. So a caller's JSON could read any
+  file the service user can, past the MCP ingest roots. The service refuses
+  any input whose docling.rs format is `JsonDocling`, by the format
+  `SourceDocument::from_file` resolves (the extension, else the sniffed
+  bytes), with INTERNAL "Docling extraction failed: Unsupported format:
+  docling JSON input is not accepted". It also restricts docling.rs to every
+  other format, so nothing inside a conversion reaches that backend. A `.json`
+  is `JsonDocling` whatever it holds, a notebook included; `.ipynb` and
+  `.boxnote` still convert, because their backends read only the file's own
+  bytes.
 - **docling.rs output may differ from Python's in wording and layout.**
   That is not a contract change. The contract is the fields and their
   meaning, not byte-identical Markdown.

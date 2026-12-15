@@ -1309,3 +1309,188 @@ fn document_extensions_are_all_supported() {
     expected.extend([".rst", ".gz", ".tgz"].map(String::from));
     assert_eq!(declared, expected);
 }
+
+// ---------------------------------------------------------------------------
+// docling JSON input (security fix F1), against the real docling.rs converter
+// ---------------------------------------------------------------------------
+
+/// The text the secret file holds. It must never come back to the client.
+const SECRET: &str = "HADES secret marker 7f3a";
+
+/// The real service over one `DoclingConverter`. The models directory holds
+/// empty stand-ins: docling JSON never reaches the ML pipeline, and these
+/// inputs must be refused before anything would load it.
+struct Real {
+    client: ExtractionClient,
+    server: tokio::task::JoinHandle<()>,
+    work: tempfile::TempDir,
+    _sock: tempfile::TempDir,
+    _models: tempfile::TempDir,
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn real_harness() -> Real {
+    use hades_extractor::docling_converter::DoclingConverter;
+    let models = models_dir();
+    let config = config(models.path(), &[("HADES_EXTRACTOR_WORKERS", "1")]);
+    let workers = vec![DoclingConverter::new(&config)];
+    let service = Arc::new(ExtractorService::new(config, workers).unwrap());
+    let sock = tempfile::tempdir().unwrap();
+    let path = sock.path().join("extract.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let next = listener.accept().await.map(|(stream, _)| stream);
+        Some((next, listener))
+    });
+    let grpc = grpc_server(service);
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(grpc)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let client = ExtractionClient::connect_unix_at(&path).await.unwrap();
+    Real {
+        client,
+        server,
+        work: tempfile::tempdir().unwrap(),
+        _sock: sock,
+        _models: models,
+    }
+}
+
+/// A DoclingDocument JSON, written by docling.rs from Markdown, whose one
+/// picture references `uri` the way `--images referenced` writes it.
+fn docling_json_referencing(uri: &str) -> Vec<u8> {
+    let source = docling::SourceDocument::from_bytes(
+        "source.md",
+        docling::InputFormat::Md,
+        b"# Title\n\nBody text.\n\n![figure](figure.png)\n".to_vec(),
+    );
+    let doc = docling::DocumentConverter::new()
+        .convert(source)
+        .expect("Markdown converts")
+        .document;
+    let mut json = doc.export_to_json_value();
+    let pictures = json["pictures"].as_array_mut().expect("a pictures array");
+    assert_eq!(pictures.len(), 1, "the fixture has one picture");
+    pictures[0]["image"] = serde_json::json!({
+        "mimetype": "image/png",
+        "dpi": 72,
+        "size": {"width": 1.0, "height": 1.0},
+        "uri": uri,
+    });
+    serde_json::to_vec(&json).unwrap()
+}
+
+/// A readable file outside the request's directory, holding `SECRET`.
+fn secret_file() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secret.txt");
+    std::fs::write(&path, SECRET).unwrap();
+    (dir, path)
+}
+
+/// Whether the response or error carries the secret, its base64, or its path.
+fn leaks(text: &str, secret_path: &Path) -> bool {
+    use docling::base64::encode;
+    text.contains(SECRET)
+        || text.contains(&encode(SECRET.as_bytes()))
+        || text.contains(secret_path.to_str().unwrap())
+        || text.contains("secret.txt")
+}
+
+fn assert_refused(
+    result: Result<hades_core::persephone::extraction::ExtractResult, ExtractionError>,
+    secret_path: &Path,
+    what: &str,
+) {
+    match result {
+        Ok(r) => panic!(
+            "{what}: docling JSON converted (leaked: {}): {:?}",
+            leaks(&r.full_text, secret_path),
+            r.full_text
+        ),
+        Err(e) => {
+            let s = status(e);
+            assert_eq!(s.code(), Code::Internal, "{what}: {}", s.message());
+            assert!(!leaks(s.message(), secret_path), "{what}: {}", s.message());
+        }
+    }
+}
+
+/// F1: docling.rs's docling-JSON backend reads any file a picture's `uri`
+/// names, ignoring `fetch_images(false)`, and picture OCR would put its text
+/// in `full_text`. Such input is refused before conversion, under every name
+/// docling.rs would route to that backend.
+#[tokio::test]
+async fn docling_json_input_is_refused() {
+    let h = real_harness().await;
+    let (_secret_dir, secret) = secret_file();
+    let absolute = docling_json_referencing(secret.to_str().unwrap());
+    let file_url = docling_json_referencing(&format!("file://{}", secret.display()));
+
+    for (name, bytes) in [
+        ("doc.json", &absolute),
+        ("doc.JSON", &file_url),
+        // No extension, and one docling.rs does not know: it sniffs the bytes.
+        ("doc", &absolute),
+        ("doc.weird", &absolute),
+    ] {
+        let path = h.work.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let named = h.client.extract_file(&path, ExtractOptions::all()).await;
+        assert_refused(named, &secret, name);
+        let uploaded = h
+            .client
+            .extract_bytes(name, bytes.clone(), ExtractOptions::all())
+            .await;
+        assert_refused(uploaded, &secret, &format!("upload {name}"));
+    }
+
+    // The fixed message, without the caller's path or content.
+    let path = h.work.path().join("plain.json");
+    std::fs::write(&path, &absolute).unwrap();
+    let s = status(
+        h.client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        s.message(),
+        "Docling extraction failed: Unsupported format: docling JSON input is not accepted"
+    );
+
+    // The service still converts after refusing.
+    let md = h.work.path().join("note.md");
+    std::fs::write(&md, "# Note\n\nStill converting.\n").unwrap();
+    let r = h
+        .client
+        .extract_file(&md, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.full_text.contains("Still converting."), "{}", r.full_text);
+}
+
+/// docling.rs retries a failed conversion as the format its bytes sniff as,
+/// so docling JSON named as an Office file would reach the backend on the
+/// retry. The converter's allowed formats close that path.
+#[tokio::test]
+async fn docling_json_behind_another_extension_is_refused() {
+    let h = real_harness().await;
+    let (_secret_dir, secret) = secret_file();
+    let bytes = docling_json_referencing(secret.to_str().unwrap());
+    for name in ["doc.docx", "doc.pptx", "doc.xlsx", "doc.epub", "doc.odt"] {
+        let path = h.work.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let named = h.client.extract_file(&path, ExtractOptions::all()).await;
+        assert_refused(named, &secret, name);
+    }
+}

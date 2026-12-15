@@ -533,6 +533,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- `hades-extractor` refuses docling-JSON input (INTERNAL, "Unsupported format:
+  docling JSON input is not accepted"), by the format docling.rs itself resolves,
+  so a `.json` and docling JSON under an odd name or none are refused alike.
+  docling.rs's docling-JSON backend read every file a picture's `image.uri`
+  named, absolute or relative, despite `fetch_images(false)`, and picture OCR put
+  its text into `full_text`: any file the service user could read, past the MCP
+  ingest roots, and a `uri` naming `/dev/zero` or a FIFO was read without bound.
+  The converter also restricts docling.rs to every other format, so no path
+  inside a conversion reaches that backend. Notebooks (`.ipynb`) and Box Notes
+  still convert; their backends read only the file's own bytes. Python converted
+  docling JSON, so `.json` loses parity.
 - Restrict provisioning writes to provisionable databases: `ingest.start` and
   `db.schema.init` now refuse any database whose name matches no provisioning
   prefix, named or defaulted, on every transport. Previously the prefix gated

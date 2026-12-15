@@ -13,7 +13,8 @@
 use std::sync::{Mutex, MutexGuard};
 
 use docling::{
-    ConversionStatus, DocumentConverter, MarkdownExportOptions, SourceDocument, WarmPipeline,
+    ConversionStatus, DocumentConverter, InputFormat, MarkdownExportOptions, SourceDocument,
+    WarmPipeline,
 };
 
 use crate::config::Config;
@@ -23,6 +24,48 @@ use crate::mapping::page_count;
 /// The docling.rs release this binary links, reported as
 /// `metadata["docling_rs_version"]`. Cargo pins it with `=2.100.1`.
 pub const DOCLING_RS_VERSION: &str = "2.100.1";
+
+/// The refusal for docling-JSON input. Fixed, so neither the caller's path
+/// nor anything the file holds reaches the client or the journal.
+pub const DOCLING_JSON_REFUSED: &str = "Unsupported format: docling JSON input is not accepted";
+
+/// `ACCEPTED_FORMATS` lists every `InputFormat` but docling JSON, and an
+/// exhaustive match over the same list plus `JsonDocling` fails to compile
+/// if a docling.rs upgrade adds a format, so a new one is a decision rather
+/// than a silent admission. A name listed twice, or `JsonDocling` listed,
+/// is an unreachable pattern, which clippy's `-D warnings` refuses.
+macro_rules! accepted_formats {
+    ($($format:ident),+ $(,)?) => {
+        /// The formats docling.rs may convert: all of them but docling JSON.
+        ///
+        /// docling.rs's docling-JSON backend inlines every picture whose
+        /// `image.uri` is a path or a `file://` URL by reading that file,
+        /// absolute or relative to the JSON's directory, and it does so even
+        /// with `fetch_images(false)` (docling 2.100.1,
+        /// `backend/docling_json.rs`, `inline_referenced_images`). Picture
+        /// OCR then puts the file's text into `full_text`, so a caller's JSON
+        /// could read any file the service user can, past the MCP ingest
+        /// roots; a `uri` naming `/dev/zero` or a FIFO is read without bound.
+        /// Handing docling.rs this list makes its own format gate refuse such
+        /// input on every path inside a conversion, its retry under the
+        /// sniffed format included, not only the first dispatch.
+        pub const ACCEPTED_FORMATS: &[InputFormat] = &[$(InputFormat::$format),+];
+
+        const _: fn(InputFormat) = |format| match format {
+            $(InputFormat::$format)|+ => {}
+            InputFormat::JsonDocling => {}
+        };
+    };
+}
+
+accepted_formats! {
+    Docx, Pptx, Html, Image, Pdf, Asciidoc, Md, Csv, Xlsx, Doc, Xls, Ppt, Odt, Ods, Odp,
+    XmlUspto, XmlJats, XmlXbrl, XmlRis, XmlDoclang, DocTags, Dclx, MetsGbs, Audio, Video,
+    Vtt, Ebcdic, Afp, Latex, Email, Epub, Mhtml, Rtf, Visio, Svg, Pages, Numbers, Keynote,
+    Abiword, WordPerfect, Works, Dbf, Dif, Sylk, QuattroPro, Lotus, StarOffice5, T602, Prn,
+    PalmDoc, Hwp, Cgm, MacWp, Lwp, Djvu, Text, Jsonl, Xml, Ipynb, Feed, Boxnote, Calendar,
+    MediaWiki, Plugin,
+}
 
 /// The service's conversion settings, fixed at startup.
 #[derive(Debug, Clone, Copy)]
@@ -46,7 +89,7 @@ impl Loaded {
         // the last of them, and with it the models.
         let warm = WarmPipeline::new();
         let build = |full_page: bool| {
-            DocumentConverter::new()
+            DocumentConverter::with_allowed_formats(ACCEPTED_FORMATS.iter().copied())
                 .warm_pipeline(&warm)
                 .ocr_engine("ppocr")
                 .ocr_lang("en")
@@ -120,6 +163,16 @@ impl Converter for DoclingConverter {
         // as it is: no `.md` copy is needed (R15(a)).
         let source =
             SourceDocument::from_file(&req.path).map_err(|e| ConvertError(e.to_string()))?;
+        // The format `from_file` resolved is the one the converter dispatches
+        // on: the extension, else the sniffed bytes, so docling JSON with an
+        // odd name or none is caught too. Refused here, before conversion,
+        // with a message of our own; `ACCEPTED_FORMATS` is the same refusal
+        // inside docling.rs. Notebooks (`.ipynb`) and Box Notes keep
+        // converting: their backends read only the file's own bytes. A
+        // `.json` holding either is still `JsonDocling` and is refused.
+        if source.format == InputFormat::JsonDocling {
+            return Err(ConvertError(DOCLING_JSON_REFUSED.to_string()));
+        }
 
         let result = {
             let mut guard = self.lock();
@@ -274,6 +327,144 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A DoclingDocument JSON whose one picture references `uri`.
+    fn docling_json_referencing(uri: &str) -> Vec<u8> {
+        let source = SourceDocument::from_bytes(
+            "source.md",
+            InputFormat::Md,
+            b"# Title\n\n![figure](figure.png)\n".to_vec(),
+        );
+        let mut json = DocumentConverter::new()
+            .convert(source)
+            .unwrap()
+            .document
+            .export_to_json_value();
+        json["pictures"][0]["image"] = serde_json::json!({
+            "mimetype": "image/png",
+            "dpi": 72,
+            "size": {"width": 1.0, "height": 1.0},
+            "uri": uri,
+        });
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    /// F1: a picture `uri` naming a FIFO would block docling.rs's read
+    /// forever (and `/dev/zero` would read without bound). The refusal comes
+    /// before anything opens it. On a regression the conversion blocks; the
+    /// test then opens the FIFO's write end to free it, and fails.
+    #[test]
+    fn docling_json_never_opens_a_referenced_fifo() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let path = dir.path().join("doc.json");
+        std::fs::write(&path, docling_json_referencing(fifo.to_str().unwrap())).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let converting = std::thread::spawn(move || {
+            let c = DoclingConverter::new(&config());
+            let out = c.convert(&ConvertRequest {
+                path,
+                full_page_ocr: false,
+            });
+            let _ = tx.send(out.map(|o| o.markdown).map_err(|e| e.0));
+        });
+        let outcome = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // A reader is blocked in open(2); a non-blocking writer frees it.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
+                converting.join().unwrap();
+                panic!("the conversion opened the FIFO a picture referenced");
+            }
+        };
+        converting.join().unwrap();
+        assert_eq!(outcome.unwrap_err(), DOCLING_JSON_REFUSED);
+    }
+
+    /// The notebook and Box Note backends read only their own bytes, so they
+    /// stay; a `.json` is docling.rs's docling-JSON format whatever it holds,
+    /// so a notebook saved as `.json` is refused with the rest.
+    #[test]
+    fn notebooks_and_box_notes_convert_but_any_json_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "HADES secret marker").unwrap();
+        let notebook = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [
+                    "# Notebook\n",
+                    "HADES notebook sentence\n",
+                    format!("![x]({})\n", secret.display()),
+                ],
+            }],
+        })
+        .to_string();
+        let box_note = serde_json::json!({"doc": {"type": "doc", "content": [{
+            "type": "paragraph",
+            "content": [{"type": "text", "text": "HADES box note sentence"}],
+        }]}})
+        .to_string();
+
+        let c = DoclingConverter::new(&config());
+        let convert = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            c.convert(&ConvertRequest {
+                path,
+                full_page_ocr: false,
+            })
+        };
+        for (name, body, sentence) in [
+            ("nb.ipynb", &notebook, "HADES notebook sentence"),
+            // Extensionless: docling.rs sniffs a notebook by its keys.
+            ("nb", &notebook, "HADES notebook sentence"),
+            ("note.boxnote", &box_note, "HADES box note sentence"),
+        ] {
+            let out = convert(name, body).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(out.markdown.contains(sentence), "{name}: {}", out.markdown);
+            assert!(!out.markdown.contains("HADES secret marker"), "{name}");
+        }
+        for (name, body) in [("nb.json", &notebook), ("note.json", &box_note)] {
+            assert_eq!(convert(name, body).unwrap_err().0, DOCLING_JSON_REFUSED);
+        }
+    }
+
+    /// docling.rs's own format gate admits everything but docling JSON, so
+    /// no route inside a conversion, its sniffing retry included, reaches
+    /// the docling-JSON backend.
+    #[test]
+    fn accepted_formats_are_every_format_but_docling_json() {
+        assert!(!ACCEPTED_FORMATS.contains(&InputFormat::JsonDocling));
+        for f in [
+            InputFormat::Pdf,
+            InputFormat::Md,
+            InputFormat::Text,
+            InputFormat::Latex,
+            InputFormat::MetsGbs,
+            InputFormat::Ipynb,
+            InputFormat::Boxnote,
+            InputFormat::Docx,
+            InputFormat::Image,
+        ] {
+            assert!(ACCEPTED_FORMATS.contains(&f), "{f:?}");
+        }
     }
 
     #[test]
