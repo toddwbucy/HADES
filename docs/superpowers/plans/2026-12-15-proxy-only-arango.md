@@ -125,9 +125,9 @@ Work in `/home/todd/Projects/hades-worktrees/proxy-only-arango`, branch `docs/pr
 - Produces: `SocketConfig.fallback: bool` with a serde default function returning `true`. `ArangoError::Config(String)`, `kind()` → `ArangoErrorKind::Client`. `fn check_pinned_sockets(config: &HadesConfig) -> Result<(), ArangoError>` called first in `ArangoClient::from_config` when fallback is off.
 
 - [ ] **Step 1: Write the failing tests** in `config/mod.rs`, using its existing env-lock pattern: `fallback_defaults_to_true`, `yaml_fallback_false_parses`, `env_overrides_yaml_both_ways`, `bad_fallback_value_is_config_error` (`maybe` → message listing the six accepted values). In `transport.rs` tests: one test per row of spec 2.2 asserting `ArangoError::Config` with the exact message.
-- [ ] **Step 2:** `cargo test -p hades-core --lib config:: db::transport`. Expected: FAIL.
+- [ ] **Step 2:** `cargo test -p hades-core --lib config::`, then `cargo test -p hades-core --lib db::transport`. Expected: FAIL.
 - [ ] **Step 3:** Implement. Parse the env value the way `HADES_USE_GPU` is parsed at `types.rs:91`.
-- [ ] **Step 4:** Same command, then `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS. `test_client_from_config_defaults` still passes.
+- [ ] **Step 4:** Same two commands, then `cargo clippy --workspace --all-targets -- -D warnings`. Expected: PASS. `test_client_from_config_defaults` still passes.
 - [ ] **Step 5:** Commit `feat(db): database.sockets.fallback, checked at client build (s12b)`.
 
 ### Task B2: Resolution without fallback, and the two typed errors

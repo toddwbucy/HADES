@@ -245,8 +245,8 @@ refusing database drop and every user or grant change, not the grant itself.
    |---|---|---|
    | `arangodb` | the ArangoDB service user and `arango-proxy` | open the server socket |
    | `arango-proxy` | the proxy user only | nothing beyond being the proxies' own group |
-   | `arango-ro` | the HADES daemon's user, any read-only client | connect to the read-only proxy socket |
-   | `arango-rw` | the HADES daemon's user | connect to the read-write proxy socket |
+   | `arango-ro` | the HADES daemon (system unit: granted by the drop-in's `SupplementaryGroups=`, the account is not a member; user unit: the account), any read-only client | connect to the read-only proxy socket |
+   | `arango-rw` | the HADES daemon (same rule as `arango-ro`) | connect to the read-write proxy socket |
 
 2. **Socket modes.** The server socket is `0660` and group `arangodb`; each
    proxy socket is owned by `arango-proxy`, mode `0660`, with group `arango-ro`
@@ -309,7 +309,20 @@ refusing database drop and every user or grant change, not the grant itself.
    ```
 
    The extractor and trainer units carry no ArangoDB group in any install,
-   because neither has an ArangoDB client. User unit: add the account with
+   because neither has an ArangoDB client. On a host that ran the older units,
+   which listed `arangodb`, a running process keeps the groups it started with
+   and the daemon restart does not reach it, so it could still open the server
+   socket and bypass the proxies. The extractor reads untrusted documents, so
+   install the current unit files and restart both if they are running:
+
+   ```sh
+   install -m 644 services/systemd/hades-extractor.service \
+       services/systemd/hades-trainer.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl try-restart hades-extractor hades-trainer
+   ```
+
+   User unit: add the account with
    `usermod -aG arango-ro,arango-rw <user>` and take it out of `arangodb`
    (`gpasswd -d <user> arangodb`). The user manager keeps the groups it started
    with, so run `systemctl restart user@<uid>` (or reboot).
@@ -361,7 +374,21 @@ cause: `DATABASE_UNAVAILABLE` means the socket is missing, refusing, or the
 proxy cannot reach ArangoDB (retry later); `PROXY_REFUSED` means the proxy will
 never allow that request (do not retry). For a system-unit install, also:
 
-- `id hades` lists `arango-ro` and `arango-rw` and does not list `arangodb`.
+- `id hades` does not list `arangodb`. It need not list `arango-ro` or
+  `arango-rw`: the drop-in grants those to the daemon process, not the account.
+- The daemon's own groups include both proxy groups. `Groups:` holds numeric
+  GIDs, so resolve them:
+
+  ```sh
+  pid=$(systemctl show -p MainPID --value hades-daemon)
+  grep '^Groups:' /proc/$pid/status
+  getent group arango-ro arango-rw
+  ```
+
+- No running extractor or trainer process holds the `arangodb` GID. For each
+  of `hades-extractor` and `hades-trainer` that is running, repeat the `pid=` and
+  `grep` lines with that unit name and compare the `Groups:` line with
+  `getent group arangodb`.
 - `systemctl show -p SupplementaryGroups hades-daemon` prints
   `SupplementaryGroups=weaver-admin arango-ro arango-rw`, with no `arangodb`.
 

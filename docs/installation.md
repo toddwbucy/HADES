@@ -199,6 +199,17 @@ sudo chown root:hades /etc/hades/daemon.conf
 sudo chmod 640 /etc/hades/daemon.conf
 ```
 
+For a proxy-only install (see step 5), replace the two socket lines and add the
+fallback switch. Environment values override the YAML, so leaving the direct
+socket on both lines would give both routes the same path, and startup refuses
+that when the fallback is off:
+
+```bash
+ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock
+ARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock
+ARANGO_SOCKET_FALLBACK=false
+```
+
 The daemon needs an explicit database at startup. `_system` is used here for
 administration, not as a research destination. The Unix daemon serves that one
 database. For guided reading, run a daemon against the chosen reading database

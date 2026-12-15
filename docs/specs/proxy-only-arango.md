@@ -919,7 +919,10 @@ HADES fails closed. This is the step's acceptance check:
 13. With the daemon running, the same write over the daemon socket returns
     `DATABASE_UNAVAILABLE`. Start `arango-rwproxy` again. The next write
     succeeds without restarting the daemon.
-14. Repeat 12 and 13 for `arango-roproxy` with a read such as `hades db get`.
+14. Repeat 12 and 13 for `arango-roproxy` with a read that takes the reader
+    route, `hades db graph list` and daemon `db.graph.list`. `hades db get`
+    runs AQL, which takes the writer route when the sockets differ, so it
+    succeeds while roproxy is stopped (evidence check 4.3-14).
 15. Stop ArangoDB with both proxies up. A request returns
     `DATABASE_UNAVAILABLE` with "cannot reach ArangoDB". Start ArangoDB again.
 
