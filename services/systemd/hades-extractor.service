@@ -1,5 +1,5 @@
 [Unit]
-Description=HADES Document Extraction Service (Docling gRPC)
+Description=HADES Document Extraction Service (docling.rs gRPC)
 Documentation=https://github.com/toddwbucy/HADES
 After=network.target
 StartLimitIntervalSec=300
@@ -21,12 +21,10 @@ SupplementaryGroups=weaver-admin arangodb
 # and systemd removes a unit's RuntimeDirectory on stop — so any one service
 # stopping unlinked the OTHER services' live sockets (observed 2026-07-20:
 # starting the extractor clobbered hades.sock and training.sock).
-# /var/cache/hades for HF model cache — referenced by ReadWritePaths below.
-CacheDirectory=hades
-CacheDirectoryMode=0755
 
-WorkingDirectory=@SERVICES_DIR@
-ExecStart=@SERVICES_DIR@/.venv/bin/python -m extraction.server
+# @BIN_DIR@ is substituted with the directory holding hades-extractor at
+# install time. No WorkingDirectory: the binary reads absolute paths only.
+ExecStart=@BIN_DIR@/hades-extractor
 
 # Environment from config file
 EnvironmentFile=/etc/hades/extractor.conf
@@ -38,13 +36,22 @@ RestartSec=10
 # Resource limits
 LimitNOFILE=65536
 LimitMEMLOCK=infinity
+# The extractor's share of VM 180's 64 GiB (docs/specs/rust-extractor.md,
+# "Memory budget"); the worker count is sized to a 12 GiB peak under it.
+MemoryMax=16G
 
 # Security hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-ReadWritePaths=/run/hades /var/cache/hades
+ReadWritePaths=/run/hades
+# The pinned docling.rs models, fetched by scripts/install/fetch_docling_models.sh.
+ReadOnlyPaths=/var/lib/hades/docling-models
+# The service makes no outbound connections and reads only the file it is
+# handed, so a mistake cannot become a network fetch.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
 
 # Logging
 StandardOutput=journal

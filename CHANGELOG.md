@@ -19,6 +19,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Add `hades-extractor` (`crates/hades-extractor`), the Rust gRPC extraction service
+  linking docling.rs, and `scripts/install/fetch_docling_models.sh` to provision its
+  models (step s8 of `docs/specs/rust-extractor.md`). The script fetches every file in
+  `docling-models.sha256` (about 2.1 GB, because that list is the only place the
+  exact set the pipeline loads is pinned), verifies each hash, deletes a mismatch,
+  and skips what is already verified, so a re-run makes no network calls.
 - Add the design for `hades-extractor`, a Rust gRPC extraction service that links
   docling.rs and replaces the Python Docling service behind the same socket and
   contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files
@@ -200,6 +206,20 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   identity, transaction and acknowledgment limitations (epic #12).
 - Document four compliance and linking command contracts, including verdict,
   filesystem, and partial-write limitations for the full audit (#12).
+
+### Changed
+
+- The extractor unit (`services/systemd/hades-extractor.service`) runs the
+  `hades-extractor` binary instead of the Python Docling service. It adds
+  `MemoryMax=16G`, `ReadOnlyPaths` for the models directory, and
+  `RestrictAddressFamilies=AF_UNIX` with `IPAddressDeny=any`, since the service
+  makes no outbound connections; `HF_HOME` and the `/var/cache/hades` write path
+  are gone. `extractor.conf` carries the new variables, and OCR, picture OCR and
+  formula enrichment are on by default.
+- Correct CLAUDE.md's ingest-paths note: it listed eight extractor extensions long
+  after `DOCUMENT_EXTENSIONS` grew; that list is now the authority.
+- The Python extractor under `services/extraction` is still in the tree until s9
+  retires it.
 
 ### Removed
 
