@@ -4,6 +4,13 @@ Status: design for the operator's approval. Nothing here is built yet.
 Implementation starts after approval, in two repositories: arango-unix-proxy
 and HADES.
 
+Decisions marked **Planner's call** were made by the planner after a builder
+check of this design. They are not open questions, but the operator should
+check each one. There are six: the `_system` cursor scan (1.4), the upstream
+Content-Length (1.5), typed error codes (2.4), the deliverable scope (3.0),
+the Go toolchain and landing order (3.6), and the cited line numbers, which
+were checked again against main.
+
 ## Why
 
 On the deployment VM (VM 180), ArangoDB will listen only on its Unix socket.
@@ -263,35 +270,69 @@ recommendation is that rwproxy refuses every write whose database is
 change rwproxy for any other client that writes to `_system`, which is open
 question 2.
 
+**Planner's call: cursor POSTs on `_system` get the write scan.** A cursor POST
+cannot simply be refused on `_system`. HADES sends all AQL through the writer
+when the reader and writer are split (`db/query.rs:146` and `:221`). So a
+read run with `--db _system` arrives at rwproxy as a cursor POST, and refusing
+it would break a legitimate read. Instead, if open question 2 is answered yes:
+
+- rwproxy applies the existing `ForbiddenAQLKeywords` scan from `ro_proxy.go`
+  to cursor POSTs whose database is `_system`, and only to those. A query with
+  a write keyword is refused.
+- It reads the body with a bounded peek of 1 MiB that caches the whole body.
+  A body above the bound is answered with `413` and never forwarded.
+- The duplicate `query` key check applies too, as it does on roproxy.
+- Cursor POSTs on every other database keep today's behaviour, with no scan.
+
+This is defence in depth, not a guarantee. The keyword scan is a text filter,
+and the `hades` user's `rw` grant on `_system` is still an administrator's
+grant. AQL cannot manage users or grants. The real limit on user and grant
+management is refusing `/_api/user` and `/_admin` (open question 4, section
+1.7).
+
 ### 1.5 Fixes the deployment needs
 
 These are not new routes, but VM 180 does not work without them.
 
 1. **Never forward a cut body.** `AllowReadWrite` decides cursor POSTs by
    method and path, before it calls the read-only check, so it no longer reads
-   the body for them. `ServeHTTP` also records whether any body read failed.
-   If one did, it answers `413` and forwards nothing, whatever the allow
-   function returned. This closes gap 2 for every route, not just cursors.
-2. **Socket mode and group are settings.** Two new environment variables.
+   the body for them (except on `_system`, as in 1.4). `ServeHTTP` also
+   records whether any body read failed. If one did, it answers `413` and
+   forwards nothing, whatever the allow function returned. This closes gap 2
+   for every route, not just cursors. The builder check confirmed gap 2 by
+   reading the same code: `rw_proxy.go` lines 56 and 67, the
+   `peek(128 * 1024)` in `ro_proxy.go` near line 72, and `ServeHTTP` in
+   `proxy_common.go` near lines 134 to 208.
+2. **Planner's call: keep the request's length upstream.** When the proxy does
+   not read the body, it passes `r.Body` to the upstream request without a
+   length (`proxy_common.go`, near line 195). Go then sends the body with
+   chunked transfer encoding. That already happens today for every unread
+   body, such as document writes and imports, and it would happen for cursor
+   POSTs once item 1 stops reading them. The fix sets
+   `upstreamReq.ContentLength = r.ContentLength`. HADES always sends a
+   `Content-Length`, so its requests reach ArangoDB with the same length they
+   left with. A client that itself sends chunked (`r.ContentLength` is `-1`)
+   is still forwarded chunked.
+3. **Socket mode and group are settings.** Two new environment variables.
    - `LISTEN_SOCKET_MODE`, an octal mode. The roproxy default becomes `0660`,
      because `0640` never let a group member connect. The rwproxy default
      stays `0600`.
    - `LISTEN_SOCKET_GROUP`, a group name. After listening, the proxy changes
      the socket's group to it. The process must be a member of that group.
      When the change fails, the proxy exits with an error naming the group.
-3. **Refusals say who refused.** Every refusal carries the response header
+4. **Refusals say who refused.** Every refusal carries the response header
    `X-Arango-Proxy: refused`. The status stays `403` and the body stays the
    current text. A failure to reach ArangoDB carries
    `X-Arango-Proxy: upstream-unavailable`, with the current `502`. ArangoDB
    itself also answers `403` when a user lacks a grant. The header lets HADES
    tell the two apart (section 2.4). A client that ignores the header sees no
    change.
-4. **Separate runtime directories.** The example units move to
+5. **Separate runtime directories.** The example units move to
    `RuntimeDirectory=arango-roproxy` and `RuntimeDirectory=arango-rwproxy`,
    mode `0755`. The socket mode is the gate. The directory only has to be
    reachable. The units also set `UMask=0077`, so the socket is never open to
    others before the mode is applied.
-5. **The examples' README tells clients the safe thing.** Today it says to
+6. **The examples' README tells clients the safe thing.** Today it says to
    add client users to `arango-proxy`, and the main README says the read-only
    socket is "group read". Both change. Clients join the group named in
    `LISTEN_SOCKET_GROUP`, the socket needs `0660` for a group member to
@@ -380,13 +421,13 @@ With `fallback: true`, nothing changes. With `fallback: false`:
 - the reader uses exactly `database.sockets.readonly`, and the writer uses
   exactly `database.sockets.readwrite`
 - neither borrows the other's socket. Today `effective_socket`
-  (`config/types.rs:165`) lets a reader with no socket use the writer's, which
+  (`config/types.rs:165`, doc comment from `:161`) lets a reader with no socket use the writer's, which
   would quietly give reads the write route
 - the direct socket `/run/arangodb3/arangodb.sock` is never tried
-  (`transport.rs:408`)
+  (`DIRECT_SOCKET`, `transport.rs:408`)
 - no TCP client is built, and `ARANGO_HOST` and `ARANGO_PORT` are ignored
 - the socket file is not checked for existence when the client is built. Today
-  `resolve_socket` (`transport.rs:411`) checks once and falls back for the life
+  `resolve_socket` (`transport.rs:411` to `:432`) checks once and falls back for the life
   of the client. So a daemon that started while a proxy was down kept the
   fallback route until it restarted. With the fallback off, the client keeps
   the configured path, and a proxy that comes back is used at the next request
@@ -443,12 +484,42 @@ another endpoint, because there is no other endpoint.
 
 ### 2.4 Error codes and messages
 
-For the daemon and MCP, `service::handler_error_code` (`service.rs:442`) gains
-two codes, checked before the generic `QUERY_FAILED` arm. They apply to every
-handler error that carries an `ArangoError` source. `db_create_database`
-(`dispatch.rs:1652` to `:1663`) wraps its error in a string today. It keeps the
-typed error instead, so it reports these codes too. `docs/daemon-protocol.md`
-gets both codes in its error table.
+**Planner's call: codes come from the error's source chain.** Today only
+`HandlerError::Query` carries an `ArangoError` as its source
+(`dispatch.rs:106`, mapped at `service.rs:442` to `:460`).
+`HandlerError::ServiceError` holds a `String` and has no source, so a database
+error formatted into it loses its type. So:
+
+- `service::handler_error_code` walks the error's source chain. When it finds
+  an `ArangoError` that is `EndpointUnavailable`, the code is
+  `DATABASE_UNAVAILABLE`. When it finds `ProxyRefused`, the code is
+  `PROXY_REFUSED`. Both checks run before the existing arms. Every other error
+  keeps the code it has today.
+- Every write path the live check uses keeps the `ArangoError` as a source,
+  instead of formatting it into a string:
+  - `db.insert` (`dispatch.rs:2274` to `:2279`) already returns
+    `HandlerError::Query` with the source. No change.
+  - `db.graph.create` (`dispatch.rs:3259` to `:3264`) already does too. No
+    change.
+  - `db.create_database` (`dispatch.rs:1652` to `:1663`) formats both its
+    connect error and its request error into `ServiceError`. Both become
+    `HandlerError::Query` with the source.
+  - ingest writes run in a child `hades` process that the daemon spawns
+    (`ingest.start`, `dispatch.rs:1674`). They are covered by the CLI rule
+    below, and the job record picks the code up.
+- Other `ServiceError(e.to_string())` call sites (for example around
+  `dispatch.rs:5617` to `:6045`) wrap embedder, extractor and catalog errors,
+  not database errors. They are left alone.
+- The CLI uses `anyhow`, whose chain already keeps every source. The top-level
+  error handler in `main.rs` walks `err.chain()` with the same mapping. When a
+  code is found, it prints `error_code: <CODE>` as the first stderr line of
+  the error. With `-f json` or `-f jsonl` it also prints the error envelope on
+  stdout with an `error_code` field (`output::error_envelope`, unused today).
+- The ingest job outcome (`ingest_jobs/records.rs:368`) reads the child's
+  `error_code:` line from the stderr tail it already keeps, and stores it as
+  `error_code` in the job record. `ingest.status` then reports it.
+
+`docs/daemon-protocol.md` gets both codes in its error table.
 
 | Cause | Daemon code | Message |
 |---|---|---|
@@ -495,9 +566,15 @@ proxy forwards the `Authorization` header unchanged.
 - `crates/hades-core/src/db/pool.rs`: route details in the health result.
 - `crates/hades-core/src/service.rs` and `dispatch.rs`: the two codes, and the
   typed error in `db_create_database`.
+- `crates/hades-cli/src/main.rs` and `commands/output.rs`: the error code on
+  stderr and in the JSON error envelope.
+- `crates/hades-core/src/ingest_jobs/records.rs`: `error_code` in the job
+  record.
 - `config/hades.yaml`, `deploy/systemd/daemon.env.example`,
-  `deploy/systemd/README.md`, `docs/daemon-protocol.md`,
-  `docs/installation.md`: the setting, the proxy layout and the codes.
+  `docs/daemon-protocol.md`, `docs/installation.md`: the setting and the
+  codes.
+- `deploy/systemd/README.md`: the "Proxy-only ArangoDB" runbook section
+  (3.0).
 - `services/systemd/hades-daemon.service`, `hades-extractor.service` and
   `hades-trainer.service`: `arangodb` leaves `SupplementaryGroups`, and the
   daemon gains the two proxy client groups (section 3.4).
@@ -536,6 +613,23 @@ socket's group must be one that `arango-proxy` is in and no HADES process is
 in, and its mode must be `0660`. s12 picks the mapping, and the proxy units
 take the resulting group in `SupplementaryGroups`. The live check in 4.3 step 2
 proves the rule on the host, whatever the route.
+
+### 3.0 What s12b delivers for the deployment
+
+**Planner's call: the deployment is a runbook run by hand.** The step says to
+deploy roproxy and rwproxy on VM 180. s12b delivers that in three parts, and
+writes no installer.
+
+1. **The proxy repository** gets corrected example units and README:
+   separate runtime directories, the socket mode and group settings, `Wants=`
+   in place of `Requires=`, `UMask=0077`, and the group advice in 1.5 item 6.
+2. **HADES** gets a short runbook section in `deploy/systemd/README.md`,
+   "Proxy-only ArangoDB". It lists the groups (3.1), the socket modes (3.2),
+   the unit settings (3.3), the HADES groups and configuration (3.4), and the
+   order of steps (3.5).
+3. **VM 180** is set up by hand from that runbook during s12b, after s12
+   lands. There is no installer script and no `tmpfiles.d` code in this step.
+   The commands run are recorded in the evidence file with the live check.
 
 ### 3.1 Groups
 
@@ -640,15 +734,33 @@ block. VM 180's own configuration and environment file use the proxy values.
 The live check in 4.3 confirms that the running daemon reports the proxy
 sockets, so a copied template cannot slip through.
 
-### 3.5 Order
+### 3.5 Order on VM 180
 
 1. s12 is done, with nothing listening on 8529.
-2. Create the two groups. Build, install and start both proxies. Check the
-   sockets' modes and groups.
-3. Merge and install the HADES change, then set the configuration.
+2. Create the groups `arango-ro` and `arango-rw`. Build, install and start
+   both proxies from the tagged proxy release (3.6). Check the sockets' modes
+   and groups against 3.2.
+3. Install the HADES build that carries section 2, then set the
+   configuration in 3.4, with `ARANGO_SOCKET_FALLBACK=false`.
 4. Run the live check in 4.3.
 
 s13 then runs the daemon and the MCP endpoint on top of this.
+
+### 3.6 Go toolchain and landing order
+
+**Planner's call.**
+
+- The proxy tests in 4.1 are written first and shown failing on today's code,
+  before any fix. That includes the 200 KiB cursor body regression and the
+  `413` on a failed body read. The failing run is recorded in the proxy PR.
+- They run with a user-level Go toolchain, unpacked from the official tarball
+  on go.dev into the operator's home directory, for example `~/.local/go`.
+  No system package is installed. The version is the one the proxy's `go.mod`
+  asks for, or newer.
+- The proxy change lands first and is tagged. VM 180 runs only that tag.
+- The HADES change follows. Its default for `database.sockets.fallback`
+  stays `true` until the live check on VM 180 passes. Only VM 180's own
+  configuration sets it to `false` (open question 3).
 
 ## 4. Tests and the acceptance check
 
@@ -666,16 +778,21 @@ asserted on rwproxy, and every new route is asserted refused on roproxy.
 | commit and abort | `PUT` and `DELETE` on `/_api/transaction/123` | `/_api/transaction/abc`, `/_api/transaction/12a`, `/_api/transaction/123/x`, `PATCH /_api/transaction/123` |
 | database create | `POST /_db/_system/_api/database` and `POST /_api/database` with `{"name":"x"}` | body with `users`, with `options`, with `name` twice, with `Name` and `name`, `name` not a string, not JSON, a JSON array, over 64 KiB, empty, `POST /_db/other/_api/database`, `POST /_api/database/x` |
 | database delete | none | `DELETE /_api/database/x`, `DELETE /_db/_system/_api/database/x`, `PUT` and `PATCH` on `/_api/database` |
-| `_system` writes (if approved) | `GET /_db/_system/_api/collection` | `POST /_api/document/c`, `POST /_db/_system/_api/document/c`, `POST /_db/_system/_api/cursor` with a write query, `DELETE /_api/collection/c` |
+| `_system` writes (if approved) | `GET /_db/_system/_api/collection`, `POST /_db/_system/_api/cursor` with a read query, `POST /_api/cursor` with a read query, `POST /_db/other/_api/cursor` with a write query (no scan off `_system`) | `POST /_api/document/c`, `POST /_db/_system/_api/document/c`, `POST /_db/_system/_api/cursor` with a write query, the same with the write query unprefixed, the same with two `query` keys, `DELETE /_api/collection/c` |
+| `_system` cursor bound (if approved) | a `_system` read query just under 1 MiB | a `_system` cursor body over 1 MiB gets `413` and the upstream receives nothing |
 | users and grants | none | `POST /_api/user`, `PUT /_api/user/hades/database/x`, `PATCH /_api/user/hades`, `DELETE /_api/user/x`, `POST /_admin/execute`, `PUT /_admin/log/level`. If open question 4 is yes, also `GET /_api/user`, `GET /_api/user/hades/database`, `GET /_admin/log`, on both proxies |
 | path hygiene | | `//_api/transaction/begin`, `/_api/./transaction/begin`, `/_api/transaction/begin/`, `/_api/transaction%2Fbegin`, `/_db/a.b/_api/gharial` |
 
 Tests on the proxy itself, through `ServeHTTP` with a test upstream on a Unix
 socket in a temporary directory:
 
-- a 200 KiB cursor body through rwproxy reaches the upstream whole. This is the
-  regression test for gap 2, and it should fail on today's code before the
-  fix.
+- a 200 KiB cursor body through rwproxy reaches the upstream whole, with a
+  `Content-Length` equal to its size and no chunked encoding. This is the
+  regression test for gap 2 and for 1.5 item 2. It must fail on today's code
+  before the fix.
+- a document POST with a `Content-Length`, which the proxy does not read,
+  reaches the upstream with the same `Content-Length`. A client request sent
+  chunked is still forwarded chunked.
 - an allow function whose body read failed never forwards a body. The client
   gets `413`.
 - a refusal carries `X-Arango-Proxy: refused` and status `403`. An unreachable
@@ -719,9 +836,18 @@ environment variables follow the existing pattern in `config/mod.rs`.
    `EndpointUnavailable`.
 8. A pool built while the socket is missing recovers. The listener is started
    after the pool is built, and the next request succeeds.
-9. `handler_error_code` maps the two variants to `DATABASE_UNAVAILABLE` and
-   `PROXY_REFUSED`. A `db.create_database` dispatch against a missing socket
-   returns `DATABASE_UNAVAILABLE`, not `SERVICE_ERROR`.
+9. `handler_error_code` finds the two variants anywhere in the source chain
+   and maps them to `DATABASE_UNAVAILABLE` and `PROXY_REFUSED`. One test per
+   path family, each against a missing socket and against a mock proxy that
+   refuses:
+   - document write: `db.insert`
+   - database creation: `db.create_database`, which returns
+     `DATABASE_UNAVAILABLE`, not `SERVICE_ERROR`
+   - named graph: `db.graph.create`
+   - CLI: a failing `hades db insert` prints `error_code: DATABASE_UNAVAILABLE`
+     on stderr, and with `-f json` an envelope with that `error_code`
+   - ingest job: an `outcome` built from a child stderr tail that holds
+     `error_code: PROXY_REFUSED` stores that code in the job record
 10. With the fallback on, the current behaviour is unchanged.
     `test_client_from_config_defaults` keeps passing.
 
@@ -854,9 +980,12 @@ open question 3.
 2. **Refuse every rwproxy write on `_system` except database creation?**
    Recommended yes. HADES loses nothing. Any other client that writes to
    `_system` through rwproxy, or sends unprefixed write paths, would be
-   refused.
-3. **Default of `database.sockets.fallback`.** Recommended `true` now, with a
-   later step to make `false` the default whenever a socket is configured. If
+   refused. Cursor POSTs on `_system` are not refused outright. They get the
+   read-only keyword scan with a 1 MiB bound, which is the planner's call in
+   section 1.4.
+3. **Default of `database.sockets.fallback`.** Recommended `true` now, at
+   least until the live check on VM 180 passes (section 3.6), with a later
+   step to make `false` the default whenever a socket is configured. If
    `false` now, the laptop configuration and `scripts/install` templates are
    updated in the same PR.
 4. **Refuse every method on `/_api/user` and `/_admin`, on both proxies?**
