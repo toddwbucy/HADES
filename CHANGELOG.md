@@ -19,6 +19,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `status` and `db.health` report `arangodb.route`: `fallback` and each route's
+  socket and health, so an operator can see HADES is pinned to the proxy
+  sockets. The daemon health-checks each route at startup and warns, without
+  refusing to start, when one does not answer. Runbook "Proxy-only ArangoDB" in
+  `deploy/systemd/README.md`; commented proxy-only blocks in
+  `config/hades.yaml` and `deploy/systemd/daemon.env.example`; the system
+  daemon unit now takes `arango-ro arango-rw` and the extractor and trainer
+  units drop `arangodb`; CLAUDE.md and `docs/installation.md` document the
+  setting and the `_system` grant ruling (s12b).
+
 - `DATABASE_UNAVAILABLE` and `PROXY_REFUSED` error codes for a pinned client,
   found by walking the error's source chain (`service::arango_code_in_chain`)
   before the existing arms. `db.create_database` now keeps its `ArangoError`

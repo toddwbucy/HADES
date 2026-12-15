@@ -26,13 +26,23 @@ database:
   # password: always from ARANGO_PASSWORD env var
 
   sockets:
-    # metis proxy is planned but not built; talk to arangod directly for now.
+    # This template talks to arangod directly (single-user install, no proxy).
+    # To pin HADES to the two ArangoDB proxy sockets instead, see
+    # docs/specs/proxy-only-arango.md and "Proxy-only ArangoDB" in
+    # deploy/systemd/README.md; the settings are the commented block below.
     # These names select routes, not separate credentials or permissions.
     # Both clients use the same database username/password. ArangoDB grants
     # apply equally to both unless an external proxy enforces another policy.
     # Authentication must be enabled for database user grants to apply.
     readonly: /run/arangodb3/arangodb.sock
     readwrite: /run/arangodb3/arangodb.sock
+    # Proxy-only: replace the two sockets above with these and set fallback to
+    # false. HADES then uses exactly these sockets, never the direct socket or
+    # TCP, and a missing or refusing proxy fails closed (DATABASE_UNAVAILABLE,
+    # PROXY_REFUSED). Env ARANGO_SOCKET_FALLBACK overrides it; default true.
+    #   readonly: /run/arango-roproxy/readonly.sock
+    #   readwrite: /run/arango-rwproxy/readwrite.sock
+    #   fallback: false
 
 # -----------------------------------------------------------------------------
 # Embedding Service Configuration

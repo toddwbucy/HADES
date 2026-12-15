@@ -99,6 +99,24 @@ async fn run_inner(
     let pool = Arc::new(ArangoPool::from_config(config).context("failed to connect to ArangoDB")?);
     let config = Arc::new(config.clone());
 
+    // One health check per route, so a proxy that is down at startup shows in
+    // the log (spec 2.2). Failure only warns: the daemon still starts, and
+    // every request on a dead route fails closed until the proxy returns.
+    let health = pool.health_check().await;
+    for (role, endpoint) in [
+        ("reader", &health.route.reader),
+        ("writer", &health.route.writer),
+    ] {
+        if !endpoint.healthy {
+            tracing::warn!(
+                role,
+                socket = endpoint.socket.as_deref().unwrap_or(""),
+                fallback = health.route.fallback,
+                "ArangoDB route is not answering at startup; requests on it will fail until it returns"
+            );
+        }
+    }
+
     // Fail-closed MCP startup: bind policy and tokens are validated
     // before either listener opens, so a misconfigured network endpoint
     // stops the daemon rather than silently serving without it.

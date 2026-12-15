@@ -2089,6 +2089,7 @@ mod handlers {
                 "reader_ok": status.reader_ok,
                 "writer_ok": status.writer_ok,
                 "shared_connection": status.shared,
+                "route": status.route,
                 "status": if status.reader_ok && status.writer_ok { "healthy" } else { "degraded" },
             },
         });
@@ -4197,6 +4198,7 @@ mod handlers {
                 "reader_ok": health.reader_ok,
                 "writer_ok": health.writer_ok,
                 "shared_connection": health.shared,
+                "route": health.route,
                 "status": arango_status,
             },
             "embedder": embedder_info,

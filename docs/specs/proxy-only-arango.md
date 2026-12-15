@@ -530,8 +530,11 @@ error formatted into it loses its type. So:
 | proxy refusal | `PROXY_REFUSED` | `the read-write proxy refused POST /_db/x/_api/...: <proxy text>` |
 
 The read-only route uses the same messages with "read-only" and
-`arango-roproxy`. When the fallback is on, the "Fallback is off" sentence is
-left out. The CLI prints the same message and exits non-zero.
+`arango-roproxy`. The "Fallback is off" sentence is always present, because
+the named errors occur only when the client is pinned (fallback off). With the
+fallback on, nothing changes: failures keep the errors and codes they had
+before this step (ruling S9). The CLI prints the same message and exits
+non-zero.
 
 The split matters to agents. `DATABASE_UNAVAILABLE` means try again later.
 `PROXY_REFUSED` means this request will never pass, so do not retry it. A

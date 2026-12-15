@@ -215,6 +215,12 @@ Metadata-first context orientation for a database.
 
 System status — ArangoDB, embedder, sync, config.
 
+The `arangodb` object carries `route`:
+`{fallback, reader: {socket, healthy}, writer: {socket, healthy}}`.
+`fallback` is `false` when HADES is pinned to the two proxy sockets
+(`database.sockets.fallback: false`), and each `socket` is the path in use, so
+an operator can confirm the route without reading the configuration.
+
 | Param     | Type   | Default | Description     |
 |-----------|--------|---------|-----------------|
 | `verbose` | `bool` | false   | Extended output |
@@ -374,7 +380,8 @@ Database-level statistics.
 
 ### `db.health` (Internal)
 
-Database health check.
+Database health check. The `arangodb` object carries the same `route` object
+as `status`.
 
 | Param     | Type   | Default | Description     |
 |-----------|--------|---------|-----------------|

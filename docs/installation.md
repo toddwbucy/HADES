@@ -143,6 +143,17 @@ username can also be overridden out-of-band with the `ARANGO_USERNAME`
 env var, parallel to `ARANGO_PASSWORD` / `ARANGO_HOST` / `ARANGO_PORT` /
 `ARANGO_RO_SOCKET` / `ARANGO_RW_SOCKET`.
 
+**Proxy-only ArangoDB (optional).** `database.sockets.fallback` (default `true`,
+env `ARANGO_SOCKET_FALLBACK` taking `true`, `false`, `1`, `0`, `yes`, `no`)
+pins HADES to the two proxy sockets. With it `false`, the reader uses exactly
+`database.sockets.readonly` and the writer exactly `database.sockets.readwrite`;
+HADES never tries the direct socket or TCP, and refuses to start if either
+socket is unset, relative, or the same path as the other. A down proxy then
+fails closed with `DATABASE_UNAVAILABLE`, and a refused request with
+`PROXY_REFUSED`. Neither is retried on another endpoint. The setup (groups,
+socket modes, units) is in `deploy/systemd/README.md`, "Proxy-only ArangoDB".
+Leave it at `true` for a single-user install with no proxy.
+
 Managed (model-bound) databases need two optional sections, shown commented in
 `config/hades.yaml`. `hades db setup` refuses to run without either one, by name:
 
@@ -197,8 +208,9 @@ transport has separate allowlist and provisioning rules.
 ## 7. Enable and start the daemon
 
 Review the unit before installation. Its `SupplementaryGroups` includes
-`weaver-admin` and `arangodb`; remove unused groups or supply the corresponding
-local groups and socket permissions. A missing group prevents systemd startup.
+`weaver-admin`, `arango-ro` and `arango-rw` (the groups of the two ArangoDB
+proxy sockets; see the proxy-only section in step 6). Remove unused groups or
+supply the corresponding local groups and socket permissions. A missing group prevents systemd startup.
 
 ```bash
 sudo install -m 644 services/systemd/hades-daemon.service /etc/systemd/system/

@@ -280,6 +280,11 @@ impl ArangoClient {
         &self.base_url
     }
 
+    /// True when this client was built with `database.sockets.fallback` off.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_route.is_some()
+    }
+
     /// The socket path, if using Unix domain socket.
     pub fn socket_path(&self) -> Option<&Path> {
         self.socket_path.as_deref()

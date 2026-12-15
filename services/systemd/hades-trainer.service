@@ -14,7 +14,9 @@ UMask=0007
 Type=simple
 User=hades
 Group=hades
-SupplementaryGroups=weaver-admin arangodb
+# No arangodb group: this service has no ArangoDB client, and that group would
+# open the server socket and so route around the proxies (proxy-only ArangoDB).
+SupplementaryGroups=weaver-admin
 
 # /run/hades is created solely by tmpfiles.d/hades.conf. Deliberately NO
 # RuntimeDirectory= here: the three hades units shared RuntimeDirectory=hades,
