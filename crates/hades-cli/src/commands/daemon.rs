@@ -90,6 +90,33 @@ pub async fn run(
     result
 }
 
+/// Health-check each route once at startup and warn about any that does not
+/// answer. Runs only for a pinned client (fallback off): with fallback on,
+/// startup is exactly as it was before s12b and costs no extra request. A dead
+/// route only warns, since the daemon still starts and fails closed per request
+/// until the proxy returns (spec 2.2). Returns how many routes warned.
+async fn warn_unhealthy_routes(pool: &ArangoPool) -> usize {
+    if !(pool.reader().is_pinned() && pool.writer().is_pinned()) {
+        return 0;
+    }
+    let health = pool.health_check().await;
+    let mut warned = 0;
+    for (role, endpoint) in [
+        ("reader", &health.route.reader),
+        ("writer", &health.route.writer),
+    ] {
+        if !endpoint.healthy {
+            warned += 1;
+            tracing::warn!(
+                role,
+                socket = endpoint.socket.as_deref().unwrap_or(""),
+                "ArangoDB proxy route is not answering at startup; requests on it will fail until it returns"
+            );
+        }
+    }
+    warned
+}
+
 async fn run_inner(
     config: &HadesConfig,
     socket_path: Option<&str>,
@@ -99,23 +126,7 @@ async fn run_inner(
     let pool = Arc::new(ArangoPool::from_config(config).context("failed to connect to ArangoDB")?);
     let config = Arc::new(config.clone());
 
-    // One health check per route, so a proxy that is down at startup shows in
-    // the log (spec 2.2). Failure only warns: the daemon still starts, and
-    // every request on a dead route fails closed until the proxy returns.
-    let health = pool.health_check().await;
-    for (role, endpoint) in [
-        ("reader", &health.route.reader),
-        ("writer", &health.route.writer),
-    ] {
-        if !endpoint.healthy {
-            tracing::warn!(
-                role,
-                socket = endpoint.socket.as_deref().unwrap_or(""),
-                fallback = health.route.fallback,
-                "ArangoDB route is not answering at startup; requests on it will fail until it returns"
-            );
-        }
-    }
+    warn_unhealthy_routes(&pool).await;
 
     // Fail-closed MCP startup: bind policy and tokens are validated
     // before either listener opens, so a misconfigured network endpoint
@@ -462,5 +473,28 @@ mod tests {
         let got = read_response(&mut client).await;
         assert!(got.success);
         assert_eq!(got.data.unwrap()["test"], true);
+    }
+}
+
+#[cfg(test)]
+mod route_check_tests {
+    use super::*;
+    use hades_core::config::HadesConfig;
+
+    #[tokio::test]
+    async fn startup_check_warns_for_each_dead_pinned_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        assert_eq!(warn_unhealthy_routes(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn startup_check_skipped_with_fallback_on() {
+        let pool = ArangoPool::from_config(&HadesConfig::with_database("route_db")).unwrap();
+        assert_eq!(warn_unhealthy_routes(&pool).await, 0);
     }
 }

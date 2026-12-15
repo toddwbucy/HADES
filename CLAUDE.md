@@ -124,7 +124,8 @@ borrowing, no direct socket and no TCP, and an unset, relative or duplicated
 socket is a startup `ArangoError::Config`. Failures there surface as
 `DATABASE_UNAVAILABLE` (retry later) and `PROXY_REFUSED` (never retry), and
 `status` / `db.health` report a `route` object. With fallback on, nothing
-changes. Runbook: `deploy/systemd/README.md`, "Proxy-only ArangoDB". `ArangoPool` layers health and pooling on top;
+changes. Runbook: `deploy/systemd/README.md`, "Proxy-only ArangoDB".
+`ArangoPool` layers health and pooling on top;
 `db::query`, `db::crud`, `db::vector`, `db::index`, `db::cache` are the call
 surfaces. `db::keys` canonicalizes raw identifiers into ArangoDB keys (strips a
 trailing `v\d+`, maps `.` and `/` to `_`) — go through it rather than

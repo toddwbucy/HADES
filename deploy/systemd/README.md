@@ -271,11 +271,15 @@ refusing database drop and every user or grant change, not the grant itself.
    ArangoDB is unreachable.
 
 4. **HADES groups.** System units: `services/systemd/hades-daemon.service`
-   already carries `SupplementaryGroups=weaver-admin arango-ro arango-rw`, and
-   the extractor and trainer units carry no ArangoDB group. User unit: add the
-   account with `usermod -aG arango-ro,arango-rw <user>`. The user manager keeps
-   the groups it started with, so run `systemctl restart user@<uid>` (or
-   reboot). `systemctl --user daemon-reload` is not enough. Ingest jobs are
+   ships `SupplementaryGroups=weaver-admin arangodb arango-ro arango-rw`, so the
+   default install can open the server socket. **For proxy-only, remove
+   `arangodb` from that line**, run `systemctl daemon-reload`, and restart the
+   unit. The extractor and trainer units carry no ArangoDB group in any
+   install, because neither has an ArangoDB client. User unit: add the account
+   with `usermod -aG arango-ro,arango-rw <user>` and take it out of `arangodb`
+   (`gpasswd -d <user> arangodb`). The user manager keeps the groups it started
+   with, so run `systemctl restart user@<uid>` (or reboot).
+   `systemctl --user daemon-reload` is not enough. Ingest jobs are
    spawned by the daemon and inherit its groups. The operator's own account
    joins `arango-ro` and `arango-rw` so interactive `hades` commands take the
    same route, and stays out of `arangodb`.
@@ -296,6 +300,19 @@ refusing database drop and every user or grant change, not the grant itself.
    duplicated socket stops the daemon and every CLI command at startup. The
    daemon health-checks each route at startup and logs a `warn` for one that
    does not answer, but still starts.
+
+**Proxy facts the HADES side relies on** (the proxy repository is
+authoritative):
+
+- A refusal is a `403` with header `X-Arango-Proxy: refused`; an unreachable
+  ArangoDB is a `502` with `X-Arango-Proxy: upstream-unavailable`. HADES maps
+  them to `PROXY_REFUSED` and `DATABASE_UNAVAILABLE`. A `403` without the header
+  is ArangoDB's own and stays an ordinary API error.
+- On `_system` the only write is database creation.
+- Graph and stream-transaction writes need a `/_db/{db}` prefix. HADES always
+  sends one.
+- Every method on `/_api/user` and `/_admin` is refused on both proxies.
+  Operators use the server socket for the web UI and for user and grant changes.
 
 **Order.** ArangoDB is up with nothing on TCP, and `server.authentication` and
 `server.authentication-unix-sockets` are on so grants apply on the socket.

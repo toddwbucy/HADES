@@ -208,8 +208,11 @@ transport has separate allowlist and provisioning rules.
 ## 7. Enable and start the daemon
 
 Review the unit before installation. Its `SupplementaryGroups` includes
-`weaver-admin`, `arango-ro` and `arango-rw` (the groups of the two ArangoDB
-proxy sockets; see the proxy-only section in step 6). Remove unused groups or
+`weaver-admin`, `arangodb`, `arango-ro` and `arango-rw`. `arangodb` opens the
+server socket the default install uses. `arango-ro` and `arango-rw` are the
+groups of the two ArangoDB proxy sockets. A proxy-only install (see the
+proxy-only section in step 6) removes `arangodb` from the unit and restarts it,
+because that group would let the daemon skip the proxies. Remove unused groups or
 supply the corresponding local groups and socket permissions. A missing group prevents systemd startup.
 
 ```bash

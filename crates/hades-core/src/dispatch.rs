@@ -7358,6 +7358,48 @@ mod handlers {
 mod tests {
     use super::*;
 
+    fn pinned_dead_pool() -> (tempfile::TempDir, ArangoPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        (dir, pool)
+    }
+
+    fn assert_route_shape(arangodb: &Value, dir: &std::path::Path) {
+        let route = &arangodb["route"];
+        assert_eq!(route["fallback"], false);
+        assert_eq!(
+            route["reader"]["socket"],
+            dir.join("ro.sock").display().to_string()
+        );
+        assert_eq!(route["reader"]["healthy"], false);
+        assert_eq!(
+            route["writer"]["socket"],
+            dir.join("rw.sock").display().to_string()
+        );
+        assert_eq!(route["writer"]["healthy"], false);
+    }
+
+    #[tokio::test]
+    async fn db_health_json_carries_route() {
+        let (dir, pool) = pinned_dead_pool();
+        let out = handlers::db_health(&pool, false).await.unwrap();
+        assert_route_shape(&out["arangodb"], dir.path());
+        assert_eq!(out["arangodb"]["status"], "degraded");
+    }
+
+    #[tokio::test]
+    async fn status_json_carries_route() {
+        let (dir, pool) = pinned_dead_pool();
+        let mut config = crate::config::HadesConfig::with_database("route_db");
+        config.embedding.service.socket = "http://127.0.0.1:1/v1".into();
+        let out = handlers::status(&pool, &config, false).await.unwrap();
+        assert_route_shape(&out["arangodb"], dir.path());
+    }
+
     // Verify transfer shape, not only client-side filtering (#170).
     #[tokio::test]
     async fn review_followup_db_get_projects_before_transfer() {

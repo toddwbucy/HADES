@@ -241,6 +241,8 @@ pub struct RouteHealth {
 /// One route's endpoint and whether it answered `GET /_api/version`.
 #[derive(Debug, Clone, Serialize)]
 pub struct RouteEndpoint {
+    /// The Unix socket path in use. For a TCP client (fallback on, no socket)
+    /// this holds the base URL instead.
     pub socket: Option<String>,
     pub healthy: bool,
 }

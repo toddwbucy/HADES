@@ -218,8 +218,9 @@ System status — ArangoDB, embedder, sync, config.
 The `arangodb` object carries `route`:
 `{fallback, reader: {socket, healthy}, writer: {socket, healthy}}`.
 `fallback` is `false` when HADES is pinned to the two proxy sockets
-(`database.sockets.fallback: false`), and each `socket` is the path in use, so
-an operator can confirm the route without reading the configuration.
+(`database.sockets.fallback: false`), and each `socket` is the path in use (for a TCP client it holds the base URL
+instead), so an operator can confirm the route without reading the
+configuration.
 
 | Param     | Type   | Default | Description     |
 |-----------|--------|---------|-----------------|
