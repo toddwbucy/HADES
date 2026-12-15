@@ -271,7 +271,11 @@ These keys are written to `metadata`:
 - It is built by walking the document tree in reading order, which is the
   equivalent of `iterate_items`, with the same levels.
 - The result must stay within 4 MiB. Over that, the service returns an error
-  rather than a truncated view.
+  rather than a truncated view. The cap is checked as each block is added, so
+  the walk stops at the block that passes it.
+- docling's tree gives each node one parent. A node reached a second time,
+  through any parent, is a schema error, so a shared node cannot make the walk
+  exponential (security fix F2).
 
 ### Capabilities
 

@@ -494,13 +494,72 @@ mod tests {
         assert!(schema_err(reading_document(&doc)).contains("deeper"));
     }
 
+    /// docling's tree gives each node one parent. A node reached again
+    /// through any parent is refused (security fix F2): with only an
+    /// ancestor-path guard, stacked diamonds walked each shared node once
+    /// per path, which is exponential in the stack's height.
     #[test]
-    fn node_referenced_twice_is_emitted_twice() {
+    fn node_referenced_twice_is_a_schema_error() {
         let doc = doc_with_body(
             json!([{"$ref": "#/texts/2"}, {"$ref": "#/texts/2"}]),
             json!({}),
         );
-        let v: Value = serde_json::from_str(&reading_document(&doc).unwrap()).unwrap();
-        assert_eq!(v["blocks"].as_array().unwrap().len(), 2);
+        assert!(schema_err(reading_document(&doc)).contains("#/texts/2"));
+
+        // Two groups, one child: a DAG, not a cycle.
+        let groups = json!([
+            {"self_ref": "#/groups/0", "label": "list", "children": [{"$ref": "#/texts/3"}]},
+            {"self_ref": "#/groups/1", "label": "list", "children": [{"$ref": "#/texts/3"}]},
+        ]);
+        let doc = doc_with_body(
+            json!([{"$ref": "#/groups/0"}, {"$ref": "#/groups/1"}]),
+            json!({"groups": groups}),
+        );
+        assert!(schema_err(reading_document(&doc)).contains("#/texts/3"));
+    }
+
+    /// 40 stacked diamonds: each layer's two groups both reference the next
+    /// layer's two. Walked once per path that is 2^40 visits; with a visited
+    /// set it is refused at the first shared node.
+    #[test]
+    fn stacked_diamonds_are_refused_promptly() {
+        let layers = 40;
+        let groups: Vec<Value> = (0..layers * 2)
+            .map(|i| {
+                let layer = i / 2;
+                let children = if layer + 1 < layers {
+                    json!([
+                        {"$ref": format!("#/groups/{}", (layer + 1) * 2)},
+                        {"$ref": format!("#/groups/{}", (layer + 1) * 2 + 1)},
+                    ])
+                } else {
+                    json!([{"$ref": "#/texts/2"}])
+                };
+                json!({"self_ref": format!("#/groups/{i}"), "children": children, "label": "list"})
+            })
+            .collect();
+        let doc = doc_with_body(
+            json!([{"$ref": "#/groups/0"}, {"$ref": "#/groups/1"}]),
+            json!({"groups": groups}),
+        );
+        let started = std::time::Instant::now();
+        schema_err(reading_document(&doc));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// The byte cap holds as blocks accumulate, not only once the walk ends:
+    /// the walk stops at the oversized block and never reaches the dangling
+    /// reference after it, which a check after the walk would report instead.
+    #[test]
+    fn reading_view_over_cap_fails_during_the_walk() {
+        let mut doc = doc_with_body(
+            json!([{"$ref": "#/texts/2"}, {"$ref": "#/texts/99"}]),
+            json!({}),
+        );
+        doc["texts"][2]["text"] = json!("x".repeat(MAX_READING_BYTES + 1));
+        assert!(matches!(
+            reading_document(&doc),
+            Err(MapError::ReadingTooLarge(n)) if n > MAX_READING_BYTES
+        ));
     }
 }

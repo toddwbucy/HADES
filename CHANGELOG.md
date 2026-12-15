@@ -544,6 +544,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   inside a conversion reaches that backend. Notebooks (`.ipynb`) and Box Notes
   still convert; their backends read only the file's own bytes. Python converted
   docling JSON, so `.json` loses parity.
+- `hades-extractor`'s reading view refuses a node reached through two parents as
+  a schema error, and checks its 4 MiB cap as blocks accumulate. The walk guarded
+  only the ancestor path, so a node shared by two parents was walked once per
+  path, exponential for stacked diamonds, and the cap was measured only after the
+  whole view was built.
 - Restrict provisioning writes to provisionable databases: `ingest.start` and
   `db.schema.init` now refuse any database whose name matches no provisioning
   prefix, named or defaulted, on every transport. Previously the prefix gated

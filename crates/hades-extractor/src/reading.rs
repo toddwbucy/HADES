@@ -2,6 +2,8 @@
 //! `reading_document`. Safe structured data, never source HTML, and no
 //! invented page or image content.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::mapping::{MAX_TREE_DEPTH, MapError, caption_text, resolve, table_grid, table_markdown};
@@ -18,8 +20,18 @@ struct Walk<'a> {
     blocks: Vec<Value>,
     warnings: Vec<&'static str>,
     /// Refs from the root to the node being visited. A node met again on
-    /// its own path is a cycle; one referenced from two places is not.
+    /// its own path is a cycle, named as one.
     path: Vec<String>,
+    /// Every node visited so far. docling's tree gives each node one parent,
+    /// so a node reached a second time, through any parent, is malformed and
+    /// refused (security fix F2). The ancestor path alone let a node shared
+    /// by two parents be walked once per path, and stacked diamonds made that
+    /// exponential. This supersedes R11(5), which emitted such a node twice.
+    visited: HashSet<String>,
+    /// Serialized bytes of the blocks so far, plus the separating commas.
+    /// Checked as each block is added, so an oversized view stops the walk
+    /// rather than being built whole and measured at the end.
+    bytes: usize,
 }
 
 impl Walk<'_> {
@@ -47,6 +59,11 @@ impl Walk<'_> {
                 .to_string();
             if self.path.contains(&self_ref) {
                 return Err(MapError::Schema(format!("reference cycle at {self_ref}")));
+            }
+            if !self.visited.insert(self_ref.clone()) {
+                return Err(MapError::Schema(format!(
+                    "node {self_ref} is referenced more than once"
+                )));
             }
             self.path.push(self_ref.clone());
             if self_ref.starts_with("#/groups/") {
@@ -95,6 +112,13 @@ impl Walk<'_> {
         if kind == "formula" && block["text"] == "" {
             self.warn(W_EQUATION);
         }
+        let len = serde_json::to_vec(&block)
+            .map_err(|e| MapError::Schema(e.to_string()))?
+            .len();
+        self.bytes = self.bytes.saturating_add(len + 1);
+        if self.bytes > MAX_READING_BYTES {
+            return Err(MapError::ReadingTooLarge(self.bytes));
+        }
         self.blocks.push(block);
         Ok(())
     }
@@ -110,6 +134,8 @@ pub fn reading_document(doc: &Value) -> Result<String, MapError> {
         blocks: Vec::new(),
         warnings: vec![W_DERIVED],
         path: vec!["#/body".to_string()],
+        visited: HashSet::new(),
+        bytes: 0,
     };
     walk.visit_children(body, 1)?;
     let page_count = crate::mapping::page_count(doc);
