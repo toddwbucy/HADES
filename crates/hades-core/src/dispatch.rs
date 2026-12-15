@@ -1664,8 +1664,8 @@ mod handlers {
         let mut system_config = config.clone();
         system_config.database.name = Some("_system".to_string());
         let client = crate::db::ArangoClient::from_config(&system_config, false).map_err(|e| {
-            HandlerError::Query {
-                context: "ArangoDB connect failed".into(),
+            HandlerError::ServiceCaused {
+                message: format!("ArangoDB connect failed: {e}"),
                 source: e,
             }
         })?;

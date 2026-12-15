@@ -1637,14 +1637,12 @@ mod compliance_outcome_tests {
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
     }
 
-    /// Ruling S9: with fallback on, create_database keeps SERVICE_ERROR and
-    /// its old message text (a 404-ish or transport failure included).
+    /// Ruling S9, request path: with fallback on, create_database keeps
+    /// SERVICE_ERROR and the old "failed to create database" text.
     #[tokio::test]
-    async fn fallback_on_create_database_keeps_service_error() {
+    async fn fallback_on_create_database_request_failure_keeps_service_error() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut config, _ro, _rw) = pinned_config(dir.path());
-        config.database.sockets.fallback = true;
-        // Unreachable TCP fallback target so the failure is a plain transport error.
+        let mut config = HadesConfig::with_database("s12b_codes");
         config.database.sockets.readonly = None;
         config.database.sockets.readwrite =
             Some(dir.path().join("none.sock").display().to_string());
@@ -1655,7 +1653,6 @@ mod compliance_outcome_tests {
             json!({"command":"db.create_database","params":{"name":"s12b_check_x"}}),
         )
         .await;
-        assert!(!resp.success);
         assert_eq!(
             resp.error_code.as_deref(),
             Some("SERVICE_ERROR"),
@@ -1663,9 +1660,52 @@ mod compliance_outcome_tests {
         );
         let msg = resp.error.unwrap_or_default();
         assert!(
-            msg.starts_with("failed to create database 's12b_check_x': ")
-                || msg.starts_with("ArangoDB connect failed: "),
+            msg.starts_with("failed to create database 's12b_check_x': "),
             "{msg}"
+        );
+        assert!(msg.len() > "failed to create database 's12b_check_x': ".len());
+    }
+
+    /// Connect path. `from_config` cannot fail here with fallback on: the
+    /// handler sets the database to `_system`, so the only fallible steps
+    /// (database name, URL) succeed, and the sockets are not probed. It can
+    /// fail pinned, with `ArangoError::Config` (a missing socket setting),
+    /// which is not a proxy code, so the answer is SERVICE_ERROR with the
+    /// old "ArangoDB connect failed: {e}" text.
+    #[tokio::test]
+    async fn create_database_connect_failure_is_service_error_with_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (valid, _ro, _rw) = pinned_config(dir.path());
+        // The pool is built from a valid config; the handler's own config
+        // (what db_create_database clones) is the broken one.
+        let pool = ArangoPool::from_config(&valid).unwrap();
+        let mut config = valid.clone();
+        config.database.sockets.readwrite = None;
+        let mut system = config.clone();
+        system.database.name = Some("_system".into());
+        let inner = crate::db::ArangoClient::from_config(&system, false)
+            .unwrap_err()
+            .to_string();
+        let payload = serde_json::to_vec(
+            &json!({"command":"db.create_database","params":{"name":"s12b_check_x"}}),
+        )
+        .unwrap();
+        let resp = handle_request(
+            &pool,
+            &config,
+            ConnectionPolicy::local_admin(),
+            &payload,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("SERVICE_ERROR"),
+            "{resp:?}"
+        );
+        assert_eq!(
+            resp.error.as_deref(),
+            Some(format!("ArangoDB connect failed: {inner}").as_str())
         );
     }
 
