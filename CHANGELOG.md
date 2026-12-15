@@ -245,6 +245,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- MCP allowed-origin validation now matches rmcp 3.14 (s10): scheme, host and `null`
+  are lowercased before validation and the normalized list is what startup logs, so
+  `HTTP://App.Example:8080` is accepted instead of refused as a bad scheme; a port must
+  be all ASCII digits (`+80` was accepted but dropped by rmcp), and empty or
+  `-`-edged host labels (`a..b`, `-`) are refused at startup.
 - Admit the next ingest job over a tree as soon as the previous job's outcome is
   readable (#225). The daemon held the tree's admission until the terminal record's
   write returned, so a client that read `completed` or `failed` and started again at

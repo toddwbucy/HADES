@@ -1638,24 +1638,33 @@ async fn require_http1(request: Request, next: Next) -> Response {
 /// cannot match (no port, a path, userinfo) would silently refuse the client
 /// it was written for; refusing it at startup names the entry instead.
 pub fn validate_allowed_origins(entries: &[String]) -> Result<Vec<String>> {
-    for entry in entries {
-        validate_origin_entry(entry).map_err(|why| {
-            anyhow::anyhow!(
-                "invalid MCP allowed origin {entry:?}: {why} \
-                 (expected scheme://host:port, scheme://host:*, or null)"
-            )
-        })?;
-    }
-    Ok(entries.to_vec())
+    entries
+        .iter()
+        .map(|entry| {
+            validate_origin_entry(entry).map_err(|why| {
+                anyhow::anyhow!(
+                    "invalid MCP allowed origin {entry:?}: {why} \
+                     (expected scheme://host:port, scheme://host:*, or null)"
+                )
+            })
+        })
+        .collect()
 }
 
-fn validate_origin_entry(entry: &str) -> std::result::Result<(), &'static str> {
-    if entry == "null" {
-        return Ok(());
+/// Validate one entry and return it in the form rmcp matches.
+///
+/// rmcp 3.14 lowercases scheme and host on both sides of the comparison
+/// (`normalize_host` in its streamable-HTTP tower), so `HTTP://App.Example:8080`
+/// is a working entry; lowercasing here keeps the logged list equal to what rmcp
+/// holds instead of refusing a spelling it would accept.
+fn validate_origin_entry(entry: &str) -> std::result::Result<String, &'static str> {
+    if entry.eq_ignore_ascii_case("null") {
+        return Ok("null".to_string());
     }
     let Some((scheme, rest)) = entry.split_once("://") else {
         return Err("not a scheme://host:port origin");
     };
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err("the scheme must be http or https");
     }
@@ -1676,17 +1685,30 @@ fn validate_origin_entry(entry: &str) -> std::result::Result<(), &'static str> {
     if host.is_empty() || host == "[]" {
         return Err("it has no host");
     }
-    if !host.starts_with('[')
-        && !host
+    if !host.starts_with('[') {
+        if !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    {
-        return Err("the host is not a valid name");
+        {
+            return Err("the host is not a valid name");
+        }
+        // http::Uri rejects these, so rmcp would silently drop the entry.
+        if host
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return Err("a host label is empty or starts or ends with '-'");
+        }
     }
-    if port != "*" && port.parse::<u16>().is_err() {
+    // `u16::from_str` would accept `+80`, which http::Uri refuses.
+    if port != "*"
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
         return Err("the port must be a number up to 65535, or *");
     }
-    Ok(())
+    Ok(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
 }
 
 /// Build the axum application: bearer-gated `/mcp`, open `/healthz`.
@@ -2130,6 +2152,55 @@ mod tests {
             "null".to_string(),
         ];
         assert_eq!(validate_allowed_origins(&entries).unwrap(), entries);
+    }
+
+    #[test]
+    fn origin_scheme_host_and_null_are_normalized_like_rmcp() {
+        // rmcp lowercases scheme and host on both sides of the comparison, so the
+        // returned (and logged) list must be the lowercase form it will match.
+        let got = validate_allowed_origins(&[
+            "HTTP://App.Example:8080".to_string(),
+            "Https://B.Example:*".to_string(),
+            "NULL".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            vec!["http://app.example:8080", "https://b.example:*", "null"]
+        );
+    }
+
+    #[test]
+    fn origin_port_must_be_all_ascii_digits() {
+        // `u16::from_str` accepts a leading `+`, which http::Uri rejects, so rmcp
+        // would silently drop the entry.
+        for bad in [
+            "http://a.example:+80",
+            "http://a.example:-1",
+            "http://a.example:",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_labels_must_be_well_formed() {
+        for bad in [
+            "http://a..b:80",
+            "http://-:80",
+            "http://-a.example:80",
+            "http://a-.example:80",
+            "http://a.example.:80",
+            "http://.a.example:80",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
     }
 
     #[test]
