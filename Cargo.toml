@@ -139,6 +139,9 @@ rand = "0.9"
 docling = { version = "=2.100.1", default-features = false, features = ["pdf"] }
 lopdf = "0.45"
 tar = "0.4"
+# OOXML fixtures for hades-extractor's format tests. The version docling
+# already locks; stored entries only, so no compression feature of its own.
+zip = { version = "9", default-features = false }
 
 # Test utilities
 tempfile = "3"

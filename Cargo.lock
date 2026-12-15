@@ -1687,6 +1687,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]

@@ -37,3 +37,4 @@ tracing-subscriber.workspace = true
 # drive the real `ExtractionClient` rather than a hand-built stub. Dev-only:
 # the service itself needs none of hades-core's database or pipeline code.
 hades-core = { path = "../hades-core" }
+zip.workspace = true
