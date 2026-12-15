@@ -21,7 +21,8 @@
 #
 # Steps, in order (`all` runs every undone one and stops at the first failure):
 #   check            read-only: values, preconditions and each step's state
-#   install-main     install the main build's executables; bring the checkout to it
+#   install-main     install the main build's executables; hold the checkout's services/
+#                    at this script's commit
 #   register         register the approved Jina snapshot in the model registry
 #   configure        registry and ledger roots, the YAML sections, the unit's env file
 #   switch-embedder  install and start the verified provider unit; disable the legacy one
@@ -88,6 +89,8 @@ CORPUS=${HADES_MW_CORPUS:-$CHECKOUT/docs}
 RECORDS=${HADES_MW_RECORDS:-$DATA/managed-workspace}
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+# The commit this script runs from; install-main holds the checkout's services/ at it.
+INSTALLER_COMMIT=$(git -C "$REPO" rev-parse --verify -q HEAD || true)
 HELPER=$REPO/scripts/install/managed_workspace.py
 TEMPLATE=$REPO/deploy/systemd/hades-embedder-verified.service
 HADES=$BIN_DIR/hades
@@ -364,20 +367,56 @@ installed_prior() {
 }
 
 # The verified unit runs python from the checkout's services tree, and the viewer unit
-# runs the checkout's check_daemon_ready.py, so both must equal the main commit,
-# committed and in the working tree. The rest of scripts/ may be newer: this script and
-# its helper live there.
+# runs the checkout's check_daemon_ready.py. Both are held at this script's own commit,
+# not at the main commit: the change that added this script also changed services/
+# (the verified server's SIGTERM handling), and the unit template comes from this
+# checkout. That commit must contain the main commit, whose executables are installed,
+# and both trees must have these paths committed. The rest of scripts/ may differ: this
+# script and its helper live there.
 CHECKOUT_PATHS=(services scripts/check_daemon_ready.py)
-checkout_at_main() {
+installer_ready() {
+  [[ -n $INSTALLER_COMMIT ]] &&
+    git -C "$REPO" merge-base --is-ancestor "$MAIN_COMMIT" "$INSTALLER_COMMIT" \
+      2>/dev/null &&
+    [[ -z $(git -C "$REPO" status --short -- "${CHECKOUT_PATHS[@]}") ]]
+}
+checkout_at_installer() {
   git -C "$CHECKOUT" merge-base --is-ancestor "$MAIN_COMMIT" HEAD 2>/dev/null &&
-    git -C "$CHECKOUT" diff --quiet "$MAIN_COMMIT" HEAD -- "${CHECKOUT_PATHS[@]}" &&
+    git -C "$CHECKOUT" diff --quiet "$INSTALLER_COMMIT" HEAD -- "${CHECKOUT_PATHS[@]}" \
+      2>/dev/null &&
     [[ -z $(git -C "$CHECKOUT" status --short -- "${CHECKOUT_PATHS[@]}") ]]
+}
+# Print, comma-separated, the checkout's local changes (tracked or untracked) to paths
+# the fast-forward to this script's commit would write; fail if that commit is missing.
+# A local edit outside CHECKOUT_PATHS is allowed only while the commit leaves that file
+# alone: where both touch it, `git merge --ff-only` aborts mid-step with git's message
+# (PR 263 review). The step refuses up front, naming the files, rather than stashing the
+# edits around the merge: a stash that does not re-apply cleanly leaves conflict
+# markers in a tracked file halfway through an install, and one that does is merged
+# into a version of the file the operator has not read. Refusing changes nothing, so
+# no edit is lost, and the operator decides what to keep.
+sync_overlap() {
+  local changed=() dirty=() path text=""
+  git -C "$CHECKOUT" cat-file -e "$INSTALLER_COMMIT^{commit}" 2>/dev/null || return 1
+  mapfile -d '' changed < <(git -C "$CHECKOUT" diff -z --name-only --no-renames HEAD \
+    "$INSTALLER_COMMIT")
+  ((${#changed[@]})) || return 0
+  mapfile -t dirty < <(git -C "$CHECKOUT" --literal-pathspecs status --porcelain=v1 \
+    --untracked-files=all -- "${changed[@]}" | cut -c4-)
+  for path in "${dirty[@]}"; do text+="${text:+, }$path"; done
+  printf '%s' "$text"
 }
 
 # The executables count as installed once the post-install checks passed and were
 # marked; a later upgrade then leaves the step done rather than blocked.
 state_install_main() {
   local why=()
+  installer_ready || {
+    echo "blocked: this script's checkout (${INSTALLER_COMMIT:0:7}) does not contain" \
+      "${MAIN_COMMIT:0:7} or has local changes under services/ or" \
+      "scripts/check_daemon_ready.py"
+    return
+  }
   if [[ ! -f $STATE/install-main.checked ]]; then
     if installed_build; then
       why+=("post-install checks not recorded")
@@ -388,7 +427,8 @@ state_install_main() {
       return
     fi
   fi
-  checkout_at_main || why+=("checkout services/ is not ${MAIN_COMMIT:0:7}")
+  checkout_at_installer ||
+    why+=("checkout services/ is not at this script's commit ${INSTALLER_COMMIT:0:7}")
   if ((${#why[@]})); then echo "pending: $(join "${why[@]}")"; else echo "done"; fi
 }
 
@@ -527,9 +567,20 @@ state_move_desk() {
   fi
 }
 
+# ingest.ingested records the ingest run once its envelope passed; ingest.done follows
+# only when both questions found their sources. The managed path refuses an existing
+# source without --force, so a re-run after a missed question must not ingest again.
 state_ingest() {
-  if [[ -f $STATE/ingest.done ]]; then echo "done"; else echo "pending: not ingested"; fi
+  if [[ -f $STATE/ingest.done ]]; then
+    echo "done"
+  elif [[ -f $STATE/ingest.ingested ]]; then
+    echo "pending: ingested, query gates not passed"
+  else
+    echo "pending: not ingested"
+  fi
 }
+
+ingest_started() { [[ -f $STATE/ingest.ingested || -f $STATE/ingest.done ]]; }
 
 state_of() {
   local fn=state_${1//-/_}
@@ -676,14 +727,27 @@ roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
     say "installed; to roll back, see docs/installation-thinkpad.md, Roll back 52d04d4," \
       "with $backup"
   fi
-  if ! checkout_at_main; then
-    if ((!DRY_RUN)) && [[ -n $(git -C "$CHECKOUT" status --short -- services scripts) ]]; then
-      refuse "the checkout has local changes under services/ or scripts/"
+  if ! checkout_at_installer; then
+    if ((!DRY_RUN)) &&
+      [[ -n $(git -C "$CHECKOUT" status --short -- "${CHECKOUT_PATHS[@]}") ]]; then
+      refuse "the checkout has local changes under services/ or" \
+        "scripts/check_daemon_ready.py"
     fi
     run git -C "$CHECKOUT" fetch origin
-    run git -C "$CHECKOUT" merge --ff-only "$MAIN_COMMIT"
     if ((!DRY_RUN)); then
-      checkout_at_main || refuse "the checkout's services/ still differs from $MAIN_COMMIT"
+      local overlap
+      overlap=$(sync_overlap) ||
+        refuse "the checkout cannot compare its HEAD with this script's commit" \
+          "$INSTALLER_COMMIT after fetching origin"
+      [[ -z $overlap ]] ||
+        refuse "the checkout has local changes to files this script's commit changes:" \
+          "$overlap; commit them, stash them or move them aside, then re-run"
+    fi
+    run git -C "$CHECKOUT" merge --ff-only "$INSTALLER_COMMIT"
+    if ((!DRY_RUN)); then
+      checkout_at_installer ||
+        refuse "the checkout's services/ still differs from this script's commit" \
+          "$INSTALLER_COMMIT"
     fi
   fi
 }
@@ -810,8 +874,9 @@ act_setup_db() {
 
 act_backup_1() {
   require_done setup-db
-  [[ -f $STATE/move-desk.done || -d $STATE/move-desk || -f $STATE/ingest.done ]] &&
+  if [[ -f $STATE/move-desk.done || -d $STATE/move-desk ]] || ingest_started; then
     refuse "backup-1 must come before the desk move and the first ingest"
+  fi
   require_driver
   need_env
   combined_backup backup-1
@@ -1111,6 +1176,24 @@ corpus_files() {
 act_ingest() {
   require_done move-desk
   need_env
+  if [[ -f $STATE/ingest.ingested ]]; then
+    say "the corpus was ingested by the run recorded in $(<"$STATE/ingest.ingested");" \
+      "asking the two questions again"
+  else
+    ingest_corpus
+  fi
+  run_to "$RECORD/query-inventory.json" "$HADES" --db "$DB" db query "$QUERY_INVENTORY" -n 5
+  run_to "$RECORD/query-ceiling.json" "$HADES" --db "$DB" db query "$QUERY_CEILING" -n 5
+  local failed=0
+  run helper query-sources "$RECORD/query-inventory.json" "${EXPECT_INVENTORY[@]}" ||
+    failed=1
+  run helper query-sources "$RECORD/query-ceiling.json" "${EXPECT_CEILING[@]}" || failed=1
+  ((!failed)) || refuse "a question missed its expected sources; see the query files in" \
+    "the record. Re-running ingest asks again without ingesting again."
+  mark ingest.done "$RECORD"
+}
+
+ingest_corpus() {
   [[ -d $CORPUS ]] || refuse "the corpus $CORPUS is missing"
   [[ -z $(git -C "$CORPUS" status --short -- .) ]] ||
     refuse "the corpus tree has uncommitted changes"
@@ -1131,15 +1214,7 @@ act_ingest() {
   run_to_status "$RECORD/ingest.json" "$HADES" --db "$DB" ingest --root "$CORPUS" \
     "${corpus[@]}"
   run helper check-ingest "$RECORD/ingest.json" "${#corpus[@]}"
-  mark ingest.done "$RECORD"
-  run_to "$RECORD/query-inventory.json" "$HADES" --db "$DB" db query "$QUERY_INVENTORY" -n 5
-  run_to "$RECORD/query-ceiling.json" "$HADES" --db "$DB" db query "$QUERY_CEILING" -n 5
-  local failed=0
-  run helper query-sources "$RECORD/query-inventory.json" "${EXPECT_INVENTORY[@]}" ||
-    failed=1
-  run helper query-sources "$RECORD/query-ceiling.json" "${EXPECT_CEILING[@]}" || failed=1
-  ((!failed)) || refuse "ingest is recorded, but a question missed its expected sources;" \
-    "see the query files in the record"
+  mark ingest.ingested "$RECORD"
 }
 
 act_backup_2() {
@@ -1226,6 +1301,7 @@ check() {
     "$WINDOW_OVERLAP_TOKENS, passages $PASSAGE_TOKENS overlapping $OVERLAP_TOKENS," \
     "provider ceiling $MAX_INPUT_TOKENS"
   say "  main build         ${MAIN_COMMIT}, hades $HADES_SHA256"
+  say "  services tree      this script's commit ${INSTALLER_COMMIT:-(not a git checkout)}"
   say "  paths              DATA=$(data_location) (resolved from $DATA_LINK); YAML $YAML;" \
     "checkout $CHECKOUT; corpus $CORPUS; records $RECORDS"
   say "Preconditions"

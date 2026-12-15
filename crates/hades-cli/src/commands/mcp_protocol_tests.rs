@@ -1,0 +1,1161 @@
+//! Protocol tests for the stateless MCP endpoint (s10, spec section 4).
+//!
+//! They drive the real axum router with raw HTTP so status codes and headers
+//! are asserted exactly, and every tool call lands on a fake [`Dispatcher`]
+//! that records what it was handed. No ArangoDB, embedder or network.
+
+use super::*;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request as HttpRequest, Version};
+use hades_core::dispatch::DaemonResponse;
+use hades_core::service::ProvisioningLimits;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tower::ServiceExt;
+
+/// One recorded dispatch: target database, the policy `run` passed, and the
+/// daemon frame decoded from the payload bytes.
+type Call = (Option<String>, ConnectionPolicy, Value);
+
+/// Records every dispatch and answers with a reply fixed per test.
+struct FakeDispatcher {
+    calls: Mutex<Vec<Call>>,
+    reply: Result<DaemonResponse, String>,
+    /// In hold mode every dispatch takes one permit from here before it
+    /// replies, so the test decides when each call ends. It starts empty.
+    hold: Option<Arc<Semaphore>>,
+    /// Dispatches that ran to their reply, counted inside the dispatch future
+    /// itself, so a dispatch that was dropped part way never counts.
+    completed: Arc<AtomicUsize>,
+}
+
+impl FakeDispatcher {
+    fn new(reply: Result<DaemonResponse, String>, hold: Option<Arc<Semaphore>>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            reply,
+            hold,
+            completed: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn replying(reply: DaemonResponse) -> Arc<Self> {
+        Self::new(Ok(reply), None)
+    }
+
+    fn refusing(message: &str) -> Arc<Self> {
+        Self::new(Err(message.to_string()), None)
+    }
+
+    /// A fake whose dispatches wait until the returned semaphore gets a permit
+    /// for each of them.
+    fn holding() -> (Arc<Self>, Arc<Semaphore>) {
+        let release = Arc::new(Semaphore::new(0));
+        let fake = Self::new(
+            Ok(DaemonResponse::ok(json!({"held": true}))),
+            Some(release.clone()),
+        );
+        (fake, release)
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn completed(&self) -> usize {
+        self.completed.load(Ordering::SeqCst)
+    }
+}
+
+impl Dispatcher for FakeDispatcher {
+    fn dispatch(
+        &self,
+        db: Option<String>,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> futures::future::BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+        let frame: Value = serde_json::from_slice(&payload).expect("payload is a JSON frame");
+        self.calls.lock().unwrap().push((db, policy, frame));
+        let reply = self.reply.clone().map_err(DispatchError::Refused);
+        let hold = self.hold.clone();
+        let completed = self.completed.clone();
+        Box::pin(async move {
+            if let Some(release) = hold {
+                release
+                    .acquire()
+                    .await
+                    .expect("release is never closed")
+                    .forget();
+            }
+            completed.fetch_add(1, Ordering::SeqCst);
+            reply
+        })
+    }
+}
+
+const SUPPORTED: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
+
+fn router(fake: Arc<FakeDispatcher>) -> Router {
+    router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        ConnectionPolicy::agent_only(),
+    )
+}
+
+/// The full router over `fake`, with the test's own gate and startup policy.
+fn router_with(fake: Arc<FakeDispatcher>, gate: DispatchGate, policy: ConnectionPolicy) -> Router {
+    build_router_with(
+        fake,
+        gate,
+        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        Vec::new(),
+        policy,
+        CancellationToken::new(),
+    )
+}
+
+/// A startup policy unlike the default in every field a transport sets, so a
+/// test that records it cannot pass by matching `agent_only()` by accident.
+fn provisioned_policy() -> ConnectionPolicy {
+    let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+        database_prefixes: vec!["agent_".into()],
+        ingest_roots: vec![PathBuf::from("/srv/hades-ingest")],
+    });
+    policy.guided_reading = true;
+    policy
+}
+
+/// The `_meta` a 2026-07-28 request carries; the spike found `protocolVersion`
+/// and `clientCapabilities` required and `clientInfo` optional.
+fn meta(version: &str, client: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": {"name": client, "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
+}
+
+fn modern_body(id: u64, method: &str, mut params: Value, meta: Value) -> Value {
+    params["_meta"] = meta;
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// Headers a modern request repeats from its body: the version, the method,
+/// and for `tools/call` the tool name.
+fn modern_headers(version: &str, method: &str, name: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("mcp-protocol-version".to_string(), version.to_string()),
+        ("mcp-method".to_string(), method.to_string()),
+    ];
+    if let Some(name) = name {
+        headers.push(("mcp-name".to_string(), name.to_string()));
+    }
+    headers
+}
+
+/// POST one JSON-RPC message to `/mcp` with the bearer, a loopback Host and
+/// both Accept types. The body is parsed as plain JSON only, never as SSE, so
+/// a regression to event streams fails here rather than passing silently.
+async fn post(
+    router: &Router,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", "Bearer tok")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in extra_headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
+    };
+    (status, headers, value)
+}
+
+/// A modern `tools/call` with every header and `_meta` field in agreement.
+async fn call_tool(router: &Router, id: u64, name: &str, arguments: Value) -> Value {
+    let body = modern_body(
+        id,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+        meta("2026-07-28", "t"),
+    );
+    let (status, headers, value) = post(
+        router,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some(name)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_json_content_type(&headers);
+    value
+}
+
+fn assert_json_content_type(headers: &HeaderMap) {
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "expected application/json, got {content_type:?}"
+    );
+}
+
+/// The HADES envelope a tool result carries as its single text block.
+fn envelope(result: &Value) -> Value {
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text content: {result}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+/// Every JSON path in `value` whose leaf is the string `needle`.
+fn paths_to(value: &Value, needle: &str, prefix: &str, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if s == needle => out.push(prefix.to_string()),
+        Value::Object(map) => {
+            for (key, child) in map {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                paths_to(child, needle, &path, out);
+            }
+        }
+        Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                paths_to(child, needle, &format!("{prefix}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ok_fake() -> Arc<FakeDispatcher> {
+    FakeDispatcher::replying(DaemonResponse::ok(json!({"collections": []})))
+}
+
+#[tokio::test]
+async fn discover_lists_all_versions_and_instructions() {
+    let router = router(ok_fake());
+    let body = modern_body(1, "server/discover", json!({}), meta("2026-07-28", "t"));
+    let (status, headers, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "server/discover", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(headers.get("mcp-session-id").is_none());
+    let result = &value["result"];
+    let versions: Vec<&str> = result["supportedVersions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no supportedVersions: {value}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for version in SUPPORTED {
+        assert!(
+            versions.contains(&version),
+            "{version} missing: {versions:?}"
+        );
+    }
+    assert!(result["capabilities"]["tools"].is_object(), "{value}");
+    assert!(
+        result["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("HADES knowledge-graph tools."),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn modern_tools_list_has_no_session_header() {
+    let router = router(ok_fake());
+    let body = modern_body(2, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (status, headers, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_json_content_type(&headers);
+    assert!(headers.get("mcp-session-id").is_none());
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
+}
+
+#[tokio::test]
+async fn legacy_tools_list_without_session_succeeds() {
+    let router = router(ok_fake());
+    let body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+    let (status, headers, value) = post(
+        &router,
+        &body,
+        &[("mcp-protocol-version".into(), "2025-11-25".into())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(headers.get("mcp-session-id").is_none());
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
+}
+
+#[tokio::test]
+async fn modern_orient_reaches_dispatcher_once_with_startup_policy() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let value = call_tool(&router, 4, "orient", json!({"collection": "documents"})).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(envelope(&value["result"])["success"], json!(true));
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (db, policy, frame) = &calls[0];
+    assert_eq!(db, &None);
+    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    let expected = serde_json::to_value(DaemonCommand::Orient(OrientParams {
+        collection: Some("documents".into()),
+    }))
+    .unwrap();
+    assert_eq!(frame, &expected);
+    assert!(frame.get("session").is_none(), "{frame}");
+}
+
+#[tokio::test]
+async fn dispatcher_refusal_is_a_tool_error_with_envelope() {
+    // A refusal from the service layer keeps its envelope intact.
+    let fake = FakeDispatcher::replying(DaemonResponse::err(
+        "ACCESS_DENIED",
+        "provisioning is not enabled on this endpoint",
+    ));
+    let value = call_tool(&router(fake.clone()), 5, "orient", json!({})).await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let env = envelope(&value["result"]);
+    assert_eq!(env["success"], json!(false));
+    assert_eq!(env["error_code"], json!("ACCESS_DENIED"));
+    assert_eq!(
+        env["error"],
+        json!("provisioning is not enabled on this endpoint")
+    );
+    assert_eq!(fake.calls().len(), 1);
+
+    // A pool-lookup refusal is a tool error carrying today's message text.
+    let message = "database 'NestedLearning' is not served by this endpoint";
+    let fake = FakeDispatcher::refusing(message);
+    let value = call_tool(
+        &router(fake.clone()),
+        6,
+        "orient",
+        json!({"db": "NestedLearning"}),
+    )
+    .await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(value["result"]["content"][0]["text"], json!(message));
+    assert_eq!(fake.calls()[0].0.as_deref(), Some("NestedLearning"));
+}
+
+#[tokio::test]
+async fn request_bytes_cannot_raise_authority() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let mut claims = meta("2026-07-28", "admin");
+    claims["session"] = json!("admin");
+    claims["io.modelcontextprotocol/session"] = json!("admin");
+    claims["hades/authority"] = json!({"max_tier": "admin", "allow_provisioning": true});
+    let body = modern_body(
+        7,
+        "tools/call",
+        json!({"name": "orient", "arguments": {"session": "admin"}}),
+        claims,
+    );
+    let mut headers = modern_headers("2026-07-28", "tools/call", Some("orient"));
+    headers.push(("x-hades-session".into(), "admin".into()));
+    let (status, _, value) = post(&router, &body, &headers).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (_, policy, frame) = &calls[0];
+    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    assert!(frame.get("session").is_none(), "{frame}");
+    let mut found = Vec::new();
+    paths_to(frame, "admin", "", &mut found);
+    assert!(
+        found.is_empty(),
+        "admin claim reached the frame at {found:?}"
+    );
+}
+
+#[tokio::test]
+async fn router_without_authority_refuses_and_never_dispatches() {
+    let fake = ok_fake();
+    // The `/mcp` service mounted without `require_bearer`, as a future change
+    // might do by mistake: no `Authority` extension reaches the tools.
+    let bare = Router::new().nest_service(
+        "/mcp",
+        mcp_service(
+            fake.clone(),
+            DispatchGate::new(DISPATCH_PERMITS),
+            vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            Vec::new(),
+            CancellationToken::new(),
+        ),
+    );
+    let body = modern_body(
+        8,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let (_, _, value) = post(
+        &bare,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some("orient")),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32603), "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("MCP_NO_AUTHORITY"),
+        "{value}"
+    );
+    assert_eq!(value["id"], json!(8), "{value}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn reading_session_id_is_not_authority() {
+    let fake = ok_fake();
+    let value = call_tool(
+        &router(fake.clone()),
+        9,
+        "reading_context",
+        json!({"session": "admin"}),
+    )
+    .await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (_, policy, frame) = &calls[0];
+    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    assert!(frame.get("session").is_none(), "{frame}");
+    let mut found = Vec::new();
+    paths_to(frame, "admin", "", &mut found);
+    assert_eq!(found, vec!["params.session".to_string()], "{frame}");
+}
+
+#[tokio::test]
+async fn two_client_infos_need_no_handshake() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (id, client) in [(10, "first-client"), (11, "second-client")] {
+        let body = modern_body(
+            id,
+            "tools/call",
+            json!({"name": "orient", "arguments": {}}),
+            meta("2026-07-28", client),
+        );
+        let (status, headers, value) = post(
+            &router,
+            &body,
+            &modern_headers("2026-07-28", "tools/call", Some("orient")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{client}: {value}");
+        assert!(headers.get("mcp-session-id").is_none());
+        assert_eq!(value["id"], json!(id));
+        assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn unsupported_version_is_400_with_32022() {
+    // A modern body is required: with a legacy body the spike saw a bad header
+    // version answered by a plain-text 400, not a JSON-RPC error.
+    let body = modern_body(12, "tools/list", json!({}), meta("1900-01-01", "t"));
+    let (status, _, value) = post(
+        &router(ok_fake()),
+        &body,
+        &modern_headers("1900-01-01", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], json!(-32022), "{value}");
+    assert_eq!(
+        value["error"]["data"]["supported"],
+        json!(SUPPORTED),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn header_meta_mismatch_is_400_with_32020() {
+    let body = modern_body(13, "tools/list", json!({}), meta("2025-11-25", "t"));
+    let (status, _, value) = post(
+        &router(ok_fake()),
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], json!(-32020), "{value}");
+}
+
+#[tokio::test]
+async fn tools_call_without_mcp_name_is_400_with_32020() {
+    let fake = ok_fake();
+    let body = modern_body(
+        14,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let (status, _, value) = post(
+        &router(fake.clone()),
+        &body,
+        &modern_headers("2026-07-28", "tools/call", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], json!(-32020), "{value}");
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn oversized_result_keeps_request_id() {
+    let fake = FakeDispatcher::replying(DaemonResponse::ok(json!("x".repeat(3 * 1024 * 1024))));
+    let value = call_tool(&router(fake.clone()), 77, "orient", json!({})).await;
+    assert_eq!(value["id"], json!(77), "id lost");
+    assert!(value.get("result").is_none(), "oversized result was sent");
+    assert_eq!(value["error"]["code"], json!(-32603));
+    assert_eq!(
+        value["error"]["message"],
+        json!("MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB")
+    );
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn modern_call_carries_the_configured_startup_policy() {
+    let fake = ok_fake();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(DISPATCH_PERMITS),
+        provisioned_policy(),
+    );
+    let value = call_tool(&router, 60, "orient", json!({})).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, provisioned_policy());
+    assert_ne!(calls[0].1, ConnectionPolicy::agent_only());
+}
+
+#[tokio::test]
+async fn legacy_tools_call_carries_the_startup_policy() {
+    // The second stateless path: a 2025-11-25 call with no `_meta` and no
+    // `initialize` before it is served by rmcp's legacy branch, and must reach
+    // the dispatcher under the same transport authority as a modern call.
+    let fake = ok_fake();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(DISPATCH_PERMITS),
+        provisioned_policy(),
+    );
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 61,
+        "method": "tools/call",
+        "params": {"name": "orient", "arguments": {}},
+    });
+    let (status, headers, value) = post(
+        &router,
+        &body,
+        &[("mcp-protocol-version".into(), "2025-11-25".into())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(headers.get("mcp-session-id").is_none());
+    assert_eq!(value["id"], json!(61), "{value}");
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, provisioned_policy());
+}
+
+// --- dispatch budget, hang-up and shutdown drain ---------------------------
+
+/// Wait for `condition`, failing the test after five seconds rather than
+/// hanging it. Spawned work runs whenever this yields.
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            // Yield alone busy-spins a core for the whole wait.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// An `orient` call running on its own task, so the test can hold, drop or
+/// outlast it.
+fn spawn_call(router: &Router, id: u64) -> JoinHandle<Value> {
+    let router = router.clone();
+    tokio::spawn(async move { call_tool(&router, id, "orient", json!({})).await })
+}
+
+#[tokio::test]
+async fn busy_budget_refuses_as_tool_result() {
+    let (fake, release) = FakeDispatcher::holding();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(2),
+        ConnectionPolicy::agent_only(),
+    );
+    let first = spawn_call(&router, 20);
+    let second = spawn_call(&router, 21);
+    until("two held calls", || fake.calls().len() == 2).await;
+
+    let value = call_tool(&router, 22, "orient", json!({})).await;
+    assert_eq!(value["id"], json!(22), "{value}");
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let env = envelope(&value["result"]);
+    assert_eq!(env["success"], json!(false), "{env}");
+    assert_eq!(env["error_code"], json!("MCP_BUSY"), "{env}");
+    let message = env["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("2 calls in flight") && message.contains("retry with backoff"),
+        "{message}"
+    );
+    assert_eq!(fake.calls().len(), 2, "a refused call was dispatched");
+
+    // One call ends, its permit returns, and the next call is admitted.
+    release.add_permits(1);
+    until("one held call to finish", || {
+        first.is_finished() || second.is_finished()
+    })
+    .await;
+    let third = spawn_call(&router, 23);
+    until("the next call", || fake.calls().len() == 3).await;
+
+    release.add_permits(2);
+    for call in [first, second, third] {
+        let value = call.await.unwrap();
+        assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert_eq!(fake.completed(), 3);
+}
+
+#[tokio::test]
+async fn dropped_http_future_does_not_cancel_dispatch() {
+    let (fake, release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let call = spawn_call(&router, 30);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    // The client hangs up: the HTTP future is dropped mid-dispatch.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(fake.completed(), 0);
+
+    release.add_permits(1);
+    until("the abandoned dispatch to complete", || {
+        fake.completed() == 1
+    })
+    .await;
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
+}
+
+#[tokio::test]
+async fn dropped_run_future_does_not_cancel_dispatch() {
+    // rmcp 3.14 runs each handler on its own task and signals a hang-up only
+    // through the request's cancellation token, which these tools never read,
+    // so the HTTP-level test above passes even with dispatch inlined. This one
+    // drops `run`'s own future, which is what a later rmcp that aborts the
+    // handler, or a tool that selects on that token, would do.
+    let (fake, release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let server = HadesMcpServer::new(fake.clone(), gate.clone());
+    let (mut parts, ()) = HttpRequest::new(()).into_parts();
+    parts.extensions.insert(Authority {
+        policy: ConnectionPolicy::agent_only(),
+    });
+    let call = tokio::spawn(async move {
+        server
+            .run(
+                "orient",
+                &parts,
+                None,
+                DaemonCommand::Orient(OrientParams { collection: None }),
+            )
+            .await
+    });
+    until("the held call", || fake.calls().len() == 1).await;
+
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(fake.completed(), 0);
+
+    release.add_permits(1);
+    until("the abandoned dispatch to complete", || {
+        fake.completed() == 1
+    })
+    .await;
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
+}
+
+#[tokio::test]
+async fn shutting_down_refuses_without_dispatch() {
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    gate.stop_admitting();
+
+    let value = call_tool(&router, 31, "orient", json!({})).await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let env = envelope(&value["result"]);
+    assert_eq!(env["success"], json!(false), "{env}");
+    assert_eq!(env["error_code"], json!("MCP_SHUTTING_DOWN"), "{env}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn drain_returns_at_once_when_dispatch_ends() {
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let value = call_tool(&router, 32, "orient", json!({})).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(fake.completed(), 1);
+
+    let started = std::time::Instant::now();
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain waited {:?} with nothing running",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn drain_returns_at_bound_and_names_running_tool() {
+    let (fake, _release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let _call = spawn_call(&router, 33);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    // Asserted on the return value, not a captured log: see `drain`'s doc.
+    let still_running = gate.drain(Duration::from_millis(100)).await;
+    assert_eq!(still_running, vec!["orient"]);
+    assert_eq!(fake.completed(), 0);
+}
+
+#[tokio::test]
+async fn http2_request_is_505_before_bearer_body_and_dispatch() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let headers = modern_headers("2026-07-28", "tools/call", Some("orient"));
+    let call = modern_body(
+        34,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let request = |bearer: bool, body: Body| {
+        let mut request = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .version(Version::HTTP_2)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if bearer {
+            request = request.header("authorization", "Bearer tok");
+        }
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request.body(body).unwrap()
+    };
+
+    // A complete, authorized call is refused by version alone.
+    let response = router
+        .clone()
+        .oneshot(request(true, Body::from(call.to_string())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    // Before the bearer check: no token gets 505, not 401.
+    let response = router
+        .clone()
+        .oneshot(request(false, Body::from(call.to_string())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    // Before body collection: a body that never arrives is not waited for.
+    let stalled = Body::from_stream(futures::stream::pending::<Result<String, std::io::Error>>());
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        router.clone().oneshot(request(true, stalled)),
+    )
+    .await
+    .expect("the version check waited for the body")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn http_1_0_request_is_served() {
+    let fake = ok_fake();
+    let body = modern_body(
+        35,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_10)
+        .header("authorization", "Bearer tok")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        request = request.header(name, value);
+    }
+    let response = router(fake.clone())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fake.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Origin validation (s10, spec section 2)
+// ---------------------------------------------------------------------------
+
+fn router_with_origins(fake: Arc<FakeDispatcher>, origins: &[&str]) -> Router {
+    build_router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        origins.iter().map(|o| o.to_string()).collect(),
+        ConnectionPolicy::agent_only(),
+        CancellationToken::new(),
+    )
+}
+
+/// One `orient` call, with an `Origin` header when given.
+async fn call_with_origin(router: &Router, origin: Option<&str>) -> StatusCode {
+    let body = modern_body(
+        90,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", "Bearer tok")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        request = request.header(name, value);
+    }
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    // A refusal is plain text, not JSON, so only the status is read.
+    router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn listed_origin_passes() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://ok.example:8080")).await,
+        StatusCode::OK
+    );
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn unlisted_origin_is_403_and_never_dispatches() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://evil.example:8080")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn null_origin_is_403() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("null")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_origin_is_403() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("not a url")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn absent_origin_passes() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(call_with_origin(&router, None).await, StatusCode::OK);
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn empty_list_refuses_any_present_origin() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &[]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://ok.example:8080")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+    // No Origin at all is how agents and curl arrive, and stays open.
+    assert_eq!(call_with_origin(&router, None).await, StatusCode::OK);
+}
+
+// --- shutdown over a real loopback listener (R7) ---------------------------
+
+/// The endpoint served on a loopback port the OS picks, as the daemon serves it:
+/// the real router over `fake`, axum on the listener token, rmcp on its own.
+/// Only the process-wide connection admission is left out (see [`serve_on`]).
+async fn serve_loopback(
+    fake: Arc<FakeDispatcher>,
+) -> (
+    std::net::SocketAddr,
+    EndpointShutdown,
+    JoinHandle<anyhow::Result<()>>,
+) {
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let shutdown = EndpointShutdown::new(gate.clone());
+    let app = build_router_with(
+        fake,
+        gate,
+        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        ConnectionPolicy::agent_only(),
+        shutdown.rmcp_token(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve_on(listener, app, shutdown.listener_token()));
+    (addr, shutdown, task)
+}
+
+/// A modern `orient` call written as raw HTTP/1.1 on its own connection, read
+/// to EOF. Returns the status code and the body, which is not parsed, because a
+/// cut-short call answers plain text.
+fn spawn_raw_call(addr: std::net::SocketAddr, id: u64) -> JoinHandle<(u16, String)> {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = modern_body(
+            id,
+            "tools/call",
+            json!({"name": "orient", "arguments": {}}),
+            meta("2026-07-28", "t"),
+        )
+        .to_string();
+        let mut head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("{head}\r\n{body}").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("no HTTP head: {raw:?}"));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status line: {head:?}"));
+        (status, body.to_string())
+    })
+}
+
+#[tokio::test]
+async fn call_finishing_inside_the_drain_gets_its_result() {
+    let (fake, release) = FakeDispatcher::holding();
+    let (addr, shutdown, serve) = serve_loopback(fake.clone()).await;
+    let call = spawn_raw_call(addr, 40);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    let stopper = shutdown.clone();
+    let stop = tokio::spawn(async move {
+        stopper
+            .stop(serve, Duration::from_secs(5), Duration::from_secs(5))
+            .await
+    });
+    // Shutdown has begun: no new call is admitted and axum stops accepting.
+    until("shutdown to begin", || {
+        !shutdown.gate().admitting() && shutdown.listener_token().is_cancelled()
+    })
+    .await;
+    // Long enough for anything that answers the waiting call early to do so;
+    // the 200 below can only follow the release, since the fake holds until then.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The dispatch ends inside the drain, so its client gets the result.
+    release.add_permits(1);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call was answered")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let value: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(value["id"], json!(40), "{value}");
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(envelope(&value["result"])["data"]["held"], json!(true));
+    assert_eq!(fake.completed(), 1);
+
+    tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("shutdown finished")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn call_still_running_at_the_drain_bound_is_cut_short() {
+    let (fake, _release) = FakeDispatcher::holding();
+    let (addr, shutdown, serve) = serve_loopback(fake.clone()).await;
+    let call = spawn_raw_call(addr, 41);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    // The dispatch never ends: the drain gives up at its bound, rmcp stops
+    // waiting, and the serve task still stops inside its own bound.
+    let started = std::time::Instant::now();
+    shutdown
+        .stop(serve, Duration::from_millis(200), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call was answered")
+        .unwrap();
+    // rmcp's own answer to a request it stopped waiting on: plain text, not
+    // JSON-RPC, so the client cannot tell whether the call took effect.
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("empty response"), "{body}");
+    assert_eq!(fake.completed(), 0);
+}
+
+#[tokio::test]
+async fn admission_stops_when_shutdown_is_requested() {
+    // The daemon's shutdown signal stands in as a token here: the watcher must
+    // flip admission as soon as it fires, not when the Unix listener has
+    // finished its own shutdown.
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let requested = CancellationToken::new();
+    let watcher = stop_admitting_when(gate.clone(), requested.clone().cancelled_owned());
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        gate.admitting(),
+        "admission stopped before shutdown was requested"
+    );
+
+    requested.cancel();
+    tokio::time::timeout(Duration::from_secs(5), watcher)
+        .await
+        .expect("the watcher ended")
+        .unwrap();
+    let value = call_tool(&router, 42, "orient", json!({})).await;
+    assert_eq!(
+        envelope(&value["result"])["error_code"],
+        json!("MCP_SHUTTING_DOWN")
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+    // The later stop_admitting in the stop sequence is harmless.
+    gate.stop_admitting();
+    assert!(!gate.admitting());
+}

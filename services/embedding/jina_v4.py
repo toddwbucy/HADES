@@ -19,6 +19,7 @@ import os
 import subprocess
 import threading
 import time
+import types
 from typing import Any, TYPE_CHECKING
 import uuid
 
@@ -173,6 +174,92 @@ def _guard_artifacts(function):
             finally:
                 self._artifact_depth -= 1
     return guarded
+
+
+def drop_vocabulary_projection(model) -> None:
+    """Replace the generation head with an identity; embedding never reads its logits.
+
+    Jina's forward runs the full Qwen2.5-VL generation forward, which projects
+    every token onto the 151,936-entry vocabulary before the embedding code
+    takes the last hidden state and discards the logits. That tensor grows at
+    ~0.29 MiB per token in fp16 and was the allocation that failed the
+    ThinkPad ceiling bisect: 6.79 GiB at 23,992 tokens
+    (docs/evidence/thinkpad-ceiling-bisect-2026-11-09.json, #208).
+
+    The head is tied to the input embeddings and no LoRA adapter targets it, so
+    replacing the module frees no weights, leaves named_parameters (and so the
+    precision digest) unchanged, and changes no hidden state. It refuses
+    rather than skips when the head is not where it is expected: a silent
+    no-op would keep the cost under a ceiling raised on the strength of it.
+    """
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    head = getattr(base, "lm_head", None)
+    if isinstance(head, torch.nn.Identity):
+        return
+    if not isinstance(head, torch.nn.Linear):
+        raise RuntimeError(
+            f"loaded model has no linear lm_head to drop (found {type(head).__name__})"
+        )
+    base.lm_head = torch.nn.Identity()
+
+
+def _last_hidden_state_only(self, task_label, input_ids, attention_mask, **kwargs):
+    """Jina's get_last_hidden_states at revision 853c867, without every layer's output.
+
+    The original sets output_hidden_states=True only because its base class,
+    Qwen's generation model, returns logits and no last_hidden_state; it then
+    keeps hidden_states[-1] and discards the other 36 copies, ~0.14 MiB per
+    token held for the whole forward. With lm_head an identity, logits is that
+    same post-norm tensor (qwen2_5_vl.py: last_hidden_state is the tensor
+    appended last to all_hidden_states, and the tensor lm_head receives).
+    Everything else is the original body, so image inputs (pixel_values),
+    the multimodal rope index and LoRA task routing are unchanged.
+    """
+    if "pixel_values" in kwargs:
+        offsets = kwargs["image_grid_thw"][:, 1] * kwargs["image_grid_thw"][:, 2]
+        kwargs["pixel_values"] = torch.cat(
+            [pv[:o] for pv, o in zip(kwargs["pixel_values"], offsets)], dim=0
+        )
+    position_ids, rope_deltas = self.model.get_rope_index(
+        input_ids=input_ids,
+        image_grid_thw=kwargs.get("image_grid_thw", None),
+        attention_mask=attention_mask,
+    )
+    kwargs["output_hidden_states"] = False
+    # The original's bare super() is bound to the class it was written in. The
+    # loaded model's class is a same-named subclass that repeats both methods
+    # in its own dict (two JinaEmbeddingsV4Model in the MRO), so super(type(self))
+    # or the first class defining the method lands on Jina's own forward and
+    # recurses. The last class defining it is the original.
+    owner = [c for c in type(self).__mro__ if "get_last_hidden_states" in vars(c)][-1]
+    outputs = super(owner, self).forward(
+        task_label=task_label,
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        **kwargs,
+        position_ids=position_ids,
+        rope_deltas=rope_deltas,
+        use_cache=False,
+    )
+    return outputs.logits
+
+
+def keep_only_last_hidden_state(model) -> None:
+    """Stop the forward retaining all 37 layer outputs when only the last is read.
+
+    Requires drop_vocabulary_projection first: the replacement returns logits
+    as the hidden state, which is only true once lm_head is an identity. Bound
+    on the instance, so the model files and their manifest are untouched.
+    Refuses an unexpected model rather than leaving the cost in place.
+    """
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if not isinstance(getattr(base, "lm_head", None), torch.nn.Identity):
+        raise RuntimeError("keep_only_last_hidden_state requires lm_head dropped first")
+    if not callable(getattr(type(base), "get_last_hidden_states", None)):
+        raise RuntimeError(
+            f"{type(base).__name__} has no get_last_hidden_states to replace"
+        )
+    base.get_last_hidden_states = types.MethodType(_last_hidden_state_only, base)
 
 
 class InputTooLargeError(ValueError):
@@ -378,6 +465,8 @@ class JinaV4Embedder:
                 path, trust_remote_code=True, torch_dtype=self._dtype,
                 **local, **({"use_safetensors": True} if snapshot is not None else {}),
             )
+            drop_vocabulary_projection(model)
+            keep_only_last_hidden_state(model)
             if self._device != "cpu":
                 model = model.to(self._device)
             model.requires_grad_(False)

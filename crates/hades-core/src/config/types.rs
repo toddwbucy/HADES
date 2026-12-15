@@ -47,6 +47,9 @@ pub struct HadesConfig {
     /// External semantic-analyzer binaries (rust-analyzer, gopls).
     #[serde(default)]
     pub analyzers: AnalyzersConfig,
+    /// LAN MCP endpoint settings that belong in a file rather than on a
+    /// command line.
+    pub mcp: McpConfig,
 }
 
 impl HadesConfig {
@@ -576,4 +579,40 @@ pub struct AnalyzersConfig {
     /// Absolute path to a gopls binary. Env: HADES_GOPLS_PATH.
     #[serde(default)]
     pub gopls: Option<String>,
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use super::*;
+
+    #[test]
+    fn yaml_without_mcp_still_loads_with_an_empty_allowlist() {
+        let config: HadesConfig = serde_yaml::from_str("search:\n  limit: 3\n").unwrap();
+        assert!(config.mcp.allowed_origins.is_empty());
+        assert_eq!(config.search.limit, 3);
+    }
+
+    #[test]
+    fn mcp_allowed_origins_parse() {
+        let config: HadesConfig = serde_yaml::from_str(
+            "mcp:\n  allowed_origins:\n    - \"http://a.example:8080\"\n    - \"null\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.mcp.allowed_origins,
+            vec!["http://a.example:8080".to_string(), "null".to_string()]
+        );
+    }
+}
+
+/// Settings for the LAN MCP endpoint (`hades daemon --mcp-bind`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Browser `Origin` values the endpoint accepts: `scheme://host:port`,
+    /// `scheme://host:*`, or the literal `null`. Empty by default, which
+    /// refuses every request that carries an `Origin` header; clients that
+    /// send none (agents, curl) are unaffected. Replaced, never merged, by
+    /// `HADES_MCP_ALLOWED_ORIGINS` and `--mcp-allowed-origin`.
+    pub allowed_origins: Vec<String>,
 }

@@ -104,6 +104,14 @@ tier any request on that connection may run at:
 | Unix socket (local)       | `admin`        | `admin`                        |
 | MCP LAN endpoint (`--mcp-bind`) | `agent`  | `agent`                        |
 
+The MCP endpoint is stateless, so it has no session to pin a ceiling to. Its
+bearer middleware attaches the policy to each request after it accepts the token,
+and every tool reads it from that request. The tool then builds the frame without
+a top-level `session`, so the service layer resolves it to the ceiling. Nothing in
+the MCP body, `_meta` or headers can raise it, and a call that reaches a tool
+without the policy is refused before dispatch. (A guided-reading `session` id
+inside a tool's own arguments is a different field and carries no authority.)
+
 The request's `session` field is advisory self-restriction only: a client
 may declare `"agent"` to run below its ceiling, but requesting a tier above
 the ceiling returns `ACCESS_DENIED` — it is never silently clamped, and no

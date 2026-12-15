@@ -1,0 +1,912 @@
+{
+  "recorded": "2026-12-13",
+  "purpose": "Measure the Jina v4 memory ceiling after the loader (1) replaces the unused lm_head with an identity and (2) stops retaining all 37 layer outputs, and prove both changes alter no embedding bit.",
+  "scope": "Quick feasibility test on the laptop GPU. The development target is a VM with an RTX 2000 Ada (16 GB); the simulation section caps the allocator to that card's size, but the profile ceiling must be re-bisected on the card itself. The real_card_rtx2000ada section, recorded 2026-12-14, adds the same harness run on that card.",
+  "gpu": "NVIDIA RTX PRO 5000 Blackwell Generation Laptop GPU, 24463 MiB",
+  "code": {
+    "base_commit": "0a972dfe6cd6d99192abaf3b85e1c135898fc8b8",
+    "branch": "feat/skip-vocab-projection",
+    "change": "services/embedding/jina_v4.py: drop_vocabulary_projection and keep_only_last_hidden_state, called after AutoModel.from_pretrained",
+    "uncommitted_at_measurement": true
+  },
+  "relation_to_prior_evidence": "docs/evidence/thinkpad-ceiling-bisect-2026-11-09.json (highest pass 23000, lowest failure 24000; the 24000 failure allocated 6.79 GiB = 23992 tokens x 151936 vocab x 2 bytes, the lm_head logits).",
+  "method": {
+    "harness": "~/Projects/hades-targets/ceiling-bisect-nohead/{equivalence.py,bisect_worker.py,run_candidate.sh} (outside the repo, like the prior bisect.py)",
+    "difference_from_prior": "The model is loaded in-process by JinaV4Embedder from the worktree, one fresh process per candidate, with the unit's embedder.env values (cuda:0, fp16, batch 1). No systemd unit, drop-in or HTTP layer; HADES units untouched. Requests, corpus, prefix rule, 8-token reserve and 100 ms whole-card nvidia-smi sampling are the prior bisect's.",
+    "requests_per_candidate": [
+      "plain: corpus prefix of candidate minus 8 tokens, retrieval.passage, batch 1",
+      "late: same prefix, late chunks 500/200",
+      "over: prefix of candidate plus 200 tokens, expecting PE_INPUT_TOO_LARGE"
+    ],
+    "corpus": "~/Projects/hades-targets/ceiling-bisect/corpus.md, the prior bisect's (docs/**/*.md at 52d04d4, 215490 tokens)",
+    "keep_mode": "lm_head kept by patching the loader's drop to a no-op, reproducing the pre-change code in the same harness",
+    "candidate_cap": "32768, Jina v4's documented sequence length (config allows 128000 positions; longer inputs were not tested)"
+  },
+  "calibration": "Harness with lm_head kept reproduces the prior service result: 23000 passes at 24039 MiB card peak (prior 24041), 24000 plain OOMs allocating 6.79 GiB (prior: same allocation).",
+  "result": {
+    "shipped_code": {
+      "highest_pass": 23000,
+      "lowest_failure": 24000,
+      "card": "laptop"
+    },
+    "lm_head_only": {
+      "highest_pass": 32768,
+      "card": "laptop",
+      "card_peak_mib": 23919
+    },
+    "both_changes": {
+      "highest_pass": 32768,
+      "card": "laptop",
+      "allocated_peak_mib": 12970,
+      "card_peak_mib": 15929,
+      "rtx2000ada_simulated": "passes 32768 under a 15,900 MiB allocator cap"
+    },
+    "at_17840_tokens_allocated_peak_mib": {
+      "shipped": 18947,
+      "both_changes": 10112
+    }
+  },
+  "candidates_lm_head_only": [
+    {
+      "candidate": 23000,
+      "mode": "keep",
+      "lm_head": "Linear",
+      "prefix_tokens": 22992,
+      "over_tokens": 23200,
+      "load_s": 5.54,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 13.01,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 24039,
+        "torch_peak_allocated_mib": 21932,
+        "torch_peak_reserved_mib": 23576
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 76,
+        "finite_2048": true,
+        "seconds": 11.9,
+        "gpu_mib_before": 24039,
+        "sampled_peak_mib": 24039,
+        "torch_peak_allocated_mib": 18015,
+        "torch_peak_reserved_mib": 23576
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 23200 tokens, which exceeds this profile's 22992-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.03,
+        "gpu_mib_before": 24039,
+        "sampled_peak_mib": 24039,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 23576
+      },
+      "passed": true,
+      "over_ok": true
+    },
+    {
+      "candidate": 24000,
+      "mode": "keep",
+      "lm_head": "Linear",
+      "prefix_tokens": 23992,
+      "over_tokens": 24200,
+      "load_s": 5.42,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "oom",
+        "error": "CUDA out of memory. Tried to allocate 6.79 GiB",
+        "seconds": 5.24,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 20513,
+        "torch_peak_allocated_mib": 17206,
+        "torch_peak_reserved_mib": 20050
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 80,
+        "finite_2048": true,
+        "seconds": 9.14,
+        "gpu_mib_before": 17155,
+        "sampled_peak_mib": 19385,
+        "torch_peak_allocated_mib": 18450,
+        "torch_peak_reserved_mib": 18922
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 24200 tokens, which exceeds this profile's 23992-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.03,
+        "gpu_mib_before": 19385,
+        "sampled_peak_mib": 19385,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 18922
+      },
+      "passed": false,
+      "over_ok": true
+    },
+    {
+      "candidate": 20000,
+      "mode": "drop",
+      "lm_head": "Identity",
+      "prefix_tokens": 19992,
+      "over_tokens": 20200,
+      "load_s": 5.46,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 4.51,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 18609,
+        "torch_peak_allocated_mib": 15673,
+        "torch_peak_reserved_mib": 18146
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 66,
+        "finite_2048": true,
+        "seconds": 4.26,
+        "gpu_mib_before": 18609,
+        "sampled_peak_mib": 18609,
+        "torch_peak_allocated_mib": 13700,
+        "torch_peak_reserved_mib": 18146
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 20200 tokens, which exceeds this profile's 19992-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.03,
+        "gpu_mib_before": 18609,
+        "sampled_peak_mib": 18609,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 18146
+      },
+      "passed": true,
+      "over_ok": true
+    },
+    {
+      "candidate": 24000,
+      "mode": "drop",
+      "lm_head": "Identity",
+      "prefix_tokens": 23992,
+      "over_tokens": 24200,
+      "load_s": 5.35,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 5.41,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 20513,
+        "torch_peak_allocated_mib": 17206,
+        "torch_peak_reserved_mib": 20050
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 80,
+        "finite_2048": true,
+        "seconds": 5.18,
+        "gpu_mib_before": 20513,
+        "sampled_peak_mib": 20513,
+        "torch_peak_allocated_mib": 14838,
+        "torch_peak_reserved_mib": 20050
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 24200 tokens, which exceeds this profile's 23992-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.03,
+        "gpu_mib_before": 20513,
+        "sampled_peak_mib": 20513,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 20050
+      },
+      "passed": true,
+      "over_ok": true
+    },
+    {
+      "candidate": 28000,
+      "mode": "drop",
+      "lm_head": "Identity",
+      "prefix_tokens": 27992,
+      "over_tokens": 28200,
+      "load_s": 5.18,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 6.33,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 22513,
+        "torch_peak_allocated_mib": 18734,
+        "torch_peak_reserved_mib": 22050
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 93,
+        "finite_2048": true,
+        "seconds": 6.18,
+        "gpu_mib_before": 22513,
+        "sampled_peak_mib": 22513,
+        "torch_peak_allocated_mib": 15971,
+        "torch_peak_reserved_mib": 22050
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 28200 tokens, which exceeds this profile's 27992-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.04,
+        "gpu_mib_before": 22513,
+        "sampled_peak_mib": 22513,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 22050
+      },
+      "passed": true,
+      "over_ok": true
+    },
+    {
+      "candidate": 32768,
+      "mode": "drop",
+      "lm_head": "Identity",
+      "prefix_tokens": 32760,
+      "over_tokens": 32968,
+      "load_s": 5.48,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 7.34,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 23919,
+        "torch_peak_allocated_mib": 20555,
+        "torch_peak_reserved_mib": 23456
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 109,
+        "finite_2048": true,
+        "seconds": 7.57,
+        "gpu_mib_before": 23919,
+        "sampled_peak_mib": 23919,
+        "torch_peak_allocated_mib": 17321,
+        "torch_peak_reserved_mib": 23456
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 32968 tokens, which exceeds this profile's 32760-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.05,
+        "gpu_mib_before": 23919,
+        "sampled_peak_mib": 23919,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 23456
+      },
+      "passed": true,
+      "over_ok": true
+    }
+  ],
+  "equivalence_lm_head_only": {
+    "inputs": [
+      "~1500 tokens of corpus prose",
+      "~8000 tokens of corpus prose",
+      "pdftotext pages 2-3 of an arXiv PDF (HADES embeds extracted text, never page images)",
+      "a LaTeX-heavy passage",
+      "a padded batch of three",
+      "a retrieval.query",
+      "a Python file under the code adapter",
+      "late chunking 500/200 over the 8000-token prose"
+    ],
+    "comparisons": {
+      "A1_vs_A2_baseline_determinism": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      },
+      "A1_vs_B_in_place_drop": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      },
+      "A1_vs_C_loader_drop": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      }
+    },
+    "lm_head_type": {
+      "A": "Linear",
+      "B": "Identity",
+      "C": "Identity"
+    },
+    "shapes": {
+      "prose/passage": [
+        1,
+        2048
+      ],
+      "pdf/passage": [
+        1,
+        2048
+      ],
+      "latex/passage": [
+        1,
+        2048
+      ],
+      "long_prose/passage": [
+        1,
+        2048
+      ],
+      "padded_batch3/passage": [
+        3,
+        2048
+      ],
+      "query": [
+        1,
+        2048
+      ],
+      "code/code": [
+        1,
+        2048
+      ],
+      "long_prose/late_500_200": [
+        27,
+        2048
+      ]
+    },
+    "sha256_prefix_A1": {
+      "prose/passage": "d9db581860cc7028",
+      "pdf/passage": "73483721d004568e",
+      "latex/passage": "23879faf56591afc",
+      "long_prose/passage": "7a2d50a34ef79b91",
+      "padded_batch3/passage": "2521d3c783cf050e",
+      "query": "4c7afa68d9212e2f",
+      "code/code": "ae3f40caa172edf2",
+      "long_prose/late_500_200": "a47aa44ec3385470"
+    },
+    "peak_allocated_mib": {
+      "A_head_kept": {
+        "prose/passage": 9490,
+        "pdf/passage": 9784,
+        "latex/passage": 8924,
+        "long_prose/passage": 13254,
+        "padded_batch3/passage": 12075,
+        "query": 8623,
+        "code/code": 9446,
+        "long_prose/late_500_200": 11513
+      },
+      "B_dropped_in_place": {
+        "prose/passage": 8602,
+        "pdf/passage": 8800,
+        "latex/passage": 8249,
+        "long_prose/passage": 11088,
+        "padded_batch3/passage": 10331,
+        "query": 8072,
+        "code/code": 8573,
+        "long_prose/late_500_200": 10306
+      },
+      "C_loader": {
+        "prose/passage": 8603,
+        "pdf/passage": 8801,
+        "latex/passage": 8249,
+        "long_prose/passage": 11088,
+        "padded_batch3/passage": 10331,
+        "query": 8072,
+        "code/code": 8573,
+        "long_prose/late_500_200": 10306
+      }
+    },
+    "result": "bit-identical in every case"
+  },
+  "equivalence_both_changes_documents": {
+    "document_tokens": {
+      "code-file-identities.md": 694,
+      "model-operation-vocabulary.md": 3740,
+      "installation-thinkpad.md": 17840,
+      "arxiv-paper-full.pdf.txt": 16012,
+      "latex-passage": 525
+    },
+    "image": "pdftoppm -r 110 page 2 of Tapered_Language_Models_2606.23670v1.pdf, 910x1287",
+    "model_state": {
+      "old": {
+        "lm_head": "Linear",
+        "last_hidden_state_only": false
+      },
+      "in_place": {
+        "lm_head": "Identity",
+        "last_hidden_state_only": true
+      },
+      "new": {
+        "lm_head": "Identity",
+        "last_hidden_state_only": true
+      }
+    },
+    "comparisons": {
+      "old_vs_old_determinism": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      },
+      "old_vs_in_place": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      },
+      "old_vs_new_loader": {
+        "all_bit_identical": true,
+        "max_abs_diff": 0.0
+      }
+    },
+    "per_case_bit_identical_old_vs_new": {
+      "code-file-identities.md/passage": true,
+      "model-operation-vocabulary.md/passage": true,
+      "installation-thinkpad.md/passage": true,
+      "arxiv-paper-full.pdf.txt/passage": true,
+      "latex-passage/passage": true,
+      "installation-thinkpad.md/late_500_200": true,
+      "padded_batch3/passage": true,
+      "query": true,
+      "passage_plan.py/code": true,
+      "pdf-page2.png/image": true
+    },
+    "sha256_prefix_old": {
+      "code-file-identities.md/passage": "717ab67f108de63b",
+      "model-operation-vocabulary.md/passage": "2e1075061ec952f6",
+      "installation-thinkpad.md/passage": "283cdd19dac1bdc4",
+      "arxiv-paper-full.pdf.txt/passage": "0cd86c53aa2ea7f7",
+      "latex-passage/passage": "23879faf56591afc",
+      "installation-thinkpad.md/late_500_200": "3e3c49bc8edb11d0",
+      "padded_batch3/passage": "c8c4098510ad69cd",
+      "query": "4c7afa68d9212e2f",
+      "passage_plan.py/code": "ae3f40caa172edf2",
+      "pdf-page2.png/image": "0bb8b536cc626007"
+    },
+    "peak_allocated_mib": {
+      "old": {
+        "code-file-identities.md/passage": 9023,
+        "model-operation-vocabulary.md/passage": 10786,
+        "installation-thinkpad.md/passage": 18947,
+        "arxiv-paper-full.pdf.txt/passage": 17892,
+        "latex-passage/passage": 8924,
+        "installation-thinkpad.md/late_500_200": 15775,
+        "padded_batch3/passage": 15119,
+        "query": 8623,
+        "passage_plan.py/code": 9444,
+        "pdf-page2.png/image": 9078
+      },
+      "in_place": {
+        "code-file-identities.md/passage": 8121,
+        "model-operation-vocabulary.md/passage": 8463,
+        "installation-thinkpad.md/passage": 10110,
+        "arxiv-paper-full.pdf.txt/passage": 9897,
+        "latex-passage/passage": 8109,
+        "installation-thinkpad.md/late_500_200": 10719,
+        "padded_batch3/passage": 9418,
+        "query": 8069,
+        "passage_plan.py/code": 8192,
+        "pdf-page2.png/image": 8193
+      },
+      "new": {
+        "code-file-identities.md/passage": 8122,
+        "model-operation-vocabulary.md/passage": 8465,
+        "installation-thinkpad.md/passage": 10112,
+        "arxiv-paper-full.pdf.txt/passage": 9896,
+        "latex-passage/passage": 8109,
+        "installation-thinkpad.md/late_500_200": 10720,
+        "padded_batch3/passage": 9417,
+        "query": 8069,
+        "passage_plan.py/code": 8193,
+        "pdf-page2.png/image": 8193
+      }
+    },
+    "result": "bit-identical in every case, including the image path"
+  },
+  "candidates_both_changes": [
+    {
+      "candidate": 32768,
+      "mode": "drop",
+      "lm_head": "Identity",
+      "prefix_tokens": 32760,
+      "over_tokens": 32968,
+      "load_s": 5.22,
+      "gpu_mib_after_load": 8471,
+      "torch_allocated_after_load_mib": 7993,
+      "plain": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 7.33,
+        "gpu_mib_before": 8471,
+        "sampled_peak_mib": 14553,
+        "torch_peak_allocated_mib": 11853,
+        "torch_peak_reserved_mib": 14090
+      },
+      "late": {
+        "status": "ok",
+        "vectors": 109,
+        "finite_2048": true,
+        "seconds": 7.54,
+        "gpu_mib_before": 14553,
+        "sampled_peak_mib": 15929,
+        "torch_peak_allocated_mib": 12970,
+        "torch_peak_reserved_mib": 15466
+      },
+      "over": {
+        "status": "too_large",
+        "error": "PE_INPUT_TOO_LARGE: input 0 is 32968 tokens, which exceeds this profile's 32760-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+        "seconds": 0.04,
+        "gpu_mib_before": 15929,
+        "sampled_peak_mib": 15929,
+        "torch_peak_allocated_mib": 8025,
+        "torch_peak_reserved_mib": 15466
+      },
+      "passed": true,
+      "over_ok": true
+    }
+  ],
+  "rtx2000ada_simulation": {
+    "method": "torch.cuda.set_per_process_memory_fraction capping the caching allocator at 15,900 MiB: the RTX 2000 Ada's 16,380 MiB less the 478 MiB this process's CUDA context and allocator slack held above allocated weights here",
+    "calibration": "Shipped code under the cap OOMs at 11,892 tokens allocating 3.37 GiB of logits; on the real card (deploy/systemd/embedder-profile-gpu2.conf.example, 2026-09-13) 11,926 passed and 12,196 OOMed wanting 3.45 GiB. The simulation is within ~300 tokens and on the strict side.",
+    "candidates": [
+      {
+        "candidate": 11900,
+        "mode": "keep",
+        "allocator_cap_mib": 15900,
+        "lm_head": "Linear",
+        "prefix_tokens": 11892,
+        "over_tokens": 12100,
+        "load_s": 5.18,
+        "gpu_mib_after_load": 8471,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.37 GiB",
+          "seconds": 2.77,
+          "gpu_mib_before": 8471,
+          "sampled_peak_mib": 15141,
+          "torch_peak_allocated_mib": 12575,
+          "torch_peak_reserved_mib": 14678
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 39,
+          "finite_2048": true,
+          "seconds": 2.8,
+          "gpu_mib_before": 12887,
+          "sampled_peak_mib": 16335,
+          "torch_peak_allocated_mib": 13192,
+          "torch_peak_reserved_mib": 15872
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 12100 tokens, which exceeds this profile's 11892-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 16335,
+          "sampled_peak_mib": 16335,
+          "torch_peak_allocated_mib": 8025,
+          "torch_peak_reserved_mib": 15872
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 12900,
+        "mode": "keep",
+        "allocator_cap_mib": 15900,
+        "lm_head": "Linear",
+        "prefix_tokens": 12892,
+        "over_tokens": 13100,
+        "load_s": 5.3,
+        "gpu_mib_after_load": 8471,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.65 GiB",
+          "seconds": 2.93,
+          "gpu_mib_before": 8471,
+          "sampled_peak_mib": 15383,
+          "torch_peak_allocated_mib": 12958,
+          "torch_peak_reserved_mib": 14920
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 43,
+          "finite_2048": true,
+          "seconds": 2.96,
+          "gpu_mib_before": 13533,
+          "sampled_peak_mib": 14507,
+          "torch_peak_allocated_mib": 13626,
+          "torch_peak_reserved_mib": 14044
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 13100 tokens, which exceeds this profile's 12892-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 14507,
+          "sampled_peak_mib": 14507,
+          "torch_peak_allocated_mib": 8025,
+          "torch_peak_reserved_mib": 14044
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 32768,
+        "mode": "drop",
+        "allocator_cap_mib": 15900,
+        "lm_head": "Identity",
+        "prefix_tokens": 32760,
+        "over_tokens": 32968,
+        "load_s": 5.06,
+        "gpu_mib_after_load": 8471,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "ok",
+          "vectors": 1,
+          "finite_2048": true,
+          "seconds": 7.37,
+          "gpu_mib_before": 8471,
+          "sampled_peak_mib": 14553,
+          "torch_peak_allocated_mib": 11853,
+          "torch_peak_reserved_mib": 14090
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 109,
+          "finite_2048": true,
+          "seconds": 7.53,
+          "gpu_mib_before": 14553,
+          "sampled_peak_mib": 15929,
+          "torch_peak_allocated_mib": 12970,
+          "torch_peak_reserved_mib": 15466
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 32968 tokens, which exceeds this profile's 32760-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.04,
+          "gpu_mib_before": 15929,
+          "sampled_peak_mib": 15929,
+          "torch_peak_allocated_mib": 8025,
+          "torch_peak_reserved_mib": 15466
+        },
+        "passed": true,
+        "over_ok": true
+      }
+    ],
+    "result": "Both changes pass 32,768 tokens (plain and late 500/200) under the cap; allocated peak 12,970 MiB (late), ~2.9 GiB below the cap.",
+    "caveat": "A simulation, not the card: the 2026-09-13 note records 12.03 GiB held after load on that card versus 7,993 MiB allocated here, so re-bisect on the VM before setting a profile ceiling."
+  },
+  "real_card_rtx2000ada": {
+    "recorded": "2026-12-14",
+    "purpose": "Replace the allocator-cap simulation with measurements on the card itself: shipped code at and above the old ceiling, and both changes at Jina v4's documented 32,768 tokens.",
+    "machine": "the deployment VM (RTX 2000 Ada, 16 GiB; 16,380 MiB visible)",
+    "method": "The same harness, corpus, prefix rule, 8-token reserve and 100 ms whole-card sampling as the laptop runs above, run one fresh process per candidate with no allocator cap (allocator_cap_mib null). Raw per-candidate results were kept outside the repo; the three candidates below are copied from them unchanged.",
+    "result": {
+      "shipped_code": {
+        "highest_pass": null,
+        "plain_oom_at_prefix_tokens": [
+          11892,
+          12192
+        ],
+        "note": "Both plain requests ran out of memory, allocating the logits (3.37 and 3.45 GiB). Neither candidate passed, so no highest pass was measured here; the 2026-09-13 bisect on this card set 11,900."
+      },
+      "both_changes": {
+        "highest_pass": 32768,
+        "prefix_tokens": 32760,
+        "plain_and_late_both_ok": true,
+        "late_vectors": 109,
+        "allocated_peak_mib": 12946,
+        "card_peak_mib": 15596,
+        "card_total_mib": 16380,
+        "over_request": "refused by name with PE_INPUT_TOO_LARGE, not truncated"
+      },
+      "gpu_mib_after_load": 8176
+    },
+    "candidates": [
+      {
+        "candidate": 11900,
+        "mode": "keep",
+        "allocator_cap_mib": null,
+        "lm_head": "Linear",
+        "prefix_tokens": 11892,
+        "over_tokens": 12100,
+        "load_s": 6.36,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.37 GiB",
+          "seconds": 5.6,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14756,
+          "torch_peak_allocated_mib": 12551,
+          "torch_peak_reserved_mib": 14632
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 39,
+          "finite_2048": true,
+          "seconds": 5.34,
+          "gpu_mib_before": 12472,
+          "sampled_peak_mib": 15926,
+          "torch_peak_allocated_mib": 13168,
+          "torch_peak_reserved_mib": 15796
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 12100 tokens, which exceeds this profile's 11892-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 15926,
+          "sampled_peak_mib": 15926,
+          "torch_peak_allocated_mib": 8001,
+          "torch_peak_reserved_mib": 15796
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 12200,
+        "mode": "keep",
+        "allocator_cap_mib": null,
+        "lm_head": "Linear",
+        "prefix_tokens": 12192,
+        "over_tokens": 12400,
+        "load_s": 6.62,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "oom",
+          "error": "CUDA out of memory. Tried to allocate 3.45 GiB",
+          "seconds": 4.96,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14664,
+          "torch_peak_allocated_mib": 12671,
+          "torch_peak_reserved_mib": 14540
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 40,
+          "finite_2048": true,
+          "seconds": 5.53,
+          "gpu_mib_before": 12852,
+          "sampled_peak_mib": 13726,
+          "torch_peak_allocated_mib": 13302,
+          "torch_peak_reserved_mib": 13596
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 12400 tokens, which exceeds this profile's 12192-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.02,
+          "gpu_mib_before": 13726,
+          "sampled_peak_mib": 13726,
+          "torch_peak_allocated_mib": 8002,
+          "torch_peak_reserved_mib": 13596
+        },
+        "passed": false,
+        "over_ok": true
+      },
+      {
+        "candidate": 32768,
+        "mode": "drop",
+        "allocator_cap_mib": null,
+        "lm_head": "Identity",
+        "prefix_tokens": 32760,
+        "over_tokens": 32968,
+        "load_s": 6.75,
+        "gpu_mib_after_load": 8176,
+        "torch_allocated_after_load_mib": 7993,
+        "plain": {
+          "status": "ok",
+          "vectors": 1,
+          "finite_2048": true,
+          "seconds": 15.23,
+          "gpu_mib_before": 8176,
+          "sampled_peak_mib": 14214,
+          "torch_peak_allocated_mib": 11829,
+          "torch_peak_reserved_mib": 14090
+        },
+        "late": {
+          "status": "ok",
+          "vectors": 109,
+          "finite_2048": true,
+          "seconds": 16.95,
+          "gpu_mib_before": 14214,
+          "sampled_peak_mib": 15596,
+          "torch_peak_allocated_mib": 12946,
+          "torch_peak_reserved_mib": 15466
+        },
+        "over": {
+          "status": "too_large",
+          "error": "PE_INPUT_TOO_LARGE: input 0 is 32968 tokens, which exceeds this profile's 32760-token ceiling. Refusing rather than truncating and reporting success. Pre-chunk the input, or load a profile on a card t",
+          "seconds": 0.05,
+          "gpu_mib_before": 15598,
+          "sampled_peak_mib": 15598,
+          "torch_peak_allocated_mib": 8001,
+          "torch_peak_reserved_mib": 15466
+        },
+        "passed": true,
+        "over_ok": true
+      }
+    ],
+    "relation_to_simulation": "The simulation predicted a 32,768-token pass at 15,929 MiB card peak and 12,970 MiB allocated; the card measured 15,596 and 12,946. The shipped-code OOM allocations on the card (3.37 and 3.45 GiB at 11,892 and 12,192 tokens) match the simulation's 3.37 GiB at 11,892.",
+    "not_measured": "The profile ceiling in deploy/systemd is unchanged. No bisect between 11,900 and 32,768 was run.",
+    "image_then_text_32768": {
+      "candidate": 32768,
+      "lm_head": "Identity",
+      "prefix_tokens": 32760,
+      "gpu_mib_after_load": 8176,
+      "image_sizes": {
+        "150": [
+          1241,
+          1754
+        ],
+        "300": [
+          2481,
+          3508
+        ]
+      },
+      "image_150": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 1.43,
+        "gpu_mib_before": 8176,
+        "sampled_peak_mib": 8510,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 8382
+      },
+      "image_300": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 0.72,
+        "gpu_mib_before": 8510,
+        "sampled_peak_mib": 8510,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 8382
+      },
+      "plain_after_images": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 14.7,
+        "gpu_mib_before": 8510,
+        "sampled_peak_mib": 14446,
+        "torch_peak_allocated_mib": 11829,
+        "torch_peak_reserved_mib": 14318
+      },
+      "late_after_images": {
+        "status": "ok",
+        "vectors": 109,
+        "finite_2048": true,
+        "seconds": 16.82,
+        "gpu_mib_before": 14446,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 12946,
+        "torch_peak_reserved_mib": 15694
+      },
+      "image_300_again": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 0.74,
+        "gpu_mib_before": 15828,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 15694
+      },
+      "plain_right_after_image": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 14.96,
+        "gpu_mib_before": 15828,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 11829,
+        "torch_peak_reserved_mib": 15694
+      }
+    },
+    "image_then_text_result": "Page images (1241x1754 and 2481x3508) followed by plain and late 500/200 requests at the 32,760-token prefix all pass on the card; the card peak is 15,828 MiB of 16,380 MiB, leaving about 550 MiB, and a page image adds about 334 MiB (8,176 to 8,510 MiB)."
+  }
+}

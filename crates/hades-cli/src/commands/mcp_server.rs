@@ -17,31 +17,40 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, Version, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig,
+};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::{
-    DaemonCommand, DbCountParams, DbCreateDatabaseParams, DbGetParams, DbGraphNeighborsParams,
-    DbGraphTraverseParams, DbListParams, DbSchemaInitParams, IngestStartParams, IngestStatusParams,
-    KgAddEdgeParams, KgAddNodeParams, KgCreateParams, OrientParams, SmellReportParams,
-    TaskCreateParams, TaskListParams, TaskShowParams, TaskUpdateParams,
+    DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbGetParams,
+    DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
+    IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams, KgCreateParams,
+    OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
+    TaskUpdateParams,
 };
 use hades_core::service::{self, ConnectionPolicy};
 
@@ -49,6 +58,47 @@ use hades_core::service::{self, ConnectionPolicy};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Largest serialized tool result the endpoint will send (2 MiB). It covers
+/// tool results returned through `HadesMcpServer::run` only, not every server
+/// message as the retired session layer did; the other results (`tools/list`,
+/// `server/discover`, `initialize`) are fixed and small. The transport answers
+/// with plain JSON, so a response is buffered whole in memory and again in
+/// each socket queue until a slow reader drains it; with up to 64 calls in
+/// flight, an unbounded result would let one client pin gigabytes. The value
+/// is the limit the session layer enforced, kept so clients see no change. It
+/// is not a measured figure for this transport: the opt-in memory benchmark
+/// defaults to 1 MiB results and accepts nothing at or above this bound.
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+/// A `Write` sink that counts bytes and fails once past a budget, so
+/// measuring a result never allocates the oversized buffer it is guarding.
+struct ByteBudget(usize);
+
+impl std::io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("response over budget"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Refuse a tool result whose serialized form exceeds [`MAX_RESPONSE`]. The
+/// id is attached by rmcp from the request, so the error carries the
+/// original request id on the wire.
+fn bound_response(result: CallToolResult) -> Result<CallToolResult, McpError> {
+    if serde_json::to_writer(ByteBudget(MAX_RESPONSE), &result).is_err() {
+        return Err(McpError::internal_error(
+            "MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB",
+            None,
+        ));
+    }
+    Ok(result)
+}
 
 // ---------------------------------------------------------------------------
 // Bearer tokens
@@ -110,10 +160,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Axum middleware: require a valid `Authorization: Bearer <token>` header.
+/// Axum middleware: require a valid `Authorization: Bearer <token>` header,
+/// then attach the [`Authority`] the request runs under.
+///
+/// This is the only writer of that extension. Extensions are server-side
+/// request state, not headers, so no byte a client sends can supply or widen
+/// one. In s10 every accepted token gets the startup policy; s11 will select a
+/// policy per credential here, at or below that ceiling, without touching the
+/// tools.
 async fn require_bearer(
-    State(tokens): State<Arc<TokenSet>>,
-    request: Request,
+    State((tokens, policy)): State<(Arc<TokenSet>, ConnectionPolicy)>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let authorized = request
@@ -125,6 +182,7 @@ async fn require_bearer(
         .unwrap_or(false);
 
     if authorized {
+        request.extensions_mut().insert(Authority { policy });
         next.run(request).await
     } else {
         (
@@ -270,6 +328,331 @@ impl PoolCache {
         pools.insert(name.to_string(), entry.clone());
         Ok(entry)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Authority and dispatch
+// ---------------------------------------------------------------------------
+
+/// The authority one request runs under, carried as an HTTP request extension.
+///
+/// Stateless mode has no session to pin a policy to, so each request carries
+/// its own. It is written only by [`require_bearer`] and read by
+/// [`HadesMcpServer::run`]; the body, `_meta` and headers never feed it.
+#[derive(Clone)]
+pub(crate) struct Authority {
+    pub policy: ConnectionPolicy,
+}
+
+/// Why a dispatch produced no daemon response.
+#[derive(Debug)]
+pub(crate) enum DispatchError {
+    /// The pool lookup refused the target database. Carries the message
+    /// `PoolCache::entry_for` wrote, which names what is served.
+    Refused(String),
+}
+
+/// What `run` hands a serialized command to.
+///
+/// The production implementation is [`ArangoDispatcher`]. The seam exists so
+/// protocol tests can record the policy and frame a call produced without an
+/// ArangoDB behind them.
+pub(crate) trait Dispatcher: Send + Sync + 'static {
+    fn dispatch(
+        &self,
+        db: Option<String>,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>>;
+}
+
+/// Resolves the database through the pool cache and runs the frame through
+/// the shared service layer, the same parse/authorize/dispatch path as the
+/// Unix socket.
+struct ArangoDispatcher {
+    pools: Arc<PoolCache>,
+}
+
+impl Dispatcher for ArangoDispatcher {
+    fn dispatch(
+        &self,
+        db: Option<String>,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+        let pools = self.pools.clone();
+        async move {
+            let (config, pool) = pools
+                .entry_for(db.as_deref())
+                .await
+                .map_err(DispatchError::Refused)?;
+            Ok(service::handle_request(&pool, &config, policy, &payload, REQUEST_TIMEOUT).await)
+        }
+        .boxed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch budget and shutdown drain
+// ---------------------------------------------------------------------------
+
+/// Dispatches that may run at once, process-wide. It replaces the request
+/// budget the retired session layer held. The listener cap and the body permit
+/// count connections and unanswered requests; this counts dispatches that have
+/// not finished, which outlive a client that hangs up, so it is the limit that
+/// stops a disconnect-and-retry loop from piling up work.
+pub(crate) const DISPATCH_PERMITS: usize = 64;
+/// How long shutdown waits for detached dispatches. Shorter than the 60 s
+/// request timeout on purpose: with the 1 s answer grace and 5 s serve wait
+/// after it ([`EndpointShutdown::stop`]) and then the ingest-job drain, the
+/// daemon still stops inside systemd's default 90 s stop timeout, and the unit
+/// sets no `TimeoutStopSec` of its own.
+pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(30);
+
+/// The tool name of each running dispatch, keyed by a per-gate counter.
+type RunningTools = HashMap<u64, &'static str>;
+
+/// Admission, tracking and drain for detached dispatches.
+///
+/// rmcp cancels a stateless request's token when its client disconnects
+/// (rmcp #857). In 3.14 that is cooperative and these tools never read the
+/// token, but a tool that did, or an rmcp that drops the handler instead,
+/// would stop a write part way. The Unix transport never cancels, and an agent
+/// that gives up on a slow write must not leave it half done. So each dispatch
+/// runs on its own task, owned by this gate rather than by the request, and
+/// shutdown waits for it.
+#[derive(Clone)]
+pub struct DispatchGate {
+    permits: Arc<Semaphore>,
+    /// The permit count, kept for the busy message: `Semaphore` reports only
+    /// what is available.
+    capacity: usize,
+    tracker: TaskTracker,
+    admitting: Arc<AtomicBool>,
+    /// Tool name of every running dispatch, so a drain that runs out of time
+    /// can say what it left behind. Keyed by `next_id`, since two dispatches
+    /// of the same tool are two entries.
+    running: Arc<Mutex<RunningTools>>,
+    next_id: Arc<AtomicU64>,
+}
+
+/// One entry in [`DispatchGate::running`], removed when the dispatch task
+/// ends or is dropped, however that happens.
+struct RunningEntry {
+    running: Arc<Mutex<RunningTools>>,
+    id: u64,
+}
+
+impl Drop for RunningEntry {
+    fn drop(&mut self) {
+        lock_running(&self.running).remove(&self.id);
+    }
+}
+
+/// The registry is only ever held for one insert, remove or copy, so a
+/// poisoned lock still holds a consistent map; keep using it rather than
+/// panicking inside a `Drop`.
+fn lock_running(running: &Mutex<RunningTools>) -> std::sync::MutexGuard<'_, RunningTools> {
+    running
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl DispatchGate {
+    pub fn new(permits: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(permits)),
+            capacity: permits,
+            tracker: TaskTracker::new(),
+            admitting: Arc::new(AtomicBool::new(true)),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Refuse every later call with `MCP_SHUTTING_DOWN`. Flipped as soon as
+    /// shutdown is requested ([`stop_admitting_when`]) and again, harmlessly,
+    /// before the listener stops, so no call is admitted that the drain would
+    /// then have to wait for. Idempotent: there is no way back to admitting.
+    pub fn stop_admitting(&self) {
+        self.admitting.store(false, Ordering::SeqCst);
+    }
+
+    fn admitting(&self) -> bool {
+        self.admitting.load(Ordering::SeqCst)
+    }
+
+    fn register(&self, tool: &'static str) -> RunningEntry {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock_running(&self.running).insert(id, tool);
+        RunningEntry {
+            running: self.running.clone(),
+            id,
+        }
+    }
+
+    /// Wait up to `bound` for every dispatch to end and return the tools
+    /// still running, sorted (empty when the drain completed). On timeout,
+    /// log one `warn` naming the count and each running tool: the runtime
+    /// drops those tasks when the daemon exits, cutting each short as its own
+    /// timeout would, and the log is how an operator knows to check what it
+    /// was writing. The names are returned as well as logged so tests assert
+    /// on them directly: a test that captures the `warn` through a scoped
+    /// subscriber races tracing's callsite-interest cache against any other
+    /// test reaching the same callsite first (failed once in CI on PR 265).
+    pub async fn drain(&self, bound: Duration) -> Vec<&'static str> {
+        self.tracker.close();
+        if tokio::time::timeout(bound, self.tracker.wait())
+            .await
+            .is_ok()
+        {
+            return Vec::new();
+        }
+        let mut tools: Vec<&'static str> = lock_running(&self.running).values().copied().collect();
+        tools.sort_unstable();
+        tracing::warn!(
+            still_running = tools.len(),
+            tools = ?tools,
+            bound_secs = bound.as_secs_f64(),
+            "MCP dispatches still running after the shutdown drain bound"
+        );
+        tools
+    }
+}
+
+/// Stop `gate` admitting as soon as `requested` resolves.
+///
+/// The daemon stops the MCP endpoint only after its Unix listener has shut
+/// down, which includes an unbounded wait for reading chats. A call admitted
+/// in that window would start a dispatch the drain then has to wait for, so
+/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
+/// flips it again later, which is harmless.
+pub fn stop_admitting_when(
+    gate: DispatchGate,
+    requested: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        requested.await;
+        gate.stop_admitting();
+    })
+}
+
+/// How long shutdown waits for the serve task once the rmcp token is
+/// cancelled. Every request still open has then just been answered, so this
+/// covers only writing those answers out.
+pub(crate) const SERVE_STOP_BOUND: Duration = Duration::from_secs(5);
+
+/// Everything stopping the endpoint needs: the gate and two tokens, which must
+/// stay separate (ruling R7).
+///
+/// axum and rmcp each watch a token, and cancelling them together cut every
+/// waiting call short: rmcp answers a request whose handler has not replied
+/// with a bodiless plain-text 500 ("empty response") the moment its token is
+/// cancelled, while the detached dispatch it was waiting on may still commit
+/// during the drain. A client that sent a write would then see a failure over a
+/// write that landed. So rmcp gets its own token, not a child of the
+/// listener's, and it is cancelled only after the drain.
+#[derive(Clone)]
+pub struct EndpointShutdown {
+    gate: DispatchGate,
+    /// Ends axum's accept loop. Requests already on an HTTP/1 connection run
+    /// on; the connection closes after its current response.
+    listener: CancellationToken,
+    /// Ends rmcp's wait on every request still open. Cancelled last.
+    rmcp: CancellationToken,
+}
+
+impl EndpointShutdown {
+    pub fn new(gate: DispatchGate) -> Self {
+        Self {
+            gate,
+            listener: CancellationToken::new(),
+            rmcp: CancellationToken::new(),
+        }
+    }
+
+    pub fn gate(&self) -> &DispatchGate {
+        &self.gate
+    }
+
+    /// The token handed to [`serve_app`].
+    pub fn listener_token(&self) -> CancellationToken {
+        self.listener.clone()
+    }
+
+    /// The token handed to rmcp through [`build_app`]. Deliberately not a child
+    /// of [`Self::listener_token`]; see the type's comment.
+    pub fn rmcp_token(&self) -> CancellationToken {
+        self.rmcp.clone()
+    }
+
+    /// Stop the endpoint whose serve task is `serve` (ruling R7):
+    ///
+    /// 1. Stop admitting, so a call that arrives now gets `MCP_SHUTTING_DOWN`
+    ///    rather than a dispatch the drain would wait for. Usually already done
+    ///    when shutdown was first requested ([`stop_admitting_when`]).
+    /// 2. Cancel the listener token: axum accepts nothing new, and requests
+    ///    already in flight keep their connections.
+    /// 3. Drain dispatches for up to `drain_bound`.
+    /// 4. Wait up to [`ANSWER_GRACE`] for the serve task with rmcp still
+    ///    waiting, so every call whose dispatch ended is answered with its
+    ///    result. The drain returns the moment the last dispatch task ends,
+    ///    before `run` has handed that result to rmcp, and rmcp's wait is an
+    ///    unbiased `select!` against its token: cancelling straight after the
+    ///    drain still turned a finished call into a 500.
+    /// 5. Cancel the rmcp token. A call whose dispatch is still running gets
+    ///    rmcp's plain-text 500, and the dispatch is dropped when the runtime
+    ///    exits, which the drain's `warn` names.
+    /// 6. Wait up to `serve_bound` for the serve task.
+    ///
+    /// With the daemon's bounds that is at most 30 s + 1 s + 5 s.
+    pub async fn stop(
+        &self,
+        mut serve: tokio::task::JoinHandle<Result<()>>,
+        drain_bound: Duration,
+        serve_bound: Duration,
+    ) -> Result<()> {
+        self.gate.stop_admitting();
+        self.listener.cancel();
+        // Drain even when serving failed: the dispatches it admitted still run.
+        self.gate.drain(drain_bound).await;
+        // The serve task ends once every connection has had its answer, which
+        // with nothing left running is at once.
+        if let Ok(joined) = tokio::time::timeout(ANSWER_GRACE, &mut serve).await {
+            self.rmcp.cancel();
+            return serve_outcome(joined);
+        }
+        self.rmcp.cancel();
+        match tokio::time::timeout(serve_bound, serve).await {
+            Ok(joined) => serve_outcome(joined),
+            Err(_) => {
+                tracing::warn!(
+                    bound_secs = serve_bound.as_secs_f64(),
+                    "mcp endpoint did not stop within its bound"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+/// How long shutdown keeps rmcp waiting after the drain, for the answers of
+/// calls whose dispatches ended to be written out. See [`EndpointShutdown::stop`].
+pub(crate) const ANSWER_GRACE: Duration = Duration::from_secs(1);
+
+fn serve_outcome(joined: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    joined.unwrap_or_else(|join_err| {
+        tracing::warn!(error = %join_err, "mcp task join error");
+        Ok(())
+    })
+}
+
+/// A refusal the gate issues before dispatch, in the tool-error style every
+/// other refusal uses: `isError` with the HADES envelope as its text.
+fn gate_refusal(code: &str, message: String) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(&DaemonResponse::err(code, message))
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
 fn is_valid_db_name(name: &str) -> bool {
@@ -650,51 +1033,97 @@ struct TaskUpdateArgs {
 /// The HADES MCP tool server: a curated agent-tier surface over the
 /// shared daemon service layer.
 pub struct HadesMcpServer {
-    pools: Arc<PoolCache>,
+    /// Shared by every request; holds no per-client state, since the policy
+    /// travels on each request as an [`Authority`] extension.
+    dispatcher: Arc<dyn Dispatcher>,
+    /// Process-wide, shared by every per-request server rmcp builds.
+    gate: DispatchGate,
     tool_router: ToolRouter<Self>,
-    /// The authority this endpoint grants. Constructed from the daemon's flags
-    /// at startup, never from a request, so a client cannot widen it.
-    policy: ConnectionPolicy,
 }
 
 impl HadesMcpServer {
-    fn new(pools: Arc<PoolCache>, policy: ConnectionPolicy) -> Self {
+    fn new(dispatcher: Arc<dyn Dispatcher>, gate: DispatchGate) -> Self {
         Self {
-            pools,
+            dispatcher,
+            gate,
             tool_router: Self::tool_router(),
-            policy,
         }
     }
 
-    /// Route a command through the shared service layer under the
-    /// network policy and wrap the response envelope as a tool result.
+    /// Route a command through the dispatcher under the request's transport
+    /// authority and wrap the response envelope as a tool result.
+    ///
+    /// The frame is built from typed tool arguments and never carries a
+    /// top-level `session`, so the service layer resolves the session to the
+    /// policy ceiling; a tool argument named `session` lands under `params`.
+    ///
+    /// The dispatch runs on a task the [`DispatchGate`] tracks, holding a
+    /// permit taken before the pool lookup, so a refused call costs nothing.
+    /// Dropping this future (the client hung up) drops only the wait; the
+    /// dispatch runs to its end and its permit returns then. `tool` names the
+    /// dispatch in the shutdown drain's warning.
     async fn run(
         &self,
+        tool: &'static str,
+        parts: &Parts,
         db: Option<String>,
         cmd: DaemonCommand,
     ) -> Result<CallToolResult, McpError> {
-        let (config, pool) = match self.pools.entry_for(db.as_deref()).await {
-            Ok(entry) => entry,
-            Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+        // Fail closed: a `/mcp` mounted without the authentication middleware
+        // has no authority to act under, so it must not fall back to one.
+        let Some(Authority { policy }) = parts.extensions.get::<Authority>().cloned() else {
+            tracing::error!("MCP tool call reached run without transport authority");
+            return Err(McpError::internal_error(
+                "MCP_NO_AUTHORITY: the request carries no transport authority",
+                None,
+            ));
+        };
+        if !self.gate.admitting() {
+            return gate_refusal(
+                "MCP_SHUTTING_DOWN",
+                "the MCP endpoint is shutting down and admits no new calls; \
+                 retry once it is back"
+                    .to_string(),
+            );
+        }
+        let Ok(permit) = self.gate.permits.clone().try_acquire_owned() else {
+            return gate_refusal(
+                "MCP_BUSY",
+                format!(
+                    "the MCP endpoint has {} calls in flight; retry with backoff",
+                    self.gate.capacity
+                ),
+            );
         };
         let payload =
             serde_json::to_vec(&cmd).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let resp = service::handle_request(
-            &pool,
-            &config,
-            self.policy.clone(),
-            &payload,
-            REQUEST_TIMEOUT,
-        )
-        .await;
+        let entry = self.gate.register(tool);
+        let dispatch = self.dispatcher.dispatch(db, policy, payload);
+        let handle = self.gate.tracker.spawn(async move {
+            // Both are released when the dispatch ends, not when the client
+            // stops waiting for it.
+            let _permit = permit;
+            let _entry = entry;
+            dispatch.await
+        });
+        let outcome = handle.await.map_err(|e| {
+            tracing::error!(tool, error = %e, "MCP dispatch task failed");
+            McpError::internal_error(format!("MCP_DISPATCH_FAILED: {e}"), None)
+        })?;
+        let resp = match outcome {
+            Ok(resp) => resp,
+            Err(DispatchError::Refused(msg)) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+            }
+        };
         let success = resp.success;
         let text = serde_json::to_string(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        if success {
-            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        bound_response(if success {
+            CallToolResult::success(vec![ContentBlock::text(text)])
         } else {
-            Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
-        }
+            CallToolResult::error(vec![ContentBlock::text(text)])
+        })
     }
 }
 
@@ -705,9 +1134,12 @@ impl HadesMcpServer {
     )]
     async fn reading_exchange_context(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingExchangeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "reading_exchange_context",
+            &parts,
             a.db,
             DaemonCommand::ReadingExchangeContext {
                 exchange_id: a.exchange_id,
@@ -720,9 +1152,12 @@ impl HadesMcpServer {
     )]
     async fn reading_context(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingReadArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "reading_context",
+            &parts,
             a.db,
             DaemonCommand::ReadingRead(hades_core::reading::ReadRequest {
                 session: a.session,
@@ -737,10 +1172,13 @@ impl HadesMcpServer {
     )]
     async fn reading_propose(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<ReadingProposeArgs>,
     ) -> Result<CallToolResult, McpError> {
         let action = a.action.into();
         self.run(
+            "reading_propose",
+            &parts,
             a.db,
             DaemonCommand::ReadingPropose(hades_core::reading::Mutation {
                 session: a.session,
@@ -758,9 +1196,16 @@ impl HadesMcpServer {
     )]
     async fn db_collections(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbOnlyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::DbCollections {}).await
+        self.run(
+            "db_collections",
+            &parts,
+            a.db,
+            DaemonCommand::DbCollections {},
+        )
+        .await
     }
 
     #[tool(
@@ -768,9 +1213,11 @@ impl HadesMcpServer {
     )]
     async fn graph_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbOnlyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::DbGraphList {}).await
+        self.run("graph_list", &parts, a.db, DaemonCommand::DbGraphList {})
+            .await
     }
 
     #[tool(
@@ -778,9 +1225,12 @@ impl HadesMcpServer {
     )]
     async fn db_schema_init(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<SchemaInitArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_schema_init",
+            &parts,
             a.db,
             DaemonCommand::DbSchemaInit(DbSchemaInitParams {
                 seed: a.seed,
@@ -795,12 +1245,15 @@ impl HadesMcpServer {
     )]
     async fn create_database(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<CreateDatabaseArgs>,
     ) -> Result<CallToolResult, McpError> {
         // Resolved against the endpoint's own database on purpose: the handler
         // talks to `_system` through a second client, and the database being
         // created cannot be in the pool cache yet.
         self.run(
+            "create_database",
+            &parts,
             None,
             DaemonCommand::DbCreateDatabase(DbCreateDatabaseParams { name: a.name }),
         )
@@ -813,9 +1266,12 @@ impl HadesMcpServer {
     )]
     async fn kg_create(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgCreateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "kg_create",
+            &parts,
             a.db,
             DaemonCommand::KgCreate(KgCreateParams { name: a.name }),
         )
@@ -828,9 +1284,12 @@ impl HadesMcpServer {
     )]
     async fn kg_add_node(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgAddNodeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "kg_add_node",
+            &parts,
             a.db,
             DaemonCommand::KgAddNode(KgAddNodeParams {
                 graph: a.graph,
@@ -847,9 +1306,12 @@ impl HadesMcpServer {
     )]
     async fn kg_add_edge(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<KgAddEdgeArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "kg_add_edge",
+            &parts,
             a.db,
             DaemonCommand::KgAddEdge(KgAddEdgeParams {
                 graph: a.graph,
@@ -867,9 +1329,12 @@ impl HadesMcpServer {
     )]
     async fn ingest_start(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<IngestStartArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "ingest_start",
+            &parts,
             a.db,
             DaemonCommand::IngestStart(IngestStartParams {
                 path: a.path,
@@ -885,9 +1350,12 @@ impl HadesMcpServer {
     )]
     async fn ingest_status(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<IngestStatusArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "ingest_status",
+            &parts,
             a.db,
             DaemonCommand::IngestStatus(IngestStatusParams { job_id: a.job_id }),
         )
@@ -899,9 +1367,12 @@ impl HadesMcpServer {
     )]
     async fn orient(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<OrientArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "orient",
+            &parts,
             a.db,
             DaemonCommand::Orient(OrientParams {
                 collection: a.collection,
@@ -915,9 +1386,12 @@ impl HadesMcpServer {
     )]
     async fn db_query(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_query",
+            &parts,
             a.db,
             DaemonCommand::DbQuery {
                 text: a.text,
@@ -938,9 +1412,12 @@ impl HadesMcpServer {
     )]
     async fn db_lookup(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbLookupArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_lookup",
+            &parts,
             a.db,
             DaemonCommand::DbLookup(hades_core::dispatch::DbLookupParams {
                 collection: a.collection,
@@ -956,9 +1433,12 @@ impl HadesMcpServer {
     #[tool(description = "Fetch a single document by collection and _key.")]
     async fn db_get(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbGetArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_get",
+            &parts,
             a.db,
             DaemonCommand::DbGet(DbGetParams {
                 fields: a.fields,
@@ -974,9 +1454,12 @@ impl HadesMcpServer {
     )]
     async fn db_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbListArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_list",
+            &parts,
             a.db,
             DaemonCommand::DbList(DbListParams {
                 collection: a.collection,
@@ -991,9 +1474,12 @@ impl HadesMcpServer {
     #[tool(description = "Count documents in a collection.")]
     async fn db_count(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbCountArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "db_count",
+            &parts,
             a.db,
             DaemonCommand::DbCount(DbCountParams {
                 collection: a.collection,
@@ -1007,9 +1493,12 @@ impl HadesMcpServer {
     )]
     async fn graph_neighbors(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<GraphNeighborsArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "graph_neighbors",
+            &parts,
             a.db,
             DaemonCommand::DbGraphNeighbors(DbGraphNeighborsParams {
                 fields: a.fields,
@@ -1027,9 +1516,12 @@ impl HadesMcpServer {
     )]
     async fn graph_traverse(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<GraphTraverseArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "graph_traverse",
+            &parts,
             a.db,
             DaemonCommand::DbGraphTraverse(DbGraphTraverseParams {
                 fields: a.fields,
@@ -1049,9 +1541,12 @@ impl HadesMcpServer {
     )]
     async fn smell_report(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<SmellReportArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "smell_report",
+            &parts,
             a.db,
             DaemonCommand::SmellStoredReport(SmellReportParams { path: a.path }),
         )
@@ -1061,9 +1556,12 @@ impl HadesMcpServer {
     #[tool(description = "List tasks on the kanban board, filterable by status, type, or parent.")]
     async fn task_list(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskListArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "task_list",
+            &parts,
             a.db,
             DaemonCommand::TaskList(TaskListParams {
                 status: a.status,
@@ -1078,18 +1576,27 @@ impl HadesMcpServer {
     #[tool(description = "Show one task in full, including its log and relationships.")]
     async fn task_show(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskShowArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.run(a.db, DaemonCommand::TaskShow(TaskShowParams { key: a.key }))
-            .await
+        self.run(
+            "task_show",
+            &parts,
+            a.db,
+            DaemonCommand::TaskShow(TaskShowParams { key: a.key }),
+        )
+        .await
     }
 
     #[tool(description = "Create a task on the kanban board.")]
     async fn task_create(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskCreateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "task_create",
+            &parts,
             a.db,
             DaemonCommand::TaskCreate(TaskCreateParams {
                 title: a.title,
@@ -1106,9 +1613,12 @@ impl HadesMcpServer {
     #[tool(description = "Update a task's title, description, status, priority, or tags.")]
     async fn task_update(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<TaskUpdateArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(
+            "task_update",
+            &parts,
             a.db,
             DaemonCommand::TaskUpdate(TaskUpdateParams {
                 key: a.key,
@@ -1126,8 +1636,20 @@ impl HadesMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for HadesMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    // The eras this endpoint serves, newest first. 2024-11-05 (HTTP+SSE) is
+    // not served: it needs a held-open stream, which a stateless endpoint
+    // cannot offer.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Owned(vec![
+            ProtocolVersion::V_2026_07_28,
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_03_26,
+        ])
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 rmcp::model::Implementation::new("hades", env!("CARGO_PKG_VERSION"))
                     .with_title("HADES knowledge graph"),
@@ -1222,56 +1744,251 @@ async fn enforce_body_limit_with_timeout(
         .await
 }
 
+/// Refuse any `/mcp` request that is not HTTP/1.0 or HTTP/1.1 with 505.
+///
+/// axum's `serve` uses hyper-util's auto builder, and feature unification turns
+/// on its `http2` feature in this build, so the listener accepts h2c with prior
+/// knowledge. One admitted HTTP/2 connection could then multiplex many
+/// requests, each buffering a response of up to 2 MiB. Held to HTTP/1.x, one
+/// admitted connection is one request at a time, so the 64-connection cap
+/// bounds buffered responses. This runs outermost, before the bearer check and
+/// body collection, so a refused request costs neither.
+async fn require_http1(request: Request, next: Next) -> Response {
+    match request.version() {
+        Version::HTTP_10 | Version::HTTP_11 => next.run(request).await,
+        _ => (
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "the MCP endpoint speaks HTTP/1.1 only\n",
+        )
+            .into_response(),
+    }
+}
+
+/// Check the Origin allowlist before any listener opens.
+///
+/// An entry is `scheme://host:port`, `scheme://host:*` or the literal `null`,
+/// with scheme `http` or `https`. rmcp matches entries as given, so one that
+/// cannot match (no port, a path, userinfo) would silently refuse the client
+/// it was written for; refusing it at startup names the entry instead.
+pub fn validate_allowed_origins(entries: &[String]) -> Result<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| {
+            validate_origin_entry(entry).map_err(|why| {
+                anyhow::anyhow!(
+                    "invalid MCP allowed origin {entry:?}: {why} \
+                     (expected scheme://host:port, scheme://host:*, or null)"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Validate one entry and return it in the form rmcp matches.
+///
+/// rmcp 3.14 lowercases scheme and host on both sides of the comparison
+/// (`normalize_host` in its streamable-HTTP tower), so `HTTP://App.Example:8080`
+/// is a working entry; lowercasing here keeps the logged list equal to what rmcp
+/// holds instead of refusing a spelling it would accept.
+fn validate_origin_entry(entry: &str) -> std::result::Result<String, &'static str> {
+    if entry.eq_ignore_ascii_case("null") {
+        return Ok("null".to_string());
+    }
+    let Some((scheme, rest)) = entry.split_once("://") else {
+        return Err("not a scheme://host:port origin");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("the scheme must be http or https");
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err("an origin has no path, query or fragment");
+    }
+    if rest.contains('@') {
+        return Err("an origin has no userinfo");
+    }
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("contains whitespace");
+    }
+    // The port is whatever follows the last colon outside an IPv6 bracket.
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !(host.starts_with('[') && !host.ends_with(']')) => (host, port),
+        _ => return Err("it has no port"),
+    };
+    if host.is_empty() || host == "[]" {
+        return Err("it has no host");
+    }
+    if !host.starts_with('[') {
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return Err("the host is not a valid name");
+        }
+        // http::Uri rejects these, so rmcp would silently drop the entry.
+        if host
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return Err("a host label is empty or starts or ends with '-'");
+        }
+    } else {
+        // http::Uri takes any URI characters between the brackets, so `[zz]`
+        // reached rmcp and could never match an Origin. A zone id is accepted
+        // because http::Uri parses one, in RFC 6874's `%25` form only;
+        // browsers never send one, so it only serves a non-browser client.
+        let inner = &host[1..host.len() - 1];
+        let (address, zone) = match inner.split_once("%25") {
+            Some((address, zone)) => (address, Some(zone)),
+            None => (inner, None),
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the host in brackets is not an IPv6 address");
+        }
+        if zone.is_some_and(|zone| {
+            zone.is_empty()
+                || !zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+        }) {
+            return Err("the IPv6 zone id after %25 is empty or not plain characters");
+        }
+    }
+    // `u16::from_str` would accept `+80`, which http::Uri refuses.
+    if port != "*"
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err("the port must be a number up to 65535, or *");
+    }
+    Ok(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+}
+
 /// Build the axum application: bearer-gated `/mcp`, open `/healthz`.
 ///
 /// `allowed_hosts` feeds the transport's Host-header validation (MCP
 /// DNS-rebinding protection). The SDK default only allows localhost
 /// forms, which would 400 every LAN client — the bind address must be
 /// included explicitly.
+// Each argument is an independent startup input; a bundling struct would only
+// rename the same eight values for two call sites.
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     config: HadesConfig,
+    gate: DispatchGate,
     tokens: Arc<TokenSet>,
     allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
     extra_dbs: &[String],
     policy: ConnectionPolicy,
+    rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
     let pools = Arc::new(PoolCache::new(
         config,
         extra_dbs,
         policy.provisioning.database_prefixes.clone(),
     )?);
-    let mcp_service: StreamableHttpService<
-        HadesMcpServer,
-        super::mcp_sessions::BoundedSessionManager,
-    > = StreamableHttpService::new(
-        move || Ok(HadesMcpServer::new(pools.clone(), policy.clone())),
-        Default::default(),
-        StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
-    );
+    Ok(build_router_with(
+        Arc::new(ArangoDispatcher { pools }),
+        gate,
+        tokens,
+        allowed_hosts,
+        allowed_origins,
+        policy,
+        rmcp_shutdown,
+    ))
+}
 
+/// [`build_router`] over any [`Dispatcher`], so protocol tests can drive the
+/// real router and middleware without ArangoDB. `policy` reaches the tools only
+/// through [`require_bearer`], which attaches it to each accepted request.
+fn build_router_with(
+    dispatcher: Arc<dyn Dispatcher>,
+    gate: DispatchGate,
+    tokens: Arc<TokenSet>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    policy: ConnectionPolicy,
+    rmcp_shutdown: CancellationToken,
+) -> Router {
+    // Layers run outermost last: version, then bearer, then body collection.
     let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
+        .nest_service(
+            "/mcp",
+            mcp_service(
+                dispatcher,
+                gate,
+                allowed_hosts,
+                allowed_origins,
+                rmcp_shutdown,
+            ),
+        )
         .layer(middleware::from_fn(enforce_body_limit))
-        .layer(middleware::from_fn_with_state(tokens, require_bearer));
+        .layer(middleware::from_fn_with_state(
+            (tokens, policy),
+            require_bearer,
+        ))
+        .layer(middleware::from_fn(require_http1));
 
-    Ok(Router::new()
+    Router::new()
         .route(
             "/healthz",
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
         )
-        .merge(mcp_router))
+        .merge(mcp_router)
+}
+
+/// The rmcp service mounted at `/mcp`, without the authentication middleware.
+/// Kept separate so a test can mount it bare and prove a call without an
+/// [`Authority`] is refused.
+fn mcp_service(
+    dispatcher: Arc<dyn Dispatcher>,
+    gate: DispatchGate,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    rmcp_shutdown: CancellationToken,
+) -> StreamableHttpService<HadesMcpServer, NeverSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(HadesMcpServer::new(dispatcher.clone(), gate.clone())),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            // Stateless in both protocol eras: no `Mcp-Session-Id` is minted
+            // or required, so a restart or a second replica loses nothing.
+            .with_legacy_session_mode(false)
+            // Plain `application/json`: nothing holds a stream open.
+            .with_json_response(true)
+            .with_allowed_hosts(allowed_hosts)
+            // Enforced with an empty list by default: a browser page cannot
+            // script the endpoint unless the operator listed its origin.
+            // Requests without an `Origin` header (agents, curl) are not
+            // browsers and pass; the bearer token still gates them.
+            .with_allowed_origins(allowed_origins)
+            .enforce_origin_validation()
+            .with_max_request_body_bytes(MAX_BODY)
+            // rmcp's own token, cancelled only after the dispatch drain
+            // (ruling R7, `EndpointShutdown`): cancelling it answers every
+            // waiting call with a bodiless 500, so it must not fire while a
+            // dispatch that could still finish is running. Dispatches are
+            // detached and drained by the gate, so this ends only the waits.
+            .with_cancellation_token(rmcp_shutdown),
+    )
 }
 
 /// Build the full application for a bound listener: host allowlist from
 /// the bind address, bearer gate, pool cache. Fallible — call this
 /// BEFORE spawning the serve task so a bad configuration stops daemon
 /// startup instead of dying silently in a background task.
+#[allow(clippy::too_many_arguments)] // see `build_router`
 pub fn build_app(
     addr: &SocketAddr,
     config: HadesConfig,
     tokens: TokenSet,
+    allowed_origins: Vec<String>,
     extra_dbs: &[String],
     policy: ConnectionPolicy,
+    gate: DispatchGate,
+    rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
     // Host allowlist: localhost forms for on-box clients, plus the bind
     // address itself for LAN clients (a port-less entry matches any port).
@@ -1281,18 +1998,45 @@ pub fn build_app(
         "::1".to_string(),
         addr.ip().to_string(),
     ];
-    build_router(config, Arc::new(tokens), allowed_hosts, extra_dbs, policy)
+    build_router(
+        config,
+        gate,
+        Arc::new(tokens),
+        allowed_hosts,
+        allowed_origins,
+        extra_dbs,
+        policy,
+        rmcp_shutdown,
+    )
 }
 
-/// Serve a pre-built application until the cancellation token fires.
+/// Serve a pre-built application until `shutdown` fires, then finish the
+/// requests already in flight. Pass [`EndpointShutdown::listener_token`], never
+/// the rmcp token (ruling R7).
 pub async fn serve_app(
     listener: tokio::net::TcpListener,
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    serve_on(
+        super::transport_limits::AdmittedListener(listener),
+        app,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
+/// they do not take slots from the process-wide connection cap, which another
+/// test fills on purpose.
+async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Display + std::fmt::Debug,
+{
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
-    axum::serve(super::transport_limits::AdmittedListener(listener), app)
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
         .context("mcp server error")?;
@@ -1344,12 +2088,25 @@ mod tests {
     fn test_router() -> Router {
         build_router(
             test_config(),
+            DispatchGate::new(DISPATCH_PERMITS),
             Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
             vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            Vec::new(),
             &[],
             ConnectionPolicy::agent_only(),
+            CancellationToken::new(),
         )
         .unwrap()
+    }
+
+    /// The request context a tool sees behind `require_bearer` on an
+    /// agent-only endpoint: request parts carrying that `Authority`.
+    fn agent_parts() -> Parts {
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts.extensions.insert(Authority {
+            policy: ConnectionPolicy::agent_only(),
+        });
+        parts
     }
 
     #[tokio::test]
@@ -1364,12 +2121,18 @@ mod tests {
             "fixture".into(),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
-        let server = HadesMcpServer::new(cache, ConnectionPolicy::agent_only());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher { pools: cache }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
         let result = server
-            .smell_report(Parameters(SmellReportArgs {
-                db: None,
-                path: "nonexistent/stored-file.rs".into(),
-            }))
+            .smell_report(
+                Extension(agent_parts()),
+                Parameters(SmellReportArgs {
+                    db: None,
+                    path: "nonexistent/stored-file.rs".into(),
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1397,16 +2160,22 @@ mod tests {
             "fixture".into(),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
-        let server = HadesMcpServer::new(cache, ConnectionPolicy::agent_only());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher { pools: cache }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
         let result = server
-            .db_lookup(Parameters(DbLookupArgs {
-                db: None,
-                collection: "nodes".into(),
-                field: "ident".into(),
-                value: serde_json::json!("wanted"),
-                limit: Some(2),
-                fields: Some(vec!["ident".into(), "full_text".into()]),
-            }))
+            .db_lookup(
+                Extension(agent_parts()),
+                Parameters(DbLookupArgs {
+                    db: None,
+                    collection: "nodes".into(),
+                    field: "ident".into(),
+                    value: serde_json::json!("wanted"),
+                    limit: Some(2),
+                    fields: Some(vec!["ident".into(), "full_text".into()]),
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1533,7 +2302,182 @@ mod tests {
         assert!(!is_valid_db_name(&"x".repeat(65)));
     }
 
+    // --- origin allowlist entries ------------------------------------------
+
+    fn origin_err(entry: &str) -> String {
+        let err = validate_allowed_origins(&[entry.to_string()]).unwrap_err();
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn portless_origin_entry_stops_startup() {
+        assert!(origin_err("http://a.example").contains("http://a.example"));
+    }
+
+    #[test]
+    fn unparseable_origin_entry_stops_startup() {
+        assert!(origin_err("not a url").contains("not a url"));
+    }
+
+    #[test]
+    fn origin_with_path_stops_startup() {
+        assert!(origin_err("http://a.example:80/x").contains("http://a.example:80/x"));
+    }
+
+    #[test]
+    fn valid_origin_entries_pass() {
+        let entries = vec![
+            "http://a.example:8080".to_string(),
+            "https://b.example:*".to_string(),
+            "null".to_string(),
+        ];
+        assert_eq!(validate_allowed_origins(&entries).unwrap(), entries);
+    }
+
+    #[test]
+    fn origin_scheme_host_and_null_are_normalized_like_rmcp() {
+        // rmcp lowercases scheme and host on both sides of the comparison, so the
+        // returned (and logged) list must be the lowercase form it will match.
+        let got = validate_allowed_origins(&[
+            "HTTP://App.Example:8080".to_string(),
+            "Https://B.Example:*".to_string(),
+            "NULL".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            vec!["http://app.example:8080", "https://b.example:*", "null"]
+        );
+    }
+
+    #[test]
+    fn origin_port_must_be_all_ascii_digits() {
+        // `u16::from_str` accepts a leading `+`, which http::Uri rejects, so rmcp
+        // would silently drop the entry.
+        for bad in [
+            "http://a.example:+80",
+            "http://a.example:-1",
+            "http://a.example:",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_labels_must_be_well_formed() {
+        for bad in [
+            "http://a..b:80",
+            "http://-:80",
+            "http://-a.example:80",
+            "http://a-.example:80",
+            "http://a.example.:80",
+            "http://.a.example:80",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn bracketed_ipv6_hosts_must_be_ipv6_literals() {
+        // http::Uri accepts any URI characters inside brackets, so `[zz]` parsed
+        // in rmcp yet could never match an Origin a client sends.
+        for good in [
+            "http://[::1]:8080",
+            "https://[2001:db8::1]:*",
+            // RFC 6874 zone id, which http::Uri (and so rmcp) also parses.
+            "http://[fe80::1%25eth0]:8080",
+        ] {
+            assert_eq!(
+                validate_allowed_origins(&[good.to_string()]).unwrap(),
+                vec![good.to_string()],
+                "{good:?} must be accepted unchanged"
+            );
+            // rmcp parses entries with http::Uri; an entry it cannot parse is
+            // one HADES must not accept either.
+            let base = good.strip_suffix(":*").unwrap_or(good);
+            assert!(axum::http::Uri::try_from(base).is_ok(), "{good:?}");
+        }
+        assert_eq!(
+            validate_allowed_origins(&["http://[2001:DB8::1]:80".to_string()]).unwrap(),
+            vec!["http://[2001:db8::1]:80".to_string()]
+        );
+        for bad in [
+            "http://[zz]:80",
+            "http://[]",
+            "http://[]:80",
+            "http://[1.2.3.4]:80",
+            "http://[::1::2]:80",
+            "http://[fe80::1%eth0]:80",
+            "http://[fe80::1%25]:80",
+            "http://[fe80::1%25e/th]:80",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn other_malformed_origin_entries_are_named_and_refused() {
+        for bad in [
+            "ftp://a.example:21",
+            "http://u@a.example:80",
+            "http://a.example:80?x=1",
+            "http://a.example:80#f",
+            "http://:80",
+            "http://a.example:notaport",
+            "http://a.example:99999",
+            "",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
     // --- tool surface ------------------------------------------------------
+
+    #[test]
+    fn every_registered_tool_name_is_a_listed_tool() {
+        // The drain registry takes a `&'static str` per call site, so a typo
+        // there would name a tool that does not exist in the shutdown warning.
+        let src = include_str!("mcp_server.rs");
+        let production = src.split_once("\nmod tests {").unwrap().0;
+        let lines: Vec<&str> = production.lines().collect();
+        let mut literals = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some((_, after)) = line.split_once("self.run(") else {
+                continue;
+            };
+            let text = if after.trim().is_empty() {
+                lines[i + 1]
+            } else {
+                after
+            };
+            let name = text.split('"').nth(1).expect("tool name literal");
+            literals.push(name.to_string());
+        }
+        let listed: Vec<String> = HadesMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(listed.len(), 25);
+        for name in &literals {
+            assert!(listed.contains(name), "{name} is not a listed tool");
+        }
+        for name in &listed {
+            assert!(literals.contains(name), "{name} is never passed to run");
+        }
+    }
 
     #[test]
     fn tool_surface_includes_authored_kg_writes() {
@@ -1689,10 +2633,13 @@ mod tests {
         // admits LAN Host headers (port-less entries match any port).
         let app = build_router(
             test_config(),
+            DispatchGate::new(DISPATCH_PERMITS),
             Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
             vec!["192.168.0.10".to_string()],
+            Vec::new(),
             &[],
             ConnectionPolicy::agent_only(),
+            CancellationToken::new(),
         )
         .unwrap();
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
@@ -1763,4 +2710,177 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
     }
+
+    // --- stateless protocol surface (s10) ---------------------------------
+
+    /// A request in the 2026-07-28 era: the version travels in a header and
+    /// in `_meta`, and the method is mirrored in `Mcp-Method`.
+    fn modern_request(method: &str, pad: usize) -> HttpRequest<Body> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "pad": "x".repeat(pad),
+            }},
+        });
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", "Bearer tok")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// The JSON-RPC message in a response. Only plain JSON is accepted:
+    /// `json_response(true)` promises `application/json`, and reading an SSE
+    /// event here would let a regression to event streams pass unnoticed.
+    async fn rpc_body(resp: Response) -> serde_json::Value {
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected application/json, got {content_type:?}"
+        );
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
+    }
+
+    #[tokio::test]
+    async fn legacy_initialize_has_no_session_id() {
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+        let resp = test_router()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", "Bearer tok")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+        let body = rpc_body(resp).await;
+        assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[tokio::test]
+    async fn stale_session_id_is_ignored() {
+        let resp = test_router()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", "Bearer tok")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .header("mcp-session-id", "made-up")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_are_405() {
+        for method in ["GET", "DELETE"] {
+            let resp = test_router()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri("/mcp")
+                        .header("authorization", "Bearer tok")
+                        .header("host", "127.0.0.1")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_list_matches_pre_port_fixture() {
+        let resp = test_router()
+            .oneshot(modern_request("tools/list", 0))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = rpc_body(resp).await;
+        let mut tools: Vec<serde_json::Value> = body["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t["name"], "description": t["description"],
+                    "inputSchema": t["inputSchema"],
+                })
+            })
+            .collect();
+        tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        assert_eq!(tools.len(), 25);
+        let fixture: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
+        assert_eq!(tools, fixture);
+    }
+
+    #[tokio::test]
+    async fn body_between_4_and_16_mib_is_accepted() {
+        // rmcp 2.x capped bodies at 4 MiB; the endpoint promises 16 MiB.
+        let resp = test_router()
+            .oneshot(modern_request("tools/list", 6 * 1024 * 1024))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn response_over_2_mib_becomes_too_large_error() {
+        let big = CallToolResult::success(vec![ContentBlock::text("x".repeat(3 * 1024 * 1024))]);
+        let err = bound_response(big).unwrap_err();
+        assert_eq!(
+            err.message,
+            "MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB"
+        );
+        let small = CallToolResult::success(vec![ContentBlock::text("ok")]);
+        assert!(bound_response(small).is_ok());
+    }
 }
+
+#[cfg(test)]
+#[path = "mcp_memory_benchmark.rs"]
+mod memory_benchmark;
+
+#[cfg(test)]
+#[path = "mcp_protocol_tests.rs"]
+mod protocol_tests;
