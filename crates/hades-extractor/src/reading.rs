@@ -172,6 +172,13 @@ pub fn reading_document(doc: &Value) -> Result<String, MapError> {
 /// surface for it. The block's id is the one docling would give the first
 /// text item, and its `kind` is docling's code label.
 pub fn code_document(text: &str, language: &str) -> Result<String, MapError> {
+    // Refused before serializing: the passthrough path holds no worker lease,
+    // and escaping control bytes would grow a 16 MiB text about sixfold first.
+    // `push` and `finish` still check, since escaping can carry a smaller text
+    // over the cap.
+    if text.len() > MAX_READING_BYTES {
+        return Err(MapError::ReadingTooLarge(text.len()));
+    }
     let mut walk = walk(&Value::Null);
     walk.push(json!({
         "id": "#/texts/0",
@@ -188,10 +195,6 @@ pub fn code_document(text: &str, language: &str) -> Result<String, MapError> {
 mod tests {
     use super::*;
 
-    /// hades-core exposes no typed parser for the reading view; its
-    /// `reading/mod.rs` accepts a document when `format` is
-    /// "docling-blocks-v1" and `blocks` is an array, and its anchors and
-    /// tests read each block's `id`, `kind` and `text`. Check exactly that.
     /// R26: a `.json` read as text gets a reading view of its own: one code
     /// block, language json, holding the text, in the same schema.
     #[test]
@@ -211,6 +214,8 @@ mod tests {
         assert_eq!(blocks[0]["locations"], json!([]));
     }
 
+    /// A text at the cap fits on its own but not once serialized into the
+    /// block: the block and document checks refuse it.
     #[test]
     fn code_document_over_the_cap_is_too_large() {
         let text = "x".repeat(MAX_READING_BYTES);
@@ -220,6 +225,22 @@ mod tests {
         ));
     }
 
+    /// A text over the cap is refused before it is serialized: the size
+    /// reported is the text's own, not that of an escaped block. Escaping
+    /// control bytes would grow it about sixfold first.
+    #[test]
+    fn code_document_refuses_an_over_cap_text_before_serializing() {
+        let text = "\u{1}".repeat(MAX_READING_BYTES + 1);
+        assert!(matches!(
+            code_document(&text, "json"),
+            Err(MapError::ReadingTooLarge(n)) if n == text.len()
+        ));
+    }
+
+    /// hades-core exposes no typed parser for the reading view; its
+    /// `reading/mod.rs` accepts a document when `format` is
+    /// "docling-blocks-v1" and `blocks` is an array, and its anchors and
+    /// tests read each block's `id`, `kind` and `text`. Check exactly that.
     #[test]
     fn output_satisfies_the_hades_core_consumer() {
         let doc: Value =
