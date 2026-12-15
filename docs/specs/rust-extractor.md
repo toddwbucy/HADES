@@ -130,23 +130,30 @@ audio and video to the extractor, not only PDF, text and LaTeX. The rule for
 s8 is parity:
 
 - **Every format the Python service converts today keeps converting,** except
-  docling JSON (below). The gate is `services/tests/test_docling_formats.py`,
-  ported to Rust: docx, pptx, xlsx, html, md, txt, csv, adoc and vtt, each
-  through gRPC, each with non-empty `full_text` that contains the fixture
-  sentence.
-- **Docling JSON is refused** (security fix F1). docling.rs's
-  docling-JSON backend reads every file a picture's `image.uri` names, absolute
-  or relative to the JSON, and ignores `fetch_images(false)`; picture OCR then
-  puts that file's text into `full_text`. So a caller's JSON could read any
-  file the service user can, past the MCP ingest roots. The service refuses
-  any input whose docling.rs format is `JsonDocling`, by the format
-  `SourceDocument::from_file` resolves (the extension, else the sniffed
-  bytes), with INTERNAL "Docling extraction failed: Unsupported format:
-  docling JSON input is not accepted". It also restricts docling.rs to every
-  other format, so nothing inside a conversion reaches that backend. A `.json`
-  is `JsonDocling` whatever it holds, a notebook included; `.ipynb` and
-  `.boxnote` still convert, because their backends read only the file's own
-  bytes.
+  docling JSON, which is read as text (below). The gate is
+  `services/tests/test_docling_formats.py`, ported to Rust: docx, pptx, xlsx,
+  html, md, txt, csv, adoc and vtt, each through gRPC, each with non-empty
+  `full_text` that contains the fixture sentence.
+- **`.json` is read as text, never parsed by docling.rs** (security fix F1).
+  docling.rs's docling-JSON backend reads every file a picture's `image.uri`
+  names, absolute or relative to the JSON, and ignores `fetch_images(false)`;
+  picture OCR then puts that file's text into `full_text`. So a caller's JSON
+  could read any file the service user can, past the MCP ingest roots, and a
+  `uri` naming a FIFO or `/dev/zero` was read without bound.
+  - A `.json` takes the passthrough read (routing rule 3), with its size cap.
+    A DoclingDocument, a notebook or a Box Note saved as `.json` therefore
+    ingests as its raw JSON text, not as structure. Python converted docling
+    JSON into structure; that is the one parity loss. `DOCUMENT_EXTENSIONS`
+    and the Capabilities lists keep `.json`.
+  - JSON that still reaches docling.rs, with no extension or one docling.rs
+    does not know, is detected from its bytes. The service refuses any input
+    whose docling.rs format is `JsonDocling`, by the format
+    `SourceDocument::from_file` resolves, with INTERNAL "Docling extraction
+    failed: Unsupported format: docling JSON input is not accepted". It also
+    restricts docling.rs to every other format, so nothing inside a
+    conversion reaches that backend.
+  - `.ipynb` and `.boxnote` still convert, because their backends read only
+    the file's own bytes.
 - **docling.rs output may differ from Python's in wording and layout.**
   That is not a contract change. The contract is the fields and their
   meaning, not byte-identical Markdown.
@@ -170,9 +177,10 @@ s8 is parity:
      mode `auto`.
 2. **`md`, `markdown`, `txt`, `text`, `tex`.** Convert with docling.rs. Today
    these go through Python Docling too.
-3. **`rst` and the code extensions Capabilities lists today** (`py`, `rs`, `cu`
-   and the rest). Read as UTF-8 with replacement, passed through as
-   `full_text`. Same as the Python `_extract_text`.
+3. **`rst`, the code extensions Capabilities lists today** (`py`, `rs`, `cu`
+   and the rest), **and `json`.** Read as UTF-8 with replacement, passed
+   through as `full_text`. Same as the Python `_extract_text`. `json` is here
+   so docling.rs never parses it (Formats, above).
 4. **`gz`, `tgz`, `tar.gz`.**
    - A METS-GBS archive (hOCR and TIFF page pairs) goes to docling.rs, which
      reads that format itself.

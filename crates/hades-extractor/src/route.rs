@@ -16,7 +16,7 @@ pub enum Route {
     /// docling.rs after scanned-PDF detection picks the OCR mode.
     DoclingPdf,
     /// Read as UTF-8 with replacement and returned as is, as Python's
-    /// `_extract_text` did.
+    /// `_extract_text` did. `.json` too (R23).
     Passthrough,
     /// `gz`, `tgz`, `tar.gz`: unpacked under bounds, main `.tex` converted.
     LatexArchive,
@@ -25,9 +25,20 @@ pub enum Route {
     MetsArchive,
 }
 
-/// `rst` plus the code extensions Python's Capabilities listed.
+/// `rst`, the code extensions Python's Capabilities listed, and `json`.
+///
+/// `json` is read as text so docling.rs never parses it (security fix F1,
+/// R23). docling.rs reads any `.json` with its docling-JSON backend, which
+/// inlines every file a picture's `image.uri` names, absolute or relative,
+/// despite `fetch_images(false)`: a caller's JSON could read any file the
+/// service user can, and a `uri` naming a FIFO or `/dev/zero` is read without
+/// bound. Read as text, a DoclingDocument, a notebook or a Box Note saved as
+/// `.json` ingests as its raw JSON rather than as structure, and HADES's
+/// routing and the Capabilities lists keep `.json`. JSON that still reaches
+/// docling.rs (no extension, or one it does not know) is refused by the
+/// converter.
 const PASSTHROUGH: &[&str] = &[
-    "rst", "py", "rs", "cu", "cpp", "c", "js", "ts", "go", "java",
+    "rst", "py", "rs", "cu", "cpp", "c", "js", "ts", "go", "java", "json",
 ];
 
 /// The lowercase file name, which archive detection needs whole: `.tar.gz`

@@ -82,7 +82,9 @@ fn init_tracing(log: Option<File>) {
     // usvg and calamine log through `log`, and their records can quote the
     // document they choke on (lopdf writes its error text), so they are
     // dropped like the library `eprintln!` output above (R16, security fix
-    // F3): no logger is installed, and `log` discards every record.
+    // F3, R24): no logger is installed, and `log` discards every record. The
+    // cost is that library diagnostics sent through `log` never reach the
+    // journal; a narrower `lopdf=off` filter would have left the others in.
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         // Only a second call reaches here; the first subscriber stays.
         tracing::warn!("tracing was already initialised");

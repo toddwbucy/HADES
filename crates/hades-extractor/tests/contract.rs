@@ -414,6 +414,9 @@ fn route_by_lowercase_extension() {
         ("deck.pptx", Route::Docling),
         ("song.wav", Route::Docling),
         ("unknown.xyz", Route::Docling),
+        // R23: read as text, never parsed by docling.rs (security fix F1).
+        ("doc.json", Route::Passthrough),
+        ("DOC.JSON", Route::Passthrough),
         ("Makefile", Route::Docling),
     ];
     for (name, expected) in cases {
@@ -1425,10 +1428,55 @@ fn assert_refused(
     }
 }
 
-/// F1: docling.rs's docling-JSON backend reads any file a picture's `uri`
-/// names, ignoring `fetch_images(false)`, and picture OCR would put its text
-/// in `full_text`. Such input is refused before conversion, under every name
-/// docling.rs would route to that backend.
+/// F1 (R23): a `.json` is read as text, as code is, so docling.rs never
+/// parses it and its docling-JSON backend, which reads any file a picture's
+/// `uri` names, cannot run. The response is the raw JSON; the referenced
+/// file's contents never appear.
+#[tokio::test]
+async fn json_extension_reads_as_text_and_reads_no_referenced_file() {
+    let h = real_harness().await;
+    let (_secret_dir, secret) = secret_file();
+    let absolute = docling_json_referencing(secret.to_str().unwrap());
+    let file_url = docling_json_referencing(&format!("file://{}", secret.display()));
+
+    for (name, bytes) in [("doc.json", &absolute), ("doc.JSON", &file_url)] {
+        let path = h.work.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let named = h
+            .client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let uploaded = h
+            .client
+            .extract_bytes(name, bytes.clone(), ExtractOptions::all())
+            .await
+            .unwrap_or_else(|e| panic!("upload {name}: {e}"));
+        for (what, r) in [
+            (name.to_string(), named),
+            (format!("upload {name}"), uploaded),
+        ] {
+            assert_eq!(r.full_text.as_bytes(), bytes.as_slice(), "{what}");
+            assert!(!r.full_text.contains(SECRET), "{what}");
+            assert!(
+                !r.full_text
+                    .contains(&docling::base64::encode(SECRET.as_bytes())),
+                "{what}"
+            );
+            // Passthrough's metadata: no docling.rs conversion ran.
+            assert_eq!(
+                keys(&r.metadata),
+                BTreeSet::from(["conversion_status", "extractor", "format", "source"]),
+                "{what}"
+            );
+            assert_eq!(r.metadata["format"], "json", "{what}");
+        }
+    }
+}
+
+/// F1: docling JSON that docling.rs would still see, with no extension or
+/// one it does not know, is detected from its bytes and refused before
+/// conversion.
 #[tokio::test]
 async fn docling_json_input_is_refused() {
     let h = real_harness().await;
@@ -1437,11 +1485,9 @@ async fn docling_json_input_is_refused() {
     let file_url = docling_json_referencing(&format!("file://{}", secret.display()));
 
     for (name, bytes) in [
-        ("doc.json", &absolute),
-        ("doc.JSON", &file_url),
         // No extension, and one docling.rs does not know: it sniffs the bytes.
         ("doc", &absolute),
-        ("doc.weird", &absolute),
+        ("doc.weird", &file_url),
     ] {
         let path = h.work.path().join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -1455,7 +1501,7 @@ async fn docling_json_input_is_refused() {
     }
 
     // The fixed message, without the caller's path or content.
-    let path = h.work.path().join("plain.json");
+    let path = h.work.path().join("plain");
     std::fs::write(&path, &absolute).unwrap();
     let s = status(
         h.client

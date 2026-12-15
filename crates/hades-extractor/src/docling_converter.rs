@@ -168,8 +168,10 @@ impl Converter for DoclingConverter {
         // odd name or none is caught too. Refused here, before conversion,
         // with a message of our own; `ACCEPTED_FORMATS` is the same refusal
         // inside docling.rs. Notebooks (`.ipynb`) and Box Notes keep
-        // converting: their backends read only the file's own bytes. A
-        // `.json` holding either is still `JsonDocling` and is refused.
+        // converting: their backends read only the file's own bytes. The
+        // service reads a `.json` as text and never sends one here (R23);
+        // one that arrives anyway is `JsonDocling` whatever it holds, and is
+        // refused.
         if source.format == InputFormat::JsonDocling {
             return Err(ConvertError(DOCLING_JSON_REFUSED.to_string()));
         }
@@ -395,7 +397,8 @@ mod tests {
 
     /// The notebook and Box Note backends read only their own bytes, so they
     /// stay; a `.json` is docling.rs's docling-JSON format whatever it holds,
-    /// so a notebook saved as `.json` is refused with the rest.
+    /// so a notebook saved as `.json` is refused here with the rest. (The
+    /// service routes `.json` to the text read and never sends one; R23.)
     #[test]
     fn notebooks_and_box_notes_convert_but_any_json_is_refused() {
         let dir = tempfile::tempdir().unwrap();

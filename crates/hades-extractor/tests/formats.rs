@@ -214,8 +214,8 @@ fn docling_json() -> Vec<u8> {
 }
 
 /// Every fixture of the Python test, `.markdown` included, keyed by extension.
-/// `json` is not here: docling JSON is refused (security fix F1), and
-/// `docling_json_is_refused` holds Python's fixture to that.
+/// `json` is not here: a `.json` is read as text (security fix F1, R23), and
+/// `docling_json_reads_as_text` holds Python's fixture to that.
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let text = |s: String| s.into_bytes();
     vec![
@@ -342,27 +342,25 @@ async fn audio_fails_closed() {
     assert!(s.message().contains("audio"), "{}", s.message());
 }
 
-/// Python converted a DoclingDocument JSON; this service refuses one, because
-/// docling.rs's docling-JSON backend reads any file a picture's `uri` names
-/// (security fix F1). The refusal is fixed text, as INTERNAL.
+/// Python converted a DoclingDocument JSON into structure; this service reads
+/// a `.json` as text (R23), because docling.rs's docling-JSON backend reads any
+/// file a picture's `uri` names (security fix F1). The response is the raw JSON.
 #[tokio::test]
-async fn docling_json_is_refused() {
+async fn docling_json_reads_as_text() {
     let Some(models) = models() else { return };
     let h = harness(&models).await;
     let path = h.work.path().join("source.json");
-    std::fs::write(&path, docling_json()).unwrap();
-    let s = status(
-        h.client
-            .extract_file(&path, ExtractOptions::all())
-            .await
-            .expect_err("docling JSON must not convert"),
-    );
-    eprintln!("format     json: refused: {}", s.message());
-    assert_eq!(s.code(), Code::Internal);
-    assert_eq!(
-        s.message(),
-        "Docling extraction failed: Unsupported format: docling JSON input is not accepted"
-    );
+    let bytes = docling_json();
+    std::fs::write(&path, &bytes).unwrap();
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .expect("a .json reads as text");
+    eprintln!("format     json: text ({} bytes)", r.full_text.len());
+    assert_eq!(r.full_text.as_bytes(), bytes.as_slice());
+    assert!(r.full_text.contains(SENTENCE));
+    assert!(!r.metadata.contains_key("docling_rs_version"));
 }
 
 /// The start of an MP4: an `ftyp` box naming the ISO base media brands, then
