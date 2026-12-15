@@ -117,6 +117,87 @@ fn corrupt_flate_content_is_counted_unreadable() {
     assert_eq!((v.pages, v.scanned_pages, v.unreadable_pages), (1, 0, 1));
 }
 
+/// Log output written while `f` runs on this thread.
+fn logs_of(f: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// F3: an unreadable page is logged by a fixed category, never by lopdf's
+/// error text, which can carry bytes from the document (R16).
+#[test]
+fn unreadable_page_logs_a_fixed_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "decode",
+            write_pdf(
+                dir.path(),
+                "bad.pdf",
+                &[PageSpec::letter().with_raw_content(b"BI /W 1 /H 1 ID \x00\x01\x02")],
+            ),
+            None,
+        ),
+        (
+            "decompress",
+            write_pdf(
+                dir.path(),
+                "corrupt.pdf",
+                &[PageSpec::letter().with_corrupt_flate()],
+            ),
+            None,
+        ),
+        (
+            "cap",
+            write_pdf(
+                dir.path(),
+                "bomb.pdf",
+                &[PageSpec::letter().with_inflated_content(1024 * 1024)],
+            ),
+            Some(4096),
+        ),
+    ];
+    for (category, path, cap) in cases {
+        let logs = logs_of(|| {
+            let v = match cap {
+                Some(cap) => detect_with_limit(&path, cap),
+                None => detect(&path),
+            }
+            .unwrap();
+            assert_eq!(v.unreadable_pages, 1, "{category}");
+        });
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("PDF page content unreadable"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{category}: {logs}");
+        // The line ends with its fields: the page number and the category.
+        assert!(
+            lines[0].ends_with(&format!("page=1 reason=\"{category}\"")),
+            "{category}: {}",
+            lines[0]
+        );
+    }
+}
+
 #[test]
 fn repeated_form_draws_share_the_page_budget() {
     let dir = tempfile::tempdir().unwrap();

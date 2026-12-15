@@ -71,13 +71,22 @@ fn init_tracing(log: Option<File>) {
         }
         None => (BoxMakeWriter::new(io::stderr), io::stderr().is_terminal()),
     };
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_writer(writer)
         .with_ansi(ansi)
-        .init();
+        .finish();
+    // Not `.init()`, which also installs the `log` bridge. lopdf, html5ever,
+    // usvg and calamine log through `log`, and their records can quote the
+    // document they choke on (lopdf writes its error text), so they are
+    // dropped like the library `eprintln!` output above (R16, security fix
+    // F3): no logger is installed, and `log` discards every record.
+    if tracing::subscriber::set_global_default(subscriber).is_err() {
+        // Only a second call reaches here; the first subscriber stays.
+        tracing::warn!("tracing was already initialised");
+    }
 }
 
 /// Send panics to the log instead of the default hook's raw stderr print.

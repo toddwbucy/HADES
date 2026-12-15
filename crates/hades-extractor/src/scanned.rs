@@ -39,6 +39,31 @@ impl ScanVerdict {
     }
 }
 
+/// Why a page's content could not be read, as the log names it. A fixed
+/// category rather than lopdf's error text, which can quote bytes from the
+/// document: R16 keeps document-derived strings out of the journal. Each is
+/// chosen where the error is produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unreadable {
+    /// A content object is missing or is not a stream, or the content does
+    /// not parse as operators.
+    Decode,
+    /// A stream's filters failed, or decoded to nothing.
+    Decompress,
+    /// The page's decompressed content passed the size cap.
+    Cap,
+}
+
+impl Unreadable {
+    fn as_str(self) -> &'static str {
+        match self {
+            Unreadable::Decode => "decode",
+            Unreadable::Decompress => "decompress",
+            Unreadable::Cap => "cap",
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum ScanError {
     #[error("cannot parse PDF: {0}")]
@@ -75,7 +100,11 @@ pub fn detect_with_limit(path: &Path, max_page_bytes: usize) -> Result<ScanVerdi
             Ok(false) => {}
             Err(reason) => {
                 unreadable_pages += 1;
-                tracing::warn!(page = *number, %reason, "PDF page content unreadable; not counted as scanned");
+                tracing::warn!(
+                    page = *number,
+                    reason = reason.as_str(),
+                    "PDF page content unreadable; not counted as scanned"
+                );
             }
         }
     }
@@ -187,12 +216,18 @@ const EMPTY_ZLIB_LEN: usize = 8;
 /// Decode one stream under `limit`. lopdf's Flate path swallows corrupt data
 /// and returns `Ok` with empty (or truncated) output, so a non-trivial filtered
 /// stream that decodes to nothing is reported as a failure here.
-fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>, String> {
+fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>, Unreadable> {
     let data = stream
         .decompressed_content_with_limit(limit)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }) => {
+                Unreadable::Cap
+            }
+            _ => Unreadable::Decompress,
+        })?;
+    // A stream that decoded to nothing is corrupt or unsupported data.
     if data.is_empty() && stream.filters().is_ok() && stream.content.len() > EMPTY_ZLIB_LEN {
-        return Err("stream decoded to nothing (corrupt or unsupported data)".into());
+        return Err(Unreadable::Decompress);
     }
     Ok(data)
 }
@@ -202,19 +237,19 @@ fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>, String> {
 /// `get_page_content_with_limit` falls back to raw bytes when a stream fails
 /// to decode, which would hand garbage to the parser as if it were content;
 /// any failure here makes the page unreadable instead.
-fn page_content(doc: &Document, page_id: ObjectId, cap: usize) -> Result<Vec<u8>, String> {
+fn page_content(doc: &Document, page_id: ObjectId, cap: usize) -> Result<Vec<u8>, Unreadable> {
     let mut content = Vec::new();
     for id in doc.get_page_contents(page_id) {
         let stream = doc
             .get_object(id)
             .and_then(Object::as_stream)
-            .map_err(|e| format!("page content: {e}"))?;
+            .map_err(|_| Unreadable::Decode)?;
         let remaining = cap.saturating_sub(content.len());
-        let data = decode_stream(stream, remaining).map_err(|e| format!("page content: {e}"))?;
+        let data = decode_stream(stream, remaining)?;
         content.extend_from_slice(&data);
         content.push(b'\n');
         if content.len() > cap {
-            return Err("page content: exceeds the size cap".into());
+            return Err(Unreadable::Cap);
         }
     }
     Ok(content)
@@ -252,7 +287,7 @@ struct Walk<'a> {
     origin: (f64, f64),
 }
 
-fn page_is_scanned(doc: &Document, page_id: ObjectId, cap: usize) -> Result<bool, String> {
+fn page_is_scanned(doc: &Document, page_id: ObjectId, cap: usize) -> Result<bool, Unreadable> {
     let Some((origin, size)) = media_box(doc, page_id) else {
         // No usable MediaBox means no page area to cover, so the page is not
         // scanned; it still counts toward `pages` in the caller's total.
@@ -283,10 +318,10 @@ impl Walk<'_> {
         render_mode: i64,
         depth: usize,
         facts: &mut PageFacts,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unreadable> {
         // Undecodable content yields no evidence; the caller reports the page
         // as unreadable instead of silently calling it not scanned.
-        let content = Content::decode(bytes).map_err(|e| format!("content decode: {e}"))?;
+        let content = Content::decode(bytes).map_err(|_| Unreadable::Decode)?;
         // (ctm, render mode) pairs saved by `q`.
         let mut stack: Vec<(Matrix, i64)> = Vec::new();
         let (mut ctm, mut mode) = (base_ctm, render_mode);
@@ -333,7 +368,7 @@ impl Walk<'_> {
         mode: i64,
         depth: usize,
         facts: &mut PageFacts,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unreadable> {
         let doc = self.doc;
         let Some(xobject) = resources
             .and_then(|r| r.get(b"XObject").ok())
@@ -369,8 +404,7 @@ impl Walk<'_> {
                     .ok()
                     .and_then(|o| doc.dereference(o).ok())
                     .and_then(|(_, o)| o.as_dict().ok());
-                let bytes = decode_stream(xobject, self.budget.get())
-                    .map_err(|e| format!("form content: {e}"))?;
+                let bytes = decode_stream(xobject, self.budget.get())?;
                 self.budget.set(self.budget.get() - bytes.len());
                 self.run(
                     &bytes,

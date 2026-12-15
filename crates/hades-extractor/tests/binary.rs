@@ -165,6 +165,47 @@ async fn library_stderr_is_discarded_and_tracing_is_kept() {
     eprintln!("child stderr:\n{log}");
 }
 
+/// Libraries that log through the `log` crate (lopdf, html5ever, usvg,
+/// calamine) can quote document content in their records, as library
+/// `eprintln!` can, so none of it is bridged into the journal (R16, security
+/// fix F3). A PDF with a broken `startxref` makes lopdf, loading it for
+/// scanned detection, log that it recovered the cross-reference table.
+#[tokio::test(flavor = "multi_thread")]
+async fn library_log_records_are_not_bridged_to_the_journal() {
+    let models = fake_models();
+    let work = tempfile::tempdir().unwrap();
+    let socket = work.path().join("run").join("extractor.sock");
+    let mut service = Service::start(models.path(), &socket);
+
+    // The fixture ends in an xref stream (object 7, the catalog 6); a plain
+    // trailer lets lopdf rebuild the table once `startxref` points nowhere.
+    let mut pdf = build_pdf(&[PageSpec::letter().with_text(0)]);
+    let at = pdf
+        .windows(10)
+        .rposition(|w| w == b"startxref\n")
+        .expect("the fixture has a startxref");
+    pdf.truncate(at);
+    pdf.extend_from_slice(b"trailer\n<</Root 6 0 R/Size 8>>\nstartxref\n999999\n%%EOF\n");
+    let path = work.path().join("broken-xref.pdf");
+    std::fs::write(&path, &pdf).unwrap();
+    // A proof the fixture provokes the record: lopdf's own load recovers.
+    assert!(lopdf::Document::load(&path).is_ok());
+
+    let client = ExtractionClient::connect_unix_at(&socket).await.unwrap();
+    // The fake models fail the conversion; the scanned detection before it
+    // is what loads the PDF with lopdf.
+    let _ = client.extract_file(&path, ExtractOptions::all()).await;
+    service.signal(libc::SIGTERM);
+    assert_eq!(service.exit_within(Duration::from_secs(30)), Some(0));
+    drop(client);
+    let log = service.log();
+    assert!(log.contains("extract request"), "{log}");
+    assert!(
+        !log.contains("cross-reference") && !log.contains("lopdf"),
+        "a library log record reached stderr:\n{log}"
+    );
+}
+
 /// docling.rs resolves a model under `.models/` in the current directory
 /// before `DOCLING_RS_MODELS_DIR`, so a service started in a directory holding
 /// a `.models/` would load that set instead of the pinned one. The binary
