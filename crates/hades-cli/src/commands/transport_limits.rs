@@ -11,7 +11,10 @@ pub(super) fn try_connection() -> Option<OwnedSemaphorePermit> {
     CONNECTIONS.clone().try_acquire_owned().ok()
 }
 
-/// The socket can reconnect without discarding its MCP session or replay cache.
+/// Bounds how long one admitted connection can hold one of the 64 slots. The MCP
+/// endpoint is stateless, so a client that is cut off loses nothing but the
+/// request in flight and simply reconnects, while a peer that never closes would
+/// otherwise keep its slot forever.
 const MCP_CONNECTION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(super) struct AdmittedListener(pub tokio::net::TcpListener);

@@ -2,8 +2,8 @@
 
 How the MCP endpoint is actually run, and what it depends on. The wire
 protocol and access tiers are specified in `daemon-protocol.md`; this
-document is operational and records measured values from the olympus
-deployment on 2026-09-12.
+document is operational and records measured values from one
+reference deployment on 2026-09-12.
 
 ## What the endpoint is
 
@@ -158,6 +158,134 @@ claude mcp add --transport http hades http://<lan-ip>:10443/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
+## Protocol, Origin and shutdown behavior
+
+The endpoint runs on rmcp 3.14 and is **stateless in both protocol eras**. It
+serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; the
+2024-11-05 HTTP+SSE era is not served. No `Mcp-Session-Id` is minted or echoed,
+and a request that carries one is served, not refused. Each POST is complete in
+itself, so a restart or a dropped connection loses only the request in flight.
+Plain tool calls answer `application/json`. A modern client opens with
+`server/discover`; a legacy client may still send `initialize`, which is answered
+without a session, and its `notifications/initialized` gets 202.
+
+Authority comes from the bearer middleware, once per request. Nothing in the
+body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
+
+### Status codes
+
+| Condition | Status |
+|---|---|
+| No or wrong bearer token | 401, `WWW-Authenticate: Bearer` |
+| HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read |
+| `Host` not localhost or the bind address | 403 |
+| `Origin` present but not on the allowlist, malformed, or not UTF-8 | 403, plain-text body |
+| `Origin` absent | passes this check |
+| Body over 16 MiB | 413 |
+| 64 request bodies already in flight | 503, plain text "MCP request capacity is full" |
+| Body could not be read | 400, plain text "failed to read MCP request body" (no JSON-RPC code, unlike the -32020 and -32022 400s) |
+| Body not received within 15 s | 408 |
+| Missing `Accept` types / wrong `Content-Type` | 406 / 415 |
+| Unsupported protocol version | 400, JSON-RPC -32022 |
+| Header and body disagree, or a required header is missing | 400, JSON-RPC -32020 |
+| `GET` or `DELETE` | 405, `Allow: POST` |
+| Serialized result over 2 MiB | JSON-RPC internal error `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB`, original request id |
+| Call arriving after shutdown was requested | 200, tool result with `isError` and `MCP_SHUTTING_DOWN`; once the listener stops, the connection is refused |
+| Call whose dispatch ends within the 30 s shutdown drain | 200 with its result, as usual |
+| Call whose dispatch is still running at the drain bound | 500, plain text "empty response" from rmcp, no JSON-RPC body; the call may or may not have taken effect |
+
+The token check runs before rmcp, so a request with no token and a foreign
+Origin gets 401, not 403.
+
+### Origin allowlist
+
+The list is **empty and enforced by default**: any request that carries an
+`Origin` header is refused with 403. Requests with no `Origin` (Claude Code,
+Codex, the checker script, curl) are unaffected and still need the token. Sources,
+highest first; the first non-empty one replaces the others, they are not merged:
+
+1. `--mcp-allowed-origin ORIGIN`, repeatable or comma-delimited (needs `--mcp-bind`).
+2. `HADES_MCP_ALLOWED_ORIGINS`, comma-separated.
+3. `mcp.allowed_origins` in `hades.yaml`:
+
+```yaml
+mcp:
+  allowed_origins:
+    - "http://app.example:8080"
+    - "https://tools.example:*"
+```
+
+Each entry is `scheme://host:port`, `scheme://host:*` (any port) or the literal
+`null` (a sandboxed page; almost never wanted). Scheme and host are lowercased
+before use. A bracketed host must be an IPv6 literal such as `http://[::1]:8080`;
+an RFC 6874 zone id (`http://[fe80::1%25eth0]:8080`) is accepted, but browsers
+never send one, so it only matters for a non-browser client that sets `Origin`
+itself. A port-less or unparseable entry stops startup. The effective list is
+logged once at startup.
+
+An empty flag or an empty `HADES_MCP_ALLOWED_ORIGINS` counts as unset, not as an
+empty list, so neither can narrow a non-empty `mcp.allowed_origins` to nothing.
+To empty a list set in `hades.yaml`, remove the entries from the file and restart.
+
+When a client gets a 403 it should not, the daemon log has an rmcp `warn` line
+naming the refused Origin. Add that value to the highest-priority source
+already in use (flag, then `HADES_MCP_ALLOWED_ORIGINS`, then `mcp.allowed_origins`),
+because the sources replace each other: an entry in a lower one is ignored while a
+higher one is non-empty. Then restart the daemon.
+
+### Dispatch budget and shutdown
+
+Tool calls run on a task detached from the HTTP request, so a client that hangs up
+does not cut a write such as `kg_add_edge` or `ingest_start` short. Each dispatch
+still ends within the 60 s request timeout. At most 64 dispatches run at once,
+process-wide. A call over that limit is not dispatched and gets a tool result with
+`isError` true and `error_code` `MCP_BUSY` ("64 calls in flight; retry with
+backoff"). This is reachable mainly when clients abandon calls and retry in a loop.
+
+On shutdown, in order:
+
+1. As soon as shutdown is requested (SIGINT or SIGTERM), new calls are refused
+   with a tool result carrying `isError` and `MCP_SHUTTING_DOWN`. This starts before
+   the Unix socket listener has finished stopping, which can take a while.
+2. The MCP listener stops accepting connections. Requests already in flight keep
+   their connections; idle connections are closed.
+3. The daemon waits up to 30 s for running dispatches. A call whose dispatch ends
+   in this window gets its result as usual, HTTP 200.
+4. It waits up to 1 s more for those answers to be written out.
+5. A call whose dispatch is still running is cut short: the client gets HTTP 500
+   with the plain-text body "empty response" and no JSON-RPC envelope, and the
+   daemon logs one `warn` with the count and tool names of those dispatches. The
+   dispatch is dropped when the process exits, so the call may or may not have
+   taken effect. That `warn` is the cue to check what it was writing; a client
+   should check the same way before resending a write.
+6. The daemon waits up to 5 s for the endpoint to close.
+
+The ingest-job shutdown wait that follows has no bound of its own, so a long ingest
+can pass systemd's default 90 s stop timeout (the unit sets no `TimeoutStopSec`)
+and be killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that
+long.
+
+### Changes for existing clients (the rmcp 3 port)
+
+- No `Mcp-Session-Id` is returned. A client that sends one is not refused.
+- `GET` and `DELETE` on `/mcp` answer 405. Nothing was ever sent on the GET stream.
+- SSE resume is gone. A dropped response loses the request; resend it under a new
+  id. For `ingest_start` that can start a second job over the same tree, and the
+  client does not learn the first job id.
+- `notifications/cancelled` stops nothing. Started work runs to its end.
+- An unsupported protocol version gets 400 with -32022 and the supported list; a
+  modern request with a missing or mismatched `Mcp-Method`, `Mcp-Name` or
+  `MCP-Protocol-Version` gets 400 with -32020.
+- Responses to plain tool calls are `application/json`, not a one-event SSE stream.
+- A request whose `Origin` is not on the allowlist gets 403.
+- Anything but HTTP/1.0 and 1.1 gets 505.
+- The 16 MiB request body cap is unchanged. rmcp 3 brings its own 4 MiB default,
+  which HADES raises to match.
+- The 25 tools keep their names, descriptions and input schemas.
+
+The deployed workflow checker speaks `2026-07-28` by default; pass `--legacy` for a
+server that only speaks `2025-11-25`.
+
 ## Provisioning: letting a client build its own graph
 
 Off by default. With it on, an MCP client can create a database and ingest a
@@ -244,7 +372,7 @@ because it reports only inline `Environment=` directives and never expands
 
 ### Sequence length is a hardware property, and the numbers are lower than they look
 
-Bisected on olympus GPU 2 (RTX 2000 Ada, 16 GiB) on 2026-09-12, fresh
+Bisected on a GPU host's GPU 2 (RTX 2000 Ada, 16 GiB) on 2026-09-12, fresh
 process, `expandable_segments`, batch of one:
 
 | tokens | result |
@@ -319,7 +447,7 @@ needed), A6000 carrying a 38 GiB job refuses (9,778 free against 11,264).
 ### Oversized documents: move them to an A6000
 
 For a document that needs more, move it rather than raising the 16 GiB card's
-ceiling. **Measured on olympus GPU 1 (RTX A6000, 49 GiB) on 2026-09-12: a
+ceiling. **Measured on a GPU host's GPU 1 (RTX A6000, 49 GiB) on 2026-09-12: a
 full 32,768-token input embeds successfully, peaking at 23,906 MiB.** That is
 under half the card, so the limit there is jina v4's architectural 32768
 rather than the hardware.
@@ -367,18 +495,18 @@ CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0     # relative to the above
 ```
 
-## Olympus deployment
+## Reference deployment
 
 | | |
 |---|---|
-| binary | `~/.local/bin/hades` (cargo target is on `fastpool` and dies on `cargo clean`) |
+| binary | `~/.local/bin/hades` (keep the cargo target on a large data pool; `cargo clean` deletes it) |
 | daemon unit | `~/.config/systemd/user/hades-daemon.service` |
 | daemon env | `~/.config/hades/daemon.env` |
 | embedder config | `~/.config/hades/embedder.conf` |
 | MCP token | `~/.config/hades/mcp-token`, 0600 |
-| ArangoDB | built from source at `~/git/arangodb`, instance at `~/.local/share/arangodb3` |
+| ArangoDB | built from source in your checkout of ArangoDB, instance at `~/.local/share/arangodb3` |
 
-`loginctl enable-linger todd` if the daemon should survive logout, otherwise
+`loginctl enable-linger "$USER"` if the daemon should survive logout, otherwise
 systemd stops user services when the last session closes and remote clients
 lose the endpoint.
 

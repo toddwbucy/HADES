@@ -1,0 +1,1069 @@
+[
+  {
+    "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Seed it with db_schema_init before ingesting. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "name": {
+          "description": "Name of the database to create. Must begin with a prefix this endpoint is allowed to provision.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "create_database"
+  },
+  {
+    "description": "Enumerate the collections in a database with their document counts and types. Start here when surveying an unfamiliar graph: orient reports collection *profiles*, which do not name the symbol or edge collections a code graph also holds.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "db_collections"
+  },
+  {
+    "description": "Count documents in a collection.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "description": "Collection to count documents in",
+          "type": "string"
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "collection"
+      ],
+      "type": "object"
+    },
+    "name": "db_count"
+  },
+  {
+    "description": "Fetch a single document by collection and _key.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "description": "Collection holding the document",
+          "type": "string"
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Vertex fields to return. Omit to exclude full_text, embedding, text and body; name bulk fields explicitly to retrieve them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Document _key to fetch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection",
+        "key"
+      ],
+      "type": "object"
+    },
+    "name": "db_get"
+  },
+  {
+    "description": "List documents from a collection profile, bounded, with an optional field projection. Omitting `collection` lists the `default` profile's documents; it does not enumerate collections, which is what db_collections is for.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "description": "Collection *profile* to list documents from (`default`, `codebase`). Omit for `default`. This does NOT enumerate collections: use db_collections for that.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Fields to return per document, e.g. [\"_key\", \"status\"]. Omit and every field comes back except the bulk text and vector ones (full_text, embedding, text, body), which otherwise make the payload proportional to the corpus rather than to the row count.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum documents to return",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "paper": {
+          "description": "Filter by source paper/document identifier",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "db_list"
+  },
+  {
+    "description": "Read-only indexed equality lookup. Requires a persistent index beginning with field; refuses scans. Limit defaults to 10, capped at 1000. Bulk fields omitted unless explicitly named in fields.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "type": "string"
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "field": {
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "value": true
+      },
+      "required": [
+        "collection",
+        "field",
+        "value"
+      ],
+      "type": "object"
+    },
+    "name": "db_lookup"
+  },
+  {
+    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "description": "Collection *profile* to search (`default`, `codebase`) — not an arbitrary collection name. Omit for `default`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hybrid": {
+          "description": "Blend vector similarity with keyword term-coverage (the fraction of distinct query terms present; not BM25 — no term frequency, IDF, or length normalization)",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum results to return (default 10)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "structural": {
+          "description": "Blend in structural (graph-topology) embedding similarity",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "Natural-language query text to search for",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "db_query"
+  },
+  {
+    "description": "Seed a database's hades_schema collection, which runtime operations read. The step create_database points at: a fresh database has no schema, and graph loading fails without one. Requires provisioning, and only for a database whose name matches a provisioning prefix. A database whose hades_schema already holds documents is refused rather than overwritten.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seed": {
+          "description": "Seed ontology name. Only \"empty\" is accepted today: it creates hades_schema with metadata and no edge definitions.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seed"
+      ],
+      "type": "object"
+    },
+    "name": "db_schema_init"
+  },
+  {
+    "description": "List the named graphs in a database with their edge definitions. A traversal needs a graph name, and without this there was no way to learn one, or to learn whether any graph was defined at all.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "graph_list"
+  },
+  {
+    "description": "List direct graph neighbors of a vertex (edges in, out, or both), with the connecting edges.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "description": "Edge direction: 'any' (default), 'inbound', or 'outbound'",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Vertex fields to return. Omit to exclude full_text, embedding, text and body; name bulk fields explicitly to retrieve them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "graph": {
+          "description": "Named graph to traverse. Omit it only when the database has exactly one graph; with several, the error names them. graph_list reports every graph and its edge definitions.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum neighbors to return",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vertex": {
+          "description": "Start vertex as collection/_key, e.g. 'wt_assertions/trace-01'",
+          "type": "string"
+        }
+      },
+      "required": [
+        "vertex"
+      ],
+      "type": "object"
+    },
+    "name": "graph_neighbors"
+  },
+  {
+    "description": "Traverse the graph from a start vertex between min and max depth, returning reached vertices and paths.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "description": "Edge direction: 'outbound' (default), 'inbound', or 'any'",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Vertex fields to return. Omit to exclude full_text, embedding, text and body; name bulk fields explicitly to retrieve them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "graph": {
+          "description": "Named graph to traverse. Omit it only when the database has exactly one graph; with several, the error names them. graph_list reports every graph and its edge definitions.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum vertices to return",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_depth": {
+          "description": "Maximum traversal depth (default 1)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_depth": {
+          "description": "Minimum traversal depth (default 1)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start": {
+          "description": "Start vertex as collection/_key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start"
+      ],
+      "type": "object"
+    },
+    "name": "graph_traverse"
+  },
+  {
+    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. Ingests run for minutes, so poll ingest_status with the returned job_id rather than waiting on this call. Requires provisioning, and writes only into a database whose name matches a provisioning prefix.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "allow_degraded_enrichment": {
+          "description": "Accept failed semantic requests for a directory ingest (rejected for a single file); enrichment_degraded, an exact failed_request_count, a bounded failed_requests sample and failed_requests_truncated remain in the result. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "force": {
+          "description": "Re-ingest files whose content digest is unchanged. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Directory (or single file) to ingest, as a path on the HADES host. Must lie inside a directory this endpoint is allowed to ingest from. A directory is routed by file extension: code to the analyzers, documents to extraction, both into the same graph.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "ingest_start"
+  },
+  {
+    "description": "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "description": "Job id returned by ingest_start",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "type": "object"
+    },
+    "name": "ingest_status"
+  },
+  {
+    "description": "Add a keyed authored edge between existing nodes, processed documents, or codebase files in the named graph. Both endpoints must exist; duplicate edge keys are refused.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "data": {
+          "description": "Edge properties as a JSON object; system fields are reserved"
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "Existing source vertex as collection/key; authored nodes, documents, and codebase_files are supported",
+          "type": "string"
+        },
+        "graph": {
+          "type": "string"
+        },
+        "key": {
+          "description": "Stable edge key, 1–128 ASCII letters, digits, underscores, or hyphens",
+          "type": "string"
+        },
+        "to": {
+          "description": "Existing target vertex as collection/key; authored nodes, documents, and codebase_files are supported",
+          "type": "string"
+        }
+      },
+      "required": [
+        "graph",
+        "key",
+        "from",
+        "to",
+        "data"
+      ],
+      "type": "object"
+    },
+    "name": "kg_add_edge"
+  },
+  {
+    "description": "Add a keyed authored node to a knowledge graph. Authored nodes live outside ingest-owned collections, so document re-ingest does not replace them. Duplicate keys are refused.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "data": {
+          "description": "Node properties as a JSON object; system fields are reserved"
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "graph": {
+          "type": "string"
+        },
+        "key": {
+          "description": "Stable node key, 1–128 ASCII letters, digits, underscores, or hyphens",
+          "type": "string"
+        }
+      },
+      "required": [
+        "graph",
+        "key",
+        "data"
+      ],
+      "type": "object"
+    },
+    "name": "kg_add_node"
+  },
+  {
+    "description": "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and a database matching the configured prefix. Use create_database first for a new database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Graph name: 1–48 ASCII letters, digits, or underscores; start with a letter. Creates NAME_nodes and NAME_edges. The graph can also link to ingested documents and codebase_files.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "kg_create"
+  },
+  {
+    "description": "Orient yourself in a HADES knowledge graph: collections, counts, and schema hints. Call this first in a new session.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "collection": {
+          "description": "Optional collection to orient on; omit for a whole-graph overview",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "orient"
+  },
+  {
+    "description": "Read guided-reading sessions, current human focus, pins, and proposal decisions. Exact source references do not imply that the agent sees the browser. Poll explicitly; reading does not trigger execution.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "view": {
+          "description": "context gives bounded focus and decisions; state gives proposal details; export gives history.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "reading_context"
+  },
+  {
+    "description": "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Use the exchange_id supplied with the user message.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exchange_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "exchange_id"
+      ],
+      "type": "object"
+    },
+    "name": "reading_exchange_context"
+  },
+  {
+    "description": "Propose a sourced note/relationship from a human highlight or post a named pin set. Read session state first for the current revision and highlight IDs. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages. Acceptance occurs in the human viewer. Reuse the exact request ID and payload after a lost response.",
+    "inputSchema": {
+      "$defs": {
+        "Draft": {
+          "additionalProperties": false,
+          "properties": {
+            "basis": {
+              "type": "string"
+            },
+            "from": {
+              "description": "Relationship endpoints must exist in the session's allowed graph collections.\nAt least one endpoint must belong to this reading session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "highlight": {
+              "type": "string"
+            },
+            "inferred": {
+              "type": "boolean"
+            },
+            "is": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "is_not": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "note": {
+              "type": "string"
+            },
+            "rationale": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "standing": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "to": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "title",
+            "note",
+            "standing",
+            "highlight",
+            "basis",
+            "inferred"
+          ],
+          "type": "object"
+        },
+        "Pin": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "seen": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "reference",
+            "note",
+            "seen"
+          ],
+          "type": "object"
+        },
+        "ReadingAgentAction": {
+          "description": "Publish the actual nested schema so a model need not guess required draft fields.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "propose",
+                  "type": "string"
+                },
+                "draft": {
+                  "$ref": "#/$defs/Draft"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action",
+                "id",
+                "draft"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "pins",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "pins": {
+                  "items": {
+                    "$ref": "#/$defs/Pin"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "action",
+                "name",
+                "pins"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ReadingAgentAction",
+          "description": "Example: {\"action\":\"propose\",\"id\":\"note1\",\"draft\":{\"title\":\"A title\",\"note\":\"A sourced note\",\"is\":null,\"is_not\":null,\"standing\":\"Source status or qualification\",\"highlight\":\"existing_human_highlight_id\",\"basis\":\"Why this belongs within the reading boundaries\",\"from\":null,\"to\":null,\"relation\":null,\"inferred\":false,\"rationale\":null}}. The highlight key is named \"highlight\", not \"highlight_id\". Include standing, basis, and inferred. Alternatively: {\"action\":\"pins\",\"name\":\"context\",\"pins\":[{\"reference\":\"existing_reference_id\",\"note\":\"Reason for pinning\",\"seen\":false}]}. Only these two actions are permitted."
+        },
+        "actor": {
+          "description": "Attribution label, not a credential. Include harness/model identity when known.",
+          "type": "string"
+        },
+        "db": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "request_id",
+        "expected_revision",
+        "actor",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "reading_propose"
+  },
+  {
+    "description": "Report up to 100 recorded smell associations by exact stored file path or codebase_files ID. Reads the graph only; does not scan local files.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Exact stored relative file path or codebase_files/<key> ID; no local filesystem access",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "smell_report"
+  },
+  {
+    "description": "Create a task on the kanban board.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "Longer task description",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent": {
+          "description": "Parent task key for subtasks",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "description": "Priority: 'low', 'medium' (default), 'high', 'critical'",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "description": "Tags to attach",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Short task title",
+          "type": "string"
+        },
+        "type": {
+          "description": "Task type (default 'task')",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "type": "object"
+    },
+    "name": "task_create"
+  },
+  {
+    "description": "List tasks on the kanban board, filterable by status, type, or parent.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum tasks to return",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent": {
+          "description": "Filter to children of this parent task key",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Filter by status, e.g. 'open', 'in_progress', 'done'",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "Filter by task type",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "task_list"
+  },
+  {
+    "description": "Show one task in full, including its log and relationships.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Task _key to show",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
+    "name": "task_show"
+  },
+  {
+    "description": "Update a task's title, description, status, priority, or tags.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "add_tags": {
+          "description": "Tags to add",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "New description",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Task _key to update",
+          "type": "string"
+        },
+        "priority": {
+          "description": "New priority",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remove_tags": {
+          "description": "Tags to remove",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "New status",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "New title",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
+    "name": "task_update"
+  }
+]
