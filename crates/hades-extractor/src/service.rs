@@ -8,7 +8,9 @@
 //!   Python's `_wait_owned` did.
 //! - Admission and the in-flight count change under one lock (a `watch`
 //!   channel), so `stop_admission` followed by `drain_and_unload` cannot miss
-//!   a request admitted at the same moment.
+//!   a request admitted at the same moment. The same check bounds how many
+//!   requests may be in flight at once (`requests_in_flight_cap`), so a
+//!   refusal happens before any work is detached.
 //! - Unloading, idle or on drain, first takes every worker permit, so models
 //!   are never unloaded under a conversion and no conversion starts while
 //!   they unload.
@@ -44,6 +46,26 @@ use crate::scanned;
 /// Largest gRPC message either way: an 8 MiB upload plus protobuf overhead in,
 /// and a large document out. The client sets the same limit.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Admitted requests allowed per worker, queued and running together.
+///
+/// Each admitted request keeps its decoded message (up to
+/// `MAX_MESSAGE_BYTES`) in a detached task until it ends, and a client that
+/// goes away does not release it, so without a cap a caller could queue
+/// uploads behind busy workers until the unit's `MemoryMax` killed the
+/// service. Passthrough files never take a worker, so the worker semaphore
+/// alone does not bound them either. Four per worker holds at most 192 MiB of
+/// payload at the default 3 workers (12 requests).
+///
+/// One ingest never reaches it, at any worker count: a model-bound ingest
+/// takes at most 4 files at once per process
+/// (`profiled_documents::files::ADMISSION`), and a legacy ingest defaults to
+/// one. Only callers stacked on a small pool can: two model-bound ingests at
+/// once (the CLI and the daemon) need 8, over the cap below 2 workers, and a
+/// legacy `--concurrency` raised past the cap trips it alone. The client does
+/// not retry a refusal; RESOURCE_EXHAUSTED fails that one file in its batch,
+/// and re-running the ingest picks it up.
+const REQUESTS_PER_WORKER: usize = 4;
 
 /// PDFs above this skip scanned detection and convert with OCR `auto`.
 /// Uploads are at most 8 MiB, so only a large PDF named by path reaches it.
@@ -226,6 +248,9 @@ struct Inner<C: Converter> {
     free: Mutex<Vec<usize>>,
     permits: Arc<Semaphore>,
     worker_count: u32,
+    /// Most requests admitted and not yet finished, `REQUESTS_PER_WORKER` per
+    /// worker.
+    max_in_flight: usize,
     state: watch::Sender<State>,
     /// Where each upload's private directory is made: the system temp
     /// directory, which under the unit is the service's `PrivateTmp`.
@@ -238,6 +263,15 @@ pub struct ExtractorService<C: Converter> {
     inner: Arc<Inner<C>>,
     /// The one drain, shared by every caller of `drain_and_unload`.
     drain: OnceLock<Shared<BoxFuture<'static, ()>>>,
+}
+
+/// Why `admit` refused a request.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Admission is closed for the drain.
+    Closing,
+    /// This many requests are already in flight, the cap.
+    Busy(usize),
 }
 
 /// One admitted request. Dropping it, on any exit including a panic in the
@@ -419,20 +453,26 @@ fn detect_scanned(path: &Path) -> Scanned {
 }
 
 impl<C: Converter> Inner<C> {
-    /// Admit a request unless admission is closed. The check and the count
-    /// change under one lock, which is what lets a drain trust the count.
-    fn admit(self: &Arc<Self>) -> Option<InFlight<C>> {
-        let mut admitted = false;
+    /// Admit a request unless admission is closed or `max_in_flight`
+    /// requests are already admitted. The checks and the count change under
+    /// one lock, which is what lets a drain trust the count and keeps
+    /// concurrent admits from overshooting the cap.
+    fn admit(self: &Arc<Self>) -> Result<InFlight<C>, Refusal> {
+        let mut outcome = Err(Refusal::Closing);
         self.state.send_if_modified(|s| {
             if s.closing {
                 return false;
             }
+            if s.in_flight >= self.max_in_flight {
+                outcome = Err(Refusal::Busy(s.in_flight));
+                return false;
+            }
             s.in_flight += 1;
             s.last_activity = Instant::now();
-            admitted = true;
+            outcome = Ok(());
             true
         });
-        admitted.then(|| InFlight(self.clone()))
+        outcome.map(|()| InFlight(self.clone()))
     }
 
     async fn lease(self: &Arc<Self>) -> Lease<C> {
@@ -727,6 +767,7 @@ impl<C: Converter> ExtractorService<C> {
                 config,
                 free: Mutex::new((0..workers.len()).collect()),
                 permits: Arc::new(Semaphore::new(workers.len())),
+                max_in_flight: workers.len().saturating_mul(REQUESTS_PER_WORKER),
                 workers,
                 worker_count,
                 state,
@@ -819,6 +860,12 @@ impl<C: Converter> ExtractorService<C> {
         self.inner.state.borrow().in_flight
     }
 
+    /// Most requests admitted at once; one more is refused with
+    /// RESOURCE_EXHAUSTED until one of them finishes.
+    pub fn requests_in_flight_cap(&self) -> usize {
+        self.inner.max_in_flight
+    }
+
     /// The directory each upload's private directory is made in.
     pub fn upload_root(&self) -> &Path {
         &self.inner.upload_root
@@ -832,8 +879,22 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         request: Request<ExtractRequest>,
     ) -> Result<Response<ExtractResponse>, Status> {
         let req = request.into_inner();
-        let Some(in_flight) = self.inner.admit() else {
-            return Err(Status::unavailable("extraction service is closing"));
+        // Refused before the payload is handed to a detached task, so a
+        // refusal holds nothing past this handler.
+        let in_flight = match self.inner.admit() {
+            Ok(in_flight) => in_flight,
+            Err(Refusal::Closing) => {
+                return Err(Status::unavailable("extraction service is closing"));
+            }
+            Err(Refusal::Busy(n)) => {
+                tracing::warn!(
+                    in_flight = n,
+                    "extract request refused: in-flight cap reached"
+                );
+                return Err(Status::resource_exhausted(format!(
+                    "{n} extraction requests in flight; retry with backoff"
+                )));
+            }
         };
         // An upload is routed by the suffix its temp file will carry, so the
         // route and the file on disk cannot disagree.
@@ -872,6 +933,67 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::REQUIRED_MODELS;
+    use crate::converter::{ConvertError, Converted};
+
+    /// A converter `admit` never reaches.
+    struct Unused;
+
+    impl Converter for Unused {
+        fn convert(&self, _: &ConvertRequest) -> Result<Converted, ConvertError> {
+            Err(ConvertError("not used by these tests".into()))
+        }
+        fn unload(&self) {}
+        fn version(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    fn service(workers: usize) -> (ExtractorService<Unused>, tempfile::TempDir) {
+        let models = tempfile::tempdir().unwrap();
+        for m in REQUIRED_MODELS {
+            let p = models.path().join(m);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        let dir = models.path().to_str().unwrap().to_string();
+        let config =
+            Config::from_lookup(|k| (k == "DOCLING_RS_MODELS_DIR").then(|| dir.clone())).unwrap();
+        let workers = (0..workers).map(|_| Unused).collect();
+        (ExtractorService::new(config, workers).unwrap(), models)
+    }
+
+    /// The cap is four requests per worker, counted together whether they
+    /// hold a worker, wait for one, or never need one; the next is refused
+    /// without changing the count, and a finished request frees its slot.
+    #[test]
+    fn admission_is_capped_and_a_finished_request_frees_a_slot() {
+        let (svc, _models) = service(2);
+        let cap = svc.requests_in_flight_cap();
+        assert_eq!(cap, 2 * REQUESTS_PER_WORKER);
+
+        let mut held: Vec<_> = (0..cap)
+            .map(|i| {
+                svc.inner
+                    .admit()
+                    .unwrap_or_else(|r| panic!("admit {i} refused: {r:?}"))
+            })
+            .collect();
+        assert_eq!(svc.in_flight(), cap);
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+        assert_eq!(svc.in_flight(), cap, "a refusal must not count");
+
+        drop(held.pop());
+        assert_eq!(svc.in_flight(), cap - 1);
+        held.push(svc.inner.admit().expect("a finished request frees a slot"));
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+
+        // Closing takes precedence, so a drain reports UNAVAILABLE.
+        svc.stop_admission();
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Closing));
+        drop(held);
+        assert_eq!(svc.in_flight(), 0);
+    }
 
     #[test]
     fn passthrough_read_is_bounded() {

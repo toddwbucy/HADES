@@ -250,6 +250,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `hades-extractor` resolves relative configured paths, then moves to `/` at
   startup: docling.rs tries `.models/` in the current directory before
   `DOCLING_RS_MODELS_DIR`, so a start directory could replace the pinned models.
+- `hades-extractor` admits at most 4 requests per worker at once (12 at the
+  default 3 workers), counting queued, converting and passthrough requests
+  together until each response is built. One more gets `RESOURCE_EXHAUSTED`
+  ("N extraction requests in flight; retry with backoff") before any work is
+  detached. Each admitted request held its decoded message, up to 16 MiB, in a
+  detached task that a client disconnect does not release, so uploads queued
+  behind busy workers were bounded only by the unit's `MemoryMax`. One ingest
+  does not reach the cap at any worker count: a model-bound ingest takes at most 4
+  files at once, and a legacy ingest defaults to 1. The client does not retry, so
+  a refusal fails that one file, and re-running the ingest picks it up.
 - `hades-extractor` refuses a passthrough file (`rst` and code) larger than the
   16 MiB message limit by its size, instead of reading it whole and failing at
   encoding. It logs a warning, without the name, for each archive member it skips

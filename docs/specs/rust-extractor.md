@@ -334,6 +334,10 @@ for the system unit, or from the user unit's environment.
   `spawn_blocking`, under a semaphore of `HADES_EXTRACTOR_WORKERS`.
 - A request is never cancelled midway. Work already admitted runs to the end
   even when the client goes away, matching `_wait_owned`.
+- At most 4 requests per worker are admitted at once, queued and running
+  together, passthrough files included. Each holds its decoded message until
+  it ends. A request over the cap gets `RESOURCE_EXHAUSTED` before any work
+  starts.
 - On SIGTERM or SIGINT:
   1. New requests get `UNAVAILABLE`.
   2. Admitted work drains.

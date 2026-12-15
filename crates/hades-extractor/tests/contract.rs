@@ -1024,6 +1024,72 @@ async fn admission_closes_and_drain_waits() {
     );
 }
 
+/// Requests in flight are capped at four per worker, queued and running
+/// together, and a passthrough file counts though it never takes a worker.
+/// Over the cap the client gets RESOURCE_EXHAUSTED, the count is unchanged,
+/// and admitted work still completes; once it does, requests are admitted
+/// again.
+#[tokio::test]
+async fn requests_over_the_in_flight_cap_are_refused() {
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
+    let cap = h.service.requests_in_flight_cap();
+    assert_eq!(cap, 4);
+    h.shared.set_mode(Mode::Block);
+    let calls: Vec<_> = (0..cap)
+        .map(|i| {
+            let client = h.client.clone();
+            tokio::spawn(async move {
+                client
+                    .extract_bytes(
+                        &format!("q{i}.md"),
+                        b"# hi\n".to_vec(),
+                        ExtractOptions::all(),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    // One converting on the only worker, the rest admitted and waiting for it.
+    until("the cap to fill", || h.service.in_flight() == cap).await;
+    assert_eq!(h.shared.started.load(Ordering::SeqCst), 1);
+
+    let refused = |err| {
+        let s = status(err);
+        assert_eq!(s.code(), Code::ResourceExhausted, "{s:?}");
+        assert_eq!(
+            s.message(),
+            "4 extraction requests in flight; retry with backoff"
+        );
+    };
+    refused(
+        h.client
+            .extract_bytes("over.md", b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    let rst = h.file("guide.rst", b"notes\n");
+    refused(
+        h.client
+            .extract_file(&rst, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(h.service.in_flight(), cap, "a refusal must not count");
+
+    h.shared.gate.release();
+    for call in calls {
+        assert_eq!(call.await.unwrap().unwrap().full_text, MARKDOWN);
+    }
+    until("admitted work to finish", || h.service.in_flight() == 0).await;
+    let r = h
+        .client
+        .extract_file(&rst, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text, "notes\n");
+    assert!(h.upload_dir_is_empty());
+}
+
 /// `stop_admission` and `drain_and_unload` racing requests admitted at the
 /// same moment: every request either is refused or completes before any
 /// unload, and nothing converts after it.
@@ -1034,7 +1100,9 @@ async fn drain_does_not_race_admission() {
         s.shared.no_reload.store(true, Ordering::SeqCst);
         s.shared.delay_ms.store(2, Ordering::SeqCst);
         let mut tasks = Vec::new();
-        for i in 0..12 {
+        // As many as the in-flight cap admits (8 for 2 workers), so the only
+        // refusal is the drain's UNAVAILABLE; the cap has its own test.
+        for i in 0..s.service.requests_in_flight_cap() {
             let service = s.service.clone();
             tasks.push(tokio::spawn(async move {
                 let name = format!("r{i}.md");
