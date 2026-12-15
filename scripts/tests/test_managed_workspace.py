@@ -2,6 +2,7 @@
 
 Everything runs on synthetic files: no ArangoDB, provider, systemd unit or live path.
 """
+import errno
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "install"))
 import managed_workspace as mw  # noqa: E402
@@ -382,14 +384,35 @@ class StateChecks(Scratch):
         self.assertEqual(json.loads(live[1])[0][0], "hades_reading_sessions")
 
     def test_a_filesystem_error_is_a_one_line_refusal(self):
-        """An OSError from add-managed is one line on stderr, with no traceback."""
+        """An OSError from add-managed is one line on stderr, with no traceback or path."""
+        backup = self.root / "b"
+        self.write("b/manifest.json", json.dumps({"database": "DB2", "files": {}}))
+        self.write("registry/records/p.json", json.dumps({"snapshot": "s"}))
+        (self.root / "ledger").mkdir()
+        # Raised where add-managed first reads the ledger, past every Refused check.
+        denied = PermissionError(errno.EACCES, "Permission denied",
+                                 str(self.root / "ledger" / "op.json"))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mw, "inventory", side_effect=denied), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = mw.main(["add-managed", str(backup), "DB2", str(self.root / "ledger"),
+                            str(self.root / "registry")])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(),
+                         "managed_workspace add-managed: Permission denied: op.json\n")
+
+    def test_a_missing_ledger_is_refused_before_the_backup_changes(self):
+        """A ledger path that is not a directory is a refusal, and the backup is untouched."""
         backup = self.root / "b"
         self.write("b/manifest.json", json.dumps({"database": "DB2", "files": {}}))
         self.write("registry/records/p.json", json.dumps({"snapshot": "s"}))
         code, out = self.call("add-managed", backup, "DB2", self.root / "no-ledger",
                               self.root / "registry")
         self.assertEqual(code, 1)
+        self.assertIn("no-ledger is not a directory", out)
         self.assertNotIn("Traceback", out)
+        self.assertEqual(sorted(p.name for p in backup.iterdir()), ["manifest.json"])
 
     def test_verifier_dir(self):
         """verifier-dir accepts the expected recovery directory and refuses another."""
