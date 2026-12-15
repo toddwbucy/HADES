@@ -1,5 +1,6 @@
 //! Opt-in loopback transport measurement. Never connects to production.
 use super::*;
+use rmcp::RoleServer;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,10 +13,8 @@ impl rmcp::ServerHandler for FixtureServer {
         &self,
         _request: CallToolRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            "x".repeat(self.text_bytes),
-        )]))
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        Ok(CallToolResult::success(vec![ContentBlock::text("x".repeat(self.text_bytes))]).into())
     }
 }
 
@@ -38,20 +37,22 @@ async fn measure_mcp_slow_readers() {
         .unwrap_or_else(|_| (1024 * 1024).to_string())
         .parse()
         .unwrap();
-    assert!((1024 * 1024..=MAX_MESSAGE_BYTES - 1024).contains(&text_bytes));
+    assert!((1024 * 1024..=MAX_RESPONSE - 1024).contains(&text_bytes));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let manager = Arc::new(BoundedSessionManager::default());
-    let service = rmcp::transport::StreamableHttpService::new(
-        move || Ok(FixtureServer { text_bytes }),
-        manager.clone(),
-        Default::default(),
-    );
+    let service: StreamableHttpService<FixtureServer, NeverSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(FixtureServer { text_bytes }),
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_allowed_hosts(["127.0.0.1"])
+                .with_max_request_body_bytes(MAX_BODY),
+        );
     let app = axum::Router::new()
         .nest_service("/mcp", service)
-        .layer(axum::middleware::from_fn(
-            super::super::mcp_server::enforce_body_limit,
-        ));
+        .layer(axum::middleware::from_fn(enforce_body_limit));
     let listener = super::super::transport_limits::AdmittedListener(listener);
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -60,32 +61,6 @@ async fn measure_mcp_slow_readers() {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .unwrap();
-    let init = client.post(&url).header("accept", "application/json, text/event-stream").json(&serde_json::json!({
-        "jsonrpc":"2.0", "id":0, "method":"initialize", "params":{
-            "protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":"isolated-memory-fixture", "version":"1"}
-        }
-    })).send().await.unwrap().error_for_status().unwrap();
-    let session = init
-        .headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    init.bytes().await.unwrap();
-    client
-        .post(&url)
-        .header("mcp-session-id", &session)
-        .header("accept", "application/json, text/event-stream")
-        .json(&serde_json::json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
         .unwrap();
     let baseline = rss_kib();
     let stop = Arc::new(AtomicBool::new(false));
@@ -102,9 +77,8 @@ async fn measure_mcp_slow_readers() {
     for id in 1..=64 {
         let client = client.clone();
         let url = url.clone();
-        let session = session.clone();
         calls.spawn(async move {
-            client.post(url).header("mcp-session-id", session).header("accept", "application/json, text/event-stream")
+            client.post(url).header("mcp-protocol-version", "2025-11-25").header("accept", "application/json, text/event-stream")
                 .json(&serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"memory_fixture"}}))
                 .send().await.unwrap().error_for_status().unwrap()
         });
@@ -127,14 +101,6 @@ async fn measure_mcp_slow_readers() {
     }
     stop.store(true, Ordering::Relaxed);
     let peak = sampler.join().unwrap();
-    manager.close_session(&session.into()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !manager.closed.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
     drop(client);
     server.abort();
     let _ = server.await;
@@ -142,6 +108,6 @@ async fn measure_mcp_slow_readers() {
         "TRANSPORT_BENCH {}",
         serde_json::json!({"concurrent_unread_responses":64, "tool_text_bytes":text_bytes,
         "baseline_rss_kib":baseline, "held_rss_kib":held_rss, "sampled_peak_rss_kib":peak, "total_response_bytes":total_bytes,
-        "scope":"loopback MCP HTTP/SSE with production session and connection admission; synthetic tool; client and server share process; excludes database/search handler and inference"})
+        "scope":"loopback stateless MCP HTTP/JSON with production connection admission; synthetic tool; client and server share process; excludes database/search handler and inference"})
     );
 }

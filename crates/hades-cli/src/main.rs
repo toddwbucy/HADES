@@ -261,6 +261,21 @@ enum Commands {
         /// Permit guided-reading proposals while denying direct MCP graph/ingest writes.
         #[arg(long, requires = "mcp_bind")]
         mcp_guided_reading: bool,
+
+        /// Browser `Origin` values the MCP endpoint accepts, e.g.
+        /// `http://app.example:8080`, `https://app.example:*` or `null`
+        /// (repeatable or comma-separated). Default: none, so every request
+        /// carrying an `Origin` header is refused; clients that send none are
+        /// unaffected. Replaces `HADES_MCP_ALLOWED_ORIGINS`, which in turn
+        /// replaces `mcp.allowed_origins` in hades.yaml. The environment
+        /// variable is read by the daemon, not by clap, so precedence stays
+        /// one testable function.
+        #[arg(
+            long = "mcp-allowed-origin",
+            value_delimiter = ',',
+            requires = "mcp_bind"
+        )]
+        mcp_allowed_origins: Vec<String>,
     },
 }
 
@@ -746,6 +761,7 @@ fn run() -> anyhow::Result<()> {
             mcp_db_prefixes,
             mcp_ingest_roots,
             mcp_guided_reading,
+            mcp_allowed_origins,
         } => {
             init_tracing();
             let mcp = match (mcp_bind, mcp_token_file) {
@@ -756,6 +772,7 @@ fn run() -> anyhow::Result<()> {
                     extra_dbs: mcp_dbs,
                     provision_db_prefixes: mcp_db_prefixes,
                     provision_ingest_roots: mcp_ingest_roots,
+                    allowed_origins: mcp_allowed_origins,
                 }),
                 (Some(_), None) => anyhow::bail!(
                     "--mcp-bind requires --mcp-token-file (or HADES_MCP_TOKEN_FILE): \

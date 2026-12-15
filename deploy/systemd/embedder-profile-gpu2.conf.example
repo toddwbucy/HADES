@@ -1,45 +1,44 @@
 # Load profile: GPU 2, RTX 2000 Ada, 16 GiB. The constrained card.
 #
-# Sequence ceiling 11,900 tokens, bisected on this card 2026-09-13 with REAL
-# documents through the running service, which is a different number from the
-# 15,000 a synthetic probe produced on 2026-09-12:
+# Sequence ceiling 32,768 tokens, Jina v4's documented maximum, measured on this
+# card on 2026-12-14 after the embedder stopped holding tensors it discards
+# (#208: the vocabulary logits and all 37 layer outputs). Measured with no
+# allocator cap, one fresh process per candidate:
 #
-#     13,382  OOM   <- also OOMs as the first request to a fresh process
-#     12,417  OOM
-#     12,215  OOM
-#     12,196  OOM   <- wants 3.45 GiB, has 3.02 GiB
-#     11,926  OK    <- three consecutive runs on a warm process, ~5s each
+#     32,760 tokens   plain and late chunking OK, 109 late vectors,
+#                     allocated peak 12,946 MiB, card peak 15,596 of 16,380 MiB
+#     page images, then a 32k text in the same process: card peak 15,828 MiB
+#     11,892 and 12,192 with the old code: both OOM allocating the logits
 #
-# So the edge is between 11,926 and 12,196, and the ceiling is set just under
-# the largest real document that passed repeatedly. 15,000 was never reachable
-# for a real document on this card: the earlier bisect measured something the
-# service does not do, and a 13,905-token CUDA file failed under it on the first
-# try.
+# Before #208 the ceiling was 11,900, bisected 2026-09-13 with real documents
+# (11,926 passed, 12,196 was the first OOM). The evidence for both is in
+# docs/evidence/thinkpad-ceiling-bisect-nohead-2026-12-13.json.
 #
-# The model is not 9,216 MiB resident as the code constant claims. PyTorch holds
-# 12.03 GiB immediately after load on this card, leaving roughly 3 GiB for
-# activations, which is what puts the edge at 12k rather than 15k.
+# BATCH_SIZE is 1, as on the A6000 profiles at the same ceiling. Batch size is a
+# count, and the real constraint is total tokens in a pass: late chunking packs
+# windows up to the ceiling, so four 32k windows would need four times the
+# activations the measurement above fits in. Raise it only with a measurement.
 #
-# BATCH_SIZE is a count, and the real constraint is total tokens in a pass, so
-# four inputs of 3,000 tokens is the same activation cost as one of 12,000 and
-# sits on the edge. Batch 4 is safe here only because chunks are short. Treat an
-# OOM as the signal to drop it.
-#
-# Anything over the ceiling cannot be embedded whole on this card, and the
-# service now refuses it by name rather than truncating and reporting success.
-# Pre-chunking is separate work and deliberately not handled by this profile.
+# Anything over the ceiling is refused by name (PE_INPUT_TOO_LARGE), never
+# truncated and reported as success.
 #
 # MIN_FREE_VRAM_MIB stays unset: a 24 GiB floor would refuse this card
 # outright, and the computed contention estimate is the right gate here.
 
+# CUDA_VISIBLE_DEVICES is the card's index on the machine that runs the
+# embedder. 2 is the RTX 2000 Ada's index on the multi-GPU host. When the card
+# is passed through to a VM (the dedicated HADES VM), it is the VM's only GPU
+# and its index there is 0: set CUDA_VISIBLE_DEVICES=0 in the VM. Left at 2,
+# the VM sees no GPU and the embedder fails to start. Check with
+# `nvidia-smi -L`. Never point this profile at another card: GPUs 0 and 1 on
+# the host belong to other work.
 CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0
 HADES_EMBEDDER_PROFILE=gpu2
-HADES_EMBEDDER_MAX_TOKENS=11900
+HADES_EMBEDDER_MAX_TOKENS=32768
 
-# Four sequences share the activation headroom the bisect measured with one,
-# so this works because real batches are short. An OOM means dropping it.
-HADES_EMBEDDER_BATCH_SIZE=4
+# One sequence per pass: see BATCH_SIZE above.
+HADES_EMBEDDER_BATCH_SIZE=1
 
 HADES_EMBEDDER_HOST=127.0.0.1
 HADES_EMBEDDER_PORT=8087

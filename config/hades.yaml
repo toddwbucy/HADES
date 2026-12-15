@@ -154,6 +154,18 @@ sync:
 #  rust_analyzer: /usr/local/lib/hades/tools/rust-analyzer
 #  gopls: /usr/local/lib/hades/tools/gopls
 
+# -----------------------------------------------------------------------------
+# LAN MCP endpoint (`hades daemon --mcp-bind`)
+# -----------------------------------------------------------------------------
+# Browser Origin values the endpoint accepts. Default: none, which refuses any
+# request carrying an Origin header; clients that send none (agents, curl) are
+# unaffected. Each entry is scheme://host:port, scheme://host:*, or null; a
+# port-less entry stops startup. `HADES_MCP_ALLOWED_ORIGINS` (comma-separated)
+# and `--mcp-allowed-origin` replace this list, in that order of priority.
+#mcp:
+#  allowed_origins:
+#    - "http://app.example:8080"
+
 # Installation-owned verified providers and the setup ledger (model-bound databases).
 # Paths must be absolute, resolved (no symlink ancestor), private to the service account.
 #registered_providers:

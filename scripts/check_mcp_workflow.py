@@ -17,6 +17,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_TOOL_PAGES = 32
+MODERN = '2026-07-28'
+LEGACY = '2025-11-25'
+META = 'io.modelcontextprotocol/'
 REQUIRED = {'create_database', 'db_schema_init', 'kg_create', 'kg_add_node',
             'kg_add_edge', 'db_get', 'db_count', 'graph_traverse', 'ingest_start',
             'ingest_status', 'db_query'}
@@ -31,8 +34,12 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class McpClient:
-    def __init__(self, url, token, timeout=30):
-        """Accept HTTPS or local HTTP, with a bounded socket wait per request."""
+    def __init__(self, url, token, timeout=30, legacy=False):
+        """Accept HTTPS or local HTTP, with a bounded socket wait per request.
+
+        The endpoint is stateless in both eras: no Mcp-Session-Id is ever stored
+        or sent. Modern (default) carries per-request metadata; legacy handshakes.
+        """
         parsed = urlsplit(url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError('MCP URL must be HTTP(S), with no embedded credentials')
@@ -41,8 +48,8 @@ class McpClient:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('request timeout must be positive and finite')
         self.url, self.token, self.timeout = url, token, timeout
-        self.session, self.sequence = None, 0
-        self.protocol = '2025-03-26'
+        self.sequence, self.legacy = 0, legacy
+        self.protocol = None if legacy else MODERN
         # Local HTTP must not send its credential through an environment proxy.
         handlers = [NoRedirect()]
         if parsed.scheme == 'http':
@@ -52,19 +59,35 @@ class McpClient:
     def request(self, method, params, notification=False):
         """Exchange one JSON-RPC message and decode a bounded JSON or SSE reply."""
         self.sequence += 1
+        if not self.legacy:
+            # Every modern request restates its protocol and capabilities in _meta.
+            params = {**params, '_meta': {META + 'protocolVersion': MODERN,
+                                          META + 'clientCapabilities': {}}}
         payload = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if not notification:
             payload['id'] = self.sequence
         headers = {'Authorization': 'Bearer ' + self.token,
                    'Content-Type': 'application/json',
                    'Accept': 'application/json, text/event-stream'}
-        if self.session:
-            headers['Mcp-Session-Id'] = self.session
+        if not self.legacy:
+            headers['MCP-Protocol-Version'] = MODERN
+            headers['Mcp-Method'] = method
+            if method == 'tools/call':
+                headers['Mcp-Name'] = params['name']
+        elif self.protocol:
             headers['MCP-Protocol-Version'] = self.protocol
         req = Request(self.url, data=json.dumps(payload).encode(), headers=headers, method='POST')
-        with self.opener.open(req, timeout=self.timeout) as response:
-            if response.headers.get('mcp-session-id'):
-                self.session = response.headers['mcp-session-id']
+        try:
+            response = self.opener.open(req, timeout=self.timeout)
+        except HTTPError as error:
+            # urllib's message is only "HTTP Error 400: Bad Request"; the server's
+            # body says which check refused the request, so keep a bounded slice.
+            try:
+                detail = error.read(512).decode('utf-8', 'replace').strip()
+            finally:
+                error.close()
+            raise RuntimeError('MCP HTTP %s %s: %s' % (error.code, error.reason, detail)) from None
+        with response:
             if notification:
                 if response.status != 202:
                     raise RuntimeError('MCP notification was not accepted')
@@ -109,13 +132,21 @@ class McpClient:
         return result['result']
 
     def connect(self):
-        """Initialize the MCP session and collect all advertised tool names."""
-        result = self.request('initialize', {'protocolVersion': self.protocol,
-                              'capabilities': {}, 'clientInfo': {'name': 'hades-mcp-check', 'version': '1'}})
-        self.protocol = result['protocolVersion']
-        if not isinstance(self.protocol, str) or not self.protocol:
-            raise RuntimeError('MCP protocolVersion must be a nonempty string')
-        self.request('notifications/initialized', {}, notification=True)
+        """Open the connection for the selected era and collect all tool names."""
+        if self.legacy:
+            result = self.request('initialize', {'protocolVersion': LEGACY,
+                                  'capabilities': {}, 'clientInfo': {'name': 'hades-mcp-check', 'version': '1'}})
+            version = result['protocolVersion']
+            if not isinstance(version, str) or not version:
+                raise RuntimeError('MCP protocolVersion must be a nonempty string')
+            self.protocol = version
+            self.request('notifications/initialized', {}, notification=True)
+        else:
+            result = self.request('server/discover', {})
+            versions = result.get('supportedVersions')
+            if not isinstance(versions, list) or MODERN not in versions:
+                raise RuntimeError('MCP server does not list protocol ' + MODERN
+                                   + ' in supportedVersions; retry with --legacy')
         tools, cursor, seen_cursors = set(), None, set()
         for _ in range(MAX_TOOL_PAGES):
             page = self.request('tools/list', {'cursor': cursor} if cursor else {})
@@ -271,6 +302,7 @@ def main():
     parser.add_argument('--token-file', required=True, type=Path)
     parser.add_argument('--database', required=True, help='NEW database in the configured provisioning namespace')
     parser.add_argument('--fixture-root', required=True, type=Path, help='existing local directory permitted for server ingestion')
+    parser.add_argument('--legacy', action='store_true', help='speak protocol 2025-11-25 with an initialize handshake, for older servers')
     parser.add_argument('--timeout', type=float, default=120, help='ingestion polling budget in seconds')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
@@ -280,7 +312,7 @@ def main():
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
             raise ValueError('token file contains no tokens')
-        exercise(McpClient(args.url, tokens[0]), args.database, args.fixture_root.resolve(), args.timeout, report)
+        exercise(McpClient(args.url, tokens[0], legacy=args.legacy), args.database, args.fixture_root.resolve(), args.timeout, report)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         report['error'] = str(error)
     encoded = json.dumps(report, indent=2) + '\n'

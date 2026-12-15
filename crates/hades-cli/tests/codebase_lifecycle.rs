@@ -309,7 +309,6 @@ async fn daemon_request(socket: &Path, request: Value) -> Value {
 struct PrivateMcp {
     client: reqwest::Client,
     url: String,
-    session: String,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -320,10 +319,13 @@ impl PrivateMcp {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
-        let mut mcp = Self {
+        // A legacy-era (2025-03-26) client on purpose, so this suite also
+        // covers legacy clients against a real database. The endpoint is
+        // stateless in both eras since the rmcp 3.14 port (s10): it issues
+        // no Mcp-Session-Id and the client sends none.
+        let mcp = Self {
             client,
             url: format!("http://{address}/mcp"),
-            session: String::new(),
             next_id: std::sync::atomic::AtomicU64::new(2),
         };
         let response = mcp
@@ -331,10 +333,10 @@ impl PrivateMcp {
             "params":{"protocolVersion":"2025-03-26","capabilities":{},
                 "clientInfo":{"name":"isolated-ingest-test","version":"1"}}}))
             .await;
-        mcp.session = response.headers()["mcp-session-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
+        assert!(
+            response.headers().get("mcp-session-id").is_none(),
+            "stateless endpoint issued a session id"
+        );
         assert!(Self::message(response, 1).await["result"].is_object());
         let response = mcp
             .post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
@@ -344,16 +346,13 @@ impl PrivateMcp {
     }
 
     async fn post(&self, body: Value) -> reqwest::Response {
-        let mut request = self
+        let request = self
             .client
             .post(&self.url)
             .bearer_auth("private-fixture-token")
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2025-03-26")
             .json(&body);
-        if !self.session.is_empty() {
-            request = request.header("mcp-session-id", &self.session);
-        }
         let response = request.send().await.unwrap();
         assert!(
             response.status().is_success(),
