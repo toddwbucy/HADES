@@ -514,6 +514,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Documentation
 
+- Add `docs/specs/proxy-only-arango.md`, the design for plan step s12b: the
+  arango-unix-proxy routes HADES needs (named graph creation, stream
+  transactions, database creation), a `database.sockets.fallback` setting that
+  stops the fallback to the direct socket and TCP, and the proxy deployment on
+  the deployment VM.
+
 - Refresh the README around the human-agent workspace, guided reading, MCP,
   graphable import, and source retrieval. Separate system installation into its
   own guide and distinguish mapped content from semantic retrieval readiness.
