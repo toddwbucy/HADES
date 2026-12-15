@@ -1011,3 +1011,181 @@ async fn empty_list_refuses_any_present_origin() {
     // No Origin at all is how agents and curl arrive, and stays open.
     assert_eq!(call_with_origin(&router, None).await, StatusCode::OK);
 }
+
+// --- shutdown over a real loopback listener (R7) ---------------------------
+
+/// The endpoint served on a loopback port the OS picks, as the daemon serves it:
+/// the real router over `fake`, axum on the listener token, rmcp on its own.
+/// Only the process-wide connection admission is left out (see [`serve_on`]).
+async fn serve_loopback(
+    fake: Arc<FakeDispatcher>,
+) -> (
+    std::net::SocketAddr,
+    EndpointShutdown,
+    JoinHandle<anyhow::Result<()>>,
+) {
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let shutdown = EndpointShutdown::new(gate.clone());
+    let app = build_router_with(
+        fake,
+        gate,
+        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        ConnectionPolicy::agent_only(),
+        shutdown.rmcp_token(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve_on(listener, app, shutdown.listener_token()));
+    (addr, shutdown, task)
+}
+
+/// A modern `orient` call written as raw HTTP/1.1 on its own connection, read
+/// to EOF. Returns the status code and the body, which is not parsed, because a
+/// cut-short call answers plain text.
+fn spawn_raw_call(addr: std::net::SocketAddr, id: u64) -> JoinHandle<(u16, String)> {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = modern_body(
+            id,
+            "tools/call",
+            json!({"name": "orient", "arguments": {}}),
+            meta("2026-07-28", "t"),
+        )
+        .to_string();
+        let mut head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("{head}\r\n{body}").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("no HTTP head: {raw:?}"));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status line: {head:?}"));
+        (status, body.to_string())
+    })
+}
+
+#[tokio::test]
+async fn call_finishing_inside_the_drain_gets_its_result() {
+    let (fake, release) = FakeDispatcher::holding();
+    let (addr, shutdown, serve) = serve_loopback(fake.clone()).await;
+    let call = spawn_raw_call(addr, 40);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    let stopper = shutdown.clone();
+    let stop = tokio::spawn(async move {
+        stopper
+            .stop(serve, Duration::from_secs(5), Duration::from_secs(5))
+            .await
+    });
+    // Shutdown has begun: no new call is admitted and axum stops accepting.
+    until("shutdown to begin", || {
+        !shutdown.gate().admitting() && shutdown.listener_token().is_cancelled()
+    })
+    .await;
+    // Long enough for anything that answers the waiting call early to do so;
+    // the 200 below can only follow the release, since the fake holds until then.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The dispatch ends inside the drain, so its client gets the result.
+    release.add_permits(1);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call was answered")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let value: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(value["id"], json!(40), "{value}");
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(envelope(&value["result"])["data"]["held"], json!(true));
+    assert_eq!(fake.completed(), 1);
+
+    tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("shutdown finished")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn call_still_running_at_the_drain_bound_is_cut_short() {
+    let (fake, _release) = FakeDispatcher::holding();
+    let (addr, shutdown, serve) = serve_loopback(fake.clone()).await;
+    let call = spawn_raw_call(addr, 41);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    // The dispatch never ends: the drain gives up at its bound, rmcp stops
+    // waiting, and the serve task still stops inside its own bound.
+    let started = std::time::Instant::now();
+    shutdown
+        .stop(serve, Duration::from_millis(200), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call was answered")
+        .unwrap();
+    // rmcp's own answer to a request it stopped waiting on: plain text, not
+    // JSON-RPC, so the client cannot tell whether the call took effect.
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("empty response"), "{body}");
+    assert_eq!(fake.completed(), 0);
+}
+
+#[tokio::test]
+async fn admission_stops_when_shutdown_is_requested() {
+    // The daemon's shutdown signal stands in as a token here: the watcher must
+    // flip admission as soon as it fires, not when the Unix listener has
+    // finished its own shutdown.
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let requested = CancellationToken::new();
+    let watcher = stop_admitting_when(gate.clone(), requested.clone().cancelled_owned());
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        gate.admitting(),
+        "admission stopped before shutdown was requested"
+    );
+
+    requested.cancel();
+    tokio::time::timeout(Duration::from_secs(5), watcher)
+        .await
+        .expect("the watcher ended")
+        .unwrap();
+    let value = call_tool(&router, 42, "orient", json!({})).await;
+    assert_eq!(
+        envelope(&value["result"])["error_code"],
+        json!("MCP_SHUTTING_DOWN")
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+    // The later stop_admitting in the stop sequence is harmless.
+    gate.stop_admitting();
+    assert!(!gate.admitting());
+}

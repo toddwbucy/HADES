@@ -403,9 +403,10 @@ impl Dispatcher for ArangoDispatcher {
 /// stops a disconnect-and-retry loop from piling up work.
 pub(crate) const DISPATCH_PERMITS: usize = 64;
 /// How long shutdown waits for detached dispatches. Shorter than the 60 s
-/// request timeout on purpose: with the 5 s serve wait and the ingest-job
-/// drain after it, the daemon still stops inside systemd's default 90 s stop
-/// timeout, and the unit sets no `TimeoutStopSec` of its own.
+/// request timeout on purpose: with the 1 s answer grace and 5 s serve wait
+/// after it ([`EndpointShutdown::stop`]) and then the ingest-job drain, the
+/// daemon still stops inside systemd's default 90 s stop timeout, and the unit
+/// sets no `TimeoutStopSec` of its own.
 pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(30);
 
 /// The tool name of each running dispatch, keyed by a per-gate counter.
@@ -469,9 +470,10 @@ impl DispatchGate {
         }
     }
 
-    /// Refuse every later call with `MCP_SHUTTING_DOWN`. Shutdown flips this
-    /// before it stops the listener, so no call is admitted that the drain
-    /// would then have to wait for.
+    /// Refuse every later call with `MCP_SHUTTING_DOWN`. Flipped as soon as
+    /// shutdown is requested ([`stop_admitting_when`]) and again, harmlessly,
+    /// before the listener stops, so no call is admitted that the drain would
+    /// then have to wait for. Idempotent: there is no way back to admitting.
     pub fn stop_admitting(&self) {
         self.admitting.store(false, Ordering::SeqCst);
     }
@@ -512,6 +514,133 @@ impl DispatchGate {
         );
         tools.len()
     }
+}
+
+/// Stop `gate` admitting as soon as `requested` resolves.
+///
+/// The daemon stops the MCP endpoint only after its Unix listener has shut
+/// down, which includes an unbounded wait for reading chats. A call admitted
+/// in that window would start a dispatch the drain then has to wait for, so
+/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
+/// flips it again later, which is harmless.
+pub fn stop_admitting_when(
+    gate: DispatchGate,
+    requested: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        requested.await;
+        gate.stop_admitting();
+    })
+}
+
+/// How long shutdown waits for the serve task once the rmcp token is
+/// cancelled. Every request still open has then just been answered, so this
+/// covers only writing those answers out.
+pub(crate) const SERVE_STOP_BOUND: Duration = Duration::from_secs(5);
+
+/// Everything stopping the endpoint needs: the gate and two tokens, which must
+/// stay separate (ruling R7).
+///
+/// axum and rmcp each watch a token, and cancelling them together cut every
+/// waiting call short: rmcp answers a request whose handler has not replied
+/// with a bodiless plain-text 500 ("empty response") the moment its token is
+/// cancelled, while the detached dispatch it was waiting on may still commit
+/// during the drain. A client that sent a write would then see a failure over a
+/// write that landed. So rmcp gets its own token, not a child of the
+/// listener's, and it is cancelled only after the drain.
+#[derive(Clone)]
+pub struct EndpointShutdown {
+    gate: DispatchGate,
+    /// Ends axum's accept loop. Requests already on an HTTP/1 connection run
+    /// on; the connection closes after its current response.
+    listener: CancellationToken,
+    /// Ends rmcp's wait on every request still open. Cancelled last.
+    rmcp: CancellationToken,
+}
+
+impl EndpointShutdown {
+    pub fn new(gate: DispatchGate) -> Self {
+        Self {
+            gate,
+            listener: CancellationToken::new(),
+            rmcp: CancellationToken::new(),
+        }
+    }
+
+    pub fn gate(&self) -> &DispatchGate {
+        &self.gate
+    }
+
+    /// The token handed to [`serve_app`].
+    pub fn listener_token(&self) -> CancellationToken {
+        self.listener.clone()
+    }
+
+    /// The token handed to rmcp through [`build_app`]. Deliberately not a child
+    /// of [`Self::listener_token`]; see the type's comment.
+    pub fn rmcp_token(&self) -> CancellationToken {
+        self.rmcp.clone()
+    }
+
+    /// Stop the endpoint whose serve task is `serve` (ruling R7):
+    ///
+    /// 1. Stop admitting, so a call that arrives now gets `MCP_SHUTTING_DOWN`
+    ///    rather than a dispatch the drain would wait for. Usually already done
+    ///    when shutdown was first requested ([`stop_admitting_when`]).
+    /// 2. Cancel the listener token: axum accepts nothing new, and requests
+    ///    already in flight keep their connections.
+    /// 3. Drain dispatches for up to `drain_bound`.
+    /// 4. Wait up to [`ANSWER_GRACE`] for the serve task with rmcp still
+    ///    waiting, so every call whose dispatch ended is answered with its
+    ///    result. The drain returns the moment the last dispatch task ends,
+    ///    before `run` has handed that result to rmcp, and rmcp's wait is an
+    ///    unbiased `select!` against its token: cancelling straight after the
+    ///    drain still turned a finished call into a 500.
+    /// 5. Cancel the rmcp token. A call whose dispatch is still running gets
+    ///    rmcp's plain-text 500, and the dispatch is dropped when the runtime
+    ///    exits, which the drain's `warn` names.
+    /// 6. Wait up to `serve_bound` for the serve task.
+    ///
+    /// With the daemon's bounds that is at most 30 s + 1 s + 5 s.
+    pub async fn stop(
+        &self,
+        mut serve: tokio::task::JoinHandle<Result<()>>,
+        drain_bound: Duration,
+        serve_bound: Duration,
+    ) -> Result<()> {
+        self.gate.stop_admitting();
+        self.listener.cancel();
+        // Drain even when serving failed: the dispatches it admitted still run.
+        self.gate.drain(drain_bound).await;
+        // The serve task ends once every connection has had its answer, which
+        // with nothing left running is at once.
+        if let Ok(joined) = tokio::time::timeout(ANSWER_GRACE, &mut serve).await {
+            self.rmcp.cancel();
+            return serve_outcome(joined);
+        }
+        self.rmcp.cancel();
+        match tokio::time::timeout(serve_bound, serve).await {
+            Ok(joined) => serve_outcome(joined),
+            Err(_) => {
+                tracing::warn!(
+                    bound_secs = serve_bound.as_secs_f64(),
+                    "mcp endpoint did not stop within its bound"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+/// How long shutdown keeps rmcp waiting after the drain, for the answers of
+/// calls whose dispatches ended to be written out. See [`EndpointShutdown::stop`].
+pub(crate) const ANSWER_GRACE: Duration = Duration::from_secs(1);
+
+fn serve_outcome(joined: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    joined.unwrap_or_else(|join_err| {
+        tracing::warn!(error = %join_err, "mcp task join error");
+        Ok(())
+    })
 }
 
 /// A refusal the gate issues before dispatch, in the tool-error style every
@@ -1699,6 +1828,27 @@ fn validate_origin_entry(entry: &str) -> std::result::Result<String, &'static st
         {
             return Err("a host label is empty or starts or ends with '-'");
         }
+    } else {
+        // http::Uri takes any URI characters between the brackets, so `[zz]`
+        // reached rmcp and could never match an Origin. A zone id is accepted
+        // because http::Uri parses one, in RFC 6874's `%25` form only;
+        // browsers never send one, so it only serves a non-browser client.
+        let inner = &host[1..host.len() - 1];
+        let (address, zone) = match inner.split_once("%25") {
+            Some((address, zone)) => (address, Some(zone)),
+            None => (inner, None),
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the host in brackets is not an IPv6 address");
+        }
+        if zone.is_some_and(|zone| {
+            zone.is_empty()
+                || !zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+        }) {
+            return Err("the IPv6 zone id after %25 is empty or not plain characters");
+        }
     }
     // `u16::from_str` would accept `+80`, which http::Uri refuses.
     if port != "*"
@@ -1728,7 +1878,7 @@ fn build_router(
     allowed_origins: Vec<String>,
     extra_dbs: &[String],
     policy: ConnectionPolicy,
-    shutdown: CancellationToken,
+    rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
     let pools = Arc::new(PoolCache::new(
         config,
@@ -1742,7 +1892,7 @@ fn build_router(
         allowed_hosts,
         allowed_origins,
         policy,
-        shutdown,
+        rmcp_shutdown,
     ))
 }
 
@@ -1756,13 +1906,19 @@ fn build_router_with(
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     policy: ConnectionPolicy,
-    shutdown: CancellationToken,
+    rmcp_shutdown: CancellationToken,
 ) -> Router {
     // Layers run outermost last: version, then bearer, then body collection.
     let mcp_router = Router::new()
         .nest_service(
             "/mcp",
-            mcp_service(dispatcher, gate, allowed_hosts, allowed_origins, shutdown),
+            mcp_service(
+                dispatcher,
+                gate,
+                allowed_hosts,
+                allowed_origins,
+                rmcp_shutdown,
+            ),
         )
         .layer(middleware::from_fn(enforce_body_limit))
         .layer(middleware::from_fn_with_state(
@@ -1787,7 +1943,7 @@ fn mcp_service(
     gate: DispatchGate,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
-    shutdown: CancellationToken,
+    rmcp_shutdown: CancellationToken,
 ) -> StreamableHttpService<HadesMcpServer, NeverSessionManager> {
     StreamableHttpService::new(
         move || Ok(HadesMcpServer::new(dispatcher.clone(), gate.clone())),
@@ -1806,10 +1962,12 @@ fn mcp_service(
             .with_allowed_origins(allowed_origins)
             .enforce_origin_validation()
             .with_max_request_body_bytes(MAX_BODY)
-            // A child of the MCP shutdown token, so rmcp stops waiting on
-            // in-flight requests when the endpoint stops. Dispatches are
+            // rmcp's own token, cancelled only after the dispatch drain
+            // (ruling R7, `EndpointShutdown`): cancelling it answers every
+            // waiting call with a bodiless 500, so it must not fire while a
+            // dispatch that could still finish is running. Dispatches are
             // detached and drained by the gate, so this ends only the waits.
-            .with_cancellation_token(shutdown.child_token()),
+            .with_cancellation_token(rmcp_shutdown),
     )
 }
 
@@ -1826,7 +1984,7 @@ pub fn build_app(
     extra_dbs: &[String],
     policy: ConnectionPolicy,
     gate: DispatchGate,
-    shutdown: CancellationToken,
+    rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
     // Host allowlist: localhost forms for on-box clients, plus the bind
     // address itself for LAN clients (a port-less entry matches any port).
@@ -1844,19 +2002,37 @@ pub fn build_app(
         allowed_origins,
         extra_dbs,
         policy,
-        shutdown,
+        rmcp_shutdown,
     )
 }
 
-/// Serve a pre-built application until the cancellation token fires.
+/// Serve a pre-built application until `shutdown` fires, then finish the
+/// requests already in flight. Pass [`EndpointShutdown::listener_token`], never
+/// the rmcp token (ruling R7).
 pub async fn serve_app(
     listener: tokio::net::TcpListener,
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    serve_on(
+        super::transport_limits::AdmittedListener(listener),
+        app,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
+/// they do not take slots from the process-wide connection cap, which another
+/// test fills on purpose.
+async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Display + std::fmt::Debug,
+{
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
-    axum::serve(super::transport_limits::AdmittedListener(listener), app)
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
         .context("mcp server error")?;
@@ -2195,6 +2371,47 @@ mod tests {
             "http://a-.example:80",
             "http://a.example.:80",
             "http://.a.example:80",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn bracketed_ipv6_hosts_must_be_ipv6_literals() {
+        // http::Uri accepts any URI characters inside brackets, so `[zz]` parsed
+        // in rmcp yet could never match an Origin a client sends.
+        for good in [
+            "http://[::1]:8080",
+            "https://[2001:db8::1]:*",
+            // RFC 6874 zone id, which http::Uri (and so rmcp) also parses.
+            "http://[fe80::1%25eth0]:8080",
+        ] {
+            assert_eq!(
+                validate_allowed_origins(&[good.to_string()]).unwrap(),
+                vec![good.to_string()],
+                "{good:?} must be accepted unchanged"
+            );
+            // rmcp parses entries with http::Uri; an entry it cannot parse is
+            // one HADES must not accept either.
+            let base = good.strip_suffix(":*").unwrap_or(good);
+            assert!(axum::http::Uri::try_from(base).is_ok(), "{good:?}");
+        }
+        assert_eq!(
+            validate_allowed_origins(&["http://[2001:DB8::1]:80".to_string()]).unwrap(),
+            vec!["http://[2001:db8::1]:80".to_string()]
+        );
+        for bad in [
+            "http://[zz]:80",
+            "http://[]",
+            "http://[]:80",
+            "http://[1.2.3.4]:80",
+            "http://[::1::2]:80",
+            "http://[fe80::1%eth0]:80",
+            "http://[fe80::1%25]:80",
+            "http://[fe80::1%25e/th]:80",
         ] {
             assert!(
                 validate_allowed_origins(&[bad.to_string()]).is_err(),

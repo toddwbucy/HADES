@@ -190,6 +190,9 @@ body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
 | Header and body disagree, or a required header is missing | 400, JSON-RPC -32020 |
 | `GET` or `DELETE` | 405, `Allow: POST` |
 | Serialized result over 2 MiB | JSON-RPC internal error `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB`, original request id |
+| Call arriving after shutdown was requested | 200, tool result with `isError` and `MCP_SHUTTING_DOWN`; once the listener stops, the connection is refused |
+| Call whose dispatch ends within the 30 s shutdown drain | 200 with its result, as usual |
+| Call whose dispatch is still running at the drain bound | 500, plain text "empty response" from rmcp, no JSON-RPC body; the call may or may not have taken effect |
 
 The token check runs before rmcp, so a request with no token and a foreign
 Origin gets 401, not 403.
@@ -214,8 +217,15 @@ mcp:
 
 Each entry is `scheme://host:port`, `scheme://host:*` (any port) or the literal
 `null` (a sandboxed page; almost never wanted). Scheme and host are lowercased
-before use. A port-less or unparseable entry stops startup. The effective list is
+before use. A bracketed host must be an IPv6 literal such as `http://[::1]:8080`;
+an RFC 6874 zone id (`http://[fe80::1%25eth0]:8080`) is accepted, but browsers
+never send one, so it only matters for a non-browser client that sets `Origin`
+itself. A port-less or unparseable entry stops startup. The effective list is
 logged once at startup.
+
+An empty flag or an empty `HADES_MCP_ALLOWED_ORIGINS` counts as unset, not as an
+empty list, so neither can narrow a non-empty `mcp.allowed_origins` to nothing.
+To empty a list set in `hades.yaml`, remove the entries from the file and restart.
 
 When a client gets a 403 it should not, the daemon log has an rmcp `warn` line
 naming the refused Origin. Add that value to the highest-priority source
@@ -232,13 +242,28 @@ process-wide. A call over that limit is not dispatched and gets a tool result wi
 `isError` true and `error_code` `MCP_BUSY` ("64 calls in flight; retry with
 backoff"). This is reachable mainly when clients abandon calls and retry in a loop.
 
-On shutdown the daemon first refuses new calls (`isError` with
-`MCP_SHUTTING_DOWN`), stops the listener and waits up to 5 s, then waits up to
-30 s for running dispatches. If any remain it logs one `warn` with their count and
-tool names, which is the cue to check what they were writing. The ingest-job
-shutdown wait that follows has no bound of its own, so a long ingest can pass
-systemd's default 90 s stop timeout (the unit sets no `TimeoutStopSec`) and be
-killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that long.
+On shutdown, in order:
+
+1. As soon as shutdown is requested (SIGINT or SIGTERM), new calls are refused
+   with a tool result carrying `isError` and `MCP_SHUTTING_DOWN`. This starts before
+   the Unix socket listener has finished stopping, which can take a while.
+2. The MCP listener stops accepting connections. Requests already in flight keep
+   their connections; idle connections are closed.
+3. The daemon waits up to 30 s for running dispatches. A call whose dispatch ends
+   in this window gets its result as usual, HTTP 200.
+4. It waits up to 1 s more for those answers to be written out.
+5. A call whose dispatch is still running is cut short: the client gets HTTP 500
+   with the plain-text body "empty response" and no JSON-RPC envelope, and the
+   daemon logs one `warn` with the count and tool names of those dispatches. The
+   dispatch is dropped when the process exits, so the call may or may not have
+   taken effect. That `warn` is the cue to check what it was writing; a client
+   should check the same way before resending a write.
+6. The daemon waits up to 5 s for the endpoint to close.
+
+The ingest-job shutdown wait that follows has no bound of its own, so a long ingest
+can pass systemd's default 90 s stop timeout (the unit sets no `TimeoutStopSec`)
+and be killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that
+long.
 
 ### Changes for existing clients (the rmcp 3 port)
 
@@ -254,7 +279,8 @@ killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that long
 - Responses to plain tool calls are `application/json`, not a one-event SSE stream.
 - A request whose `Origin` is not on the allowlist gets 403.
 - Anything but HTTP/1.0 and 1.1 gets 505.
-- The request body cap is 16 MiB (rmcp 2.x allowed 4 MiB).
+- The 16 MiB request body cap is unchanged. rmcp 3 brings its own 4 MiB default,
+  which HADES raises to match.
 - The 25 tools keep their names, descriptions and input schemas.
 
 The deployed workflow checker speaks `2026-07-28` by default; pass `--legacy` for a

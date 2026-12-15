@@ -1,7 +1,9 @@
 # Design: the MCP endpoint on rmcp 3.x, stateless, with Origin validation (plan step s10)
 
-Status: design for review. Nothing here is built yet. The operator's approval of
-the pull request that lands this file is the gate for the implementation PR.
+Status: approved and built on branch `docs/mcp-rmcp3-design` (PR 265). Where the
+built code differs from the first draft, this file records what was built and
+why: section 2 items 4 to 6 (dispatch detachment, HTTP/1-only, and the shutdown
+order of ruling R7) and the section 3 status table.
 
 Plan position: goal g4, "MCP endpoint on the 2026-07-28 spec (rmcp 3.x)". Step s10
 ports the endpoint. Step s11 adds OAuth authorization and runs `ingest_start` as an
@@ -160,7 +162,7 @@ merged.
 | `crates/hades-cli/src/commands/mcp_sessions.rs` | Delete. Its response-size bound moves into `mcp_server.rs`. Remove `mod mcp_sessions` from `commands/mod.rs`. |
 | `crates/hades-cli/src/commands/mcp_memory_benchmark.rs` | Keep the opt-in, ignored benchmark, retargeted at stateless JSON responses. It is included from `mcp_server.rs` instead of `mcp_sessions.rs`. |
 | `crates/hades-cli/src/commands/transport_limits.rs` | Behavior unchanged. Rewrite the `MCP_CONNECTION_LIFETIME` comment, which explains the lifetime in terms of sessions. |
-| `crates/hades-cli/src/commands/daemon.rs` | Pass the resolved Origin allowlist and the MCP shutdown token into `build_app`. Drain in-flight dispatches on shutdown, as described below. |
+| `crates/hades-cli/src/commands/daemon.rs` | Pass the resolved Origin allowlist and rmcp's own shutdown token into `build_app`, and the listener token into `serve_app`. Stop admitting when shutdown is requested, then stop and drain as described below. |
 | `crates/hades-cli/src/main.rs` | New `--mcp-allowed-origin` flag. See section 3. |
 | `crates/hades-core/src/config/types.rs` | New optional `mcp` section holding `allowed_origins`, with `#[serde(default)]` so existing YAML still loads. |
 | `config/hades.yaml` | Commented example of the `mcp` section. |
@@ -181,8 +183,11 @@ Inside `mcp_server.rs`:
        .with_allowed_origins(allowed_origins)
        .enforce_origin_validation()
        .with_max_request_body_bytes(MAX_BODY)
-       .with_cancellation_token(shutdown.child_token())
+       .with_cancellation_token(rmcp_shutdown)
    ```
+
+   `rmcp_shutdown` is rmcp's own token, not a child of the token axum's
+   listener watches (ruling R7, item 6 below).
 
    `json_response` makes a plain tool call return `application/json`. rmcp falls
    back to SSE on its own if a handler emits a notification first. rmcp 3.x
@@ -243,29 +248,49 @@ Inside `mcp_server.rs`:
    endpoint has 64 calls in flight and to retry with backoff. The dispatcher is
    never called.
 
-6. **Shutdown drains in-flight dispatches.** **The planner's call.** Today
-   `daemon.rs` cancels the MCP token and waits 5 seconds for the serve task. Detached
-   dispatch tasks would outlive that wait. So the spawned tasks are tracked in a
-   `tokio_util::task::TaskTracker`, and shutdown runs in this order:
+6. **Shutdown drains in-flight dispatches.** **The planner's call; order fixed by
+   ruling R7.** Before this step `daemon.rs` cancelled the MCP token and waited 5
+   seconds for the serve task. Detached dispatch tasks would outlive that wait. So
+   the spawned tasks are tracked in a `tokio_util::task::TaskTracker`.
+
+   The first build handed rmcp a child of the listener's token, so one cancel
+   stopped both. That cut every waiting call short: rmcp answers a request whose
+   handler has not replied with a bodiless plain-text 500 ("empty response") the
+   moment its token fires, while the detached dispatch could still commit during
+   the drain. A client then saw a failure over a write that landed. rmcp now gets
+   its own token, and `EndpointShutdown::stop` runs in this order:
 
    1. Stop admitting. A shared flag flips, and any call that arrives after it gets a
-      tool result with `isError` true and the code `MCP_SHUTTING_DOWN`. Then the
-      MCP token is cancelled, so axum stops accepting connections, and the
-      existing 5-second wait for the serve task runs.
-   2. Close the tracker and wait for it, bounded by **30 seconds**. Each dispatch
-      holds its permit until it ends, so the wait ends when the last one does.
-   3. If 30 seconds pass, log one `warn` with the number of dispatches still running
-      and the tool name of each, then return. The tokio runtime drops those tasks
-      when the daemon exits. A dispatch dropped that way is cut short exactly as one
-      that reaches its own timeout, and the log is how an operator knows to check
-      what it was writing.
+      tool result with `isError` true and the code `MCP_SHUTTING_DOWN`. The daemon
+      flips it as soon as shutdown is requested, not when the Unix listener has
+      finished stopping, because that waits on reading chats without a bound. The
+      flag is flipped again here, which is harmless.
+   2. Cancel the listener token. axum stops accepting connections and closes idle
+      ones; a request already in flight on an HTTP/1 connection runs on and its
+      connection closes after the response.
+   3. Close the tracker and wait for it, bounded by **30 seconds**. Each dispatch
+      holds its permit until it ends, so the wait ends when the last one does. A
+      call whose dispatch ends in this window is answered with its result as
+      usual. If 30 seconds pass, log one `warn` with the number of dispatches
+      still running and the tool name of each.
+   4. Wait up to **1 second** for the serve task with rmcp still waiting. The drain
+      returns the moment the last dispatch task ends, before the tool has handed
+      its result to rmcp, and rmcp's wait is an unbiased `select!` against its
+      token; cancelling straight after the drain still turned a finished call
+      into a 500 every time in testing. With every dispatch finished the serve
+      task ends here at once.
+   5. Cancel rmcp's token. A call whose dispatch is still running gets rmcp's
+      plain-text 500. The tokio runtime drops that dispatch when the daemon exits,
+      cut short exactly as one that reaches its own timeout, and the `warn` is how
+      an operator knows to check what it was writing.
+   6. Wait up to **5 seconds** for the serve task.
 
    The bound is shorter than the 60-second request timeout on purpose. With the
-   5-second serve wait and the ingest-job drain that already follows, the daemon
-   still stops inside systemd's default 90-second stop timeout. The daemon unit
-   sets no `TimeoutStopSec` of its own. One
-   pre-existing gap remains: the ingest-job shutdown wait has no bound of its own, so
-   after the MCP drain (5 s plus up to 30 s) a long ingest can still run past that
+   1-second grace, the 5-second serve wait and the ingest-job drain that already
+   follows, the daemon still stops inside systemd's default 90-second stop timeout.
+   The daemon unit sets no `TimeoutStopSec` of its own. One pre-existing gap
+   remains: the ingest-job shutdown wait has no bound of its own, so after the MCP
+   stop (at most 30 + 1 + 5 seconds) a long ingest can still run past that
    90-second timeout and be killed by SIGKILL. This design does not change that.
 
 7. **Response bound.** `run` measures the serialized result against the same
@@ -450,8 +475,10 @@ and restarts.
 Each entry is an RFC 6454 origin: a scheme, a host and an explicit port, or `:*`
 for any port. The literal `null` matches a sandboxed page's `Origin: null` and
 should almost never be listed. HADES validates every entry at startup and refuses
-to start on a bad one. rmcp silently skips entries it cannot parse, and treats a
-port-less entry as "any port" with only a deprecation warning. A typo would
+to start on a bad one. A bracketed host must be an IPv6 literal, optionally with an
+RFC 6874 `%25` zone id, which `http::Uri` also parses. rmcp silently skips entries
+it cannot parse, and treats a port-less entry as "any port" with only a
+deprecation warning. A typo would
 otherwise quietly narrow or widen the list. This check sits beside the existing
 bind, token and prefix checks in `daemon.rs`.
 
@@ -460,15 +487,21 @@ bind, token and prefix checks in `daemon.rs`.
 | Condition | Status | Source |
 |---|---|---|
 | No or wrong bearer token | 401 with `WWW-Authenticate: Bearer` | HADES middleware, unchanged |
+| HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read | HADES middleware (ruling R6) |
 | `Host` not on the host list | 403 | rmcp, unchanged |
 | `Origin` present but not on the list, malformed, or not UTF-8 | 403, plain-text body | rmcp |
 | `Origin` absent | passes this check | rmcp |
 | Body over 16 MiB | 413 | HADES middleware and rmcp |
+| 64 request bodies already in flight | 503, plain text "MCP request capacity is full" | HADES middleware |
+| Body could not be read | 400, plain text "failed to read MCP request body", no JSON-RPC code | HADES middleware |
 | Body not received within 15 s | 408 | HADES middleware |
 | Missing `Accept` types | 406. Wrong `Content-Type`: 415 | rmcp |
 | Unsupported protocol version | 400, JSON-RPC -32022 | rmcp |
 | Header and body disagree, or a required header is missing | 400, JSON-RPC -32020 | rmcp |
 | GET or DELETE | 405 with `Allow: POST` | rmcp |
+| Call arriving after shutdown was requested | 200, tool result with `isError` and `MCP_SHUTTING_DOWN`; once the listener stops, new connections are refused | HADES |
+| Call whose dispatch ends within the 30 s shutdown drain | 200 with its result | HADES and rmcp (ruling R7) |
+| Call whose dispatch is still running at the drain bound | 500, plain text "empty response", no JSON-RPC body; the write may or may not have landed | rmcp |
 
 The bearer check runs before rmcp, so a request with neither a token nor a valid
 Origin gets 401, not 403. That order does not weaken anything. A browser page
@@ -557,9 +590,13 @@ Each case states what it proves:
   is not a JSON-RPC error, and the fake records no third call. Releasing one
   dispatch lets the next call through.
 - **Shutdown.** After the admission flag flips, a call gets `isError` with
-  `MCP_SHUTTING_DOWN` and the fake records nothing. A drain over a dispatch that
-  ends in time returns at once. A drain over one that never ends returns at the
-  bound, which the test shortens, and logs the warning with the tool name.
+  `MCP_SHUTTING_DOWN` and the fake records nothing; the flag flips when the
+  shutdown signal fires. A drain over a dispatch that ends in time returns at once.
+  A drain over one that never ends returns at the bound, which the test shortens,
+  and logs the warning with the tool name. Over a real loopback listener, a call
+  whose held dispatch is released inside the drain gets HTTP 200 with its result,
+  and one still held at a shortened bound gets rmcp's plain-text 500 while the
+  shutdown still finishes inside its bounds (ruling R7).
 
 The tests already in `mcp_server.rs` stay: bearer 401, Host 403, body 413 and 408,
 `/healthz`, token-file parsing, the bind policy and the database allowlist. The

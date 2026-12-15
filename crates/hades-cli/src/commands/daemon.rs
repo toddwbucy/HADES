@@ -61,7 +61,10 @@ const ALLOWED_ORIGINS_ENV: &str = "HADES_MCP_ALLOWED_ORIGINS";
 
 /// Pick the Origin allowlist: flag, else environment, else `hades.yaml`. The
 /// first non-empty source replaces the rest rather than merging with them, so
-/// an operator can always narrow a list a file widened. The winner is
+/// an operator can narrow a list a file widened to any non-empty list. An empty
+/// flag or environment value counts as unset, so it cannot narrow a file's list
+/// to nothing; emptying it means editing the file, as `docs/mcp-deployment.md`
+/// says. There is deliberately no sentinel for "empty". The winner is
 /// validated. Pure over its inputs so precedence is testable without touching
 /// process env; the caller passes the env value in.
 pub fn resolve_allowed_origins(
@@ -133,7 +136,6 @@ async fn run_inner(
     // Fail-closed MCP startup: bind policy and tokens are validated
     // before either listener opens, so a misconfigured network endpoint
     // stops the daemon rather than silently serving without it.
-    let mcp_shutdown = tokio_util::sync::CancellationToken::new();
     let mcp_task = match mcp {
         Some(opts) => {
             let addr: std::net::SocketAddr = opts
@@ -214,6 +216,7 @@ async fn run_inner(
             // One gate for the process: every request's server shares its
             // permits, and shutdown drains the dispatches it tracks.
             let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
+            let shutdown = mcp_server::EndpointShutdown::new(gate.clone());
             let app = mcp_server::build_app(
                 &addr,
                 (*config).clone(),
@@ -221,17 +224,25 @@ async fn run_inner(
                 allowed_origins,
                 &opts.extra_dbs,
                 policy,
-                gate.clone(),
-                mcp_shutdown.clone(),
+                gate,
+                shutdown.rmcp_token(),
             )?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
-            let token = mcp_shutdown.clone();
-            Some((
-                tokio::spawn(mcp_server::serve_app(listener, app, token)),
-                gate,
-            ))
+            let task = tokio::spawn(mcp_server::serve_app(
+                listener,
+                app,
+                shutdown.listener_token(),
+            ));
+            // Refuse new calls from the moment shutdown is requested, not from
+            // when `serve_unix` returns: that waits on reading chats without a
+            // bound, and a call admitted meanwhile would lengthen the drain.
+            let admission = mcp_server::stop_admitting_when(
+                shutdown.gate().clone(),
+                hades_core::ingest_jobs::shutdown_requested(),
+            );
+            Some((task, shutdown, admission))
         }
         None => None,
     };
@@ -241,22 +252,20 @@ async fn run_inner(
     // skipped it would drop a detached MCP dispatch at exit with no warning.
     let unix_result = serve_unix(socket, &pool, &config).await;
 
-    // Gracefully stop the MCP endpoint, if running. Refuse new calls first so
-    // nothing is admitted that the drain would then wait for, stop the
-    // listener, then wait for detached dispatches: a client that hung up
-    // left its dispatch running, and cutting it off here would leave a write
-    // half done.
+    // Gracefully stop the MCP endpoint, if running, in the order ruling R7
+    // fixes (`EndpointShutdown::stop`): refuse new calls, stop the listener,
+    // drain detached dispatches for up to 30 s so a call that finishes in that
+    // time still gets its result, then stop rmcp and wait up to 5 s for the
+    // serve task. A client that hung up left its dispatch running, and
+    // cutting it off before the drain would leave a write half done.
     let mut serve_result = Ok(());
-    if let Some((task, gate)) = mcp_task {
-        gate.stop_admitting();
-        mcp_shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(5), task).await {
-            Ok(Ok(result)) => serve_result = result,
-            Ok(Err(join_err)) => tracing::warn!(error = %join_err, "mcp task join error"),
-            Err(_) => tracing::warn!("mcp endpoint did not stop within 5s"),
-        }
-        // Drain even when serving failed: the dispatches it admitted still run.
-        gate.drain(mcp_server::DRAIN_BOUND).await;
+    if let Some((task, shutdown, admission)) = mcp_task {
+        serve_result = shutdown
+            .stop(task, mcp_server::DRAIN_BOUND, mcp_server::SERVE_STOP_BOUND)
+            .await;
+        // Still pending only when `serve_unix` failed before any shutdown
+        // request; admission is already off either way.
+        admission.abort();
     }
     // The first error wins: a Unix startup failure explains the exit better
     // than the MCP endpoint's own result.

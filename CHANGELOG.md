@@ -204,12 +204,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `Mcp-Name`, and carries the protocol version and client capabilities in `_meta`. The
   new `--legacy` flag keeps the `2025-11-25` `initialize` handshake for older servers.
   Neither mode stores or sends `Mcp-Session-Id`.
-- Document the stateless rmcp 3 MCP endpoint (s10): `docs/mcp-deployment.md` now
-  covers the protocol eras, the status-code table, the Origin allowlist and how to
-  read a refusal, the 64-permit dispatch budget, the shutdown drain and the list of
-  changes for existing clients. It also records that the ingest-job shutdown wait is
-  unbounded, so a long ingest can outlast systemd's default 90 s stop timeout.
-  `daemon-protocol.md` states that MCP authority is attached per request.
 - Port the LAN MCP endpoint to rmcp 3.14, stateless in both protocol eras (s10).
   It serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; no
   `Mcp-Session-Id` is minted, and a request that carries one is served rather than
@@ -218,7 +212,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   (`mcp_sessions.rs`) is deleted; its 2 MiB response bound moves into
   `mcp_server.rs` as `bound_response`, which returns
   `MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB` for an over-size
-  result. The request body cap is now the intended 16 MiB (rmcp 2.x allowed 4 MiB).
+  result. The 16 MiB request body cap is unchanged; rmcp 3's own 4 MiB default is
+  raised to match.
   The 25 tools keep their names, descriptions and input schemas.
 - The MCP endpoint's policy now travels on each request (s10). The bearer
   middleware attaches an `Authority` extension after it accepts the token, and
@@ -238,10 +233,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   before the pool lookup and held until the dispatch ends, bounds that work: a
   call over it gets a tool result with `isError` true and the envelope code
   `MCP_BUSY` ("64 calls in flight; retry with backoff") without being
-  dispatched. Shutdown now refuses new calls first (`MCP_SHUTTING_DOWN`), stops
-  the listener and waits the existing 5 s, then waits up to 30 s for running
-  dispatches, logging one `warn` with the count and tool names of any it
-  leaves behind, before the ingest-job drain.
+  dispatched. Shutdown refuses new calls (`MCP_SHUTTING_DOWN`) from the moment it
+  is requested, stops the listener, and waits up to 30 s for running dispatches; a
+  call whose dispatch ends in that time gets its result. rmcp has its own
+  cancellation token, cancelled only after the drain and a 1 s grace for those
+  answers to be written (ruling R7), because cancelling it with the listener
+  answered every waiting call with a bodiless 500 while its write could still
+  land. A call still running at the bound gets rmcp's plain-text 500, and one
+  `warn` names the count and tools left behind. The daemon then waits up to 5 s
+  for the endpoint before the ingest-job drain.
 
 ### Removed
 
@@ -256,11 +256,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `scripts/check_mcp_workflow.py` now keeps the first 512 bytes of an HTTP error
   response body in its failure message (s10), so a refusal such as an Origin 403 or a
   400 names its cause instead of only "HTTP Error 400: Bad Request".
-- MCP allowed-origin validation now matches rmcp 3.14 (s10): scheme, host and `null`
-  are lowercased before validation and the normalized list is what startup logs, so
-  `HTTP://App.Example:8080` is accepted instead of refused as a bad scheme; a port must
-  be all ASCII digits (`+80` was accepted but dropped by rmcp), and empty or
-  `-`-edged host labels (`a..b`, `-`) are refused at startup.
 - Admit the next ingest job over a tree as soon as the previous job's outcome is
   readable (#225). The daemon held the tree's admission until the terminal record's
   write returned, so a client that read `completed` or `failed` and started again at
@@ -534,8 +529,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `HADES_MCP_ALLOWED_ORIGINS`, else `mcp.allowed_origins` in `hades.yaml`; the first
   non-empty source replaces the others. Entries are `scheme://host:port`,
   `scheme://host:*` or `null`; a port-less or unparseable entry stops startup, and the
-  effective list is logged once. Requests with no `Origin` (agents, curl) are
-  unaffected and still need the bearer token.
+  effective list is logged once. Validation matches what rmcp 3.14 can match: scheme,
+  host and `null` are lowercased and the normalized list is what startup logs; a
+  port must be all ASCII digits; empty or `-`-edged host labels are refused; and a
+  bracketed host must be an IPv6 literal, with an optional RFC 6874 `%25` zone id, so
+  `http://[zz]:80` stops startup instead of being dropped by rmcp. Requests with no
+  `Origin` (agents, curl) are unaffected and still need the bearer token.
 
 - The MCP endpoint answers any `/mcp` request that is not HTTP/1.0 or HTTP/1.1
   with 505 HTTP Version Not Supported, before the bearer check and before the
@@ -587,6 +586,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Add the plan step s10 design `docs/specs/mcp-rmcp3.md`: port the MCP endpoint to
   rmcp 3.14 and the 2026-07-28 specification, stateless for both protocol eras, with
   per-request authority from the HTTP layer and a startup-validated Origin allowlist.
+  Its status line and status-code table now describe what was built, including the
+  505, 503 and body-read 400 rows and the shutdown outcomes (ruling R7).
+
+- Document the stateless rmcp 3 MCP endpoint (s10): `docs/mcp-deployment.md` now
+  covers the protocol eras, the status-code table, the Origin allowlist and how to
+  read a refusal, the 64-permit dispatch budget, the shutdown sequence and what a
+  client sees at each step, and the list of changes for existing clients. It also
+  records that the ingest-job shutdown wait is unbounded, so a long ingest can
+  outlast systemd's default 90 s stop timeout, and that an empty flag or
+  environment value cannot empty a list set in `hades.yaml`: that takes editing the
+  file. `daemon-protocol.md` states that MCP authority is attached per request.
 
 - Refresh the README around the human-agent workspace, guided reading, MCP,
   graphable import, and source retrieval. Separate system installation into its
