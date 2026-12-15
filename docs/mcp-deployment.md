@@ -2,8 +2,8 @@
 
 How the MCP endpoint is actually run, and what it depends on. The wire
 protocol and access tiers are specified in `daemon-protocol.md`; this
-document is operational and records measured values from the olympus
-deployment on 2026-09-12.
+document is operational and records measured values from one
+reference deployment on 2026-09-12.
 
 ## What the endpoint is
 
@@ -182,6 +182,8 @@ body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
 | `Origin` present but not on the allowlist, malformed, or not UTF-8 | 403, plain-text body |
 | `Origin` absent | passes this check |
 | Body over 16 MiB | 413 |
+| 64 request bodies already in flight | 503, plain text "MCP request capacity is full" |
+| Body could not be read | 400, plain text "failed to read MCP request body" (no JSON-RPC code, unlike the -32020 and -32022 400s) |
 | Body not received within 15 s | 408 |
 | Missing `Accept` types / wrong `Content-Type` | 406 / 415 |
 | Unsupported protocol version | 400, JSON-RPC -32022 |
@@ -216,8 +218,10 @@ before use. A port-less or unparseable entry stops startup. The effective list i
 logged once at startup.
 
 When a client gets a 403 it should not, the daemon log has an rmcp `warn` line
-naming the refused Origin. Copy that value into one of the sources above and
-restart the daemon.
+naming the refused Origin. Add that value to the highest-priority source
+already in use (flag, then `HADES_MCP_ALLOWED_ORIGINS`, then `mcp.allowed_origins`),
+because the sources replace each other: an entry in a lower one is ignored while a
+higher one is non-empty. Then restart the daemon.
 
 ### Dispatch budget and shutdown
 
@@ -342,7 +346,7 @@ because it reports only inline `Environment=` directives and never expands
 
 ### Sequence length is a hardware property, and the numbers are lower than they look
 
-Bisected on olympus GPU 2 (RTX 2000 Ada, 16 GiB) on 2026-09-12, fresh
+Bisected on a GPU host's GPU 2 (RTX 2000 Ada, 16 GiB) on 2026-09-12, fresh
 process, `expandable_segments`, batch of one:
 
 | tokens | result |
@@ -417,7 +421,7 @@ needed), A6000 carrying a 38 GiB job refuses (9,778 free against 11,264).
 ### Oversized documents: move them to an A6000
 
 For a document that needs more, move it rather than raising the 16 GiB card's
-ceiling. **Measured on olympus GPU 1 (RTX A6000, 49 GiB) on 2026-09-12: a
+ceiling. **Measured on a GPU host's GPU 1 (RTX A6000, 49 GiB) on 2026-09-12: a
 full 32,768-token input embeds successfully, peaking at 23,906 MiB.** That is
 under half the card, so the limit there is jina v4's architectural 32768
 rather than the hardware.
@@ -465,18 +469,18 @@ CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0     # relative to the above
 ```
 
-## Olympus deployment
+## Reference deployment
 
 | | |
 |---|---|
-| binary | `~/.local/bin/hades` (cargo target is on `fastpool` and dies on `cargo clean`) |
+| binary | `~/.local/bin/hades` (keep the cargo target on a large data pool; `cargo clean` deletes it) |
 | daemon unit | `~/.config/systemd/user/hades-daemon.service` |
 | daemon env | `~/.config/hades/daemon.env` |
 | embedder config | `~/.config/hades/embedder.conf` |
 | MCP token | `~/.config/hades/mcp-token`, 0600 |
-| ArangoDB | built from source at `~/git/arangodb`, instance at `~/.local/share/arangodb3` |
+| ArangoDB | built from source in your checkout of ArangoDB, instance at `~/.local/share/arangodb3` |
 
-`loginctl enable-linger todd` if the daemon should survive logout, otherwise
+`loginctl enable-linger "$USER"` if the daemon should survive logout, otherwise
 systemd stops user services when the last session closes and remote clients
 lose the endpoint.
 
