@@ -45,7 +45,16 @@ asset_for() {
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
-mkdir -p "$TARGET"
+# Directories this script creates are 0755 and files 0644 whatever the umask or
+# the user running it: the service runs as User=hades under ReadOnlyPaths and
+# must be able to traverse and read what an operator or root fetched.
+mkdir_open() { # <dir>
+  [ -d "$1" ] && return 0
+  mkdir_open "$(dirname "$1")"
+  mkdir "$1"
+  chmod 0755 "$1"
+}
+mkdir_open "$TARGET"
 tmp=""
 trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
 
@@ -53,10 +62,11 @@ while read -r want rel; do
   [ -n "$want" ] || continue
   dest="$TARGET/$rel"
   if [ -f "$dest" ] && [ "$(sha_of "$dest")" = "$want" ]; then
+    chmod 0644 "$dest"
     echo "  = $rel (verified)" >&2
     continue
   fi
-  mkdir -p "$(dirname "$dest")"
+  mkdir_open "$(dirname "$dest")"
   tmp="$(mktemp "$(dirname "$dest")/.$(basename "$rel").XXXXXX")"
   echo "  > $rel" >&2
   curl -fsSL --proto '=https' --retry 8 --connect-timeout 30 \
@@ -68,6 +78,8 @@ while read -r want rel; do
     tmp=""
     exit 1
   fi
+  # mktemp makes the file 0600; the service user could not read it.
+  chmod 0644 "$tmp"
   mv "$tmp" "$dest"
   tmp=""
 done < "$PINNED"

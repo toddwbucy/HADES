@@ -122,6 +122,30 @@ class FetchDoclingModels(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(bad.read_text(), "content of layout_heron_int8.onnx\n")
 
+    def test_installed_models_are_world_readable(self):
+        self.target = self.target.parent / "fresh" / "models"
+        old = os.umask(0o077)  # restored in finally; proves the mode is not umask-derived
+        try:
+            r = self.run_script()
+        finally:
+            os.umask(old)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rel in FILES:
+            self.assertEqual((self.target / rel).stat().st_mode & 0o777, 0o644, rel)
+        for d in (self.target, self.target / "code_formula", self.target / "tableformer"):
+            self.assertEqual(d.stat().st_mode & 0o777, 0o755, str(d))
+
+    def test_rerun_repairs_mode_of_existing_files(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        for rel in FILES:
+            (self.target / rel).chmod(0o600)
+        self.calls.write_text("")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+        for rel in FILES:
+            self.assertEqual((self.target / rel).stat().st_mode & 0o777, 0o644, rel)
+
     def test_missing_target_argument_fails(self):
         r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
