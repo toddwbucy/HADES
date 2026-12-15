@@ -461,7 +461,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::InsertFailed { .. } => "INSERT_FAILED",
         HandlerError::MaterializationFailed { .. } => "MATERIALIZATION_FAILED",
         HandlerError::SearchOverloaded => "SEARCH_OVERLOADED",
-        HandlerError::ServiceError(_) => "SERVICE_ERROR",
+        HandlerError::ServiceError(_) | HandlerError::ServiceCaused { .. } => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
     }
 }
@@ -1635,6 +1635,38 @@ mod compliance_outcome_tests {
         )
         .await;
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
+    }
+
+    /// Ruling S9: with fallback on, create_database keeps SERVICE_ERROR and
+    /// its old message text (a 404-ish or transport failure included).
+    #[tokio::test]
+    async fn fallback_on_create_database_keeps_service_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _ro, _rw) = pinned_config(dir.path());
+        config.database.sockets.fallback = true;
+        // Unreachable TCP fallback target so the failure is a plain transport error.
+        config.database.sockets.readonly = None;
+        config.database.sockets.readwrite =
+            Some(dir.path().join("none.sock").display().to_string());
+        config.database.host = "127.0.0.1".into();
+        config.database.port = 1;
+        let resp = code_for(
+            &config,
+            json!({"command":"db.create_database","params":{"name":"s12b_check_x"}}),
+        )
+        .await;
+        assert!(!resp.success);
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("SERVICE_ERROR"),
+            "{resp:?}"
+        );
+        let msg = resp.error.unwrap_or_default();
+        assert!(
+            msg.starts_with("failed to create database 's12b_check_x': ")
+                || msg.starts_with("ArangoDB connect failed: "),
+            "{msg}"
+        );
     }
 
     #[test]

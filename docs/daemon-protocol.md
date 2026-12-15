@@ -182,22 +182,22 @@ ingestion-only; it places no credentials in command arguments or temporary files
 
 ## Error Codes
 
-| Code                | Meaning                                             |
-|---------------------|-----------------------------------------------------|
-| `UNKNOWN_COMMAND`   | `command` field not recognized                       |
-| `INVALID_PARAMS`    | Missing, malformed, or out-of-range params           |
-| `INVALID_SESSION`   | `session` field is not `"admin"` or `"agent"`        |
-| `ACCESS_DENIED`     | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling |
-| `MALFORMED_JSON`    | Payload is not valid JSON                            |
-| `PAYLOAD_TOO_LARGE` | Payload exceeds 16 MiB limit                         |
-| `NOT_FOUND`         | Requested document/collection/node does not exist    |
-| `QUERY_FAILED`      | ArangoDB query execution error or missing embedding  |
-| `SERVICE_ERROR`     | External service error (embedder, etc.)              |
+| Code                   | Meaning                                                                                                                |
+|------------------------|------------------------------------------------------------------------------------------------------------------------|
+| `UNKNOWN_COMMAND`      | `command` field not recognized                                                                                         |
+| `INVALID_PARAMS`       | Missing, malformed, or out-of-range params                                                                             |
+| `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
+| `ACCESS_DENIED`        | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling    |
+| `MALFORMED_JSON`       | Payload is not valid JSON                                                                                              |
+| `PAYLOAD_TOO_LARGE`    | Payload exceeds 16 MiB limit                                                                                           |
+| `NOT_FOUND`            | Requested document/collection/node does not exist                                                                      |
+| `QUERY_FAILED`         | ArangoDB query execution error or missing embedding                                                                    |
+| `SERVICE_ERROR`        | External service error (embedder, etc.)                                                                                |
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
-| `PROXY_REFUSED`     | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it. |
-| `READ_ONLY`         | Write attempted on read-only database                |
-| `CONFLICT`          | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
-| `INTERNAL`          | Unexpected server-side error or request timeout      |
+| `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
+| `READ_ONLY`            | Write attempted on read-only database                                                                                  |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
+| `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
 

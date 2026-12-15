@@ -134,6 +134,18 @@ pub enum HandlerError {
     #[error("service error: {0}")]
     ServiceError(String),
 
+    /// A [`Self::ServiceError`] that keeps the database error under it as a
+    /// source, so `service::arango_code_in_chain` can still find a proxy code
+    /// while every other case answers `SERVICE_ERROR` exactly as before
+    /// (ruling S9: with fallback on, no code changes). `message` is the full
+    /// text the string variant used to carry.
+    #[error("{message}")]
+    ServiceCaused {
+        message: String,
+        #[source]
+        source: ArangoError,
+    },
+
     /// The operation would destroy existing state it was not told to replace.
     #[error("{0}")]
     Conflict(String),
@@ -1661,8 +1673,8 @@ mod handlers {
         let resp = client
             .post("database", &json!({ "name": name }))
             .await
-            .map_err(|e| HandlerError::Query {
-                context: format!("failed to create database '{name}'"),
+            .map_err(|e| HandlerError::ServiceCaused {
+                message: format!("failed to create database '{name}': {e}"),
                 source: e,
             })?;
 
