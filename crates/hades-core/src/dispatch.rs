@@ -1651,14 +1651,19 @@ mod handlers {
 
         let mut system_config = config.clone();
         system_config.database.name = Some("_system".to_string());
-        let client = crate::db::ArangoClient::from_config(&system_config, false)
-            .map_err(|e| HandlerError::ServiceError(format!("ArangoDB connect failed: {e}")))?;
+        let client = crate::db::ArangoClient::from_config(&system_config, false).map_err(|e| {
+            HandlerError::Query {
+                context: "ArangoDB connect failed".into(),
+                source: e,
+            }
+        })?;
 
         let resp = client
             .post("database", &json!({ "name": name }))
             .await
-            .map_err(|e| {
-                HandlerError::ServiceError(format!("failed to create database '{name}': {e}"))
+            .map_err(|e| HandlerError::Query {
+                context: format!("failed to create database '{name}'"),
+                source: e,
             })?;
 
         Ok(json!({ "created": true, "name": name, "response": resp }))

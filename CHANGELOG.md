@@ -19,6 +19,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `DATABASE_UNAVAILABLE` and `PROXY_REFUSED` error codes for a pinned client,
+  found by walking the error's source chain (`service::arango_code_in_chain`)
+  before the existing arms. `db.create_database` now keeps its `ArangoError`
+  as a source instead of returning `SERVICE_ERROR`. The CLI prints
+  `error_code: <CODE>` ahead of the error, and the JSON/JSONL error envelope
+  carries `error_code`. Ingest job records store `error_code` read from the
+  child's stderr tail, so `ingest.status` reports it (s12b).
+
+- `codebase ingest` stops when the named-graph step hits an unavailable proxy
+  (`EndpointUnavailable`) instead of warning and carrying on; every later write
+  would fail. Other tolerated kinds are unchanged (s12b).
+
 - `database.sockets.fallback` (env `ARANGO_SOCKET_FALLBACK`, default `true`).
   With it off, `ArangoClient::from_config` refuses an unset, relative or
   duplicated `readonly`/`readwrite` socket with the new `ArangoError::Config`,

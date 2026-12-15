@@ -56,14 +56,48 @@ pub fn envelope(command: &str, data: Value) -> Value {
 }
 
 /// Wrap an error in the standard HADES JSON envelope.
-#[allow(dead_code)]
-pub fn error_envelope(command: &str, message: &str) -> Value {
-    serde_json::json!({
+///
+/// `error_code` is the stable code a caller branches on (s12b:
+/// `DATABASE_UNAVAILABLE` retries later, `PROXY_REFUSED` never will). It is
+/// left out entirely when there is none, so errors without a code keep the
+/// shape they always had.
+pub fn error_envelope(command: &str, message: &str, error_code: Option<&str>) -> Value {
+    let mut envelope = serde_json::json!({
         "success": false,
         "command": command,
         "error": message,
         "timestamp": Utc::now().to_rfc3339(),
-    })
+    });
+    if let Some(code) = error_code {
+        envelope["error_code"] = Value::String(code.to_owned());
+    }
+    envelope
+}
+
+/// Report a top-level command failure that carries a stable error code.
+///
+/// stderr gets `error_code: <CODE>` first, then the error: that line is what an
+/// ingest job's parent reads back out of the child's stderr tail. With the
+/// default or an explicit `json`/`jsonl` format the envelope also goes to
+/// stdout, so a script that only reads stdout sees the code too.
+pub fn print_coded_error(command: &str, error: &anyhow::Error, code: &str) {
+    eprintln!("error_code: {code}");
+    eprintln!("Error: {error:?}");
+    match FORMAT.get() {
+        Some(OutputFormat::Table) => {}
+        format => {
+            let message = hades_core::service::error_chain(error.as_ref());
+            let envelope = error_envelope(command, &message, Some(code));
+            let rendered = if matches!(format, Some(OutputFormat::Jsonl)) {
+                serde_json::to_string(&envelope)
+            } else {
+                serde_json::to_string_pretty(&envelope)
+            };
+            if let Ok(rendered) = rendered {
+                println!("{rendered}");
+            }
+        }
+    }
 }
 
 /// Like [`print_output`], but with an explicit envelope `success` value.

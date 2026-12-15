@@ -440,6 +440,11 @@ pub async fn handle_request(
 
 /// Map a [`HandlerError`] to a protocol error code string.
 pub fn handler_error_code(e: &HandlerError) -> &'static str {
+    // Before every other arm: a database error formatted into any variant
+    // that keeps it as a source must still say which kind it was.
+    if let Some(code) = arango_code_in_chain(e) {
+        return code;
+    }
     match e {
         HandlerError::InvalidNodeId { .. }
         | HandlerError::InvalidLimit { .. }
@@ -459,6 +464,44 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
     }
+}
+
+/// The stable code of a proxy failure anywhere in an error's source chain.
+///
+/// `DATABASE_UNAVAILABLE` ("try again later") and `PROXY_REFUSED` ("this
+/// request will never pass") must stay distinguishable, because a caller that
+/// cannot tell "not allowed" from "broken" retries the first kind forever.
+/// The walk is by type, so it does not matter how many wrappers
+/// (`HandlerError`, `DispatchError`, `anyhow` context) sit above the
+/// `ArangoError`. The CLI uses the same function over `anyhow::Error::chain()`.
+pub fn arango_code_in_chain(e: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = current {
+        match err.downcast_ref::<crate::db::ArangoError>() {
+            Some(crate::db::ArangoError::EndpointUnavailable { .. }) => {
+                return Some("DATABASE_UNAVAILABLE");
+            }
+            Some(crate::db::ArangoError::ProxyRefused { .. }) => return Some("PROXY_REFUSED"),
+            _ => {}
+        }
+        current = err.source();
+    }
+    None
+}
+
+/// The proxy code a child `hades` process printed as `error_code: <CODE>`.
+///
+/// Only the two known codes are accepted, so arbitrary stderr text cannot put
+/// an invented code into a job record. The last matching line wins.
+pub fn error_code_from_stderr(text: &str) -> Option<&'static str> {
+    text.lines()
+        .rev()
+        .filter_map(|line| line.trim_end().strip_prefix("error_code: "))
+        .find_map(|code| match code {
+            "DATABASE_UNAVAILABLE" => Some("DATABASE_UNAVAILABLE"),
+            "PROXY_REFUSED" => Some("PROXY_REFUSED"),
+            _ => None,
+        })
 }
 
 /// An error and everything under it, as one line.
@@ -1474,5 +1517,133 @@ mod compliance_outcome_tests {
                 assert_eq!(data["ref_verification"][key].as_array().unwrap().len(), 1);
             }
         }
+    }
+    // ── Proxy error codes (s12b, spec 4.2 item 9) ───────────────────────
+
+    /// A config pinned to two socket paths in `dir`, neither created.
+    fn pinned_config(dir: &Path) -> (HadesConfig, PathBuf, PathBuf) {
+        let ro = dir.join("ro.sock");
+        let rw = dir.join("rw.sock");
+        let mut config = HadesConfig::with_database("s12b_codes");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(ro.to_string_lossy().into_owned());
+        config.database.sockets.readwrite = Some(rw.to_string_lossy().into_owned());
+        (config, ro, rw)
+    }
+
+    /// A mock proxy that refuses every request, as `arango-rwproxy` does.
+    fn serve_refusals(socket: &Path) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match stream.read_u8().await {
+                            Ok(byte) => request.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let body = "write operations are not permitted";
+                    let reply = format!(
+                        "HTTP/1.1 403 Forbidden\r\nX-Arango-Proxy: refused\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        })
+    }
+
+    async fn code_for(config: &HadesConfig, command: serde_json::Value) -> DaemonResponse {
+        let pool = ArangoPool::from_config(config).unwrap();
+        handle_request(
+            &pool,
+            config,
+            ConnectionPolicy::local_admin(),
+            &serde_json::to_vec(&command).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// Run `command` against a missing socket and against a refusing proxy.
+    async fn assert_proxy_codes(command: serde_json::Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _ro, rw) = pinned_config(dir.path());
+
+        let missing = code_for(&config, command.clone()).await;
+        assert!(!missing.success);
+        assert_eq!(
+            missing.error_code.as_deref(),
+            Some("DATABASE_UNAVAILABLE"),
+            "{missing:?}"
+        );
+
+        let server = serve_refusals(&rw);
+        let refused = code_for(&config, command).await;
+        server.abort();
+        assert!(!refused.success);
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("PROXY_REFUSED"),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_maps_unavailable_and_refused() {
+        assert_proxy_codes(json!({
+            "command": "db.insert",
+            "params": {"collection": "c", "data": {"a": 1}}
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_database_maps_unavailable_not_service_error() {
+        assert_proxy_codes(json!({
+            "command": "db.create_database",
+            "params": {"name": "s12b_check_codes"}
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn graph_create_maps_unavailable_and_refused() {
+        assert_proxy_codes(json!({
+            "command": "db.graph.create",
+            "params": {"name": "g", "edge_definitions": []}
+        }))
+        .await;
+    }
+
+    /// Fallback on keeps today's codes: the named errors are never produced.
+    #[tokio::test]
+    async fn fallback_on_keeps_existing_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _ro, _rw) = pinned_config(dir.path());
+        config.database.sockets.fallback = true;
+        let resp = code_for(
+            &config,
+            json!({"command":"db.insert","params":{"collection":"c","data":{"a":1}}}),
+        )
+        .await;
+        assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
+    }
+
+    #[test]
+    fn stderr_error_code_line_is_parsed() {
+        assert_eq!(
+            error_code_from_stderr("noise\nerror_code: PROXY_REFUSED\nthe proxy refused"),
+            Some("PROXY_REFUSED")
+        );
+        assert_eq!(error_code_from_stderr("error_code: SOMETHING_ELSE\n"), None);
+        assert_eq!(error_code_from_stderr("no code here"), None);
     }
 }

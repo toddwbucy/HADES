@@ -385,7 +385,15 @@ fn outcome(output: super::process::Output) -> Value {
         };
         Some(format!("{reason}\n{diagnostic}"))
     };
-    json!({"status":if success {"completed"} else {"failed"},"finished_at":chrono::Utc::now().to_rfc3339(),"detail":detail,"result":parsed.ok(),"stderr_bytes":output.stderr_bytes,"stderr_truncated":truncated})
+    // The child prints `error_code: <CODE>` before a proxy failure's message
+    // (s12b), so a poller can tell "try later" from "never" without parsing
+    // `detail`. Only a failed job carries one.
+    let error_code = if success {
+        None
+    } else {
+        crate::service::error_code_from_stderr(&diagnostic)
+    };
+    json!({"status":if success {"completed"} else {"failed"},"finished_at":chrono::Utc::now().to_rfc3339(),"detail":detail,"result":parsed.ok(),"stderr_bytes":output.stderr_bytes,"stderr_truncated":truncated,"error_code":error_code})
 }
 
 pub(crate) async fn status(pool: &ArangoPool, job: &str) -> Result<Value, HandlerError> {
@@ -1135,5 +1143,41 @@ mod tests {
             Err(HandlerError::InvalidParameter { .. })
         ));
         assert!(mock.events.try_recv().is_err());
+    }
+    fn child_output(code: i32, stderr: &str) -> super::super::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        super::super::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr_tail: stderr.as_bytes().to_vec(),
+            stderr_bytes: stderr.len() as u64,
+        }
+    }
+
+    #[test]
+    fn ingest_outcome_stores_error_code_from_stderr_tail() {
+        let refused = outcome(child_output(
+            1,
+            "INFO starting\nerror_code: PROXY_REFUSED\nthe read-write proxy refused POST /x: no\n",
+        ));
+        assert_eq!(refused["status"], "failed");
+        assert_eq!(refused["error_code"], "PROXY_REFUSED");
+
+        let down = outcome(child_output(
+            1,
+            "error_code: DATABASE_UNAVAILABLE\nsocket missing\n",
+        ));
+        assert_eq!(down["error_code"], "DATABASE_UNAVAILABLE");
+
+        let plain = outcome(child_output(1, "something else failed\n"));
+        assert_eq!(plain["status"], "failed");
+        assert!(plain["error_code"].is_null(), "{plain}");
+
+        // A success never carries a code, even if the tail mentions one.
+        let mut finished = child_output(0, "error_code: PROXY_REFUSED\n");
+        finished.stdout = b"{}".to_vec();
+        let ok = outcome(finished);
+        assert_eq!(ok["status"], "completed");
+        assert!(ok["error_code"].is_null(), "{ok}");
     }
 }
