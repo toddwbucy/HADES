@@ -88,7 +88,9 @@ unit and retained journal as a separate evidence source.
    Archive the old document/chunks/embeddings with supported `db export` or the
    existing backup procedure before replacement. Derived text and vectors change.
 2. Check the upgraded extraction service with a real PDF and assert
-   `metadata.extractor == "docling"`. Verify the configured embedder is available.
+   `metadata.extractor == "docling-rs"`, the value the Rust extractor
+   reports. The Python service reported `"docling"`. Verify the configured
+   embedder is available.
 3. For one reviewed candidate, use its original source path, exact key, profile,
    and original root when `source_rel` was recorded:
 

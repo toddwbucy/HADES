@@ -64,6 +64,15 @@ pub fn route_for(path: &Path) -> Route {
     Route::Unrouted
 }
 
+/// Every extension the document pipeline claims, without the leading dot.
+///
+/// Read-only so `hades-extractor`'s contract test can pin this list against
+/// the extractor's advertised `supported_extensions`; the Python test that did
+/// so parsed this file's source text.
+pub fn document_extensions() -> &'static [&'static str] {
+    DOCUMENT_EXTENSIONS
+}
+
 /// Whether this extension is claimed by the document pipeline.
 pub fn is_document_extension(ext: &str) -> bool {
     DOCUMENT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())

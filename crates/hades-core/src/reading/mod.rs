@@ -182,22 +182,11 @@ pub async fn extract(
     }
     .await;
     let patch = match result {
-        Ok(r) if r.reading_document_json.trim().is_empty() => {
-            json!({"status":"failed","error":"extractor returned no structured reading surface for this source"})
-        }
-        Ok(r) if r.reading_document_json.len() > 4 * 1024 * 1024 => {
-            json!({"status":"failed","error":"structured document exceeds 4 MiB limit; original is archived"})
-        }
-        Ok(r) => match serde_json::from_str::<Value>(&r.reading_document_json) {
-            Ok(structured)
-                if structured["format"] == "docling-blocks-v1"
-                    && structured["blocks"].is_array() =>
-            {
+        Ok(r) => match structured_reading(&r.reading_document_json) {
+            Ok(structured) => {
                 json!({"status":"ready","structured":structured,"extractor_metadata":r.metadata,"representation_hash":hash(r.reading_document_json.as_bytes()),"error":null,"embedded":false,"searchable":false})
             }
-            _ => {
-                json!({"status":"failed","error":"extractor returned an invalid structured reading document"})
-            }
+            Err(error) => json!({"status":"failed","error":error}),
         },
         Err(e) => json!({"status":"failed","error":e.to_string()}),
     };
@@ -210,6 +199,26 @@ pub async fn extract(
         }
         Ok(json!({"source_hash":id,"status":current["status"],"error":current["error"],"embedded":false,"searchable":false}))
     }).await.map_err(db_error)
+}
+
+/// Accept an extractor's `reading_document_json` as a source's structured
+/// reading surface, or say why not. Public so the extractor's contract tests
+/// hold its output to this exact check, without a database.
+pub fn structured_reading(reading_document_json: &str) -> Result<Value, &'static str> {
+    if reading_document_json.trim().is_empty() {
+        return Err("extractor returned no structured reading surface for this source");
+    }
+    if reading_document_json.len() > 4 * 1024 * 1024 {
+        return Err("structured document exceeds 4 MiB limit; original is archived");
+    }
+    match serde_json::from_str::<Value>(reading_document_json) {
+        Ok(structured)
+            if structured["format"] == "docling-blocks-v1" && structured["blocks"].is_array() =>
+        {
+            Ok(structured)
+        }
+        _ => Err("extractor returned an invalid structured reading document"),
+    }
 }
 
 pub async fn open(pool: &ArangoPool, p: OpenRequest) -> Result<Value, HandlerError> {

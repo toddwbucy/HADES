@@ -139,9 +139,11 @@ that chooses a pipeline. Code wins any tie, because an analyzer produces symbols
 and edges extraction cannot. `Unrouted` files are *reported* in the ingest
 envelope rather than dropped — silently skipping half a mixed tree is the failure
 this module exists to end. Adding an extension to `DOCUMENT_EXTENSIONS` means
-teaching the extraction service first: it accepts only `md`, `markdown`, `txt`,
-`text`, `rst`, `pdf`, `tex`, `gz`, and claiming a file it will refuse is worse
-than declining it.
+teaching the extraction service first: `DOCUMENT_EXTENSIONS` is the list, and
+`hades-extractor` converts what docling.rs reads except audio and video, which
+fail closed. `.json` is read as plain text, never parsed by docling.rs, because
+docling's JSON reader opens files a document names. Claiming a file it will
+refuse is worse than declining it.
 
 Ingest is incremental by content hash. Both code file rows and document rows
 carry `content_hash`; an unchanged file is skipped, a changed one is re-ingested
@@ -199,7 +201,7 @@ There is no default database: `effective_database()` errors unless `--db`
 | --- | --- | --- |
 | ArangoDB | `/run/arangodb3/arangodb.sock` | existing socks proxy — do not create new socket infrastructure |
 | Embedder (Jina V4) | `http://localhost:8087/v1` | OpenAI-compatible HTTP, contract in `docs/persephone-embedding-api.md` (PE-API v1) |
-| Extractor (Docling) | `/run/hades/extractor.sock`, override `HADES_EXTRACTOR_SOCKET` | gRPC |
+| Extractor (docling.rs, `hades-extractor`) | `/run/hades/extractor.sock`, override `HADES_EXTRACTOR_SOCKET` | gRPC |
 | Trainer | `/run/hades/training.sock` | gRPC |
 | HADES daemon | `/run/hades/hades.sock` | length-prefixed JSON, `docs/daemon-protocol.md` |
 
