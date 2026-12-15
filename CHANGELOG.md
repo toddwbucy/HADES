@@ -263,6 +263,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `scripts/check_mcp_workflow.py` now keeps the first 512 bytes of an HTTP error
   response body in its failure message (s10), so a refusal such as an Origin 403 or a
   400 names its cause instead of only "HTTP Error 400: Bad Request".
+- Stop the Jina v4 embedder holding two large tensors it discards (#208). Jina's
+  forward runs Qwen2.5-VL's generation forward with `output_hidden_states=True`: it
+  projects every token onto the 151,936-entry vocabulary and keeps all 37 layer
+  outputs, then reads only the last layer. The loader now replaces `lm_head` with an
+  identity and binds a copy of `get_last_hidden_states` that returns the generation
+  output (now that same final hidden state) without retaining every layer; image
+  inputs, the multimodal rope index and LoRA task routing are untouched. Vectors are
+  bit-identical on whole documents, code, a query, a padded batch, late chunking and a
+  rendered PDF page through the image path, and no weights, parameter names,
+  precision digest or embedding-space identity change. Peak allocation at 17,840
+  tokens fell from 18,947 to 10,112 MiB; 32,768 tokens now peak at 12,970 MiB and pass
+  under an allocator cap simulating the 16 GB RTX 2000 Ada, whose ceiling was 11,900,
+  and on the card itself 32,760 tokens pass at a 15,596 MiB card peak of 16,380 MiB
+  while the shipped code ran out of memory at 11,892. A model whose head or method is
+  not where expected is refused, not served at full cost. Profile ceilings are
+  unchanged until bisected with the change.
 - Admit the next ingest job over a tree as soon as the previous job's outcome is
   readable (#225). The daemon held the tree's admission until the terminal record's
   write returned, so a client that read `completed` or `failed` and started again at

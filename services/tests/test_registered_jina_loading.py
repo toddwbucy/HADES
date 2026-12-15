@@ -41,6 +41,14 @@ def backend(monkeypatch):
 
     class Model:
         """Return deterministic CPU vectors without loading any model weights."""
+        def __init__(self):
+            """Carry a generation head for the loader to drop, as the real model does."""
+            self.lm_head = torch.nn.Linear(2, 3, bias=False)
+
+        def get_last_hidden_states(self, *args, **kwargs):
+            """Exist for the loader to replace; the stub's __call__ never reaches it."""
+            raise AssertionError("stub forward does not route through this")
+
         def to(self, device):
             """Allow simulated CUDA loading without allocating GPU tensors."""
             return self
@@ -307,3 +315,163 @@ def test_unregistered_loader_keeps_existing_configuration_and_no_verified_claim(
             assert "local_files_only" not in options
     finally:
         embedder.unload()
+
+
+def test_loader_drops_the_vocabulary_projection(backend, registry, source):
+    """The served model never computes vocabulary logits it would discard (#208)."""
+    embedder = make_embedder(backend, registry, source)
+    try:
+        embedder.embed_texts(["synthetic"])
+        assert isinstance(embedder._model.lm_head, torch.nn.Identity)
+        assert embedder._model.get_last_hidden_states.__func__ is backend[0]._last_hidden_state_only
+    finally:
+        embedder.unload()
+
+
+def test_vocabulary_projection_drop_reaches_through_the_adapter_wrapper(backend):
+    """The head swapped is the base model's, and the parameter set is unchanged.
+
+    Mirrors the real layout: PeftModel exposes the Jina model via get_base_model,
+    and lm_head shares its weight with the input embeddings.
+    """
+    class Base(torch.nn.Module):
+        """Tie the head to the embeddings like tie_word_embeddings=True does."""
+        def __init__(self):
+            """Build an embedding table and a head that shares its Parameter."""
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(5, 3)
+            self.lm_head = torch.nn.Linear(3, 5, bias=False)
+            self.lm_head.weight = self.embed_tokens.weight
+
+    class Wrapper(torch.nn.Module):
+        """Stand in for PeftModel's indirection to the underlying model."""
+        def __init__(self):
+            """Hold the base model one level down, as PEFT does."""
+            super().__init__()
+            self.base_model = Base()
+
+        def get_base_model(self):
+            """Return the wrapped model the way PeftModel does."""
+            return self.base_model
+
+    model = Wrapper()
+    before = [(name, parameter.data_ptr()) for name, parameter in model.named_parameters()]
+    backend[0].drop_vocabulary_projection(model)
+    assert isinstance(model.base_model.lm_head, torch.nn.Identity)
+    assert [(name, parameter.data_ptr()) for name, parameter in model.named_parameters()] == before
+    backend[0].drop_vocabulary_projection(model)  # idempotent on reload paths
+    assert isinstance(model.base_model.lm_head, torch.nn.Identity)
+
+
+def test_missing_vocabulary_projection_refuses_the_load(backend, registry, source):
+    """A model without the expected head is refused, not silently served at full cost."""
+    embedder = make_embedder(backend, registry, source)
+
+    original = backend[0].AutoModel.from_pretrained
+
+    def headless(path, **kwargs):
+        """Return the stub model without its generation head."""
+        model = original(path, **kwargs)
+        del model.lm_head
+        return model
+
+    backend[0].AutoModel.from_pretrained = headless
+    try:
+        with pytest.raises(RuntimeError, match="no linear lm_head"):
+            embedder.embed_texts(["synthetic"])
+        assert embedder.loaded_artifact is None and not embedder.is_loaded
+    finally:
+        backend[0].AutoModel.from_pretrained = original
+        embedder.unload()
+
+
+def _jina_shaped_model():
+    """A two-class model shaped like Jina's: a generation base and a subclass reading hidden states."""
+    calls = []
+
+    class Generation(torch.nn.Module):
+        """Return logits from lm_head and, only when asked, every layer's output."""
+        def __init__(self):
+            """Hold a head and a rope-index provider the way Qwen2.5-VL does."""
+            super().__init__()
+            self.lm_head = torch.nn.Linear(4, 7, bias=False)
+            self.model = types.SimpleNamespace(get_rope_index=lambda **kw: ("pos", "deltas"))
+
+        def forward(self, **kwargs):
+            """Record the call and produce a deterministic post-norm hidden state."""
+            calls.append(kwargs)
+            hidden = kwargs["input_ids"].float().unsqueeze(-1).expand(-1, -1, 4) + 0.5
+            layers = (hidden - 1, hidden) if kwargs["output_hidden_states"] else None
+            return types.SimpleNamespace(logits=self.lm_head(hidden), hidden_states=layers)
+
+    class Jina(Generation):
+        """Carry the method the loader replaces."""
+        def get_last_hidden_states(self, task_label, input_ids, attention_mask, **kwargs):
+            """Jina's original shape: request every layer, keep the last."""
+            return Generation.forward(self, task_label=task_label, input_ids=input_ids,
+                                      attention_mask=attention_mask, output_hidden_states=True,
+                                      **kwargs).hidden_states[-1]
+
+    return Jina(), calls
+
+
+def test_last_hidden_state_override_returns_the_same_tensor_without_every_layer(backend):
+    """After the head is dropped, logits is the last hidden state; no layer list is requested."""
+    model, calls = _jina_shaped_model()
+    ids, mask = torch.tensor([[3, 1, 2]]), torch.ones((1, 3), dtype=torch.long)
+    expected = model.get_last_hidden_states("retrieval", ids, mask)
+    backend[0].drop_vocabulary_projection(model)
+    backend[0].keep_only_last_hidden_state(model)
+    got = model.get_last_hidden_states("retrieval", ids, mask)
+    assert torch.equal(got, expected)
+    last = calls[-1]
+    assert last["output_hidden_states"] is False and last["use_cache"] is False
+    assert last["task_label"] == "retrieval"
+    assert (last["position_ids"], last["rope_deltas"]) == ("pos", "deltas")
+
+
+def test_last_hidden_state_override_keeps_the_image_path(backend):
+    """pixel_values are trimmed per image exactly as Jina's original does."""
+    model, calls = _jina_shaped_model()
+    backend[0].drop_vocabulary_projection(model)
+    backend[0].keep_only_last_hidden_state(model)
+    grid = torch.tensor([[1, 2, 2], [1, 1, 3]])
+    pixels = torch.arange(2 * 5 * 2, dtype=torch.float32).reshape(2, 5, 2)
+    model.get_last_hidden_states("retrieval", torch.tensor([[1, 2]]), torch.ones((1, 2)),
+                                 pixel_values=pixels, image_grid_thw=grid)
+    assert torch.equal(calls[-1]["pixel_values"], torch.cat([pixels[0, :4], pixels[1, :3]]))
+    assert torch.equal(calls[-1]["image_grid_thw"], grid)
+
+
+def test_last_hidden_state_override_refuses_while_the_head_is_live(backend):
+    """Returning logits as hidden states is only correct once lm_head is an identity."""
+    model, _ = _jina_shaped_model()
+    with pytest.raises(RuntimeError, match="requires lm_head dropped first"):
+        backend[0].keep_only_last_hidden_state(model)
+
+
+def test_last_hidden_state_override_resolves_super_from_jinas_class(backend):
+    """super() must resolve from the class where Jina wrote the method, not its runtime copy.
+
+    super(type(self), self), and the first MRO class defining the method, both
+    recursed into Jina's own forward on the real model.
+    """
+    model, calls = _jina_shaped_model()
+    jina = type(model)
+
+    def embedding_forward(self, **kwargs):
+        """Jina's own embedding forward, which must not be re-entered from the override."""
+        raise AssertionError("override re-entered the embedding forward")
+
+    jina.forward = embedding_forward  # Jina's class defines forward, as the real one does
+
+    # The loaded model's class is a same-named subclass whose dict repeats both
+    # methods (observed on revision 853c867: two JinaEmbeddingsV4Model in the MRO).
+    Runtime = type(jina.__name__, (jina,), {"forward": jina.forward,
+                                            "get_last_hidden_states": jina.get_last_hidden_states})
+    model.__class__ = Runtime
+    ids, mask = torch.tensor([[2, 4]]), torch.ones((1, 2), dtype=torch.long)
+    backend[0].drop_vocabulary_projection(model)
+    backend[0].keep_only_last_hidden_state(model)
+    got = model.get_last_hidden_states("retrieval", ids, mask)
+    assert got.shape == (1, 2, 4) and calls[-1]["output_hidden_states"] is False
