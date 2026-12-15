@@ -195,8 +195,8 @@ pub struct ProviderInfo {
     /// Longest input this backend will accept, in tokens.
     ///
     /// A property of the load profile the backend is running, not of the model:
-    /// the same weights serve 11,900 on a 16 GiB card and 32,768 on a 48 GiB
-    /// one. A caller that packs windows has to read this rather than carry a
+    /// the same weights served 11,900 tokens on a 16 GiB card and 32,768 on a
+    /// 48 GiB one before #208, and a future model or card can differ again. A caller that packs windows has to read this rather than carry a
     /// constant, because a constant is wrong on one of the two cards and was
     /// wrong on both: the hardcoded 12,000-character budget it replaced packed
     /// at roughly 2,870 tokens and split 134 of 285 files in one real corpus.

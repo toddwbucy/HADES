@@ -163,8 +163,8 @@ per-chunk embedding. Don't reintroduce a client-side late-chunking module.
 Window size is **read from the backend, never hardcoded**: `embed_window_chars`
 asks `/v1/models` for `max_seq_length` and multiplies by a 2.0 chars-per-token
 floor, falling back to 12,000 characters only when the field is absent. That is
-what lets the same client run against a 32,768-token profile and an
-11,900-token one without a config change. A chunk that cannot fit even alone is
+what lets the same client run against profiles with different ceilings
+without a config change. A chunk that cannot fit even alone is
 partitioned out and retried per window rather than failing the file, and window
 positions map back to file-order chunk indices through an explicit
 `chunk_indices` list — not `base + offset`, which put vectors under the wrong
@@ -220,7 +220,7 @@ switched with `hades-embedder-profile <name>` against the templated user unit
 | Profile | Card | Ceiling | Notes |
 | --- | --- | --- | --- |
 | `gpu0`, `gpu1` | RTX A6000, 48 GiB | 32,768 tokens | the documented Jina v4 length; batch 1; 28 GiB free-VRAM floor so it refuses a card WeaverTools is using |
-| `gpu2` | RTX 2000 Ada, 16 GiB | 11,900 tokens | bisected with real documents; the earlier 15,000 came from a synthetic probe and is not reachable |
+| `gpu2` | RTX 2000 Ada, 16 GiB | 32,768 tokens | measured on the card after #208 stopped the embedder holding discarded tensors (card peak 15.6 of 16 GiB); batch 1; the earlier bisected ceiling was 11,900 |
 
 Every profile binds the same port, so switching cards changes nothing for a
 client: it re-reads the ceiling from `/v1/models`. Two profiles cannot be live at

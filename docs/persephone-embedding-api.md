@@ -70,8 +70,8 @@ Discover the model the backend has loaded. OpenAI-compatible response shape.
 - **`dimension` and `max_seq_length` are OPTIONAL.** Backends MAY omit them; clients that need either value can determine it via an embedding round-trip (`/v1/embeddings` with a probe input).
 - **`max_seq_length` is what the running backend will accept, not what the model
   architecture supports.** The same weights serve a lower ceiling on a smaller
-  card: the reference implementation measures 11,900 tokens on a 16 GiB RTX 2000
-  Ada and 32,768 on a 48 GiB A6000, so a client that wants to know what fits MUST
+  card: the reference implementation measured 11,900 tokens on a 16 GiB RTX 2000
+  Ada (32,768 since #208) and 32,768 on a 48 GiB A6000, so a client that wants to know what fits MUST
   ask the backend rather than read the model card. An input above this value is
   refused with `PE_INPUT_TOO_LARGE` and never silently truncated.
   HADES pre-chunks document and code chunks before embedding using the shared
