@@ -5,6 +5,7 @@ members = [
     "crates/hades-proto",
     "crates/hades-prefetch",
     "crates/hades-frontend",
+    "crates/hades-extractor",
 ]
 resolver = "2"
 
@@ -131,6 +132,16 @@ memmap2 = "0.9"
 
 # Random number generation
 rand = "0.9"
+
+# Document extraction (hades-extractor). Pinned exactly: docling.rs is a
+# fast-moving crate and the service's output contract depends on its behavior.
+# default-features off keeps its HTTP-capable features out of the tree.
+docling = { version = "=2.100.1", default-features = false, features = ["pdf"] }
+lopdf = "0.45"
+tar = "0.4"
+# OOXML fixtures for hades-extractor's format tests. The version docling
+# already locks; stored entries only, so no compression feature of its own.
+zip = { version = "9", default-features = false }
 
 # Test utilities
 tempfile = "3"

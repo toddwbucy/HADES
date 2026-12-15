@@ -49,9 +49,12 @@ agent's terminal or client.
   Configure a database account and the socket paths it can access.
 - **Rust via rustup and `protoc`** to build. The compiler, rustfmt, and Clippy
   versions are pinned in [rust-toolchain.toml](rust-toolchain.toml).
-- **Python services and model assets** for extraction or embedding. Docling
-  supplies document conversion. The reference embedder uses Jina embeddings v4
-  through the [embedding API contract](docs/persephone-embedding-api.md).
+- **The extractor and its model assets** for document extraction.
+  `hades-extractor` is a Rust binary that links docling.rs; see
+  [installation](docs/installation.md#extraction-service-hades-extractor).
+- **A Python service and model assets** for embedding. The reference embedder
+  uses Jina embeddings v4 through the
+  [embedding API contract](docs/persephone-embedding-api.md).
   Managed (model-bound) databases need the verified provider service
   (`python -m embedding.verified_server`, see [deploy/systemd](deploy/systemd/README.md)).
 - **A modern browser** for the workspace, with WebGL for the graph view.

@@ -19,6 +19,28 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Add `hades-extractor` (`crates/hades-extractor`), the Rust gRPC extraction service
+  linking docling.rs, and `scripts/install/fetch_docling_models.sh` to provision its
+  models (step s8 of `docs/specs/rust-extractor.md`). The script fetches every file in
+  `docling-models.sha256` (about 2.1 GB, because that list is the only place the
+  exact set the pipeline loads is pinned), verifies each hash, deletes a mismatch,
+  and skips what is already verified, so a re-run makes no network calls.
+  The service turns ONNX Runtime's CPU memory arena off and trims glibc's heap
+  after every conversion: with the arena on, one worker held 15 GiB after two
+  passes over the acceptance corpus and kept growing; with both changes it peaks
+  at 3.7 GiB and rests at 2.1 GiB. The cost is speed: each conversion is about
+  45% slower with the arena off, with identical output, and more workers recover
+  the throughput.
+- Add `scripts/tests/extractor_acceptance.py`, the operator tool that applies the
+  spec's acceptance gates to a running `hades-extractor` through its socket, and
+  the VM 180 acceptance record (`docs/evidence/rust-extractor-acceptance-2026-12-14.json`).
+  The service's default `HADES_EXTRACTOR_WORKERS` is 3, taken from that record:
+  the largest count whose measured peak stays under 12 GiB (10.2 GiB with three
+  clients at once).
+- Add the design for `hades-extractor`, a Rust gRPC extraction service that links
+  docling.rs and replaces the Python Docling service behind the same socket and
+  contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files
+  it was measured with (`scripts/install/docling-models.sha256`).
 - Add `scripts/install/thinkpad-managed-workspace.sh` (#225), which turns the laptop's
   managed workspace runbook into an installation script both operators can re-run:
   `check` (read-only state), then `install-main`, `register`, `configure`,
@@ -206,6 +228,50 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The extractor unit (`services/systemd/hades-extractor.service`) runs the
+  `hades-extractor` binary instead of the Python Docling service. It adds
+  `MemoryMax=16G`, `ReadOnlyPaths` for the models directory, and
+  `RestrictAddressFamilies=AF_UNIX` with `IPAddressDeny=any`, since the service
+  makes no outbound connections; `HF_HOME` and the `/var/cache/hades` write path
+  are gone. `extractor.conf` carries the new variables, and OCR, picture OCR and
+  formula enrichment are on by default. The unit also sets `TimeoutStopSec=600`,
+  so a drain waiting on a long conversion is not killed at the 90 s default;
+  `RestartPreventExitStatus=2`, so a configuration error is not restarted in a
+  loop; a `-` on the models `ReadOnlyPaths`, so a missing directory reaches the
+  binary's named error instead of 226/NAMESPACE; and `CacheDirectory` with
+  `DOCLING_RS_GRAPH_CACHE_DIR`, because docling.rs's default graph cache under
+  `HOME` is read-only. It drops the `arangodb` group and `LimitMEMLOCK`, which the
+  extractor does not use.
+- `hades-extractor` writes each upload into a 0700 directory made for that
+  request instead of one directory made at startup. systemd-tmpfiles ages `/tmp`
+  contents, so after about 10 idle days the startup directory vanished and every
+  upload failed until a restart. The LaTeX unpack directory is now 0700 as well;
+  tempfile had created both at 0777 less the umask.
+- `hades-extractor` resolves relative configured paths, then moves to `/` at
+  startup: docling.rs tries `.models/` in the current directory before
+  `DOCLING_RS_MODELS_DIR`, so a start directory could replace the pinned models.
+- `hades-extractor` admits at most 4 requests per worker at once (12 at the
+  default 3 workers), counting queued, converting and passthrough requests
+  together until each response is built. One more gets `RESOURCE_EXHAUSTED`
+  ("N extraction requests in flight; retry with backoff") before any work is
+  detached. Each admitted request held its decoded message, up to 16 MiB, in a
+  detached task that a client disconnect does not release, so uploads queued
+  behind busy workers were bounded only by the unit's `MemoryMax`. One ingest
+  does not reach the cap at any worker count: a model-bound ingest takes at most 4
+  files at once, and a legacy ingest defaults to 1. The client does not retry, so
+  a refusal fails that one file, and re-running the ingest picks it up.
+- `hades-extractor` refuses a passthrough file (`rst` and code) larger than the
+  16 MiB message limit by its size, instead of reading it whole and failing at
+  encoding. It logs a warning, without the name, for each archive member it skips
+  for an unsafe path.
+- The installation guide describes building and installing `hades-extractor`,
+  its models and fallback fonts, the OpenSSL 3 headers a workspace build needs,
+  and that an old `extractor.conf` with `HADES_EXTRACTOR_DEVICE=auto` now refuses
+  startup. The managed-workspace installer is not yet wired for it.
+- Correct CLAUDE.md's ingest-paths note: it listed eight extractor extensions long
+  after `DOCUMENT_EXTENSIONS` grew; that list is now the authority.
+- The Python extractor under `services/extraction` is still in the tree until s9
+  retires it.
 - Raise the `gpu2` load profile (RTX 2000 Ada, 16 GiB) from 11,900 to 32,768
   tokens, Jina v4's documented maximum, and set its batch size to 1 (s6). Since the
   embedder stopped holding the logits and layer outputs it discards (#208), 32,760
@@ -556,6 +622,37 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- `hades-extractor` refuses to start, with exit 2, when it cannot divert library
+  stderr to `/dev/null`. It logged a warning and served anyway, so docling.rs and
+  ONNX Runtime output that quotes a document (a sheet name, an epub part, a
+  guessed encoding) could reach the journal. Exit 2 is the unit's
+  `RestartPreventExitStatus`: the failure is in the environment the unit sets up
+  (its sandbox or descriptor limit), and a restart meets it again.
+- `hades-extractor` reads a `.json` as text, as it reads code, and never hands
+  one to docling.rs. docling.rs's docling-JSON backend read every file a
+  picture's `image.uri` named, absolute or relative, despite
+  `fetch_images(false)`, and picture OCR put its text into `full_text`: any file
+  the service user could read, past the MCP ingest roots, and a `uri` naming
+  `/dev/zero` or a FIFO was read without bound. A DoclingDocument, notebook or
+  Box Note saved as `.json` now ingests as its raw JSON text rather than as
+  structure; Python converted docling JSON, so that is a parity loss. HADES's
+  routing and the Capabilities lists keep `.json`, and its reading view is one
+  json code block holding the text, under the same 4 MiB cap. JSON that still reaches
+  docling.rs (no extension, or one it does not know) is detected by docling.rs's
+  own format resolution and refused (INTERNAL, "Unsupported format: docling JSON
+  input is not accepted"), and the converter restricts docling.rs to every other
+  format, so no path inside a conversion reaches that backend. Notebooks
+  (`.ipynb`) and Box Notes still convert; their backends read only the file's
+  own bytes.
+- `hades-extractor`'s reading view refuses a node reached through two parents as
+  a schema error, and checks its 4 MiB cap as blocks accumulate. The walk guarded
+  only the ancestor path, so a node shared by two parents was walked once per
+  path, exponential for stacked diamonds, and the cap was measured only after the
+  whole view was built.
+- `hades-extractor` logs an unreadable PDF page during scanned detection by a
+  fixed category (`decode`, `decompress` or `cap`) instead of lopdf's error text,
+  and no longer bridges library `log` records (lopdf, html5ever, usvg, calamine)
+  into the journal. Both can quote bytes from the document.
 - The MCP endpoint now enforces `Origin` validation with an empty allowlist by
   default (s10). A request carrying an `Origin` header is refused with 403 unless it
   matches `--mcp-allowed-origin` (repeatable or comma-separated), else

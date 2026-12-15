@@ -1,0 +1,1007 @@
+//! The gRPC service: admission, routing, the worker pool, drain and idle unload.
+//!
+//! Ported from `services/extraction/server.py`. The lifecycle rules it keeps:
+//!
+//! - Admitted work is never cancelled. Each request runs in a detached task,
+//!   so a client that goes away drops only the handler future; the upload,
+//!   the worker and the in-flight count are released when the work ends, as
+//!   Python's `_wait_owned` did.
+//! - Admission and the in-flight count change under one lock (a `watch`
+//!   channel), so `stop_admission` followed by `drain_and_unload` cannot miss
+//!   a request admitted at the same moment. The same check bounds how many
+//!   requests may be in flight at once (`requests_in_flight_cap`), so a
+//!   refusal happens before any work is detached.
+//! - Unloading, idle or on drain, first takes every worker permit, so models
+//!   are never unloaded under a conversion and no conversion starts while
+//!   they unload.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+use hades_proto::extraction::extraction_service_server::{
+    ExtractionService, ExtractionServiceServer,
+};
+use hades_proto::extraction::{
+    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, SourceType,
+};
+use tempfile::{NamedTempFile, TempDir};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tonic::{Request, Response, Status};
+
+use crate::archive::{ArchiveKind, ArchiveLimits, UnpackedSource, probe, unpack_latex};
+use crate::config::Config;
+use crate::converter::{ConvertRequest, Converter};
+use crate::mapping::{MapOptions, map_document};
+use crate::route::{Route, file_format, route, source_type_for, upload_suffix};
+use crate::scanned;
+
+/// Largest gRPC message either way: an 8 MiB upload plus protobuf overhead in,
+/// and a large document out. The client sets the same limit.
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Admitted requests allowed per worker, queued and running together.
+///
+/// Each admitted request keeps its decoded message (up to
+/// `MAX_MESSAGE_BYTES`) in a detached task until it ends, and a client that
+/// goes away does not release it, so without a cap a caller could queue
+/// uploads behind busy workers until the unit's `MemoryMax` killed the
+/// service. Passthrough files never take a worker, so the worker semaphore
+/// alone does not bound them either. Four per worker holds at most 192 MiB of
+/// payload at the default 3 workers (12 requests).
+///
+/// One ingest never reaches it, at any worker count: a model-bound ingest
+/// takes at most 4 files at once per process
+/// (`profiled_documents::files::ADMISSION`), and a legacy ingest defaults to
+/// one. Only callers stacked on a small pool can: two model-bound ingests at
+/// once (the CLI and the daemon) need 8, over the cap below 2 workers, and a
+/// legacy `--concurrency` raised past the cap trips it alone. The client does
+/// not retry a refusal; RESOURCE_EXHAUSTED fails that one file in its batch,
+/// and re-running the ingest picks it up.
+const REQUESTS_PER_WORKER: usize = 4;
+
+/// PDFs above this skip scanned detection and convert with OCR `auto`.
+/// Uploads are at most 8 MiB, so only a large PDF named by path reaches it.
+///
+/// `scanned` caps each object, xref and page stream it inflates, but not
+/// their total: the objects a load retains across many capped streams are
+/// bounded only by this gate and the unit's `MemoryMax`. `catch_unwind`
+/// covers a panic in lopdf, not an abort (a stack overflow or an OOM kill).
+const MAX_SCAN_PDF_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Python refused a per-request OCR setting that differed from the service's,
+/// with this message, as INTERNAL.
+const OCR_MISMATCH: &str = "Per-request OCR differs from service policy";
+
+/// Docling 2.126.0's format registry plus `.markdown`, the list the Python
+/// service reported. Pinned so changing the extractor does not change what
+/// HADES accepts. Generated from the pinned Python environment on 2026-12-14.
+pub const READING_EXTENSIONS: &[&str] = &[
+    ".aac",
+    ".adoc",
+    ".asc",
+    ".asciidoc",
+    ".avi",
+    ".bmp",
+    ".boxnote",
+    ".csv",
+    ".dclg",
+    ".dclg.xml",
+    ".dclx",
+    ".doc",
+    ".docm",
+    ".docx",
+    ".dot",
+    ".dotm",
+    ".dotx",
+    ".ebc",
+    ".ebcdic",
+    ".eml",
+    ".epub",
+    ".flac",
+    ".htm",
+    ".html",
+    ".jpeg",
+    ".jpg",
+    ".json",
+    ".latex",
+    ".m4a",
+    ".markdown",
+    ".md",
+    ".mkv",
+    ".mov",
+    ".mp3",
+    ".mp4",
+    ".msg",
+    ".nxml",
+    ".odp",
+    ".ods",
+    ".odt",
+    ".ogg",
+    ".otp",
+    ".ots",
+    ".ott",
+    ".pages",
+    ".pdf",
+    ".png",
+    ".pot",
+    ".potm",
+    ".potx",
+    ".pps",
+    ".ppsm",
+    ".ppsx",
+    ".ppt",
+    ".pptm",
+    ".pptx",
+    ".qmd",
+    ".rmd",
+    ".tar.gz",
+    ".tex",
+    ".text",
+    ".tif",
+    ".tiff",
+    ".txt",
+    ".vtt",
+    ".wav",
+    ".webm",
+    ".webp",
+    ".xbrl",
+    ".xhtml",
+    ".xls",
+    ".xlsm",
+    ".xlsx",
+    ".xlt",
+    ".xml",
+];
+
+/// The archive, text and code extensions Python added to the registry.
+const NATIVE_EXTENSIONS: &[&str] = &[
+    ".pdf",
+    ".tex",
+    ".gz",
+    ".tar.gz",
+    ".tgz",
+    ".md",
+    ".markdown",
+    ".txt",
+    ".text",
+    ".rst",
+    ".py",
+    ".rs",
+    ".cu",
+    ".cpp",
+    ".c",
+    ".js",
+    ".ts",
+    ".go",
+    ".java",
+];
+
+/// What the service reports to `Capabilities`.
+pub fn capabilities(config: &Config) -> ExtractorInfo {
+    let mut supported: Vec<String> = READING_EXTENSIONS
+        .iter()
+        .chain(NATIVE_EXTENSIONS)
+        .map(|e| e.to_string())
+        .collect();
+    supported.sort_unstable();
+    supported.dedup();
+    ExtractorInfo {
+        supported_extensions: supported,
+        reading_extensions: READING_EXTENSIONS.iter().map(|e| e.to_string()).collect(),
+        supported_types: [
+            SourceType::Pdf,
+            SourceType::Latex,
+            SourceType::Code,
+            SourceType::Markdown,
+            SourceType::Text,
+        ]
+        .map(i32::from)
+        .to_vec(),
+        features: vec![
+            "tables".into(),
+            "equations".into(),
+            "images".into(),
+            "ocr".into(),
+            "latex".into(),
+            "docling-fail-closed".into(),
+            format!("formula-enrichment:{}", config.formula_enrichment),
+            format!("picture-ocr:{}", config.picture_ocr),
+            "extractor:docling-rs".into(),
+        ],
+        gpu_available: false,
+    }
+}
+
+/// Wrap a service in the generated server with the contract's message limits.
+pub fn grpc_server<C: Converter>(
+    service: Arc<ExtractorService<C>>,
+) -> ExtractionServiceServer<ExtractorService<C>> {
+    ExtractionServiceServer::from_arc(service)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+/// Admission and accounting, changed together under the `watch` lock.
+#[derive(Debug)]
+struct State {
+    closing: bool,
+    in_flight: usize,
+    /// Set when a request takes a worker, cleared by an unload. Python's
+    /// `is_loaded` check: an idle service that never loaded unloads nothing.
+    loaded: bool,
+    last_activity: Instant,
+}
+
+struct Inner<C: Converter> {
+    config: Config,
+    workers: Vec<C>,
+    /// Indices of idle workers. A permit from `permits` entitles its holder to
+    /// pop one, so the list is never empty when a permit is held.
+    free: Mutex<Vec<usize>>,
+    permits: Arc<Semaphore>,
+    worker_count: u32,
+    /// Most requests admitted and not yet finished, `REQUESTS_PER_WORKER` per
+    /// worker.
+    max_in_flight: usize,
+    state: watch::Sender<State>,
+    /// Where each upload's private directory is made: the system temp
+    /// directory, which under the unit is the service's `PrivateTmp`.
+    upload_root: PathBuf,
+    limits: ArchiveLimits,
+}
+
+/// The extraction gRPC service over a pool of converters.
+pub struct ExtractorService<C: Converter> {
+    inner: Arc<Inner<C>>,
+    /// The one drain, shared by every caller of `drain_and_unload`.
+    drain: OnceLock<Shared<BoxFuture<'static, ()>>>,
+}
+
+/// Why `admit` refused a request.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Admission is closed for the drain.
+    Closing,
+    /// This many requests are already in flight, the cap.
+    Busy(usize),
+}
+
+/// One admitted request. Dropping it, on any exit including a panic in the
+/// task that owns it, gives back its in-flight count.
+struct InFlight<C: Converter>(Arc<Inner<C>>);
+
+impl<C: Converter> Drop for InFlight<C> {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|s| {
+            s.in_flight -= 1;
+            s.last_activity = Instant::now();
+        });
+    }
+}
+
+/// One worker taken from the pool, returned on drop (also during unwinding).
+struct Lease<C: Converter> {
+    inner: Arc<Inner<C>>,
+    index: usize,
+    // Released after `drop` has pushed the index back, so a new permit
+    // holder always finds a free worker.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<C: Converter> Lease<C> {
+    fn worker(&self) -> &C {
+        &self.inner.workers[self.index]
+    }
+}
+
+impl<C: Converter> Drop for Lease<C> {
+    fn drop(&mut self) {
+        self.inner
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.index);
+    }
+}
+
+/// An upload on disk: a file with a random name, inside a mode 0700 directory
+/// made for this one request. Dropping it removes both.
+///
+/// The directory is per request, not made once at startup, because the
+/// startup one sat in /tmp, and systemd-tmpfiles ages out /tmp contents (10
+/// days by default, `PrivateTmp` included). After that much idle time every
+/// upload failed with "Failed to store upload" until a restart. A directory
+/// of its own also means a LaTeX source's `\input` can never name another
+/// request's upload.
+struct Upload {
+    // Fields drop in order: the file before the directory holding it.
+    file: NamedTempFile,
+    _dir: TempDir,
+}
+
+impl Upload {
+    fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+/// The outcome of scanned-PDF detection, as written to `metadata["scanned"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scanned {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl Scanned {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scanned::Yes => "true",
+            Scanned::No => "false",
+            Scanned::Unknown => "unknown",
+        }
+    }
+}
+
+/// A failed extraction, which reaches the client as INTERNAL with this
+/// message: every failure past admission is INTERNAL, as it was in Python.
+/// A `String` rather than a `tonic::Status`, which is 176 bytes and would set
+/// the size of every `Result` here (`clippy::result_large_err`).
+#[derive(Debug)]
+struct Failure(String);
+
+fn internal(msg: impl Into<String>) -> Failure {
+    Failure(msg.into())
+}
+
+/// Path checks shared by every route, with Python's messages. A FIFO or a
+/// directory is refused before anything opens it.
+fn check_input(path: &Path) -> Result<(), Failure> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(internal(format!("File not found: {}", path.display())));
+        }
+        Err(e) => return Err(internal(format!("Failed to read file: {e}"))),
+    };
+    if !meta.is_file() {
+        // Python's "Not a file: {path}", with the reason spelled out.
+        return Err(internal(format!(
+            "Not a file: {} (not a regular file)",
+            path.display()
+        )));
+    }
+    File::open(path).map_err(|e| internal(format!("Failed to read file: {e}")))?;
+    Ok(())
+}
+
+/// Read a passthrough file whole, refusing one larger than `limit`.
+///
+/// Its bytes become `full_text`, and a response cannot exceed
+/// `MAX_MESSAGE_BYTES`, so a larger file could only fail at encoding, after
+/// being read into memory with no lease to bound how many such reads run at
+/// once. The size is checked before reading, and the read itself stops one
+/// byte past the limit, because a file named by path can grow in between.
+fn read_passthrough(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
+    let read_err = |e: io::Error| internal(format!("Failed to read file: {e}"));
+    let too_large = || internal(format!("File size exceeds limit of {limit} bytes"));
+    let file = File::open(path).map_err(read_err)?;
+    if file.metadata().map_err(read_err)?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Classify a PDF for the OCR mode. Detection is advisory: any failure means
+/// "unknown" and OCR `auto`, never a refused conversion (Review Focus 5).
+fn detect_scanned(path: &Path) -> Scanned {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SCAN_PDF_BYTES => {
+            tracing::warn!(
+                bytes = meta.len(),
+                "PDF too large for scanned detection; converting with OCR auto"
+            );
+            return Scanned::Unknown;
+        }
+        _ => {}
+    }
+    // lopdf parses untrusted bytes; a panic in it must cost only the verdict.
+    match catch_unwind(AssertUnwindSafe(|| scanned::detect(path))) {
+        Ok(Ok(verdict)) => {
+            if verdict.unreadable_pages > 0 {
+                tracing::info!(
+                    pages = verdict.pages,
+                    unreadable_pages = verdict.unreadable_pages,
+                    "some PDF pages were unreadable to scanned detection"
+                );
+            }
+            if verdict.scanned() {
+                Scanned::Yes
+            } else {
+                Scanned::No
+            }
+        }
+        Ok(Err(e)) => {
+            // The variant, not the message: a parser message can quote the file.
+            let reason = match e {
+                scanned::ScanError::Parse(_) => "unparseable",
+                scanned::ScanError::Encrypted => "encrypted",
+            };
+            tracing::warn!(reason, "scanned detection failed; converting with OCR auto");
+            Scanned::Unknown
+        }
+        Err(_) => {
+            tracing::warn!("scanned detection panicked; converting with OCR auto");
+            Scanned::Unknown
+        }
+    }
+}
+
+impl<C: Converter> Inner<C> {
+    /// Admit a request unless admission is closed or `max_in_flight`
+    /// requests are already admitted. The checks and the count change under
+    /// one lock, which is what lets a drain trust the count and keeps
+    /// concurrent admits from overshooting the cap.
+    fn admit(self: &Arc<Self>) -> Result<InFlight<C>, Refusal> {
+        let mut outcome = Err(Refusal::Closing);
+        self.state.send_if_modified(|s| {
+            if s.closing {
+                return false;
+            }
+            if s.in_flight >= self.max_in_flight {
+                outcome = Err(Refusal::Busy(s.in_flight));
+                return false;
+            }
+            s.in_flight += 1;
+            s.last_activity = Instant::now();
+            outcome = Ok(());
+            true
+        });
+        outcome.map(|()| InFlight(self.clone()))
+    }
+
+    async fn lease(self: &Arc<Self>) -> Lease<C> {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the worker semaphore is never closed");
+        let index = self
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .expect("a held permit guarantees a free worker");
+        self.state.send_modify(|s| s.loaded = true);
+        Lease {
+            inner: self.clone(),
+            index,
+            _permit: permit,
+        }
+    }
+
+    /// Unload every worker. Callers hold every permit, so none is converting.
+    fn unload_all(&self) {
+        for worker in &self.workers {
+            worker.unload();
+        }
+        self.state.send_modify(|s| s.loaded = false);
+    }
+
+    fn idle_for(&self, timeout: Duration) -> bool {
+        let s = self.state.borrow();
+        !s.closing && s.loaded && s.in_flight == 0 && s.last_activity.elapsed() >= timeout
+    }
+
+    async fn drain(self: Arc<Self>) {
+        let mut rx = self.state.subscribe();
+        // The sender lives in `self`, so this cannot see a closed channel.
+        let _ = rx.wait_for(|s| s.in_flight == 0).await;
+        // An idle unload may still hold the workers; wait it out.
+        let all = self
+            .permits
+            .clone()
+            .acquire_many_owned(self.worker_count)
+            .await
+            .expect("the worker semaphore is never closed");
+        let inner = self.clone();
+        let unloaded = tokio::task::spawn_blocking(move || {
+            inner.unload_all();
+            drop(all);
+        })
+        .await;
+        if unloaded.is_err() {
+            tracing::error!("unloading a converter panicked during drain");
+        } else {
+            tracing::info!("extraction drained; models unloaded");
+        }
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        req: ExtractRequest,
+        route: Route,
+        suffix: Option<String>,
+    ) -> Result<ExtractResponse, Failure> {
+        let lease = match route {
+            Route::Passthrough => None,
+            _ => Some(self.lease().await),
+        };
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || inner.process(req, route, suffix, lease))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::error!(?route, "extraction worker panicked");
+                Err(internal("extraction worker panicked"))
+            })
+    }
+
+    /// Everything that touches the filesystem or a converter, on a blocking
+    /// thread. The upload, the unpacked archive and the lease are dropped
+    /// here, on every exit.
+    fn process(
+        &self,
+        req: ExtractRequest,
+        route: Route,
+        suffix: Option<String>,
+        lease: Option<Lease<C>>,
+    ) -> Result<ExtractResponse, Failure> {
+        let upload = match &suffix {
+            Some(suffix) => Some(self.write_upload(&req.content, suffix)?),
+            None => None,
+        };
+        let path = upload
+            .as_ref()
+            .map_or_else(|| PathBuf::from(&req.file_path), |u| u.path().to_path_buf());
+        check_input(&path)?;
+
+        let source_type = if req.source_type != i32::from(SourceType::Unknown) {
+            req.source_type
+        } else {
+            source_type_for(Path::new(&req.file_path)).into()
+        };
+        let mut metadata = HashMap::from([
+            ("source".to_string(), req.file_path.clone()),
+            ("format".to_string(), file_format(&path)),
+            ("extractor".to_string(), "docling-rs".to_string()),
+            ("conversion_status".to_string(), "success".to_string()),
+        ]);
+
+        let Some(lease) = lease else {
+            // Passthrough: Python's `_extract_text`, UTF-8 with replacement.
+            let bytes = read_passthrough(&path, MAX_MESSAGE_BYTES as u64)?;
+            let full_text = String::from_utf8_lossy(&bytes).into_owned();
+            // `.json` is the one passthrough extension `READING_EXTENSIONS`
+            // offers the reading desk, so it gets a reading view of its own:
+            // the text as one json code block (R26). docling.rs gave one
+            // before `.json` was read as text (R23), and hades-core marks a
+            // source with no reading view failed.
+            let reading_document_json =
+                if req.include_reading_document && file_format(&path) == "json" {
+                    crate::reading::code_document(&full_text, "json")
+                        .map_err(|e| internal(format!("Reading view could not be built: {e}")))?
+                } else {
+                    String::new()
+                };
+            return Ok(ExtractResponse {
+                full_text,
+                metadata,
+                source_type,
+                reading_document_json,
+                ..Default::default()
+            });
+        };
+
+        // Python's condition, checked where Python checked it: after the path
+        // checks, and only on the paths that reached its Docling backend. A
+        // falsy `use_ocr` defers to the service, so only `true` against a
+        // service with OCR off differs. Its plain-text and LaTeX archive
+        // paths never consulted the policy, so passthrough and LaTeX
+        // archives do not here either; a METS archive went to Docling and is
+        // checked.
+        let ocr_policy = || {
+            if req.use_ocr && !self.config.ocr {
+                Err(internal(OCR_MISMATCH))
+            } else {
+                Ok(())
+            }
+        };
+
+        // `unpacked` owns the archive's temp dir; it lives until the
+        // conversion returns and is dropped right after.
+        let (target, scanned, unpacked): (PathBuf, Scanned, Option<UnpackedSource>) = match route {
+            Route::DoclingPdf => {
+                ocr_policy()?;
+                (path.clone(), detect_scanned(&path), None)
+            }
+            Route::LatexArchive => match probe(&path, &self.limits) {
+                Ok(ArchiveKind::Mets) => {
+                    ocr_policy()?;
+                    (path.clone(), Scanned::No, None)
+                }
+                Ok(ArchiveKind::Latex) => {
+                    let source = unpack_latex(&path, &self.limits)
+                        .map_err(|e| internal(format!("LaTeX extraction failed: {e}")))?;
+                    (source.main_tex.clone(), Scanned::No, Some(source))
+                }
+                // Python's LaTeX backend prefix, for the probe as well.
+                Err(e) => return Err(internal(format!("LaTeX extraction failed: {e}"))),
+            },
+            Route::Docling | Route::MetsArchive | Route::Passthrough => {
+                ocr_policy()?;
+                (path.clone(), Scanned::No, None)
+            }
+        };
+        // Forcing full-page OCR is meaningless, and would contradict the
+        // policy, when the service runs with OCR off.
+        let full_page_ocr = self.config.ocr && scanned == Scanned::Yes;
+        let converted = lease
+            .worker()
+            .convert(&ConvertRequest {
+                path: target,
+                full_page_ocr,
+            })
+            .map_err(|e| {
+                tracing::warn!(?route, "conversion failed");
+                internal(format!("Docling extraction failed: {e}"))
+            });
+        let version = lease.worker().version();
+        drop(unpacked);
+        drop(lease);
+        let converted = converted?;
+
+        let mapped = map_document(
+            &converted.document,
+            &MapOptions {
+                extract_tables: req.extract_tables,
+                extract_equations: req.extract_equations,
+                extract_images: req.extract_images,
+                include_reading_document: req.include_reading_document,
+                formula_enrichment: self.config.formula_enrichment,
+            },
+        )
+        .map_err(|e| {
+            tracing::warn!(?route, "converter output could not be mapped");
+            internal(format!("Docling output could not be mapped: {e}"))
+        })?;
+
+        let flag = |b: bool| b.to_string();
+        metadata.extend([
+            ("docling_rs_version".to_string(), version.to_string()),
+            ("ocr".to_string(), flag(self.config.ocr)),
+            (
+                "ocr_mode".to_string(),
+                if full_page_ocr { "full_page" } else { "auto" }.to_string(),
+            ),
+            ("scanned".to_string(), scanned.as_str().to_string()),
+            ("picture_ocr".to_string(), flag(self.config.picture_ocr)),
+            (
+                "formula_enrichment".to_string(),
+                flag(self.config.formula_enrichment),
+            ),
+            ("num_pages".to_string(), converted.num_pages.to_string()),
+        ]);
+        Ok(ExtractResponse {
+            full_text: converted.markdown,
+            tables: mapped.tables,
+            equations: mapped.equations,
+            images: mapped.images,
+            metadata,
+            source_type,
+            reading_document_json: mapped.reading_document_json,
+        })
+    }
+
+    /// Store an upload under a random name in a private directory made for
+    /// this request. Only the suffix comes from the client. The directory is
+    /// 0700 and the file 0600, so no other user can read it; a failed write
+    /// removes both when they drop.
+    fn write_upload(&self, content: &[u8], suffix: &str) -> Result<Upload, Failure> {
+        let store = |e: io::Error| internal(format!("Failed to store upload: {e}"));
+        // tempfile makes a directory with the default mode, 0777 less the
+        // umask (0770 under the unit), not 0700, so the mode is set here.
+        let dir = tempfile::Builder::new()
+            .prefix("hades-extractor-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.upload_root)
+            .map_err(store)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("upload-")
+            .suffix(suffix)
+            .tempfile_in(dir.path())
+            .map_err(store)?;
+        file.write_all(content)
+            .and_then(|()| file.flush())
+            .map_err(store)?;
+        Ok(Upload { file, _dir: dir })
+    }
+}
+
+impl<C: Converter> ExtractorService<C> {
+    /// A service over `workers`, one conversion per worker at a time, that
+    /// stores uploads under the system temp directory.
+    pub fn new(config: Config, workers: Vec<C>) -> io::Result<Self> {
+        Self::with_upload_root(config, workers, std::env::temp_dir())
+    }
+
+    /// As `new`, with each upload's private directory made under
+    /// `upload_root`. Nothing is created there until a request arrives.
+    pub fn with_upload_root(
+        config: Config,
+        workers: Vec<C>,
+        upload_root: PathBuf,
+    ) -> io::Result<Self> {
+        let worker_count = u32::try_from(workers.len())
+            .ok()
+            .filter(|&n| n > 0 && n as usize <= Semaphore::MAX_PERMITS)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid worker count {}", workers.len()),
+                )
+            })?;
+        let (state, _) = watch::channel(State {
+            closing: false,
+            in_flight: 0,
+            loaded: false,
+            last_activity: Instant::now(),
+        });
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                free: Mutex::new((0..workers.len()).collect()),
+                permits: Arc::new(Semaphore::new(workers.len())),
+                max_in_flight: workers.len().saturating_mul(REQUESTS_PER_WORKER),
+                workers,
+                worker_count,
+                state,
+                upload_root,
+                limits: ArchiveLimits::default(),
+            }),
+            drain: OnceLock::new(),
+        })
+    }
+
+    /// Refuse new requests with UNAVAILABLE. Admitted work continues.
+    pub fn stop_admission(&self) {
+        self.inner.state.send_modify(|s| s.closing = true);
+    }
+
+    /// Close admission, wait for admitted work to end, then unload each worker
+    /// once. Runs once however often it is called, and keeps running if the
+    /// caller's future is dropped.
+    pub async fn drain_and_unload(&self) {
+        self.stop_admission();
+        let drain = self
+            .drain
+            .get_or_init(|| {
+                let inner = self.inner.clone();
+                tokio::spawn(inner.drain())
+                    .map(|joined| {
+                        if joined.is_err() {
+                            tracing::error!("drain task failed");
+                        }
+                    })
+                    .boxed()
+                    .shared()
+            })
+            .clone();
+        drain.await;
+    }
+
+    /// Unload the models once the service has been idle for
+    /// `Config::idle_timeout`. Returns at once if that is `None`, and when
+    /// admission closes (the drain unloads from then on).
+    pub async fn idle_monitor(self: Arc<Self>) {
+        let Some(timeout) = self.inner.config.idle_timeout else {
+            return;
+        };
+        // Python polled every min(60, max(1, timeout)) seconds.
+        let poll = timeout.clamp(Duration::from_secs(1), Duration::from_secs(60));
+        let mut rx = self.inner.state.subscribe();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = rx.wait_for(|s| s.closing) => return,
+            }
+            if !self.inner.idle_for(timeout) {
+                continue;
+            }
+            // Every permit, or none: a held worker means a conversion.
+            let Ok(all) = self
+                .inner
+                .permits
+                .clone()
+                .try_acquire_many_owned(self.inner.worker_count)
+            else {
+                continue;
+            };
+            // A request may have been admitted between the check and the
+            // permits; it now waits for a worker, but it is not idle.
+            if !self.inner.idle_for(timeout) {
+                continue;
+            }
+            tracing::info!(
+                idle_secs = timeout.as_secs(),
+                "extractor idle; unloading models"
+            );
+            let inner = self.inner.clone();
+            // The permits move into the blocking task, so they are held until
+            // the unload ends even if this monitor is cancelled meanwhile.
+            let unloaded = tokio::task::spawn_blocking(move || {
+                inner.unload_all();
+                drop(all);
+            })
+            .await;
+            if unloaded.is_err() {
+                tracing::error!("unloading a converter panicked");
+            }
+        }
+    }
+
+    /// Requests admitted and not yet finished.
+    pub fn in_flight(&self) -> usize {
+        self.inner.state.borrow().in_flight
+    }
+
+    /// Most requests admitted at once; one more is refused with
+    /// RESOURCE_EXHAUSTED until one of them finishes.
+    pub fn requests_in_flight_cap(&self) -> usize {
+        self.inner.max_in_flight
+    }
+
+    /// The directory each upload's private directory is made in.
+    pub fn upload_root(&self) -> &Path {
+        &self.inner.upload_root
+    }
+}
+
+#[tonic::async_trait]
+impl<C: Converter> ExtractionService for ExtractorService<C> {
+    async fn extract(
+        &self,
+        request: Request<ExtractRequest>,
+    ) -> Result<Response<ExtractResponse>, Status> {
+        let req = request.into_inner();
+        // Refused before the payload is handed to a detached task, so a
+        // refusal holds nothing past this handler.
+        let in_flight = match self.inner.admit() {
+            Ok(in_flight) => in_flight,
+            Err(Refusal::Closing) => {
+                return Err(Status::unavailable("extraction service is closing"));
+            }
+            Err(Refusal::Busy(n)) => {
+                tracing::warn!(
+                    in_flight = n,
+                    "extract request refused: in-flight cap reached"
+                );
+                return Err(Status::resource_exhausted(format!(
+                    "{n} extraction requests in flight; retry with backoff"
+                )));
+            }
+        };
+        // An upload is routed by the suffix its temp file will carry, so the
+        // route and the file on disk cannot disagree.
+        let suffix = (!req.content.is_empty()).then(|| upload_suffix(&req.file_path));
+        let route = match &suffix {
+            Some(suffix) => route(Path::new(&format!("upload{suffix}"))),
+            None => route(Path::new(&req.file_path)),
+        };
+        tracing::info!(?route, upload_bytes = req.content.len(), "extract request");
+        let inner = self.inner.clone();
+        // Detached: dropping this handler future (a client disconnect or
+        // deadline) detaches the task rather than cancelling it.
+        let task = tokio::spawn(async move {
+            let _in_flight = in_flight;
+            inner.run(req, route, suffix).await
+        });
+        match task.await {
+            Ok(result) => result
+                .map(Response::new)
+                .map_err(|Failure(msg)| Status::internal(msg)),
+            Err(_) => {
+                tracing::error!(?route, "extraction task failed");
+                Err(Status::internal("extraction task failed"))
+            }
+        }
+    }
+
+    async fn capabilities(
+        &self,
+        _request: Request<CapabilitiesRequest>,
+    ) -> Result<Response<ExtractorInfo>, Status> {
+        Ok(Response::new(capabilities(&self.inner.config)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::REQUIRED_MODELS;
+    use crate::converter::{ConvertError, Converted};
+
+    /// A converter `admit` never reaches.
+    struct Unused;
+
+    impl Converter for Unused {
+        fn convert(&self, _: &ConvertRequest) -> Result<Converted, ConvertError> {
+            Err(ConvertError("not used by these tests".into()))
+        }
+        fn unload(&self) {}
+        fn version(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    fn service(workers: usize) -> (ExtractorService<Unused>, tempfile::TempDir) {
+        let models = tempfile::tempdir().unwrap();
+        for m in REQUIRED_MODELS {
+            let p = models.path().join(m);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        let dir = models.path().to_str().unwrap().to_string();
+        let config =
+            Config::from_lookup(|k| (k == "DOCLING_RS_MODELS_DIR").then(|| dir.clone())).unwrap();
+        let workers = (0..workers).map(|_| Unused).collect();
+        (ExtractorService::new(config, workers).unwrap(), models)
+    }
+
+    /// The cap is four requests per worker, counted together whether they
+    /// hold a worker, wait for one, or never need one; the next is refused
+    /// without changing the count, and a finished request frees its slot.
+    #[test]
+    fn admission_is_capped_and_a_finished_request_frees_a_slot() {
+        let (svc, _models) = service(2);
+        let cap = svc.requests_in_flight_cap();
+        assert_eq!(cap, 2 * REQUESTS_PER_WORKER);
+
+        let mut held: Vec<_> = (0..cap)
+            .map(|i| {
+                svc.inner
+                    .admit()
+                    .unwrap_or_else(|r| panic!("admit {i} refused: {r:?}"))
+            })
+            .collect();
+        assert_eq!(svc.in_flight(), cap);
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+        assert_eq!(svc.in_flight(), cap, "a refusal must not count");
+
+        drop(held.pop());
+        assert_eq!(svc.in_flight(), cap - 1);
+        held.push(svc.inner.admit().expect("a finished request frees a slot"));
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+
+        // Closing takes precedence, so a drain reports UNAVAILABLE.
+        svc.stop_admission();
+        assert_eq!(svc.inner.admit().err(), Some(Refusal::Closing));
+        drop(held);
+        assert_eq!(svc.in_flight(), 0);
+    }
+
+    #[test]
+    fn passthrough_read_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rst");
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_passthrough(&path, 5).unwrap(), b"12345");
+        let Failure(msg) = read_passthrough(&path, 4).unwrap_err();
+        assert_eq!(msg, "File size exceeds limit of 4 bytes");
+    }
+}

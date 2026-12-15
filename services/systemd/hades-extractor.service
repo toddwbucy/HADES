@@ -1,32 +1,34 @@
 [Unit]
-Description=HADES Document Extraction Service (Docling gRPC)
+Description=HADES Document Extraction Service (docling.rs gRPC)
 Documentation=https://github.com/toddwbucy/HADES
 After=network.target
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
-# UMask=0007 ensures the Unix domain socket is created group-connectable
-# (0660/0770 family) at bind time — no post-bind chmod race. Matches the
-# daemon unit. The in-server chmod remains as a fallback for non-systemd
-# invocations and as an abort-if-unusable check.
+# UMask=0007: nothing the service creates is world-accessible. The socket
+# does not rely on it: the binary binds inside a fresh 0700 staging directory,
+# sets the socket to 0770 there and renames it into place, so it is never
+# reachable at a wider mode. The binary sets the same umask itself for runs
+# outside systemd. Matches the daemon unit.
 UMask=0007
 Type=simple
 User=hades
 Group=hades
-SupplementaryGroups=weaver-admin arangodb
+# No arangodb group: the extractor opens no ArangoDB socket. weaver-admin is
+# kept as it was for the Python service; the s13 deployment reviews it.
+SupplementaryGroups=weaver-admin
 
 # /run/hades is created solely by tmpfiles.d/hades.conf. Deliberately NO
 # RuntimeDirectory= here: the three hades units shared RuntimeDirectory=hades,
 # and systemd removes a unit's RuntimeDirectory on stop — so any one service
 # stopping unlinked the OTHER services' live sockets (observed 2026-07-20:
 # starting the extractor clobbered hades.sock and training.sock).
-# /var/cache/hades for HF model cache — referenced by ReadWritePaths below.
-CacheDirectory=hades
-CacheDirectoryMode=0755
 
-WorkingDirectory=@SERVICES_DIR@
-ExecStart=@SERVICES_DIR@/.venv/bin/python -m extraction.server
+# @BIN_DIR@ is substituted with the directory holding hades-extractor at
+# install time. No WorkingDirectory: the binary resolves any relative
+# configured path itself, then moves to / before serving.
+ExecStart=@BIN_DIR@/hades-extractor
 
 # Environment from config file
 EnvironmentFile=/etc/hades/extractor.conf
@@ -34,17 +36,41 @@ EnvironmentFile=/etc/hades/extractor.conf
 # Restart policy
 Restart=on-failure
 RestartSec=10
+# Exit 2 is a configuration error (a bad value, a missing model). Restarting
+# cannot fix it, so systemd does not try; the journal names the setting.
+RestartPreventExitStatus=2
+# On SIGTERM the service drains: admitted conversions run to the end. One
+# conversion took 161 s on VM 180, and the 90 s default would SIGKILL the
+# drain mid-work.
+TimeoutStopSec=600
 
 # Resource limits
 LimitNOFILE=65536
-LimitMEMLOCK=infinity
+# The extractor's share of VM 180's 64 GiB (docs/specs/rust-extractor.md,
+# "Memory budget"); the worker count is sized to a 12 GiB peak under it.
+MemoryMax=16G
 
 # Security hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-ReadWritePaths=/run/hades /var/cache/hades
+ReadWritePaths=/run/hades
+# The pinned docling.rs models, fetched by scripts/install/fetch_docling_models.sh.
+# ProtectSystem=strict already makes them read-only; the line records the
+# intent. The "-" matters: without it a missing directory fails the unit with
+# 226/NAMESPACE before the binary can say which directory is missing.
+ReadOnlyPaths=-/var/lib/hades/docling-models
+# ONNX Runtime's optimized model graphs, which docling.rs caches so a reload
+# skips the optimizer. Its default is under $HOME/.cache, and HOME
+# (/var/lib/hades) is read-only under ProtectSystem=strict, so every load
+# would optimize again. %C is /var/cache for a system unit.
+CacheDirectory=hades-extractor
+Environment=DOCLING_RS_GRAPH_CACHE_DIR=%C/hades-extractor
+# The service makes no outbound connections and reads only the file it is
+# handed, so a mistake cannot become a network fetch.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
 
 # Logging
 StandardOutput=journal

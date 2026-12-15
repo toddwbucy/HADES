@@ -1,0 +1,89 @@
+{
+  "schema_name": "DoclingDocument",
+  "version": "1.0.0",
+  "name": "small",
+  "body": {
+    "self_ref": "#/body",
+    "children": [
+      {"$ref": "#/texts/0"},
+      {"$ref": "#/texts/1"},
+      {"$ref": "#/texts/2"},
+      {"$ref": "#/groups/0"},
+      {"$ref": "#/tables/0"},
+      {"$ref": "#/pictures/0"},
+      {"$ref": "#/texts/7"},
+      {"$ref": "#/texts/8"}
+    ],
+    "label": "unspecified"
+  },
+  "groups": [
+    {
+      "self_ref": "#/groups/0",
+      "parent": {"$ref": "#/body"},
+      "children": [{"$ref": "#/texts/3"}, {"$ref": "#/texts/4"}],
+      "name": "list",
+      "label": "list"
+    }
+  ],
+  "texts": [
+    {"self_ref": "#/texts/0", "parent": {"$ref": "#/body"}, "children": [], "label": "title", "text": "A Small Paper",
+     "prov": [{"page_no": 1, "bbox": {"l": 10.0, "t": 780.0, "r": 500.0, "b": 760.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 13]}]},
+    {"self_ref": "#/texts/1", "parent": {"$ref": "#/body"}, "children": [], "label": "section_header", "level": 1, "text": "Introduction",
+     "prov": [{"page_no": 1, "bbox": {"l": 10.0, "t": 740.0, "r": 200.0, "b": 725.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 12]}]},
+    {"self_ref": "#/texts/2", "parent": {"$ref": "#/body"}, "children": [], "label": "text", "text": "The first paragraph.",
+     "prov": [{"page_no": 1, "bbox": {"l": 10.0, "t": 700.0, "r": 500.0, "b": 680.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 20]}]},
+    {"self_ref": "#/texts/3", "parent": {"$ref": "#/groups/0"}, "children": [], "label": "list_item", "text": "First item",
+     "prov": [{"page_no": 1, "bbox": {"l": 20.0, "t": 660.0, "r": 300.0, "b": 645.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 10]}]},
+    {"self_ref": "#/texts/4", "parent": {"$ref": "#/groups/0"}, "children": [], "label": "list_item", "text": "Second item",
+     "prov": [{"page_no": 1, "bbox": {"l": 20.0, "t": 640.0, "r": 300.0, "b": 625.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 11]}]},
+    {"self_ref": "#/texts/5", "parent": {"$ref": "#/tables/0"}, "children": [], "label": "caption", "text": "Table 1: Results.",
+     "prov": [{"page_no": 2, "bbox": {"l": 10.0, "t": 600.0, "r": 300.0, "b": 590.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 17]}]},
+    {"self_ref": "#/texts/6", "parent": {"$ref": "#/pictures/0"}, "children": [], "label": "text", "text": "Memory Agent",
+     "prov": [{"page_no": 2, "bbox": {"l": 60.0, "t": 450.0, "r": 120.0, "b": 440.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 12]}]},
+    {"self_ref": "#/texts/7", "parent": {"$ref": "#/body"}, "children": [], "label": "formula", "text": "E = mc^2",
+     "prov": [{"page_no": 2, "bbox": {"l": 100.0, "t": 400.0, "r": 200.0, "b": 380.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 8]}]},
+    {"self_ref": "#/texts/8", "parent": {"$ref": "#/body"}, "children": [], "label": "formula", "text": "",
+     "prov": [{"page_no": 2, "bbox": {"l": 100.0, "t": 360.0, "r": 200.0, "b": 340.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 0]}]},
+    {"self_ref": "#/texts/9", "parent": {"$ref": "#/body"}, "children": [], "label": "caption", "text": "Figure 1: The agent.",
+     "prov": [{"page_no": 2, "bbox": {"l": 60.0, "t": 430.0, "r": 300.0, "b": 420.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 20]}]}
+  ],
+  "tables": [
+    {
+      "self_ref": "#/tables/0",
+      "parent": {"$ref": "#/body"},
+      "children": [],
+      "label": "table",
+      "prov": [{"page_no": 2, "bbox": {"l": 10.0, "t": 580.0, "r": 300.0, "b": 500.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 0]}],
+      "captions": [{"$ref": "#/texts/5"}],
+      "references": [],
+      "footnotes": [],
+      "data": {
+        "table_cells": [
+          {"row_span": 1, "col_span": 2, "start_row_offset_idx": 0, "end_row_offset_idx": 1, "start_col_offset_idx": 0, "end_col_offset_idx": 2, "text": "Results", "column_header": true},
+          {"row_span": 1, "col_span": 1, "start_row_offset_idx": 1, "end_row_offset_idx": 2, "start_col_offset_idx": 0, "end_col_offset_idx": 1, "text": "a", "column_header": false},
+          {"row_span": 1, "col_span": 1, "start_row_offset_idx": 1, "end_row_offset_idx": 2, "start_col_offset_idx": 1, "end_col_offset_idx": 2, "text": "b", "column_header": false}
+        ],
+        "num_rows": 2,
+        "num_cols": 2
+      }
+    }
+  ],
+  "pictures": [
+    {
+      "self_ref": "#/pictures/0",
+      "parent": {"$ref": "#/body"},
+      "children": [{"$ref": "#/texts/6"}],
+      "label": "picture",
+      "prov": [{"page_no": 2, "bbox": {"l": 50.0, "t": 470.0, "r": 320.0, "b": 435.0, "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 0]}],
+      "captions": [{"$ref": "#/texts/9"}],
+      "references": [],
+      "footnotes": []
+    }
+  ],
+  "key_value_items": [],
+  "form_items": [],
+  "pages": {
+    "1": {"size": {"width": 612.0, "height": 792.0}, "page_no": 1},
+    "2": {"size": {"width": 612.0, "height": 792.0}, "page_no": 2}
+  }
+}
