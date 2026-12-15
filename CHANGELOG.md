@@ -29,6 +29,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   after every conversion: with the arena on, one worker held 15 GiB after two
   passes over the acceptance corpus and kept growing; with both changes it peaks
   at 3.7 GiB and rests at 2.1 GiB.
+- Add `scripts/tests/extractor_acceptance.py`, the operator tool that applies the
+  spec's acceptance gates to a running `hades-extractor` through its socket, and
+  the VM 180 acceptance record (`docs/evidence/rust-extractor-acceptance-2026-12-14.json`).
+  It sets the default `HADES_EXTRACTOR_WORKERS` to 3, the largest count whose
+  measured peak stays under 12 GiB (10.2 GiB with three clients at once).
 - Add the design for `hades-extractor`, a Rust gRPC extraction service that links
   docling.rs and replaces the Python Docling service behind the same socket and
   contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files

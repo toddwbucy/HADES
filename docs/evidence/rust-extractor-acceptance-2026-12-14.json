@@ -1,0 +1,6690 @@
+{
+ "schema": "hades-extractor-acceptance-v1",
+ "date": "2026-12-14",
+ "machine": "VM 180 (12 vCPU, 62 GiB, CPU only)",
+ "docling_rs_version": "2.100.1",
+ "spec": "docs/specs/rust-extractor.md, Acceptance gates",
+ "script": "scripts/tests/extractor_acceptance.py",
+ "peak_limit_gib": 12,
+ "default_workers": 3,
+ "default_rule": "largest workers setting whose VmHWM stays under 12 GiB, measured with two concurrent clients over two passes each; workers=3 also with three clients, because the service takes the most recently freed worker, so two clients never load a third pipeline",
+ "before_fix": {
+  "note": "ONNX Runtime CPU arena on; one pass, workers=1",
+  "workers": 1,
+  "clients": 1,
+  "passes": 1,
+  "wall_seconds": 259.27,
+  "service_vmhwm_gib": 14.031,
+  "service_vmrss_after_gib": null,
+  "failed_gates": 1,
+  "passed": false
+ },
+ "memory_probe_gib": {
+  "note": "DoclingConverter driven directly, workers=1, two sequential passes; probes ran concurrently, so no timings",
+  "baseline_arena_on": {
+   "pass1_end_rss": 13.4,
+   "pass1_hwm": 14.04,
+   "pass2_end_rss": 15.11,
+   "hwm": 15.57,
+   "idle_rss": 15.11
+  },
+  "a_unload_each_pass": {
+   "pass1_end_rss": 13.43,
+   "pass1_hwm": 14.07,
+   "pass2_end_rss": 13.62,
+   "hwm": 14.25,
+   "idle_rss": 1.94,
+   "after_unload_rss": [
+    1.3,
+    1.94
+   ]
+  },
+  "b_trim_each_and_after_unload": {
+   "pass1_end_rss": 13.01,
+   "pass1_hwm": 13.75,
+   "pass2_end_rss": 13.17,
+   "hwm": 13.93,
+   "idle_rss": 0.1,
+   "after_unload_rss": [
+    1.11,
+    1.57
+   ],
+   "after_unload_trim_rss": [
+    0.1,
+    0.1
+   ]
+  },
+  "c_mimalloc": {
+   "pass1_end_rss": 13.58,
+   "pass1_hwm": 14.63,
+   "pass2_end_rss": 15.74,
+   "hwm": 17.11,
+   "idle_rss": 15.74
+  },
+  "c_mimalloc_unload": {
+   "pass1_end_rss": 13.41,
+   "pass1_hwm": 14.87,
+   "pass2_end_rss": 13.52,
+   "hwm": 14.93,
+   "idle_rss": 1.86,
+   "after_unload_rss": [
+    1.29,
+    1.86
+   ]
+  },
+  "c_jemalloc": {
+   "pass1_end_rss": 13.38,
+   "pass1_hwm": 14.08,
+   "pass2_end_rss": 14.83,
+   "hwm": 15.53,
+   "idle_rss": 14.83
+  },
+  "c_jemalloc_unload": {
+   "pass1_end_rss": 13.4,
+   "pass1_hwm": 14.1,
+   "pass2_end_rss": 13.43,
+   "hwm": 14.11,
+   "idle_rss": 1.78,
+   "after_unload_rss": [
+    1.12,
+    1.78
+   ]
+  },
+  "d_no_arena": {
+   "pass1_end_rss": 2.64,
+   "pass1_hwm": 3.47,
+   "pass2_end_rss": 2.8,
+   "hwm": 3.79,
+   "idle_rss": 2.8
+  },
+  "d_no_arena_trim_each_chosen": {
+   "pass1_end_rss": 2.09,
+   "pass1_hwm": 3.27,
+   "pass2_end_rss": 2.08,
+   "hwm": 3.7,
+   "idle_rss": 2.08
+  }
+ },
+ "worker_measurements": {
+  "fix-w1": {
+   "workers": 1,
+   "clients": 1,
+   "passes": 2,
+   "wall_seconds": 749.05,
+   "service_vmhwm_gib": 3.767,
+   "service_vmrss_after_gib": 2.098,
+   "failed_gates": 0,
+   "passed": true
+  },
+  "fix-w2": {
+   "workers": 2,
+   "clients": 2,
+   "passes": 2,
+   "wall_seconds": 814.81,
+   "service_vmhwm_gib": 6.57,
+   "service_vmrss_after_gib": 4.032,
+   "failed_gates": 0,
+   "passed": true
+  },
+  "fix-w3": {
+   "workers": 3,
+   "clients": 2,
+   "passes": 2,
+   "wall_seconds": 809.97,
+   "service_vmhwm_gib": 6.661,
+   "service_vmrss_after_gib": 4.042,
+   "failed_gates": 0,
+   "passed": true
+  },
+  "fix-w3c3": {
+   "workers": 3,
+   "clients": 3,
+   "passes": 2,
+   "wall_seconds": 944.05,
+   "service_vmhwm_gib": 10.178,
+   "service_vmrss_after_gib": 5.999,
+   "failed_gates": 0,
+   "passed": true
+  }
+ },
+ "acceptance": {
+  "schema": "hades-extractor-acceptance-v1",
+  "date": "2026-12-15",
+  "docling_rs_version": "2.100.1",
+  "workers": 1,
+  "clients": 1,
+  "passes": 2,
+  "wall_seconds": 749.05,
+  "service_vmhwm_kib": 3950108,
+  "service_vmhwm_gib": 3.767,
+  "service_vmrss_after_kib": 2199936,
+  "service_vmrss_after_gib": 2.098,
+  "thresholds": {
+   "recall": {
+    "2607.08716v1.pdf": 0.992,
+    "2608.17528v1.pdf": 0.949,
+    "2611.06500v1.pdf": 0.846,
+    "BourdieuTechandTech.pdf": 0.956,
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 0.943,
+    "Latour_Mixing.pdf": 0.879,
+    "Tapered_Language_Models_2606.23670v1.pdf": 0.97
+   },
+   "recall_rule": "s7 value minus 0.005",
+   "glued_max_ratio": 0.1,
+   "photo_max_tokens": 5,
+   "peak_limit_gib": 12
+  },
+  "glued_baseline": {
+   "file": "Latour_Mixing.pdf",
+   "no_ocr_glued": 388,
+   "no_ocr_seconds": 5.13
+  },
+  "pdftotext_tokens": {
+   "2607.08716v1.pdf": 6767,
+   "2608.17528v1.pdf": 9281,
+   "2611.06500v1.pdf": 8754,
+   "BourdieuTechandTech.pdf": 10702,
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 5761,
+   "Latour_Mixing.pdf": 8206,
+   "Tapered_Language_Models_2606.23670v1.pdf": 7904
+  },
+  "files": {
+   "2607.08716v1.pdf": {
+    "ok": true,
+    "seconds": 25.11,
+    "tokens": 6994,
+    "tables": 4,
+    "equations": 4,
+    "images": 2,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "12",
+    "extractor": "docling-rs",
+    "recall": 0.9972
+   },
+   "2608.17528v1.pdf": {
+    "ok": true,
+    "seconds": 78.45,
+    "tokens": 9644,
+    "tables": 2,
+    "equations": 18,
+    "images": 13,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "21",
+    "extractor": "docling-rs",
+    "recall": 0.9889
+   },
+   "2611.06500v1.pdf": {
+    "ok": true,
+    "seconds": 60.21,
+    "tokens": 9989,
+    "tables": 4,
+    "equations": 15,
+    "images": 7,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "17",
+    "extractor": "docling-rs",
+    "recall": 0.9872
+   },
+   "BourdieuTechandTech.pdf": {
+    "ok": true,
+    "seconds": 1.66,
+    "tokens": 10292,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "23",
+    "extractor": "docling-rs",
+    "recall": 0.9611
+   },
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+    "ok": true,
+    "seconds": 161.17,
+    "tokens": 6202,
+    "tables": 1,
+    "equations": 27,
+    "images": 3,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9844
+   },
+   "Latour_Mixing.pdf": {
+    "ok": true,
+    "seconds": 19.55,
+    "tokens": 9218,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "true",
+    "ocr_mode": "full_page",
+    "num_pages": "13",
+    "extractor": "docling-rs",
+    "recall": 0.8836,
+    "glued": 30,
+    "glued_ratio": 0.0773
+   },
+   "Tapered_Language_Models_2606.23670v1.pdf": {
+    "ok": true,
+    "seconds": 29.97,
+    "tokens": 8149,
+    "tables": 3,
+    "equations": 9,
+    "images": 6,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9916
+   },
+   "chart-tapered-p9.png": {
+    "ok": true,
+    "seconds": 1.38,
+    "tokens": 33,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Relative Layer Depth": true
+    }
+   },
+   "diagram-agent.png": {
+    "ok": true,
+    "seconds": 2.27,
+    "tokens": 113,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Memory Agent": true,
+     "Should trigger?": true
+    }
+   },
+   "page-render-tapered-p2.png": {
+    "ok": true,
+    "seconds": 4.79,
+    "tokens": 605,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "photo-lake.jpg": {
+    "ok": true,
+    "seconds": 0.94,
+    "tokens": 0,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "tapered.tar.gz": {
+    "ok": true,
+    "seconds": 1.55,
+    "tokens": 5613,
+    "tables": 3,
+    "equations": 469,
+    "images": 4,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "0",
+    "extractor": "docling-rs",
+    "title_found": true,
+    "display_formulas": 7
+   }
+  },
+  "other_runs": [
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 18.38,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 78.79,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 58.64,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 1.57,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 141.62,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 18.32,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 36.17,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.08,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 1.99,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.06,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.65,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.74,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   }
+  ],
+  "gates": [
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "peak_rss",
+    "file": "service",
+    "measured": 3950108,
+    "threshold": "< 12582912 KiB (12 GiB)",
+    "passed": true
+   }
+  ],
+  "failed_gates": 0,
+  "passed": true
+ },
+ "workers_2": {
+  "schema": "hades-extractor-acceptance-v1",
+  "date": "2026-12-15",
+  "docling_rs_version": "2.100.1",
+  "workers": 2,
+  "clients": 2,
+  "passes": 2,
+  "wall_seconds": 814.81,
+  "service_vmhwm_kib": 6889136,
+  "service_vmhwm_gib": 6.57,
+  "service_vmrss_after_kib": 4228064,
+  "service_vmrss_after_gib": 4.032,
+  "thresholds": {
+   "recall": {
+    "2607.08716v1.pdf": 0.992,
+    "2608.17528v1.pdf": 0.949,
+    "2611.06500v1.pdf": 0.846,
+    "BourdieuTechandTech.pdf": 0.956,
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 0.943,
+    "Latour_Mixing.pdf": 0.879,
+    "Tapered_Language_Models_2606.23670v1.pdf": 0.97
+   },
+   "recall_rule": "s7 value minus 0.005",
+   "glued_max_ratio": 0.1,
+   "photo_max_tokens": 5,
+   "peak_limit_gib": 12
+  },
+  "glued_baseline": {
+   "file": "Latour_Mixing.pdf",
+   "no_ocr_glued": 388,
+   "no_ocr_seconds": 5.04
+  },
+  "pdftotext_tokens": {
+   "2607.08716v1.pdf": 6767,
+   "2608.17528v1.pdf": 9281,
+   "2611.06500v1.pdf": 8754,
+   "BourdieuTechandTech.pdf": 10702,
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 5761,
+   "Latour_Mixing.pdf": 8206,
+   "Tapered_Language_Models_2606.23670v1.pdf": 7904
+  },
+  "files": {
+   "2607.08716v1.pdf": {
+    "ok": true,
+    "seconds": 34.7,
+    "tokens": 6994,
+    "tables": 4,
+    "equations": 4,
+    "images": 2,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "12",
+    "extractor": "docling-rs",
+    "recall": 0.9972
+   },
+   "2608.17528v1.pdf": {
+    "ok": true,
+    "seconds": 94.38,
+    "tokens": 9644,
+    "tables": 2,
+    "equations": 18,
+    "images": 13,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "21",
+    "extractor": "docling-rs",
+    "recall": 0.9889
+   },
+   "2611.06500v1.pdf": {
+    "ok": true,
+    "seconds": 67.42,
+    "tokens": 9989,
+    "tables": 4,
+    "equations": 15,
+    "images": 7,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "17",
+    "extractor": "docling-rs",
+    "recall": 0.9872
+   },
+   "BourdieuTechandTech.pdf": {
+    "ok": true,
+    "seconds": 2.35,
+    "tokens": 10292,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "23",
+    "extractor": "docling-rs",
+    "recall": 0.9611
+   },
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+    "ok": true,
+    "seconds": 148.42,
+    "tokens": 6202,
+    "tables": 1,
+    "equations": 27,
+    "images": 3,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9844
+   },
+   "Latour_Mixing.pdf": {
+    "ok": true,
+    "seconds": 29.91,
+    "tokens": 9218,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "true",
+    "ocr_mode": "full_page",
+    "num_pages": "13",
+    "extractor": "docling-rs",
+    "recall": 0.8836,
+    "glued": 30,
+    "glued_ratio": 0.0773
+   },
+   "Tapered_Language_Models_2606.23670v1.pdf": {
+    "ok": true,
+    "seconds": 39.14,
+    "tokens": 8149,
+    "tables": 3,
+    "equations": 9,
+    "images": 6,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9916
+   },
+   "chart-tapered-p9.png": {
+    "ok": true,
+    "seconds": 1.78,
+    "tokens": 33,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Relative Layer Depth": true
+    }
+   },
+   "diagram-agent.png": {
+    "ok": true,
+    "seconds": 2.52,
+    "tokens": 113,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Memory Agent": true,
+     "Should trigger?": true
+    }
+   },
+   "page-render-tapered-p2.png": {
+    "ok": true,
+    "seconds": 5.17,
+    "tokens": 605,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "photo-lake.jpg": {
+    "ok": true,
+    "seconds": 1.17,
+    "tokens": 0,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "tapered.tar.gz": {
+    "ok": true,
+    "seconds": 1.8,
+    "tokens": 5613,
+    "tables": 3,
+    "equations": 469,
+    "images": 4,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "0",
+    "extractor": "docling-rs",
+    "title_found": true,
+    "display_formulas": 7
+   }
+  },
+  "other_runs": [
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 20.01,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 82.19,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 59.92,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 1.87,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 141.83,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 21.02,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 41.07,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.41,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.16,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.41,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.94,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.99,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 34.64,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 94.19,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 74.95,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.05,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 145.98,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 28.45,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 39.06,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.4,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.5,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 5.13,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 1.2,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 2.33,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 20.19,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 87.36,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 62.98,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.46,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 141.89,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 22.26,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 37.57,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.04,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 1.89,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.02,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.6,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.69,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   }
+  ],
+  "gates": [
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "peak_rss",
+    "file": "service",
+    "measured": 6889136,
+    "threshold": "< 12582912 KiB (12 GiB)",
+    "passed": true
+   }
+  ],
+  "failed_gates": 0,
+  "passed": true
+ },
+ "workers_3": {
+  "schema": "hades-extractor-acceptance-v1",
+  "date": "2026-12-15",
+  "docling_rs_version": "2.100.1",
+  "workers": 3,
+  "clients": 2,
+  "passes": 2,
+  "wall_seconds": 809.97,
+  "service_vmhwm_kib": 6984804,
+  "service_vmhwm_gib": 6.661,
+  "service_vmrss_after_kib": 4238036,
+  "service_vmrss_after_gib": 4.042,
+  "thresholds": {
+   "recall": {
+    "2607.08716v1.pdf": 0.992,
+    "2608.17528v1.pdf": 0.949,
+    "2611.06500v1.pdf": 0.846,
+    "BourdieuTechandTech.pdf": 0.956,
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 0.943,
+    "Latour_Mixing.pdf": 0.879,
+    "Tapered_Language_Models_2606.23670v1.pdf": 0.97
+   },
+   "recall_rule": "s7 value minus 0.005",
+   "glued_max_ratio": 0.1,
+   "photo_max_tokens": 5,
+   "peak_limit_gib": 12
+  },
+  "glued_baseline": {
+   "file": "Latour_Mixing.pdf",
+   "no_ocr_glued": 388,
+   "no_ocr_seconds": 5.09
+  },
+  "pdftotext_tokens": {
+   "2607.08716v1.pdf": 6767,
+   "2608.17528v1.pdf": 9281,
+   "2611.06500v1.pdf": 8754,
+   "BourdieuTechandTech.pdf": 10702,
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 5761,
+   "Latour_Mixing.pdf": 8206,
+   "Tapered_Language_Models_2606.23670v1.pdf": 7904
+  },
+  "files": {
+   "2607.08716v1.pdf": {
+    "ok": true,
+    "seconds": 33.81,
+    "tokens": 6994,
+    "tables": 4,
+    "equations": 4,
+    "images": 2,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "12",
+    "extractor": "docling-rs",
+    "recall": 0.9972
+   },
+   "2608.17528v1.pdf": {
+    "ok": true,
+    "seconds": 96.16,
+    "tokens": 9644,
+    "tables": 2,
+    "equations": 18,
+    "images": 13,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "21",
+    "extractor": "docling-rs",
+    "recall": 0.9889
+   },
+   "2611.06500v1.pdf": {
+    "ok": true,
+    "seconds": 65.4,
+    "tokens": 9989,
+    "tables": 4,
+    "equations": 15,
+    "images": 7,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "17",
+    "extractor": "docling-rs",
+    "recall": 0.9872
+   },
+   "BourdieuTechandTech.pdf": {
+    "ok": true,
+    "seconds": 1.78,
+    "tokens": 10292,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "23",
+    "extractor": "docling-rs",
+    "recall": 0.9611
+   },
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+    "ok": true,
+    "seconds": 145.16,
+    "tokens": 6202,
+    "tables": 1,
+    "equations": 27,
+    "images": 3,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9844
+   },
+   "Latour_Mixing.pdf": {
+    "ok": true,
+    "seconds": 28.79,
+    "tokens": 9218,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "true",
+    "ocr_mode": "full_page",
+    "num_pages": "13",
+    "extractor": "docling-rs",
+    "recall": 0.8836,
+    "glued": 30,
+    "glued_ratio": 0.0773
+   },
+   "Tapered_Language_Models_2606.23670v1.pdf": {
+    "ok": true,
+    "seconds": 36.9,
+    "tokens": 8149,
+    "tables": 3,
+    "equations": 9,
+    "images": 6,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9916
+   },
+   "chart-tapered-p9.png": {
+    "ok": true,
+    "seconds": 1.37,
+    "tokens": 33,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Relative Layer Depth": true
+    }
+   },
+   "diagram-agent.png": {
+    "ok": true,
+    "seconds": 2.57,
+    "tokens": 113,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Memory Agent": true,
+     "Should trigger?": true
+    }
+   },
+   "page-render-tapered-p2.png": {
+    "ok": true,
+    "seconds": 4.58,
+    "tokens": 605,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "photo-lake.jpg": {
+    "ok": true,
+    "seconds": 1.24,
+    "tokens": 0,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "tapered.tar.gz": {
+    "ok": true,
+    "seconds": 2.11,
+    "tokens": 5613,
+    "tables": 3,
+    "equations": 469,
+    "images": 4,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "0",
+    "extractor": "docling-rs",
+    "title_found": true,
+    "display_formulas": 7
+   }
+  },
+  "other_runs": [
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 19.06,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 85.81,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 69.07,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.71,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 139.88,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 26.19,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 38.55,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.11,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.27,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.16,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.66,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.6,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 33.58,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 86.03,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 70.46,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.09,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 144.88,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 27.28,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 40.58,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.75,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.49,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 5.08,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 1.22,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.91,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 22.75,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 87.31,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 63.45,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 1.79,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 137.99,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 24.73,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 40.5,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.1,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.22,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.31,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.89,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.88,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   }
+  ],
+  "gates": [
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "peak_rss",
+    "file": "service",
+    "measured": 6984804,
+    "threshold": "< 12582912 KiB (12 GiB)",
+    "passed": true
+   }
+  ],
+  "failed_gates": 0,
+  "passed": true
+ },
+ "workers_3_three_clients": {
+  "schema": "hades-extractor-acceptance-v1",
+  "date": "2026-12-15",
+  "docling_rs_version": "2.100.1",
+  "workers": 3,
+  "clients": 3,
+  "passes": 2,
+  "wall_seconds": 944.05,
+  "service_vmhwm_kib": 10672380,
+  "service_vmhwm_gib": 10.178,
+  "service_vmrss_after_kib": 6290488,
+  "service_vmrss_after_gib": 5.999,
+  "thresholds": {
+   "recall": {
+    "2607.08716v1.pdf": 0.992,
+    "2608.17528v1.pdf": 0.949,
+    "2611.06500v1.pdf": 0.846,
+    "BourdieuTechandTech.pdf": 0.956,
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 0.943,
+    "Latour_Mixing.pdf": 0.879,
+    "Tapered_Language_Models_2606.23670v1.pdf": 0.97
+   },
+   "recall_rule": "s7 value minus 0.005",
+   "glued_max_ratio": 0.1,
+   "photo_max_tokens": 5,
+   "peak_limit_gib": 12
+  },
+  "glued_baseline": {
+   "file": "Latour_Mixing.pdf",
+   "no_ocr_glued": 388,
+   "no_ocr_seconds": 5.14
+  },
+  "pdftotext_tokens": {
+   "2607.08716v1.pdf": 6767,
+   "2608.17528v1.pdf": 9281,
+   "2611.06500v1.pdf": 8754,
+   "BourdieuTechandTech.pdf": 10702,
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": 5761,
+   "Latour_Mixing.pdf": 8206,
+   "Tapered_Language_Models_2606.23670v1.pdf": 7904
+  },
+  "files": {
+   "2607.08716v1.pdf": {
+    "ok": true,
+    "seconds": 38.93,
+    "tokens": 6994,
+    "tables": 4,
+    "equations": 4,
+    "images": 2,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "12",
+    "extractor": "docling-rs",
+    "recall": 0.9972
+   },
+   "2608.17528v1.pdf": {
+    "ok": true,
+    "seconds": 107.9,
+    "tokens": 9644,
+    "tables": 2,
+    "equations": 18,
+    "images": 13,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "21",
+    "extractor": "docling-rs",
+    "recall": 0.9889
+   },
+   "2611.06500v1.pdf": {
+    "ok": true,
+    "seconds": 84.37,
+    "tokens": 9989,
+    "tables": 4,
+    "equations": 15,
+    "images": 7,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "17",
+    "extractor": "docling-rs",
+    "recall": 0.9872
+   },
+   "BourdieuTechandTech.pdf": {
+    "ok": true,
+    "seconds": 4.12,
+    "tokens": 10292,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "23",
+    "extractor": "docling-rs",
+    "recall": 0.9611
+   },
+   "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+    "ok": true,
+    "seconds": 152.0,
+    "tokens": 6202,
+    "tables": 1,
+    "equations": 27,
+    "images": 3,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9844
+   },
+   "Latour_Mixing.pdf": {
+    "ok": true,
+    "seconds": 24.79,
+    "tokens": 9218,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "true",
+    "ocr_mode": "full_page",
+    "num_pages": "13",
+    "extractor": "docling-rs",
+    "recall": 0.8836,
+    "glued": 30,
+    "glued_ratio": 0.0773
+   },
+   "Tapered_Language_Models_2606.23670v1.pdf": {
+    "ok": true,
+    "seconds": 55.43,
+    "tokens": 8149,
+    "tables": 3,
+    "equations": 9,
+    "images": 6,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "15",
+    "extractor": "docling-rs",
+    "recall": 0.9916
+   },
+   "chart-tapered-p9.png": {
+    "ok": true,
+    "seconds": 2.04,
+    "tokens": 33,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Relative Layer Depth": true
+    }
+   },
+   "diagram-agent.png": {
+    "ok": true,
+    "seconds": 2.84,
+    "tokens": 113,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs",
+    "strings_found": {
+     "Memory Agent": true,
+     "Should trigger?": true
+    }
+   },
+   "page-render-tapered-p2.png": {
+    "ok": true,
+    "seconds": 5.39,
+    "tokens": 605,
+    "tables": 0,
+    "equations": 0,
+    "images": 1,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "photo-lake.jpg": {
+    "ok": true,
+    "seconds": 1.29,
+    "tokens": 0,
+    "tables": 0,
+    "equations": 0,
+    "images": 0,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "1",
+    "extractor": "docling-rs"
+   },
+   "tapered.tar.gz": {
+    "ok": true,
+    "seconds": 2.2,
+    "tokens": 5613,
+    "tables": 3,
+    "equations": 469,
+    "images": 4,
+    "scanned": "false",
+    "ocr_mode": "auto",
+    "num_pages": "0",
+    "extractor": "docling-rs",
+    "title_found": true,
+    "display_formulas": 7
+   }
+  },
+  "other_runs": [
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 20.79,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 93.19,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 68.46,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.1,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 152.81,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 20.53,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 58.48,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.38,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 3.03,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 4.2,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.82,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 2.06,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 45.2,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 101.5,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 82.23,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 3.08,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 169.34,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 34.7,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 42.81,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.81,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 3.23,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 5.29,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 1.35,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 2.46,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 24.66,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 91.74,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 70.38,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.19,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 163.77,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 20.74,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 48.55,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.27,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 2.1,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.41,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.71,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.57,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 45.1,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 108.88,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 72.93,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.68,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 177.41,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 32.36,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 46.54,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.91,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 3.12,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 5.64,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 1.83,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 2.18,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   },
+   {
+    "2607.08716v1.pdf": {
+     "ok": true,
+     "seconds": 25.31,
+     "tokens": 6994,
+     "tables": 4,
+     "equations": 4,
+     "images": 2,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "12",
+     "extractor": "docling-rs",
+     "recall": 0.9972
+    },
+    "2608.17528v1.pdf": {
+     "ok": true,
+     "seconds": 100.79,
+     "tokens": 9644,
+     "tables": 2,
+     "equations": 18,
+     "images": 13,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "21",
+     "extractor": "docling-rs",
+     "recall": 0.9889
+    },
+    "2611.06500v1.pdf": {
+     "ok": true,
+     "seconds": 79.13,
+     "tokens": 9989,
+     "tables": 4,
+     "equations": 15,
+     "images": 7,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "17",
+     "extractor": "docling-rs",
+     "recall": 0.9872
+    },
+    "BourdieuTechandTech.pdf": {
+     "ok": true,
+     "seconds": 2.39,
+     "tokens": 10292,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "23",
+     "extractor": "docling-rs",
+     "recall": 0.9611
+    },
+    "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf": {
+     "ok": true,
+     "seconds": 168.52,
+     "tokens": 6202,
+     "tables": 1,
+     "equations": 27,
+     "images": 3,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9844
+    },
+    "Latour_Mixing.pdf": {
+     "ok": true,
+     "seconds": 22.21,
+     "tokens": 9218,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "true",
+     "ocr_mode": "full_page",
+     "num_pages": "13",
+     "extractor": "docling-rs",
+     "recall": 0.8836,
+     "glued": 30,
+     "glued_ratio": 0.0773
+    },
+    "Tapered_Language_Models_2606.23670v1.pdf": {
+     "ok": true,
+     "seconds": 36.62,
+     "tokens": 8149,
+     "tables": 3,
+     "equations": 9,
+     "images": 6,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "15",
+     "extractor": "docling-rs",
+     "recall": 0.9916
+    },
+    "chart-tapered-p9.png": {
+     "ok": true,
+     "seconds": 1.07,
+     "tokens": 33,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Relative Layer Depth": true
+     }
+    },
+    "diagram-agent.png": {
+     "ok": true,
+     "seconds": 1.99,
+     "tokens": 113,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs",
+     "strings_found": {
+      "Memory Agent": true,
+      "Should trigger?": true
+     }
+    },
+    "page-render-tapered-p2.png": {
+     "ok": true,
+     "seconds": 3.07,
+     "tokens": 605,
+     "tables": 0,
+     "equations": 0,
+     "images": 1,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "photo-lake.jpg": {
+     "ok": true,
+     "seconds": 0.63,
+     "tokens": 0,
+     "tables": 0,
+     "equations": 0,
+     "images": 0,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "1",
+     "extractor": "docling-rs"
+    },
+    "tapered.tar.gz": {
+     "ok": true,
+     "seconds": 1.7,
+     "tokens": 5613,
+     "tables": 3,
+     "equations": 469,
+     "images": 4,
+     "scanned": "false",
+     "ocr_mode": "auto",
+     "num_pages": "0",
+     "extractor": "docling-rs",
+     "title_found": true,
+     "display_formulas": 7
+    }
+   }
+  ],
+  "gates": [
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client0/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client0/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client0/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client0/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client0/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client1/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client1/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client1/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client1/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client1/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client2/pass0:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass0:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass0:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass0:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client2/pass0:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client2/pass0:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client2/pass0:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:2607.08716v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:2607.08716v1.pdf",
+    "measured": 0.9972,
+    "threshold": 0.992,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:2607.08716v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:2608.17528v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:2608.17528v1.pdf",
+    "measured": 0.9889,
+    "threshold": 0.949,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:2608.17528v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:2611.06500v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:2611.06500v1.pdf",
+    "measured": 0.9872,
+    "threshold": 0.846,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:2611.06500v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:BourdieuTechandTech.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:BourdieuTechandTech.pdf",
+    "measured": 0.9611,
+    "threshold": 0.956,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:BourdieuTechandTech.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": 0.9844,
+    "threshold": 0.943,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:Latour_Mixing.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:Latour_Mixing.pdf",
+    "measured": 0.8836,
+    "threshold": 0.879,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:Latour_Mixing.pdf",
+    "measured": "true",
+    "threshold": "true",
+    "passed": true
+   },
+   {
+    "gate": "glued_words",
+    "file": "client2/pass1:Latour_Mixing.pdf",
+    "measured": 30,
+    "threshold": "<= 0.1 x 388 = 38.8",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "recall",
+    "file": "client2/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": 0.9916,
+    "threshold": 0.97,
+    "passed": true
+   },
+   {
+    "gate": "scanned",
+    "file": "client2/pass1:Tapered_Language_Models_2606.23670v1.pdf",
+    "measured": "false",
+    "threshold": "false",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass1:chart-tapered-p9.png",
+    "measured": true,
+    "threshold": "contains 'Relative Layer Depth'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Memory Agent'",
+    "passed": true
+   },
+   {
+    "gate": "image_string",
+    "file": "client2/pass1:diagram-agent.png",
+    "measured": true,
+    "threshold": "contains 'Should trigger?'",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:page-render-tapered-p2.png",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:photo-lake.jpg",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "photo_near_empty",
+    "file": "client2/pass1:photo-lake.jpg",
+    "measured": 0,
+    "threshold": "<= 5 tokens",
+    "passed": true
+   },
+   {
+    "gate": "extract_succeeds",
+    "file": "client2/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": true,
+    "passed": true
+   },
+   {
+    "gate": "archive_title",
+    "file": "client2/pass1:tapered.tar.gz",
+    "measured": true,
+    "threshold": "contains 'Tapered Language Models'",
+    "passed": true
+   },
+   {
+    "gate": "archive_formula",
+    "file": "client2/pass1:tapered.tar.gz",
+    "measured": 7,
+    "threshold": ">= 1 display formula",
+    "passed": true
+   },
+   {
+    "gate": "peak_rss",
+    "file": "service",
+    "measured": 10672380,
+    "threshold": "< 12582912 KiB (12 GiB)",
+    "passed": true
+   }
+  ],
+  "failed_gates": 0,
+  "passed": true
+ }
+}

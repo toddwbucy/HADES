@@ -21,6 +21,10 @@ pub const REQUIRED_MODELS: &[&str] = &[
     "code_formula/tokenizer.json",
 ];
 
+/// Conversions at once when `HADES_EXTRACTOR_WORKERS` is unset. See
+/// `Config::from_lookup` for the measurement behind it.
+pub const DEFAULT_WORKERS: usize = 3;
+
 #[derive(thiserror::Error, Debug)]
 pub enum ConfigError {
     #[error("HADES_EXTRACTOR_DEVICE={0:?} is not supported; only cpu")]
@@ -107,8 +111,18 @@ impl Config {
             900,
         )?;
         let idle_timeout = (idle_secs > 0).then(|| Duration::from_secs(idle_secs));
-        let workers: usize =
-            parse_num("HADES_EXTRACTOR_WORKERS", get("HADES_EXTRACTOR_WORKERS"), 2)?;
+        // Measured on VM 180 (docs/evidence/rust-extractor-acceptance-2026-12-14.json):
+        // the default is the largest worker count whose peak stays under the
+        // 12 GiB budget, 4 GiB below the unit's MemoryMax=16G. Two passes over
+        // the s8 corpus peaked at 3.8 GiB with 1 worker, 6.6 GiB with 2 and
+        // 10.2 GiB with 3 serving three clients at once. Each worker loads its
+        // own pipeline, about 3.4 GiB apiece at that rate, so 4 was not run:
+        // the estimate is past 12 GiB.
+        let workers: usize = parse_num(
+            "HADES_EXTRACTOR_WORKERS",
+            get("HADES_EXTRACTOR_WORKERS"),
+            DEFAULT_WORKERS,
+        )?;
         if workers == 0 {
             return Err(ConfigError::Invalid {
                 key: "HADES_EXTRACTOR_WORKERS",
@@ -194,7 +208,7 @@ mod tests {
         assert_eq!(c.socket, PathBuf::from("/run/hades/extractor.sock"));
         assert!(c.ocr && c.picture_ocr && c.formula_enrichment);
         assert_eq!(c.idle_timeout, Some(Duration::from_secs(900)));
-        assert_eq!(c.workers, 2);
+        assert_eq!(c.workers, 3);
     }
 
     #[test]

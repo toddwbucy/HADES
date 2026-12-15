@@ -283,7 +283,7 @@ for the system unit, or from the user unit's environment.
 | `HADES_EXTRACTOR_PICTURE_OCR` | `true` | picture OCR |
 | `HADES_EXTRACTOR_FORMULA_ENRICHMENT` | `true` | formula LaTeX |
 | `HADES_EXTRACTOR_IDLE_TIMEOUT` | `900` | seconds before models unload, `0` never |
-| `HADES_EXTRACTOR_WORKERS` | `2` | conversions at once |
+| `HADES_EXTRACTOR_WORKERS` | `3` | conversions at once, measured on VM 180 (see "Memory budget") |
 | `DOCLING_RS_MODELS_DIR` | none, required | model directory |
 
 - The service refuses to start if:
@@ -351,6 +351,11 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
   12 GiB, leaving 4 GiB of margin under `MemoryMax`. The builder measures it
   on VM 180 with the acceptance corpus and records it. If one worker is all
   that fits, the default is 1.
+- Measured on 2026-12-14: the default is 3. Two passes over the corpus peaked
+  at 3.8 GiB with 1 worker, 6.6 GiB with 2, and 10.2 GiB with 3 serving three
+  clients. That holds only with ONNX Runtime's CPU arena off. With it on, one
+  worker kept 15 GiB after two passes. See
+  `docs/evidence/rust-extractor-acceptance-2026-12-14.json`.
 
 ### Unit
 
