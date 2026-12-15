@@ -69,7 +69,9 @@ pub enum ArchiveError {
     MetadataLimit,
     #[error("Source expanded size exceeds limit of {0} bytes")]
     SourceLimit(u64),
-    #[error("no main .tex file in archive")]
+    // Python's wording, which clients have seen; the parenthesis covers the
+    // case Python did not have, several .tex files and no `\documentclass`.
+    #[error("No .tex files found in archive (no main .tex file)")]
     NoMainTex,
     #[error("unsafe member path: {0}")]
     UnsafePath(String),
@@ -672,7 +674,8 @@ mod tests {
             &tar_bytes(&[("a.tex", b"x"), ("b.tex", b"y")]),
         );
         assert!(
-            err_of(unpack_latex(&two, &ArchiveLimits::default())).contains("no main .tex file")
+            err_of(unpack_latex(&two, &ArchiveLimits::default()))
+                .contains("No .tex files found in archive")
         );
     }
 

@@ -112,6 +112,33 @@ fn text_ops(mode: i64) -> Vec<Operation> {
 
 /// Build a PDF with the given pages and return its bytes.
 pub fn build_pdf(pages: &[PageSpec]) -> Vec<u8> {
+    let mut doc = build_doc(pages);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+/// Build a PDF whose non-stream objects (the catalog, the page tree and
+/// pages included) live in FlateDecode object streams (`/Type /ObjStm`) under
+/// a cross-reference stream, plus a `padding`-byte string object stored with
+/// them. The padding compresses to almost nothing, so a small file inflates to
+/// more than `padding` bytes while it loads.
+pub fn build_pdf_with_object_stream(pages: &[PageSpec], padding: usize) -> Vec<u8> {
+    let mut doc = build_doc(pages);
+    doc.add_object(Object::string_literal(vec![b'a'; padding]));
+    let options = lopdf::SaveOptions::builder()
+        .use_object_streams(true)
+        .use_xref_streams(true)
+        .max_objects_per_stream(1000)
+        // The builder's default level is 0, which stores the stream raw.
+        .compression_level(6)
+        .build();
+    let mut bytes = Vec::new();
+    doc.save_with_options(&mut bytes, options).unwrap();
+    bytes
+}
+
+fn build_doc(pages: &[PageSpec]) -> Document {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
     let font_id = doc.add_object(dictionary! {
@@ -211,10 +238,7 @@ pub fn build_pdf(pages: &[PageSpec]) -> Vec<u8> {
     );
     let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     doc.trailer.set("Root", catalog_id);
-
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
+    doc
 }
 
 /// Build a PDF and write it into `dir`, returning its path.

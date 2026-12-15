@@ -45,10 +45,13 @@ use crate::scanned;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// PDFs above this skip scanned detection and convert with OCR `auto`.
-/// `lopdf::Document::load` inflates object and xref streams with no cap, so
-/// the per-page content bound in `scanned` does not cover a bomb hidden there;
-/// the unit's `MemoryMax` is only the outer backstop.
-const MAX_SCAN_PDF_BYTES: u64 = 512 * 1024 * 1024;
+/// Uploads are at most 8 MiB, so only a large PDF named by path reaches it.
+///
+/// `scanned` caps each object, xref and page stream it inflates, but not
+/// their total: the objects a load retains across many capped streams are
+/// bounded only by this gate and the unit's `MemoryMax`. `catch_unwind`
+/// covers a panic in lopdf, not an abort (a stack overflow or an OOM kill).
+const MAX_SCAN_PDF_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Python refused a per-request OCR setting that differed from the service's,
 /// with this message, as INTERNAL.
@@ -313,8 +316,9 @@ fn check_input(path: &Path) -> Result<(), Failure> {
         Err(e) => return Err(internal(format!("Failed to read file: {e}"))),
     };
     if !meta.is_file() {
+        // Python's "Not a file: {path}", with the reason spelled out.
         return Err(internal(format!(
-            "{} is not a regular file",
+            "Not a file: {} (not a regular file)",
             path.display()
         )));
     }
@@ -504,20 +508,43 @@ impl<C: Converter> Inner<C> {
             });
         };
 
+        // Python's condition, checked where Python checked it: after the path
+        // checks, and only on the paths that reached its Docling backend. A
+        // falsy `use_ocr` defers to the service, so only `true` against a
+        // service with OCR off differs. Its plain-text and LaTeX archive
+        // paths never consulted the policy, so passthrough and LaTeX
+        // archives do not here either; a METS archive went to Docling and is
+        // checked.
+        let ocr_policy = || {
+            if req.use_ocr && !self.config.ocr {
+                Err(internal(OCR_MISMATCH))
+            } else {
+                Ok(())
+            }
+        };
+
         // `unpacked` owns the archive's temp dir; it lives until the
         // conversion returns and is dropped right after.
         let (target, scanned, unpacked): (PathBuf, Scanned, Option<UnpackedSource>) = match route {
-            Route::DoclingPdf => (path.clone(), detect_scanned(&path), None),
+            Route::DoclingPdf => {
+                ocr_policy()?;
+                (path.clone(), detect_scanned(&path), None)
+            }
             Route::LatexArchive => match probe(&path, &self.limits) {
-                Ok(ArchiveKind::Mets) => (path.clone(), Scanned::No, None),
+                Ok(ArchiveKind::Mets) => {
+                    ocr_policy()?;
+                    (path.clone(), Scanned::No, None)
+                }
                 Ok(ArchiveKind::Latex) => {
                     let source = unpack_latex(&path, &self.limits)
-                        .map_err(|e| internal(format!("Archive extraction failed: {e}")))?;
+                        .map_err(|e| internal(format!("LaTeX extraction failed: {e}")))?;
                     (source.main_tex.clone(), Scanned::No, Some(source))
                 }
-                Err(e) => return Err(internal(format!("Archive extraction failed: {e}"))),
+                // Python's LaTeX backend prefix, for the probe as well.
+                Err(e) => return Err(internal(format!("LaTeX extraction failed: {e}"))),
             },
             Route::Docling | Route::MetsArchive | Route::Passthrough => {
+                ocr_policy()?;
                 (path.clone(), Scanned::No, None)
             }
         };
@@ -738,12 +765,6 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
             Some(suffix) => route(Path::new(&format!("upload{suffix}"))),
             None => route(Path::new(&req.file_path)),
         };
-        // Python's condition: a falsy `use_ocr` defers to the service, so only
-        // `true` against a service with OCR off differs. Its plain-text path
-        // never consulted the policy, and neither does passthrough here.
-        if route != Route::Passthrough && req.use_ocr && !self.inner.config.ocr {
-            return Err(Status::internal(OCR_MISMATCH));
-        }
         tracing::info!(?route, upload_bytes = req.content.len(), "extract request");
         let inner = self.inner.clone();
         // Detached: dropping this handler future (a client disconnect or

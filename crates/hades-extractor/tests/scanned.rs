@@ -1,6 +1,6 @@
 mod common;
 
-use common::pdf_fixture::{PageSpec, write_pdf};
+use common::pdf_fixture::{PageSpec, build_pdf_with_object_stream, write_pdf};
 use hades_extractor::scanned::{ScanError, detect, detect_with_limit};
 
 const FULL: [f64; 6] = [612.0, 0.0, 0.0, 792.0, 0.0, 0.0];
@@ -134,4 +134,25 @@ fn repeated_form_draws_share_the_page_budget() {
     assert_eq!((v.scanned_pages, v.unreadable_pages), (1, 0));
     let v = detect_with_limit(&many, cap).unwrap();
     assert_eq!((v.scanned_pages, v.unreadable_pages), (0, 1));
+}
+
+/// `Document::load` inflates object streams eagerly, before any page cap
+/// applies. The load is capped too, and a stream over the cap fails detection
+/// (scanned "unknown") rather than inflating without bound.
+#[test]
+fn object_stream_bomb_fails_detection_not_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = [PageSpec::scanned()];
+    let bytes = build_pdf_with_object_stream(&pages, 256 * 1024);
+    assert!(bytes.len() < 16 * 1024, "fixture must be a small file");
+    let path = dir.path().join("bomb.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+
+    // Under the default cap the same file reads normally, so the failure
+    // below comes from the cap, not from the object-stream layout.
+    let v = detect(&path).unwrap();
+    assert_eq!((v.pages, v.scanned_pages), (1, 1));
+
+    let err = detect_with_limit(&path, 64 * 1024).unwrap_err();
+    assert!(matches!(err, ScanError::Parse(_)), "{err:?}");
 }

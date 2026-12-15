@@ -573,6 +573,46 @@ async fn latex_archive_converts_main_tex() {
     );
 }
 
+/// Python's LaTeX backend wording: "LaTeX extraction failed: …", and
+/// "No .tex files found in archive" when there is nothing to convert.
+#[tokio::test]
+async fn latex_archive_errors_keep_python_text() {
+    let h = harness(&[]).await;
+    let no_tex = h.file("figs.tar.gz", &tar_gz(&[("fig.txt", b"figure")]));
+    let s = status(
+        h.client
+            .extract_file(&no_tex, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Internal);
+    assert!(
+        s.message().starts_with("LaTeX extraction failed: "),
+        "{}",
+        s.message()
+    );
+    assert!(
+        s.message().contains("No .tex files found in archive"),
+        "{}",
+        s.message()
+    );
+    assert!(h.shared.calls().is_empty());
+}
+
+/// Python never consulted the OCR policy on its LaTeX archive path.
+#[tokio::test]
+async fn latex_archive_ignores_ocr_policy() {
+    let h = harness(&[("HADES_EXTRACTOR_OCR", "false")]).await;
+    let archive = h.file("src.tar.gz", &tar_gz(&[("paper.tex", PAPER_TEX)]));
+    let ocr = ExtractOptions {
+        use_ocr: true,
+        ..ExtractOptions::all()
+    };
+    let r = h.client.extract_file(&archive, ocr).await.unwrap();
+    assert_eq!(r.source_type, SourceType::Latex);
+    assert!(h.shared.calls()[0].path.ends_with("paper.tex"));
+}
+
 // ---------------------------------------------------------------------------
 // Review Focus 1: hostile upload names
 // ---------------------------------------------------------------------------
@@ -634,6 +674,11 @@ async fn upload_keeps_compound_tar_gz_suffix() {
     let s = status(err);
     assert_eq!(s.code(), Code::Internal);
     assert!(s.message().contains("not a tar archive"), "{}", s.message());
+    assert!(
+        s.message().starts_with("LaTeX extraction failed: "),
+        "{}",
+        s.message()
+    );
 
     h.client
         .extract_bytes("main.tex.gz", plain, ExtractOptions::all())
@@ -675,6 +720,7 @@ async fn missing_directory_and_unreadable_paths_fail() {
             "{}",
             s.message()
         );
+        assert!(s.message().starts_with("Not a file: "), "{}", s.message());
 
         let locked = h.file(&format!("locked.{ext}"), b"secret");
         use std::os::unix::fs::PermissionsExt;
@@ -1017,6 +1063,32 @@ async fn ocr_policy_mismatch_is_refused() {
     let on = harness(&[]).await;
     let md = on.file("paper.md", b"# x\n");
     on.client.extract_file(&md, ocr).await.unwrap();
+}
+
+/// Python checked the path before the OCR policy, so a missing file is
+/// reported as missing even when the request's OCR setting also differs.
+#[tokio::test]
+async fn missing_file_with_ocr_mismatch_reports_file_not_found() {
+    let h = harness(&[("HADES_EXTRACTOR_OCR", "false")]).await;
+    let ocr = ExtractOptions {
+        use_ocr: true,
+        ..ExtractOptions::all()
+    };
+    let missing = h.work.path().join("missing.md");
+    let s = status(
+        h.client
+            .extract_file(&missing, ocr.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Internal);
+    assert!(s.message().contains("File not found"), "{}", s.message());
+
+    let dir = h.work.path().join("dir.pdf");
+    std::fs::create_dir(&dir).unwrap();
+    let s = status(h.client.extract_file(&dir, ocr).await.unwrap_err());
+    assert!(s.message().starts_with("Not a file: "), "{}", s.message());
+    assert_eq!(h.service.in_flight(), 0);
 }
 
 #[tokio::test]

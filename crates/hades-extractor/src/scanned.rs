@@ -9,7 +9,8 @@ use std::cell::Cell;
 use std::path::Path;
 
 use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::xref::XrefEntry;
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream};
 
 /// Fraction of the MediaBox one image must cover for the page to count.
 const COVERAGE: f64 = 0.9;
@@ -51,9 +52,18 @@ pub fn detect(path: &Path) -> Result<ScanVerdict, ScanError> {
     detect_with_limit(path, MAX_PAGE_CONTENT_BYTES)
 }
 
-/// `detect` with an explicit per-page decompressed-content cap.
+/// `detect` with an explicit decompressed-size cap, applied to each page's
+/// content and to each object or xref stream inflated while loading.
 pub fn detect_with_limit(path: &Path, max_page_bytes: usize) -> Result<ScanVerdict, ScanError> {
-    let doc = Document::load(path).map_err(|e| ScanError::Parse(e.to_string()))?;
+    // `Document::load` inflates object and xref streams eagerly, before any
+    // page is read, so the page cap alone would not stop a bomb hidden there.
+    let options = LoadOptions {
+        max_decompressed_size: Some(max_page_bytes),
+        ..Default::default()
+    };
+    let doc =
+        Document::load_with_options(path, options).map_err(|e| ScanError::Parse(e.to_string()))?;
+    reject_dropped_object_streams(&doc)?;
     if doc.is_encrypted() {
         return Err(ScanError::Encrypted);
     }
@@ -74,6 +84,22 @@ pub fn detect_with_limit(path: &Path, max_page_bytes: usize) -> Result<ScanVerdi
         scanned_pages,
         unreadable_pages,
     })
+}
+
+/// Lenient loading logs an object stream that fails, the cap included, and
+/// drops it with every object inside, so the load still succeeds. A verdict
+/// over that partial document would be a guess, so an object the xref places
+/// in an object stream and the load lost is a parse failure.
+fn reject_dropped_object_streams(doc: &Document) -> Result<(), ScanError> {
+    let lost = doc.reference_table.entries.iter().find(|(id, entry)| {
+        matches!(entry, XrefEntry::Compressed { .. }) && !doc.objects.contains_key(&(**id, 0))
+    });
+    match lost {
+        Some((id, _)) => Err(ScanError::Parse(format!(
+            "object {id} sits in an object stream that failed to load"
+        ))),
+        None => Ok(()),
+    }
 }
 
 type Matrix = [f64; 6];
