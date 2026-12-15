@@ -24,12 +24,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   sockets. A pinned daemon health-checks each route at startup and warns,
   without refusing to start, when one does not answer. Runbook "Proxy-only ArangoDB" in
   `deploy/systemd/README.md`; commented proxy-only blocks in
-  `config/hades.yaml` and `deploy/systemd/daemon.env.example`; the system
-  daemon unit keeps `arangodb` for the default install and adds `arango-ro
-  arango-rw` (a proxy-only install removes `arangodb`), and the extractor and
-  trainer units drop `arangodb` (no ArangoDB client). The startup check runs
-  only when pinned; CLAUDE.md and `docs/installation.md` document the
-  setting and the `_system` grant ruling (s12b).
+  `config/hades.yaml` and `deploy/systemd/daemon.env.example`. The shipped
+  system daemon unit is unchanged (`weaver-admin arangodb`), because a unit
+  naming groups a host lacks fails to start; a proxy-only install adds the new
+  drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`
+  (`weaver-admin arango-ro arango-rw`), deletes `m hades arangodb` from its
+  sysusers file and runs `gpasswd -d hades arangodb`, as the sysusers comment
+  and the runbook say. The extractor and trainer units drop `arangodb` (no
+  ArangoDB client). The startup check runs only when pinned; CLAUDE.md and
+  `docs/installation.md` document the setting and the `_system` grant ruling.
+  `docs/daemon-protocol.md` documents the job record's `error_code`, and that
+  an ingest failing per file exits without one. CI runs the service-free
+  `hades-cli` test `proxy_error_codes` (s12b).
 
 - `DATABASE_UNAVAILABLE` and `PROXY_REFUSED` error codes for a pinned client,
   found by walking the error's source chain (`service::arango_code_in_chain`)
@@ -39,10 +45,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `error_code: <CODE>` ahead of the error, and the JSON/JSONL error envelope
   carries `error_code`. Ingest job records store `error_code` read from the
   child's stderr tail, so `ingest.status` reports it (s12b).
-
-- `codebase ingest` stops when the named-graph step hits an unavailable proxy
-  (`EndpointUnavailable`) instead of warning and carrying on; every later write
-  would fail. Other tolerated kinds are unchanged (s12b).
 
 - `database.sockets.fallback` (env `ARANGO_SOCKET_FALLBACK`, default `true`).
   With it off, `ArangoClient::from_config` refuses an unset, relative or
@@ -242,6 +244,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   identity, transaction and acknowledgment limitations (epic #12).
 - Document four compliance and linking command contracts, including verdict,
   filesystem, and partial-write limitations for the full audit (#12).
+
+### Changed
+
+- `codebase ingest` stops when the named-graph step hits an unavailable proxy
+  (`EndpointUnavailable`) instead of warning and carrying on; every later write
+  would fail. Other tolerated kinds are unchanged (s12b).
 
 ### Removed
 

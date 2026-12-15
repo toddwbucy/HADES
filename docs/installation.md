@@ -208,12 +208,8 @@ transport has separate allowlist and provisioning rules.
 ## 7. Enable and start the daemon
 
 Review the unit before installation. Its `SupplementaryGroups` includes
-`weaver-admin`, `arangodb`, `arango-ro` and `arango-rw`. `arangodb` opens the
-server socket the default install uses. `arango-ro` and `arango-rw` are the
-groups of the two ArangoDB proxy sockets. A proxy-only install (see the
-proxy-only section in step 6) removes `arangodb` from the unit and restarts it,
-because that group would let the daemon skip the proxies. Remove unused groups or
-supply the corresponding local groups and socket permissions. A missing group prevents systemd startup.
+`weaver-admin` and `arangodb`; remove unused groups or supply the corresponding
+local groups and socket permissions. A missing group prevents systemd startup.
 
 ```bash
 sudo install -m 644 services/systemd/hades-daemon.service /etc/systemd/system/
@@ -224,6 +220,26 @@ sudo systemctl status hades-daemon.service --no-pager
 
 You should see `Active: active (running)` and a log line like
 `daemon listening socket="/run/hades/hades.sock"`.
+
+**Proxy-only ArangoDB (optional, see step 6).** Leave the unit as shipped and
+install the drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`
+instead. It resets `SupplementaryGroups` to `weaver-admin arango-ro arango-rw`,
+so the daemon is no longer in `arangodb`, the group that would let it open the
+server socket and skip the proxies. A drop-in also survives an upgrade that
+reinstalls the unit. Install it only once the `arango-ro` and `arango-rw` groups
+exist, because a missing group prevents systemd startup:
+
+```bash
+sudo install -d -m 755 /etc/systemd/system/hades-daemon.service.d
+sudo install -m 644 services/systemd/hades-daemon.service.d/proxy-only.conf \
+    /etc/systemd/system/hades-daemon.service.d/
+sudo systemctl daemon-reload
+sudo systemctl restart hades-daemon.service
+```
+
+The `hades` user itself must also leave `arangodb` (the sysusers file adds it),
+as the runbook in `deploy/systemd/README.md`, "Proxy-only ArangoDB", step 4
+describes.
 
 ## 8. Verify
 

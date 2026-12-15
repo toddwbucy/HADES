@@ -20,14 +20,8 @@ UMask=0007
 Group=hades
 # weaver-admin: opportunistic permission for /run/weaver/embedder.sock
 #               (legacy shared embedder + future per-agent forensic embedders)
-# arangodb:     the default install points HADES at /run/arangodb3/arangodb.sock
-#               (fallback on), which is mode 0660 group arangodb.
-# arango-ro / arango-rw: connect to the read-only and read-write ArangoDB proxy
-#               sockets of a proxy-only install.
-# A PROXY-ONLY install (database.sockets.fallback: false) REMOVES `arangodb`
-# here: that group opens the server socket directly and would route around the
-# proxies. Then restart the unit (user manager for a user unit).
-SupplementaryGroups=weaver-admin arangodb arango-ro arango-rw
+# arangodb:     constitutive permission for /run/arangodb3/arangodb.sock (DBA)
+SupplementaryGroups=weaver-admin arangodb
 
 # /run/hades is created solely by tmpfiles.d/hades.conf. Deliberately NO
 # RuntimeDirectory= here: the three hades units shared RuntimeDirectory=hades,
@@ -48,7 +42,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-# Embedder + arango proxy sockets are accessed via group permission, not path
+# Embedder + arango sockets are accessed via group permission, not path
 # permission, so they don't need ReadWritePaths entries.
 ReadWritePaths=/run/hades
 

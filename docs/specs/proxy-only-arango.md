@@ -502,8 +502,11 @@ error formatted into it loses its type. So:
   - `db.graph.create` (`dispatch.rs:3259` to `:3264`) already does too. No
     change.
   - `db.create_database` (`dispatch.rs:1652` to `:1663`) formats both its
-    connect error and its request error into `ServiceError`. Both become
-    `HandlerError::Query` with the source.
+    connect error and its request error into `ServiceError`. For
+    `EndpointUnavailable` and `ProxyRefused` both become
+    `HandlerError::Query` with the source. Every other `ArangoError` keeps
+    the `ServiceError` string, code and text byte for byte (ruling S19,
+    after S9).
   - ingest writes run in a child `hades` process that the daemon spawns
     (`ingest.start`, `dispatch.rs:1674`). They are covered by the CLI rule
     below, and the job record picks the code up.
@@ -578,9 +581,11 @@ proxy forwards the `Authorization` header unchanged.
   codes.
 - `deploy/systemd/README.md`: the "Proxy-only ArangoDB" runbook section
   (3.0).
-- `services/systemd/hades-daemon.service`, `hades-extractor.service` and
-  `hades-trainer.service`: `arangodb` leaves `SupplementaryGroups`, and the
-  daemon gains the two proxy client groups (section 3.4).
+- `services/systemd/hades-extractor.service` and `hades-trainer.service`:
+  `arangodb` leaves `SupplementaryGroups`. `hades-daemon.service` is
+  unchanged; the new drop-in
+  `services/systemd/hades-daemon.service.d/proxy-only.conf` carries the
+  proxy-only groups (section 3.4, ruling S18).
 - `CHANGELOG.md` and `CLAUDE.md` ("ArangoDB access" describes the discovery
   order, which gains the no-fallback case).
 
@@ -700,8 +705,16 @@ groups `arango-ro` and `arango-rw`, and nothing else from this section.
 Ingest jobs are spawned by the daemon (`dispatch.rs`, `ingest.start`), so
 they inherit the same groups.
 
-- As system units, `services/systemd/hades-daemon.service:24` becomes
-  `SupplementaryGroups=weaver-admin arango-ro arango-rw`. The extractor and
+- As system units, the daemon runs with
+  `SupplementaryGroups=weaver-admin arango-ro arango-rw`. The shipped
+  `services/systemd/hades-daemon.service` keeps `weaver-admin arangodb` for the
+  default install, because a unit naming groups a host lacks fails to start
+  (216/GROUP); the proxy-only groups come from the drop-in
+  `services/systemd/hades-daemon.service.d/proxy-only.conf`, which resets the
+  line (ruling S18). The `hades` user also leaves `arangodb`: the operator
+  deletes `m hades arangodb` from `/etc/sysusers.d/hades.conf` and runs
+  `gpasswd -d hades arangodb`, because systemd gives a service its user's own
+  groups too (ruling S20). The extractor and
   trainer units (`hades-extractor.service:17` and `hades-trainer.service:17`)
   drop `arangodb` and gain nothing, because neither talks to ArangoDB. A
   search of `services/extraction` and `services/training` finds no ArangoDB

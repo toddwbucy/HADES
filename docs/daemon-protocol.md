@@ -175,6 +175,19 @@ Stdout is limited to 8 MiB; stderr retains its last 64 KiB and reports truncatio
 The provisional runtime ceiling is six hours, followed by group cleanup and
 direct-child reaping. The global two-job limit spans this daemon's databases.
 
+A job record finished from the child's exit also carries `error_code`
+(`string | null`). It is `DATABASE_UNAVAILABLE` or `PROXY_REFUSED` when a failed
+child printed `error_code: <CODE>` on stderr, which a CLI run does when its
+error is a pinned proxy failure (`database.sockets.fallback: false`); otherwise
+it is `null`, and always `null` for a `completed` job. Only those two codes are
+read from the retained stderr tail, and the last such line wins. Failure
+records the daemon writes itself (a child it stopped or could not confirm), and
+records from before this field, have no `error_code`. Limit: an ingest whose
+files fail one by one finishes, reports them in its envelope and exits
+non-zero without an `error_code` line, so a proxy that dies partway through a
+run leaves `error_code` null; the per-file errors in `result` and `detail`
+carry the cause.
+
 Ingestion children inherit a sealed, size-limited memory snapshot of the daemon's
 effective configuration, including selected service endpoints and credentials.
 They do not reload ambient configuration. The internal descriptor option is

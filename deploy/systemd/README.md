@@ -260,29 +260,63 @@ refusing database drop and every user or grant change, not the grant itself.
    | `/run/arango-rwproxy/readwrite.sock` | `arango-rw` | `0660` |
 
 3. **Proxy units.** Two system units, `arango-roproxy.service` and
-   `arango-rwproxy.service`, adapted from the proxy repository's examples, both
-   `User=arango-proxy`. `SupplementaryGroups=arangodb arango-ro` (or
-   `arangodb arango-rw`); `LISTEN_SOCKET` as in step 2; `LISTEN_SOCKET_GROUP`
-   `arango-ro` or `arango-rw`; `LISTEN_SOCKET_MODE=0660`;
-   `UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock`; `UMask=0077`. Use `Wants=`
-   on the ArangoDB unit, not `Requires=`: with `Requires=` a stopped ArangoDB
-   also stops the proxies and HADES then reports a missing socket, which names
-   the wrong component. With `Wants=` the proxies answer `502` and HADES says
-   ArangoDB is unreachable.
+   `arango-rwproxy.service`, adapted from the proxy repository's examples.
+   These are the settings HADES depends on (spec 3.3):
 
-4. **HADES groups.** System units: `services/systemd/hades-daemon.service`
-   ships `SupplementaryGroups=weaver-admin arangodb arango-ro arango-rw`, so the
-   default install can open the server socket. **For proxy-only, remove
-   `arangodb` from that line**, run `systemctl daemon-reload`, and restart the
-   unit. The extractor and trainer units carry no ArangoDB group in any
-   install, because neither has an ArangoDB client. User unit: add the account
-   with `usermod -aG arango-ro,arango-rw <user>` and take it out of `arangodb`
+   | | `arango-roproxy.service` | `arango-rwproxy.service` |
+   |---|---|---|
+   | `User=` / `Group=` | `arango-proxy` / `arango-proxy` | `arango-proxy` / `arango-proxy` |
+   | `SupplementaryGroups=` | `arangodb arango-ro` | `arangodb arango-rw` |
+   | `RuntimeDirectory=` | `arango-roproxy`, `RuntimeDirectoryMode=0755` | `arango-rwproxy`, `RuntimeDirectoryMode=0755` |
+   | `LISTEN_SOCKET` | `/run/arango-roproxy/readonly.sock` | `/run/arango-rwproxy/readwrite.sock` |
+   | `LISTEN_SOCKET_GROUP` | `arango-ro` | `arango-rw` |
+   | `LISTEN_SOCKET_MODE` | `0660` | `0660` |
+   | `UPSTREAM_SOCKET` | `/run/arangodb3/arangodb.sock` | `/run/arangodb3/arangodb.sock` |
+
+   Both also set `UMask=0077`, `ReadWritePaths=/run/arangodb3`, `After=` and
+   `Wants=` on the ArangoDB unit, and keep the examples' hardening
+   (`RestrictAddressFamilies=AF_UNIX` and the rest). Use `Wants=`, not
+   `Requires=`: with `Requires=` a stopped ArangoDB also stops the proxies and
+   HADES then reports a missing socket, which names the wrong component. With
+   `Wants=` the proxies answer `502` and HADES says ArangoDB is unreachable.
+
+4. **HADES groups.** System units: leave the shipped
+   `services/systemd/hades-daemon.service` as it is (it keeps
+   `SupplementaryGroups=weaver-admin arangodb` for the default install) and
+   install the drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`,
+   which resets the line to `weaver-admin arango-ro arango-rw`. A drop-in
+   survives an upgrade that reinstalls the unit, and the shipped unit cannot
+   name the proxy groups because a host without them would fail to start the
+   daemon (`216/GROUP`). Install it after step 1 has created the groups:
+
+   ```sh
+   install -d -m 755 /etc/systemd/system/hades-daemon.service.d
+   install -m 644 services/systemd/hades-daemon.service.d/proxy-only.conf \
+       /etc/systemd/system/hades-daemon.service.d/
+   ```
+
+   The drop-in takes `arangodb` out of the unit, not out of the `hades` user,
+   and systemd also gives a service its user's own groups. The shipped
+   `services/systemd/hades-sysusers.conf` adds `m hades arangodb` for the
+   default install, so for proxy-only delete that line from
+   `/etc/sysusers.d/hades.conf`, then take the user out of the group and
+   restart:
+
+   ```sh
+   gpasswd -d hades arangodb
+   systemctl daemon-reload
+   systemctl restart hades-daemon
+   ```
+
+   The extractor and trainer units carry no ArangoDB group in any install,
+   because neither has an ArangoDB client. User unit: add the account with
+   `usermod -aG arango-ro,arango-rw <user>` and take it out of `arangodb`
    (`gpasswd -d <user> arangodb`). The user manager keeps the groups it started
    with, so run `systemctl restart user@<uid>` (or reboot).
-   `systemctl --user daemon-reload` is not enough. Ingest jobs are
-   spawned by the daemon and inherit its groups. The operator's own account
-   joins `arango-ro` and `arango-rw` so interactive `hades` commands take the
-   same route, and stays out of `arangodb`.
+   `systemctl --user daemon-reload` is not enough. Ingest jobs are spawned by
+   the daemon and inherit its groups. The operator's own account joins
+   `arango-ro` and `arango-rw` so interactive `hades` commands take the same
+   route, and stays out of `arangodb`.
 
 5. **HADES configuration.** In the daemon's environment file (see
    `daemon.env.example`), and the same three values under `database.sockets` in
@@ -325,7 +359,19 @@ restart the daemon.
 copied template that still names the server socket shows there. Errors name the
 cause: `DATABASE_UNAVAILABLE` means the socket is missing, refusing, or the
 proxy cannot reach ArangoDB (retry later); `PROXY_REFUSED` means the proxy will
-never allow that request (do not retry).
+never allow that request (do not retry). For a system-unit install, also:
+
+- `id hades` lists `arango-ro` and `arango-rw` and does not list `arangodb`.
+- `systemctl show -p SupplementaryGroups hades-daemon` prints
+  `SupplementaryGroups=weaver-admin arango-ro arango-rw`, with no `arangodb`.
+
+**Known limit: per-file ingest failures carry no code.** An ingest that fails
+as a whole (the run cannot start, or a step that stops it fails) prints
+`error_code: <CODE>`, and `ingest.status` reports it. An ingest whose files
+fail one by one finishes, reports the failures in its envelope, and exits
+non-zero without an `error_code` line. So a proxy that dies partway through a
+run leaves the job record failed but without `DATABASE_UNAVAILABLE`. Read
+the per-file errors in the run's output for the cause.
 
 ## Not covered here
 
