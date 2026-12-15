@@ -406,16 +406,22 @@ impl ArangoClient {
             response.into_body(),
             self.response_limit.unwrap_or(usize::MAX),
         );
-        let body_bytes = tokio::time::timeout_at(deadline, body.collect())
-            .await
-            .map_err(|_| {
-                ArangoError::Request(format!(
-                    "response body timed out within {}s request budget",
-                    timeout.as_secs_f64()
-                ))
-            })?
-            .map_err(|error| ArangoError::Request(format!("response body rejected: {error}")))?
-            .to_bytes();
+        // A body that cannot be read must not hide a classification already
+        // known from the status and marker (PR 266 review): the caller would
+        // lose PROXY_REFUSED / DATABASE_UNAVAILABLE. The limit and deadline
+        // still apply; only the error that reports their breach changes.
+        let read_result = match tokio::time::timeout_at(deadline, body.collect()).await {
+            Err(_) => Err(format!(
+                "response body timed out within {}s request budget",
+                timeout.as_secs_f64()
+            )),
+            Ok(Err(error)) => Err(format!("response body rejected: {error}")),
+            Ok(Ok(collected)) => Ok(Vec::<u8>::from(collected.to_bytes())),
+        };
+        let (body_bytes, read_failure) = match read_result {
+            Ok(bytes) => (bytes, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
 
         trace!(
             status = status.as_u16(),
@@ -425,7 +431,10 @@ impl ArangoClient {
 
         if let (Some(route), Some(marker)) = (self.pinned_route, proxy_marker.as_deref()) {
             let socket = || self.socket_path.clone().unwrap_or_default();
-            let text = || String::from_utf8_lossy(&body_bytes).trim().to_owned();
+            let text = || match &read_failure {
+                Some(failure) => format!("proxy reply body unreadable ({failure})"),
+                None => String::from_utf8_lossy(&body_bytes).trim().to_owned(),
+            };
             match (status.as_u16(), marker) {
                 (403, "refused") => {
                     return Err(ArangoError::ProxyRefused {
@@ -446,6 +455,10 @@ impl ArangoClient {
                 }
                 _ => {}
             }
+        }
+
+        if let Some(failure) = read_failure {
+            return Err(ArangoError::Request(failure));
         }
 
         // 204 No Content → empty success
@@ -571,7 +584,13 @@ fn check_pinned_sockets(config: &HadesConfig) -> Result<(), ArangoError> {
             )));
         }
     }
-    if readonly == readwrite {
+    // Compare components, not strings: `./` segments and doubled separators
+    // spell the same socket. Lexical only, since a socket need not exist yet,
+    // and `..` is left alone because resolving it needs the filesystem.
+    if Path::new(readonly)
+        .components()
+        .eq(Path::new(readwrite).components())
+    {
         return Err(ArangoError::Config(format!(
             "database.sockets.readonly and readwrite both name '{readonly}'. \
              With fallback off they must be the two proxy sockets"
@@ -821,6 +840,24 @@ mod tests {
             "database.sockets.readonly and readwrite both name '/run/x.sock'. \
              With fallback off they must be the two proxy sockets"
         );
+    }
+
+    #[test]
+    fn pinned_same_path_equivalent_spellings() {
+        for (ro, rw) in [
+            (
+                "/run/arango-rwproxy/./readwrite.sock",
+                "/run/arango-rwproxy/readwrite.sock",
+            ),
+            (
+                "/run/arango-rwproxy//readwrite.sock",
+                "/run/arango-rwproxy/readwrite.sock",
+            ),
+            ("//run//x.sock", "/run/./x.sock"),
+        ] {
+            let message = config_message(&pinned(Some(ro), Some(rw)));
+            assert!(message.contains("both name"), "{ro} vs {rw}: {message}");
+        }
     }
 
     #[test]
@@ -1284,6 +1321,57 @@ mod tests {
             matches!(error, ArangoError::Api { status: 403, .. }),
             "{error:?}"
         );
+        task.await.unwrap();
+    }
+
+    /// A marked proxy reply whose body cannot be read keeps its typed error
+    /// (PR 266 review): the caller must not lose PROXY_REFUSED or
+    /// DATABASE_UNAVAILABLE because the body broke after the headers.
+    #[tokio::test]
+    async fn marked_reply_with_broken_body_keeps_proxy_classification() {
+        for (status, marker) in [
+            ("403 Forbidden", "refused"),
+            ("502 Bad Gateway", "upstream-unavailable"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, ro, _rw) = pinned_in(dir.path());
+            // Promises 100 bytes, sends 4, then the stream ends.
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nX-Arango-Proxy: {marker}\r\nContent-Length: 100\r\n\r\nstop"
+            );
+            let task = serve_once(&ro, reply);
+            let client = ArangoClient::from_config(&config, true).unwrap();
+            let error = client.get("version").await.unwrap_err();
+            match &error {
+                ArangoError::ProxyRefused { text, .. } => {
+                    assert_eq!(marker, "refused");
+                    assert!(text.contains("body unreadable"), "{text}");
+                }
+                ArangoError::EndpointUnavailable {
+                    cause: UnavailableCause::Upstream(text),
+                    ..
+                } => {
+                    assert_eq!(marker, "upstream-unavailable");
+                    assert!(text.contains("body unreadable"), "{text}");
+                }
+                other => panic!("{status}: expected a proxy error, got {other:?}"),
+            }
+            task.await.unwrap();
+        }
+    }
+
+    /// An unmarked reply with a broken body is still a plain request error.
+    #[tokio::test]
+    async fn unmarked_reply_with_broken_body_stays_request_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let task = serve_once(
+            &ro,
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\nstop".to_string(),
+        );
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("version").await.unwrap_err();
+        assert!(matches!(error, ArangoError::Request(_)), "{error:?}");
         task.await.unwrap();
     }
 

@@ -321,6 +321,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- A pinned client keeps `PROXY_REFUSED` or `DATABASE_UNAVAILABLE` when the body
+  of a marked proxy reply (403 `refused`, 502 to 504 `upstream-unavailable`)
+  cannot be read (too large, past the deadline, or cut off). The read failure is
+  in the error text; the size limit and deadline are unchanged, and unmarked or
+  complete replies behave as before (s12b).
+
+- With `database.sockets.fallback` off, `readonly` and `readwrite` naming the
+  same socket in different spellings (`/run/x/./a.sock` and `/run/x/a.sock`, or
+  doubled separators) are refused as duplicates. The comparison is lexical, so a
+  socket that does not exist yet is still accepted (s12b).
+
 - `scripts/check_mcp_workflow.py` now keeps the first 512 bytes of an HTTP error
   response body in its failure message (s10), so a refusal such as an Origin 403 or a
   400 names its cause instead of only "HTTP Error 400: Bad Request".
