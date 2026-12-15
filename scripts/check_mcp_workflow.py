@@ -77,7 +77,17 @@ class McpClient:
         elif self.protocol:
             headers['MCP-Protocol-Version'] = self.protocol
         req = Request(self.url, data=json.dumps(payload).encode(), headers=headers, method='POST')
-        with self.opener.open(req, timeout=self.timeout) as response:
+        try:
+            response = self.opener.open(req, timeout=self.timeout)
+        except HTTPError as error:
+            # urllib's message is only "HTTP Error 400: Bad Request"; the server's
+            # body says which check refused the request, so keep a bounded slice.
+            try:
+                detail = error.read(512).decode('utf-8', 'replace').strip()
+            finally:
+                error.close()
+            raise RuntimeError('MCP HTTP %s %s: %s' % (error.code, error.reason, detail)) from None
+        with response:
             if notification:
                 if response.status != 202:
                     raise RuntimeError('MCP notification was not accepted')

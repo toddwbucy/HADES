@@ -245,6 +245,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- `scripts/check_mcp_workflow.py` now keeps the first 512 bytes of an HTTP error
+  response body in its failure message (s10), so a refusal such as an Origin 403 or a
+  400 names its cause instead of only "HTTP Error 400: Bad Request".
 - MCP allowed-origin validation now matches rmcp 3.14 (s10): scheme, host and `null`
   are lowercased before validation and the normalized list is what startup logs, so
   `HTTP://App.Example:8080` is accepted instead of refused as a bad scheme; a port must

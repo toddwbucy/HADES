@@ -267,6 +267,21 @@ class Framing(unittest.TestCase):
             check.NoRedirect().redirect_request(Request(), None, 307, 'redirect', {}, 'https://elsewhere/mcp')
         caught.exception.close()
 
+    def test_http_error_keeps_a_bounded_body(self):
+        """A refused request reports why, but never more than 512 bytes of body."""
+        class Refusing:
+            def open(self, request, timeout):
+                raise HTTPError(request.full_url, 403, 'Forbidden', Message(),
+                                io.BytesIO(b'origin not allowed ' + b'x' * 2000))
+        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client.opener = Refusing()
+        with self.assertRaises(RuntimeError) as caught:
+            client.request('tools/list', {})
+        text = str(caught.exception)
+        self.assertIn('403 Forbidden: origin not allowed', text)
+        self.assertLess(len(text), 600)
+        self.assertNotIn('test-token', text)
+
     def test_non_object_payloads_produce_failure_reports(self):
         """Malformed JSON and SSE shapes must still produce the CLI JSON report."""
         for value in [None, [], 'text', 7, True, {'id': 1, 'result': []}]:
