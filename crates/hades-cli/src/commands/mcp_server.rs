@@ -1631,17 +1631,79 @@ async fn require_http1(request: Request, next: Next) -> Response {
     }
 }
 
+/// Check the Origin allowlist before any listener opens.
+///
+/// An entry is `scheme://host:port`, `scheme://host:*` or the literal `null`,
+/// with scheme `http` or `https`. rmcp matches entries as given, so one that
+/// cannot match (no port, a path, userinfo) would silently refuse the client
+/// it was written for; refusing it at startup names the entry instead.
+pub fn validate_allowed_origins(entries: &[String]) -> Result<Vec<String>> {
+    for entry in entries {
+        validate_origin_entry(entry).map_err(|why| {
+            anyhow::anyhow!(
+                "invalid MCP allowed origin {entry:?}: {why} \
+                 (expected scheme://host:port, scheme://host:*, or null)"
+            )
+        })?;
+    }
+    Ok(entries.to_vec())
+}
+
+fn validate_origin_entry(entry: &str) -> std::result::Result<(), &'static str> {
+    if entry == "null" {
+        return Ok(());
+    }
+    let Some((scheme, rest)) = entry.split_once("://") else {
+        return Err("not a scheme://host:port origin");
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err("the scheme must be http or https");
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err("an origin has no path, query or fragment");
+    }
+    if rest.contains('@') {
+        return Err("an origin has no userinfo");
+    }
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("contains whitespace");
+    }
+    // The port is whatever follows the last colon outside an IPv6 bracket.
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !(host.starts_with('[') && !host.ends_with(']')) => (host, port),
+        _ => return Err("it has no port"),
+    };
+    if host.is_empty() || host == "[]" {
+        return Err("it has no host");
+    }
+    if !host.starts_with('[')
+        && !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("the host is not a valid name");
+    }
+    if port != "*" && port.parse::<u16>().is_err() {
+        return Err("the port must be a number up to 65535, or *");
+    }
+    Ok(())
+}
+
 /// Build the axum application: bearer-gated `/mcp`, open `/healthz`.
 ///
 /// `allowed_hosts` feeds the transport's Host-header validation (MCP
 /// DNS-rebinding protection). The SDK default only allows localhost
 /// forms, which would 400 every LAN client — the bind address must be
 /// included explicitly.
+// Each argument is an independent startup input; a bundling struct would only
+// rename the same eight values for two call sites.
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     config: HadesConfig,
     gate: DispatchGate,
     tokens: Arc<TokenSet>,
     allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
     extra_dbs: &[String],
     policy: ConnectionPolicy,
     shutdown: CancellationToken,
@@ -1656,7 +1718,7 @@ fn build_router(
         gate,
         tokens,
         allowed_hosts,
-        Vec::new(),
+        allowed_origins,
         policy,
         shutdown,
     ))
@@ -1715,10 +1777,12 @@ fn mcp_service(
             // Plain `application/json`: nothing holds a stream open.
             .with_json_response(true)
             .with_allowed_hosts(allowed_hosts)
-            // Not yet enforced: `enforce_origin_validation()` lands together
-            // with the configuration that fills this list (s10, spec section 3,
-            // Origin validation), so the check never ships without its source.
+            // Enforced with an empty list by default: a browser page cannot
+            // script the endpoint unless the operator listed its origin.
+            // Requests without an `Origin` header (agents, curl) are not
+            // browsers and pass; the bearer token still gates them.
             .with_allowed_origins(allowed_origins)
+            .enforce_origin_validation()
             .with_max_request_body_bytes(MAX_BODY)
             // A child of the MCP shutdown token, so rmcp stops waiting on
             // in-flight requests when the endpoint stops. Dispatches are
@@ -1731,10 +1795,12 @@ fn mcp_service(
 /// the bind address, bearer gate, pool cache. Fallible — call this
 /// BEFORE spawning the serve task so a bad configuration stops daemon
 /// startup instead of dying silently in a background task.
+#[allow(clippy::too_many_arguments)] // see `build_router`
 pub fn build_app(
     addr: &SocketAddr,
     config: HadesConfig,
     tokens: TokenSet,
+    allowed_origins: Vec<String>,
     extra_dbs: &[String],
     policy: ConnectionPolicy,
     gate: DispatchGate,
@@ -1753,6 +1819,7 @@ pub fn build_app(
         gate,
         Arc::new(tokens),
         allowed_hosts,
+        allowed_origins,
         extra_dbs,
         policy,
         shutdown,
@@ -1822,6 +1889,7 @@ mod tests {
             DispatchGate::new(DISPATCH_PERMITS),
             Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
             vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            Vec::new(),
             &[],
             ConnectionPolicy::agent_only(),
             CancellationToken::new(),
@@ -2032,7 +2100,92 @@ mod tests {
         assert!(!is_valid_db_name(&"x".repeat(65)));
     }
 
+    // --- origin allowlist entries ------------------------------------------
+
+    fn origin_err(entry: &str) -> String {
+        let err = validate_allowed_origins(&[entry.to_string()]).unwrap_err();
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn portless_origin_entry_stops_startup() {
+        assert!(origin_err("http://a.example").contains("http://a.example"));
+    }
+
+    #[test]
+    fn unparseable_origin_entry_stops_startup() {
+        assert!(origin_err("not a url").contains("not a url"));
+    }
+
+    #[test]
+    fn origin_with_path_stops_startup() {
+        assert!(origin_err("http://a.example:80/x").contains("http://a.example:80/x"));
+    }
+
+    #[test]
+    fn valid_origin_entries_pass() {
+        let entries = vec![
+            "http://a.example:8080".to_string(),
+            "https://b.example:*".to_string(),
+            "null".to_string(),
+        ];
+        assert_eq!(validate_allowed_origins(&entries).unwrap(), entries);
+    }
+
+    #[test]
+    fn other_malformed_origin_entries_are_named_and_refused() {
+        for bad in [
+            "ftp://a.example:21",
+            "http://u@a.example:80",
+            "http://a.example:80?x=1",
+            "http://a.example:80#f",
+            "http://:80",
+            "http://a.example:notaport",
+            "http://a.example:99999",
+            "",
+        ] {
+            assert!(
+                validate_allowed_origins(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
     // --- tool surface ------------------------------------------------------
+
+    #[test]
+    fn every_registered_tool_name_is_a_listed_tool() {
+        // The drain registry takes a `&'static str` per call site, so a typo
+        // there would name a tool that does not exist in the shutdown warning.
+        let src = include_str!("mcp_server.rs");
+        let production = src.split_once("\nmod tests {").unwrap().0;
+        let lines: Vec<&str> = production.lines().collect();
+        let mut literals = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some((_, after)) = line.split_once("self.run(") else {
+                continue;
+            };
+            let text = if after.trim().is_empty() {
+                lines[i + 1]
+            } else {
+                after
+            };
+            let name = text.split('"').nth(1).expect("tool name literal");
+            literals.push(name.to_string());
+        }
+        let listed: Vec<String> = HadesMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(listed.len(), 25);
+        for name in &literals {
+            assert!(listed.contains(name), "{name} is not a listed tool");
+        }
+        for name in &listed {
+            assert!(literals.contains(name), "{name} is never passed to run");
+        }
+    }
 
     #[test]
     fn tool_surface_includes_authored_kg_writes() {
@@ -2191,6 +2344,7 @@ mod tests {
             DispatchGate::new(DISPATCH_PERMITS),
             Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
             vec!["192.168.0.10".to_string()],
+            Vec::new(),
             &[],
             ConnectionPolicy::agent_only(),
             CancellationToken::new(),

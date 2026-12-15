@@ -51,6 +51,37 @@ pub struct McpOptions {
     /// the default. A path must canonicalize to somewhere inside one of these,
     /// so `..` and symlinks cannot walk out.
     pub provision_ingest_roots: Vec<std::path::PathBuf>,
+    /// Origin allowlist from `--mcp-allowed-origin`; empty defers to the
+    /// environment, then the config file.
+    pub allowed_origins: Vec<String>,
+}
+
+/// Environment variable that supplies the Origin allowlist when no flag does.
+const ALLOWED_ORIGINS_ENV: &str = "HADES_MCP_ALLOWED_ORIGINS";
+
+/// Pick the Origin allowlist: flag, else environment, else `hades.yaml`. The
+/// first non-empty source replaces the rest rather than merging with them, so
+/// an operator can always narrow a list a file widened. The winner is
+/// validated. Pure over its inputs so precedence is testable without touching
+/// process env; the caller passes the env value in.
+pub fn resolve_allowed_origins(
+    cli: &[String],
+    env: Option<&str>,
+    config: &[String],
+) -> Result<Vec<String>> {
+    let from_env: Vec<String> = env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.split(',').map(|e| e.trim().to_string()).collect())
+        .unwrap_or_default();
+    let chosen = if !cli.is_empty() {
+        cli
+    } else if !from_env.is_empty() {
+        &from_env
+    } else {
+        config
+    };
+    mcp_server::validate_allowed_origins(chosen)
 }
 
 /// Default socket path per the daemon protocol spec.
@@ -111,6 +142,20 @@ async fn run_inner(
                 .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
             mcp_server::ensure_private_bind(&addr)?;
             let tokens = mcp_server::TokenSet::load(&opts.token_file)?;
+            // Validated before any listener opens, like the bind and tokens.
+            let allowed_origins = resolve_allowed_origins(
+                &opts.allowed_origins,
+                std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
+                &config.mcp.allowed_origins,
+            )?;
+            if allowed_origins.is_empty() {
+                tracing::info!(
+                    "MCP allowed origins: none; every request carrying a browser \
+                     Origin header is refused (requests without one are unaffected)"
+                );
+            } else {
+                tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
+            }
 
             // Provisioning needs BOTH a name prefix and an ingest root. The
             // earlier `&&` here enabled it when either was given, so
@@ -173,6 +218,7 @@ async fn run_inner(
                 &addr,
                 (*config).clone(),
                 tokens,
+                allowed_origins,
                 &opts.extra_dbs,
                 policy,
                 gate.clone(),
@@ -190,6 +236,38 @@ async fn run_inner(
         None => None,
     };
 
+    // Everything fallible after the MCP spawn runs inside `serve_unix`, so its
+    // result is captured here and the stop block below always runs: a `?` that
+    // skipped it would drop a detached MCP dispatch at exit with no warning.
+    let unix_result = serve_unix(socket, &pool, &config).await;
+
+    // Gracefully stop the MCP endpoint, if running. Refuse new calls first so
+    // nothing is admitted that the drain would then wait for, stop the
+    // listener, then wait for detached dispatches: a client that hung up
+    // left its dispatch running, and cutting it off here would leave a write
+    // half done.
+    let mut serve_result = Ok(());
+    if let Some((task, gate)) = mcp_task {
+        gate.stop_admitting();
+        mcp_shutdown.cancel();
+        match tokio::time::timeout(Duration::from_secs(5), task).await {
+            Ok(Ok(result)) => serve_result = result,
+            Ok(Err(join_err)) => tracing::warn!(error = %join_err, "mcp task join error"),
+            Err(_) => tracing::warn!("mcp endpoint did not stop within 5s"),
+        }
+        // Drain even when serving failed: the dispatches it admitted still run.
+        gate.drain(mcp_server::DRAIN_BOUND).await;
+    }
+    // The first error wins: a Unix startup failure explains the exit better
+    // than the MCP endpoint's own result.
+    unix_result.and(serve_result)
+}
+
+/// The Unix-socket half of the daemon: stale-socket checks, bind, and the
+/// accept loop until shutdown is requested. Split out of [`run_inner`] so any
+/// error here returns to the caller, which still stops and drains the MCP
+/// endpoint before it propagates.
+async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConfig>) -> Result<()> {
     // Clean up stale socket — but only after verifying it's actually a socket
     // and that no live daemon is listening on it.
     if Path::new(socket).exists() {
@@ -227,8 +305,8 @@ async fn run_inner(
                     drop(stream);
                     continue;
                 };
-                let pool = Arc::clone(&pool);
-                let config = Arc::clone(&config);
+                let pool = Arc::clone(pool);
+                let config = Arc::clone(config);
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(e) = handle_connection(stream, &pool, &config).await {
@@ -249,24 +327,7 @@ async fn run_inner(
     let _ = std::fs::remove_file(socket);
     tracing::info!("socket removed, daemon stopped");
 
-    // Gracefully stop the MCP endpoint, if running. Refuse new calls first so
-    // nothing is admitted that the drain would then wait for, stop the
-    // listener, then wait for detached dispatches: a client that hung up
-    // left its dispatch running, and cutting it off here would leave a write
-    // half done.
-    let mut serve_result = Ok(());
-    if let Some((task, gate)) = mcp_task {
-        gate.stop_admitting();
-        mcp_shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(5), task).await {
-            Ok(Ok(result)) => serve_result = result,
-            Ok(Err(join_err)) => tracing::warn!(error = %join_err, "mcp task join error"),
-            Err(_) => tracing::warn!("mcp endpoint did not stop within 5s"),
-        }
-        // Drain even when serving failed: the dispatches it admitted still run.
-        gate.drain(mcp_server::DRAIN_BOUND).await;
-    }
-    serve_result
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +434,85 @@ use super::cursor_mock;
 mod tests {
     use super::*;
     use tokio::net::UnixStream;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_origin_list_replaces_config_list() {
+        let cli = strings(&["http://cli.example:1"]);
+        let config = strings(&["http://cfg.example:2"]);
+        // Flag beats env beats config, and a winner replaces rather than merges.
+        assert_eq!(
+            resolve_allowed_origins(&cli, Some("http://env.example:3"), &config).unwrap(),
+            cli
+        );
+        assert_eq!(
+            resolve_allowed_origins(&[], Some("http://env.example:3, null"), &config).unwrap(),
+            strings(&["http://env.example:3", "null"])
+        );
+        assert_eq!(resolve_allowed_origins(&[], None, &config).unwrap(), config);
+        // An empty env var is unset, not an empty list that would mask the file.
+        assert_eq!(
+            resolve_allowed_origins(&[], Some(" "), &config).unwrap(),
+            config
+        );
+        assert!(resolve_allowed_origins(&[], None, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolved_origins_are_validated_whichever_source_wins() {
+        assert!(resolve_allowed_origins(&strings(&["http://a.example"]), None, &[]).is_err());
+        assert!(resolve_allowed_origins(&[], Some("http://a.example"), &[]).is_err());
+        assert!(resolve_allowed_origins(&[], None, &strings(&["http://a.example"])).is_err());
+        // A bad lower-priority source is replaced, so it does not stop startup.
+        assert!(
+            resolve_allowed_origins(
+                &strings(&["http://ok.example:1"]),
+                None,
+                &strings(&["http://a.example"])
+            )
+            .is_ok()
+        );
+    }
+
+    /// A failure after the MCP endpoint is spawned must still stop it. Here
+    /// the Unix socket path is a regular file, so startup fails right after
+    /// the spawn without any socket contention.
+    #[tokio::test]
+    async fn unix_startup_failure_still_stops_the_mcp_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("tokens");
+        std::fs::write(&token_file, "tok\n").unwrap();
+        let not_a_socket = dir.path().join("hades.sock");
+        std::fs::write(&not_a_socket, "x").unwrap();
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let opts = McpOptions {
+            guided_reading: false,
+            bind: format!("127.0.0.1:{port}"),
+            token_file,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            allowed_origins: vec![],
+        };
+        let err = run_inner(&config, Some(not_a_socket.to_str().unwrap()), Some(opts))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not a Unix socket"), "{err:#}");
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "the MCP endpoint was left serving after startup failed"
+        );
+    }
 
     #[tokio::test]
     async fn stalled_reader_cannot_retain_a_response_indefinitely() {

@@ -623,7 +623,8 @@ async fn legacy_tools_call_carries_the_startup_policy() {
 async fn until(what: &str, mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !condition() {
-            tokio::task::yield_now().await;
+            // Yield alone busy-spins a core for the whole wait.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -898,4 +899,115 @@ async fn http_1_0_request_is_served() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(fake.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Origin validation (s10, spec section 2)
+// ---------------------------------------------------------------------------
+
+fn router_with_origins(fake: Arc<FakeDispatcher>, origins: &[&str]) -> Router {
+    build_router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        origins.iter().map(|o| o.to_string()).collect(),
+        ConnectionPolicy::agent_only(),
+        CancellationToken::new(),
+    )
+}
+
+/// One `orient` call, with an `Origin` header when given.
+async fn call_with_origin(router: &Router, origin: Option<&str>) -> StatusCode {
+    let body = modern_body(
+        90,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", "Bearer tok")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        request = request.header(name, value);
+    }
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    // A refusal is plain text, not JSON, so only the status is read.
+    router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn listed_origin_passes() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://ok.example:8080")).await,
+        StatusCode::OK
+    );
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn unlisted_origin_is_403_and_never_dispatches() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://evil.example:8080")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn null_origin_is_403() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("null")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_origin_is_403() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(
+        call_with_origin(&router, Some("not a url")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn absent_origin_passes() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &["http://ok.example:8080"]);
+    assert_eq!(call_with_origin(&router, None).await, StatusCode::OK);
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn empty_list_refuses_any_present_origin() {
+    let fake = ok_fake();
+    let router = router_with_origins(fake.clone(), &[]);
+    assert_eq!(
+        call_with_origin(&router, Some("http://ok.example:8080")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(fake.calls().is_empty());
+    // No Origin at all is how agents and curl arrive, and stays open.
+    assert_eq!(call_with_origin(&router, None).await, StatusCode::OK);
 }

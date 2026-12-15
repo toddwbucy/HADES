@@ -507,6 +507,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- The MCP endpoint now enforces `Origin` validation with an empty allowlist by
+  default (s10). A request carrying an `Origin` header is refused with 403 unless it
+  matches `--mcp-allowed-origin` (repeatable or comma-separated), else
+  `HADES_MCP_ALLOWED_ORIGINS`, else `mcp.allowed_origins` in `hades.yaml`; the first
+  non-empty source replaces the others. Entries are `scheme://host:port`,
+  `scheme://host:*` or `null`; a port-less or unparseable entry stops startup, and the
+  effective list is logged once. Requests with no `Origin` (agents, curl) are
+  unaffected and still need the bearer token.
+
 - The MCP endpoint answers any `/mcp` request that is not HTTP/1.0 or HTTP/1.1
   with 505 HTTP Version Not Supported, before the bearer check and before the
   body is read (s10). Feature unification enables hyper-util's `http2` here, so
