@@ -830,6 +830,83 @@
       }
     ],
     "relation_to_simulation": "The simulation predicted a 32,768-token pass at 15,929 MiB card peak and 12,970 MiB allocated; the card measured 15,596 and 12,946. The shipped-code OOM allocations on the card (3.37 and 3.45 GiB at 11,892 and 12,192 tokens) match the simulation's 3.37 GiB at 11,892.",
-    "not_measured": "The profile ceiling in deploy/systemd is unchanged. No bisect between 11,900 and 32,768 was run, and mixed image and text batches are not in this file."
+    "not_measured": "The profile ceiling in deploy/systemd is unchanged. No bisect between 11,900 and 32,768 was run.",
+    "image_then_text_32768": {
+      "candidate": 32768,
+      "lm_head": "Identity",
+      "prefix_tokens": 32760,
+      "gpu_mib_after_load": 8176,
+      "image_sizes": {
+        "150": [
+          1241,
+          1754
+        ],
+        "300": [
+          2481,
+          3508
+        ]
+      },
+      "image_150": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 1.43,
+        "gpu_mib_before": 8176,
+        "sampled_peak_mib": 8510,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 8382
+      },
+      "image_300": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 0.72,
+        "gpu_mib_before": 8510,
+        "sampled_peak_mib": 8510,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 8382
+      },
+      "plain_after_images": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 14.7,
+        "gpu_mib_before": 8510,
+        "sampled_peak_mib": 14446,
+        "torch_peak_allocated_mib": 11829,
+        "torch_peak_reserved_mib": 14318
+      },
+      "late_after_images": {
+        "status": "ok",
+        "vectors": 109,
+        "finite_2048": true,
+        "seconds": 16.82,
+        "gpu_mib_before": 14446,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 12946,
+        "torch_peak_reserved_mib": 15694
+      },
+      "image_300_again": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 0.74,
+        "gpu_mib_before": 15828,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 8171,
+        "torch_peak_reserved_mib": 15694
+      },
+      "plain_right_after_image": {
+        "status": "ok",
+        "vectors": 1,
+        "finite_2048": true,
+        "seconds": 14.96,
+        "gpu_mib_before": 15828,
+        "sampled_peak_mib": 15828,
+        "torch_peak_allocated_mib": 11829,
+        "torch_peak_reserved_mib": 15694
+      }
+    },
+    "image_then_text_result": "Page images (1241x1754 and 2481x3508) followed by plain and late 500/200 requests at the 32,760-token prefix all pass on the card; the card peak is 15,828 MiB of 16,380 MiB, leaving about 550 MiB, and a page image adds about 334 MiB (8,176 to 8,510 MiB)."
   }
 }
