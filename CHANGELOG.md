@@ -213,7 +213,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   16,380 MiB), and page images followed by a 32k text peak at 15,828 MiB. Batch 1
   matches the A6000 profiles at the same ceiling: late chunking packs windows up to
   the ceiling, so a batch of four could need four times the measured activations.
-  An installed profile changes only when it is re-copied from the template.
+  An installed profile changes only when it is re-copied from the template. The
+  template now says that a VM given the card by passthrough sets
+  `CUDA_VISIBLE_DEVICES=0`, since the card is the VM's only GPU.
 - `scripts/check_mcp_workflow.py` speaks `2026-07-28` by default (s10): it opens with
   `server/discover`, sends `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
   `Mcp-Name`, and carries the protocol version and client capabilities in `_meta`. The

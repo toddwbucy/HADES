@@ -25,6 +25,13 @@
 # MIN_FREE_VRAM_MIB stays unset: a 24 GiB floor would refuse this card
 # outright, and the computed contention estimate is the right gate here.
 
+# CUDA_VISIBLE_DEVICES is the card's index on the machine that runs the
+# embedder. 2 is the RTX 2000 Ada's index on the multi-GPU host. When the card
+# is passed through to a VM (the dedicated HADES VM), it is the VM's only GPU
+# and its index there is 0: set CUDA_VISIBLE_DEVICES=0 in the VM. Left at 2,
+# the VM sees no GPU and the embedder fails to start. Check with
+# `nvidia-smi -L`. Never point this profile at another card: GPUs 0 and 1 on
+# the host belong to other work.
 CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0
 HADES_EMBEDDER_PROFILE=gpu2
