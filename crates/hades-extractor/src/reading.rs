@@ -112,6 +112,11 @@ impl Walk<'_> {
         if kind == "formula" && block["text"] == "" {
             self.warn(W_EQUATION);
         }
+        self.push(block)
+    }
+
+    /// Add one block, holding the byte cap as blocks accumulate.
+    fn push(&mut self, block: Value) -> Result<(), MapError> {
         let len = serde_json::to_vec(&block)
             .map_err(|e| MapError::Schema(e.to_string()))?
             .len();
@@ -122,6 +127,32 @@ impl Walk<'_> {
         self.blocks.push(block);
         Ok(())
     }
+
+    /// The serialized document, held to the cap once more as a whole.
+    fn finish(self, page_count: usize) -> Result<String, MapError> {
+        let out = serde_json::to_string(&json!({
+            "format": "docling-blocks-v1",
+            "blocks": self.blocks,
+            "warnings": self.warnings,
+            "page_count": page_count,
+        }))
+        .map_err(|e| MapError::Schema(e.to_string()))?;
+        if out.len() > MAX_READING_BYTES {
+            return Err(MapError::ReadingTooLarge(out.len()));
+        }
+        Ok(out)
+    }
+}
+
+fn walk(doc: &Value) -> Walk<'_> {
+    Walk {
+        doc,
+        blocks: Vec::new(),
+        warnings: vec![W_DERIVED],
+        path: vec!["#/body".to_string()],
+        visited: HashSet::new(),
+        bytes: 0,
+    }
 }
 
 /// Build the serialized `docling-blocks-v1` document.
@@ -129,27 +160,28 @@ pub fn reading_document(doc: &Value) -> Result<String, MapError> {
     let body = doc
         .get("body")
         .ok_or_else(|| MapError::Schema("document has no body".into()))?;
-    let mut walk = Walk {
-        doc,
-        blocks: Vec::new(),
-        warnings: vec![W_DERIVED],
-        path: vec!["#/body".to_string()],
-        visited: HashSet::new(),
-        bytes: 0,
-    };
+    let mut walk = walk(doc);
     walk.visit_children(body, 1)?;
-    let page_count = crate::mapping::page_count(doc);
-    let out = serde_json::to_string(&json!({
-        "format": "docling-blocks-v1",
-        "blocks": walk.blocks,
-        "warnings": walk.warnings,
-        "page_count": page_count,
-    }))
-    .map_err(|e| MapError::Schema(e.to_string()))?;
-    if out.len() > MAX_READING_BYTES {
-        return Err(MapError::ReadingTooLarge(out.len()));
-    }
-    Ok(out)
+    walk.finish(crate::mapping::page_count(doc))
+}
+
+/// The reading view of a file read as text rather than converted: one code
+/// block in `language` holding `text`, in the same schema and under the same
+/// cap. `.json` takes this path (R26): it is read as text so docling.rs never
+/// parses it (security fix F1, R23), and the reading desk still needs a
+/// surface for it. The block's id is the one docling would give the first
+/// text item, and its `kind` is docling's code label.
+pub fn code_document(text: &str, language: &str) -> Result<String, MapError> {
+    let mut walk = walk(&Value::Null);
+    walk.push(json!({
+        "id": "#/texts/0",
+        "kind": "code",
+        "level": 1,
+        "text": text,
+        "language": language,
+        "locations": [],
+    }))?;
+    walk.finish(0)
 }
 
 #[cfg(test)]
@@ -160,6 +192,34 @@ mod tests {
     /// `reading/mod.rs` accepts a document when `format` is
     /// "docling-blocks-v1" and `blocks` is an array, and its anchors and
     /// tests read each block's `id`, `kind` and `text`. Check exactly that.
+    /// R26: a `.json` read as text gets a reading view of its own: one code
+    /// block, language json, holding the text, in the same schema.
+    #[test]
+    fn code_document_is_one_json_code_block() {
+        let text = "{\"a\": [1, 2]}\n";
+        let v: Value = serde_json::from_str(&code_document(text, "json").unwrap()).unwrap();
+        assert_eq!(v["format"], "docling-blocks-v1");
+        assert_eq!(v["page_count"], 0);
+        assert_eq!(v["warnings"], json!([W_DERIVED]));
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["id"], "#/texts/0");
+        assert_eq!(blocks[0]["kind"], "code");
+        assert_eq!(blocks[0]["language"], "json");
+        assert_eq!(blocks[0]["level"], 1);
+        assert_eq!(blocks[0]["text"], text);
+        assert_eq!(blocks[0]["locations"], json!([]));
+    }
+
+    #[test]
+    fn code_document_over_the_cap_is_too_large() {
+        let text = "x".repeat(MAX_READING_BYTES);
+        assert!(matches!(
+            code_document(&text, "json"),
+            Err(MapError::ReadingTooLarge(n)) if n > MAX_READING_BYTES
+        ));
+    }
+
     #[test]
     fn output_satisfies_the_hades_core_consumer() {
         let doc: Value =

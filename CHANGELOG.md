@@ -541,7 +541,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `/dev/zero` or a FIFO was read without bound. A DoclingDocument, notebook or
   Box Note saved as `.json` now ingests as its raw JSON text rather than as
   structure; Python converted docling JSON, so that is a parity loss. HADES's
-  routing and the Capabilities lists keep `.json`. JSON that still reaches
+  routing and the Capabilities lists keep `.json`, and its reading view is one
+  json code block holding the text, under the same 4 MiB cap. JSON that still reaches
   docling.rs (no extension, or one it does not know) is detected by docling.rs's
   own format resolution and refused (INTERNAL, "Unsupported format: docling JSON
   input is not accepted"), and the converter restricts docling.rs to every other

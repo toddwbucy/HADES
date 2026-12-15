@@ -145,6 +145,11 @@ s8 is parity:
     ingests as its raw JSON text, not as structure. Python converted docling
     JSON into structure; that is the one parity loss. `DOCUMENT_EXTENSIONS`
     and the Capabilities lists keep `.json`.
+  - `.json` stays in `reading_extensions`, so when the reading view is asked
+    for, the service builds it itself: the same `docling-blocks-v1` schema
+    with one block, `kind` `code` and `language` `json`, holding the text, under
+    the same 4 MiB cap. hades-core marks a source without a reading view
+    failed.
   - JSON that still reaches docling.rs, with no extension or one docling.rs
     does not know, is detected from its bytes. The service refuses any input
     whose docling.rs format is `JsonDocling`, by the format

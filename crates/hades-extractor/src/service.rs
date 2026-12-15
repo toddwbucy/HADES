@@ -546,10 +546,24 @@ impl<C: Converter> Inner<C> {
         let Some(lease) = lease else {
             // Passthrough: Python's `_extract_text`, UTF-8 with replacement.
             let bytes = read_passthrough(&path, MAX_MESSAGE_BYTES as u64)?;
+            let full_text = String::from_utf8_lossy(&bytes).into_owned();
+            // `.json` is the one passthrough extension `READING_EXTENSIONS`
+            // offers the reading desk, so it gets a reading view of its own:
+            // the text as one json code block (R26). docling.rs gave one
+            // before `.json` was read as text (R23), and hades-core marks a
+            // source with no reading view failed.
+            let reading_document_json =
+                if req.include_reading_document && file_format(&path) == "json" {
+                    crate::reading::code_document(&full_text, "json")
+                        .map_err(|e| internal(format!("Reading view could not be built: {e}")))?
+                } else {
+                    String::new()
+                };
             return Ok(ExtractResponse {
-                full_text: String::from_utf8_lossy(&bytes).into_owned(),
+                full_text,
                 metadata,
                 source_type,
+                reading_document_json,
                 ..Default::default()
             });
         };

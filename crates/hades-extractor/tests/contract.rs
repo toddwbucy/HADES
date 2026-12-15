@@ -1442,14 +1442,19 @@ async fn json_extension_reads_as_text_and_reads_no_referenced_file() {
     for (name, bytes) in [("doc.json", &absolute), ("doc.JSON", &file_url)] {
         let path = h.work.path().join(name);
         std::fs::write(&path, bytes).unwrap();
+        // The reading desk asks for the reading view (R26).
+        let reading = ExtractOptions {
+            include_reading_document: true,
+            ..ExtractOptions::all()
+        };
         let named = h
             .client
-            .extract_file(&path, ExtractOptions::all())
+            .extract_file(&path, reading.clone())
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let uploaded = h
             .client
-            .extract_bytes(name, bytes.clone(), ExtractOptions::all())
+            .extract_bytes(name, bytes.clone(), reading)
             .await
             .unwrap_or_else(|e| panic!("upload {name}: {e}"));
         for (what, r) in [
@@ -1457,6 +1462,20 @@ async fn json_extension_reads_as_text_and_reads_no_referenced_file() {
             (format!("upload {name}"), uploaded),
         ] {
             assert_eq!(r.full_text.as_bytes(), bytes.as_slice(), "{what}");
+            // hades-core's own acceptance check for a reading surface.
+            let structured = hades_core::reading::structured_reading(&r.reading_document_json)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let blocks = structured["blocks"].as_array().unwrap();
+            assert_eq!(blocks.len(), 1, "{what}");
+            assert_eq!(blocks[0]["kind"], "code", "{what}");
+            assert_eq!(blocks[0]["language"], "json", "{what}");
+            assert_eq!(
+                blocks[0]["text"].as_str(),
+                Some(r.full_text.as_str()),
+                "{what}"
+            );
+            assert!(blocks[0]["id"].is_string(), "{what}");
+            assert!(!r.reading_document_json.contains(SECRET), "{what}");
             assert!(!r.full_text.contains(SECRET), "{what}");
             assert!(
                 !r.full_text
@@ -1472,6 +1491,43 @@ async fn json_extension_reads_as_text_and_reads_no_referenced_file() {
             assert_eq!(r.metadata["format"], "json", "{what}");
         }
     }
+}
+
+/// R26: a `.json` reading view over the 4 MiB cap is refused by name, as
+/// docling's are; the same file without the reading view still reads.
+#[tokio::test]
+async fn json_reading_view_over_the_cap_is_refused() {
+    let h = harness(&[]).await;
+    let mut big = b"[\"".to_vec();
+    big.resize(4 * MIB + 16, b'x');
+    big.extend_from_slice(b"\"]");
+    let path = h.file("big.json", &big);
+    let s = status(
+        h.client
+            .extract_file(
+                &path,
+                ExtractOptions {
+                    include_reading_document: true,
+                    ..ExtractOptions::all()
+                },
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::Internal);
+    assert!(
+        s.message().contains("over the 4194304 byte limit"),
+        "{}",
+        s.message()
+    );
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.full_text.len(), big.len());
+    assert!(r.reading_document_json.is_empty());
+    assert!(h.shared.calls().is_empty(), "passthrough must not convert");
 }
 
 /// F1: docling JSON that docling.rs would still see, with no extension or
@@ -1525,9 +1581,11 @@ async fn docling_json_input_is_refused() {
     assert!(r.full_text.contains("Still converting."), "{}", r.full_text);
 }
 
-/// docling.rs retries a failed conversion as the format its bytes sniff as,
-/// so docling JSON named as an Office file would reach the backend on the
-/// retry. The converter's allowed formats close that path.
+/// docling.rs retries a failed conversion as the format its bytes sniff as.
+/// In 2.100.1 that retry has no JSON arm, so docling JSON named as an Office
+/// file cannot reach the docling-JSON backend today; this test guards a
+/// future docling.rs whose retry gains one, which the converter's allowed
+/// formats would still refuse.
 #[tokio::test]
 async fn docling_json_behind_another_extension_is_refused() {
     let h = real_harness().await;
