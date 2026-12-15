@@ -218,6 +218,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   seam whose production implementation is the pool cache plus
   `service::handle_request`, which lets the new protocol tests
   (`mcp_protocol_tests.rs`) drive the real router without ArangoDB.
+- MCP tool calls now dispatch on a task detached from the HTTP request (s10),
+  so a client that hangs up no longer risks cutting a write such as
+  `kg_add_edge` or `ingest_start` short; every dispatch still ends within the
+  60 s request timeout. A process-wide budget of 64 dispatch permits, taken
+  before the pool lookup and held until the dispatch ends, bounds that work: a
+  call over it gets a tool result with `isError` true and the envelope code
+  `MCP_BUSY` ("64 calls in flight; retry with backoff") without being
+  dispatched. Shutdown now refuses new calls first (`MCP_SHUTTING_DOWN`), stops
+  the listener and waits the existing 5 s, then waits up to 30 s for running
+  dispatches, logging one `warn` with the count and tool names of any it
+  leaves behind, before the ingest-job drain.
 
 ### Removed
 
@@ -496,6 +507,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- The MCP endpoint answers any `/mcp` request that is not HTTP/1.0 or HTTP/1.1
+  with 505 HTTP Version Not Supported, before the bearer check and before the
+  body is read (s10). Feature unification enables hyper-util's `http2` here, so
+  the listener accepted h2c with prior knowledge, and one admitted connection
+  could multiplex many requests past the 64-connection cap, each buffering a
+  response of up to 2 MiB. Held to HTTP/1.x, a connection is one request at a
+  time.
 - Restrict provisioning writes to provisionable databases: `ingest.start` and
   `db.schema.init` now refuse any database whose name matches no provisioning
   prefix, named or defaulted, on every transport. Previously the prefix gated

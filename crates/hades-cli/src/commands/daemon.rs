@@ -166,13 +166,26 @@ async fn run_inner(
             // Build the full app before spawning: router/pool-cache
             // failures stop daemon startup here instead of dying silently
             // in a background task.
-            let app =
-                mcp_server::build_app(&addr, (*config).clone(), tokens, &opts.extra_dbs, policy)?;
+            // One gate for the process: every request's server shares its
+            // permits, and shutdown drains the dispatches it tracks.
+            let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
+            let app = mcp_server::build_app(
+                &addr,
+                (*config).clone(),
+                tokens,
+                &opts.extra_dbs,
+                policy,
+                gate.clone(),
+                mcp_shutdown.clone(),
+            )?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
             let token = mcp_shutdown.clone();
-            Some(tokio::spawn(mcp_server::serve_app(listener, app, token)))
+            Some((
+                tokio::spawn(mcp_server::serve_app(listener, app, token)),
+                gate,
+            ))
         }
         None => None,
     };
@@ -236,16 +249,24 @@ async fn run_inner(
     let _ = std::fs::remove_file(socket);
     tracing::info!("socket removed, daemon stopped");
 
-    // Gracefully stop the MCP endpoint, if running.
-    if let Some(task) = mcp_task {
+    // Gracefully stop the MCP endpoint, if running. Refuse new calls first so
+    // nothing is admitted that the drain would then wait for, stop the
+    // listener, then wait for detached dispatches: a client that hung up
+    // left its dispatch running, and cutting it off here would leave a write
+    // half done.
+    let mut serve_result = Ok(());
+    if let Some((task, gate)) = mcp_task {
+        gate.stop_admitting();
         mcp_shutdown.cancel();
         match tokio::time::timeout(Duration::from_secs(5), task).await {
-            Ok(Ok(result)) => result?,
+            Ok(Ok(result)) => serve_result = result,
             Ok(Err(join_err)) => tracing::warn!(error = %join_err, "mcp task join error"),
             Err(_) => tracing::warn!("mcp endpoint did not stop within 5s"),
         }
+        // Drain even when serving failed: the dispatches it admitted still run.
+        gate.drain(mcp_server::DRAIN_BOUND).await;
     }
-    Ok(())
+    serve_result
 }
 
 // ---------------------------------------------------------------------------

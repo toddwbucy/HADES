@@ -6,11 +6,17 @@
 
 use super::*;
 use axum::body::Body;
-use axum::http::{HeaderMap, Request as HttpRequest};
+use axum::http::{HeaderMap, Request as HttpRequest, Version};
 use hades_core::dispatch::DaemonResponse;
+use hades_core::service::ProvisioningLimits;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
 
 /// One recorded dispatch: target database, the policy `run` passed, and the
 /// daemon frame decoded from the payload bytes.
@@ -20,25 +26,49 @@ type Call = (Option<String>, ConnectionPolicy, Value);
 struct FakeDispatcher {
     calls: Mutex<Vec<Call>>,
     reply: Result<DaemonResponse, String>,
+    /// In hold mode every dispatch takes one permit from here before it
+    /// replies, so the test decides when each call ends. It starts empty.
+    hold: Option<Arc<Semaphore>>,
+    /// Dispatches that ran to their reply, counted inside the dispatch future
+    /// itself, so a dispatch that was dropped part way never counts.
+    completed: Arc<AtomicUsize>,
 }
 
 impl FakeDispatcher {
-    fn replying(reply: DaemonResponse) -> Arc<Self> {
+    fn new(reply: Result<DaemonResponse, String>, hold: Option<Arc<Semaphore>>) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            reply: Ok(reply),
+            reply,
+            hold,
+            completed: Arc::new(AtomicUsize::new(0)),
         })
     }
 
+    fn replying(reply: DaemonResponse) -> Arc<Self> {
+        Self::new(Ok(reply), None)
+    }
+
     fn refusing(message: &str) -> Arc<Self> {
-        Arc::new(Self {
-            calls: Mutex::new(Vec::new()),
-            reply: Err(message.to_string()),
-        })
+        Self::new(Err(message.to_string()), None)
+    }
+
+    /// A fake whose dispatches wait until the returned semaphore gets a permit
+    /// for each of them.
+    fn holding() -> (Arc<Self>, Arc<Semaphore>) {
+        let release = Arc::new(Semaphore::new(0));
+        let fake = Self::new(
+            Ok(DaemonResponse::ok(json!({"held": true}))),
+            Some(release.clone()),
+        );
+        (fake, release)
     }
 
     fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn completed(&self) -> usize {
+        self.completed.load(Ordering::SeqCst)
     }
 }
 
@@ -52,20 +82,54 @@ impl Dispatcher for FakeDispatcher {
         let frame: Value = serde_json::from_slice(&payload).expect("payload is a JSON frame");
         self.calls.lock().unwrap().push((db, policy, frame));
         let reply = self.reply.clone().map_err(DispatchError::Refused);
-        Box::pin(async move { reply })
+        let hold = self.hold.clone();
+        let completed = self.completed.clone();
+        Box::pin(async move {
+            if let Some(release) = hold {
+                release
+                    .acquire()
+                    .await
+                    .expect("release is never closed")
+                    .forget();
+            }
+            completed.fetch_add(1, Ordering::SeqCst);
+            reply
+        })
     }
 }
 
 const SUPPORTED: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
 fn router(fake: Arc<FakeDispatcher>) -> Router {
+    router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        ConnectionPolicy::agent_only(),
+    )
+}
+
+/// The full router over `fake`, with the test's own gate and startup policy.
+fn router_with(fake: Arc<FakeDispatcher>, gate: DispatchGate, policy: ConnectionPolicy) -> Router {
     build_router_with(
         fake,
+        gate,
         Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
-        ConnectionPolicy::agent_only(),
+        policy,
+        CancellationToken::new(),
     )
+}
+
+/// A startup policy unlike the default in every field a transport sets, so a
+/// test that records it cannot pass by matching `agent_only()` by accident.
+fn provisioned_policy() -> ConnectionPolicy {
+    let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+        database_prefixes: vec!["agent_".into()],
+        ingest_roots: vec![PathBuf::from("/srv/hades-ingest")],
+    });
+    policy.guided_reading = true;
+    policy
 }
 
 /// The `_meta` a 2026-07-28 request carries; the spike found `protocolVersion`
@@ -361,8 +425,10 @@ async fn router_without_authority_refuses_and_never_dispatches() {
         "/mcp",
         mcp_service(
             fake.clone(),
+            DispatchGate::new(DISPATCH_PERMITS),
             vec!["127.0.0.1".to_string(), "localhost".to_string()],
             Vec::new(),
+            CancellationToken::new(),
         ),
     );
     let body = modern_body(
@@ -378,6 +444,13 @@ async fn router_without_authority_refuses_and_never_dispatches() {
     )
     .await;
     assert_eq!(value["error"]["code"], json!(-32603), "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("MCP_NO_AUTHORITY"),
+        "{value}"
+    );
     assert_eq!(value["id"], json!(8), "{value}");
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
@@ -492,5 +565,337 @@ async fn oversized_result_keeps_request_id() {
         value["error"]["message"],
         json!("MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB")
     );
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn modern_call_carries_the_configured_startup_policy() {
+    let fake = ok_fake();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(DISPATCH_PERMITS),
+        provisioned_policy(),
+    );
+    let value = call_tool(&router, 60, "orient", json!({})).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, provisioned_policy());
+    assert_ne!(calls[0].1, ConnectionPolicy::agent_only());
+}
+
+#[tokio::test]
+async fn legacy_tools_call_carries_the_startup_policy() {
+    // The second stateless path: a 2025-11-25 call with no `_meta` and no
+    // `initialize` before it is served by rmcp's legacy branch, and must reach
+    // the dispatcher under the same transport authority as a modern call.
+    let fake = ok_fake();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(DISPATCH_PERMITS),
+        provisioned_policy(),
+    );
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 61,
+        "method": "tools/call",
+        "params": {"name": "orient", "arguments": {}},
+    });
+    let (status, headers, value) = post(
+        &router,
+        &body,
+        &[("mcp-protocol-version".into(), "2025-11-25".into())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(headers.get("mcp-session-id").is_none());
+    assert_eq!(value["id"], json!(61), "{value}");
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, provisioned_policy());
+}
+
+// --- dispatch budget, hang-up and shutdown drain ---------------------------
+
+/// Wait for `condition`, failing the test after five seconds rather than
+/// hanging it. Spawned work runs whenever this yields.
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// An `orient` call running on its own task, so the test can hold, drop or
+/// outlast it.
+fn spawn_call(router: &Router, id: u64) -> JoinHandle<Value> {
+    let router = router.clone();
+    tokio::spawn(async move { call_tool(&router, id, "orient", json!({})).await })
+}
+
+#[tokio::test]
+async fn busy_budget_refuses_as_tool_result() {
+    let (fake, release) = FakeDispatcher::holding();
+    let router = router_with(
+        fake.clone(),
+        DispatchGate::new(2),
+        ConnectionPolicy::agent_only(),
+    );
+    let first = spawn_call(&router, 20);
+    let second = spawn_call(&router, 21);
+    until("two held calls", || fake.calls().len() == 2).await;
+
+    let value = call_tool(&router, 22, "orient", json!({})).await;
+    assert_eq!(value["id"], json!(22), "{value}");
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let env = envelope(&value["result"]);
+    assert_eq!(env["success"], json!(false), "{env}");
+    assert_eq!(env["error_code"], json!("MCP_BUSY"), "{env}");
+    let message = env["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("2 calls in flight") && message.contains("retry with backoff"),
+        "{message}"
+    );
+    assert_eq!(fake.calls().len(), 2, "a refused call was dispatched");
+
+    // One call ends, its permit returns, and the next call is admitted.
+    release.add_permits(1);
+    until("one held call to finish", || {
+        first.is_finished() || second.is_finished()
+    })
+    .await;
+    let third = spawn_call(&router, 23);
+    until("the next call", || fake.calls().len() == 3).await;
+
+    release.add_permits(2);
+    for call in [first, second, third] {
+        let value = call.await.unwrap();
+        assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert_eq!(fake.completed(), 3);
+}
+
+#[tokio::test]
+async fn dropped_http_future_does_not_cancel_dispatch() {
+    let (fake, release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let call = spawn_call(&router, 30);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    // The client hangs up: the HTTP future is dropped mid-dispatch.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(fake.completed(), 0);
+
+    release.add_permits(1);
+    until("the abandoned dispatch to complete", || {
+        fake.completed() == 1
+    })
+    .await;
+    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+}
+
+#[tokio::test]
+async fn dropped_run_future_does_not_cancel_dispatch() {
+    // rmcp 3.14 runs each handler on its own task and signals a hang-up only
+    // through the request's cancellation token, which these tools never read,
+    // so the HTTP-level test above passes even with dispatch inlined. This one
+    // drops `run`'s own future, which is what a later rmcp that aborts the
+    // handler, or a tool that selects on that token, would do.
+    let (fake, release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let server = HadesMcpServer::new(fake.clone(), gate.clone());
+    let (mut parts, ()) = HttpRequest::new(()).into_parts();
+    parts.extensions.insert(Authority {
+        policy: ConnectionPolicy::agent_only(),
+    });
+    let call = tokio::spawn(async move {
+        server
+            .run(
+                "orient",
+                &parts,
+                None,
+                DaemonCommand::Orient(OrientParams { collection: None }),
+            )
+            .await
+    });
+    until("the held call", || fake.calls().len() == 1).await;
+
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(fake.completed(), 0);
+
+    release.add_permits(1);
+    until("the abandoned dispatch to complete", || {
+        fake.completed() == 1
+    })
+    .await;
+    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+}
+
+#[tokio::test]
+async fn shutting_down_refuses_without_dispatch() {
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    gate.stop_admitting();
+
+    let value = call_tool(&router, 31, "orient", json!({})).await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let env = envelope(&value["result"]);
+    assert_eq!(env["success"], json!(false), "{env}");
+    assert_eq!(env["error_code"], json!("MCP_SHUTTING_DOWN"), "{env}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn drain_returns_at_once_when_dispatch_ends() {
+    let fake = ok_fake();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let value = call_tool(&router, 32, "orient", json!({})).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    assert_eq!(fake.completed(), 1);
+
+    let started = std::time::Instant::now();
+    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain waited {:?} with nothing running",
+        started.elapsed()
+    );
+}
+
+/// A `fmt` writer that appends to a shared buffer, for reading a log back.
+#[derive(Clone)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn drain_returns_at_bound_and_names_running_tool() {
+    let (fake, _release) = FakeDispatcher::holding();
+    let gate = DispatchGate::new(DISPATCH_PERMITS);
+    let router = router_with(fake.clone(), gate.clone(), ConnectionPolicy::agent_only());
+    let _call = spawn_call(&router, 33);
+    until("the held call", || fake.calls().len() == 1).await;
+
+    let log = Capture(Arc::new(Mutex::new(Vec::new())));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // Scoped to the drain future alone, so no other test's logging is captured.
+    let still_running = gate
+        .drain(Duration::from_millis(100))
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(still_running, 1);
+
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(warns.len(), 1, "{text}");
+    assert!(warns[0].contains("still_running=1"), "{text}");
+    assert!(warns[0].contains("orient"), "{text}");
+    assert_eq!(fake.completed(), 0);
+}
+
+#[tokio::test]
+async fn http2_request_is_505_before_bearer_body_and_dispatch() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let headers = modern_headers("2026-07-28", "tools/call", Some("orient"));
+    let call = modern_body(
+        34,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let request = |bearer: bool, body: Body| {
+        let mut request = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .version(Version::HTTP_2)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if bearer {
+            request = request.header("authorization", "Bearer tok");
+        }
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request.body(body).unwrap()
+    };
+
+    // A complete, authorized call is refused by version alone.
+    let response = router
+        .clone()
+        .oneshot(request(true, Body::from(call.to_string())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    // Before the bearer check: no token gets 505, not 401.
+    let response = router
+        .clone()
+        .oneshot(request(false, Body::from(call.to_string())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    // Before body collection: a body that never arrives is not waited for.
+    let stalled = Body::from_stream(futures::stream::pending::<Result<String, std::io::Error>>());
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        router.clone().oneshot(request(true, stalled)),
+    )
+    .await
+    .expect("the version check waited for the body")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn http_1_0_request_is_served() {
+    let fake = ok_fake();
+    let body = modern_body(
+        35,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    );
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_10)
+        .header("authorization", "Bearer tok")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        request = request.header(name, value);
+    }
+    let response = router(fake.clone())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(fake.calls().len(), 1);
 }
