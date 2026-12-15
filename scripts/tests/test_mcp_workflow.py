@@ -305,7 +305,7 @@ class Discovery(unittest.TestCase):
                 token = Path(root) / 'token'
                 token.write_text('test-token')
                 output = Path(root) / 'report.json'
-                argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp',
+                argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--legacy',
                         '--token-file', str(token), '--database', 'example_smoke',
                         '--fixture-root', root, '--output', str(output)]
                 responses = [{'protocolVersion': '2025-03-26'}, None, page]
@@ -323,7 +323,7 @@ class Discovery(unittest.TestCase):
 
     def test_valid_paginated_tools_are_collected(self):
         """Valid pages preserve tool discovery and send the server's cursor back."""
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
         responses = [{'protocolVersion': '2025-03-26'}, None,
                      {'tools': [{'name': 'kg_create'}], 'nextCursor': 'page-2'},
                      {'tools': [{'name': 'db_query'}]}]
@@ -339,7 +339,7 @@ class BoundaryFailures(unittest.TestCase):
             token = Path(root) / 'token'
             token.write_text('test-token')
             output = Path(root) / 'report.json'
-            argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp',
+            argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--legacy',
                     '--token-file', str(token), '--database', 'example_smoke',
                     '--fixture-root', root, '--output', str(output)]
             stdout = io.StringIO()
@@ -404,7 +404,7 @@ class BoundaryFailures(unittest.TestCase):
         responses = [{'protocolVersion': '2025-03-26'}, None]
         responses.extend({'tools': [], 'nextCursor': str(page)} for page in range(check.MAX_TOOL_PAGES - 1))
         responses.append({'tools': [{'name': 'kg_create'}]})
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
         with patch.object(client, 'request', side_effect=responses) as request:
             self.assertEqual(client.connect(), {'kg_create'})
         self.assertEqual(request.call_count, len(responses))
@@ -436,6 +436,112 @@ class Transport(unittest.TestCase):
         handlers = opener.call_args.args
         proxies = [handler.proxies for handler in handlers if isinstance(handler, check.ProxyHandler)]
         self.assertEqual(proxies, [{}])
+
+
+class Recorder:
+    """Scripted opener that records each request the client builds."""
+    def __init__(self, results, session_header=None):
+        self.results, self.session_header, self.requests = list(results), session_header, []
+
+    def open(self, request, timeout):
+        """Answer with the next scripted result, echoing the request id."""
+        body = json.loads(request.data)
+        self.requests.append((request, body))
+        if 'id' not in body:
+            response = Response(b'', 'application/json')
+            response.status = 202
+            return response
+        result = self.results.pop(0)
+        response = Response(json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': result}).encode(),
+                            'application/json')
+        if self.session_header:
+            response.headers['Mcp-Session-Id'] = self.session_header
+        return response
+
+
+def header(request, name):
+    """Read a header regardless of urllib's capitalization."""
+    return {k.lower(): v for k, v in request.header_items()}.get(name.lower())
+
+
+DISCOVER = {'supportedVersions': ['2026-07-28', '2025-11-25'], 'capabilities': {}}
+
+
+class ProtocolEras(unittest.TestCase):
+    META = 'io.modelcontextprotocol/'
+
+    def test_modern_client_discovers_and_sends_headers(self):
+        """Default mode opens with server/discover and carries the 2026-07-28 shape."""
+        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client.opener = Recorder([DISCOVER, {'tools': [{'name': 'db_get'}]}, {'content': []}])
+        self.assertEqual(client.connect(), {'db_get'})
+        client.request('tools/call', {'name': 'db_get', 'arguments': {}})
+        sent = client.opener.requests
+        self.assertEqual([body['method'] for _, body in sent], ['server/discover', 'tools/list', 'tools/call'])
+        for request, body in sent:
+            self.assertEqual(header(request, 'MCP-Protocol-Version'), '2026-07-28')
+            self.assertEqual(header(request, 'Mcp-Method'), body['method'])
+            self.assertEqual(header(request, 'Accept'), 'application/json, text/event-stream')
+            meta = body['params']['_meta']
+            self.assertEqual(meta[self.META + 'protocolVersion'], '2026-07-28')
+            self.assertIn(self.META + 'clientCapabilities', meta)
+        self.assertIsNone(header(sent[0][0], 'Mcp-Name'))
+        self.assertIsNone(header(sent[1][0], 'Mcp-Name'))
+        self.assertEqual(header(sent[2][0], 'Mcp-Name'), 'db_get')
+
+    def test_modern_discovery_must_offer_the_version(self):
+        """A server that does not list 2026-07-28 fails with a pointer to --legacy."""
+        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client.opener = Recorder([{'supportedVersions': ['2025-11-25']}])
+        with self.assertRaisesRegex(RuntimeError, '--legacy'):
+            client.connect()
+
+    def test_legacy_client_initializes_without_session(self):
+        """Legacy mode handshakes at 2025-11-25 with no _meta and no session id."""
+        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
+        client.opener = Recorder([{'protocolVersion': '2025-11-25'}, {'tools': [{'name': 'db_get'}]}])
+        self.assertEqual(client.connect(), {'db_get'})
+        sent = client.opener.requests
+        self.assertEqual([body['method'] for _, body in sent],
+                         ['initialize', 'notifications/initialized', 'tools/list'])
+        self.assertEqual(sent[0][1]['params']['protocolVersion'], '2025-11-25')
+        self.assertIsNone(header(sent[0][0], 'MCP-Protocol-Version'))
+        self.assertEqual(header(sent[2][0], 'MCP-Protocol-Version'), '2025-11-25')
+        for request, body in sent:
+            self.assertNotIn('_meta', body.get('params', {}))
+            self.assertIsNone(header(request, 'Mcp-Session-Id'))
+            self.assertIsNone(header(request, 'Mcp-Method'))
+
+    def test_session_header_is_never_sent(self):
+        """Even a server that returns Mcp-Session-Id is never echoed it, in either era."""
+        for legacy, first in [(False, DISCOVER), (True, {'protocolVersion': '2025-11-25'})]:
+            with self.subTest(legacy=legacy):
+                client = check.McpClient('http://localhost/mcp', 'test-token', legacy=legacy)
+                client.opener = Recorder([first, {'tools': []}], session_header='abc')
+                client.connect()
+                self.assertFalse(hasattr(client, 'session'))
+                for request, _ in client.opener.requests:
+                    self.assertIsNone(header(request, 'Mcp-Session-Id'))
+
+    def test_405_on_get_is_not_used(self):
+        """The client only ever POSTs; GET and DELETE would draw a 405."""
+        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client.opener = Recorder([DISCOVER, {'tools': []}])
+        client.connect()
+        self.assertEqual({request.get_method() for request, _ in client.opener.requests}, {'POST'})
+
+    def test_legacy_flag_reaches_the_client(self):
+        """--legacy on the CLI selects the old handshake."""
+        with tempfile.TemporaryDirectory() as root:
+            token = Path(root) / 'token'
+            token.write_text('test-token')
+            for flag, legacy in [([], False), (['--legacy'], True)]:
+                argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--token-file', str(token),
+                        '--database', 'example_smoke', '--fixture-root', root] + flag
+                with patch('sys.argv', argv), patch('sys.stdout', io.StringIO()), \
+                        patch.object(check, 'McpClient', side_effect=RuntimeError('stop')) as made:
+                    self.assertEqual(check.main(), 1)
+                self.assertEqual(made.call_args.kwargs.get('legacy'), legacy)
 
 
 if __name__ == '__main__':

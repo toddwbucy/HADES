@@ -199,6 +199,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `scripts/check_mcp_workflow.py` speaks `2026-07-28` by default (s10): it opens with
+  `server/discover`, sends `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
+  `Mcp-Name`, and carries the protocol version and client capabilities in `_meta`. The
+  new `--legacy` flag keeps the `2025-11-25` `initialize` handshake for older servers.
+  Neither mode stores or sends `Mcp-Session-Id`.
 - Port the LAN MCP endpoint to rmcp 3.14, stateless in both protocol eras (s10).
   It serves `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`; no
   `Mcp-Session-Id` is minted, and a request that carries one is served rather than
