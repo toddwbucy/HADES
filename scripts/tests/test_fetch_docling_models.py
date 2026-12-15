@@ -146,6 +146,35 @@ class FetchDoclingModels(unittest.TestCase):
         for rel in FILES:
             self.assertEqual((self.target / rel).stat().st_mode & 0o777, 0o644, rel)
 
+    def _stub_chmod(self, exit_code):
+        p = self.bin / "chmod"
+        p.write_text(
+            '#!/bin/sh\necho "$@" >> "$STUB_CHMOD_CALLS"\n'
+            + ("exit 1\n" if exit_code else 'exec /usr/bin/chmod "$@"\n')
+        )
+        p.chmod(0o755)
+        self.chmod_calls = Path(self._tmp.name) / "chmod.log"
+        self.chmod_calls.touch()
+        os.environ["STUB_CHMOD_CALLS"] = str(self.chmod_calls)
+        self.addCleanup(os.environ.pop, "STUB_CHMOD_CALLS", None)
+
+    def test_rerun_tolerates_files_it_cannot_chmod(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        # Already 0644: chmod is never invoked.
+        self._stub_chmod(exit_code=False)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.chmod_calls.read_text(), "")
+        # Wrong mode and chmod fails (not the owner): warn, name it, exit 0.
+        for rel in FILES:
+            (self.target / rel).chmod(0o600)
+        self._stub_chmod(exit_code=True)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: code_formula/vision.onnx", r.stderr)
+        self.assertIn("service user", r.stderr)
+        self.assertEqual(self.calls.read_text().count("-o"), len(FILES))  # first run only
+
     def test_missing_target_argument_fails(self):
         r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)

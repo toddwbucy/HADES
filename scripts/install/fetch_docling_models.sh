@@ -62,7 +62,11 @@ while read -r want rel; do
   [ -n "$want" ] || continue
   dest="$TARGET/$rel"
   if [ -f "$dest" ] && [ "$(sha_of "$dest")" = "$want" ]; then
-    chmod 0644 "$dest"
+    # Only the owner (or root) can chmod, so a file another user fetched must
+    # not abort the re-check: warn and carry on.
+    if [ "$(stat -c %a "$dest")" != 644 ] && ! chmod 0644 "$dest" 2>/dev/null; then
+      echo "warning: $rel is not mode 0644 and cannot be changed by this user; the service user may not be able to read it" >&2
+    fi
     echo "  = $rel (verified)" >&2
     continue
   fi
