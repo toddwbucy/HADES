@@ -23,7 +23,13 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 /// A configuration error: distinct from a runtime failure (1) because
-/// restarting the service cannot fix it.
+/// restarting the service cannot fix it. The unit's
+/// `RestartPreventExitStatus=2` keeps systemd from restarting it in a loop.
+///
+/// A failure to divert stderr exits with this code too. It means fd 2 could
+/// not be duplicated or `/dev/null` could not be opened: a fault in the
+/// environment the unit sets up (its sandbox, its descriptor limit), which a
+/// restart under the same unit meets again.
 const EXIT_CONFIG: u8 = 2;
 
 /// Point fd 2 at `/dev/null` and return a duplicate of the original stderr,
@@ -166,8 +172,16 @@ fn main() -> ExitCode {
     let (log, undiverted) = divert_stderr();
     init_tracing(log);
     install_panic_hook();
+    // Fail closed. With fd 2 still on the journal, the first document whose
+    // name or text a library quotes through `eprintln!` would land there, so
+    // the service stops before it binds the socket or accepts a request.
     if let Some(e) = undiverted {
-        tracing::warn!("library stderr output is not diverted from the log: {e}");
+        tracing::error!(
+            "hades-extractor: cannot divert library stderr from the log ({e}); \
+             refusing to start, because docling.rs and ONNX Runtime write \
+             document content to stderr"
+        );
+        return ExitCode::from(EXIT_CONFIG);
     }
 
     let config = match Config::from_lookup(|k| std::env::var(k).ok()) {

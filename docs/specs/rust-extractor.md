@@ -323,6 +323,8 @@ for the system unit, or from the user unit's environment.
   - `HADES_EXTRACTOR_DEVICE` is set to anything but `cpu`.
   - `HADES_EXTRACTOR_FALLBACK` is set at all. This is a hard error today.
   - The models directory is missing, or a required model is absent.
+  - Library stderr cannot be diverted to `/dev/null`. docling.rs and ONNX
+    Runtime write document content to stderr, which is the journal. Exit 2.
 - A request whose `use_ocr` differs from the service's OCR setting is refused,
   as it is today.
 

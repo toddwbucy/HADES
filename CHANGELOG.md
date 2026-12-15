@@ -612,6 +612,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- `hades-extractor` refuses to start, with exit 2, when it cannot divert library
+  stderr to `/dev/null`. It logged a warning and served anyway, so docling.rs and
+  ONNX Runtime output that quotes a document (a sheet name, an epub part, a
+  guessed encoding) could reach the journal. Exit 2 is the unit's
+  `RestartPreventExitStatus`: the failure is in the environment the unit sets up
+  (its sandbox or descriptor limit), and a restart meets it again.
 - `hades-extractor` reads a `.json` as text, as it reads code, and never hands
   one to docling.rs. docling.rs's docling-JSON backend read every file a
   picture's `image.uri` named, absolute or relative, despite

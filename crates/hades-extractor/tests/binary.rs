@@ -304,3 +304,80 @@ async fn second_signal_during_drain_exits_at_once() {
         eprintln!("second {name}: exit {code}; stderr:\n{log}");
     }
 }
+
+/// If stderr cannot be diverted, the service refuses to start: with fd 2
+/// still on the journal, library output quoting a document would land there.
+/// A descriptor limit of 4 leaves room for 0-2 and the log's duplicate of
+/// stderr, so opening `/dev/null` fails with EMFILE, the cheapest way to make
+/// the diversion fail without a mount namespace. The configuration is valid,
+/// so only the diversion can stop it, and it must stop with the
+/// no-restart code before it binds the socket.
+#[test]
+fn undiverted_stderr_refuses_to_start() {
+    use std::os::unix::process::CommandExt;
+
+    let models = fake_models();
+    let work = tempfile::tempdir().unwrap();
+    let socket = work.path().join("extract.sock");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hades-extractor"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HADES_EXTRACTOR_SOCKET", &socket)
+        .env("DOCLING_RS_MODELS_DIR", models.path())
+        .env("HADES_EXTRACTOR_WORKERS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: runs in the forked child before exec, and calls only
+    // async-signal-safe system calls.
+    unsafe {
+        command.pre_exec(|| {
+            // Descriptors the test process inherited without CLOEXEC (cargo's
+            // jobserver pipe) would use up the limit before the loader runs;
+            // close them at exec. Command's own error pipe is already CLOEXEC.
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 4,
+                rlim_max: 4,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut log = String::new();
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut log);
+        log
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the service started with stderr undiverted");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let log = reader.join().unwrap();
+    assert_eq!(status.code(), Some(2), "stderr:\n{log}");
+    assert!(log.contains("cannot divert library stderr"), "{log}");
+    assert!(log.contains("refusing to start"), "{log}");
+    assert!(!log.contains("extraction service ready"), "{log}");
+    assert!(!socket.exists(), "no socket is bound");
+}
