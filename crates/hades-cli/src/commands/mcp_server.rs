@@ -491,18 +491,22 @@ impl DispatchGate {
         }
     }
 
-    /// Wait up to `bound` for every dispatch to end and return how many are
-    /// still running. On timeout, log one `warn` naming the count and each
-    /// running tool: the runtime drops those tasks when the daemon exits,
-    /// cutting each short as its own timeout would, and the log is how an
-    /// operator knows to check what it was writing.
-    pub async fn drain(&self, bound: Duration) -> usize {
+    /// Wait up to `bound` for every dispatch to end and return the tools
+    /// still running, sorted (empty when the drain completed). On timeout,
+    /// log one `warn` naming the count and each running tool: the runtime
+    /// drops those tasks when the daemon exits, cutting each short as its own
+    /// timeout would, and the log is how an operator knows to check what it
+    /// was writing. The names are returned as well as logged so tests assert
+    /// on them directly: a test that captures the `warn` through a scoped
+    /// subscriber races tracing's callsite-interest cache against any other
+    /// test reaching the same callsite first (failed once in CI on PR 265).
+    pub async fn drain(&self, bound: Duration) -> Vec<&'static str> {
         self.tracker.close();
         if tokio::time::timeout(bound, self.tracker.wait())
             .await
             .is_ok()
         {
-            return 0;
+            return Vec::new();
         }
         let mut tools: Vec<&'static str> = lock_running(&self.running).values().copied().collect();
         tools.sort_unstable();
@@ -512,7 +516,7 @@ impl DispatchGate {
             bound_secs = bound.as_secs_f64(),
             "MCP dispatches still running after the shutdown drain bound"
         );
-        tools.len()
+        tools
     }
 }
 

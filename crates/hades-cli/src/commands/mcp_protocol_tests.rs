@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
-use tracing::instrument::WithSubscriber;
 
 /// One recorded dispatch: target database, the policy `run` passed, and the
 /// daemon frame decoded from the payload bytes.
@@ -698,7 +697,7 @@ async fn dropped_http_future_does_not_cancel_dispatch() {
         fake.completed() == 1
     })
     .await;
-    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
 }
 
 #[tokio::test]
@@ -736,7 +735,7 @@ async fn dropped_run_future_does_not_cancel_dispatch() {
         fake.completed() == 1
     })
     .await;
-    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
 }
 
 #[tokio::test]
@@ -764,26 +763,12 @@ async fn drain_returns_at_once_when_dispatch_ends() {
     assert_eq!(fake.completed(), 1);
 
     let started = std::time::Instant::now();
-    assert_eq!(gate.drain(Duration::from_secs(5)).await, 0);
+    assert!(gate.drain(Duration::from_secs(5)).await.is_empty());
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "drain waited {:?} with nothing running",
         started.elapsed()
     );
-}
-
-/// A `fmt` writer that appends to a shared buffer, for reading a log back.
-#[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[tokio::test]
@@ -794,24 +779,9 @@ async fn drain_returns_at_bound_and_names_running_tool() {
     let _call = spawn_call(&router, 33);
     until("the held call", || fake.calls().len() == 1).await;
 
-    let log = Capture(Arc::new(Mutex::new(Vec::new())));
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // Scoped to the drain future alone, so no other test's logging is captured.
-    let still_running = gate
-        .drain(Duration::from_millis(100))
-        .with_subscriber(subscriber)
-        .await;
-    assert_eq!(still_running, 1);
-
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
-    assert_eq!(warns.len(), 1, "{text}");
-    assert!(warns[0].contains("still_running=1"), "{text}");
-    assert!(warns[0].contains("orient"), "{text}");
+    // Asserted on the return value, not a captured log: see `drain`'s doc.
+    let still_running = gate.drain(Duration::from_millis(100)).await;
+    assert_eq!(still_running, vec!["orient"]);
     assert_eq!(fake.completed(), 0);
 }
 
