@@ -69,6 +69,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 sudo apt-get install -y protobuf-compiler
 ```
 
+**Install the OpenSSL 3 headers.** The `hades` binary links OpenSSL 3, so a
+workspace build needs them. So does `cargo test -p hades-extractor`, through
+its `hades-core` dev-dependency. The `hades-extractor` binary alone does not
+link OpenSSL.
+
+```bash
+sudo apt-get install -y libssl-dev pkg-config
+```
+
+Fedora 45 ships OpenSSL 4. There, install `openssl3-devel`, or point
+`OPENSSL_LIB_DIR` and `OPENSSL_INCLUDE_DIR` at an OpenSSL 3 installation.
+
 ## 1. Build the binary
 
 From a checkout of this repo:
@@ -228,13 +240,78 @@ authentication works and your CLI can reach ArangoDB. The
 file restricted to your user) for ongoing CLI use.
 
 The `hades-embedder.service` and `hades-extractor.service` units cover
-the optional embedder (Jina V4) and Docling extractor services. Document ingestion
-and guided-reading uploads require extraction; embedding and semantic search
-require the embedder. Both need additional Python dependencies and model assets;
-see [Python services](../services/README.md) for installation details.
-The supplied units are templates. Install model assets separately and measure
-context and batch limits on the target hardware. A running process alone does not
-verify extraction or embedding.
+the optional embedder (Jina V4) and the extractor. Document ingestion and
+guided-reading uploads require extraction. Embedding and semantic search
+require the embedder. The embedder needs Python dependencies and model assets;
+see [Python services](../services/README.md). The extractor is a Rust binary
+and needs no Python; see the next section. The supplied units are templates.
+Measure context and batch limits on the target hardware. A running process
+alone does not verify extraction or embedding.
+
+## Extraction service (hades-extractor)
+
+`hades-extractor` links docling.rs. It replaces the Python Docling service
+behind the same socket and gRPC contract. The design is in
+[the extractor spec](specs/rust-extractor.md).
+
+1. Build the binary:
+
+   ```bash
+   cargo build --release --locked -p hades-extractor
+   ```
+
+   The first build downloads ONNX Runtime and links it statically, unless
+   Cargo already has it cached. The download is checked against a pinned
+   hash. The build and the binary need glibc 2.38 or later.
+
+2. Install the binary, the unit and the configuration. Replace `@BIN_DIR@`
+   in the unit with the directory that holds the binary:
+
+   ```bash
+   sudo install -m 755 target/release/hades-extractor /usr/local/bin/
+   sed 's|@BIN_DIR@|/usr/local/bin|' services/systemd/hades-extractor.service \
+     | sudo tee /etc/systemd/system/hades-extractor.service >/dev/null
+   sudo install -m 640 -o root -g hades services/systemd/extractor.conf \
+     /etc/hades/extractor.conf
+   ```
+
+3. Fetch the pinned models, about 2.1 GB. The script checks every file
+   against `scripts/install/docling-models.sha256` and leaves the files
+   readable by the service user:
+
+   ```bash
+   sudo scripts/install/fetch_docling_models.sh /var/lib/hades/docling-models
+   ```
+
+4. Install a fallback font: Liberation or DejaVu. Without one, docling.rs
+   draws text that has no embedded font as boxes, which can hurt full-page
+   OCR. docling.rs warns about it on stderr, but the service sends library
+   stderr to `/dev/null`, so the journal never shows the warning. To use
+   fonts from another place, set `DOCLING_RS_FONT_DIRS` in
+   `/etc/hades/extractor.conf`.
+
+   ```bash
+   sudo apt-get install -y fonts-liberation fonts-dejavu-core
+   ```
+
+5. Start it:
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now hades-extractor.service
+   ```
+
+An `/etc/hades/extractor.conf` kept from the Python service can stop the new
+binary. `HADES_EXTRACTOR_DEVICE=auto` is now refused at startup: set it to
+`cpu`, or remove it. Any `HADES_EXTRACTOR_FALLBACK` value is refused too. A
+refused setting exits with status 2, which the unit does not restart, and the
+journal names the setting.
+
+This section installs the system unit only. The managed-workspace installer
+under `scripts/install/` is not yet wired for the Rust extractor. It expects a
+user-level `hades-extractor` unit, which still runs the Python service where
+it exists, and `deploy/systemd/` has no user-level template for the Rust
+binary. Wiring both is separate deployment work.
 
 ## Updating the daemon's ArangoDB password
 

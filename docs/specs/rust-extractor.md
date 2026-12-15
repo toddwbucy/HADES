@@ -178,10 +178,12 @@ s8 is parity:
   - 1 MiB for each extended header
   - 4 MiB of metadata
   - 200 MiB of source
-- Unsafe member paths are refused: absolute paths, `..` components, and links
-  that leave the archive.
-- It unpacks into a private temporary directory, which is removed on every
-  exit path.
+- Members with unsafe paths are skipped, as Python skipped them: absolute
+  paths and `..` components. The rest of the archive still converts. Each
+  skip logs a warning without the member's name, which is caller data.
+- Links and special files are never created or followed.
+- It unpacks into a private (0700) temporary directory, which is removed on
+  every exit path.
 - The main file is the `.tex` file that contains `\documentclass`. If there
   is more than one, the builder chooses a deterministic tie-break and states
   it in a code comment.
@@ -331,6 +333,10 @@ for the system unit, or from the user unit's environment.
   - tokenizer
 - The script is idempotent and never runs at build time.
 - It replaces `HF_HOME` in the extractor unit.
+- docling.rs looks for `.models/` in the current directory before
+  `DOCLING_RS_MODELS_DIR`. So the service resolves its relative configured
+  paths, then moves to `/` before it loads anything. A start directory that
+  holds a `.models/` cannot replace the pinned set.
 
 ### Memory budget on VM 180
 
@@ -343,10 +349,13 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
 | Extractor | 16 GiB, `MemoryMax=16G` in the unit |
 | Daemon, MCP endpoint, OS, page cache | the rest |
 
-- Measured peaks for one conversion: 1.5 GB for text-layer PDFs, about 6 GB
-  with formula enrichment, about 7 GB with full-page OCR.
-- Workers share one loaded model set if docling.rs's converter can be shared
-  across threads. If it cannot, each worker loads its own.
+- Measured peaks for one conversion, each on a fresh process with ONNX
+  Runtime's CPU arena on: 1.5 GB for text-layer PDFs, about 6 GB with formula
+  enrichment, about 7 GB with full-page OCR. With the arena off, as the
+  service runs, the full-page OCR paper peaked at about 3.3 GiB.
+- Each worker loads its own model set. A docling.rs `WarmPipeline` runs one
+  conversion at a time, so workers sharing one would not convert in
+  parallel. At the measured rate each worker adds about 3.4 GiB.
 - The default worker count is the largest that keeps the measured peak under
   12 GiB, leaving 4 GiB of margin under `MemoryMax`. The builder measures it
   on VM 180 with the acceptance corpus and records it. If one worker is all
@@ -356,6 +365,12 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
   clients. That holds only with ONNX Runtime's CPU arena off. With it on, one
   worker kept 15 GiB after two passes. See
   `docs/evidence/rust-extractor-acceptance-2026-12-14.json`.
+- **The arena costs speed.** With the arena off, each conversion is about
+  45% slower, with identical output: the same recall and token counts on
+  every file. One worker took 387 s and 362 s per pass, against 259 s with
+  the arena on. More workers recover the throughput within the budget. Do
+  not turn the arena back on for speed without measuring memory over
+  several passes. One pass looks fine; the growth shows after it.
 
 ### Unit
 
@@ -364,7 +379,19 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
 - It keeps `User=hades`, `UMask=0007`, `PrivateTmp`, `ProtectSystem=strict`
   and `ProtectHome=read-only`, because the service reads callers' files by
   path.
-- It adds the models directory to `ReadOnlyPaths`.
+- It lists the models directory in `ReadOnlyPaths`, prefixed with `-`. A
+  missing directory then reaches the binary's named error, not systemd's
+  226/NAMESPACE.
+- `TimeoutStopSec=600`, because a drain waits for admitted conversions and
+  one took 161 s.
+- `RestartPreventExitStatus=2`: a configuration error exits 2, and a restart
+  cannot fix it.
+- `CacheDirectory=hades-extractor` with `DOCLING_RS_GRAPH_CACHE_DIR`, because
+  docling.rs caches optimized graphs under `$HOME/.cache` by default, and
+  `HOME` is read-only under `ProtectSystem=strict`.
+- Each upload goes to a 0700 directory made for that request, under the
+  unit's private `/tmp`. systemd-tmpfiles ages `/tmp` contents, so no
+  directory made at startup is relied on.
 - Deploying the unit on VM 180 belongs to goal g5, step s13.
 
 ## Tests
@@ -445,8 +472,8 @@ paper's title and at least one formula.
 - Crate internals and module layout.
 - The scanned-detection implementation (`docling-pdf` or `lopdf`).
 - The tie-break when an archive has several main `.tex` files.
-- Whether the default of 2 workers holds on VM 180's 12 vCPUs. Measure it, and
-  record the number.
+- The default worker count on VM 180's 12 vCPUs. Answered: 3, measured on
+  2026-12-14. See "Memory budget on VM 180".
 - Where the user-level unit and the models directory live for a user-level
   deployment. Follow the embedder's pattern in `deploy/systemd/`.
 

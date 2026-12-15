@@ -28,12 +28,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   The service turns ONNX Runtime's CPU memory arena off and trims glibc's heap
   after every conversion: with the arena on, one worker held 15 GiB after two
   passes over the acceptance corpus and kept growing; with both changes it peaks
-  at 3.7 GiB and rests at 2.1 GiB.
+  at 3.7 GiB and rests at 2.1 GiB. The cost is speed: each conversion is about
+  45% slower with the arena off, with identical output, and more workers recover
+  the throughput.
 - Add `scripts/tests/extractor_acceptance.py`, the operator tool that applies the
   spec's acceptance gates to a running `hades-extractor` through its socket, and
   the VM 180 acceptance record (`docs/evidence/rust-extractor-acceptance-2026-12-14.json`).
-  It sets the default `HADES_EXTRACTOR_WORKERS` to 3, the largest count whose
-  measured peak stays under 12 GiB (10.2 GiB with three clients at once).
+  The service's default `HADES_EXTRACTOR_WORKERS` is 3, taken from that record:
+  the largest count whose measured peak stays under 12 GiB (10.2 GiB with three
+  clients at once).
 - Add the design for `hades-extractor`, a Rust gRPC extraction service that links
   docling.rs and replaces the Python Docling service behind the same socket and
   contract (`docs/specs/rust-extractor.md`), and pin the docling.rs model files
@@ -224,7 +227,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `RestrictAddressFamilies=AF_UNIX` with `IPAddressDeny=any`, since the service
   makes no outbound connections; `HF_HOME` and the `/var/cache/hades` write path
   are gone. `extractor.conf` carries the new variables, and OCR, picture OCR and
-  formula enrichment are on by default.
+  formula enrichment are on by default. The unit also sets `TimeoutStopSec=600`,
+  so a drain waiting on a long conversion is not killed at the 90 s default;
+  `RestartPreventExitStatus=2`, so a configuration error is not restarted in a
+  loop; a `-` on the models `ReadOnlyPaths`, so a missing directory reaches the
+  binary's named error instead of 226/NAMESPACE; and `CacheDirectory` with
+  `DOCLING_RS_GRAPH_CACHE_DIR`, because docling.rs's default graph cache under
+  `HOME` is read-only. It drops the `arangodb` group and `LimitMEMLOCK`, which the
+  extractor does not use.
+- `hades-extractor` writes each upload into a 0700 directory made for that
+  request instead of one directory made at startup. systemd-tmpfiles ages `/tmp`
+  contents, so after about 10 idle days the startup directory vanished and every
+  upload failed until a restart. The LaTeX unpack directory is now 0700 as well;
+  tempfile had created both at 0777 less the umask.
+- `hades-extractor` resolves relative configured paths, then moves to `/` at
+  startup: docling.rs tries `.models/` in the current directory before
+  `DOCLING_RS_MODELS_DIR`, so a start directory could replace the pinned models.
+- `hades-extractor` refuses a passthrough file (`rst` and code) larger than the
+  16 MiB message limit by its size, instead of reading it whole and failing at
+  encoding. It logs a warning, without the name, for each archive member it skips
+  for an unsafe path.
+- The installation guide describes building and installing `hades-extractor`,
+  its models and fallback fonts, the OpenSSL 3 headers a workspace build needs,
+  and that an old `extractor.conf` with `HADES_EXTRACTOR_DEVICE=auto` now refuses
+  startup. The managed-workspace installer is not yet wired for it.
 - Correct CLAUDE.md's ingest-paths note: it listed eight extractor extensions long
   after `DOCUMENT_EXTENSIONS` grew; that list is now the authority.
 - The Python extractor under `services/extraction` is still in the tree until s9
