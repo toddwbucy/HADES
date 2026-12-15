@@ -6,6 +6,7 @@
 //! remove the socket. A second signal during the drain exits at once (143 for
 //! SIGTERM, 130 for SIGINT) after removing the socket.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::os::fd::{AsFd, AsRawFd};
@@ -100,6 +101,56 @@ fn install_panic_hook() {
     }));
 }
 
+/// The variables `main` sets in its own environment, before any thread
+/// starts, for docling.rs to read. Each overrides whatever the environment
+/// held.
+fn process_env(config: &Config) -> Vec<(&'static str, OsString)> {
+    vec![
+        // docling.rs reads its model directory from this variable each time
+        // it resolves a model, and has no programmatic setter (R3). `Config`
+        // read the same variable, so this normally rewrites the value it
+        // already has, made absolute by `anchor_paths`. It is still only the
+        // second place docling.rs looks; see the `set_current_dir` in `main`.
+        (
+            "DOCLING_RS_MODELS_DIR",
+            config.models_dir.clone().into_os_string(),
+        ),
+        // ONNX Runtime's CPU memory arena off, whatever the environment says.
+        // The arena keeps a slab for every tensor shape a session has seen and
+        // never returns it, and a PDF's pages all differ, so a long-lived
+        // worker ratchets up with every document it serves. On VM 180 one
+        // worker held 13.4 GiB after one pass over the s8 corpus and 15.1 GiB
+        // after two, above the 12 GiB budget and the unit's MemoryMax=16G,
+        // although no single file peaked above 6.9 GiB on a fresh process.
+        // Unloading the pipeline gave the memory back (1.3 GiB), so it was
+        // held by the sessions, not leaked; malloc_trim alone and swapping
+        // the Rust allocator (mimalloc, jemalloc) left it in place. With the
+        // arena off the same two passes peaked at 3.8 GiB.
+        //
+        // The cost is speed: each conversion is about 45% slower with the
+        // arena off, with identical output (the same recall and token counts
+        // on every file). One worker took 387 s and 362 s per pass over the
+        // corpus, against 259 s with the arena on. The default of 3 workers
+        // recovers the throughput within the same budget. Do not turn the
+        // arena back on for speed without re-measuring memory over several
+        // passes: one pass looks fine, and the growth shows only after it.
+        //
+        // docling.rs reads this flag (`docling_onnx`'s `memory_opts`) as each
+        // session is built, so it must be set before the first conversion;
+        // its own `serve` turns it on by default for the same reason.
+        // Measured in docs/evidence/rust-extractor-acceptance-2026-12-14.json.
+        ("DOCLING_RS_NO_ARENA", OsString::from("1")),
+    ]
+}
+
+/// `config` with its relative paths made absolute against the current
+/// directory, which `main` is about to leave.
+fn anchor_paths(mut config: Config) -> io::Result<Config> {
+    config.socket = std::path::absolute(&config.socket)?;
+    config.models_dir = std::path::absolute(&config.models_dir)?;
+    Ok(config)
+}
+
 fn main() -> ExitCode {
     let (log, undiverted) = divert_stderr();
     init_tracing(log);
@@ -116,36 +167,36 @@ fn main() -> ExitCode {
         }
     };
 
-    // docling.rs reads its model directory from this variable each time it
-    // resolves a model, and has no programmatic setter (R3). `Config` read
-    // the same variable, so this normally rewrites the value it already has;
-    // it is set explicitly so the converters use exactly the directory
-    // `Config` validated, whatever the source of that value becomes.
-    //
-    // SAFETY: `set_var` is unsound only when another thread reads or writes
-    // the environment at the same time. No other thread exists yet: the
-    // tracing subscriber spawns none, and the tokio runtime is built below,
-    // after this call, which is why `main` builds it by hand instead of using
-    // `#[tokio::main]`.
-    unsafe { std::env::set_var("DOCLING_RS_MODELS_DIR", &config.models_dir) };
+    // Relative paths are resolved now, against the directory the operator
+    // started in, because the next step leaves it.
+    let config = match anchor_paths(config) {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!("hades-extractor: resolving relative paths: {e}");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    };
 
-    // ONNX Runtime's CPU memory arena off, whatever the environment says.
-    // The arena keeps a slab for every tensor shape a session has seen and
-    // never returns it, and a PDF's pages all differ, so a long-lived worker
-    // ratchets up with every document it serves. On VM 180 one worker held
-    // 13.4 GiB after one pass over the s8 corpus and 15.1 GiB after two,
-    // above the 12 GiB budget and the unit's MemoryMax=16G, although no single
-    // file peaked above 6.9 GiB on a fresh process. Unloading the pipeline
-    // gave the memory back (1.3 GiB), so it was held by the sessions, not
-    // leaked; malloc_trim alone and swapping the Rust allocator (mimalloc,
-    // jemalloc) left it in place. With the arena off the same two passes
-    // peaked at 3.8 GiB. docling.rs reads this flag (`docling_onnx`'s
-    // `memory_opts`) as each session is built, so it must be set before the
-    // first conversion; its own `serve` turns it on by default for the same
-    // reason. Measured in docs/evidence/rust-extractor-acceptance-2026-12-14.json.
-    //
-    // SAFETY: as above; still no other thread.
-    unsafe { std::env::set_var("DOCLING_RS_NO_ARENA", "1") };
+    // docling.rs resolves each model as `.models/<name>` against the current
+    // directory first, and only then under `DOCLING_RS_MODELS_DIR`
+    // (`docling_core::assets::resolve`, 2.100.1). Started in a directory
+    // holding a `.models/`, the service would load that set instead of the
+    // pinned one `Config` validated. `/` is where systemd starts it anyway.
+    // The configured paths are absolute by now; a relative path in a request
+    // resolves against `/`, as it always did under the unit.
+    if let Err(e) = std::env::set_current_dir("/") {
+        tracing::error!("hades-extractor: leaving the start directory: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    for (key, value) in process_env(&config) {
+        // SAFETY: `set_var` is unsound only when another thread reads or
+        // writes the environment at the same time. No other thread exists
+        // yet: the tracing subscriber spawns none, and the tokio runtime is
+        // built below, after this loop, which is why `main` builds it by hand
+        // instead of using `#[tokio::main]`.
+        unsafe { std::env::set_var(key, value) };
+    }
 
     // Defense in depth for the socket, which `bind_socket` already creates
     // unreachable and moves into place at 0770: nothing this process creates
@@ -301,4 +352,70 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     served.context("serving the extraction service")?;
     tracing::info!("extraction service stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use hades_extractor::config::{Config, REQUIRED_MODELS};
+
+    use super::{anchor_paths, process_env};
+
+    fn models_dir() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for m in REQUIRED_MODELS {
+            let p = d.path().join(m);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        d
+    }
+
+    fn config(models: &Path) -> Config {
+        let models = models.to_str().unwrap().to_string();
+        Config::from_lookup(|k| (k == "DOCLING_RS_MODELS_DIR").then(|| models.clone())).unwrap()
+    }
+
+    /// The 12 GiB budget, and the worker default sized to it, hold only with
+    /// ONNX Runtime's CPU arena off. Dropping the flag would pass every other
+    /// test and fail only in production, after enough documents.
+    #[test]
+    fn process_env_turns_the_onnx_arena_off() {
+        let models = models_dir();
+        let env = process_env(&config(models.path()));
+        assert!(
+            env.contains(&("DOCLING_RS_NO_ARENA", OsString::from("1"))),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&(
+                "DOCLING_RS_MODELS_DIR",
+                models.path().as_os_str().to_owned()
+            )),
+            "{env:?}"
+        );
+    }
+
+    /// `main` leaves its start directory for `/`, so a relative path in the
+    /// configuration must be resolved first, against the directory the
+    /// operator started it in.
+    #[test]
+    fn relative_paths_are_anchored_to_the_start_dir() {
+        let models = models_dir();
+        let mut c = config(models.path());
+        c.socket = PathBuf::from("run/extractor.sock");
+        c.models_dir = PathBuf::from("models");
+        let cwd = std::env::current_dir().unwrap();
+        let c = anchor_paths(c).unwrap();
+        assert_eq!(c.socket, cwd.join("run/extractor.sock"));
+        assert_eq!(c.models_dir, cwd.join("models"));
+
+        let mut abs = config(models.path());
+        abs.socket = PathBuf::from("/run/hades/extractor.sock");
+        let abs = anchor_paths(abs).unwrap();
+        assert_eq!(abs.socket, Path::new("/run/hades/extractor.sock"));
+        assert_eq!(abs.models_dir, models.path());
+    }
 }

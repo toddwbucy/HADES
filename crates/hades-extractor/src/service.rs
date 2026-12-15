@@ -15,7 +15,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -29,7 +30,7 @@ use hades_proto::extraction::extraction_service_server::{
 use hades_proto::extraction::{
     CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, SourceType,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tonic::{Request, Response, Status};
 
@@ -226,8 +227,9 @@ struct Inner<C: Converter> {
     permits: Arc<Semaphore>,
     worker_count: u32,
     state: watch::Sender<State>,
-    /// Service-private (mode 0700) directory for upload temp files.
-    uploads: tempfile::TempDir,
+    /// Where each upload's private directory is made: the system temp
+    /// directory, which under the unit is the service's `PrivateTmp`.
+    upload_root: PathBuf,
     limits: ArchiveLimits,
 }
 
@@ -273,6 +275,27 @@ impl<C: Converter> Drop for Lease<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(self.index);
+    }
+}
+
+/// An upload on disk: a file with a random name, inside a mode 0700 directory
+/// made for this one request. Dropping it removes both.
+///
+/// The directory is per request, not made once at startup, because the
+/// startup one sat in /tmp, and systemd-tmpfiles ages out /tmp contents (10
+/// days by default, `PrivateTmp` included). After that much idle time every
+/// upload failed with "Failed to store upload" until a restart. A directory
+/// of its own also means a LaTeX source's `\input` can never name another
+/// request's upload.
+struct Upload {
+    // Fields drop in order: the file before the directory holding it.
+    file: NamedTempFile,
+    _dir: TempDir,
+}
+
+impl Upload {
+    fn path(&self) -> &Path {
+        self.file.path()
     }
 }
 
@@ -324,6 +347,30 @@ fn check_input(path: &Path) -> Result<(), Failure> {
     }
     File::open(path).map_err(|e| internal(format!("Failed to read file: {e}")))?;
     Ok(())
+}
+
+/// Read a passthrough file whole, refusing one larger than `limit`.
+///
+/// Its bytes become `full_text`, and a response cannot exceed
+/// `MAX_MESSAGE_BYTES`, so a larger file could only fail at encoding, after
+/// being read into memory with no lease to bound how many such reads run at
+/// once. The size is checked before reading, and the read itself stops one
+/// byte past the limit, because a file named by path can grow in between.
+fn read_passthrough(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
+    let read_err = |e: io::Error| internal(format!("Failed to read file: {e}"));
+    let too_large = || internal(format!("File size exceeds limit of {limit} bytes"));
+    let file = File::open(path).map_err(read_err)?;
+    if file.metadata().map_err(read_err)?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 /// Classify a PDF for the OCR mode. Detection is advisory: any failure means
@@ -498,8 +545,7 @@ impl<C: Converter> Inner<C> {
 
         let Some(lease) = lease else {
             // Passthrough: Python's `_extract_text`, UTF-8 with replacement.
-            let bytes =
-                std::fs::read(&path).map_err(|e| internal(format!("Failed to read file: {e}")))?;
+            let bytes = read_passthrough(&path, MAX_MESSAGE_BYTES as u64)?;
             return Ok(ExtractResponse {
                 full_text: String::from_utf8_lossy(&bytes).into_owned(),
                 metadata,
@@ -608,25 +654,45 @@ impl<C: Converter> Inner<C> {
         })
     }
 
-    /// Store an upload in the private dir under a random name. Only the
-    /// suffix comes from the client; a failed write removes the partial file
-    /// when the `NamedTempFile` drops.
-    fn write_upload(&self, content: &[u8], suffix: &str) -> Result<NamedTempFile, Failure> {
+    /// Store an upload under a random name in a private directory made for
+    /// this request. Only the suffix comes from the client. The directory is
+    /// 0700 and the file 0600, so no other user can read it; a failed write
+    /// removes both when they drop.
+    fn write_upload(&self, content: &[u8], suffix: &str) -> Result<Upload, Failure> {
+        let store = |e: io::Error| internal(format!("Failed to store upload: {e}"));
+        // tempfile makes a directory with the default mode, 0777 less the
+        // umask (0770 under the unit), not 0700, so the mode is set here.
+        let dir = tempfile::Builder::new()
+            .prefix("hades-extractor-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.upload_root)
+            .map_err(store)?;
         let mut file = tempfile::Builder::new()
             .prefix("upload-")
             .suffix(suffix)
-            .tempfile_in(self.uploads.path())
-            .map_err(|e| internal(format!("Failed to store upload: {e}")))?;
+            .tempfile_in(dir.path())
+            .map_err(store)?;
         file.write_all(content)
             .and_then(|()| file.flush())
-            .map_err(|e| internal(format!("Failed to store upload: {e}")))?;
-        Ok(file)
+            .map_err(store)?;
+        Ok(Upload { file, _dir: dir })
     }
 }
 
 impl<C: Converter> ExtractorService<C> {
-    /// A service over `workers`, one conversion per worker at a time.
+    /// A service over `workers`, one conversion per worker at a time, that
+    /// stores uploads under the system temp directory.
     pub fn new(config: Config, workers: Vec<C>) -> io::Result<Self> {
+        Self::with_upload_root(config, workers, std::env::temp_dir())
+    }
+
+    /// As `new`, with each upload's private directory made under
+    /// `upload_root`. Nothing is created there until a request arrives.
+    pub fn with_upload_root(
+        config: Config,
+        workers: Vec<C>,
+        upload_root: PathBuf,
+    ) -> io::Result<Self> {
         let worker_count = u32::try_from(workers.len())
             .ok()
             .filter(|&n| n > 0 && n as usize <= Semaphore::MAX_PERMITS)
@@ -636,9 +702,6 @@ impl<C: Converter> ExtractorService<C> {
                     format!("invalid worker count {}", workers.len()),
                 )
             })?;
-        let uploads = tempfile::Builder::new()
-            .prefix("hades-extractor-")
-            .tempdir()?;
         let (state, _) = watch::channel(State {
             closing: false,
             in_flight: 0,
@@ -653,7 +716,7 @@ impl<C: Converter> ExtractorService<C> {
                 workers,
                 worker_count,
                 state,
-                uploads,
+                upload_root,
                 limits: ArchiveLimits::default(),
             }),
             drain: OnceLock::new(),
@@ -742,9 +805,9 @@ impl<C: Converter> ExtractorService<C> {
         self.inner.state.borrow().in_flight
     }
 
-    /// The private directory uploads are written to.
-    pub fn upload_dir(&self) -> &Path {
-        self.inner.uploads.path()
+    /// The directory each upload's private directory is made in.
+    pub fn upload_root(&self) -> &Path {
+        &self.inner.upload_root
     }
 }
 
@@ -789,5 +852,20 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         _request: Request<CapabilitiesRequest>,
     ) -> Result<Response<ExtractorInfo>, Status> {
         Ok(Response::new(capabilities(&self.inner.config)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_read_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rst");
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_passthrough(&path, 5).unwrap(), b"12345");
+        let Failure(msg) = read_passthrough(&path, 4).unwrap_err();
+        assert_eq!(msg, "File size exceeds limit of 4 bytes");
     }
 }

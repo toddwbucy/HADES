@@ -6,7 +6,8 @@
 //! than sharing one pipeline between them.
 //!
 //! docling.rs finds its models through `DOCLING_RS_MODELS_DIR`, which it reads
-//! itself. It has no programmatic setter, so `main` sets the variable before
+//! itself, after first trying `.models/` in the current directory. It has no
+//! programmatic setter, so `main` sets the variable and moves to `/` before
 //! any thread starts (R3); this module never touches the environment.
 
 use std::sync::{Mutex, MutexGuard};

@@ -180,7 +180,6 @@ fn inherited<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a
     None
 }
 
-/// MediaBox as (lower-left corner, width and height).
 /// Smallest zlib stream is 8 bytes (an empty one); a filtered stream longer
 /// than that cannot legitimately decode to nothing.
 const EMPTY_ZLIB_LEN: usize = 8;
@@ -221,6 +220,7 @@ fn page_content(doc: &Document, page_id: ObjectId, cap: usize) -> Result<Vec<u8>
     Ok(content)
 }
 
+/// MediaBox as (lower-left corner, width and height).
 fn media_box(doc: &Document, page_id: ObjectId) -> Option<((f64, f64), (f64, f64))> {
     let arr = inherited(doc, page_id, b"MediaBox")?.as_array().ok()?;
     if arr.len() != 4 {

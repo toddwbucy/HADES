@@ -23,7 +23,17 @@ struct Service {
 
 impl Service {
     fn start(models: &Path, socket: &Path) -> Service {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hades-extractor"))
+        Service::start_in(None, models, socket)
+    }
+
+    /// Start the binary in `cwd`, against which a relative `models` or
+    /// `socket` is resolved.
+    fn start_in(cwd: Option<&Path>, models: &Path, socket: &Path) -> Service {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hades-extractor"));
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HADES_EXTRACTOR_SOCKET", socket)
@@ -48,7 +58,7 @@ impl Service {
         let service = Service {
             child,
             stderr,
-            socket: socket.to_path_buf(),
+            socket: cwd.map_or_else(|| socket.to_path_buf(), |cwd| cwd.join(socket)),
         };
         service.wait_for_log("extraction service ready");
         service
@@ -103,12 +113,16 @@ impl Drop for Service {
 /// for conversions that never load a model (text, Office, HTML).
 fn fake_models() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    fake_models_in(dir.path());
+    dir
+}
+
+fn fake_models_in(dir: &Path) {
     for m in REQUIRED_MODELS {
-        let p = dir.path().join(m);
+        let p = dir.join(m);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"").unwrap();
     }
-    dir
 }
 
 /// Library `eprintln!` output (docling.rs, ONNX Runtime) can quote document
@@ -149,6 +163,44 @@ async fn library_stderr_is_discarded_and_tracing_is_kept() {
     );
     assert!(!socket.exists(), "the socket is removed on shutdown");
     eprintln!("child stderr:\n{log}");
+}
+
+/// docling.rs resolves a model under `.models/` in the current directory
+/// before `DOCLING_RS_MODELS_DIR`, so a service started in a directory holding
+/// a `.models/` would load that set instead of the pinned one. The binary
+/// resolves its own relative paths against the start directory, then moves
+/// to `/`.
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_leaves_its_start_dir_after_resolving_relative_paths() {
+    let work = tempfile::tempdir().unwrap();
+    fake_models_in(&work.path().join("models"));
+    fake_models_in(&work.path().join(".models"));
+    let mut service = Service::start_in(
+        Some(work.path()),
+        Path::new("models"),
+        Path::new("run/extractor.sock"),
+    );
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", service.child.id())).unwrap();
+    assert_eq!(cwd, Path::new("/"), "the service stayed in its start dir");
+
+    let socket = work.path().join("run/extractor.sock");
+    let client = ExtractionClient::connect_unix_at(&socket).await.unwrap();
+    let text = work.path().join("note.md");
+    std::fs::write(&text, b"# HADES start dir\n").unwrap();
+    let r = client
+        .extract_file(&text, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.full_text.contains("HADES start dir"), "{}", r.full_text);
+
+    service.signal(libc::SIGTERM);
+    assert_eq!(service.exit_within(Duration::from_secs(30)), Some(0));
+    drop(client);
+    assert!(
+        !socket.exists(),
+        "the relative socket path is removed on shutdown:\n{}",
+        service.log()
+    );
 }
 
 /// A page of 40 visible lines, so that a 40-page PDF keeps the layout model

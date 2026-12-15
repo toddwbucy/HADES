@@ -20,7 +20,9 @@ use hades_core::persephone::extraction::{ExtractOptions, ExtractionClient, Extra
 use hades_extractor::config::{Config, REQUIRED_MODELS};
 use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter};
 use hades_extractor::route::{Route, route};
-use hades_extractor::service::{ExtractorService, READING_EXTENSIONS, capabilities, grpc_server};
+use hades_extractor::service::{
+    ExtractorService, MAX_MESSAGE_BYTES, READING_EXTENSIONS, capabilities, grpc_server,
+};
 use hades_proto::extraction::extraction_service_server::ExtractionService;
 use hades_proto::extraction::{ExtractRequest, SourceType};
 use tonic::Code;
@@ -54,6 +56,18 @@ struct Seen {
     full_page_ocr: bool,
     existed: bool,
     bytes: Option<u64>,
+    /// Permission bits of the file and of the directory holding it.
+    modes: Option<(u32, u32)>,
+}
+
+fn modes(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+    Some((mode(path)?, mode(path.parent()?)?))
 }
 
 /// A release gate with a timeout, so a failing test cannot hang its runtime on
@@ -129,6 +143,7 @@ impl Converter for FakeConverter {
                 full_page_ocr: req.full_page_ocr,
                 existed: req.path.exists(),
                 bytes: None,
+                modes: None,
             });
             panic!("fixture converter panic");
         }
@@ -141,6 +156,7 @@ impl Converter for FakeConverter {
             full_page_ocr: req.full_page_ocr,
             existed: req.path.exists(),
             bytes: std::fs::metadata(&req.path).ok().map(|m| m.len()),
+            modes: modes(&req.path),
         });
         s.started.fetch_add(1, Ordering::SeqCst);
         let delay = s.delay_ms.load(Ordering::SeqCst);
@@ -213,6 +229,9 @@ struct Service {
     shared: Arc<Shared>,
     config: Config,
     work: tempfile::TempDir,
+    /// Where the service makes each request's private upload directory; the
+    /// system temp directory in production.
+    _uploads: tempfile::TempDir,
     _models: tempfile::TempDir,
 }
 
@@ -227,12 +246,21 @@ impl Service {
                 shared: shared.clone(),
             })
             .collect();
-        let service = Arc::new(ExtractorService::new(config.clone(), workers).unwrap());
+        let uploads = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            ExtractorService::with_upload_root(
+                config.clone(),
+                workers,
+                uploads.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
         Self {
             service,
             shared,
             config,
             work: tempfile::tempdir().unwrap(),
+            _uploads: uploads,
             _models: models,
         }
     }
@@ -243,8 +271,9 @@ impl Service {
         path
     }
 
+    /// No upload, and no request's private directory, is left behind.
     fn upload_dir_is_empty(&self) -> bool {
-        std::fs::read_dir(self.service.upload_dir())
+        std::fs::read_dir(self.service.upload_root())
             .unwrap()
             .next()
             .is_none()
@@ -633,9 +662,10 @@ async fn hostile_upload_name_stays_in_private_dir() {
             .await
             .unwrap();
         let seen = h.shared.calls().pop().unwrap();
+        let private = seen.path.parent().unwrap();
         assert_eq!(
-            seen.path.parent().unwrap(),
-            h.service.upload_dir(),
+            private.parent().unwrap(),
+            h.service.upload_root(),
             "{name} escaped the private dir"
         );
         assert_eq!(
@@ -688,9 +718,70 @@ async fn upload_keeps_compound_tar_gz_suffix() {
     assert!(h.upload_dir_is_empty());
 }
 
+/// Each upload gets a private directory of its own, made for the request and
+/// removed with it. The service used to make one directory at startup, in
+/// /tmp, where systemd-tmpfiles ages out contents after 10 days, even inside
+/// PrivateTmp: after that much idle time every upload failed with "Failed to
+/// store upload" until a restart. Nothing is made at startup now, so there is
+/// nothing to age out between requests.
+#[tokio::test]
+async fn each_upload_gets_its_own_private_dir() {
+    let h = harness(&[]).await;
+    assert!(h.upload_dir_is_empty(), "nothing may be made at startup");
+    let mut dirs = Vec::new();
+    for name in ["first.md", "second.md"] {
+        h.client
+            .extract_bytes(name, b"# hi\n".to_vec(), ExtractOptions::all())
+            .await
+            .unwrap();
+        let seen = h.shared.calls().pop().unwrap();
+        let dir = seen.path.parent().unwrap().to_path_buf();
+        assert_eq!(dir.parent().unwrap(), h.service.upload_root());
+        assert_eq!(
+            seen.modes,
+            Some((0o600, 0o700)),
+            "{name}: only the service user may read the upload"
+        );
+        assert!(!dir.exists(), "{name}: the private dir must be removed");
+        // What tmpfiles ages out is whatever sits under the root between
+        // requests: nothing.
+        assert!(h.upload_dir_is_empty());
+        dirs.push(dir);
+    }
+    assert_ne!(dirs[0], dirs[1], "a directory was reused across requests");
+}
+
 // ---------------------------------------------------------------------------
 // Review Focus 2 and 3: path errors and converter errors fail closed
 // ---------------------------------------------------------------------------
+
+/// Passthrough returns the whole file as `full_text`, which cannot travel in
+/// a response larger than `MAX_MESSAGE_BYTES`. A larger file is refused by
+/// its size instead of being read into memory and failing at encoding.
+#[tokio::test]
+async fn oversized_passthrough_file_is_refused() {
+    let h = harness(&[]).await;
+    for name in ["big.rst", "big.py"] {
+        let path = h.work.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_MESSAGE_BYTES as u64 + 1)
+            .unwrap();
+        let s = status(
+            h.client
+                .extract_file(&path, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(s.code(), Code::Internal, "{name}");
+        assert_eq!(
+            s.message(),
+            format!("File size exceeds limit of {MAX_MESSAGE_BYTES} bytes"),
+            "{name}"
+        );
+    }
+    assert!(h.shared.calls().is_empty(), "passthrough must not convert");
+}
 
 #[tokio::test]
 async fn missing_directory_and_unreadable_paths_fail() {

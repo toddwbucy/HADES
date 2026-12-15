@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
@@ -349,7 +350,11 @@ pub fn probe(path: &Path, limits: &ArchiveLimits) -> Result<ArchiveKind, Archive
 /// Unpack the TeX sources of a `.tar.gz` (or a lone `.gz`) into a temp dir.
 pub fn unpack_latex(path: &Path, limits: &ArchiveLimits) -> Result<UnpackedSource, ArchiveError> {
     let buf = gunzip(path, limits.stream_bytes)?;
-    let dir = tempfile::tempdir()?;
+    // 0700 set explicitly: tempfile's default is 0777 less the umask, which
+    // under the unit (0007) leaves the caller's source readable by the group.
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
 
     if !detect_tar(path, &buf)? {
         if buf.len() as u64 > limits.source_bytes {
@@ -382,6 +387,10 @@ pub fn unpack_latex(path: &Path, limits: &ArchiveLimits) -> Result<UnpackedSourc
         }
         let raw = entry.path()?.into_owned();
         let Ok(rel) = safe_relative(&raw) else {
+            // Skipped, not refused, as Python's backend skipped it: the rest
+            // of the source still converts. The name is the caller's archive
+            // data, so it stays out of the log.
+            tracing::warn!("skipping an archive member with an unsafe path");
             continue;
         };
         if !seen.insert(rel.clone()) {
@@ -583,6 +592,23 @@ mod tests {
         assert!(!unpacked.dir.path().join("link").exists());
         assert!(!unpacked.dir.path().join("hard").exists());
         assert!(!unpacked.dir.path().join("etc").exists());
+    }
+
+    /// The unpacked source is the caller's document; no other user may list
+    /// or read it, whatever the process umask.
+    #[test]
+    fn unpack_dir_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = Vec::new();
+        append(&mut raw, "main.tex", b'0', b"\\documentclass{article}");
+        raw.extend_from_slice(&[0u8; 2 * BLOCK]);
+        let path = write_gz(tmp.path(), "a.tar.gz", &raw);
+        let unpacked = unpack_latex(&path, &ArchiveLimits::default()).unwrap();
+        let mode = fs::metadata(unpacked.dir.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
