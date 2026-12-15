@@ -36,7 +36,9 @@ if "ingest" in args:
             "embedding_profile_state": "ready"}
     print(json.dumps({"success": True, "command": "ingest", "data": data}))
 elif "query" in args:
-    hits = json.loads(Path(os.environ["FAKE_HADES_HITS"]).read_text())
+    # The hits file maps each question (by a word unique to it) to its results.
+    answers = json.loads(Path(os.environ["FAKE_HADES_HITS"]).read_text())
+    hits = answers["inventory" if "inventory" in " ".join(args) else "ceiling"]
     print(json.dumps({"success": True, "command": "db.query", "data": {"results": hits}}))
 else:
     sys.exit(2)
@@ -47,10 +49,15 @@ echo "systemctl $*" >> "$STUB_SYSTEMCTL_LOG"
 exit 1
 """
 
-# Sources that answer both first-ingest questions, and sources that answer neither.
-GOOD_HITS = [{"source_id": "relative-file:specs/db-setup-door.md"},
-             {"source_id": "relative-file:installation-thinkpad.md"}]
+# Per-question results: a pass and a miss for each of the two first-ingest questions.
+GOOD_INVENTORY = [{"source_id": "relative-file:specs/db-setup-door.md"}]
+GOOD_CEILING = [{"source_id": "relative-file:installation-thinkpad.md"}]
 BAD_HITS = [{"source_id": "relative-file:unrelated.md"}]
+
+
+def answers(inventory, ceiling):
+    """Serialize what each question returns, for the fake hades to read."""
+    return json.dumps({"inventory": inventory, "ceiling": ceiling})
 
 
 class ScriptRun(unittest.TestCase):
@@ -248,7 +255,7 @@ class IngestGates(ScriptRun):
 
     def test_a_failed_gate_leaves_ingest_undone_and_a_rerun_only_requeries(self):
         """A missed question keeps ingest pending, and the re-run only asks again."""
-        self.hits.write_text(json.dumps(BAD_HITS))
+        self.hits.write_text(answers(BAD_HITS, BAD_HITS))
         code, out = self.run_script("ingest")
         self.assertEqual(code, 1, out)
         self.assertFalse((self.state / "ingest.done").exists(), out)
@@ -257,13 +264,35 @@ class IngestGates(ScriptRun):
         code, out = self.run_script("--dry-run", "ingest")
         self.assertIn("== ingest (ingested, query gates not passed)", out)
 
-        self.hits.write_text(json.dumps(GOOD_HITS))
+        self.hits.write_text(answers(GOOD_INVENTORY, GOOD_CEILING))
         code, out = self.run_script("ingest")
         self.assertEqual(code, 0, out)
         self.assertIn("ingest: done", out)
         self.assertTrue((self.state / "ingest.done").exists())
         self.assertEqual(self.calls("ingest"), 1)
         self.assertEqual(self.calls("query"), 4)
+
+    def assert_one_gate_alone_blocks(self, inventory, ceiling):
+        """With only one question answered, ingest stays pending and is not repeated."""
+        self.hits.write_text(answers(inventory, ceiling))
+        code, out = self.run_script("ingest")
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.state / "ingest.done").exists(), out)
+        self.assertEqual(self.calls("query"), 2)
+
+        code, out = self.run_script("ingest")
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.state / "ingest.done").exists(), out)
+        self.assertEqual(self.calls("ingest"), 1)
+        self.assertEqual(self.calls("query"), 4)
+
+    def test_inventory_passing_while_the_ceiling_fails_blocks_ingest(self):
+        """The ceiling gate holds on its own when the inventory question passes."""
+        self.assert_one_gate_alone_blocks(GOOD_INVENTORY, BAD_HITS)
+
+    def test_ceiling_passing_while_the_inventory_fails_blocks_ingest(self):
+        """The inventory gate holds on its own when the ceiling question passes."""
+        self.assert_one_gate_alone_blocks(BAD_HITS, GOOD_CEILING)
 
 
 if __name__ == "__main__":
