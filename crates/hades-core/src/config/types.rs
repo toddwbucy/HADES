@@ -174,12 +174,19 @@ impl HadesConfig {
     ///
     /// Returns read-only or read-write socket depending on the `read_only` flag.
     /// Returns `None` if no socket is configured (fall back to host:port).
+    ///
+    /// With `database.sockets.fallback` off, a route never borrows the other
+    /// route's socket: a reader quietly using the read-write socket would get
+    /// the write route, which is what pinning to two proxies exists to stop.
     pub fn effective_socket(&self, read_only: bool) -> Option<&str> {
         let socket = if read_only {
             self.database.sockets.readonly.as_deref()
         } else {
             self.database.sockets.readwrite.as_deref()
         };
+        if !self.database.sockets.fallback {
+            return socket;
+        }
         // Fall back to the other socket if preferred one isn't set
         socket.or(if read_only {
             self.database.sockets.readwrite.as_deref()

@@ -1,7 +1,9 @@
 //! HTTP transport for ArangoDB over Unix socket or TCP.
 //!
 //! Uses `hyperlocal` for Unix domain socket connections (the primary path)
-//! and falls back to TCP via `hyper-util` when no socket is available.
+//! and falls back to TCP via `hyper-util` when no socket is available, unless
+//! `database.sockets.fallback` is off, in which case each route is pinned to
+//! its configured proxy socket and nothing else is ever tried.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,9 +17,9 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use hyperlocal::{UnixClientExt, UnixConnector};
 use serde_json::Value;
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
-use super::error::{ArangoError, ArangoErrorBody};
+use super::error::{ArangoError, ArangoErrorBody, Route, UnavailableCause};
 use crate::config::HadesConfig;
 
 /// Async ArangoDB client.
@@ -49,6 +51,17 @@ pub struct ArangoClient {
     unix_client: Option<Client<UnixConnector, Full<Bytes>>>,
     /// The hyper client for TCP connections.
     tcp_client: Option<Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>>,
+    /// Set when the client is on its route's configured socket, so request
+    /// failures can name the route and proxy. `None` for the direct socket,
+    /// TCP, and the explicit test constructors, whose errors are unchanged.
+    endpoint: Option<Endpoint>,
+}
+
+/// The configured route a client serves, for naming its failures.
+#[derive(Clone, Copy, Debug)]
+struct Endpoint {
+    route: Route,
+    fallback_off: bool,
 }
 
 impl std::fmt::Debug for ArangoClient {
@@ -96,17 +109,60 @@ impl ArangoClient {
 
     /// Create a client from the HADES configuration.
     ///
-    /// Socket discovery priority:
-    /// 1. Explicit socket from config (readonly/readwrite)
+    /// Socket discovery priority, with `database.sockets.fallback` on (the
+    /// default):
+    /// 1. Explicit socket from config (readonly/readwrite), if it exists
     /// 2. Direct socket: `/run/arangodb3/arangodb.sock`
     /// 3. TCP fallback: `http://{host}:{port}`
     ///
+    /// With the fallback off there is no discovery: the reader uses exactly
+    /// `readonly` and the writer exactly `readwrite`, unprobed, and no TCP
+    /// client is built. A proxy that is down fails the request with
+    /// [`ArangoError::EndpointUnavailable`] instead of rerouting (s12b).
+    ///
     /// `read_only` selects the read-only or read-write socket path.
     pub fn from_config(config: &HadesConfig, read_only: bool) -> Result<Self, ArangoError> {
-        if !config.database.sockets.fallback {
+        Self::from_config_with(config, read_only, Path::new(DIRECT_SOCKET))
+    }
+
+    /// [`Self::from_config`] with the direct socket as a parameter, so tests
+    /// can put a live listener there and prove a pinned client never uses it.
+    fn from_config_with(
+        config: &HadesConfig,
+        read_only: bool,
+        direct: &Path,
+    ) -> Result<Self, ArangoError> {
+        let fallback_off = !config.database.sockets.fallback;
+        if fallback_off {
             check_pinned_sockets(config)?;
         }
-        let socket_path = resolve_socket(config, read_only);
+        let route = Route::for_read_only(read_only);
+        let socket_path = resolve_socket_with(config, read_only, direct);
+        if fallback_off && socket_path.is_none() {
+            // check_pinned_sockets has already required both sockets, so this
+            // cannot happen; it is checked anyway because the alternative
+            // below is a TCP client, which is exactly what pinning forbids.
+            return Err(ArangoError::Config(format!(
+                "database.sockets.fallback is false and the {route} has no socket"
+            )));
+        }
+        // Failures are only named for the route when the client is on that
+        // route's own configured socket. The direct socket, TCP, and (fallback
+        // on) a socket borrowed from the other route are not this route's
+        // proxy, and calling them one would mislead.
+        let sockets = &config.database.sockets;
+        let own = if read_only {
+            sockets.readonly.as_deref()
+        } else {
+            sockets.readwrite.as_deref()
+        };
+        let endpoint = socket_path
+            .as_deref()
+            .filter(|path| own.map(Path::new) == Some(*path))
+            .map(|_| Endpoint {
+                route,
+                fallback_off,
+            });
         let database = config
             .effective_database()
             .map_err(|e| ArangoError::Request(e.to_string()))?
@@ -131,15 +187,28 @@ impl ArangoClient {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
+            endpoint,
         };
 
         if let Some(ref sock) = socket_path {
             client.unix_client = Some(Client::unix());
-            debug!(
-                socket = %sock.display(),
-                db = %client.database,
-                "ArangoDB client using Unix socket"
-            );
+            if fallback_off {
+                // One line per client so an operator can see from the log
+                // alone what HADES is pinned to.
+                info!(
+                    route = %route,
+                    socket = %sock.display(),
+                    fallback = false,
+                    db = %client.database,
+                    "ArangoDB client pinned to proxy socket"
+                );
+            } else {
+                debug!(
+                    socket = %sock.display(),
+                    db = %client.database,
+                    "ArangoDB client using Unix socket"
+                );
+            }
         } else {
             let connector = hyper_util::client::legacy::connect::HttpConnector::new();
             client.tcp_client = Some(
@@ -177,6 +246,7 @@ impl ArangoClient {
             transaction_id: None,
             unix_client: Some(Client::unix()),
             tcp_client: None,
+            endpoint: None,
         }
     }
 
@@ -200,6 +270,7 @@ impl ArangoClient {
                     .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
                     .build(connector),
             ),
+            endpoint: None,
         }
     }
 
@@ -300,6 +371,7 @@ impl ArangoClient {
         let uri = self.build_uri(&api_path)?;
 
         trace!(%method, %uri, body_len = body.len(), "ArangoDB request");
+        let method_name = method.to_string();
 
         let mut builder = Request::builder().method(method).uri(uri);
 
@@ -330,9 +402,17 @@ impl ArangoClient {
             .await
             .map_err(|_| {
                 ArangoError::Request(format!("request timed out after {}s", timeout.as_secs()))
-            })??;
+            })?
+            .map_err(|error| self.name_connect_error(error))?;
 
         let status = response.status();
+        // Read before the body consumes the response. Only the proxy sets it,
+        // so its absence is what keeps ArangoDB's own 403 an `Api` error.
+        let proxy_marker = response
+            .headers()
+            .get(PROXY_MARKER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = Limited::new(
             response.into_body(),
             self.response_limit.unwrap_or(usize::MAX),
@@ -353,6 +433,31 @@ impl ArangoClient {
             body_len = body_bytes.len(),
             "ArangoDB response"
         );
+
+        if let (Some(endpoint), Some(marker)) = (self.endpoint, proxy_marker.as_deref()) {
+            let socket = || self.socket_path.clone().unwrap_or_default();
+            let text = || String::from_utf8_lossy(&body_bytes).trim().to_owned();
+            match (status.as_u16(), marker) {
+                (403, "refused") => {
+                    return Err(ArangoError::ProxyRefused {
+                        route: endpoint.route,
+                        socket: socket(),
+                        method: method_name.into(),
+                        path: api_path.into(),
+                        text: text().into(),
+                    });
+                }
+                (502..=504, "upstream-unavailable") => {
+                    return Err(ArangoError::EndpointUnavailable {
+                        route: endpoint.route,
+                        socket: socket(),
+                        cause: UnavailableCause::Upstream(text()),
+                        fallback_off: endpoint.fallback_off,
+                    });
+                }
+                _ => {}
+            }
+        }
 
         // 204 No Content → empty success
         if status == StatusCode::NO_CONTENT {
@@ -391,6 +496,39 @@ impl ArangoClient {
         })
     }
 
+    /// Name a failure to reach this route's socket (spec s12b 2.3).
+    ///
+    /// The cause is the `std::io::Error` from the Unix connect, found by
+    /// walking hyper's source chain. Anything else, and any client not on
+    /// its route's configured socket, stays `ArangoError::Transport`.
+    fn name_connect_error(&self, error: hyper_util::client::legacy::Error) -> ArangoError {
+        let (Some(endpoint), Some(socket)) = (self.endpoint, self.socket_path.as_ref()) else {
+            return error.into();
+        };
+        if !error.is_connect() {
+            return error.into();
+        }
+        let mut source = std::error::Error::source(&error);
+        while let Some(current) = source {
+            if let Some(io) = current.downcast_ref::<std::io::Error>() {
+                let cause = match io.kind() {
+                    std::io::ErrorKind::NotFound => UnavailableCause::Missing,
+                    std::io::ErrorKind::ConnectionRefused => UnavailableCause::Refused,
+                    std::io::ErrorKind::PermissionDenied => UnavailableCause::PermissionDenied,
+                    _ => break,
+                };
+                return ArangoError::EndpointUnavailable {
+                    route: endpoint.route,
+                    socket: socket.clone(),
+                    cause,
+                    fallback_off: endpoint.fallback_off,
+                };
+            }
+            source = current.source();
+        }
+        error.into()
+    }
+
     /// Build a URI for the given path, using Unix socket or TCP.
     fn build_uri(&self, path: &str) -> Result<Uri, ArangoError> {
         if let Some(ref socket) = self.socket_path {
@@ -410,7 +548,10 @@ impl ArangoClient {
 /// Direct ArangoDB socket.
 const DIRECT_SOCKET: &str = "/run/arangodb3/arangodb.sock";
 
-/// Resolve the best available socket path from config and filesystem probing.
+/// Response header the ArangoDB proxies set on their own answers: `refused`
+/// on a 403, `upstream-unavailable` on a 502. ArangoDB never sets it.
+const PROXY_MARKER: &str = "x-arango-proxy";
+
 /// Build-time checks for `database.sockets.fallback = false`.
 ///
 /// Pinning only means something if both sockets are named, are distinct and
@@ -450,7 +591,19 @@ fn check_pinned_sockets(config: &HadesConfig) -> Result<(), ArangoError> {
     Ok(())
 }
 
-fn resolve_socket(config: &HadesConfig, read_only: bool) -> Option<PathBuf> {
+/// Resolve the best available socket path from config and filesystem probing.
+///
+/// `direct` is the direct ArangoDB socket ([`DIRECT_SOCKET`] outside tests).
+/// With the fallback off this is not discovery at all: the route's configured
+/// socket is returned unprobed and `direct` is never considered. Probing would
+/// fix the decision for the client's lifetime, so a daemon started while a
+/// proxy was down would never use it; unprobed, the next request finds the
+/// proxy once it is back.
+fn resolve_socket_with(config: &HadesConfig, read_only: bool, direct: &Path) -> Option<PathBuf> {
+    if !config.database.sockets.fallback {
+        return config.effective_socket(read_only).map(PathBuf::from);
+    }
+
     // 1. Explicit socket from config (set via YAML or env override)
     if let Some(socket) = config.effective_socket(read_only) {
         let path = PathBuf::from(socket);
@@ -462,10 +615,9 @@ fn resolve_socket(config: &HadesConfig, read_only: bool) -> Option<PathBuf> {
     }
 
     // 2. Direct ArangoDB socket
-    let direct = PathBuf::from(DIRECT_SOCKET);
     if direct.exists() {
         debug!(socket = %direct.display(), "using direct ArangoDB socket");
-        return Some(direct);
+        return Some(direct.to_path_buf());
     }
 
     // 3. No socket found — caller will use TCP
@@ -568,6 +720,7 @@ mod tests {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
+            endpoint: None,
         };
 
         let uri = client.build_uri("/_db/test_db/_api/version").unwrap();
@@ -589,6 +742,7 @@ mod tests {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
+            endpoint: None,
         };
 
         let uri = client.build_uri("/_db/test_db/_api/version").unwrap();
@@ -684,5 +838,388 @@ mod tests {
     fn pinned_valid_config_builds_without_socket_existing() {
         let config = pinned(Some("/run/ro.sock"), Some("/run/rw.sock"));
         assert!(ArangoClient::from_config(&config, true).is_ok());
+    }
+
+    // ── Fallback off: resolution and runtime errors (spec 4.2, items 3 to 8) ──
+
+    use crate::db::error::{ArangoErrorKind, Route, UnavailableCause};
+
+    /// A pinned config whose two sockets live in `dir` (neither created).
+    fn pinned_in(dir: &Path) -> (HadesConfig, PathBuf, PathBuf) {
+        let ro = dir.join("ro.sock");
+        let rw = dir.join("rw.sock");
+        let config = pinned(ro.to_str(), rw.to_str());
+        (config, ro, rw)
+    }
+
+    fn proxy_reply(status: &str, proxy: Option<&str>, body: &str) -> String {
+        let marker = proxy
+            .map(|value| format!("X-Arango-Proxy: {value}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "HTTP/1.1 {status}\r\n{marker}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Answer exactly one request on a Unix socket at `socket`.
+    fn serve_once(socket: &Path, response: String) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len() <= 4096, "mock request headers too large");
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+        })
+    }
+
+    fn assert_nothing_accepted(result: std::io::Result<impl std::fmt::Debug>) {
+        match result {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}"),
+            Ok(conn) => panic!("a connection reached an endpoint fallback must not use: {conn:?}"),
+        }
+    }
+
+    /// Item 3: the configured path is kept as-is (no existence probe), and a
+    /// live listener at the direct socket is never contacted.
+    #[tokio::test]
+    async fn pinned_socket_never_uses_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = dir.path().join("arangodb.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&direct).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (config, ro, rw) = pinned_in(dir.path());
+
+        assert_eq!(
+            resolve_socket_with(&config, true, &direct),
+            Some(ro.clone())
+        );
+        assert_eq!(
+            resolve_socket_with(&config, false, &direct),
+            Some(rw.clone())
+        );
+
+        let client = ArangoClient::from_config_with(&config, true, &direct).unwrap();
+        assert_eq!(client.socket_path(), Some(ro.as_path()));
+        assert!(client.tcp_client.is_none());
+        let error = client.get("version").await.unwrap_err();
+        assert!(
+            matches!(error, ArangoError::EndpointUnavailable { .. }),
+            "{error:?}"
+        );
+        assert_nothing_accepted(listener.accept());
+    }
+
+    /// Item 4: a missing socket is `EndpointUnavailable`, and the TCP endpoint
+    /// named by `ARANGO_HOST`/`ARANGO_PORT` is never built or contacted.
+    #[tokio::test]
+    async fn missing_socket_is_endpoint_unavailable_and_no_tcp() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let mut config = HadesConfig::with_database("test_db");
+        {
+            let _env = crate::config::test_env::env_guard();
+            // SAFETY: every env-mutating test holds the crate-wide env lock.
+            unsafe {
+                std::env::set_var("ARANGO_HOST", "127.0.0.1");
+                std::env::set_var("ARANGO_PORT", port.to_string());
+            }
+            let applied = config.apply_env_overrides();
+            unsafe {
+                std::env::remove_var("ARANGO_HOST");
+                std::env::remove_var("ARANGO_PORT");
+            }
+            applied.unwrap();
+        }
+        assert_eq!(config.database.port, port);
+        let dir = tempfile::tempdir().unwrap();
+        let (pinned_config, _ro, rw) = pinned_in(dir.path());
+        config.database.sockets = pinned_config.database.sockets;
+
+        let client = ArangoClient::from_config(&config, false).unwrap();
+        assert!(client.tcp_client.is_none());
+        assert_eq!(client.socket_path(), Some(rw.as_path()));
+
+        let error = client.get("version").await.unwrap_err();
+        match &error {
+            ArangoError::EndpointUnavailable {
+                route,
+                socket,
+                cause,
+                fallback_off,
+            } => {
+                assert_eq!(*route, Route::Writer);
+                assert_eq!(socket, &rw);
+                assert_eq!(*cause, UnavailableCause::Missing);
+                assert!(*fallback_off);
+            }
+            other => panic!("expected EndpointUnavailable, got {other:?}"),
+        }
+        assert_eq!(error.kind(), ArangoErrorKind::Unavailable);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the read-write ArangoDB proxy socket {} does not exist. Is arango-rwproxy \
+                 running? Fallback is off, so no other endpoint was tried.",
+                rw.display()
+            )
+        );
+        assert_nothing_accepted(tcp.accept());
+    }
+
+    /// Item 5: a socket file with no listener behind it.
+    #[tokio::test]
+    async fn stale_socket_is_connection_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        drop(std::os::unix::net::UnixListener::bind(&ro).unwrap());
+        assert!(ro.exists());
+
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("version").await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArangoError::EndpointUnavailable {
+                    route: Route::Reader,
+                    cause: UnavailableCause::Refused,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the read-only ArangoDB proxy socket {} refused the connection. \
+                 Fallback is off, so no other endpoint was tried.",
+                ro.display()
+            )
+        );
+    }
+
+    /// Item 6: a socket the HADES user may not open. Root ignores the mode,
+    /// so the test proves nothing there and is skipped.
+    #[tokio::test]
+    async fn unwritable_socket_is_permission_denied() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root ignores socket permissions");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let _listener = std::os::unix::net::UnixListener::bind(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("version").await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArangoError::EndpointUnavailable {
+                    cause: UnavailableCause::PermissionDenied,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "HADES may not open the read-only ArangoDB proxy socket {} (permission denied). \
+                 The HADES user must be in the socket's group.",
+                ro.display()
+            )
+        );
+    }
+
+    /// Item 7a: the proxy's own refusal is named, and never mistaken for
+    /// ArangoDB's.
+    #[tokio::test]
+    async fn proxy_403_with_header_is_proxy_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let text = "write operations are not permitted on the read-only proxy";
+        let task = serve_once(&ro, proxy_reply("403 Forbidden", Some("refused"), text));
+
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client
+            .request(Method::POST, "document/c", None)
+            .await
+            .unwrap_err();
+        match &error {
+            ArangoError::ProxyRefused {
+                route,
+                socket,
+                method,
+                path,
+                text: got,
+            } => {
+                assert_eq!(*route, Route::Reader);
+                assert_eq!(socket, &ro);
+                assert_eq!(&**method, "POST");
+                assert_eq!(&**path, "/_db/test_db/_api/document/c");
+                assert_eq!(&**got, text);
+            }
+            other => panic!("expected ProxyRefused, got {other:?}"),
+        }
+        assert_eq!(error.kind(), ArangoErrorKind::Forbidden);
+        assert_eq!(
+            error.to_string(),
+            format!("the read-only proxy refused POST /_db/test_db/_api/document/c: {text}")
+        );
+        task.await.unwrap();
+    }
+
+    /// Item 7b: a 403 without the proxy's header is ArangoDB's own refusal.
+    #[tokio::test]
+    async fn arango_403_without_header_stays_api_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let body = r#"{"error":true,"errorNum":11,"errorMessage":"not authorized to execute this request","code":403}"#;
+        let task = serve_once(&ro, proxy_reply("403 Forbidden", None, body));
+
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("collection").await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ArangoError::Api {
+                    status: 403,
+                    error_num: 11,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        task.await.unwrap();
+    }
+
+    /// Item 7c: the proxy is up but cannot reach ArangoDB.
+    #[tokio::test]
+    async fn upstream_unavailable_502_is_endpoint_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let text = "dial unix /run/arangodb3/arangodb.sock: connect: no such file or directory";
+        let task = serve_once(
+            &ro,
+            proxy_reply("502 Bad Gateway", Some("upstream-unavailable"), text),
+        );
+
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("version").await.unwrap_err();
+        match &error {
+            ArangoError::EndpointUnavailable {
+                route: Route::Reader,
+                cause: UnavailableCause::Upstream(got),
+                ..
+            } => assert_eq!(got, text),
+            other => panic!("expected EndpointUnavailable(Upstream), got {other:?}"),
+        }
+        assert_eq!(error.kind(), ArangoErrorKind::Unavailable);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the read-only proxy at {} cannot reach ArangoDB: {text}",
+                ro.display()
+            )
+        );
+        task.await.unwrap();
+    }
+
+    /// Item 8: a pool built while the proxy is down uses it as soon as it is
+    /// back, with no restart, because the path was never probed at build time.
+    #[tokio::test]
+    async fn pool_recovers_when_socket_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let pool = crate::db::ArangoPool::from_config(&config).unwrap();
+
+        let error = pool.reader().get("version").await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ArangoError::EndpointUnavailable {
+                    cause: UnavailableCause::Missing,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        let task = serve_once(&ro, proxy_reply("200 OK", None, r#"{"version":"3.12"}"#));
+        let value = pool.reader().get("version").await.unwrap();
+        assert_eq!(value, serde_json::json!({"version": "3.12"}));
+        task.await.unwrap();
+    }
+
+    /// Item 10: with the fallback on, resolution is what it was before s12b.
+    #[tokio::test]
+    async fn fallback_on_behaviour_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = dir.path().join("arangodb.sock");
+        let ro = dir.path().join("ro.sock");
+        let mut config = HadesConfig::with_database("test_db");
+        assert!(config.database.sockets.fallback);
+        config.database.sockets.readonly = Some(ro.to_str().unwrap().into());
+
+        // The writer still borrows the reader's socket.
+        assert_eq!(config.effective_socket(false), ro.to_str());
+
+        // Nothing exists: no socket, so the client is built on TCP.
+        assert_eq!(resolve_socket_with(&config, true, &direct), None);
+        let client = ArangoClient::from_config_with(&config, true, &direct).unwrap();
+        assert!(client.socket_path().is_none());
+        assert!(client.tcp_client.is_some());
+
+        // A live direct socket wins over a missing configured one.
+        let _direct = std::os::unix::net::UnixListener::bind(&direct).unwrap();
+        assert_eq!(
+            resolve_socket_with(&config, true, &direct),
+            Some(direct.clone())
+        );
+
+        // An existing configured socket wins over the direct one.
+        let _ro = std::os::unix::net::UnixListener::bind(&ro).unwrap();
+        assert_eq!(
+            resolve_socket_with(&config, true, &direct),
+            Some(ro.clone())
+        );
+        assert_eq!(resolve_socket_with(&config, false, &direct), Some(ro));
+    }
+
+    /// With the fallback on there was another endpoint to try, so the
+    /// messages do not claim otherwise.
+    #[test]
+    fn fallback_on_messages_omit_fallback_sentence() {
+        let error = ArangoError::EndpointUnavailable {
+            route: Route::Reader,
+            socket: PathBuf::from("/run/arango-roproxy/readonly.sock"),
+            cause: UnavailableCause::Missing,
+            fallback_off: false,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the read-only ArangoDB proxy socket /run/arango-roproxy/readonly.sock does not \
+             exist. Is arango-roproxy running?"
+        );
+        let error = ArangoError::EndpointUnavailable {
+            route: Route::Writer,
+            socket: PathBuf::from("/run/arango-rwproxy/readwrite.sock"),
+            cause: UnavailableCause::Refused,
+            fallback_off: false,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the read-write ArangoDB proxy socket /run/arango-rwproxy/readwrite.sock refused \
+             the connection."
+        );
     }
 }

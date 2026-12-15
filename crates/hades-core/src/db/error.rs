@@ -1,5 +1,7 @@
 //! ArangoDB error types.
 
+use std::path::{Path, PathBuf};
+
 use serde::Deserialize;
 
 /// Error returned by ArangoDB operations.
@@ -32,6 +34,34 @@ pub enum ArangoError {
     #[error("{0}")]
     Config(String),
 
+    /// The socket for this route cannot be used, or the proxy behind it
+    /// cannot reach ArangoDB. "Try again later": nothing about the request
+    /// itself was refused.
+    #[error("{}", unavailable_message(*.route, .socket, .cause, *.fallback_off))]
+    EndpointUnavailable {
+        route: Route,
+        socket: PathBuf,
+        cause: UnavailableCause,
+        /// Whether another endpoint could have been tried. Only shapes the
+        /// message: there is never a retry elsewhere from this error.
+        fallback_off: bool,
+    },
+
+    /// The proxy refused the request (a 403 carrying `X-Arango-Proxy:
+    /// refused`). Unlike `EndpointUnavailable`, retrying cannot help.
+    ///
+    /// `Box<str>` rather than `String` keeps `ArangoError` small: with three
+    /// `String`s it reached 104 bytes and pushed every `Result<_,
+    /// HandlerError>` over clippy's `result_large_err` threshold.
+    #[error("the {} proxy refused {method} {path}: {text}", .route.access())]
+    ProxyRefused {
+        route: Route,
+        socket: PathBuf,
+        method: Box<str>,
+        path: Box<str>,
+        text: Box<str>,
+    },
+
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -50,6 +80,8 @@ impl ArangoError {
                 _ if *status >= 500 => ArangoErrorKind::Server,
                 _ => ArangoErrorKind::Client,
             },
+            Self::EndpointUnavailable { .. } => ArangoErrorKind::Unavailable,
+            Self::ProxyRefused { .. } => ArangoErrorKind::Forbidden,
             Self::Transport(_) => ArangoErrorKind::Transport,
             Self::Request(_) => ArangoErrorKind::Transport,
             Self::Json(_) | Self::Config(_) => ArangoErrorKind::Client,
@@ -58,6 +90,96 @@ impl ArangoError {
 
     pub fn is_not_found(&self) -> bool {
         self.kind() == ArangoErrorKind::NotFound
+    }
+}
+
+/// Which of the two proxy routes a client serves (spec s12b 2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// `pool.reader()`, pinned to `database.sockets.readonly` (roproxy).
+    Reader,
+    /// `pool.writer()`, pinned to `database.sockets.readwrite` (rwproxy).
+    Writer,
+}
+
+impl Route {
+    pub(crate) fn for_read_only(read_only: bool) -> Self {
+        if read_only {
+            Self::Reader
+        } else {
+            Self::Writer
+        }
+    }
+
+    /// The access the route's proxy grants, as the messages name it.
+    fn access(self) -> &'static str {
+        match self {
+            Self::Reader => "read-only",
+            Self::Writer => "read-write",
+        }
+    }
+
+    /// The systemd unit an operator should check.
+    fn proxy_unit(self) -> &'static str {
+        match self {
+            Self::Reader => "arango-roproxy",
+            Self::Writer => "arango-rwproxy",
+        }
+    }
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Reader => "reader",
+            Self::Writer => "writer",
+        })
+    }
+}
+
+/// Why a route's endpoint could not serve a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnavailableCause {
+    /// The socket file does not exist.
+    Missing,
+    /// The socket file exists but nothing is listening (a stale file).
+    Refused,
+    /// The HADES user may not open the socket.
+    PermissionDenied,
+    /// The proxy answered, but cannot reach ArangoDB; carries its text.
+    Upstream(String),
+}
+
+/// The runtime messages of spec s12b 2.4, verbatim. The "Fallback is off"
+/// sentence is only true when it is off, so it is only said then.
+fn unavailable_message(
+    route: Route,
+    socket: &Path,
+    cause: &UnavailableCause,
+    fallback_off: bool,
+) -> String {
+    let access = route.access();
+    let socket = socket.display();
+    let tail = if fallback_off {
+        " Fallback is off, so no other endpoint was tried."
+    } else {
+        ""
+    };
+    match cause {
+        UnavailableCause::Missing => format!(
+            "the {access} ArangoDB proxy socket {socket} does not exist. Is {} running?{tail}",
+            route.proxy_unit()
+        ),
+        UnavailableCause::Refused => {
+            format!("the {access} ArangoDB proxy socket {socket} refused the connection.{tail}")
+        }
+        UnavailableCause::PermissionDenied => format!(
+            "HADES may not open the {access} ArangoDB proxy socket {socket} (permission \
+             denied). The HADES user must be in the socket's group."
+        ),
+        UnavailableCause::Upstream(text) => {
+            format!("the {access} proxy at {socket} cannot reach ArangoDB: {text}")
+        }
     }
 }
 
