@@ -51,17 +51,11 @@ pub struct ArangoClient {
     unix_client: Option<Client<UnixConnector, Full<Bytes>>>,
     /// The hyper client for TCP connections.
     tcp_client: Option<Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>>,
-    /// Set when the client is on its route's configured socket, so request
-    /// failures can name the route and proxy. `None` for the direct socket,
-    /// TCP, and the explicit test constructors, whose errors are unchanged.
-    endpoint: Option<Endpoint>,
-}
-
-/// The configured route a client serves, for naming its failures.
-#[derive(Clone, Copy, Debug)]
-struct Endpoint {
-    route: Route,
-    fallback_off: bool,
+    /// The route this client is pinned to, set only with
+    /// `database.sockets.fallback` off, so request failures can name the
+    /// route and its proxy. `None` with the fallback on and for the explicit
+    /// constructors, whose errors stay exactly as they were before s12b.
+    pinned_route: Option<Route>,
 }
 
 impl std::fmt::Debug for ArangoClient {
@@ -146,23 +140,11 @@ impl ArangoClient {
                 "database.sockets.fallback is false and the {route} has no socket"
             )));
         }
-        // Failures are only named for the route when the client is on that
-        // route's own configured socket. The direct socket, TCP, and (fallback
-        // on) a socket borrowed from the other route are not this route's
-        // proxy, and calling them one would mislead.
-        let sockets = &config.database.sockets;
-        let own = if read_only {
-            sockets.readonly.as_deref()
-        } else {
-            sockets.readwrite.as_deref()
-        };
-        let endpoint = socket_path
-            .as_deref()
-            .filter(|path| own.map(Path::new) == Some(*path))
-            .map(|_| Endpoint {
-                route,
-                fallback_off,
-            });
+        // Failures are named only for a pinned client (ruling S9). With the
+        // fallback on, the configured socket is not known to be a proxy (the
+        // shipped template points both routes at arangod's own socket), and
+        // spec 2.1 promises nothing changes there, error kinds included.
+        let pinned_route = fallback_off.then_some(route);
         let database = config
             .effective_database()
             .map_err(|e| ArangoError::Request(e.to_string()))?
@@ -187,7 +169,7 @@ impl ArangoClient {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
-            endpoint,
+            pinned_route,
         };
 
         if let Some(ref sock) = socket_path {
@@ -246,7 +228,7 @@ impl ArangoClient {
             transaction_id: None,
             unix_client: Some(Client::unix()),
             tcp_client: None,
-            endpoint: None,
+            pinned_route: None,
         }
     }
 
@@ -270,7 +252,7 @@ impl ArangoClient {
                     .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
                     .build(connector),
             ),
-            endpoint: None,
+            pinned_route: None,
         }
     }
 
@@ -371,7 +353,9 @@ impl ArangoClient {
         let uri = self.build_uri(&api_path)?;
 
         trace!(%method, %uri, body_len = body.len(), "ArangoDB request");
-        let method_name = method.to_string();
+        // Kept only for a pinned client, the one case a refusal is named.
+        // `Method::clone` does not allocate for the standard methods.
+        let refusal_method = self.pinned_route.map(|_| method.clone());
 
         let mut builder = Request::builder().method(method).uri(uri);
 
@@ -434,25 +418,25 @@ impl ArangoClient {
             "ArangoDB response"
         );
 
-        if let (Some(endpoint), Some(marker)) = (self.endpoint, proxy_marker.as_deref()) {
+        if let (Some(route), Some(marker)) = (self.pinned_route, proxy_marker.as_deref()) {
             let socket = || self.socket_path.clone().unwrap_or_default();
             let text = || String::from_utf8_lossy(&body_bytes).trim().to_owned();
             match (status.as_u16(), marker) {
                 (403, "refused") => {
                     return Err(ArangoError::ProxyRefused {
-                        route: endpoint.route,
+                        route,
                         socket: socket(),
-                        method: method_name.into(),
+                        method: refusal_method.as_ref().map_or("", Method::as_str).into(),
                         path: api_path.into(),
                         text: text().into(),
                     });
                 }
                 (502..=504, "upstream-unavailable") => {
                     return Err(ArangoError::EndpointUnavailable {
-                        route: endpoint.route,
+                        route,
                         socket: socket(),
                         cause: UnavailableCause::Upstream(text()),
-                        fallback_off: endpoint.fallback_off,
+                        fallback_off: true,
                     });
                 }
                 _ => {}
@@ -499,10 +483,10 @@ impl ArangoClient {
     /// Name a failure to reach this route's socket (spec s12b 2.3).
     ///
     /// The cause is the `std::io::Error` from the Unix connect, found by
-    /// walking hyper's source chain. Anything else, and any client not on
-    /// its route's configured socket, stays `ArangoError::Transport`.
+    /// walking hyper's source chain. Anything else, and any client that is
+    /// not pinned, stays `ArangoError::Transport`.
     fn name_connect_error(&self, error: hyper_util::client::legacy::Error) -> ArangoError {
-        let (Some(endpoint), Some(socket)) = (self.endpoint, self.socket_path.as_ref()) else {
+        let (Some(route), Some(socket)) = (self.pinned_route, self.socket_path.as_ref()) else {
             return error.into();
         };
         if !error.is_connect() {
@@ -518,10 +502,10 @@ impl ArangoClient {
                     _ => break,
                 };
                 return ArangoError::EndpointUnavailable {
-                    route: endpoint.route,
+                    route,
                     socket: socket.clone(),
                     cause,
-                    fallback_off: endpoint.fallback_off,
+                    fallback_off: true,
                 };
             }
             source = current.source();
@@ -720,7 +704,7 @@ mod tests {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
-            endpoint: None,
+            pinned_route: None,
         };
 
         let uri = client.build_uri("/_db/test_db/_api/version").unwrap();
@@ -742,7 +726,7 @@ mod tests {
             transaction_id: None,
             unix_client: None,
             tcp_client: None,
-            endpoint: None,
+            pinned_route: None,
         };
 
         let uri = client.build_uri("/_db/test_db/_api/version").unwrap();
@@ -1193,6 +1177,109 @@ mod tests {
             Some(ro.clone())
         );
         assert_eq!(resolve_socket_with(&config, false, &direct), Some(ro));
+    }
+
+    /// A fallback-on client whose configured socket is `socket`, with the
+    /// direct socket somewhere that does not exist.
+    fn fallback_on_client(dir: &Path, socket: &Path) -> ArangoClient {
+        let mut config = HadesConfig::with_database("test_db");
+        assert!(config.database.sockets.fallback);
+        config.database.sockets.readonly = Some(socket.to_str().unwrap().into());
+        let direct = dir.join("absent-direct.sock");
+        ArangoClient::from_config_with(&config, true, &direct).unwrap()
+    }
+
+    /// Ruling S9: with the fallback on, the configured socket may be arangod's
+    /// own (the shipped template), so a dead socket stays `Transport`.
+    #[tokio::test]
+    async fn fallback_on_dropped_socket_stays_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&ro).unwrap();
+        let client = fallback_on_client(dir.path(), &ro);
+        assert_eq!(client.socket_path(), Some(ro.as_path()));
+        drop(listener);
+
+        let error = client.get("version").await.unwrap_err();
+        assert!(matches!(error, ArangoError::Transport(_)), "{error:?}");
+        assert_eq!(error.kind(), ArangoErrorKind::Transport);
+    }
+
+    /// Ruling S9: with the fallback on, the proxy marker is not read at all.
+    #[tokio::test]
+    async fn fallback_on_proxy_marker_403_stays_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro.sock");
+        let body = r#"{"error":true,"errorNum":11,"errorMessage":"forbidden","code":403}"#;
+        let task = serve_once(&ro, proxy_reply("403 Forbidden", Some("refused"), body));
+        let client = fallback_on_client(dir.path(), &ro);
+
+        let error = client
+            .request(Method::POST, "document/c", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ArangoError::Api { status: 403, .. }),
+            "{error:?}"
+        );
+        task.await.unwrap();
+    }
+
+    /// 503 and 504 carrying `upstream-unavailable` map exactly like 502.
+    #[tokio::test]
+    async fn upstream_unavailable_503_and_504_map_like_502() {
+        for status in ["503 Service Unavailable", "504 Gateway Timeout"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, ro, _rw) = pinned_in(dir.path());
+            let task = serve_once(
+                &ro,
+                proxy_reply(status, Some("upstream-unavailable"), "upstream down"),
+            );
+            let client = ArangoClient::from_config(&config, true).unwrap();
+            let error = client.get("version").await.unwrap_err();
+            match &error {
+                ArangoError::EndpointUnavailable {
+                    route: Route::Reader,
+                    cause: UnavailableCause::Upstream(text),
+                    ..
+                } => assert_eq!(text, "upstream down", "{status}"),
+                other => panic!("{status}: expected Upstream, got {other:?}"),
+            }
+            assert_eq!(error.kind(), ArangoErrorKind::Unavailable);
+            task.await.unwrap();
+        }
+    }
+
+    /// A 502 with no marker is not the proxy's, so it stays as before s12b.
+    #[tokio::test]
+    async fn pinned_502_without_marker_stays_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let task = serve_once(&ro, proxy_reply("502 Bad Gateway", None, "bad gateway"));
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("version").await.unwrap_err();
+        assert!(
+            matches!(error, ArangoError::Http { status: 502, .. }),
+            "{error:?}"
+        );
+        task.await.unwrap();
+    }
+
+    /// Only the exact marker values are recognised; anything else is not a
+    /// proxy refusal.
+    #[tokio::test]
+    async fn pinned_403_with_unknown_marker_stays_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, ro, _rw) = pinned_in(dir.path());
+        let body = r#"{"error":true,"errorNum":11,"errorMessage":"forbidden","code":403}"#;
+        let task = serve_once(&ro, proxy_reply("403 Forbidden", Some("something"), body));
+        let client = ArangoClient::from_config(&config, true).unwrap();
+        let error = client.get("collection").await.unwrap_err();
+        assert!(
+            matches!(error, ArangoError::Api { status: 403, .. }),
+            "{error:?}"
+        );
+        task.await.unwrap();
     }
 
     /// With the fallback on there was another endpoint to try, so the

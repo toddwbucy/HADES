@@ -28,15 +28,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   exactly the route's configured socket: unprobed, never the direct ArangoDB
   socket, no TCP client, and `effective_socket` no longer lends a route the
   other route's socket. Each pinned client logs one `info` line naming its
-  route, socket and `fallback=false`. Failures are named by two new
-  `ArangoError` variants: `EndpointUnavailable` (`kind()` `Unavailable`) for a
+  route, socket and `fallback=false`. A pinned client's failures are named by
+  two new `ArangoError` variants: `EndpointUnavailable` (`kind()` `Unavailable`) for a
   missing socket, a stale one refusing connections, a permission-denied
   socket, or a 502/503/504 carrying `X-Arango-Proxy: upstream-unavailable`;
   and `ProxyRefused` (`kind()` `Forbidden`) for a 403 carrying
   `X-Arango-Proxy: refused`. A 403 without that header stays
   `ArangoError::Api`. Because the socket is never probed at build time, a
   daemon started while a proxy was down uses it at the next request once it
-  returns (s12b).
+  returns. With the fallback on, resolution and every error are unchanged:
+  the configured socket may be arangod's own, so nothing is named a proxy
+  (s12b).
 
 - Add `scripts/install/thinkpad-managed-workspace.sh` (#225), which turns the laptop's
   managed workspace runbook into an installation script both operators can re-run:
