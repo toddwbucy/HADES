@@ -121,7 +121,9 @@ def main():
     parser.add_argument("--reading-node", type=Path)
     parser.add_argument("--reading-playwright", type=Path)
     parser.add_argument("--reading-chromium", type=Path)
-    parser.add_argument("--reading-model-cache", type=Path)
+    # A docling.rs models directory for hades-extractor, which replaced the
+    # Python service and its Hugging Face cache in s9.
+    parser.add_argument("--reading-models-dir", type=Path)
     parser.add_argument("--benchmark-rows", type=int, default=1024)
     parser.add_argument("--benchmark-dimension", type=int, default=64)
     parser.add_argument("--benchmark-trials", type=int, default=16)
@@ -154,6 +156,12 @@ def main():
         parser.error("reading chat browser requires --reading-playwright and --reading-chromium")
     if args.reading_chat_auth and not args.reading_chat_browser:
         parser.error("reading chat authentication requires --reading-chat-browser")
+    # Without this, a missing directory reached hades-extractor as the string
+    # "None" and failed only after the private server had started.
+    if args.reading_e2e_python and not (args.reading_node and args.reading_playwright
+                                        and args.reading_chromium and args.reading_models_dir):
+        parser.error("the reading e2e flow requires --reading-node, --reading-playwright, "
+                     "--reading-chromium and --reading-models-dir")
     root = Path(tempfile.mkdtemp(prefix="hades-tests-", dir="/tmp"))
     print(f"Isolated test artifacts: {root}", flush=True)
     sock = root / "arango.sock"
@@ -296,7 +304,7 @@ def main():
                 argv = [str(args.reading_e2e_python), str(REPO / "scripts/test_guided_reading.py"),
                         "--root", str(root), "--node", str(args.reading_node),
                         "--playwright", str(args.reading_playwright), "--chromium", str(args.reading_chromium),
-                        "--model-cache", str(args.reading_model_cache)]
+                        "--models-dir", str(args.reading_models_dir)]
                 run_reading_e2e(argv, env, args.command_timeout, results)
                 return
             if args.mcp_authored:

@@ -9,6 +9,8 @@ from setuptools.command.sdist import sdist
 ROOT = Path(__file__).resolve().parent
 PROTO_FILES = (
     "persephone/common/common.proto",
+    # The Python extraction service is gone (s9), but its stubs stay:
+    # scripts/tests/extractor_acceptance.py calls the Rust hades-extractor with them.
     "persephone/extraction/extraction.proto",
     "persephone/embedding/embedding.proto",
     "hades/training/training.proto",

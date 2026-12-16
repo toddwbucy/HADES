@@ -292,8 +292,9 @@ alone does not verify extraction or embedding.
 
 ## Extraction service (hades-extractor)
 
-`hades-extractor` links docling.rs. It replaces the Python Docling service
-behind the same socket and gRPC contract. The design is in
+`hades-extractor` links docling.rs. It replaced the Python Docling service
+behind the same socket and gRPC contract, and that service was removed in s9.
+See [its retirement](specs/retire-python-docling.md). The design is in
 [the extractor spec](specs/rust-extractor.md).
 
 1. Build the binary:
@@ -351,9 +352,12 @@ journal names the setting.
 
 This section installs the system unit only. The managed-workspace installer
 under `scripts/install/` is not yet wired for the Rust extractor. It expects a
-user-level `hades-extractor` unit, which still runs the Python service where
-it exists, and `deploy/systemd/` has no user-level template for the Rust
-binary. Wiring both is separate deployment work.
+user-level `hades-extractor` unit, and `deploy/systemd/` has no user-level
+template for the Rust binary. Wiring both is separate deployment work. A
+user-level unit that still runs `python -m extraction.server` fails at its
+next start once its checkout has the s9 removal: point it at the
+`hades-extractor` binary, with `DOCLING_RS_MODELS_DIR` in its environment,
+before pulling.
 
 ## Updating the daemon's ArangoDB password
 

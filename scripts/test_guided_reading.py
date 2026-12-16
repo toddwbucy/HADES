@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import time
 import urllib.request
+import zipfile
 
 
 def port():
@@ -37,9 +37,35 @@ def pdf_fixture(path):
     path.write_bytes(data)
 
 
+W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+RELS = 'http://schemas.openxmlformats.org/package/2006/relationships'
+
+
+def docx_fixture(path):
+    # Written with the standard library: python-docx reached the services
+    # environment only through Python Docling, which s9 removed. A title, one
+    # passage and a one-row table, as the python-docx fixture had.
+    def para(text, style=None):
+        props = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ''
+        return f'<w:p>{props}<w:r><w:t>{text}</w:t></w:r></w:p>'
+    body = (para('Structured reading fixture', 'Title')
+            + para('The human selects a source passage.')
+            + '<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>'
+            + '<w:tc>' + para('A table cell') + '</w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>')
+    parts = {
+        '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        '_rels/.rels': f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{RELS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+        'word/document.xml': f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>',
+        'word/_rels/document.xml.rels': f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{RELS}"></Relationships>',
+    }
+    with zipfile.ZipFile(path, 'w') as package:
+        for name, text in parts.items():
+            package.writestr(name, text)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ('root', 'node', 'playwright', 'chromium', 'model-cache'):
+    for name in ('root', 'node', 'playwright', 'chromium', 'models-dir'):
         p.add_argument('--'+name, type=Path, required=True)
     a = p.parse_args()
     root = a.root.resolve()
@@ -49,20 +75,21 @@ def main():
     target = Path(os.environ['CARGO_TARGET_DIR'])/'debug'
     hades = target/'hades'
     viewer = target/'hades-viewer'
+    # The Rust extractor (s8) replaced `python -m extraction.server`, which s9
+    # removed. One worker bounds memory. The graph cache stays in the private
+    # root rather than under $HOME/.cache.
+    extractor_bin = target/'hades-extractor'
     env = dict(os.environ)
     env.update(HADES_EXTRACTOR_SOCKET=str(root/'extractor.sock'), HADES_EXTRACTOR_DEVICE='cpu',
-               HADES_EXTRACTOR_OCR='false', HF_HOME=str(a.model_cache), HF_HUB_OFFLINE='1', OMP_NUM_THREADS='4')
+               HADES_EXTRACTOR_OCR='false', HADES_EXTRACTOR_WORKERS='1',
+               DOCLING_RS_MODELS_DIR=str(a.models_dir.resolve()),
+               DOCLING_RS_GRAPH_CACHE_DIR=str(root/'docling-graph-cache'), OMP_NUM_THREADS='4')
     config = json.loads((root/'hades.yaml').read_text())
     config['extraction']['service']['socket'] = str(root/'extractor.sock')
     (root/'hades.yaml').write_text(json.dumps(config))
     subprocess.run([str(hades),'--db','_system','db','create-database','reading_e2e'],env=env,check=True,capture_output=True)
     pdf_fixture(root/'fixture.pdf')
-    from docx import Document
-    doc = Document()
-    doc.add_heading('Structured reading fixture', 0)
-    doc.add_paragraph('The human selects a source passage.')
-    doc.add_table(rows=1, cols=2).rows[0].cells[0].text = 'A table cell'
-    doc.save(root/'fixture.docx')
+    docx_fixture(root/'fixture.docx')
     mcp_port, viewer_port = port(), port()
     (root/'mcp-token').write_text('isolated-reading-fixture-token')
     processes = []
@@ -73,9 +100,12 @@ def main():
         processes.append(child)
         return child
     try:
-        extractor = spawn('extractor',[sys.executable,'-m','extraction.server'],repo/'services')
+        extractor = spawn('extractor',[str(extractor_bin)])
         deadline=time.monotonic()+30
         while not (root/'extractor.sock').exists():
+            # A refused setting or missing model exits 2 at once; say so now.
+            if extractor.poll() is not None:
+                raise RuntimeError(f'extractor exited {extractor.returncode}; see extractor.log')
             if time.monotonic()>deadline: raise RuntimeError('extractor did not bind')
             time.sleep(.1)
         daemon_args=[str(hades),'daemon','--database','reading_e2e','--socket',str(root/'hades.sock'),

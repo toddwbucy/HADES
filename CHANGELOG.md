@@ -19,6 +19,20 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The design and plan for retiring the Python Docling extractor (s9):
+  `docs/specs/retire-python-docling.md` and
+  `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
+  goes, what stays and why, the parity losses, and the planner's rulings for
+  the owner to confirm.
+- `hades-extractor`'s `formats` test gains
+  `office_and_text_formats_convert_without_models`, which CI runs: DOCX, PPTX,
+  XLSX, HTML, Markdown, text, CSV, AsciiDoc and VTT through gRPC and real
+  docling.rs, with no models, because those backends load none. Until s9, CI's
+  only real conversion of those formats was the Python
+  `test_docling_formats.py`, and the Rust port skipped without models.
+  `docling_json_reads_as_text`, `audio_fails_closed` and `video_fails_closed`
+  also run without models now, since none of them reaches a model.
+
 - `status` and `db.health` report `arangodb.route`: `fallback` and each route's
   socket and health, so an operator can see HADES is pinned to the proxy
   sockets. A pinned daemon health-checks each route at startup and warns,
@@ -276,6 +290,33 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `services/pyproject.toml` declares `torchvision>=0.29.1` for the embedder.
+  Jina V4's remote code builds a Qwen2-VL video processor at load, and
+  transformers 4.52.4 raises ImportError without torchvision. Python Docling
+  had pulled it in, so removing Docling would have broken a fresh embedder
+  install. The CI lock is unchanged: no CPU test needs it. The `pillow`
+  comment now says the remote code imports PIL at load (s9).
+- The opt-in guided-reading browser flow (`scripts/test_guided_reading.py`)
+  starts the `hades-extractor` debug binary instead of
+  `python -m extraction.server`, with one worker, OCR off and a private graph
+  cache. The runner flag `--reading-model-cache` (a Hugging Face cache) is now
+  `--reading-models-dir` (a docling.rs models directory), and the runner
+  refuses `--reading-e2e-python` without the node, Playwright, Chromium and
+  models paths instead of passing `None` through. The DOCX fixture is written
+  with `zipfile`, because python-docx reached the environment only through
+  Python Docling, so any Python 3 runs the flow. An extractor that exits at
+  startup is reported at once rather than after the 30 s bind wait (s9).
+- Documents that describe the current system name `hades-extractor`, not the
+  removed Python service: the README component table, `services/README.md`,
+  the installation guide (with what a host still running the Python unit must
+  change), the frontend-workspace direction (s8 reversed "keep extraction in
+  Python"), the Docling recovery runbook (its real-model check now runs the
+  opt-in Rust `formats` test), and code comments in `ingest_routing.rs`,
+  `persephone/extraction.rs` and the trainer unit. The PDF layout probe says
+  to install its Docling pair in a private environment, because the services
+  environment no longer has it. The workstation services snapshot marks its
+  Python extractor unit superseded. Dated records, audits and evidence keep
+  their text (s9).
 - `codebase ingest` stops when the named-graph step hits an unavailable proxy
   (`EndpointUnavailable`) instead of warning and carrying on; every later write
   would fail. Other tolerated kinds are unchanged (s12b).
@@ -321,8 +362,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   startup. The managed-workspace installer is not yet wired for it.
 - Correct CLAUDE.md's ingest-paths note: it listed eight extractor extensions long
   after `DOCUMENT_EXTENSIONS` grew; that list is now the authority.
-- The Python extractor under `services/extraction` is still in the tree until s9
-  retires it.
 - Raise the `gpu2` load profile (RTX 2000 Ada, 16 GiB) from 11,900 to 32,768
   tokens, Jina v4's documented maximum, and set its batch size to 1 (s6). Since the
   embedder stopped holding the logits and layer outputs it discards (#208), 32,760
@@ -379,6 +418,21 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
+  contract on the same socket, and the shipped unit already ran it. Gone:
+  `services/extraction/`, its tests (`test_docling_backend.py`,
+  `test_docling_formats.py`, `test_extraction_ownership.py`,
+  `test_latex_limits.py`, each ported to `crates/hades-extractor` in s8),
+  `docling` and `docling-core` from `services/pyproject.toml` and the CI lock,
+  and with them 62 more packages the lock held only for Docling (the lock was
+  regenerated with its recorded command, and every remaining pin is
+  unchanged), and the `install-extractor` make target, which substituted
+  `@SERVICES_DIR@` into a unit that now takes `@BIN_DIR@`. The wheel still
+  generates the extraction stubs, because `scripts/tests/extractor_acceptance.py`
+  calls `hades-extractor` through them. Parity losses, rulings and open
+  questions are in `docs/specs/retire-python-docling.md`. A host whose
+  user-level unit still runs `python -m extraction.server` must move to
+  `hades-extractor` before it pulls this.
 - Remove duplicate command-local format definitions, preserving the global
   formatting option, export's documented jsonl default, and `embed text -f raw`,
   which is refused as a usage error on every other command (#164, #186).

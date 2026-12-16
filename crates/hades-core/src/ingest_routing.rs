@@ -32,8 +32,10 @@ pub enum Route {
 
 /// Extensions the extraction service can turn into text.
 ///
-/// Kept in sync with the pinned Docling registry by the Python adapter tests.
-/// Docling owns these document formats, including Markdown and Office files.
+/// Pinned against `hades-extractor`'s advertised `supported_extensions` by its
+/// contract test. The Python test that pinned it to Python Docling's registry
+/// went with that service (s9). Docling owns these document formats, including
+/// Markdown and Office files.
 /// Native RST and arXiv archive handling remain available. Optional upstream
 /// dependencies may be required for legacy Office, audio and specialized XML.
 /// Missing dependencies fail extraction explicitly, never trigger a text fallback.
@@ -67,8 +69,8 @@ pub fn route_for(path: &Path) -> Route {
 /// Every extension the document pipeline claims, without the leading dot.
 ///
 /// Read-only so `hades-extractor`'s contract test can pin this list against
-/// the extractor's advertised `supported_extensions`; the Python test that did
-/// so parsed this file's source text.
+/// the extractor's advertised `supported_extensions`. The Python test it
+/// replaced parsed this file's source text.
 pub fn document_extensions() -> &'static [&'static str] {
     DOCUMENT_EXTENSIONS
 }

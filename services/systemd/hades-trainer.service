@@ -15,7 +15,7 @@ Type=simple
 User=hades
 Group=hades
 # No arangodb group, in any install: this service has no ArangoDB client (a
-# search of services/extraction and services/training finds none), so it never
+# search of services/training finds none), so it never
 # opens the database socket, and the group would only route around the proxies.
 SupplementaryGroups=weaver-admin
 

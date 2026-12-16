@@ -4,7 +4,7 @@ GEN_DIR := generated
 # cold shell (no activated venv); override with `make PYTHON=python ...`.
 PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
 
-.PHONY: all test proto-gen clean install install-trainer install-embedder install-extractor start-extraction stop-extraction start-embedding stop-embedding start-training stop-training start-all stop-all
+.PHONY: all test proto-gen clean install install-trainer install-embedder start-extraction stop-extraction start-embedding stop-embedding start-training stop-training start-all stop-all
 
 all: proto-gen start-all
 
@@ -57,12 +57,9 @@ install-embedder:
 	sudo systemctl daemon-reload
 	@echo "Installed hades-embedder.service (SERVICES_DIR=$(CURDIR))"
 
-install-extractor:
-	sed 's|@SERVICES_DIR@|$(CURDIR)|g' systemd/hades-extractor.service \
-		| sudo tee /etc/systemd/system/hades-extractor.service > /dev/null
-	sudo install -D -m 644 systemd/extractor.conf /etc/hades/extractor.conf
-	sudo systemctl daemon-reload
-	@echo "Installed hades-extractor.service (SERVICES_DIR=$(CURDIR))"
+# No install-extractor target: the extractor is the Rust hades-extractor binary
+# (s8), and the Python service this target installed is gone (s9). Its unit
+# takes @BIN_DIR@, not @SERVICES_DIR@; docs/installation.md installs it.
 
 start-extraction:
 	systemctl start hades-extractor

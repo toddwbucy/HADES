@@ -1,11 +1,13 @@
 [project]
 name = "hades-services"
 version = "0.1.0"
-description = "Persephone ML services for HADES — Docling extraction (gRPC) and Jina V4 embedding (OpenAI-compatible HTTP)"
+description = "Persephone ML services for HADES: Jina V4 embedding (OpenAI-compatible HTTP), graph training (gRPC) and adapters"
 requires-python = ">=3.11"
 
 dependencies = [
-    # gRPC — used by the extraction service and (future) hades-weaver-bridge
+    # gRPC: the training service and the generated stubs. The extraction stubs
+    # stay for scripts/tests/extractor_acceptance.py, a client of the Rust
+    # hades-extractor, which replaced the Python extraction service (s9).
     "grpcio>=1.84.0",
     "protobuf>=7.35.1,<8",
 
@@ -14,16 +16,17 @@ dependencies = [
     "uvicorn[standard]>=0.27",
     "pydantic>=2.0",
 
-    # ML - Extraction
-    "docling==2.126.0",
-    "docling-core==2.96.0",
-
     # ML - Embedding (Jina V4)
     "torch>=2.0,<3.0",
     "transformers>=4.35,<5.0",
     "peft>=0.7",          # Required by Jina V4's custom modeling code (LoRA adapters)
     "accelerate>=0.20",   # transformers/peft helper; ensures device placement works on some configs
-    "pillow>=10.0",       # Multimodal: PIL.Image used for image inputs
+    "pillow>=10.0",       # Jina V4's remote modeling code imports PIL at load, not only for image inputs
+    # Jina V4's remote code builds its processor at load, and the processor's
+    # Qwen2-VL video processor needs torchvision: transformers 4.52.4 raises
+    # ImportError without it. Docling pulled it in until s9 removed Docling, so
+    # it is declared here. The floor is the version the CI lock last resolved.
+    "torchvision>=0.29.1",
 
     # Shared
     "numpy>=1.24",
@@ -40,7 +43,7 @@ requires = ["setuptools==84.0.0", "grpcio-tools==1.84.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["extraction*", "embedding*", "training*", "adapters*"]
+include = ["embedding*", "training*", "adapters*"]
 
 [tool.setuptools.package-data]
 "adapters.weavertools" = ["schema.yaml"]

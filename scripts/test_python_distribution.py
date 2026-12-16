@@ -27,7 +27,7 @@ def verify_wheel(wheel, root):
 import importlib, importlib.resources, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root))
-for name in ("training.server", "extraction.server", "embedding.config",
+for name in ("training.server", "embedding.config",
              "embedding.tensors", "adapters.weavertools.extractor"):
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
@@ -71,7 +71,7 @@ from hades.training import training_pb2, training_pb2_grpc
 from persephone.embedding import embedding_pb2, embedding_pb2_grpc
 from persephone.extraction import extraction_pb2, extraction_pb2_grpc
 assert training_pb2.ModelConfig(hidden_dim=8).hidden_dim == 8
-assert not any(name in sys.modules for name in ('torch', 'transformers', 'docling'))
+assert not any(name in sys.modules for name in ('torch', 'transformers'))
 print('Clean runtime dependency resolution and generated imports passed')
 """], cwd=root, env=environment, check=True, timeout=30)
 

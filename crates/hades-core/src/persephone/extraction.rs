@@ -23,9 +23,10 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Environment variable naming the extraction service endpoint.
 ///
-/// `services/extraction/config.py` has honoured this variable since it was
-/// written, while this client hardcoded the socket path, so the two halves of
-/// one contract disagreed. The only reachable endpoint was the root-created
+/// The extraction service has honoured this variable since the Python
+/// service (`services/extraction/config.py`, removed in s9) was written, and
+/// `hades-extractor` keeps it, while this client hardcoded the socket path, so
+/// the two halves of one contract disagreed. The only reachable endpoint was the root-created
 /// `/run/hades/extractor.sock`, which a user-level deployment cannot write, so
 /// `hades ingest` had no way to reach an extractor running as the operator.
 const ENDPOINT_ENV: &str = "HADES_EXTRACTOR_SOCKET";

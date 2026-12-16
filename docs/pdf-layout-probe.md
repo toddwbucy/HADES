@@ -102,14 +102,19 @@ selection with unchanged counts. Both probe scripts passed syntax checks, and
 
 ## Reproduce
 
-Use the services environment, a fresh private output directory, local PDFs, and
-a local PDF.js distribution containing `pdf.mjs`, `pdf.worker.mjs`,
-`pdf_viewer.css`, and its `package.json`. Install Playwright and a compatible
-browser separately. Docling may download its layout model on the first run.
-The dependency cache, source paths, extracts, and screenshots are local artifacts.
+Use a private Python environment with the probe's Docling pair, a fresh private
+output directory, local PDFs, and a local PDF.js distribution containing
+`pdf.mjs`, `pdf.worker.mjs`, `pdf_viewer.css`, and its `package.json`. The services
+environment no longer carries Python Docling: s9 removed it with the Python
+extractor. Install the versions this record exercised:
+`python -m pip install docling==2.126.0 docling-core==2.96.0`. The probe reads
+Python Docling's layout directly. It does not exercise `hades-extractor`.
+Install Playwright and a compatible browser separately. Docling may download
+its layout model on the first run. The dependency cache, source paths, extracts,
+and screenshots are local artifacts.
 
 ```bash
-CUDA_VISIBLE_DEVICES='' services/.venv/bin/python scripts/probe_pdf_layout.py \
+CUDA_VISIBLE_DEVICES='' /path/to/probe-venv/bin/python scripts/probe_pdf_layout.py \
   --output /tmp/hades-layout-new-run \
   --case two-column /path/to/mikolov.pdf 2 \
   --case equations /path/to/titans.pdf 6 \

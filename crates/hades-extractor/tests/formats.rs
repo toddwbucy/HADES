@@ -2,10 +2,13 @@
 //! `services/tests/test_docling_formats.py`.
 //!
 //! Opt in with `HADES_TEST_DOCLING_MODELS=<models dir>` (the directory
-//! `scripts/install/fetch_docling_models.sh` fills). Without it every test
-//! returns early with a skip note, so CI, which has no models, passes. The
-//! conversions run on CPU; on a laptop run this file alone with
-//! `--test-threads=1`.
+//! `scripts/install/fetch_docling_models.sh` fills). Without it the two tests
+//! that need models (`office_and_text_formats_convert` and
+//! `truncated_pdf_fails_closed`) return early with a skip note, so CI, which
+//! has no models, passes. The rest load no model and always run: the Office
+//! and text formats on declarative backends, `.json` read as text, and audio
+//! and video refused by format. The conversions run on CPU; on a laptop run this
+//! file alone with `--test-threads=1`.
 //!
 //! Every fixture is generated here, so no third-party document is committed.
 
@@ -71,6 +74,31 @@ async fn harness(models: &Path) -> Harness {
         _ => None,
     })
     .expect("the models directory passes the startup check");
+    harness_with(config).await
+}
+
+/// The same service with a models directory that does not exist, built
+/// directly because `Config::from_lookup` would refuse it at startup.
+///
+/// The Office and text backends are declarative and never open a model, so
+/// this is still real docling.rs, through gRPC. It is what CI runs: the
+/// runner has no models, and when s9 deleted `test_docling_formats.py`, the
+/// Python test CI ran without models, this kept a real conversion of those
+/// formats in CI.
+async fn model_free_harness() -> Harness {
+    harness_with(Config {
+        socket: PathBuf::from("/nonexistent/extractor.sock"),
+        ocr: true,
+        picture_ocr: true,
+        formula_enrichment: true,
+        idle_timeout: None,
+        workers: 1,
+        models_dir: PathBuf::from("/nonexistent/hades-extractor-models"),
+    })
+    .await
+}
+
+async fn harness_with(config: Config) -> Harness {
     let workers = vec![DoclingConverter::new(&config)];
     let service = Arc::new(ExtractorService::new(config, workers).unwrap());
 
@@ -288,8 +316,19 @@ fn status(err: ExtractionError) -> tonic::Status {
 #[tokio::test]
 async fn office_and_text_formats_convert() {
     let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    convert_every_fixture(&harness(&models).await).await;
+}
 
+/// Runs without `HADES_TEST_DOCLING_MODELS`, so CI runs it. See
+/// `model_free_harness`.
+#[tokio::test]
+async fn office_and_text_formats_convert_without_models() {
+    convert_every_fixture(&model_free_harness().await).await;
+}
+
+/// Each fixture converts through gRPC to `full_text` holding the sentence,
+/// marked as docling.rs output, and the caller's file is left as it was.
+async fn convert_every_fixture(h: &Harness) {
     let mut failures = Vec::new();
     for (ext, bytes) in fixtures() {
         let path = h.work.path().join(format!("source.{ext}"));
@@ -320,8 +359,7 @@ async fn office_and_text_formats_convert() {
 
 #[tokio::test]
 async fn audio_fails_closed() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.wav");
     std::fs::write(&path, wav()).unwrap();
 
@@ -347,8 +385,7 @@ async fn audio_fails_closed() {
 /// file a picture's `uri` names (security fix F1). The response is the raw JSON.
 #[tokio::test]
 async fn docling_json_reads_as_text() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.json");
     let bytes = docling_json();
     std::fs::write(&path, &bytes).unwrap();
@@ -378,8 +415,7 @@ fn mp4() -> Vec<u8> {
 
 #[tokio::test]
 async fn video_fails_closed() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.mp4");
     std::fs::write(&path, mp4()).unwrap();
 

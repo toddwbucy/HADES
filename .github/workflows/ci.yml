@@ -121,7 +121,11 @@ jobs:
           cargo test -p hades-core --test embedding_contract --test bound_embedding_contract --test provider_discovery_contract --test search_admission --test retrieval_quality --test embedding_client --test extraction_client --test training_client --test filesystem_policy --test structural_export --verbose
           # The extractor's service contracts. `formats` and the real-model case
           # in `binary` need HADES_TEST_DOCLING_MODELS (about 2 GB of models,
-          # not on the runner) and return early with a skip note without it.
+          # not on the runner) and return early with a skip note without it,
+          # except the `formats` cases that load no model, which run here:
+          # real docling.rs on the Office and text formats (the Python
+          # converter test this job ran until s9), `.json` read as text, and
+          # audio and video refused.
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:

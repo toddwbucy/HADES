@@ -1,8 +1,14 @@
 # Python service distribution
 
-The `hades-services` wheel includes extraction, embedding, training, generated
-RPC bindings, and the existing WeaverTools adapter with its `schema.yaml` resource.
-The adapter remains project-specific; see `adapters/weavertools/README.md`.
+The `hades-services` wheel includes embedding, training, generated RPC bindings,
+and the existing WeaverTools adapter with its `schema.yaml` resource. The adapter
+remains project-specific; see `adapters/weavertools/README.md`.
+
+Document extraction is not here. It is the Rust `hades-extractor` binary; see
+[installation](../docs/installation.md#extraction-service-hades-extractor). The
+Python Docling service was removed in s9. The generated bindings still include
+the extraction contract, because `scripts/tests/extractor_acceptance.py` calls
+`hades-extractor` through them.
 
 ## Build and install
 
@@ -29,9 +35,9 @@ For source development, install `./services[dev]` in editable mode in a dedicate
 venv. The editable build generates sibling `services/generated/` bindings; `make -C
 services proto-gen PROTO_DIR=../proto PYTHON=/path/to/venv/bin/python` can regenerate
 them after protocol edits. Launch modules with `python -m training.server`, `python -m
-extraction.server`, `python -m embedding.http_server` (legacy TCP), or `python -m
-embedding.verified_server` (verified provider on a private Unix socket, for managed
-databases) using explicit service configuration. Installing a wheel does not provision
+embedding.http_server` (legacy TCP), or `python -m embedding.verified_server`
+(verified provider on a private Unix socket, for managed databases) using explicit
+service configuration. Installing a wheel does not provision
 systemd units or start services.
 
 The verified server takes its model from the registry (`--registry`, `--provider`),

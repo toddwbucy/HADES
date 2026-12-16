@@ -309,7 +309,8 @@ restart the relevant services, and verify their advertised operations.
 | `crates/hades-core` | Shared operations, graphable import, guided-reading state, configuration, ArangoDB access, analysis, and ingestion pipelines. |
 | `crates/hades-proto`, `proto/` | gRPC contracts and generated Rust bindings. |
 | `crates/hades-prefetch` | Graph-aware batch preparation for training. |
-| `services/` | Python Docling extraction, embedding, training, and adapters. |
+| `crates/hades-extractor` | Document extraction service: docling.rs behind the extraction gRPC contract. |
+| `services/` | Python embedding, training, and adapters. |
 | `config/`, `seeds/` | Configuration templates and runtime schema seeds. |
 | `docs/`, `Bastion/` | User/developer documentation, architecture, research methodology, and audit evidence. |
 | `scripts/`, `deploy/`, `services/systemd/` | Validation, packaging, and deployment templates. |
