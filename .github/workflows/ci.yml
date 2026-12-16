@@ -122,9 +122,10 @@ jobs:
           # The extractor's service contracts. `formats` and the real-model case
           # in `binary` need HADES_TEST_DOCLING_MODELS (about 2 GB of models,
           # not on the runner) and return early with a skip note without it,
-          # except `office_and_text_formats_convert_without_models`: real
-          # docling.rs on formats that load no model. It replaced the Python
-          # converter test this job ran until s9.
+          # except the `formats` cases that load no model, which run here:
+          # real docling.rs on the Office and text formats (the Python
+          # converter test this job ran until s9), `.json` read as text, and
+          # audio and video refused.
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:

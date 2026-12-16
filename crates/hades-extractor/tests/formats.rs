@@ -2,10 +2,12 @@
 //! `services/tests/test_docling_formats.py`.
 //!
 //! Opt in with `HADES_TEST_DOCLING_MODELS=<models dir>` (the directory
-//! `scripts/install/fetch_docling_models.sh` fills). Without it every test
-//! but one returns early with a skip note, so CI, which has no models, passes.
-//! The exception, `office_and_text_formats_convert_without_models`, needs no
-//! models and always runs. The conversions run on CPU; on a laptop run this
+//! `scripts/install/fetch_docling_models.sh` fills). Without it the two tests
+//! that need models (`office_and_text_formats_convert` and
+//! `truncated_pdf_fails_closed`) return early with a skip note, so CI, which
+//! has no models, passes. The rest load no model and always run: the Office
+//! and text formats on declarative backends, `.json` read as text, and audio
+//! and video refused by format. The conversions run on CPU; on a laptop run this
 //! file alone with `--test-threads=1`.
 //!
 //! Every fixture is generated here, so no third-party document is committed.
@@ -357,8 +359,7 @@ async fn convert_every_fixture(h: &Harness) {
 
 #[tokio::test]
 async fn audio_fails_closed() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.wav");
     std::fs::write(&path, wav()).unwrap();
 
@@ -384,8 +385,7 @@ async fn audio_fails_closed() {
 /// file a picture's `uri` names (security fix F1). The response is the raw JSON.
 #[tokio::test]
 async fn docling_json_reads_as_text() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.json");
     let bytes = docling_json();
     std::fs::write(&path, &bytes).unwrap();
@@ -415,8 +415,7 @@ fn mp4() -> Vec<u8> {
 
 #[tokio::test]
 async fn video_fails_closed() {
-    let Some(models) = models() else { return };
-    let h = harness(&models).await;
+    let h = model_free_harness().await;
     let path = h.work.path().join("source.mp4");
     std::fs::write(&path, mp4()).unwrap();
 

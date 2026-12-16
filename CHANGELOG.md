@@ -30,6 +30,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   docling.rs, with no models, because those backends load none. Until s9, CI's
   only real conversion of those formats was the Python
   `test_docling_formats.py`, and the Rust port skipped without models.
+  `docling_json_reads_as_text`, `audio_fails_closed` and `video_fails_closed`
+  also run without models now, since none of them reaches a model.
 
 - `status` and `db.health` report `arangodb.route`: `fallback` and each route's
   socket and health, so an operator can see HADES is pinned to the proxy
