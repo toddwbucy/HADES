@@ -1033,14 +1033,7 @@ async fn ensure_named_graph(db: &ArangoPool) -> Result<()> {
         Err(e) if e.kind() == ArangoErrorKind::Conflict => {
             debug!(graph = CODEBASE_GRAPH, "named graph already exists");
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                ArangoErrorKind::Forbidden
-                    | ArangoErrorKind::NotFound
-                    | ArangoErrorKind::Unavailable
-            ) =>
-        {
+        Err(e) if !named_graph_failure_is_fatal(&e) => {
             // Non-fatal: edge collections work for AQL traversals without
             // a named graph wrapper. Forbidden/NotFound typically mean the
             // Metis proxy or RBAC blocks the gharial management endpoint;
@@ -1057,6 +1050,29 @@ async fn ensure_named_graph(db: &ArangoPool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a failed gharial create must stop the ingest.
+///
+/// Forbidden, not-found and unavailable are tolerated: edge collections work
+/// for AQL traversals without the named graph wrapper, and a proxy that has
+/// not learned the gharial route (a rolling upgrade) refuses it. The exception
+/// is a pinned client's `EndpointUnavailable` (s12b): the proxy socket is
+/// missing, refusing, or cannot reach ArangoDB, which makes every later write
+/// of this ingest fail too, and swallowing it here would bury the
+/// `DATABASE_UNAVAILABLE` code the caller needs. It used to arrive as
+/// `Http{502}`, which was fatal; this keeps it so.
+fn named_graph_failure_is_fatal(e: &hades_core::db::ArangoError) -> bool {
+    if matches!(e, hades_core::db::ArangoError::EndpointUnavailable { .. }) {
+        return true;
+    }
+    !matches!(
+        e.kind(),
+        ArangoErrorKind::Conflict
+            | ArangoErrorKind::Forbidden
+            | ArangoErrorKind::NotFound
+            | ArangoErrorKind::Unavailable
+    )
 }
 
 /// Ensure persistent indices exist on codebase document collections.
@@ -5937,5 +5953,48 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// A proxy that is down will fail every later write, so `ensure_named_graph`
+    /// must not shrug it off as "gharial is blocked" (s12b, carried review note).
+    #[tokio::test]
+    async fn named_graph_step_is_fatal_when_the_proxy_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hades_core::config::HadesConfig::with_database("s12b_graph_step");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+
+        let error = ensure_named_graph(&pool).await.unwrap_err();
+        let code = hades_core::service::arango_code_in_chain(error.as_ref());
+        assert_eq!(code, Some("DATABASE_UNAVAILABLE"), "{error:#}");
+    }
+
+    #[test]
+    fn named_graph_failure_fatality_by_error() {
+        use hades_core::db::{ArangoError, Route, UnavailableCause};
+        let unavailable = ArangoError::EndpointUnavailable {
+            route: Route::Writer,
+            socket: "/x".into(),
+            cause: UnavailableCause::Missing,
+            fallback_off: true,
+        };
+        assert!(named_graph_failure_is_fatal(&unavailable));
+        // Unchanged: a blocked or temporarily-down gharial endpoint, and an
+        // old proxy that refuses the route (rolling upgrade), stay non-fatal.
+        let refused = ArangoError::ProxyRefused {
+            route: Route::Writer,
+            socket: "/x".into(),
+            method: "POST".into(),
+            path: "/_api/gharial".into(),
+            text: "no".into(),
+        };
+        assert!(!named_graph_failure_is_fatal(&refused));
+        let plain_503 = ArangoError::Http {
+            status: 503,
+            message: "down".into(),
+        };
+        assert!(!named_graph_failure_is_fatal(&plain_503));
     }
 }

@@ -15,8 +15,9 @@ UMask=0007
 Type=simple
 User=hades
 Group=hades
-# No arangodb group: the extractor opens no ArangoDB socket. weaver-admin is
-# kept as it was for the Python service; the s13 deployment reviews it.
+# No arangodb group, in any install: the extractor opens no ArangoDB socket,
+# and the group would only route around the proxies. weaver-admin is kept as
+# it was for the Python service; the s13 deployment reviews it.
 SupplementaryGroups=weaver-admin
 
 # /run/hades is created solely by tmpfiles.d/hades.conf. Deliberately NO

@@ -124,6 +124,33 @@ pub async fn run(
     result
 }
 
+/// Health-check each route once at startup and warn about any that does not
+/// answer. Runs only for a pinned client (fallback off): with fallback on,
+/// startup is exactly as it was before s12b and costs no extra request. A dead
+/// route only warns, since the daemon still starts and fails closed per request
+/// until the proxy returns (spec 2.2). Returns how many routes warned.
+async fn warn_unhealthy_routes(pool: &ArangoPool) -> usize {
+    if !(pool.reader().is_pinned() && pool.writer().is_pinned()) {
+        return 0;
+    }
+    let health = pool.health_check().await;
+    let mut warned = 0;
+    for (role, endpoint) in [
+        ("reader", &health.route.reader),
+        ("writer", &health.route.writer),
+    ] {
+        if !endpoint.healthy {
+            warned += 1;
+            tracing::warn!(
+                role,
+                socket = endpoint.socket.as_deref().unwrap_or(""),
+                "ArangoDB proxy route is not answering at startup; requests on it will fail until it returns"
+            );
+        }
+    }
+    warned
+}
+
 async fn run_inner(
     config: &HadesConfig,
     socket_path: Option<&str>,
@@ -132,6 +159,8 @@ async fn run_inner(
     let socket = socket_path.unwrap_or(DEFAULT_SOCKET);
     let pool = Arc::new(ArangoPool::from_config(config).context("failed to connect to ArangoDB")?);
     let config = Arc::new(config.clone());
+
+    warn_unhealthy_routes(&pool).await;
 
     // Fail-closed MCP startup: bind policy and tokens are validated
     // before either listener opens, so a misconfigured network endpoint
@@ -614,5 +643,44 @@ mod tests {
         let got = read_response(&mut client).await;
         assert!(got.success);
         assert_eq!(got.data.unwrap()["test"], true);
+    }
+}
+
+#[cfg(test)]
+mod route_check_tests {
+    use super::*;
+    use hades_core::config::HadesConfig;
+
+    #[tokio::test]
+    async fn startup_check_warns_for_each_dead_pinned_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        assert_eq!(warn_unhealthy_routes(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn startup_check_skipped_with_fallback_on() {
+        // Both configured sockets exist but refuse connections (bound, then
+        // the listener dropped), so fallback-on resolution takes them before
+        // the direct socket: if the check ever ran with fallback on, it would
+        // health-check these dead files, never an arangod on this machine.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("route_db");
+        assert!(config.database.sockets.fallback);
+        let ro = dir.path().join("ro.sock");
+        let rw = dir.path().join("rw.sock");
+        for path in [&ro, &rw] {
+            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+        }
+        config.database.sockets.readonly = Some(ro.display().to_string());
+        config.database.sockets.readwrite = Some(rw.display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        assert_eq!(pool.reader().socket_path(), Some(ro.as_path()));
+        assert_eq!(pool.writer().socket_path(), Some(rw.as_path()));
+        assert_eq!(warn_unhealthy_routes(&pool).await, 0);
     }
 }

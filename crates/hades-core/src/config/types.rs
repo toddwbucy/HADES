@@ -89,6 +89,18 @@ impl HadesConfig {
         if let Ok(v) = env::var("ARANGO_RW_SOCKET") {
             self.database.sockets.readwrite = Some(v);
         }
+        // Same vocabulary as HADES_USE_GPU. A typo must not silently leave
+        // the fail-closed pin off, so an unknown value is an error.
+        if let Ok(v) = env::var("ARANGO_SOCKET_FALLBACK") {
+            match v.to_lowercase().trim() {
+                "true" | "1" | "yes" => self.database.sockets.fallback = true,
+                "false" | "0" | "no" => self.database.sockets.fallback = false,
+                other => bail!(
+                    "ARANGO_SOCKET_FALLBACK={other:?} is not valid. \
+                     Expected: true, false, 1, 0, yes, or no."
+                ),
+            }
+        }
 
         // GPU
         if let Ok(v) = env::var("HADES_USE_GPU") {
@@ -165,12 +177,19 @@ impl HadesConfig {
     ///
     /// Returns read-only or read-write socket depending on the `read_only` flag.
     /// Returns `None` if no socket is configured (fall back to host:port).
+    ///
+    /// With `database.sockets.fallback` off, a route never borrows the other
+    /// route's socket: a reader quietly using the read-write socket would get
+    /// the write route, which is what pinning to two proxies exists to stop.
     pub fn effective_socket(&self, read_only: bool) -> Option<&str> {
         let socket = if read_only {
             self.database.sockets.readonly.as_deref()
         } else {
             self.database.sockets.readwrite.as_deref()
         };
+        if !self.database.sockets.fallback {
+            return socket;
+        }
         // Fall back to the other socket if preferred one isn't set
         socket.or(if read_only {
             self.database.sockets.readwrite.as_deref()
@@ -250,11 +269,31 @@ impl Default for DatabaseConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SocketConfig {
     pub readonly: Option<String>,
     pub readwrite: Option<String>,
+    /// When false, the two sockets above are the only route to ArangoDB: no
+    /// borrowing between them, no direct socket, no TCP. A down proxy then
+    /// fails closed instead of silently reaching ArangoDB another way.
+    /// Defaults to true so existing deployments behave exactly as before.
+    #[serde(default = "default_socket_fallback")]
+    pub fallback: bool,
+}
+
+fn default_socket_fallback() -> bool {
+    true
+}
+
+impl Default for SocketConfig {
+    fn default() -> Self {
+        Self {
+            readonly: None,
+            readwrite: None,
+            fallback: default_socket_fallback(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

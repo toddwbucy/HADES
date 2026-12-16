@@ -103,12 +103,11 @@ fn find_config_file() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Shared by every test in the crate that mutates the environment, not only
+/// this module's: `db::transport` sets `ARANGO_HOST`/`ARANGO_PORT` too, and a
+/// second lock would let the two race exactly as one lock prevents.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
-
+pub(crate) mod test_env {
     /// Env vars are process-global, so tests that set/remove them race
     /// each other under the parallel test runner — the #93 flake class
     /// (HADES_USE_GPU="maybe" leaking into a concurrent test). Every
@@ -117,9 +116,17 @@ mod tests {
     /// panic doesn't invalidate serialization.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_env::env_guard;
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn test_defaults_without_yaml() {
@@ -265,6 +272,23 @@ search:
         assert_eq!(config.effective_socket(false), Some("/tmp/rw.sock"));
     }
 
+    /// With the fallback off a route never borrows the other's socket: a
+    /// reader on the writer's socket would quietly get the write route.
+    #[test]
+    fn test_effective_socket_no_borrow_when_pinned() {
+        let mut config = HadesConfig::default();
+        config.database.sockets.readwrite = Some("/tmp/rw.sock".into());
+        assert_eq!(config.effective_socket(true), Some("/tmp/rw.sock"));
+
+        config.database.sockets.fallback = false;
+        assert_eq!(config.effective_socket(true), None);
+        assert_eq!(config.effective_socket(false), Some("/tmp/rw.sock"));
+
+        config.database.sockets.readonly = Some("/tmp/ro.sock".into());
+        config.database.sockets.readwrite = None;
+        assert_eq!(config.effective_socket(false), None);
+    }
+
     #[test]
     fn test_effective_database_none_by_default() {
         // No implicit default — caller must set --db, env, or YAML.
@@ -291,6 +315,51 @@ search:
         assert!(!config.gpu.enabled);
 
         unsafe { env::remove_var("HADES_USE_GPU") };
+    }
+
+    #[test]
+    fn fallback_defaults_to_true() {
+        assert!(HadesConfig::default().database.sockets.fallback);
+        // A sockets block that omits the key must also default on.
+        let config: HadesConfig =
+            serde_yaml::from_str("database:\n  sockets:\n    readonly: /a.sock\n").unwrap();
+        assert!(config.database.sockets.fallback);
+    }
+
+    #[test]
+    fn yaml_fallback_false_parses() {
+        let config: HadesConfig =
+            serde_yaml::from_str("database:\n  sockets:\n    fallback: false\n").unwrap();
+        assert!(!config.database.sockets.fallback);
+    }
+
+    #[test]
+    fn env_overrides_yaml_both_ways() {
+        let _env = env_guard();
+        let mut off: HadesConfig =
+            serde_yaml::from_str("database:\n  sockets:\n    fallback: false\n").unwrap();
+        let mut on = HadesConfig::default();
+        unsafe { env::set_var("ARANGO_SOCKET_FALLBACK", "yes") };
+        off.apply_env_overrides().unwrap();
+        unsafe { env::set_var("ARANGO_SOCKET_FALLBACK", "0") };
+        on.apply_env_overrides().unwrap();
+        unsafe { env::remove_var("ARANGO_SOCKET_FALLBACK") };
+        assert!(off.database.sockets.fallback);
+        assert!(!on.database.sockets.fallback);
+    }
+
+    #[test]
+    fn bad_fallback_value_is_config_error() {
+        let _env = env_guard();
+        let mut config = HadesConfig::default();
+        unsafe { env::set_var("ARANGO_SOCKET_FALLBACK", "maybe") };
+        let result = config.apply_env_overrides();
+        unsafe { env::remove_var("ARANGO_SOCKET_FALLBACK") };
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("maybe"), "{msg}");
+        for accepted in ["true", "false", "1", "0", "yes", "no"] {
+            assert!(msg.contains(accepted), "{msg} should list {accepted}");
+        }
     }
 
     #[test]

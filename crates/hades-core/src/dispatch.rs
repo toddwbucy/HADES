@@ -1652,16 +1652,34 @@ mod handlers {
         let mut system_config = config.clone();
         system_config.database.name = Some("_system".to_string());
         let client = crate::db::ArangoClient::from_config(&system_config, false)
-            .map_err(|e| HandlerError::ServiceError(format!("ArangoDB connect failed: {e}")))?;
+            .map_err(|e| create_database_error("ArangoDB connect failed".into(), e))?;
 
         let resp = client
             .post("database", &json!({ "name": name }))
             .await
-            .map_err(|e| {
-                HandlerError::ServiceError(format!("failed to create database '{name}': {e}"))
-            })?;
+            .map_err(|e| create_database_error(format!("failed to create database '{name}'"), e))?;
 
         Ok(json!({ "created": true, "name": name, "response": resp }))
+    }
+
+    /// The error `db_create_database` answers for a database failure.
+    ///
+    /// Every `ArangoError` but the two proxy ones becomes the
+    /// `ServiceError(format!("{context}: {e}"))` main has always returned, so
+    /// the code (`SERVICE_ERROR`) and the text (`service error: ...`, with no
+    /// source chain appended) are unchanged byte for byte (ruling S19, after
+    /// S9). Only a pinned client produces `EndpointUnavailable` or
+    /// `ProxyRefused`; those keep the error as a source so
+    /// `service::arango_code_in_chain` answers `DATABASE_UNAVAILABLE` or
+    /// `PROXY_REFUSED` (spec 2.4).
+    fn create_database_error(context: String, e: crate::db::ArangoError) -> HandlerError {
+        match e {
+            crate::db::ArangoError::EndpointUnavailable { .. }
+            | crate::db::ArangoError::ProxyRefused { .. } => {
+                HandlerError::Query { context, source: e }
+            }
+            other => HandlerError::ServiceError(format!("{context}: {other}")),
+        }
     }
 
     /// Start an ingest as a detached job and return its id.
@@ -2072,6 +2090,7 @@ mod handlers {
                 "reader_ok": status.reader_ok,
                 "writer_ok": status.writer_ok,
                 "shared_connection": status.shared,
+                "route": status.route,
                 "status": if status.reader_ok && status.writer_ok { "healthy" } else { "degraded" },
             },
         });
@@ -4180,6 +4199,7 @@ mod handlers {
                 "reader_ok": health.reader_ok,
                 "writer_ok": health.writer_ok,
                 "shared_connection": health.shared,
+                "route": health.route,
                 "status": arango_status,
             },
             "embedder": embedder_info,
@@ -7338,6 +7358,48 @@ mod handlers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pinned_dead_pool() -> (tempfile::TempDir, ArangoPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        (dir, pool)
+    }
+
+    fn assert_route_shape(arangodb: &Value, dir: &std::path::Path) {
+        let route = &arangodb["route"];
+        assert_eq!(route["fallback"], false);
+        assert_eq!(
+            route["reader"]["socket"],
+            dir.join("ro.sock").display().to_string()
+        );
+        assert_eq!(route["reader"]["healthy"], false);
+        assert_eq!(
+            route["writer"]["socket"],
+            dir.join("rw.sock").display().to_string()
+        );
+        assert_eq!(route["writer"]["healthy"], false);
+    }
+
+    #[tokio::test]
+    async fn db_health_json_carries_route() {
+        let (dir, pool) = pinned_dead_pool();
+        let out = handlers::db_health(&pool, false).await.unwrap();
+        assert_route_shape(&out["arangodb"], dir.path());
+        assert_eq!(out["arangodb"]["status"], "degraded");
+    }
+
+    #[tokio::test]
+    async fn status_json_carries_route() {
+        let (dir, pool) = pinned_dead_pool();
+        let mut config = crate::config::HadesConfig::with_database("route_db");
+        config.embedding.service.socket = "http://127.0.0.1:1/v1".into();
+        let out = handlers::status(&pool, &config, false).await.unwrap();
+        assert_route_shape(&out["arangodb"], dir.path());
+    }
 
     // Verify transfer shape, not only client-side filtering (#170).
     #[tokio::test]

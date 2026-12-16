@@ -155,6 +155,17 @@ username can also be overridden out-of-band with the `ARANGO_USERNAME`
 env var, parallel to `ARANGO_PASSWORD` / `ARANGO_HOST` / `ARANGO_PORT` /
 `ARANGO_RO_SOCKET` / `ARANGO_RW_SOCKET`.
 
+**Proxy-only ArangoDB (optional).** `database.sockets.fallback` (default `true`,
+env `ARANGO_SOCKET_FALLBACK` taking `true`, `false`, `1`, `0`, `yes`, `no`)
+pins HADES to the two proxy sockets. With it `false`, the reader uses exactly
+`database.sockets.readonly` and the writer exactly `database.sockets.readwrite`;
+HADES never tries the direct socket or TCP, and refuses to start if either
+socket is unset, relative, or the same path as the other. A down proxy then
+fails closed with `DATABASE_UNAVAILABLE`, and a refused request with
+`PROXY_REFUSED`. Neither is retried on another endpoint. The setup (groups,
+socket modes, units) is in `deploy/systemd/README.md`, "Proxy-only ArangoDB".
+Leave it at `true` for a single-user install with no proxy.
+
 Managed (model-bound) databases need two optional sections, shown commented in
 `config/hades.yaml`. `hades db setup` refuses to run without either one, by name:
 
@@ -200,6 +211,17 @@ sudo chown root:hades /etc/hades/daemon.conf
 sudo chmod 640 /etc/hades/daemon.conf
 ```
 
+For a proxy-only install (see step 5), replace the two socket lines and add the
+fallback switch. Environment values override the YAML, so leaving the direct
+socket on both lines would give both routes the same path, and startup refuses
+that when the fallback is off:
+
+```bash
+ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock
+ARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock
+ARANGO_SOCKET_FALLBACK=false
+```
+
 The daemon needs an explicit database at startup. `_system` is used here for
 administration, not as a research destination. The Unix daemon serves that one
 database. For guided reading, run a daemon against the chosen reading database
@@ -221,6 +243,26 @@ sudo systemctl status hades-daemon.service --no-pager
 
 You should see `Active: active (running)` and a log line like
 `daemon listening socket="/run/hades/hades.sock"`.
+
+**Proxy-only ArangoDB (optional, see step 6).** Leave the unit as shipped and
+install the drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`
+instead. It resets `SupplementaryGroups` to `weaver-admin arango-ro arango-rw`,
+so the daemon is no longer in `arangodb`, the group that would let it open the
+server socket and skip the proxies. A drop-in also survives an upgrade that
+reinstalls the unit. Install it only once the `arango-ro` and `arango-rw` groups
+exist, because a missing group prevents systemd startup:
+
+```bash
+sudo install -d -m 755 /etc/systemd/system/hades-daemon.service.d
+sudo install -m 644 services/systemd/hades-daemon.service.d/proxy-only.conf \
+    /etc/systemd/system/hades-daemon.service.d/
+sudo systemctl daemon-reload
+sudo systemctl restart hades-daemon.service
+```
+
+The `hades` user itself must also leave `arangodb` (the sysusers file adds it),
+as the runbook in `deploy/systemd/README.md`, "Proxy-only ArangoDB", step 4
+describes.
 
 ## 8. Verify
 

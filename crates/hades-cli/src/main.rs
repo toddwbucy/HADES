@@ -348,7 +348,25 @@ impl Cli {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+/// Process entry. Errors that carry a proxy code (s12b) are reported with it;
+/// every other error leaves the way `main` returning `Err` always did.
+fn main() -> std::process::ExitCode {
+    let Err(error) = run() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    // The chain, not the top error: `.context(..)` layers sit above the
+    // `ArangoError` that decides the code.
+    let code = error
+        .chain()
+        .find_map(hades_core::service::arango_code_in_chain);
+    match code {
+        Some(code) => commands::output::print_coded_error("hades", &error, code),
+        None => eprintln!("Error: {error:?}"),
+    }
+    std::process::ExitCode::FAILURE
+}
+
+fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Err(error) = cli.validate_format_scope() {
         error.exit();

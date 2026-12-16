@@ -178,6 +178,27 @@ impl ArangoPool {
             reader_ok,
             writer_ok,
             shared: self.shared,
+            route: self.route(reader_ok, writer_ok),
+        }
+    }
+
+    /// Which endpoints this pool is pinned to and whether each answered.
+    ///
+    /// Reported so an operator can see from `status` alone that a daemon is
+    /// on the proxy sockets, without reading its configuration (spec 2.2).
+    pub fn route(&self, reader_ok: bool, writer_ok: bool) -> RouteHealth {
+        let describe = |client: &ArangoClient, healthy: bool| RouteEndpoint {
+            // A TCP client has no socket; its base URL is the endpoint.
+            socket: client
+                .socket_path()
+                .map(|p| p.display().to_string())
+                .or_else(|| Some(client.base_url().to_string()).filter(|u| !u.is_empty())),
+            healthy,
+        };
+        RouteHealth {
+            fallback: !(self.reader.is_pinned() && self.writer.is_pinned()),
+            reader: describe(&self.reader, reader_ok),
+            writer: describe(&self.writer, writer_ok),
         }
     }
 
@@ -204,6 +225,26 @@ pub struct HealthStatus {
     pub writer_ok: bool,
     /// Whether reader and writer share the same connection.
     pub shared: bool,
+    /// The routes in use and their individual health.
+    pub route: RouteHealth,
+}
+
+/// `database.sockets.fallback` and the two endpoints it governs.
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteHealth {
+    /// False when the clients are pinned to the proxy sockets.
+    pub fallback: bool,
+    pub reader: RouteEndpoint,
+    pub writer: RouteEndpoint,
+}
+
+/// One route's endpoint and whether it answered `GET /_api/version`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteEndpoint {
+    /// The Unix socket path in use. For a TCP client (fallback on, no socket)
+    /// this holds the base URL instead.
+    pub socket: Option<String>,
+    pub healthy: bool,
 }
 
 /// Compare two clients' endpoints to determine if they share a connection.
@@ -249,5 +290,64 @@ mod tests {
         let pool = ArangoPool::from_config(&config).unwrap();
         // Both should target the same database
         assert_eq!(pool.reader().database(), pool.writer().database());
+    }
+
+    /// One-shot HTTP responder on a Unix socket, answering `GET /_api/version`.
+    fn serve_version(path: &Path) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut conn, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = conn.read(&mut buf).await;
+                    let body = r#"{"server":"arango","version":"3.12.0"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = conn.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn health_reports_route_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro.sock");
+        let rw = dir.path().join("rw.sock");
+        serve_version(&ro);
+
+        let mut config = HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(ro.to_str().unwrap().into());
+        config.database.sockets.readwrite = Some(rw.to_str().unwrap().into());
+        let pool = ArangoPool::from_config(&config).unwrap();
+
+        let status = pool.health_check().await;
+        assert!(status.reader_ok);
+        assert!(!status.writer_ok);
+        assert!(!status.route.fallback);
+        assert_eq!(status.route.reader.socket.as_deref(), ro.to_str());
+        assert!(status.route.reader.healthy);
+        assert_eq!(status.route.writer.socket.as_deref(), rw.to_str());
+        assert!(!status.route.writer.healthy);
+
+        let json = serde_json::to_value(&status.route).unwrap();
+        assert_eq!(json["fallback"], false);
+        assert_eq!(json["reader"]["healthy"], true);
+        assert_eq!(json["writer"]["healthy"], false);
+    }
+
+    #[test]
+    fn route_reports_fallback_on_for_default_config() {
+        let config = HadesConfig::with_database("route_db");
+        let pool = ArangoPool::from_config(&config).unwrap();
+        assert!(pool.route(true, true).fallback);
     }
 }

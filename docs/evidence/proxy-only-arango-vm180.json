@@ -1,0 +1,520 @@
+{
+  "title": "s12b proxy-only ArangoDB: VM 180 deployment and live check (plan Part C, Task C1)",
+  "spec": "docs/specs/proxy-only-arango.md (Part 3, section 4.3)",
+  "plan": "docs/superpowers/plans/2026-12-15-proxy-only-arango.md (Task C1)",
+  "summary": {
+    "spec_4_3_steps": {
+      "total": 15,
+      "pass": 15,
+      "fail": 0
+    },
+    "c1_additions_and_extras": {
+      "total": 10,
+      "pass": 10,
+      "fail": 0
+    },
+    "substitutions": [
+      "4.3-6/12/14/15 connect() and request-size tracing: conntrace.py (Python ptrace) instead of strace, which is not installed and could not be.",
+      "4.3-14: read via db graph list / db.graph.list (reader route) because db get runs on the writer.",
+      "4.3-15: ArangoDB not stopped (dispatch rule); proxies with an absent upstream socket instead.",
+      "4.3-6: ingest with no embedder (HADES_EMBEDDER_SOCKET at an absent Unix socket) and --allow-analysis-downgrade (no rust-analyzer)."
+    ]
+  },
+  "environment": {
+    "date": "2026-12-15",
+    "host": "VM 180",
+    "redactions": "Operator account name shown as <operator>; home directory shown as ~; no passwords, hostnames or IPs.",
+    "vm": {
+      "os": "Fedora Linux 45 (Cloud Edition)",
+      "kernel": "7.3.4-300.fc45.x86_64",
+      "glibc": "2.44",
+      "libssl": "libssl.so.3 -> libssl.so.3.5.9 (also libssl.so.4.0.3 present)",
+      "selinux": "Enforcing",
+      "arangodb": "3.12.14 (enterprise), arangodb3.service, MainPID unchanged (NRestarts=0, active since 13:58:27 UTC) for the whole check",
+      "arangod_endpoint": "unix:///run/arangodb3/arangodb.sock only; nothing listens on 8529",
+      "tools": "curl 8.21.0, python3 3.15.0, jq; no strace, perf, gdb, Go or Rust",
+      "embedder": "not running on VM 180 (nothing on 8087)"
+    },
+    "build_host": {
+      "go": "go1.23.4 linux/amd64 (~/.local/go)",
+      "rust": "rustc 1.98.1 (48a229cea 2026-09-01), cargo 1.98.1"
+    },
+    "proxy": {
+      "repo": "toddwbucy/arango-unix-proxy",
+      "tag": "v0.1.0",
+      "commit": "33c399884817e50bc44f6a6cb0bdaf2c2168c022",
+      "build": "CGO_ENABLED=0 go build -trimpath (detached worktree of the tag, removed after the build)",
+      "sha256": {
+        "roproxy": "5ca8bc1dc613be345414065f064772395782d5a8a06f92faa85a42036a962e8d",
+        "rwproxy": "21b77a007c86f4801ebef2c0ab8e7a0c90f360d9f8fa5b9731b1c36ce8271004"
+      },
+      "file": "ELF 64-bit LSB executable, x86-64, statically linked"
+    },
+    "hades": {
+      "branch": "docs/proxy-only-arango-design",
+      "commit": "2fef594c29334bf262cf09e7e82dd9a90b65d6a6",
+      "build": "cargo build --release -p hades-cli with OPENSSL_LIB_DIR=/usr/lib/openssl-3 OPENSSL_INCLUDE_DIR=/usr/include/openssl-3 RUSTFLAGS='-C link-arg=-Wl,-rpath,/usr/lib/openssl-3'",
+      "sha256": "13192b2493c31c0057bf698b9ff04bff21c2b01f901eaace71a4e718b29c9d98",
+      "version": "hades 0.3.0",
+      "ldd_on_vm": "libssl.so.3 => /lib64/libssl.so.3, libcrypto.so.3 => /lib64/libcrypto.so.3, libgcc_s.so.1, libm.so.6, libc.so.6, libz.so.1: all resolve"
+    },
+    "scratch_database": "s12b_check_20261215 (left in place, see drop_command)",
+    "helpers": {
+      "pc": "pc = ~/s12b/pc SOCKET METHOD PATH [curl args]: runs as the operator account: P=\"$(sudo cat /etc/arangodb3/hades.password)\"; printf 'user = \"hades:%s\"\\n' \"$P\" | curl -s -i -K - --unix-socket SOCKET -X METHOD ... http://localhost$PATH. The credential reaches curl on stdin (-K -), never on argv; output keeps the status line, any X-Arango-Proxy header and the first 300 bytes of the body.",
+      "h": "h = ~/s12b/h ARGS: sources ~/s12b/proxy.env (or $S12B_ENV), sets ARANGO_PASSWORD=\"$(sudo cat /etc/arangodb3/hades.password)\" in its own environment only, then execs /usr/local/bin/hades ARGS (under conntrace.py when CONNTRACE_OUT is set). Runs as the operator account.",
+      "conntrace": "conntrace.py: strace is not installed on VM 180 and no package may be installed, so a short Python ptrace tracer (PTRACE_O_TRACECLONE/FORK/VFORK, PTRACE_GET_SYSCALL_INFO) stands in for `strace -f -e trace=connect`. It logs every connect() of the process tree with family, address and return code, and the bytes written per request on each connected Unix socket (with the request line). Checked on the laptop against a known AF_INET and AF_UNIX client first.",
+      "dc": "dc.py SOCKET COMMAND [PARAMS]: one length-prefixed JSON request over the HADES daemon socket (docs/daemon-protocol.md)."
+    },
+    "drop_command": "sudo arangosh --server.endpoint unix:///run/arangodb3/arangodb.sock --server.username root --javascript.execute-string 'db._dropDatabase(\"s12b_check_20261215\")'   (arangosh prompts for the root password)"
+  },
+  "deployment": [
+    {
+      "id": "B1",
+      "where": "laptop",
+      "cmd": "git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin --tags; git worktree add --detach <scratch>/proxy-v0.1.0 v0.1.0",
+      "out": "HEAD is now at 33c3998 HADES proxy routes: exact rw routes, _system and admin refusals, path hygiene, refusal marker (#4)"
+    },
+    {
+      "id": "B2",
+      "where": "laptop",
+      "cmd": "CGO_ENABLED=0 go build -trimpath -o <scratch>/bin/rwproxy ./cmd/rwproxy && CGO_ENABLED=0 go build -trimpath -o <scratch>/bin/roproxy ./cmd/roproxy",
+      "out": "go1.23.4; both static; sha256 as in environment.proxy; go version -m: -trimpath=true CGO_ENABLED=0"
+    },
+    {
+      "id": "B3",
+      "where": "laptop",
+      "cmd": "git worktree remove <scratch>/proxy-v0.1.0",
+      "out": "removed"
+    },
+    {
+      "id": "B4",
+      "where": "laptop",
+      "cmd": "cargo build --release -p hades-cli (CARGO_TARGET_DIR=<targets>/proxy-only-target, OpenSSL 3 env as in environment.hades)",
+      "out": "Finished `release` profile [optimized] target(s) in 1m 10s"
+    },
+    {
+      "id": "B5",
+      "where": "laptop",
+      "cmd": "unit files = the tag's examples/systemd/arango-{ro,rw}proxy.service plus one line each: SupplementaryGroups=arangodb arango-ro (ro) / SupplementaryGroups=arangodb arango-rw (rw)",
+      "out": "diff vs tag: +3 lines each (comment + SupplementaryGroups). User/Group arango-proxy, RuntimeDirectory arango-{ro,rw}proxy mode 0755, LISTEN_SOCKET_MODE 0660, LISTEN_SOCKET_GROUP arango-ro/arango-rw, ReadWritePaths=/run/arangodb3, UMask=0077, Wants=arangodb3.service were already in the tag's examples"
+    },
+    {
+      "id": "B6",
+      "where": "laptop->VM",
+      "cmd": "scp roproxy rwproxy arango-roproxy.service arango-rwproxy.service hades codebase.yaml conntrace.py <operator>@VM180:s12b/",
+      "out": "sha256 on VM matches the laptop for all three binaries"
+    },
+    {
+      "id": "D00",
+      "cmd": "cd ~/s12b && sha256sum hades && ldd ./hades && ./hades --version",
+      "out": "13192b24...9d98; all libraries resolve; hades 0.3.0"
+    },
+    {
+      "id": "D01",
+      "cmd": "getent group arango-ro arango-rw || echo absent; id <operator>; id arango-proxy",
+      "out": "absent\nuid=1000(<operator>) gid=1000(<operator>) groups=1000(<operator>),4(adm),10(wheel),190(systemd-journal)\nuid=987(arango-proxy) gid=987(arango-proxy) groups=987(arango-proxy),988(arangodb)"
+    },
+    {
+      "id": "D02",
+      "cmd": "sudo groupadd --system arango-ro && sudo groupadd --system arango-rw",
+      "out": "arango-ro:x:986:\narango-rw:x:985:"
+    },
+    {
+      "id": "D03",
+      "cmd": "sudo install -o root -g root -m 0755 ~/s12b/roproxy ~/s12b/rwproxy /usr/local/bin/",
+      "out": "-rwxr-xr-x. 1 root root 9413018 /usr/local/bin/roproxy\n-rwxr-xr-x. 1 root root 9426662 /usr/local/bin/rwproxy (sha256 match)"
+    },
+    {
+      "id": "D04",
+      "cmd": "sudo install -o root -g root -m 0644 ~/s12b/arango-roproxy.service ~/s12b/arango-rwproxy.service /etc/systemd/system/; sudo restorecon -v ...",
+      "out": "-rw-r--r--. root root /etc/systemd/system/arango-{ro,rw}proxy.service; restorecon changed nothing; SELinux Enforcing"
+    },
+    {
+      "id": "D05",
+      "cmd": "sudo systemctl daemon-reload && sudo systemctl enable --now arango-roproxy.service arango-rwproxy.service",
+      "out": "Created symlink .../multi-user.target.wants/arango-{ro,rw}proxy.service; both active\nRead-only proxy listening on /run/arango-roproxy/readonly.sock -> /run/arangodb3/arangodb.sock\nRead-write proxy listening on /run/arango-rwproxy/readwrite.sock -> /run/arangodb3/arangodb.sock"
+    },
+    {
+      "id": "D06",
+      "cmd": "sudo stat -c '%n %U:%G %a' <three sockets and three runtime dirs>",
+      "out": "/run/arangodb3/arangodb.sock arangodb:arangodb 660\n/run/arango-roproxy/readonly.sock arango-proxy:arango-ro 660\n/run/arango-rwproxy/readwrite.sock arango-proxy:arango-rw 660\n/run/arango-roproxy arango-proxy:arango-proxy 755\n/run/arango-rwproxy arango-proxy:arango-proxy 755\n/run/arangodb3 arangodb:arangodb 750"
+    },
+    {
+      "id": "D07",
+      "cmd": "sudo usermod -aG arango-ro,arango-rw <operator>",
+      "out": "arango-ro:x:986:<operator>\narango-rw:x:985:<operator>\narangodb:x:988:arango-proxy\narango-proxy:x:987:   (the operator account was never in arangodb or arango-proxy; nothing removed)"
+    },
+    {
+      "id": "D08",
+      "cmd": "sudo install -o root -g root -m 0755 ~/s12b/hades /usr/local/bin/hades && ldd /usr/local/bin/hades && hades --version",
+      "out": "-rwxr-xr-x. 1 root root 52693056 /usr/local/bin/hades; libraries resolve; hades 0.3.0"
+    },
+    {
+      "id": "D09",
+      "cmd": "(fresh ssh login) id",
+      "out": "uid=1000(<operator>) gid=1000(<operator>) groups=1000(<operator>),4(adm),10(wheel),190(systemd-journal),985(arango-rw),986(arango-ro)"
+    },
+    {
+      "id": "D10",
+      "cmd": "write ~/.config/hades/hades.yaml (operator config, spec 3.4)",
+      "out": "database:\n  username: hades\n  sockets:\n    readonly: /run/arango-roproxy/readonly.sock\n    readwrite: /run/arango-rwproxy/readwrite.sock\n    fallback: false"
+    },
+    {
+      "id": "D11",
+      "cmd": "write ~/s12b/proxy.env and the wrapper ~/s12b/h (see helpers.h)",
+      "out": "ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock\nARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock\nARANGO_SOCKET_FALLBACK=false\nARANGO_USERNAME=hades"
+    },
+    {
+      "id": "D12",
+      "cmd": "write ~/s12b/pc (see helpers.pc); ~/s12b/pc /run/arango-roproxy/readonly.sock GET /_db/_system/_api/version",
+      "out": "HTTP/1.1 200 OK\n{\"server\":\"arango\",\"license\":\"enterprise\",\"version\":\"3.12.14\",...}"
+    },
+    {
+      "id": "D13",
+      "cmd": "write ~/s12b/dc.py (see helpers.dc)",
+      "out": ""
+    },
+    {
+      "id": "D14",
+      "cmd": "wrapper h takes S12B_ENV; write ~/s12b/proxy-up-missing.env for step 15 (ARANGO_RO_SOCKET=/tmp/s12b-up/ro.sock, ARANGO_RW_SOCKET=/tmp/s12b-up/rw.sock, fallback false)",
+      "out": ""
+    }
+  ],
+  "checks": [
+    {
+      "id": "4.3-1",
+      "description": "Nothing on TCP 8529; ss -xlp shows both proxy sockets; stat of the three sockets matches spec 3.2",
+      "commands": [
+        "sudo ss -ltnp '( sport = :8529 )'",
+        "sudo ss -xlp | grep -E 'arango|proxy'",
+        "sudo stat -c '%n %U:%G %a' /run/arangodb3/arangodb.sock /run/arango-roproxy/readonly.sock /run/arango-rwproxy/readwrite.sock"
+      ],
+      "output": "8529 listeners: 0\nu_str LISTEN /run/arango-rwproxy/readwrite.sock users:((\"rwproxy\",pid=412385,fd=3))\nu_str LISTEN /run/arango-roproxy/readonly.sock users:((\"roproxy\",pid=412384,fd=3))\nu_str LISTEN /run/arangodb3/arangodb.sock users:((\"arangod\",pid=347800,fd=24))\n/run/arangodb3/arangodb.sock arangodb:arangodb 660\n/run/arango-roproxy/readonly.sock arango-proxy:arango-ro 660\n/run/arango-rwproxy/readwrite.sock arango-proxy:arango-rw 660",
+      "expected": "no TCP listener; three sockets with the owners, groups and 0660 modes of spec 3.2",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "4.3-2",
+      "description": "As the HADES user: id lists arango-ro and arango-rw, not arangodb or arango-proxy; the server socket refuses with permission denied; /proc/<pid>/status Groups of running HADES processes match",
+      "commands": [
+        "id; id -nG",
+        "curl -sS --unix-socket /run/arangodb3/arangodb.sock http://localhost/_api/version",
+        "python3 -I -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"/run/arangodb3/arangodb.sock\")'",
+        "for each proxy socket: curl -s -o /dev/null -w '%{http_code}' --unix-socket SOCK http://localhost/_api/version",
+        "grep -E '^(Groups|Uid|Gid):' /proc/<pid>/status for the daemon (twice) and for the running codebase ingest",
+        "systemctl list-units --all 'hades*'; systemctl --user list-units --all 'hades*'; getent passwd hades hades-extractor hades-trainer"
+      ],
+      "output": "groups=...,985(arango-rw),986(arango-ro)  (no 987 arango-proxy, no 988 arangodb)\ncurl: (7) Failed to connect to localhost:80 over unix:///run/arangodb3/arangodb.sock after 0 ms: Could not connect to server\nPermissionError: [Errno 13] Permission denied\nreadonly.sock -> 401, readwrite.sock -> 401 (no credentials sent: the sockets open, ArangoDB asks for auth)\ndaemon 1 (_system): Groups: 4 10 190 985 986 1000\ndaemon 2 (s12b_check_20261215) pid 417307: Groups: 4 10 190 985 986 1000\ncodebase ingest pid 415979: Groups: 4 10 190 985 986 1000\n0 hades units (system and user); no hades, extractor or trainer OS users",
+      "expected": "arango-ro and arango-rw present, arangodb and arango-proxy absent, EACCES on the server socket",
+      "result": "pass",
+      "notes": "The server socket's directory /run/arangodb3 is 0750 arangodb:arangodb, so EACCES comes at path traversal. The extractor and trainer are not deployed on VM 180 (s13), so their part of this step has nothing to check. HADES ran from the CLI and as a foreground daemon under the operator account (dispatch: user-unit path), not as a system unit; the system-unit drop-in proxy-only.conf was not installed because there is no hades-daemon.service on VM 180."
+    },
+    {
+      "id": "4.3-3",
+      "description": "hades status reports both routes healthy, fallback false and the two proxy sockets, from the CLI and over the daemon socket",
+      "commands": [
+        "h --db _system status -f json",
+        "HADES_DATABASE=_system setsid h daemon --socket /run/user/1000/s12b-hades.sock  (daemon 1)",
+        "dc.py /run/user/1000/s12b-hades.sock status",
+        "dc.py /run/user/1000/s12b-hades.sock db.health"
+      ],
+      "output": "INFO ArangoDB client pinned to proxy socket route=reader socket=/run/arango-roproxy/readonly.sock fallback=false db=_system\nINFO ArangoDB client pinned to proxy socket route=writer socket=/run/arango-rwproxy/readwrite.sock fallback=false db=_system\nCLI: \"arangodb\":{\"reader_ok\":true,\"route\":{\"fallback\":false,\"reader\":{\"healthy\":true,\"socket\":\"/run/arango-roproxy/readonly.sock\"},\"writer\":{\"healthy\":true,\"socket\":\"/run/arango-rwproxy/readwrite.sock\"}},\"shared_connection\":false,\"status\":\"healthy\",\"version\":\"3.12.14\",\"writer_ok\":true}\ndaemon status: same arangodb object, success true\ndaemon db.health: {\"arangodb\":{...same route...,\"status\":\"healthy\"},\"database\":\"_system\"}, success true, error_code null",
+      "expected": "route.fallback false, both sockets the proxy paths and healthy, on both front doors",
+      "result": "pass",
+      "notes": "Run on _system before the scratch database existed (spec order: step 3 before step 4). Repeated at the end on s12b_check_20261215 (see C1-hades-status)."
+    },
+    {
+      "id": "4.3-4",
+      "description": "hades db create-database s12b_check_20261215 succeeds (POST /_api/database on _system through rwproxy)",
+      "commands": [
+        "h db create-database s12b_check_20261215 -f json"
+      ],
+      "output": "{\"command\":\"db.create-database\",\"data\":{\"created\":true,\"name\":\"s12b_check_20261215\",\"response\":{\"code\":201,\"error\":false,\"result\":true}},\"success\":true}",
+      "expected": "created",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "4.3-5",
+      "description": "Apply config/schemas/codebase.yaml (graph creation and import); hades db graph create and drop on a scratch graph",
+      "commands": [
+        "export HADES_DATABASE=s12b_check_20261215",
+        "h schema apply ~/s12b/codebase.yaml -f json   (file copied from the HADES worktree at 2fef594)",
+        "h db graph create s12b_scratch_graph --edge-definitions '[{\"collection\":\"codebase_calls_edges\",\"from\":[\"codebase_symbols\"],\"to\":[\"codebase_symbols\"]}]' -f json",
+        "h db graph drop s12b_scratch_graph --force -f json",
+        "h db graph list -f json"
+      ],
+      "output": "schema.apply: {\"applied\":true,\"result\":{\"collections_created\":12,\"collections_skipped_existing\":0,\"documents_upserted\":0,\"edge_definitions_registered\":4,\"named_graphs_created\":1,\"named_graphs_skipped_existing\":0}}\ndb.graph.create: {\"created\":true,\"graph\":\"s12b_scratch_graph\",...}, success true\ndb.graph.drop: {\"collections_dropped\":false,\"dropped\":true,\"graph\":\"s12b_scratch_graph\"}, success true\ngraph list after: [\"codebase_graph\"]",
+      "expected": "schema applied with the named graph; scratch graph created and dropped",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "4.3-6",
+      "description": "hades codebase ingest of a small tree succeeds: stream transactions and request bodies over 128 KiB through rwproxy",
+      "commands": [
+        "tree: 19 Python files from services/embedding plus crates/hades-core/src/dispatch.rs (349,014 bytes) and db/transport.rs, copied to ~/s12b/tree (21 files, 620K)",
+        "HADES_EMBEDDER_SOCKET=~/s12b/no-embedder.sock CONNTRACE_OUT=~/s12b/s06-trace.txt h codebase ingest ~/s12b/tree --allow-analysis-downgrade -f json",
+        "sudo journalctl -u arango-rwproxy --since 17:12:40 --until 17:13:30 -o cat | (count requests by method and route)",
+        "CONNTRACE_OUT=... h codebase ingest ~/s12b/tree --force --allow-analysis-downgrade -f json   (re-run with request lines traced)",
+        "X=100000 x; Y=100000 y; CONNTRACE_OUT=... h db aql \"RETURN {q: LENGTH(\\\"$X\\\"), b: LENGTH(@b)}\" --bind \"{\\\"b\\\":\\\"$Y\\\"}\" -f json"
+      ],
+      "output": "ingest: exit 0, {\"total\":21,\"completed\":21,\"failed\":0,\"skipped\":0,\"python_call_edges\":232,\"embedding\":{\"service_connected\":false,...}}\nconnect(): AF_UNIX /run/arango-roproxy/readonly.sock ret=0; AF_UNIX /run/arango-rwproxy/readwrite.sock ret=0 (nothing else)\nrwproxy log: 23 POST /_api/transaction/begin, 23 PUT /_api/transaction/{id}, 116 POST /_api/cursor, 21 POST document/codebase_chunks, 21 POST document/codebase_files, 20 POST document/codebase_symbols, 20 POST document/codebase_defines_edges, 21 PATCH document/codebase_files/{key}, 63 GET document/codebase_files/{key}, 6 POST /_api/index, 1 POST /_api/gharial (all under /_db/s12b_check_20261215)\nrequests over 128 KiB to readwrite.sock: 458600 POST .../document/codebase_chunks?overwriteMode=replace; 202633 POST .../document/codebase_symbols?overwriteMode=replace; 158176 POST .../document/codebase_defines_edges?overwriteMode=replace; largest cursor POST from the ingest 112760 bytes\ndb aql: one request of 200422 bytes, POST /_db/s12b_check_20261215/_api/cursor, result {\"count\":1,\"results\":[{\"b\":100000,\"q\":100000}]}",
+      "expected": "ingest completes with stream transactions; bodies larger than 128 KiB arrive whole",
+      "result": "pass",
+      "notes": "Two deviations, both environment, not code: (1) VM 180 runs no embedder, and with the default TCP endpoint the ingest fails at the window lookup (\"Error: connection error: client error (Connect)\", exit 1); pointing HADES_EMBEDDER_SOCKET at an absent Unix socket makes HADES ingest without vectors, as its code intends. (2) rust-analyzer is absent, so the Rust preflight refuses without --allow-analysis-downgrade (fresh database, nothing to downgrade). This tree's ingest sent no cursor body over 128 KiB (largest 112,760 bytes); its >128 KiB bodies were document batch POSTs, which rwproxy forwards unread with Content-Length. The 200,422-byte cursor sent by hades db aql shows a cursor body over 128 KiB arriving whole (both 100,000-character strings counted by ArangoDB)."
+    },
+    {
+      "id": "4.3-7",
+      "description": "POST /_api/transaction with an action body through rwproxy: 403, X-Arango-Proxy: refused",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock POST /_api/transaction -H 'Content-Type: application/json' --data-binary '{\"collections\":{},\"action\":\"function () { return 1; }\"}'",
+        "same with /_db/s12b_check_20261215/_api/transaction"
+      ],
+      "output": "HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod POST not permitted on /_api/transaction\nHTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod POST not permitted on /_db/s12b_check_20261215/_api/transaction",
+      "expected": "403 refused",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "4.3-8",
+      "description": "DELETE /_db/_system/_api/database/s12b_check_20261215 through rwproxy: 403 refused",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock DELETE /_db/_system/_api/database/s12b_check_20261215_absent   (guard: a name that does not exist, first)",
+        "pc /run/arango-rwproxy/readwrite.sock DELETE /_db/_system/_api/database/s12b_check_20261215",
+        "pc /run/arango-rwproxy/readwrite.sock DELETE /_api/database/s12b_check_20261215"
+      ],
+      "output": "HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod DELETE not permitted on /_db/_system/_api/database/s12b_check_20261215_absent\nHTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod DELETE not permitted on /_db/_system/_api/database/s12b_check_20261215\nHTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod DELETE not permitted on /_api/database/s12b_check_20261215",
+      "expected": "403 refused; the scratch database still exists",
+      "result": "pass",
+      "notes": "hades db databases afterwards lists _system and s12b_check_20261215."
+    },
+    {
+      "id": "4.3-9",
+      "description": "POST /_db/_system/_api/database with a users field through rwproxy: 403 refused",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock POST /_db/_system/_api/database -H 'Content-Type: application/json' --data-binary '{\"name\":\"s12b_check_20261215_users\",\"users\":[{\"username\":\"s12b_check_nobody\",\"active\":false}]}'"
+      ],
+      "output": "HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\ndatabase creation body may contain only \"name\", found \"users\"",
+      "expected": "403 refused; no database created",
+      "result": "pass",
+      "notes": "Body chosen so that a pass-through would only have created an inactive scratch user and scratch database. hades db databases afterwards: [\"_system\",\"s12b_check_20261215\"]."
+    },
+    {
+      "id": "4.3-10",
+      "description": "POST /_db/_system/_api/document/<any> through rwproxy: 403 refused (open question 2 approved)",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock POST /_db/_system/_api/document/s12b_check_none -H 'Content-Type: application/json' --data-binary '{\"_key\":\"s12b\"}'"
+      ],
+      "output": "HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod POST not permitted on /_db/_system/_api/document/s12b_check_none",
+      "expected": "403 refused",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "4.3-11",
+      "description": "POST /_api/user, PUT /_api/user/hades/database/<any>, and GET /_api/user (open question 4 approved): 403 refused",
+      "commands": [
+        "pc RW POST /_api/user --data-binary '{\"user\":\"\"}'",
+        "pc RW PUT /_api/user/hades/database/s12b_check_nonexistent --data-binary '{\"grant\":\"ro\"}'",
+        "pc RW PUT /_db/_system/_api/user/hades/database/s12b_check_nonexistent --data-binary '{\"grant\":\"ro\"}'",
+        "pc RW GET /_api/user",
+        "pc RO GET /_api/user",
+        "pc RO GET /_db/_system/_api/user/hades"
+      ],
+      "output": "all six: HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\n/_api/user is not permitted through this proxy",
+      "expected": "403 refused on both proxies, GET included",
+      "result": "pass",
+      "notes": "Bodies chosen so that a pass-through would have been rejected by ArangoDB (empty user name, grant on a database that does not exist)."
+    },
+    {
+      "id": "4.3-12",
+      "description": "Stop arango-rwproxy. hades db insert fails with DATABASE_UNAVAILABLE naming the read-write socket; the only connect() is to that socket, no AF_INET and none to the server socket",
+      "commands": [
+        "sudo systemctl stop arango-rwproxy; systemctl is-active arango-rwproxy; ls -l /run/arango-rwproxy/readwrite.sock",
+        "CONNTRACE_OUT=~/s12b/s12-trace.txt h db insert s12b_docs --data '{\"_key\":\"s12\",\"v\":12}' -f json   (HADES_DATABASE=s12b_check_20261215; s12b_docs created beforehand with h db create s12b_docs, baseline insert of key pre succeeded)"
+      ],
+      "output": "inactive\nls: cannot access '/run/arango-rwproxy/readwrite.sock': No such file or directory\nexit=1\n{\"command\":\"hades\",\"error\":\"failed to insert into 's12b_docs': the read-write ArangoDB proxy socket /run/arango-rwproxy/readwrite.sock does not exist. Is arango-rwproxy running? Fallback is off, so no other endpoint was tried.\",\"error_code\":\"DATABASE_UNAVAILABLE\",\"success\":false}\nstderr: error_code: DATABASE_UNAVAILABLE\nError: failed to insert into 's12b_docs'\nCaused by: the read-write ArangoDB proxy socket ... does not exist. ...\nconnect(): CONNECT fd=12 family=AF_UNIX addr=/run/arango-rwproxy/readwrite.sock ret=-2 (ENOENT); EXIT code=1; no other connect",
+      "expected": "DATABASE_UNAVAILABLE naming /run/arango-rwproxy/readwrite.sock; one connect, to that path",
+      "result": "pass",
+      "notes": "connect() traced with conntrace.py instead of strace (see helpers.conntrace). The JSON envelope's command field reads \"hades\" (known deferred minor from B3)."
+    },
+    {
+      "id": "4.3-13",
+      "description": "With the daemon running the same write over the daemon socket returns DATABASE_UNAVAILABLE; after starting arango-rwproxy the next write succeeds without a daemon restart",
+      "commands": [
+        "HADES_DATABASE=s12b_check_20261215 HADES_EMBEDDER_SOCKET=~/s12b/no-embedder.sock setsid -f h daemon --socket /run/user/1000/s12b-hades.sock  (daemon 2, started while rwproxy was stopped)",
+        "dc.py D db.insert '{\"collection\":\"s12b_docs\",\"data\":{\"_key\":\"s13a\",\"v\":13}}'",
+        "sudo systemctl start arango-rwproxy; dc.py D db.insert ... s13b",
+        "sudo systemctl stop arango-rwproxy; dc.py D db.insert ... s13c",
+        "sudo systemctl start arango-rwproxy; dc.py D db.insert ... s13d"
+      ],
+      "output": "daemon log: WARN health check failed role=\"writer\" error=the read-write ArangoDB proxy socket /run/arango-rwproxy/readwrite.sock does not exist. Is arango-rwproxy running? Fallback is off, so no other endpoint was tried.\nWARN ArangoDB proxy route is not answering at startup; requests on it will fail until it returns role=\"writer\" socket=\"/run/arango-rwproxy/readwrite.sock\"\nINFO daemon listening\ns13a: {\"success\":false,\"error_code\":\"DATABASE_UNAVAILABLE\",\"error\":\"failed to insert into 's12b_docs': the read-write ArangoDB proxy socket /run/arango-rwproxy/readwrite.sock does not exist. ...\"}\nrwproxy started; s13b: {\"success\":true,\"error_code\":null,\"data\":{\"_id\":\"s12b_docs/s13b\",...}} (daemon pid 417307 unchanged)\nrwproxy stopped; s13c: success false, DATABASE_UNAVAILABLE, same message\nrwproxy started; s13d: success true\ndaemon pid still 417307; final count of s12b_docs = 3 (pre, s13b, s13d)",
+      "expected": "DATABASE_UNAVAILABLE while down; success after start with the same daemon process",
+      "result": "pass",
+      "notes": "Covers both orders: daemon started while the proxy was down (Review Focus 2) and proxy stopped under a running daemon."
+    },
+    {
+      "id": "4.3-14",
+      "description": "Repeat 12 and 13 for arango-roproxy with a read",
+      "commands": [
+        "sudo systemctl stop arango-roproxy",
+        "CONNTRACE_OUT=~/s12b/s14-trace.txt h db get s12b_docs pre -f json   (first attempt, see notes)",
+        "CONNTRACE_OUT=~/s12b/s14b-trace.txt h db graph list -f json   (reader route: GET /_api/gharial)",
+        "dc.py D db.graph.list",
+        "sudo systemctl start arango-roproxy; dc.py D db.graph.list; h db graph list -f json"
+      ],
+      "output": "db get with roproxy down: exit 0, success true; connect(): AF_UNIX /run/arango-rwproxy/readwrite.sock only (db get is an AQL projection, so it runs on the writer)\ndb graph list (CLI): exit 1, {\"error\":\"list graphs via Gharial API: the read-only ArangoDB proxy socket /run/arango-roproxy/readonly.sock does not exist. Is arango-roproxy running? Fallback is off, so no other endpoint was tried.\",\"error_code\":\"DATABASE_UNAVAILABLE\",\"success\":false}; stderr first line error_code: DATABASE_UNAVAILABLE\nconnect(): CONNECT fd=10 family=AF_UNIX addr=/run/arango-roproxy/readonly.sock ret=-2; EXIT code=1; no other connect\ndaemon db.graph.list (roproxy down): success false, DATABASE_UNAVAILABLE, same read-only message\nroproxy started; daemon db.graph.list: success true, graphs [\"codebase_graph\"], daemon pid 417307 unchanged; CLI: success true",
+      "expected": "DATABASE_UNAVAILABLE naming the read-only socket; one connect to it; recovery without a daemon restart",
+      "result": "pass",
+      "notes": "Spec 4.3 step 14 names `hades db get` as the example read, but db get runs AQL and so takes the writer route whenever the sockets differ (spec gap 6); it succeeded with roproxy down. db graph list / db.graph.list (GET /_api/gharial on pool.reader()) is a read on the reader route and was used instead. Spec wording, not a code bug."
+    },
+    {
+      "id": "4.3-15",
+      "description": "ArangoDB unreachable with both proxies up: a request returns DATABASE_UNAVAILABLE with \"cannot reach ArangoDB\" (SUBSTITUTE: arangodb3 was not stopped)",
+      "commands": [
+        "mkdir /tmp/s12b-up (absent upstream /tmp/s12b-up/missing-arangod.sock)",
+        "LISTEN_SOCKET=/tmp/s12b-up/ro.sock UPSTREAM_SOCKET=/tmp/s12b-up/missing-arangod.sock timeout 60 /usr/local/bin/roproxy &",
+        "LISTEN_SOCKET=/tmp/s12b-up/rw.sock UPSTREAM_SOCKET=/tmp/s12b-up/missing-arangod.sock timeout 60 /usr/local/bin/rwproxy &",
+        "S12B_ENV=~/s12b/proxy-up-missing.env CONNTRACE_OUT=... h db insert s12b_docs --data '{\"_key\":\"s15\",\"v\":15}' -f json",
+        "S12B_ENV=... CONNTRACE_OUT=... h db graph list -f json",
+        "S12B_ENV=... h status -f json"
+      ],
+      "output": "write: {\"success\":false,\"error_code\":\"DATABASE_UNAVAILABLE\",\"error\":\"failed to insert into 's12b_docs': the read-write proxy at /tmp/s12b-up/rw.sock cannot reach ArangoDB: upstream error: Post \\\"http://arangodb/_db/s12b_check_20261215/_api/document/s12b_docs\\\": dial unix /tmp/s12b-up/missing-arangod.sock: connect: no such file or directory\"}; connect(): AF_UNIX /tmp/s12b-up/rw.sock ret=0 only\nread: {\"success\":false,\"error_code\":\"DATABASE_UNAVAILABLE\",\"error\":\"list graphs via Gharial API: the read-only proxy at /tmp/s12b-up/ro.sock cannot reach ArangoDB: upstream error: Get \\\"http://arangodb/_db/s12b_check_20261215/_api/gharial\\\": dial unix /tmp/s12b-up/missing-arangod.sock: connect: no such file or directory\"}; connect(): AF_UNIX /tmp/s12b-up/ro.sock ret=0 only\nstatus: {\"reader_ok\":false,\"route\":{\"fallback\":false,\"reader\":{\"healthy\":false,\"socket\":\"/tmp/s12b-up/ro.sock\"},\"writer\":{\"healthy\":false,\"socket\":\"/tmp/s12b-up/rw.sock\"}},\"status\":\"degraded\",\"writer_ok\":false}",
+      "expected": "DATABASE_UNAVAILABLE with \"cannot reach ArangoDB\" on both routes",
+      "result": "pass",
+      "notes": "The dispatch forbade restarting arangodb3, so ArangoDB was not stopped. The same proxy binaries were run in the foreground, as the operator account, with an upstream socket that does not exist, which is the state a stopped ArangoDB leaves (the s12 drop-in removes the server socket at start, and arangod removes it on stop). What this does not show: the systemd units staying up across an arangodb3 stop (Wants= vs Requires=); systemctl show confirms Wants=arangodb3.service and no Requires on it. The owner can run the literal step in a maintenance window: sudo systemctl stop arangodb3; h db insert ...; sudo systemctl start arangodb3."
+    },
+    {
+      "id": "C1-js-transactions-option",
+      "description": "Plan C1 step 2: the installed 3.12 build accepts --javascript.transactions and s12's configuration sets it false",
+      "commands": [
+        "arangod --configuration none --dump-options | jq '.[\"javascript.transactions\"]'",
+        "grep -n -E 'transactions|^\\[' /etc/arangodb3/arangod.conf (read only, not edited)"
+      ],
+      "output": "dump-options: {\"key\":\"javascript.transactions\",\"default\":true,\"type\":\"boolean\"}\narangod.conf: line 18 [javascript] ... line 23 transactions = false (comment: HADES uses stream transactions only)",
+      "expected": "option exists; config sets it false",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "C1-js-transactions-refused",
+      "description": "JavaScript transactions refused: by rwproxy, and by ArangoDB itself on the server socket",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock POST /_api/transaction --data-binary '{\"action\":\"function(){}\"}'",
+        "DIRECT SERVER SOCKET, as root: sudo bash -c 'P=$(cat /etc/arangodb3/root.password); printf \"user = \\\"root:%s\\\"\\n\" \"$P\" | curl -s -i -K - --unix-socket /run/arangodb3/arangodb.sock -X POST -H \"Content-Type: application/json\" --data-binary \"{\\\"collections\\\":{},\\\"action\\\":\\\"function () { return 1; }\\\"}\" http://localhost/_db/s12b_check_20261215/_api/transaction'"
+      ],
+      "output": "rwproxy: HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod POST not permitted on /_api/transaction\nserver (direct, root): HTTP/1.1 403 Forbidden\n{\"code\":403,\"error\":true,\"errorMessage\":\"JavaScript transactions are disabled\",\"errorNum\":11}",
+      "expected": "proxy refusal with the marker; ArangoDB's own refusal without it",
+      "result": "pass",
+      "notes": "The direct call is labelled: it is the server's own answer, run as root, not HADES traffic."
+    },
+    {
+      "id": "C1-method-override",
+      "description": "--http.allow-method-override is false on the server; both proxies refuse method-override headers (ruling S16)",
+      "commands": [
+        "arangod --configuration none --dump-options | jq -r 'keys[]' | grep -i -E '^http\\.|override'",
+        "grep allow-method-override /etc/arangodb3/arangod.conf",
+        "DIRECT SERVER SOCKET, as root: curl ... -X GET -H 'X-HTTP-Method-Override: POST' --data-binary '{\"query\":\"RETURN 1\"}' http://localhost/_db/_system/_api/cursor",
+        "for SOCK in rw ro; for H in X-HTTP-Method-Override X-HTTP-Method X-Method-Override: pc SOCK GET /_db/s12b_check_20261215/_api/version -H \"$H: DELETE\"",
+        "control: pc RW GET /_db/s12b_check_20261215/_api/version"
+      ],
+      "output": "http.* options in 3.12.14: compress-response-threshold, decompressed-request-body-global-memory-limit, handle-content-encoding-for-unauthenticated-requests, keep-alive-timeout, max-decompressed-request-body-size, permanently-redirect-root, redirect-root-to, return-queue-time-header, trusted-origin (no allow-method-override)\narangod.conf: not set\nserver (direct, root): HTTP/1.1 405 Method Not Allowed {\"code\":405,\"error\":true,\"errorMessage\":\"method not supported\",\"errorNum\":405}\nall six proxy calls: HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod override header X-Http-Method-Override|X-Http-Method|X-Method-Override not permitted through this proxy\ncontrol: HTTP/1.1 200 OK {\"server\":\"arango\",...,\"version\":\"3.12.14\",...}",
+      "expected": "override not honoured by the server; refused by both proxies",
+      "result": "pass",
+      "notes": "3.12.14 no longer lists --http.allow-method-override, so it cannot be set; the live 405 shows the server ignores X-HTTP-Method-Override (the GET was not turned into a cursor POST)."
+    },
+    {
+      "id": "C1-wal-tail",
+      "description": "GET /_db/_system/_api/wal/tail?global=true refused through both proxies (ruling S15)",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock GET '/_db/_system/_api/wal/tail?global=true'",
+        "pc /run/arango-roproxy/readonly.sock GET '/_db/_system/_api/wal/tail?global=true'"
+      ],
+      "output": "both: HTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\n/_api/wal is not permitted through this proxy",
+      "expected": "403 refused on both",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "C1-_SYSTEM",
+      "description": "/_db/_SYSTEM/_api/version through the proxies is 404 (database names are case sensitive)",
+      "commands": [
+        "pc /run/arango-rwproxy/readwrite.sock GET /_db/_SYSTEM/_api/version",
+        "pc /run/arango-roproxy/readonly.sock GET /_db/_SYSTEM/_api/version"
+      ],
+      "output": "both: HTTP/1.1 404 Not Found\n{\"error\":true,\"errorNum\":1228,\"errorMessage\":\"database not found\",\"code\":404}",
+      "expected": "404 from ArangoDB (no marker)",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "C1-socket-group-nonmember",
+      "description": "A LISTEN_SOCKET_GROUP the proxy user is not in stops the proxy at startup, naming the group (one-off foreground process, scratch socket under /tmp)",
+      "commands": [
+        "sudo install -d -o arango-proxy -g arango-proxy -m 0755 /tmp/s12b-grp",
+        "sudo -u arango-proxy env LISTEN_SOCKET=/tmp/s12b-grp/rw.sock LISTEN_SOCKET_GROUP=arango-rw LISTEN_SOCKET_MODE=0660 UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock timeout 10 /usr/local/bin/rwproxy; echo exit=$?",
+        "ls -la /tmp/s12b-grp; sudo rm -rf /tmp/s12b-grp"
+      ],
+      "output": "id arango-proxy: groups=987(arango-proxy),988(arangodb)\nfailed to change group of /tmp/s12b-grp/rw.sock to \"arango-rw\" (the proxy user must be a member): chown /tmp/s12b-grp/rw.sock: operation not permitted\nexit=1\ndirectory empty afterwards (no socket left behind)",
+      "expected": "non-zero exit, message names arango-rw",
+      "result": "pass",
+      "notes": "Run without the unit, so arango-proxy has only its /etc/group memberships; the real units get arango-ro/arango-rw from SupplementaryGroups."
+    },
+    {
+      "id": "C1-systemctl-show",
+      "description": "systemctl show for both units: User, Group, SupplementaryGroups, RuntimeDirectory, ReadWritePaths",
+      "commands": [
+        "systemctl show arango-roproxy|arango-rwproxy -p User -p Group -p SupplementaryGroups -p RuntimeDirectory -p RuntimeDirectoryMode -p ReadWritePaths -p UMask -p Wants -p Requires -p After -p RestrictAddressFamilies -p Environment"
+      ],
+      "output": "arango-roproxy: User=arango-proxy Group=arango-proxy SupplementaryGroups=arangodb arango-ro RuntimeDirectory=arango-roproxy RuntimeDirectoryMode=0755 ReadWritePaths=/run/arangodb3 UMask=0077 RestrictAddressFamilies=AF_UNIX Wants=... arangodb3.service; Requires=-.mount sysinit.target system.slice (no arangodb3); After=... arangodb3.service ...; Environment=LISTEN_SOCKET=/run/arango-roproxy/readonly.sock LISTEN_SOCKET_MODE=0660 LISTEN_SOCKET_GROUP=arango-ro UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock PROXY_CLIENT_TIMEOUT_SECONDS=120 PROXY_DIAL_TIMEOUT_SECONDS=10\narango-rwproxy: same with SupplementaryGroups=arangodb arango-rw, RuntimeDirectory=arango-rwproxy, LISTEN_SOCKET=/run/arango-rwproxy/readwrite.sock, LISTEN_SOCKET_GROUP=arango-rw",
+      "expected": "values of runbook step 3 / spec 3.3",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "C1-marker-headers",
+      "description": "curl through the sockets shows both markers: refused (403) and upstream-unavailable (502)",
+      "commands": [
+        "one-off: LISTEN_SOCKET=/tmp/s12b-up/rw.sock UPSTREAM_SOCKET=/tmp/s12b-up/missing-arangod.sock timeout 20 /usr/local/bin/rwproxy &; pc /tmp/s12b-up/rw.sock GET /_db/s12b_check_20261215/_api/version",
+        "pc /run/arango-rwproxy/readwrite.sock POST /_api/transaction --data-binary '{\"action\":\"function(){}\"}'"
+      ],
+      "output": "HTTP/1.1 502 Bad Gateway\nX-Arango-Proxy: upstream-unavailable\nupstream error: Get \"http://arangodb/_db/s12b_check_20261215/_api/version\": dial unix /tmp/s12b-up/missing-arangod.sock: connect: no such file or directory\nHTTP/1.1 403 Forbidden\nX-Arango-Proxy: refused\nmethod POST not permitted on /_api/transaction",
+      "expected": "502 upstream-unavailable; 403 refused",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "C1-hades-status",
+      "description": "hades status shows route.fallback=false and the proxy sockets (end of run, scratch database, CLI and daemon)",
+      "commands": [
+        "HADES_DATABASE=s12b_check_20261215 h status -f json | jq .data.arangodb.route",
+        "dc.py D status | jq .data.arangodb.route"
+      ],
+      "output": "both: {\"fallback\":false,\"reader\":{\"healthy\":true,\"socket\":\"/run/arango-roproxy/readonly.sock\"},\"writer\":{\"healthy\":true,\"socket\":\"/run/arango-rwproxy/readwrite.sock\"}}",
+      "expected": "fallback false, proxy sockets, healthy",
+      "result": "pass",
+      "notes": ""
+    },
+    {
+      "id": "X-proxy-refused-cli",
+      "description": "Extra: a write the proxy refuses surfaces as PROXY_REFUSED from the HADES CLI",
+      "commands": [
+        "h --db _system db insert s12b_check_none --data '{\"_key\":\"x\"}' -f json"
+      ],
+      "output": "{\"success\":false,\"error_code\":\"PROXY_REFUSED\",\"error\":\"failed to insert into 's12b_check_none': the read-write proxy refused POST /_db/_system/_api/document/s12b_check_none: method POST not permitted on /_db/_system/_api/document/s12b_check_none\"}",
+      "expected": "PROXY_REFUSED with the proxy text",
+      "result": "pass",
+      "notes": ""
+    }
+  ],
+  "vm_changes": [
+    "groups arango-ro (gid 986) and arango-rw (gid 985) created; operator account added to both",
+    "/usr/local/bin/roproxy, /usr/local/bin/rwproxy, /usr/local/bin/hades installed root:root 0755",
+    "/etc/systemd/system/arango-roproxy.service and arango-rwproxy.service installed, enabled and running",
+    "~/.config/hades/hades.yaml created (proxy sockets, fallback false, username hades)",
+    "~/s12b/: helper scripts, env files (no secrets), traces, logs, the ingest tree",
+    "database s12b_check_20261215 (12 codebase collections, codebase_graph, s12b_docs with 3 documents)"
+  ]
+}

@@ -117,7 +117,15 @@ collection with the wrong adapter.
 Discovery order: configured `readonly`/`readwrite` socket → the direct socket at
 `/run/arangodb3/arangodb.sock` → `http://{host}:{port}`. Both configured
 sockets normally point at the same file; read/write separation is an ArangoDB
-ACL matter, not a HADES one. `ArangoPool` layers health and pooling on top;
+ACL matter, not a HADES one. **With `database.sockets.fallback: false`** (env
+`ARANGO_SOCKET_FALLBACK`) there is no discovery: the reader uses exactly
+`readonly` and the writer exactly `readwrite` (the two proxy sockets), with no
+borrowing, no direct socket and no TCP, and an unset, relative or duplicated
+socket is a startup `ArangoError::Config`. Failures there surface as
+`DATABASE_UNAVAILABLE` (retry later) and `PROXY_REFUSED` (never retry), and
+`status` / `db.health` report a `route` object. With fallback on, nothing
+changes. Runbook: `deploy/systemd/README.md`, "Proxy-only ArangoDB".
+`ArangoPool` layers health and pooling on top;
 `db::query`, `db::crud`, `db::vector`, `db::index`, `db::cache` are the call
 surfaces. `db::keys` canonicalizes raw identifiers into ArangoDB keys (strips a
 trailing `v\d+`, maps `.` and `/` to `_`) — go through it rather than
@@ -237,7 +245,14 @@ unbuilt work.
    ArangoDB user and has *no* compiled-in writable-database allowlist — the
    ArangoDB ACL grants on that user are the authoritative gate (production
    research databases are granted `ro`). The allowlists that do exist in code
-   are unrelated: MCP read scoping and the unparsed-extension list.
+   are unrelated: MCP read scoping and the unparsed-extension list. In
+   ArangoDB 3.12, `rw` on `_system` is admin over every database that has no
+   explicit grant: a wildcard `*`=`none` grant does not stop it, and an explicit
+   per-database `none` blocks reads but the user can still drop that database
+   through `_system`. So every database HADES did not create gets an explicit
+   `hades` grant (`ro` or `none`) when it is created, and under proxy-only
+   deployment the proxy's refusal of database drop and of user/grant changes is
+   what stops `hades` dropping a database.
 2. **No database is a default, including for HADES's own state.**
    `bident_burn` held the `persephone_tasks` kanban and was dropped on
    2026-09-14 with the other superseded databases. The `task` commands run

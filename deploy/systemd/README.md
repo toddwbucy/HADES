@@ -217,6 +217,189 @@ CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0    # relative to the above
 ```
 
+## Proxy-only ArangoDB
+
+By default HADES reaches ArangoDB directly. This section pins it to two proxy
+sockets instead, so a compromised or mistaken `hades` can do only what the
+proxies allow. The design and its reasons are in
+`docs/specs/proxy-only-arango.md`. The proxies live in a separate repository
+and are built and installed from its tagged release. These are manual steps,
+run as root; nothing here is automated.
+
+**Why the grants matter.** In ArangoDB 3.12, `rw` on `_system` is admin over
+every database that has no explicit grant for the user. A wildcard `*` grant of
+`none` does not stop it, and an explicit per-database `none` blocks reads but
+the user can still drop that database through `_system`. So give every database
+HADES did not create an explicit `hades` grant (`ro` or `none`) when that
+database is created. What stops `hades` dropping a database is the proxy
+refusing database drop and every user or grant change, not the grant itself.
+
+1. **Groups.** Create `arango-ro` and `arango-rw`. The proxy user
+   (`arango-proxy`) joins `arangodb`, to open the server socket, and nothing
+   else. No HADES process and no human account joins `arangodb` or
+   `arango-proxy`: either would let it skip the proxy. Work the proxy refuses
+   (dropping a database, user and grant changes, the web UI) is the operator's,
+   run as root against the direct server socket.
+
+   | Group | Members | Allows |
+   |---|---|---|
+   | `arangodb` | the ArangoDB service user and `arango-proxy` | open the server socket |
+   | `arango-proxy` | the proxy user only | nothing beyond being the proxies' own group |
+   | `arango-ro` | the HADES daemon (system unit: granted by the drop-in's `SupplementaryGroups=`, the account is not a member; user unit: the account), any read-only client | connect to the read-only proxy socket |
+   | `arango-rw` | the HADES daemon (same rule as `arango-ro`) | connect to the read-write proxy socket |
+
+2. **Socket modes.** The server socket is `0660` and group `arangodb`; each
+   proxy socket is owned by `arango-proxy`, mode `0660`, with group `arango-ro`
+   or `arango-rw`. The proxy runtime directories are `0755`, so the socket's own
+   mode and group are the gate.
+
+   | Socket | Group | Mode |
+   |---|---|---|
+   | `/run/arangodb3/arangodb.sock` | `arangodb` | `0660` |
+   | `/run/arango-roproxy/readonly.sock` | `arango-ro` | `0660` |
+   | `/run/arango-rwproxy/readwrite.sock` | `arango-rw` | `0660` |
+
+3. **Proxy units.** Two system units, `arango-roproxy.service` and
+   `arango-rwproxy.service`, adapted from the proxy repository's examples.
+   These are the settings HADES depends on (spec 3.3):
+
+   | | `arango-roproxy.service` | `arango-rwproxy.service` |
+   |---|---|---|
+   | `User=` / `Group=` | `arango-proxy` / `arango-proxy` | `arango-proxy` / `arango-proxy` |
+   | `SupplementaryGroups=` | `arangodb arango-ro` | `arangodb arango-rw` |
+   | `RuntimeDirectory=` | `arango-roproxy`, `RuntimeDirectoryMode=0755` | `arango-rwproxy`, `RuntimeDirectoryMode=0755` |
+   | `LISTEN_SOCKET` | `/run/arango-roproxy/readonly.sock` | `/run/arango-rwproxy/readwrite.sock` |
+   | `LISTEN_SOCKET_GROUP` | `arango-ro` | `arango-rw` |
+   | `LISTEN_SOCKET_MODE` | `0660` | `0660` |
+   | `UPSTREAM_SOCKET` | `/run/arangodb3/arangodb.sock` | `/run/arangodb3/arangodb.sock` |
+
+   Both also set `UMask=0077`, `ReadWritePaths=/run/arangodb3`, `After=` and
+   `Wants=` on the ArangoDB unit, and keep the examples' hardening
+   (`RestrictAddressFamilies=AF_UNIX` and the rest). Use `Wants=`, not
+   `Requires=`: with `Requires=` a stopped ArangoDB also stops the proxies and
+   HADES then reports a missing socket, which names the wrong component. With
+   `Wants=` the proxies answer `502` and HADES says ArangoDB is unreachable.
+
+4. **HADES groups.** System units: leave the shipped
+   `services/systemd/hades-daemon.service` as it is (it keeps
+   `SupplementaryGroups=weaver-admin arangodb` for the default install) and
+   install the drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`,
+   which resets the line to `weaver-admin arango-ro arango-rw`. A drop-in
+   survives an upgrade that reinstalls the unit, and the shipped unit cannot
+   name the proxy groups because a host without them would fail to start the
+   daemon (`216/GROUP`). Install it after step 1 has created the groups:
+
+   ```sh
+   install -d -m 755 /etc/systemd/system/hades-daemon.service.d
+   install -m 644 services/systemd/hades-daemon.service.d/proxy-only.conf \
+       /etc/systemd/system/hades-daemon.service.d/
+   ```
+
+   The drop-in takes `arangodb` out of the unit, not out of the `hades` user,
+   and systemd also gives a service its user's own groups. The shipped
+   `services/systemd/hades-sysusers.conf` adds `m hades arangodb` for the
+   default install, so for proxy-only delete that line from
+   `/etc/sysusers.d/hades.conf`, then take the user out of the group and
+   restart:
+
+   ```sh
+   gpasswd -d hades arangodb
+   systemctl daemon-reload
+   systemctl restart hades-daemon
+   ```
+
+   The extractor and trainer units carry no ArangoDB group in any install,
+   because neither has an ArangoDB client. On a host that ran the older units,
+   which listed `arangodb`, a running process keeps the groups it started with
+   and the daemon restart does not reach it, so it could still open the server
+   socket and bypass the proxies. The extractor reads untrusted documents, so
+   install the current unit files and restart both if they are running:
+
+   ```sh
+   install -m 644 services/systemd/hades-extractor.service \
+       services/systemd/hades-trainer.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl try-restart hades-extractor hades-trainer
+   ```
+
+   User unit: add the account with
+   `usermod -aG arango-ro,arango-rw <user>` and take it out of `arangodb`
+   (`gpasswd -d <user> arangodb`). The user manager keeps the groups it started
+   with, so run `systemctl restart user@<uid>` (or reboot).
+   `systemctl --user daemon-reload` is not enough. Ingest jobs are spawned by
+   the daemon and inherit its groups. The operator's own account joins
+   `arango-ro` and `arango-rw` so interactive `hades` commands take the same
+   route, and stays out of `arangodb`.
+
+5. **HADES configuration.** In the daemon's environment file (see
+   `daemon.env.example`), and the same three values under `database.sockets` in
+   the operator's `hades.yaml`:
+
+   ```sh
+   ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock
+   ARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock
+   ARANGO_SOCKET_FALLBACK=false
+   ```
+
+   With fallback off HADES uses exactly those two sockets: no borrowing, no
+   direct socket, no TCP, and no existence check when the client is built, so a
+   proxy that returns is used at the next request. An unset, relative or
+   duplicated socket stops the daemon and every CLI command at startup. The
+   daemon health-checks each route at startup and logs a `warn` for one that
+   does not answer, but still starts.
+
+**Proxy facts the HADES side relies on** (the proxy repository is
+authoritative):
+
+- A refusal is a `403` with header `X-Arango-Proxy: refused`; an unreachable
+  ArangoDB is a `502` with `X-Arango-Proxy: upstream-unavailable`. HADES maps
+  them to `PROXY_REFUSED` and `DATABASE_UNAVAILABLE`. A `403` without the header
+  is ArangoDB's own and stays an ordinary API error.
+- On `_system` the only write is database creation.
+- Graph and stream-transaction writes need a `/_db/{db}` prefix. HADES always
+  sends one.
+- Every method on `/_api/user` and `/_admin` is refused on both proxies.
+  Operators use the server socket for the web UI and for user and grant changes.
+
+**Order.** ArangoDB is up with nothing on TCP, and `server.authentication` and
+`server.authentication-unix-sockets` are on so grants apply on the socket.
+Create the groups. Install and start both proxies, then check the socket modes
+and groups against step 2. Install the HADES build, set the configuration, and
+restart the daemon.
+
+**Check.** `hades status` (or `db.health`) reports
+`arangodb.route`: `fallback` is `false` and each `socket` is the proxy path. A
+copied template that still names the server socket shows there. Errors name the
+cause: `DATABASE_UNAVAILABLE` means the socket is missing, refusing, or the
+proxy cannot reach ArangoDB (retry later); `PROXY_REFUSED` means the proxy will
+never allow that request (do not retry). For a system-unit install, also:
+
+- `id hades` does not list `arangodb`. It need not list `arango-ro` or
+  `arango-rw`: the drop-in grants those to the daemon process, not the account.
+- The daemon's own groups include both proxy groups. `Groups:` holds numeric
+  GIDs, so resolve them:
+
+  ```sh
+  pid=$(systemctl show -p MainPID --value hades-daemon)
+  grep '^Groups:' /proc/$pid/status
+  getent group arango-ro arango-rw
+  ```
+
+- No running extractor or trainer process holds the `arangodb` GID. For each
+  of `hades-extractor` and `hades-trainer` that is running, repeat the `pid=` and
+  `grep` lines with that unit name and compare the `Groups:` line with
+  `getent group arangodb`.
+- `systemctl show -p SupplementaryGroups hades-daemon` prints
+  `SupplementaryGroups=weaver-admin arango-ro arango-rw`, with no `arangodb`.
+
+**Known limit: per-file ingest failures carry no code.** An ingest that fails
+as a whole (the run cannot start, or a step that stops it fails) prints
+`error_code: <CODE>`, and `ingest.status` reports it. An ingest whose files
+fail one by one finishes, reports the failures in its envelope, and exits
+non-zero without an `error_code` line. So a proxy that dies partway through a
+run leaves the job record failed but without `DATABASE_UNAVAILABLE`. Read
+the per-file errors in the run's output for the cause.
+
 ## Not covered here
 
 Building ArangoDB. If your distribution packages a recent enough version, use

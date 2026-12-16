@@ -19,6 +19,54 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `status` and `db.health` report `arangodb.route`: `fallback` and each route's
+  socket and health, so an operator can see HADES is pinned to the proxy
+  sockets. A pinned daemon health-checks each route at startup and warns,
+  without refusing to start, when one does not answer. Runbook "Proxy-only ArangoDB" in
+  `deploy/systemd/README.md`; commented proxy-only blocks in
+  `config/hades.yaml` and `deploy/systemd/daemon.env.example`. The shipped
+  system daemon unit is unchanged (`weaver-admin arangodb`), because a unit
+  naming groups a host lacks fails to start; a proxy-only install adds the new
+  drop-in `services/systemd/hades-daemon.service.d/proxy-only.conf`
+  (`weaver-admin arango-ro arango-rw`), deletes `m hades arangodb` from its
+  sysusers file and runs `gpasswd -d hades arangodb`, as the sysusers comment
+  and the runbook say. The extractor and trainer units drop `arangodb` (no
+  ArangoDB client). The startup check runs only when pinned; CLAUDE.md and
+  `docs/installation.md` document the setting and the `_system` grant ruling.
+  `docs/daemon-protocol.md` documents the job record's `error_code`, and that
+  an ingest failing per file exits without one. CI runs the service-free
+  `hades-cli` test `proxy_error_codes` (s12b).
+
+- `DATABASE_UNAVAILABLE` and `PROXY_REFUSED` error codes for a pinned client,
+  found by walking the error's source chain (`service::arango_code_in_chain`)
+  before the existing arms. `db.create_database` answers those two codes for
+  a pinned proxy failure; every other failure keeps `SERVICE_ERROR` and the
+  exact `service error: ...` text it had before. The CLI prints
+  `error_code: <CODE>` ahead of the error, and the JSON/JSONL error envelope
+  carries `error_code`. Ingest job records store `error_code` read from the
+  child's stderr tail, so `ingest.status` reports it (s12b).
+
+- `database.sockets.fallback` (env `ARANGO_SOCKET_FALLBACK`, default `true`).
+  With it off, `ArangoClient::from_config` refuses an unset, relative or
+  duplicated `readonly`/`readwrite` socket with the new `ArangoError::Config`,
+  so HADES can be pinned to the two proxy sockets (s12b).
+
+- With `database.sockets.fallback` off, `ArangoClient::from_config` now uses
+  exactly the route's configured socket: unprobed, never the direct ArangoDB
+  socket, no TCP client, and `effective_socket` no longer lends a route the
+  other route's socket. Each pinned client logs one `info` line naming its
+  route, socket and `fallback=false`. A pinned client's failures are named by
+  two new `ArangoError` variants: `EndpointUnavailable` (`kind()` `Unavailable`) for a
+  missing socket, a stale one refusing connections, a permission-denied
+  socket, or a 502/503/504 carrying `X-Arango-Proxy: upstream-unavailable`;
+  and `ProxyRefused` (`kind()` `Forbidden`) for a 403 carrying
+  `X-Arango-Proxy: refused`. A 403 without that header stays
+  `ArangoError::Api`. Because the socket is never probed at build time, a
+  daemon started while a proxy was down uses it at the next request once it
+  returns. With the fallback on, resolution and every error are unchanged:
+  the configured socket may be arangod's own, so nothing is named a proxy
+  (s12b).
+
 - Add `hades-extractor` (`crates/hades-extractor`), the Rust gRPC extraction service
   linking docling.rs, and `scripts/install/fetch_docling_models.sh` to provision its
   models (step s8 of `docs/specs/rust-extractor.md`). The script fetches every file in
@@ -228,6 +276,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `codebase ingest` stops when the named-graph step hits an unavailable proxy
+  (`EndpointUnavailable`) instead of warning and carrying on; every later write
+  would fail. Other tolerated kinds are unchanged (s12b).
 - The extractor unit (`services/systemd/hades-extractor.service`) runs the
   `hades-extractor` binary instead of the Python Docling service. It adds
   `MemoryMax=16G`, `ReadOnlyPaths` for the models directory, and
@@ -335,6 +386,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   branch; outgoing-call behavior remains covered (#179, #186).
 
 ### Fixed
+
+- A pinned client keeps `PROXY_REFUSED` or `DATABASE_UNAVAILABLE` when the body
+  of a marked proxy reply (403 `refused`, 502 to 504 `upstream-unavailable`)
+  cannot be read (too large, past the deadline, or cut off). The read failure is
+  in the error text; the size limit and deadline are unchanged, and unmarked or
+  complete replies behave as before (s12b).
+
+- With `database.sockets.fallback` off, `readonly` and `readwrite` naming the
+  same socket in different spellings (`/run/x/./a.sock` and `/run/x/a.sock`, or
+  doubled separators) are refused as duplicates. The comparison is lexical, so a
+  socket that does not exist yet is still accepted (s12b).
 
 - `scripts/check_mcp_workflow.py` now keeps the first 512 bytes of an HTTP error
   response body in its failure message (s10), so a refusal such as an Origin 403 or a
@@ -713,6 +775,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Documentation
 
+- Add `docs/specs/proxy-only-arango.md`, the design for plan step s12b: the
+  arango-unix-proxy routes HADES needs (named graph creation, stream
+  transactions, database creation), a `database.sockets.fallback` setting that
+  stops the fallback to the direct socket and TCP, and the proxy deployment on
+  the deployment VM.
 - Add the plan step s10 design `docs/specs/mcp-rmcp3.md`: port the MCP endpoint to
   rmcp 3.14 and the 2026-07-28 specification, stateless for both protocol eras, with
   per-request authority from the HTTP layer and a startup-validated Origin allowlist.

@@ -15,6 +15,6 @@ pub mod transaction;
 mod transport;
 pub mod vector;
 
-pub use error::{ArangoError, ArangoErrorKind};
-pub use pool::{ArangoPool, HealthStatus};
+pub use error::{ArangoError, ArangoErrorKind, Route, UnavailableCause};
+pub use pool::{ArangoPool, HealthStatus, RouteEndpoint, RouteHealth};
 pub use transport::ArangoClient;
