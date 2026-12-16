@@ -469,7 +469,7 @@ CARGO_TARGET_DIR="$PWD/target" python3 scripts/test_isolated_database.py \
   --reading-node /usr/bin/node \
   --reading-playwright "$PWD/.local-install/browser/node_modules/playwright" \
   --reading-chromium /usr/bin/chromium \
-  --reading-model-cache "$HOME/.cache/hades/huggingface" \
+  --reading-models-dir /private/docling-models \
   --command-timeout 1800
 ```
 

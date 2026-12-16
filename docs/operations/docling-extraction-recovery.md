@@ -70,7 +70,21 @@ unit and retained journal as a separate evidence source.
    that single file into a scratch database created for the check and read
    its metadata row with `db get`. Verify the configured embedder is
    available.
-3. For one reviewed candidate, use its original source path, exact key, profile,
+3. Check the deployed service as well. Step 2 tests a private copy on a private
+   socket, and says nothing about the unit that step 4 will use. Confirm that
+   the deployed unit runs `hades-extractor` and does not set
+   `HADES_EXTRACTOR_FALLBACK`, which makes the service refuse to start:
+
+   ```bash
+   systemctl --user cat hades-extractor.service | grep -E 'ExecStart|HADES_EXTRACTOR_FALLBACK'
+   systemctl --user show hades-extractor.service -p Environment
+   ```
+
+   Drop `--user` for a system unit. `ExecStart` must name `hades-extractor`, and
+   `HADES_EXTRACTOR_FALLBACK` must appear in neither output. Alternatively, ingest
+   one file through the deployed endpoint into a scratch database created for the
+   check, and read `metadata.extractor` from its row with `db get`.
+4. For one reviewed candidate, use its original source path, exact key, profile,
    and original root when `source_rel` was recorded:
 
    ```bash
@@ -81,7 +95,7 @@ unit and retained journal as a separate evidence source.
    For a standalone source without `source_rel`, omit `--root`. Missing or ambiguous
    source identities require operator resolution. Do not invent a new key or blindly
    process every row. The source identity collision guard remains active under force.
-4. Inspect the per-document ingest envelope and read the same metadata row with
+5. Inspect the per-document ingest envelope and read the same metadata row with
    `db get`. Confirm Docling provenance and expected chunks, then run semantic
    retrieval with the correct profile. Successful extraction alone is not indexing.
 
