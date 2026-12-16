@@ -81,9 +81,15 @@ unit and retained journal as a separate evidence source.
    ```
 
    Drop `--user` for a system unit. `ExecStart` must name `hades-extractor`, and
-   `HADES_EXTRACTOR_FALLBACK` must appear in neither output. Alternatively, ingest
-   one file through the deployed endpoint into a scratch database created for the
-   check, and read `metadata.extractor` from its row with `db get`.
+   `HADES_EXTRACTOR_FALLBACK` must appear in neither output.
+
+   The unit check does not prove that `hades ingest` reaches that unit: the CLI
+   takes its extractor socket from `HADES_EXTRACTOR_SOCKET` or
+   `extraction.service.socket`, which can name another service. So also ingest
+   one file into a scratch database created for the check, from the same shell
+   and with the same environment and config that step 4 will use, and read
+   `metadata.extractor` from its row with `db get`. It must be `docling-rs`.
+   Drop the scratch database afterwards.
 4. For one reviewed candidate, use its original source path, exact key, profile,
    and original root when `source_rel` was recorded:
 
