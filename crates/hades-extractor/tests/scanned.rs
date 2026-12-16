@@ -118,27 +118,46 @@ fn corrupt_flate_content_is_counted_unreadable() {
 }
 
 /// Log output written while `f` runs on this thread.
+///
+/// One global subscriber is installed for the whole test binary, and its
+/// writer appends to a thread-local buffer. A thread-scoped
+/// `tracing::subscriber::with_default` is not enough: tests on other threads
+/// run with no subscriber, and the first thread to reach a `warn!` callsite
+/// can cache that callsite's interest as "never", so a scoped subscriber
+/// installed later on another thread misses the event and the capture comes
+/// back empty. A global subscriber keeps every callsite interesting, and the
+/// thread-local buffer keeps each test's output separate. Detection runs on
+/// the calling thread, so the events land in the caller's buffer.
 fn logs_of(f: impl FnOnce()) -> String {
-    use std::sync::{Arc, Mutex};
-    #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    thread_local! {
+        static LOGS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    struct ThreadBuf;
+    impl std::io::Write for ThreadBuf {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
+            LOGS.with(|l| l.borrow_mut().extend_from_slice(b));
             Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ThreadBuf)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other global subscriber in this test binary");
+    });
+
+    LOGS.with(|l| l.borrow_mut().clear());
+    f();
+    LOGS.with(|l| String::from_utf8(std::mem::take(&mut *l.borrow_mut())).unwrap())
 }
 
 /// F3: an unreadable page is logged by a fixed category, never by lopdf's

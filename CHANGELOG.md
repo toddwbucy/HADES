@@ -387,6 +387,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- `hades-extractor` scanned test `unreadable_page_logs_a_fixed_category` no longer
+  flakes (about 6 runs in 40 saw empty log capture). The capture used a
+  thread-scoped subscriber, which loses to the tracing callsite-interest cache
+  when another test thread reaches the `warn!` first. The test binary now
+  installs one global subscriber that writes to a per-thread buffer.
+
 - A pinned client keeps `PROXY_REFUSED` or `DATABASE_UNAVAILABLE` when the body
   of a marked proxy reply (403 `refused`, 502 to 504 `upstream-unavailable`)
   cannot be read (too large, past the deadline, or cut off). The read failure is
