@@ -10,13 +10,14 @@ ownership and recovery behavior.
 
 ## Start a reading workspace
 
-Build the CLI and viewer, and regenerate the extraction bindings before starting
-an updated extraction service. Use a dedicated database for a trial. These are
-example names, not workstation settings:
+Build the CLI and viewer, and run the extraction service,
+[`hades-extractor`](installation.md#extraction-service-hades-extractor). Its
+gRPC bindings are compiled into the binaries, so no Python step is needed. Use
+a dedicated database for a trial. These are example names, not workstation
+settings:
 
 ```bash
 cargo build -p hades-cli -p hades-frontend
-make -C services proto-gen PROTO_DIR=../proto PYTHON=/path/to/venv/bin/python
 hades --db reading_trial db create-database reading_trial
 hades --db reading_trial daemon --socket /private/run/reading.sock \
   --mcp-bind 127.0.0.1:10444 --mcp-token-file /private/reading-token \
@@ -251,13 +252,17 @@ human edit/acceptance actions, figures, pin/focus, export, and reload:
 
 ```bash
 python scripts/test_isolated_database.py --arangod /path/to/arangod \
-  --reading-e2e-python /path/to/services/venv/bin/python \
+  --reading-e2e-python /usr/bin/python3 \
   --reading-node /path/to/node --reading-playwright /path/to/playwright \
-  --reading-chromium /path/to/chromium --reading-model-cache /private/hf-cache
+  --reading-chromium /path/to/chromium --reading-models-dir /private/docling-models
 ```
 
-Build both debug binaries first, set `CARGO_TARGET_DIR`, and populate the Docling
-model cache beforehand. This test is offline and never selects an ambient database.
+Build the three debug binaries first (`cargo build -p hades-cli -p hades-frontend
+-p hades-extractor`) and set `CARGO_TARGET_DIR`. Fetch the docling.rs models
+beforehand with `scripts/install/fetch_docling_models.sh`. The test starts its
+own `hades-extractor` with one worker and OCR off. Any Python 3 runs it: the
+fixtures use only the standard library. This test is offline and never selects
+an ambient database.
 Screenshots and exported fixture records stay in the printed temporary directory.
 
 ## Document conversations

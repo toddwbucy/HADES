@@ -288,6 +288,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The opt-in guided-reading browser flow (`scripts/test_guided_reading.py`)
+  starts the `hades-extractor` debug binary instead of
+  `python -m extraction.server`, with one worker, OCR off and a private graph
+  cache. The runner flag `--reading-model-cache` (a Hugging Face cache) is now
+  `--reading-models-dir` (a docling.rs models directory), and the runner
+  refuses `--reading-e2e-python` without the node, Playwright, Chromium and
+  models paths instead of passing `None` through. The DOCX fixture is written
+  with `zipfile`, because python-docx reached the environment only through
+  Python Docling, so any Python 3 runs the flow. An extractor that exits at
+  startup is reported at once rather than after the 30 s bind wait (s9).
 - `codebase ingest` stops when the named-graph step hits an unavailable proxy
   (`EndpointUnavailable`) instead of warning and carrying on; every later write
   would fail. Other tolerated kinds are unchanged (s12b).
