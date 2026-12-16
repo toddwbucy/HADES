@@ -24,6 +24,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
   goes, what stays and why, the parity losses, and the planner's rulings for
   the owner to confirm.
+- `hades-extractor`'s `formats` test gains
+  `office_and_text_formats_convert_without_models`, which CI runs: DOCX, PPTX,
+  XLSX, HTML, Markdown, text, CSV, AsciiDoc and VTT through gRPC and real
+  docling.rs, with no models, because those backends load none. Until s9, CI's
+  only real conversion of those formats was the Python
+  `test_docling_formats.py`, and the Rust port skipped without models.
 
 - `status` and `db.health` report `arangodb.route`: `fallback` and each route's
   socket and health, so an operator can see HADES is pinned to the proxy
