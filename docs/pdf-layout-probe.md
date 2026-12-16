@@ -108,9 +108,10 @@ output directory, local PDFs, and a local PDF.js distribution containing
 environment no longer carries Python Docling: s9 removed it with the Python
 extractor. Install the versions this record exercised:
 `python -m pip install docling==2.126.0 docling-core==2.96.0`. The probe reads
-Python Docling's layout directly. It does not exercise `hades-extractor`. Install Playwright and a compatible
-browser separately. Docling may download its layout model on the first run.
-The dependency cache, source paths, extracts, and screenshots are local artifacts.
+Python Docling's layout directly. It does not exercise `hades-extractor`.
+Install Playwright and a compatible browser separately. Docling may download
+its layout model on the first run. The dependency cache, source paths, extracts,
+and screenshots are local artifacts.
 
 ```bash
 CUDA_VISIBLE_DEVICES='' /path/to/probe-venv/bin/python scripts/probe_pdf_layout.py \

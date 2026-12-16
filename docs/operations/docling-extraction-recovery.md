@@ -61,10 +61,15 @@ unit and retained journal as a separate evidence source.
 1. Review candidates, the original files, and their database/profile identities.
    Archive the old document/chunks/embeddings with supported `db export` or the
    existing backup procedure before replacement. Derived text and vectors change.
-2. Check the extraction service with a real PDF and assert
+2. Check the extraction service with the real models, as "Reproduce the
+   real-model check" below describes, and assert
    `metadata.extractor == "docling-rs"`, the value `hades-extractor`
-   reports. Rows from the removed Python service carry `"docling"`. Verify
-   the configured embedder is available.
+   reports. Rows from the removed Python service carry `"docling"`. That
+   check converts generated fixtures. The option to point a test at an
+   operator's own PDF went with the Python test in s9. To check one, ingest
+   that single file into a scratch database created for the check and read
+   its metadata row with `db get`. Verify the configured embedder is
+   available.
 3. For one reviewed candidate, use its original source path, exact key, profile,
    and original root when `source_rel` was recorded:
 

@@ -10,9 +10,12 @@ decide what goes and what stays.
 **Environment for every Rust command:**
 
 ```bash
-export OPENSSL_LIB_DIR=/usr/lib/openssl-3 OPENSSL_INCLUDE_DIR=/usr/include/openssl-3 \
-  RUSTFLAGS="-C link-arg=-Wl,-rpath,/usr/lib/openssl-3" CARGO_TARGET_DIR=<private target dir>
+export OPENSSL_LIB_DIR=<OpenSSL 3 lib dir> OPENSSL_INCLUDE_DIR=<OpenSSL 3 include dir> \
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,<OpenSSL 3 lib dir>" CARGO_TARGET_DIR=<private target dir>
 ```
+
+Only where the system OpenSSL is not version 3. See the OpenSSL note in
+`docs/installation.md`.
 
 **Python test environment:** a scratch venv on Python 3.12, built from the
 hashed lock exactly as the `python-contracts` CI job does. Never the system

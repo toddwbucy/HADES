@@ -71,7 +71,7 @@ from hades.training import training_pb2, training_pb2_grpc
 from persephone.embedding import embedding_pb2, embedding_pb2_grpc
 from persephone.extraction import extraction_pb2, extraction_pb2_grpc
 assert training_pb2.ModelConfig(hidden_dim=8).hidden_dim == 8
-assert not any(name in sys.modules for name in ('torch', 'transformers', 'docling'))
+assert not any(name in sys.modules for name in ('torch', 'transformers'))
 print('Clean runtime dependency resolution and generated imports passed')
 """], cwd=root, env=environment, check=True, timeout=30)
 
