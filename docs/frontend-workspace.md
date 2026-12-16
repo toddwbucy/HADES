@@ -152,10 +152,11 @@ CLI-only integration rule for that future work. The current Unix daemon serves
 one database, so guided reading initially uses the theory database. Start with
 scoped polling; common-write-layer change publication comes later.
 
-Keep extraction in the Python Docling service. Layout preservation will be an
-additive change to `docling_backend.py` and the extraction proto. Do not migrate
-extraction to Rust or add agent hosting, credentials, and chat execution to the
-viewer. Version the pin, focus, and proposal formats for later ODE integration.
+Extraction moved to the Rust `hades-extractor` in s8, reversing the earlier
+direction to keep it in the Python Docling service, which s9 removed. Layout
+preservation will be an additive change to `hades-extractor`'s reading view and
+the extraction proto. Do not add agent hosting, credentials, and chat execution
+to the viewer. Version the pin, focus, and proposal formats for later ODE integration.
 
 ### Source and review contracts
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """CPU-only Docling layout experiment; never connects to a HADES database.
 
-Run with the services Python environment and a private output directory. Each
+Run with a private Python environment holding docling==2.126.0 and
+docling-core==2.96.0, which the services environment dropped with the Python
+extractor (s9), and a private output directory. Each
 case names a local PDF and one physical, one-based page. Source files stay intact.
 The output contains source text and paths and is intended to remain local.
 """

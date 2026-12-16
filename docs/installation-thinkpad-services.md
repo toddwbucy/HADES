@@ -206,6 +206,14 @@ WantedBy=default.target
 
 ## `~/.config/systemd/user/hades-extractor.service`
 
+Superseded. This unit runs the Python extractor, which s9 removed from the
+tree (see [its retirement](specs/retire-python-docling.md)). Once the checkout
+it names has that change, the unit fails at its next start. Before pulling it,
+point `ExecStart` at a `hades-extractor` binary and give `extractor.env` a
+`DOCLING_RS_MODELS_DIR` in place of `HF_HOME`, as
+[installation](installation.md#extraction-service-hades-extractor) describes.
+The snapshot below is kept as recorded.
+
 ```ini
 [Unit]
 Description=HADES local CPU extraction

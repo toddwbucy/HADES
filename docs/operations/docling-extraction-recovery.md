@@ -1,52 +1,26 @@
 # Docling extraction and explicit recovery
 
-Docling 2.126.0 and docling-core 2.96.0 are the tested converter pair. Install
-`services/pyproject.toml` in a dedicated environment. CI installs the hashed CPU
-requirements and runs actual Docling document types and converters, not only mocks.
-The extraction service remains Python. The source files remain unchanged.
+The extraction service is `hades-extractor`, a Rust binary that links docling.rs.
+It replaced the Python Docling service, which was removed in s9. Its design,
+formats and settings are in [the extractor spec](../specs/rust-extractor.md), and
+the retirement and its parity losses are in
+[the s9 spec](../specs/retire-python-docling.md). This runbook covers finding and
+re-extracting documents that a degraded extractor stored. The source files remain
+unchanged.
 
 ## Conversion policy
 
-The backend calls `DocumentConverter.convert`, accepts only complete `success`,
-and resolves table and figure captions against the returned document. Conversion
-failures produce an INTERNAL gRPC error, which becomes a failed document in the
-Rust ingest envelope. There is no automatic text-only fallback. The Rust client
-also rejects `pymupdf_fallback` responses from older services.
+The service fails closed. A conversion that is not a complete success returns an
+INTERNAL gRPC error, which becomes a failed document in the Rust ingest envelope.
+There is no automatic text-only fallback. `HADES_EXTRACTOR_FALLBACK` set to any
+value refuses startup. The Rust client also rejects `pymupdf_fallback` responses,
+the marker an old Python service wrote when it fell back, and the pipeline keeps a
+stored document with that marker until a forced re-ingest.
 
-Remove `HADES_EXTRACTOR_FALLBACK=true` from an old service configuration before
-restarting the upgraded service. That setting now refuses startup with an explicit
-error. Upgrade/restart is an operator deployment step, not an ingest side effect.
-
-Formula enrichment defaults to off to avoid an extra model's memory and inference
-cost on small machines. Set `HADES_EXTRACTOR_FORMULA_ENRICHMENT=true` to elect it.
-Current `formula` labels are returned even when recognition yields empty text.
-With enrichment off, `latex` remains empty rather than claiming plain text is
-recognized LaTeX. Metadata records this setting, OCR, converter versions, and the
-completed conversion status. `extract_equations` controls returned fields, not the
-service's enrichment policy. Per-request OCR that contradicts service policy fails.
-
-## Format routing and limits
-
-The pinned Docling extension registry supplies the extractor's format set. A test
-checks every registry extension against the Rust document routing table. The
-Markdown spelling `.markdown` aliases `.md`. Markdown and plain text now pass through
-Docling, so their derived text may differ from the original source bytes. The
-mechanical graphable importer does not use this conversion path and is unchanged.
-
-Actual model-free converters are tested over gRPC for DOCX, PPTX, XLSX, HTML,
-Markdown, text, CSV, AsciiDoc, VTT, and Docling JSON. A separate opt-in test exercises
-a real PDF. Registry agreement verifies routing, not successful conversion of
-every possible file in every format. Legacy Office, media, and specialized XML
-formats retain upstream dependencies such as LibreOffice, audio extras, or XBRL
-extras. Missing prerequisites fail visibly. JSON must be Docling document JSON,
-not arbitrary application configuration. Unsupported content is not accepted merely
-because its extension is recognized.
-
-ArXiv archives retain their native backend. METS bundles use the pinned Docling
-archive-format probe before routing to Docling. RST and source-code extraction keep
-the native text path. Dedicated code analyzers still take precedence in the Rust
-router. PDF/image OCR and formula policy share the configured device. The default is
-`auto`, with no workstation-specific GPU ordinal. Set device visibility locally.
+OCR, picture OCR and formula enrichment are on by default. A request whose
+per-request OCR contradicts the service policy fails. Metadata records the
+settings, `extractor = "docling-rs"`, `docling_rs_version` and the completed
+conversion status.
 
 ## Inventory before recovery
 
@@ -87,10 +61,10 @@ unit and retained journal as a separate evidence source.
 1. Review candidates, the original files, and their database/profile identities.
    Archive the old document/chunks/embeddings with supported `db export` or the
    existing backup procedure before replacement. Derived text and vectors change.
-2. Check the upgraded extraction service with a real PDF and assert
-   `metadata.extractor == "docling-rs"`, the value the Rust extractor
-   reports. The Python service reported `"docling"`. Verify the configured
-   embedder is available.
+2. Check the extraction service with a real PDF and assert
+   `metadata.extractor == "docling-rs"`, the value `hades-extractor`
+   reports. Rows from the removed Python service carry `"docling"`. Verify
+   the configured embedder is available.
 3. For one reviewed candidate, use its original source path, exact key, profile,
    and original root when `source_rel` was recorded:
 
@@ -115,24 +89,28 @@ and never rewrites authored interpretation or graphable-import collections. Sour
 metadata updates still occur after the content transaction, so inspect any reported
 post-commit metadata failure before retrying.
 
-## Reproduce the real-PDF check
+## Reproduce the real-model check
 
-Generate protobuf stubs, use a private environment/model cache, and provide a local
-PDF. This starts a private CPU gRPC server, verifies Docling/version metadata, and
-checks the source hash before and after. It does not ingest or restart services.
+Fetch the pinned models into a private directory with
+`scripts/install/fetch_docling_models.sh`. The opt-in formats test then starts a
+private `hades-extractor` service on a private socket, with the real models, and
+converts generated Office, text and PDF fixtures through the HADES client. It
+checks `extractor = "docling-rs"`, that each source file is unchanged, and that a
+truncated PDF fails closed. It does not ingest or restart services, and it makes
+no network request.
 
 ```bash
-make -C services proto-gen PROTO_DIR=../proto PYTHON=/path/to/venv/bin/python
-CUDA_VISIBLE_DEVICES='' HF_HOME=/private/model-cache \
-HADES_TEST_PDF=/path/to/original.pdf \
-/path/to/venv/bin/python -m pytest services/tests/test_docling_formats.py -v
+HADES_TEST_DOCLING_MODELS=/private/docling-models \
+  cargo test -p hades-extractor --test formats -- --test-threads=1
 ```
 
-The first PDF conversion downloads Docling's public model artifacts if absent.
-After populating the cache, use `HF_HUB_OFFLINE=1`. Offline/missing-model errors
-must fail the test, not select another extractor.
+Without `HADES_TEST_DOCLING_MODELS`, only the model-free Office and text case
+runs, and the rest print a skip note. A missing or incomplete models directory
+fails the test rather than selecting another extractor.
 
 ## Read-only deployed audit, 2026-10-17
+
+This record predates `hades-extractor`. It audited the Python service.
 
 At reviewed main revision `35a628e`, the installed versions matched the pin. The
 user-level unit was `hades-extractor.service`. Neither inspected journal exposed

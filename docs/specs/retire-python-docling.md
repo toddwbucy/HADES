@@ -180,6 +180,14 @@ left to fall back to.
 - **A dropped package was used indirectly.** The grep covers direct imports
   only. The CI suite run in a fresh environment from the new lock covers the
   rest.
+- **The embedder leaned on a package only Docling installed.** The Jina v4
+  model code comes from the model snapshot, not this repository, so the grep
+  cannot see what it imports. An existing services environment keeps every
+  installed package, because pip does not remove dependencies. A fresh install
+  from `pyproject.toml` no longer gets torchvision, pandas or OpenCV, among
+  others. The fresh-install distribution check passes, but it loads no model.
+  A real embedder load on a fresh environment is the proof, and it needs the
+  model and a GPU, so this change does not run it.
 - **The lock drifts.** It was regenerated with the command recorded in
   `requirements-ci.in`. uv kept every remaining pin, so the diff only deletes
   lines.
@@ -211,7 +219,13 @@ Ruling (planner call, owner to confirm): the guided-reading flag
 meaning changed. A kept name would accept a Hugging Face cache and fail late.
 
 Ruling (planner call, owner to confirm): dated records keep their text. Only
-documents that describe the current system are edited.
+documents that describe the current system are edited. The one exception is the
+`[Unreleased]` CHANGELOG line from s8 saying the Python extractor stays until
+s9. It is deleted, because the same release now removes it.
+
+Ruling (planner call, owner to confirm): the comments in `crates/hades-extractor`
+that say which Python file a module was ported from stay. They record
+provenance, and git history holds the files.
 
 Ruling (planner call, owner to confirm): `docs/frontend-workspace.md` said to
 keep extraction in the Python service. That direction was reversed by s8, and

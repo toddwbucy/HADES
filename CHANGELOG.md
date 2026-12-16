@@ -298,6 +298,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with `zipfile`, because python-docx reached the environment only through
   Python Docling, so any Python 3 runs the flow. An extractor that exits at
   startup is reported at once rather than after the 30 s bind wait (s9).
+- Documents that describe the current system name `hades-extractor`, not the
+  removed Python service: the README component table, `services/README.md`,
+  the installation guide (with what a host still running the Python unit must
+  change), the frontend-workspace direction (s8 reversed "keep extraction in
+  Python"), the Docling recovery runbook (its real-model check now runs the
+  opt-in Rust `formats` test), and code comments in `ingest_routing.rs`,
+  `persephone/extraction.rs` and the trainer unit. The PDF layout probe says
+  to install its Docling pair in a private environment, because the services
+  environment no longer has it. The workstation services snapshot marks its
+  Python extractor unit superseded. Dated records, audits and evidence keep
+  their text (s9).
 - `codebase ingest` stops when the named-graph step hits an unavailable proxy
   (`EndpointUnavailable`) instead of warning and carrying on; every later write
   would fail. Other tolerated kinds are unchanged (s12b).
@@ -343,8 +354,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   startup. The managed-workspace installer is not yet wired for it.
 - Correct CLAUDE.md's ingest-paths note: it listed eight extractor extensions long
   after `DOCUMENT_EXTENSIONS` grew; that list is now the authority.
-- The Python extractor under `services/extraction` is still in the tree until s9
-  retires it.
 - Raise the `gpu2` load profile (RTX 2000 Ada, 16 GiB) from 11,900 to 32,768
   tokens, Jina v4's documented maximum, and set its batch size to 1 (s6). Since the
   embedder stopped holding the logits and layer outputs it discards (#208), 32,760
