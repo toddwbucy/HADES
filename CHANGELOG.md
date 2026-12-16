@@ -290,6 +290,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `services/pyproject.toml` declares `torchvision>=0.29.1` for the embedder.
+  Jina V4's remote code builds a Qwen2-VL video processor at load, and
+  transformers 4.52.4 raises ImportError without torchvision. Python Docling
+  had pulled it in, so removing Docling would have broken a fresh embedder
+  install. The CI lock is unchanged: no CPU test needs it. The `pillow`
+  comment now says the remote code imports PIL at load (s9).
 - The opt-in guided-reading browser flow (`scripts/test_guided_reading.py`)
   starts the `hades-extractor` debug binary instead of
   `python -m extraction.server`, with one worker, OCR off and a private graph

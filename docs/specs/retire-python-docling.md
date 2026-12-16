@@ -3,6 +3,18 @@
 Status: design, built to a draft PR, checked by CI. Plan step s9 under goal g3.
 Date: 2026-12-16.
 
+## Merge precondition
+
+Do not merge this change until every host whose user-level `hades-extractor`
+unit runs `python -m extraction.server` has been switched to the
+`hades-extractor` binary. Such a unit fails at its next start once its
+checkout has this change. The workstation snapshot in
+`docs/installation-thinkpad-services.md` records one, and the managed-workspace
+installer's own check (`systemctl --user is-active ... hades-extractor`) would
+then fail on that host too. Step s13 switches the dev VM. This change edits no
+host and no unit. It adds a note to that snapshot and to the installation
+guide.
+
 ## Open questions
 
 Each one was settled the conservative way, keep rather than delete, so the
@@ -15,13 +27,8 @@ build could go on. The owner can reverse any of them in review.
    path. It is kept, and its doc now says to install the pinned Docling pair
    in a private environment, because the services environment no longer has
    it. Delete it instead?
-2. **Hosts that still run the Python service.** A user-level
-   `hades-extractor` unit that runs `python -m extraction.server` from a
-   checkout stops working when that checkout pulls this change. The workstation
-   snapshot in `docs/installation-thinkpad-services.md` records such a unit.
-   Should the merge wait until those hosts run `hades-extractor`, which is
-   deployment work (goal g5, step s13)? This change adds a note to that
-   snapshot and builds nothing for it.
+2. **Hosts that still run the Python service.** Settled: it is the merge
+   precondition above, not a code change.
 3. **Audit repros.** `docs/audits/repros/extraction_cancellation.py` and
    `extraction_message_boundaries.py` import the removed module, so they no
    longer run. They are kept unchanged with the rest of `docs/audits/`, as
@@ -93,8 +100,15 @@ Every Python test that goes has a Rust counterpart from s8:
   keeps the contract closed.
 - **`transformers`** in the CI lock. The Jina tests import it. Its comment
   moves, because it sat under the Docling heading.
-- **`pillow`** in `services/pyproject.toml`. The embedder uses it for image
-  inputs. Only the CI lock drops it, because no CPU test imports it.
+- **`pillow`** in `services/pyproject.toml`. Jina V4's remote modeling code
+  imports PIL at load, so any model load needs it, not only image inputs. Only
+  the CI lock drops it, because no CPU test imports it.
+- **`torchvision`**, now declared in `services/pyproject.toml` (floor 0.29.1,
+  the version the CI lock last resolved). Jina V4's remote code builds its
+  processor at load, and the processor's Qwen2-VL video processor raises
+  ImportError without torchvision under the pinned transformers 4.52.4. Docling
+  had pulled it in transitively, so dropping Docling would have broken a fresh
+  embedder install. The CI lock does not take it, because no CPU test needs it.
 - **`start-extraction` and `stop-extraction`** in `services/Makefile`. They
   call `systemctl` on the unit name, which is the same for the Rust service.
 - **Dated records.** The CHANGELOG history, `docs/audits/`,
@@ -122,7 +136,11 @@ test would leave CI with no real conversion of those formats. So
 `formats.rs` gains `office_and_text_formats_convert_without_models`. It runs
 the same fixtures through the same gRPC harness, with a models directory that
 does not exist. These formats use declarative backends, so docling.rs never
-opens a model for them.
+opens a model for them. For the same reason, `docling_json_reads_as_text`,
+`audio_fails_closed` and `video_fails_closed` now use that harness and run in
+CI too: a `.json` is read as text before docling.rs, and audio and video are
+refused by format. Only `office_and_text_formats_convert` (the production
+config) and `truncated_pdf_fails_closed` still need models.
 
 Tests that ran against the Python service and are repointed:
 
@@ -132,7 +150,10 @@ Tests that ran against the Python service and are repointed:
   `DOCLING_RS_MODELS_DIR` and one worker. The runner flag
   `--reading-model-cache` (a Hugging Face cache) becomes `--reading-models-dir`
   (a docling.rs models directory). The DOCX fixture is written with
-  `zipfile`, so the interpreter needs no third-party package.
+  `zipfile`, so the interpreter needs no third-party package. The flow itself
+  was not run, but the fixture was converted once through the model-free
+  docling.rs converter: it gives the title, the passage the browser selects,
+  and the one-row table, and its reading view builds.
 - **The real-PDF check** in `docs/operations/docling-extraction-recovery.md`
   ran `test_docling_formats.py`. It now runs the opt-in Rust formats test.
 
@@ -179,14 +200,12 @@ left to fall back to.
 - **A dropped package was used indirectly.** The grep covers direct imports
   only. The CI suite run in a fresh environment from the new lock covers the
   rest.
-- **The embedder leaned on a package only Docling installed.** The Jina v4
-  model code comes from the model snapshot, not this repository, so the grep
-  cannot see what it imports. An existing services environment keeps every
-  installed package, because pip does not remove dependencies. A fresh install
-  from `pyproject.toml` no longer gets torchvision, pandas or OpenCV, among
-  others. The fresh-install distribution check passes, but it loads no model.
-  A real embedder load on a fresh environment is the proof, and it needs the
-  model and a GPU, so this change does not run it.
+- **The embedder leaned on a package only Docling installed.** The review
+  read the pinned Jina V4 remote code. torchvision is required, as above, and
+  is now declared. pandas, OpenCV, timm and einops are not imported by that
+  code. The full static import set is covered. A lazy import deeper in the
+  forward path would show only in a real model load, which needs the model
+  and a GPU, so this change does not run it.
 - **The lock drifts.** It was regenerated with the command recorded in
   `requirements-ci.in`. uv kept every remaining pin, so the diff only deletes
   lines.

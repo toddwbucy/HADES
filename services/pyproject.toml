@@ -21,7 +21,12 @@ dependencies = [
     "transformers>=4.35,<5.0",
     "peft>=0.7",          # Required by Jina V4's custom modeling code (LoRA adapters)
     "accelerate>=0.20",   # transformers/peft helper; ensures device placement works on some configs
-    "pillow>=10.0",       # Multimodal: PIL.Image used for image inputs
+    "pillow>=10.0",       # Jina V4's remote modeling code imports PIL at load, not only for image inputs
+    # Jina V4's remote code builds its processor at load, and the processor's
+    # Qwen2-VL video processor needs torchvision: transformers 4.52.4 raises
+    # ImportError without it. Docling pulled it in until s9 removed Docling, so
+    # it is declared here. The floor is the version the CI lock last resolved.
+    "torchvision>=0.29.1",
 
     # Shared
     "numpy>=1.24",
