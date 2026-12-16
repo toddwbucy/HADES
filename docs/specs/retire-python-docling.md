@@ -61,10 +61,9 @@ Why now:
 | `install-extractor` in `services/Makefile` | It substitutes `@SERVICES_DIR@`, which the Rust unit no longer has, so it installs a unit with a literal `@BIN_DIR@`. `docs/installation.md` installs the Rust unit |
 | `extraction.server` in the import list of `scripts/test_python_distribution.py` | The module is gone |
 
-Each dropped package was checked: no file under `services/`, `scripts/`,
-`evaluation/` or `docs/` imports it, apart from the removed files and the two
-cases below. The full suite then ran in a fresh environment built from the new
-lock.
+Each dropped package was checked: no tracked Python file imports it, apart
+from the removed files and the two cases below. The full suite then ran in a
+fresh environment built from the new lock.
 
 - `scripts/probe_pdf_layout.py` imports `docling`. See open question 1.
 - `scripts/test_guided_reading.py` imported `docx` (python-docx), which came
