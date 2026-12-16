@@ -16,7 +16,5 @@ fastapi>=0.110
 uvicorn>=0.27
 httpx>=0.27
 
-# Exercise the actual converter API and document types, with models offline.
-docling==2.126.0
-docling-core==2.96.0
+# Jina tokenizer and model-loading contracts, with models offline.
 transformers>=4.35,<5.0

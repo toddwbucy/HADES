@@ -401,6 +401,21 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
+  contract on the same socket, and the shipped unit already ran it. Gone:
+  `services/extraction/`, its tests (`test_docling_backend.py`,
+  `test_docling_formats.py`, `test_extraction_ownership.py`,
+  `test_latex_limits.py`, each ported to `crates/hades-extractor` in s8),
+  `docling` and `docling-core` from `services/pyproject.toml` and the CI lock,
+  and with them 62 more packages the lock held only for Docling (the lock was
+  regenerated with its recorded command, and every remaining pin is
+  unchanged), and the `install-extractor` make target, which substituted
+  `@SERVICES_DIR@` into a unit that now takes `@BIN_DIR@`. The wheel still
+  generates the extraction stubs, because `scripts/tests/extractor_acceptance.py`
+  calls `hades-extractor` through them. Parity losses, rulings and open
+  questions are in `docs/specs/retire-python-docling.md`. A host whose
+  user-level unit still runs `python -m extraction.server` must move to
+  `hades-extractor` before it pulls this.
 - Remove duplicate command-local format definitions, preserving the global
   formatting option, export's documented jsonl default, and `embed text -f raw`,
   which is refused as a usage error on every other command (#164, #186).

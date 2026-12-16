@@ -27,7 +27,7 @@ def verify_wheel(wheel, root):
 import importlib, importlib.resources, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root))
-for name in ("training.server", "extraction.server", "embedding.config",
+for name in ("training.server", "embedding.config",
              "embedding.tensors", "adapters.weavertools.extractor"):
     module = importlib.import_module(name)
     assert pathlib.Path(module.__file__).resolve().is_relative_to(root), name
