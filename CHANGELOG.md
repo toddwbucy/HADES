@@ -19,6 +19,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The design and plan for retiring the Python Docling extractor (s9):
+  `docs/specs/retire-python-docling.md` and
+  `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
+  goes, what stays and why, the parity losses, and the planner's rulings for
+  the owner to confirm.
+
 - `status` and `db.health` report `arangodb.route`: `fallback` and each route's
   socket and health, so an operator can see HADES is pinned to the proxy
   sockets. A pinned daemon health-checks each route at startup and warns,
