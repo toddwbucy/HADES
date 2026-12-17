@@ -1,0 +1,141 @@
+{
+ "schema": "hades-extractor-deployment-checks/1",
+ "step": "s13",
+ "date_utc": "2026-12-17",
+ "machine": "VM 180: Fedora 45, 12 vCPU, 62 GiB, systemd 262, SELinux enforcing",
+ "binary_sha256": "a608844d337c0247d49aaf33729eac723d758f19fedb7b35cf81f76c5eba61f8",
+ "binary_note": "the soaked build; crates/hades-extractor source unchanged on main since, apart from tests",
+ "install": {
+  "followed": "docs/installation.md, Extraction service, system unit",
+  "layout": "User=hades from sysusers (arangodb membership removed, proxy-only host), /etc/hades/extractor.conf, /var/lib/hades/docling-models (28 files verified by fetch_docling_models.sh), /usr/local/bin/hades-extractor",
+  "gaps_found": [
+   "/etc/sysusers.d and /etc/tmpfiles.d absent on a minimal Fedora 45 install",
+   "GID 985 already held by arango-rw; systemd-sysusers chose 984",
+   "font step named only Debian packages; no Liberation or DejaVu fonts were installed"
+  ]
+ },
+ "tls": {
+  "hades_extractor_needed": [
+   "libstdc++.so.6",
+   "libgcc_s.so.1",
+   "libm.so.6",
+   "libc.so.6",
+   "ld-linux-x86-64.so.2"
+  ],
+  "result": "no OpenSSL or rustls: the extractor makes no TLS connections, and the running process maps no TLS library",
+  "note": "the hades CLI and daemon link libssl.so.3 and libcrypto.so.3 (reqwest native-tls); on Fedora 45 (OpenSSL 4.0.3) these come from the openssl3-libs 3.5.9 compat package, which is installed. That is an s13 daemon concern, not this check."
+ },
+ "systemd": {
+  "socket": "srwxrwx--- hades:hades /run/hades/extractor.sock",
+  "kill_9": "restarted after RestartSec=10, NRestarts=1, stale socket replaced",
+  "config_error": "HADES_EXTRACTOR_FALLBACK=1 -> exit 2, journal names the setting, no restart",
+  "start_limit": "StartLimitBurst=3 in 300 s refused a fourth start during testing, as configured",
+  "drain_past_timeout": "stop with the 200k-page job running took 610 s, then SIGABRT (Fedora 10-timeout-abort.conf) and a 1.46 GB core in /var/lib/systemd/coredump; with LimitCORE=0 a forced stop left COREFILE none",
+  "isolation": {
+   "/tmp path": "INTERNAL File not found (PrivateTmp)",
+   "/home path": "INTERNAL Permission denied (ProtectHome=read-only, home 0700)",
+   "/srv path": "ok"
+  },
+  "systemd_analyze_security": {
+   "shipped": "7.5 EXPOSED",
+   "hardened": "0.7 SAFE"
+  },
+  "hardened_regression": {
+   "corpus_files": 12,
+   "corpus_ok": 12,
+   "seccomp_denials": 0,
+   "same_output": "2607.08716v1.pdf x3 each way: full_text sha256 c119d119b885... in all six",
+   "seconds_hardened": [
+    25.3,
+    22.6,
+    18.0,
+    26.5,
+    22.1,
+    16.7
+   ],
+   "seconds_shipped": [
+    25.6,
+    24.8,
+    23.3
+   ]
+  }
+ },
+ "pdf_bombs": {
+  "request": "Extract use_ocr=false, tables, equations, images; client deadline 900 s; one control PDF (BourdieuTechandTech.pdf) after each",
+  "rows": [
+   {
+    "file": "truncated.pdf",
+    "outcome": "INTERNAL",
+    "seconds": 0.0,
+    "chars": null,
+    "detail": "Docling extraction failed: parse error: pdf: not a readable PDF: the file is damaged or not a PDF (its structure could not be parsed)",
+    "control_after": "ok",
+    "bytes": 300,
+    "construction": "first 300 bytes of a valid PDF"
+   },
+   {
+    "file": "form_self_reference.pdf",
+    "outcome": "ok",
+    "seconds": 1.0,
+    "chars": 0,
+    "detail": null,
+    "control_after": "ok",
+    "bytes": 636,
+    "construction": "a Form XObject that draws itself"
+   },
+   {
+    "file": "nested_array_100k.pdf",
+    "outcome": "ok",
+    "seconds": 0.6,
+    "chars": 0,
+    "detail": null,
+    "control_after": "ok",
+    "bytes": 200525,
+    "construction": "a 100,000-deep nested array in the page dictionary"
+   },
+   {
+    "file": "form_fanout_1e30.pdf",
+    "outcome": "ok",
+    "seconds": 21.1,
+    "chars": 0,
+    "detail": null,
+    "control_after": "ok",
+    "bytes": 14650,
+    "construction": "30 levels of Form XObjects, each drawing the next 10 times (10^30 leaf draws)"
+   },
+   {
+    "file": "flate_content_2gib.pdf",
+    "outcome": "ok",
+    "seconds": 27.1,
+    "chars": 0,
+    "detail": null,
+    "control_after": "ok",
+    "bytes": 2087737,
+    "construction": "one page whose Flate content stream inflates to 2 GiB"
+   },
+   {
+    "file": "image_2_5_gigapixel.pdf",
+    "outcome": "ok",
+    "seconds": 5.7,
+    "chars": 0,
+    "detail": null,
+    "control_after": "ok",
+    "bytes": 2430588,
+    "construction": "a 50,000 x 50,000 8-bit grey image drawn full page (2.5 GB decoded)"
+   },
+   {
+    "file": "pages_200k.pdf",
+    "outcome": "DEADLINE_EXCEEDED",
+    "seconds": 900.0,
+    "chars": null,
+    "detail": "Deadline Exceeded",
+    "control_after": "ok",
+    "bytes": 27778364,
+    "construction": "200,000 blank pages sharing one content stream"
+   }
+  ],
+  "service_after_all": "active, NRestarts 0, MainPID unchanged, cgroup MemoryPeak 5.71 GB of MemoryMax 16G",
+  "open": "pages_200k.pdf: the client gave up at 900 s but the conversion kept one worker at about 5 cores for 28 min until the stop; the design never cancels admitted work and caps no page count, so three such files would occupy every worker",
+  "generator": "scripts/tests/make_pdf_bombs.py"
+ }
+}
