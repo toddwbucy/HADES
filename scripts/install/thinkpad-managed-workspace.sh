@@ -702,6 +702,9 @@ check_extractor_unit() {
   # Entries read `PATH (ignore_errors=yes|no)`; PATH may be a glob.
   files_line=$(sed -n 's/^EnvironmentFiles=//p' <<<"$shown" |
     sed 's/[[:space:]]*(ignore_errors=[a-z]*)[[:space:]]*/\n/g')
+  # IFS is a newline here so an unquoted PATH still globs but a path with spaces
+  # is not split into words.
+  local IFS=$'\n'
   shopt -s nullglob
   while IFS= read -r path; do
     [[ -n $path ]] || continue
