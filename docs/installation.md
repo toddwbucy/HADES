@@ -237,9 +237,17 @@ transport has separate allowlist and provisioning rules.
 daemon's default database (`HADES_DATABASE`), whatever `HADES_MCP_DBS` lists,
 so `_system` would be offered to every client holding the token. Create an
 empty database for the endpoint and name that instead. VM 180 uses `mcp_home`,
-under its provisioning prefix `mcp_`:
+under its provisioning prefix `mcp_`. These commands connect to ArangoDB
+directly, so give them the daemon's connection settings: the password, and on a
+proxy-only install the three socket lines above (your account must then be in
+`arango-ro` and `arango-rw`):
 
 ```bash
+export ARANGO_PASSWORD='<password-you-set-for-the-hades-user>'
+# Proxy-only install only:
+# export ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock
+# export ARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock
+# export ARANGO_SOCKET_FALLBACK=false
 hades --database _system db create-database mcp_home
 hades --database mcp_home db schema init --seed empty
 ```
