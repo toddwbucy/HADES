@@ -526,7 +526,9 @@ async fn pdf_route_passes_scanned_verdict() {
 /// frees its lease and its upload. A file of exactly the cap converts.
 #[tokio::test]
 async fn pdf_over_the_page_cap_is_refused_before_conversion() {
-    let h = harness(&[]).await;
+    // One worker, so a refusal that kept its lease would stall the last
+    // request below instead of leaving it a spare worker.
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
     let pages = vec![PageSpec::letter(); 2001];
     let path = write_pdf(h.work.path(), "long.pdf", &pages);
     let s = status(
@@ -552,11 +554,13 @@ async fn pdf_over_the_page_cap_is_refused_before_conversion() {
     assert!(h.upload_dir_is_empty());
 
     let ok = write_pdf(h.work.path(), "ok.pdf", &vec![PageSpec::letter(); 2000]);
-    let r = h
-        .client
-        .extract_file(&ok, ExtractOptions::all())
-        .await
-        .unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(20),
+        h.client.extract_file(&ok, ExtractOptions::all()),
+    )
+    .await
+    .expect("a refusal must free its worker")
+    .unwrap();
     assert_eq!(r.metadata["format"], "pdf");
     assert_eq!(h.shared.calls().len(), 1);
 }
