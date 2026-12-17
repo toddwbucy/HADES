@@ -25,6 +25,10 @@ pub const REQUIRED_MODELS: &[&str] = &[
 /// `Config::from_lookup` for the measurement behind it.
 pub const DEFAULT_WORKERS: usize = 3;
 
+/// Pages a PDF may have when `HADES_EXTRACTOR_MAX_PAGES` is unset. See
+/// `Config::max_pages`.
+pub const DEFAULT_MAX_PAGES: usize = 2000;
+
 #[derive(thiserror::Error, Debug)]
 pub enum ConfigError {
     #[error("HADES_EXTRACTOR_DEVICE={0:?} is not supported; only cpu")]
@@ -52,6 +56,11 @@ pub struct Config {
     /// `None` means models never unload.
     pub idle_timeout: Option<Duration>,
     pub workers: usize,
+    /// A PDF with more pages is refused before conversion. `None` means no
+    /// cap. Admitted work is never cancelled, so without one a 200,000-page
+    /// file held a worker at about 5 cores for 28 minutes on VM 180, long
+    /// after its client gave up (docs/evidence/extractor-deployment-checks-2026-12-17.json).
+    pub max_pages: Option<usize>,
     pub models_dir: PathBuf,
 }
 
@@ -130,6 +139,13 @@ impl Config {
             });
         }
 
+        let max_pages: usize = parse_num(
+            "HADES_EXTRACTOR_MAX_PAGES",
+            get("HADES_EXTRACTOR_MAX_PAGES"),
+            DEFAULT_MAX_PAGES,
+        )?;
+        let max_pages = (max_pages > 0).then_some(max_pages);
+
         let models_dir = get("DOCLING_RS_MODELS_DIR")
             .map(PathBuf::from)
             .ok_or(ConfigError::MissingModelsDir)?;
@@ -142,6 +158,7 @@ impl Config {
             formula_enrichment,
             idle_timeout,
             workers,
+            max_pages,
             models_dir,
         })
     }
@@ -265,6 +282,36 @@ mod tests {
         for (v, want) in [("true", true), ("1", true), ("false", false), ("0", false)] {
             let c = load_with(&d, &[("HADES_EXTRACTOR_OCR", v)]).unwrap();
             assert_eq!(c.ocr, want, "{v}");
+        }
+    }
+
+    #[test]
+    fn max_pages_defaults_to_2000() {
+        let d = models_dir();
+        assert_eq!(load_with(&d, &[]).unwrap().max_pages, Some(2000));
+    }
+
+    #[test]
+    fn max_pages_zero_means_no_cap() {
+        let d = models_dir();
+        let c = load_with(&d, &[("HADES_EXTRACTOR_MAX_PAGES", "0")]).unwrap();
+        assert_eq!(c.max_pages, None);
+    }
+
+    #[test]
+    fn max_pages_must_be_a_plain_number() {
+        let d = models_dir();
+        for bad in ["-1", " 2000", "2k", ""] {
+            assert!(
+                matches!(
+                    load_with(&d, &[("HADES_EXTRACTOR_MAX_PAGES", bad)]),
+                    Err(ConfigError::Invalid {
+                        key: "HADES_EXTRACTOR_MAX_PAGES",
+                        ..
+                    })
+                ),
+                "{bad:?} must be refused"
+            );
         }
     }
 

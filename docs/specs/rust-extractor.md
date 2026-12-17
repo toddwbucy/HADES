@@ -317,12 +317,15 @@ for the system unit, or from the user unit's environment.
 | `HADES_EXTRACTOR_FORMULA_ENRICHMENT` | `true` | formula LaTeX |
 | `HADES_EXTRACTOR_IDLE_TIMEOUT` | `900` | seconds before models unload, `0` never |
 | `HADES_EXTRACTOR_WORKERS` | `3` | conversions at once, measured on VM 180 (see "Memory budget") |
+| `HADES_EXTRACTOR_MAX_PAGES` | `2000` | a PDF over this many pages is refused before conversion, `0` no cap |
 | `DOCLING_RS_MODELS_DIR` | none, required | model directory |
 
 - The service refuses to start if:
   - `HADES_EXTRACTOR_DEVICE` is set to anything but `cpu`.
   - `HADES_EXTRACTOR_FALLBACK` is set at all. This is a hard error today.
   - The models directory is missing, or a required model is absent.
+  - A numeric setting does not parse, `HADES_EXTRACTOR_MAX_PAGES` included
+    (`2k`, `-1`, empty). Exit 2, with the setting named.
   - Library stderr cannot be diverted to `/dev/null`. docling.rs and ONNX
     Runtime write document content to stderr, which is the journal. Exit 2.
 - A request whose `use_ocr` differs from the service's OCR setting is refused,
