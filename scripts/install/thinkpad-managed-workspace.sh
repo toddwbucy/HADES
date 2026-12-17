@@ -661,49 +661,63 @@ combined_backup() {
 # The extractor unit must run the Rust binary. A Python `-m extraction.server` unit
 # stops working once the checkout carries the s9 removal, and HADES_EXTRACTOR_FALLBACK
 # is a startup error in the binary; either would surface only as a failed unit after the
-# daemon was already restarted. Read-only: the unit file is inspected like the daemon's,
-# and nothing is installed or started (the build and the 2.1 GB model fetch stay manual).
-# The effective unit is the base file plus $UNIT_DIR/hades-extractor.service.d/*.conf in
-# lexical order, with systemd's reset rule: an empty assignment clears what came before
-# for that key. Drop-ins elsewhere (/etc/systemd/user, /run) are not read, so the check
-# stays file-based under $UNIT_DIR, where HADES_MW_UNIT_DIR points the tests.
+# daemon was already restarted. Read-only, and nothing is installed or started (the
+# build and the 2.1 GB model fetch stay manual). systemd is asked for the effective
+# configuration rather than the unit files being parsed here: drop-ins in any unit
+# directory, appended ExecStart= commands, `Environment = X` spacing, quoting and
+# EnvironmentFile= wildcards are all its rules, and a copy of them in bash drifts.
 check_extractor_unit() {
-  local unit=$UNIT_DIR/hades-extractor.service fix file path key value exec_start=""
-  local -a files=("$unit") envs=() envfiles=()
+  local fix shown load reload exec_line env_line files_line count path file
+  local -a candidates
   fix="install deploy/systemd/hades-extractor.service and extractor.env.example as"
   fix+=" described in deploy/systemd/README.md (Extraction service), then re-run"
-  [[ -f $unit ]] ||
-    { refuse "the user unit $unit is missing; $fix"; return 0; }
-  for path in "$unit.d"/*.conf; do [[ -f $path ]] && files+=("$path"); done
-  for path in "${files[@]}"; do
-    while IFS= read -r line || [[ -n $line ]]; do
-      key=${line%%=*}
-      value=${line#*=}
-      case $key in
-      ExecStart) exec_start=$value ;;
-      Environment) if [[ -z $value ]]; then envs=(); else envs+=("$value"); fi ;;
-      EnvironmentFile) if [[ -z $value ]]; then envfiles=(); else envfiles+=("$value"); fi ;;
-      esac
-    done < <(grep -E '^(ExecStart|Environment|EnvironmentFile)=' "$path")
-  done
-  if ! [[ $exec_start =~ hades-extractor([[:space:]]|$) ]]; then
-    refuse "$unit does not run hades-extractor (a Python extraction.server unit" \
-      "no longer works); $fix"
+  shown=$(systemctl --user show hades-extractor.service -p LoadState \
+    -p NeedDaemonReload -p ExecStart -p Environment -p EnvironmentFiles 2>/dev/null) ||
+    shown=""
+  load=$(sed -n 's/^LoadState=//p' <<<"$shown")
+  if [[ $load != loaded ]]; then
+    refuse "the user unit hades-extractor.service is not loaded (${load:-no answer}); $fix"
     return 0
   fi
-  if [[ ${envs[*]} == *HADES_EXTRACTOR_FALLBACK* ]]; then
-    refuse "$unit sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+  reload=$(sed -n 's/^NeedDaemonReload=//p' <<<"$shown")
+  if [[ $reload == yes ]]; then
+    refuse "the unit changed on disk; run systemctl --user daemon-reload and re-run"
     return 0
   fi
-  for path in "${envfiles[@]}"; do
-    file=${path#-}
-    file=${file//%h/$HOME}
-    [[ -f $file ]] || continue
-    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?HADES_EXTRACTOR_FALLBACK=' "$file"; then
-      refuse "$file sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
-      return 0
-    fi
-  done
+  exec_line=$(sed -n 's/^ExecStart=//p' <<<"$shown")
+  count=$(grep -o '{ path=' <<<"$exec_line" | wc -l)
+  path=$(sed -n 's/^{ path=\([^;]*[^ ;]\) *;.*/\1/p' <<<"$exec_line")
+  if ((count != 1)) || [[ ${path##*/} != hades-extractor ]]; then
+    refuse "hades-extractor.service must run exactly one command, hades-extractor" \
+      "(found $count, path ${path:-none}; a Python extraction.server unit no longer" \
+      "works); $fix"
+    return 0
+  fi
+  env_line=$(sed -n 's/^Environment=//p' <<<"$shown")
+  if grep -Eq '(^|[[:space:]"])HADES_EXTRACTOR_FALLBACK=' <<<"$env_line"; then
+    refuse "hades-extractor.service sets HADES_EXTRACTOR_FALLBACK, which is a startup" \
+      "error; remove it"
+    return 0
+  fi
+  # Entries read `PATH (ignore_errors=yes|no)`; PATH may be a glob.
+  files_line=$(sed -n 's/^EnvironmentFiles=//p' <<<"$shown" |
+    sed 's/[[:space:]]*(ignore_errors=[a-z]*)[[:space:]]*/\n/g')
+  shopt -s nullglob
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue
+    # shellcheck disable=SC2206
+    candidates=($path)
+    for file in "${candidates[@]}"; do
+      [[ -f $file ]] || continue
+      if grep -Eq '^[[:space:]]*(export[[:space:]]+)?HADES_EXTRACTOR_FALLBACK[[:space:]]*=' \
+        "$file"; then
+        shopt -u nullglob
+        refuse "$file sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+        return 0
+      fi
+    done
+  done <<<"$files_line"
+  shopt -u nullglob
   return 0
 }
 
