@@ -1,0 +1,156 @@
+{
+ "schema": "hades-extractor-page-cap-check/1",
+ "step": "s18",
+ "date_utc": "2026-12-17",
+ "machine": "VM 180 (Fedora 45, 12 vCPU), system unit hades-extractor.service, 3 workers, OCR on",
+ "binary_sha256": {
+  "s18": "3c794941349abb238fdb6500ae97cf5f744095e0a73c0319530a4f70c8d67f3b",
+  "pre_s18": "a608844d337c0247d49aaf33729eac723d758f19fedb7b35cf81f76c5eba61f8"
+ },
+ "binary_note": "s18 built from 157f9c2 (later commits change tests only); release, --locked",
+ "setting": "HADES_EXTRACTOR_MAX_PAGES unset, so the default 2000 applies",
+ "cap": {
+  "file": "pages_200k.pdf from scripts/tests/make_pdf_bombs.py, 27,778,364 bytes, 200,000 blank pages",
+  "before_s18": "DEADLINE_EXCEEDED at the 900 s client deadline, the worker kept converting for 28 min (docs/evidence/extractor-deployment-checks-2026-12-17.json)",
+  "client_deadline_s": 30,
+  "rows": [
+   {
+    "request": "path .pdf",
+    "outcome": "INVALID_ARGUMENT",
+    "detail": "PDF has 200000 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)",
+    "seconds": 0.554,
+    "NRestarts": "0"
+   },
+   {
+    "request": "path .bin",
+    "outcome": "INVALID_ARGUMENT",
+    "detail": "PDF has 200000 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)",
+    "seconds": 0.447,
+    "NRestarts": "0"
+   },
+   {
+    "request": "upload .pdf",
+    "outcome": "OUT_OF_RANGE",
+    "detail": "Error, decoded message length too large: found 27778385 bytes, the limit is: 16777216 bytes",
+    "seconds": 0.041,
+    "NRestarts": "0"
+   }
+  ],
+  "upload_note": "the 27.8 MB upload is refused by the existing 16 MiB gRPC message limit before the cap; the cap on uploads is covered by the contract tests"
+ },
+ "corpus": {
+  "request": "Extract by path, use_ocr=false (service policy: OCR on), tables, equations, images, client deadline 900 s, one at a time",
+  "result": "12 of 12 identical before and after: outcome, chars, full_text sha256, tables, equations, images, num_pages",
+  "NRestarts_after": 0,
+  "rows": [
+   {
+    "file": "corpus-2607.08716v1.pdf",
+    "full_text_sha256": "c119d119b885d7a3fcd2a88833e15ad8753331f4aeb2c3419117037707b2c2ad",
+    "chars": 51190,
+    "num_pages": "12",
+    "secs_pre_s18": 24.4,
+    "secs_s18": 22.5,
+    "identical": true
+   },
+   {
+    "file": "corpus-2608.17528v1.pdf",
+    "full_text_sha256": "640201197f99c154bcfb7399aa3cbdf97bfea7313e8096af7c6702c9f1caf35e",
+    "chars": 69980,
+    "num_pages": "21",
+    "secs_pre_s18": 81.2,
+    "secs_s18": 68.9,
+    "identical": true
+   },
+   {
+    "file": "corpus-2611.06500v1.pdf",
+    "full_text_sha256": "59b9735eff808e6b1a207bcfd290d39d0632f63a54b8264ec0ed4e38cb4aa623",
+    "chars": 75586,
+    "num_pages": "17",
+    "secs_pre_s18": 73.1,
+    "secs_s18": 54.6,
+    "identical": true
+   },
+   {
+    "file": "corpus-BourdieuTechandTech.pdf",
+    "full_text_sha256": "43a6fa9b0f87c53a7ab21b1aa2bf0da4e40c537992eb7558f39e97e7c3bbcdc5",
+    "chars": 67870,
+    "num_pages": "23",
+    "secs_pre_s18": 1.6,
+    "secs_s18": 1.6,
+    "identical": true
+   },
+   {
+    "file": "corpus-chart-tapered-p9.png",
+    "full_text_sha256": "b3ceba83c87b7c5ca771c488a201bbd06fbc177fbb7e91572051a144230a90c0",
+    "chars": 396,
+    "num_pages": "1",
+    "secs_pre_s18": 1.7,
+    "secs_s18": 1.4,
+    "identical": true
+   },
+   {
+    "file": "corpus-diagram-agent.png",
+    "full_text_sha256": "3c9384cec6e3d519c27fca41e527599ef5507e5f2c5c4d5621fe9abdd942910d",
+    "chars": 871,
+    "num_pages": "1",
+    "secs_pre_s18": 2.4,
+    "secs_s18": 2.2,
+    "identical": true
+   },
+   {
+    "file": "corpus-Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "full_text_sha256": "ee9fa21673343b48744c5d5324150cd5e696c093f6d81b07b235304b3cd77671",
+    "chars": 47679,
+    "num_pages": "15",
+    "secs_pre_s18": 176.5,
+    "secs_s18": 124.2,
+    "identical": true
+   },
+   {
+    "file": "corpus-Latour_Mixing.pdf",
+    "full_text_sha256": "76ff75e1ef6d1634f8a1df4fdce15cb96a17aaad5e2f84ba79ffab109b5ca8da",
+    "chars": 55229,
+    "num_pages": "13",
+    "secs_pre_s18": 19.7,
+    "secs_s18": 17.4,
+    "identical": true
+   },
+   {
+    "file": "corpus-page-render-tapered-p2.png",
+    "full_text_sha256": "d9496e7cf85b07dcacb91e442ab15971154318757f3147f55d0db880c81f562c",
+    "chars": 4138,
+    "num_pages": "1",
+    "secs_pre_s18": 4.7,
+    "secs_s18": 4.5,
+    "identical": true
+   },
+   {
+    "file": "corpus-photo-lake.jpg",
+    "full_text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "chars": 0,
+    "num_pages": "1",
+    "secs_pre_s18": 1.0,
+    "secs_s18": 1.0,
+    "identical": true
+   },
+   {
+    "file": "corpus-Tapered_Language_Models_2606.23670v1.pdf",
+    "full_text_sha256": "33c4afd348a0e6b7daec43c1cca2f80e749d8791048986ded755d800eda09cc2",
+    "chars": 66999,
+    "num_pages": "15",
+    "secs_pre_s18": 32.8,
+    "secs_s18": 30.0,
+    "identical": true
+   },
+   {
+    "file": "corpus-tapered.tar.gz",
+    "full_text_sha256": "f1246c7f7850ab441509e02ec4379b11091403874a2327956eb98383b1edbe29",
+    "chars": 46490,
+    "num_pages": "0",
+    "secs_pre_s18": 1.6,
+    "secs_s18": 1.6,
+    "identical": true
+   }
+  ]
+ }
+}

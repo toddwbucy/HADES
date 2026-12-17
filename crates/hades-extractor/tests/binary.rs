@@ -381,3 +381,43 @@ fn undiverted_stderr_refuses_to_start() {
     assert!(!log.contains("extraction service ready"), "{log}");
     assert!(!socket.exists(), "no socket is bound");
 }
+
+/// A page cap that does not parse stops the service before it binds, with the
+/// configuration exit code and the setting named in the journal.
+#[test]
+fn bad_max_pages_exits_2() {
+    let models = fake_models();
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hades-extractor"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HADES_EXTRACTOR_SOCKET", dir.path().join("x.sock"))
+        .env("DOCLING_RS_MODELS_DIR", models.path())
+        .env("HADES_EXTRACTOR_MAX_PAGES", "2k")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Bounded: a service that ignored the setting would run until killed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.and_then(|s| s.code()), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("HADES_EXTRACTOR_MAX_PAGES"),
+        "journal must name the setting: {stderr}"
+    );
+    assert!(!dir.path().join("x.sock").exists());
+}

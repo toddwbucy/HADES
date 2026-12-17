@@ -260,6 +260,7 @@ mod tests {
             formula_enrichment: true,
             idle_timeout: None,
             workers: 1,
+            max_pages: Some(crate::config::DEFAULT_MAX_PAGES),
             models_dir: PathBuf::from("/nonexistent/models"),
         }
     }

@@ -93,6 +93,7 @@ async fn model_free_harness() -> Harness {
         formula_enrichment: true,
         idle_timeout: None,
         workers: 1,
+        max_pages: Some(hades_extractor::config::DEFAULT_MAX_PAGES),
         models_dir: PathBuf::from("/nonexistent/hades-extractor-models"),
     })
     .await

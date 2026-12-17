@@ -34,7 +34,7 @@ use hades_proto::extraction::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 use crate::archive::{ArchiveKind, ArchiveLimits, UnpackedSource, probe, unpack_latex};
 use crate::config::Config;
@@ -351,15 +351,93 @@ impl Scanned {
     }
 }
 
-/// A failed extraction, which reaches the client as INTERNAL with this
-/// message: every failure past admission is INTERNAL, as it was in Python.
-/// A `String` rather than a `tonic::Status`, which is 176 bytes and would set
-/// the size of every `Result` here (`clippy::result_large_err`).
+/// A failed extraction: the gRPC code and message the client gets. Every
+/// failure past admission is INTERNAL, as it was in Python, except a PDF over
+/// the page cap (s18), which is the request's fault and so INVALID_ARGUMENT.
+/// A code and a `String` rather than a `tonic::Status`, which is 176 bytes and
+/// would set the size of every `Result` here (`clippy::result_large_err`).
 #[derive(Debug)]
-struct Failure(String);
+struct Failure {
+    code: Code,
+    msg: String,
+}
 
 fn internal(msg: impl Into<String>) -> Failure {
-    Failure(msg.into())
+    Failure {
+        code: Code::Internal,
+        msg: msg.into(),
+    }
+}
+
+fn invalid_argument(msg: impl Into<String>) -> Failure {
+    Failure {
+        code: Code::InvalidArgument,
+        msg: msg.into(),
+    }
+}
+
+/// Refuse a PDF over `max_pages` before anything else reads it. The count is
+/// docling.rs's own (`pdf_page_count`: its object model, rendering nothing),
+/// so the cap sees the document the conversion would. A count that fails is
+/// not a refusal: the conversion runs and reports its own error, so the cap
+/// adds no failure for a damaged file (spec, "A count that fails").
+fn check_page_cap(bytes: &[u8], cap: usize) -> Result<(), Failure> {
+    match docling::pdf_page_count(bytes, None) {
+        Ok(n) if n > cap => {
+            tracing::warn!(pages = n, cap, "PDF refused: over the page cap");
+            Err(invalid_argument(format!(
+                "PDF has {n} pages, over HADES_EXTRACTOR_MAX_PAGES ({cap})"
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::debug!(error = %e, "page count failed; converting anyway");
+            Ok(())
+        }
+    }
+}
+
+/// The cap for a file the route already knows is a PDF.
+fn cap_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
+    let Some(cap) = max_pages else {
+        return Ok(());
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => check_page_cap(&bytes, cap),
+        Err(e) => {
+            tracing::debug!(error = %e, "page count skipped: file unreadable");
+            Ok(())
+        }
+    }
+}
+
+/// The cap for a file on the generic route. docling.rs picks the format from
+/// the extension and, for one its table does not know or none, from the
+/// bytes (`SourceDocument::from_file`), so a PDF named `.bin` reaches its
+/// PDF pipeline here. The same rule decides whether the cap applies; a known
+/// extension is never read twice.
+fn cap_sniffed_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
+    let Some(cap) = max_pages else {
+        return Ok(());
+    };
+    let known = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .and_then(|e| docling::InputFormat::from_extension(&e));
+    if known.is_some() {
+        return Ok(());
+    }
+    match std::fs::read(path) {
+        Ok(bytes) if docling::InputFormat::detect(&bytes) == Some(docling::InputFormat::Pdf) => {
+            check_page_cap(&bytes, cap)
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::debug!(error = %e, "page count skipped: file unreadable");
+            Ok(())
+        }
+    }
 }
 
 /// Path checks shared by every route, with Python's messages. A FIFO or a
@@ -628,6 +706,9 @@ impl<C: Converter> Inner<C> {
         let (target, scanned, unpacked): (PathBuf, Scanned, Option<UnpackedSource>) = match route {
             Route::DoclingPdf => {
                 ocr_policy()?;
+                // Before `detect_scanned`, which walks every page with lopdf:
+                // a refused file is read once, for the count, and no more.
+                cap_pdf(&path, self.config.max_pages)?;
                 (path.clone(), detect_scanned(&path), None)
             }
             Route::LatexArchive => match probe(&path, &self.limits) {
@@ -643,7 +724,12 @@ impl<C: Converter> Inner<C> {
                 // Python's LaTeX backend prefix, for the probe as well.
                 Err(e) => return Err(internal(format!("LaTeX extraction failed: {e}"))),
             },
-            Route::Docling | Route::MetsArchive | Route::Passthrough => {
+            Route::Docling => {
+                ocr_policy()?;
+                cap_sniffed_pdf(&path, self.config.max_pages)?;
+                (path.clone(), Scanned::No, None)
+            }
+            Route::MetsArchive | Route::Passthrough => {
                 ocr_policy()?;
                 (path.clone(), Scanned::No, None)
             }
@@ -914,7 +1000,7 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         match task.await {
             Ok(result) => result
                 .map(Response::new)
-                .map_err(|Failure(msg)| Status::internal(msg)),
+                .map_err(|Failure { code, msg }| Status::new(code, msg)),
             Err(_) => {
                 tracing::error!(?route, "extraction task failed");
                 Err(Status::internal("extraction task failed"))
@@ -1001,7 +1087,7 @@ mod tests {
         let path = dir.path().join("a.rst");
         std::fs::write(&path, b"12345").unwrap();
         assert_eq!(read_passthrough(&path, 5).unwrap(), b"12345");
-        let Failure(msg) = read_passthrough(&path, 4).unwrap_err();
+        let Failure { msg, .. } = read_passthrough(&path, 4).unwrap_err();
         assert_eq!(msg, "File size exceeds limit of 4 bytes");
     }
 }

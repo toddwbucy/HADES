@@ -521,6 +521,90 @@ async fn pdf_route_passes_scanned_verdict() {
     assert!(!calls[1].full_page_ocr);
 }
 
+/// s18: a PDF over `HADES_EXTRACTOR_MAX_PAGES` (default 2,000) is refused by
+/// name before a converter sees it, by path and as an upload, and the refusal
+/// frees its lease and its upload. A file of exactly the cap converts.
+#[tokio::test]
+async fn pdf_over_the_page_cap_is_refused_before_conversion() {
+    // One worker, so a refusal that kept its lease would stall the last
+    // request below instead of leaving it a spare worker.
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
+    let pages = vec![PageSpec::letter(); 2001];
+    let path = write_pdf(h.work.path(), "long.pdf", &pages);
+    let s = status(
+        h.client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert_eq!(
+        s.message(),
+        "PDF has 2001 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)"
+    );
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+
+    let s = status(
+        h.client
+            .extract_bytes("long.pdf", build_pdf(&pages), ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert!(h.upload_dir_is_empty());
+
+    let ok = write_pdf(h.work.path(), "ok.pdf", &vec![PageSpec::letter(); 2000]);
+    let r = tokio::time::timeout(
+        Duration::from_secs(20),
+        h.client.extract_file(&ok, ExtractOptions::all()),
+    )
+    .await
+    .expect("a refusal must free its worker")
+    .unwrap();
+    assert_eq!(r.metadata["format"], "pdf");
+    assert_eq!(h.shared.calls().len(), 1);
+}
+
+/// docling.rs reads a file whose extension it does not know by its bytes, so
+/// a PDF named `.bin`, or with no extension, reaches its PDF pipeline through
+/// the generic route. The cap follows the format docling.rs will use, not the
+/// route's extension.
+#[tokio::test]
+async fn pdf_bytes_under_another_name_are_capped() {
+    let h = harness(&[]).await;
+    let bytes = build_pdf(&vec![PageSpec::letter(); 2001]);
+    for name in ["long.bin", "long"] {
+        let path = h.file(name, &bytes);
+        let s = status(
+            h.client
+                .extract_file(&path, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(s.code(), Code::InvalidArgument, "{name}");
+    }
+    let s = status(
+        h.client
+            .extract_bytes("long.bin", bytes, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+    assert!(h.upload_dir_is_empty());
+}
+
+#[tokio::test]
+async fn page_cap_zero_converts_any_length() {
+    let h = harness(&[("HADES_EXTRACTOR_MAX_PAGES", "0")]).await;
+    let path = write_pdf(h.work.path(), "long.pdf", &vec![PageSpec::letter(); 2001]);
+    h.client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(h.shared.calls().len(), 1);
+}
+
 #[tokio::test]
 async fn undetectable_pdf_converts_with_auto_ocr() {
     let h = harness(&[]).await;
