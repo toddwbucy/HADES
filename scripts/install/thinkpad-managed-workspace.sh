@@ -658,6 +658,34 @@ combined_backup() {
   run cp "$BACKUP_DIR/manifest.json" "$RECORD/$name-manifest.json"
 }
 
+# The extractor unit must run the Rust binary. A Python `-m extraction.server` unit
+# stops working once the checkout carries the s9 removal, and HADES_EXTRACTOR_FALLBACK
+# is a startup error in the binary; either would surface only as a failed unit after the
+# daemon was already restarted. Read-only: the unit file is inspected like the daemon's,
+# and nothing is installed or started (the build and the 2.1 GB model fetch stay manual).
+check_extractor_unit() {
+  local unit=$UNIT_DIR/hades-extractor.service fix file path
+  fix="install deploy/systemd/hades-extractor.service and extractor.env.example as"
+  fix+=" described in deploy/systemd/README.md (Extraction service), then re-run"
+  [[ -f $unit ]] ||
+    refuse "the user unit $unit is missing; $fix"
+  grep -Eq '^ExecStart=.*hades-extractor([[:space:]]|$)' "$unit" ||
+    refuse "$unit does not run hades-extractor (a Python extraction.server unit" \
+      "no longer works); $fix"
+  if grep -Eq '^Environment=.*HADES_EXTRACTOR_FALLBACK' "$unit"; then
+    refuse "$unit sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+  fi
+  while IFS= read -r path; do
+    file=${path#-}
+    file=${file//%h/$HOME}
+    [[ -f $file ]] || continue
+    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?HADES_EXTRACTOR_FALLBACK=' "$file"; then
+      refuse "$file sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+    fi
+  done < <(sed -n 's/^EnvironmentFile=//p' "$unit")
+  return 0
+}
+
 # Steps ---------------------------------------------------------------------------------
 
 act_install_main() {
@@ -666,6 +694,7 @@ act_install_main() {
 s = runpy.run_path(sys.argv[1])["snapshot"]()
 print(json.dumps(s, sort_keys=True))' "$LOCAL_INSTALL/preflight-224.py")
   if [[ ! -f $STATE/install-main.checked ]]; then
+    check_extractor_unit
     if ! installed_build; then
       check_hashes "$HADES_SHA256" "$BUILD/hades" "$VIEWER_SHA256" "$BUILD/hades-viewer"
       [[ -f $LOCAL_INSTALL/preflight-224.py ]] || refuse "the private preflight is missing"

@@ -4,6 +4,7 @@ Each test runs the script against scratch git repositories, a scratch data direc
 and stub commands: a fake `hades` that answers from files, and a `systemctl` that
 fails, first on PATH, so no run can reach a live unit, database or provider.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -125,8 +126,8 @@ class ScriptRun(unittest.TestCase):
         return result.returncode, result.stdout + result.stderr
 
 
-class CheckoutPin(ScriptRun):
-    """install-main holds the checkout's services tree at the installer's own commit."""
+class CheckoutFixture(ScriptRun):
+    """A scratch checkout and installer repository for install-main runs."""
 
     def setUp(self):
         """Build a repository whose installer commit changes services/ after main."""
@@ -150,6 +151,10 @@ class CheckoutPin(ScriptRun):
         (self.state / "install-main.checked").write_text("backup\n")
         self.env.update(HADES_MW_CHECKOUT=str(self.checkout),
                         HADES_MW_MAIN_COMMIT=self.main_commit)
+
+
+class CheckoutPin(CheckoutFixture):
+    """install-main holds the checkout's services tree at the installer's own commit."""
 
     def head(self):
         """Return the checkout's HEAD commit."""
@@ -293,6 +298,80 @@ class IngestGates(ScriptRun):
     def test_ceiling_passing_while_the_inventory_fails_blocks_ingest(self):
         """The inventory gate holds on its own when the ceiling question passes."""
         self.assert_one_gate_alone_blocks(BAD_HITS, GOOD_CEILING)
+
+
+class ExtractorUnitCheck(CheckoutFixture):
+    """install-main refuses before acting unless the user extractor unit runs the Rust binary."""
+
+    GOOD = "[Service]\nEnvironmentFile=%h/.config/hades/extractor.env\n" \
+           "ExecStart=%h/.local/bin/hades-extractor\n"
+
+    def setUp(self):
+        """Start from a checkout with no recorded install-main state."""
+        super().setUp()
+        (self.state / "install-main.checked").unlink()
+        # Executables that hash as the prior build make install-main pending, not
+        # blocked, so the run reaches the step's first action.
+        hashes = {}
+        for name in ("hades", "hades-viewer"):
+            (self.bin / name).write_text(f"#!/bin/sh\n# {name}\n")
+            hashes[name] = hashlib.sha256((self.bin / name).read_bytes()).hexdigest()
+        self.env.update(HADES_MW_PRIOR_HADES_SHA256=hashes["hades"],
+                        HADES_MW_PRIOR_VIEWER_SHA256=hashes["hades-viewer"])
+
+    def unit(self, text):
+        """Install TEXT as the scratch user hades-extractor.service."""
+        units = self.root / "units"
+        units.mkdir(exist_ok=True)
+        (units / "hades-extractor.service").write_text(text)
+
+    def check(self):
+        """Run install-main with no recorded state; return (exit code, output)."""
+        code, out = self.run_script("install-main", script=self.script)
+        # No run may reach a live unit: the stub systemctl would log any call.
+        self.assertFalse((self.root / "systemctl.log").exists(), out)
+        return code, out
+
+    def test_a_missing_unit_is_refused_naming_the_template(self):
+        """No user unit: the message names the template and the install snippet."""
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("hades-extractor.service is missing", out)
+        self.assertIn("deploy/systemd/hades-extractor.service", out)
+
+    def test_a_python_unit_is_refused(self):
+        """A `-m extraction.server` unit does not run the Rust binary."""
+        self.unit("[Service]\nExecStart=/x/.venv/bin/python -m extraction.server\n")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("does not run hades-extractor", out)
+
+    def test_the_fallback_variable_in_the_unit_is_refused(self):
+        """HADES_EXTRACTOR_FALLBACK in an Environment= line is a startup error."""
+        self.unit(self.GOOD + "Environment=HADES_EXTRACTOR_FALLBACK=1\n")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HADES_EXTRACTOR_FALLBACK", out)
+
+    def test_the_fallback_variable_in_the_env_file_is_refused(self):
+        """The check follows EnvironmentFile=, expanding %h to the home directory."""
+        env = self.root / ".config" / "hades"
+        env.mkdir(parents=True)
+        (env / "extractor.env").write_text("HADES_EXTRACTOR_FALLBACK=true\n")
+        self.unit(self.GOOD)
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("extractor.env sets HADES_EXTRACTOR_FALLBACK", out)
+
+    def test_a_good_unit_passes_the_check(self):
+        """A Rust unit with a clean env file gets past the check (and fails later)."""
+        env = self.root / ".config" / "hades"
+        env.mkdir(parents=True)
+        (env / "extractor.env").write_text("# HADES_EXTRACTOR_FALLBACK is not set\n")
+        self.unit(self.GOOD)
+        code, out = self.check()
+        self.assertNotIn("does not run", out)
+        self.assertNotIn("is missing; install", out)
 
 
 if __name__ == "__main__":

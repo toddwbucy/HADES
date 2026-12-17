@@ -19,6 +19,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A user-level `hades-extractor` unit and env template in `deploy/systemd/`
+  (`hades-extractor.service`, `extractor.env.example`), with an install snippet
+  in its README (s13). `install-main` in the managed-workspace installer now
+  refuses, read-only and before changing anything, when the user unit is
+  missing, does not run `hades-extractor`, or sets `HADES_EXTRACTOR_FALLBACK`;
+  it still does not build or start the extractor. `docs/installation.md` and
+  `docs/installation-thinkpad-services.md` describe the Rust unit in place of
+  the superseded Python one.
 - The design and plan for retiring the Python Docling extractor (s9):
   `docs/specs/retire-python-docling.md` and
   `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
