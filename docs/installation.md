@@ -121,13 +121,18 @@ runtime directory. They must run **before** step 4 because the config
 file's group ownership references `hades`.
 
 ```bash
+# A minimal Fedora 45 install has neither folder yet (VM 180, 2026-12-16).
+sudo install -d -m 755 /etc/sysusers.d /etc/tmpfiles.d
 sudo install -m 644 services/systemd/hades-sysusers.conf  /etc/sysusers.d/hades.conf
 sudo install -m 644 services/systemd/hades-tmpfiles.conf  /etc/tmpfiles.d/hades.conf
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create
 ```
 
-After this, `getent group hades` should show the group exists.
+After this, `getent group hades` should show the group exists. The file asks
+for UID and GID 985. Where another group already holds GID 985, as
+`arango-rw` does on a proxy-only host, `systemd-sysusers` says so and picks a
+free GID. Nothing in HADES depends on the number.
 
 ## 4. Install the binary
 
@@ -334,7 +339,9 @@ See [its retirement](specs/retire-python-docling.md). The design is in
    `/etc/hades/extractor.conf`.
 
    ```bash
-   sudo apt-get install -y fonts-liberation fonts-dejavu-core
+   sudo apt-get install -y fonts-liberation fonts-dejavu-core   # Debian, Ubuntu
+   sudo dnf install -y liberation-sans-fonts liberation-serif-fonts \
+     liberation-mono-fonts dejavu-sans-fonts                   # Fedora
    ```
 
 5. Start it:

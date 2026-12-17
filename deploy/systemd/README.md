@@ -31,9 +31,9 @@ that this unit exists, runs `hades-extractor` and sets no
 takes minutes and the model fetch is 2.1 GB.
 
 ```bash
-cargo build --release -p hades-extractor
+cargo build --release --locked -p hades-extractor
 install -m 755 target/release/hades-extractor ~/.local/bin/
-scripts/install/fetch_docling_models.sh          # pinned ONNX models
+scripts/install/fetch_docling_models.sh ~/.local/share/hades/docling-models  # pinned, 2.1 GB
 install -d ~/.config/systemd/user ~/.config/hades ~/.local/share/hades/run
 cp deploy/systemd/hades-extractor.service ~/.config/systemd/user/
 cp deploy/systemd/extractor.env.example ~/.config/hades/extractor.env

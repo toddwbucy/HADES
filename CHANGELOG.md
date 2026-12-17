@@ -26,7 +26,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   missing, does not run `hades-extractor`, or sets `HADES_EXTRACTOR_FALLBACK`;
   it still does not build or start the extractor. `docs/installation.md` and
   `docs/installation-thinkpad-services.md` describe the Rust unit in place of
-  the superseded Python one.
+  the superseded Python one. The install guide covers Fedora 45: create
+  `/etc/sysusers.d` and `/etc/tmpfiles.d` first, a taken GID 985 is reassigned,
+  and the fallback fonts' Fedora package names.
 - The design and plan for retiring the Python Docling extractor (s9):
   `docs/specs/retire-python-docling.md` and
   `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
