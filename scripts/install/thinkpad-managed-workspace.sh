@@ -663,26 +663,47 @@ combined_backup() {
 # is a startup error in the binary; either would surface only as a failed unit after the
 # daemon was already restarted. Read-only: the unit file is inspected like the daemon's,
 # and nothing is installed or started (the build and the 2.1 GB model fetch stay manual).
+# The effective unit is the base file plus $UNIT_DIR/hades-extractor.service.d/*.conf in
+# lexical order, with systemd's reset rule: an empty assignment clears what came before
+# for that key. Drop-ins elsewhere (/etc/systemd/user, /run) are not read, so the check
+# stays file-based under $UNIT_DIR, where HADES_MW_UNIT_DIR points the tests.
 check_extractor_unit() {
-  local unit=$UNIT_DIR/hades-extractor.service fix file path
+  local unit=$UNIT_DIR/hades-extractor.service fix file path key value exec_start=""
+  local -a files=("$unit") envs=() envfiles=()
   fix="install deploy/systemd/hades-extractor.service and extractor.env.example as"
   fix+=" described in deploy/systemd/README.md (Extraction service), then re-run"
   [[ -f $unit ]] ||
-    refuse "the user unit $unit is missing; $fix"
-  grep -Eq '^ExecStart=.*hades-extractor([[:space:]]|$)' "$unit" ||
+    { refuse "the user unit $unit is missing; $fix"; return 0; }
+  for path in "$unit.d"/*.conf; do [[ -f $path ]] && files+=("$path"); done
+  for path in "${files[@]}"; do
+    while IFS= read -r line || [[ -n $line ]]; do
+      key=${line%%=*}
+      value=${line#*=}
+      case $key in
+      ExecStart) exec_start=$value ;;
+      Environment) if [[ -z $value ]]; then envs=(); else envs+=("$value"); fi ;;
+      EnvironmentFile) if [[ -z $value ]]; then envfiles=(); else envfiles+=("$value"); fi ;;
+      esac
+    done < <(grep -E '^(ExecStart|Environment|EnvironmentFile)=' "$path")
+  done
+  if ! [[ $exec_start =~ hades-extractor([[:space:]]|$) ]]; then
     refuse "$unit does not run hades-extractor (a Python extraction.server unit" \
       "no longer works); $fix"
-  if grep -Eq '^Environment=.*HADES_EXTRACTOR_FALLBACK' "$unit"; then
-    refuse "$unit sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+    return 0
   fi
-  while IFS= read -r path; do
+  if [[ ${envs[*]} == *HADES_EXTRACTOR_FALLBACK* ]]; then
+    refuse "$unit sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+    return 0
+  fi
+  for path in "${envfiles[@]}"; do
     file=${path#-}
     file=${file//%h/$HOME}
     [[ -f $file ]] || continue
     if grep -Eq '^[[:space:]]*(export[[:space:]]+)?HADES_EXTRACTOR_FALLBACK=' "$file"; then
       refuse "$file sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+      return 0
     fi
-  done < <(sed -n 's/^EnvironmentFile=//p' "$unit")
+  done
   return 0
 }
 
@@ -693,8 +714,12 @@ act_install_main() {
   snapshot=(python3 -c 'import json, runpy, sys
 s = runpy.run_path(sys.argv[1])["snapshot"]()
 print(json.dumps(s, sort_keys=True))' "$LOCAL_INSTALL/preflight-224.py")
-  if [[ ! -f $STATE/install-main.checked ]]; then
+  # The marker certifies the earlier executable checks, not that the extractor unit
+  # suits the checkout about to be installed, so every run that acts checks the unit.
+  if [[ ! -f $STATE/install-main.checked ]] || ! checkout_at_installer; then
     check_extractor_unit
+  fi
+  if [[ ! -f $STATE/install-main.checked ]]; then
     if ! installed_build; then
       check_hashes "$HADES_SHA256" "$BUILD/hades" "$VIEWER_SHA256" "$BUILD/hades-viewer"
       [[ -f $LOCAL_INSTALL/preflight-224.py ]] || refuse "the private preflight is missing"

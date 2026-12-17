@@ -151,6 +151,11 @@ class CheckoutFixture(ScriptRun):
         (self.state / "install-main.checked").write_text("backup\n")
         self.env.update(HADES_MW_CHECKOUT=str(self.checkout),
                         HADES_MW_MAIN_COMMIT=self.main_commit)
+        # install-main now checks the extractor unit whenever it has work to do.
+        units = self.root / "units"
+        units.mkdir()
+        (units / "hades-extractor.service").write_text(
+            "[Service]\nExecStart=%h/.local/bin/hades-extractor\n")
 
 
 class CheckoutPin(CheckoutFixture):
@@ -310,6 +315,7 @@ class ExtractorUnitCheck(CheckoutFixture):
         """Start from a checkout with no recorded install-main state."""
         super().setUp()
         (self.state / "install-main.checked").unlink()
+        (self.root / "units" / "hades-extractor.service").unlink()
         # Executables that hash as the prior build make install-main pending, not
         # blocked, so the run reaches the step's first action.
         hashes = {}
@@ -372,6 +378,46 @@ class ExtractorUnitCheck(CheckoutFixture):
         code, out = self.check()
         self.assertNotIn("does not run", out)
         self.assertNotIn("is missing; install", out)
+
+    def dropin(self, text, name="10-local.conf"):
+        """Install TEXT as a drop-in of the scratch extractor unit."""
+        directory = self.root / "units" / "hades-extractor.service.d"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(text)
+
+    def test_a_dropin_that_sets_the_fallback_variable_is_refused(self):
+        """A drop-in's Environment= counts toward the effective unit."""
+        self.unit(self.GOOD)
+        self.dropin("[Service]\nEnvironment=HADES_EXTRACTOR_FALLBACK=1\n")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("HADES_EXTRACTOR_FALLBACK", out)
+
+    def test_a_dropin_that_replaces_execstart_is_refused(self):
+        """An empty ExecStart= resets the base value; the replacement is judged."""
+        self.unit(self.GOOD)
+        self.dropin("[Service]\nExecStart=\nExecStart=/x/python -m extraction.server\n")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("does not run hades-extractor", out)
+
+    def test_a_dropin_that_resets_environment_clears_the_fallback_variable(self):
+        """An empty Environment= drops the base unit's assignment, so the unit passes."""
+        self.unit(self.GOOD + "Environment=HADES_EXTRACTOR_FALLBACK=1\n")
+        self.dropin("[Service]\nEnvironment=\n")
+        code, out = self.check()
+        self.assertNotIn("HADES_EXTRACTOR_FALLBACK", out)
+        self.assertNotIn("does not run", out)
+
+    def test_a_marker_does_not_skip_the_check_when_the_checkout_needs_sync(self):
+        """A recorded install-main still refuses a Python unit before syncing."""
+        (self.state / "install-main.checked").write_text("backup\n")
+        self.git(self.checkout, "reset", "-q", "--hard", self.main_commit)
+        self.unit("[Service]\nExecStart=/x/python -m extraction.server\n")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("does not run hades-extractor", out)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.main_commit)
 
 
 if __name__ == "__main__":
