@@ -701,6 +701,16 @@ check_extractor_unit() {
       "error; remove it"
     return 0
   fi
+  # A user service also inherits the user manager's own environment (set-environment,
+  # environment.d), which the unit's Environment property does not show. A failed
+  # query reads as empty: the unit-level checks above still hold.
+  if systemctl --user show-environment 2>/dev/null |
+    grep -q '^HADES_EXTRACTOR_FALLBACK='; then
+    refuse "the systemd user manager's environment sets HADES_EXTRACTOR_FALLBACK, which" \
+      "hades-extractor.service inherits; run systemctl --user unset-environment" \
+      "HADES_EXTRACTOR_FALLBACK and remove it from environment.d"
+    return 0
+  fi
   # Entries read `PATH (ignore_errors=yes|no)`; PATH may be a glob.
   files_line=$(sed -n 's/^EnvironmentFiles=//p' <<<"$shown" |
     sed 's/[[:space:]]*(ignore_errors=[a-z]*)[[:space:]]*/\n/g')

@@ -47,11 +47,16 @@ else:
 
 STUB_SYSTEMCTL = """#!/bin/sh
 echo "systemctl $*" >> "$STUB_SYSTEMCTL_LOG"
-# Read-only `show hades-extractor.service` answers from a per-test fixture file.
+# Read-only `show hades-extractor.service` and `show-environment` answer from per-test
+# fixture files.
 case "$*" in
   *"show hades-extractor.service"*)
     if [ -n "$STUB_EXTRACTOR_SHOW" ] && [ -f "$STUB_EXTRACTOR_SHOW" ]; then
       cat "$STUB_EXTRACTOR_SHOW"; exit 0
+    fi ;;
+  *"show-environment"*)
+    if [ -n "$STUB_MANAGER_ENV" ] && [ -f "$STUB_MANAGER_ENV" ]; then
+      cat "$STUB_MANAGER_ENV"; exit 0
     fi ;;
 esac
 exit 1
@@ -353,7 +358,8 @@ class ExtractorUnitCheck(CheckoutFixture):
         # Only read-only `show` may reach systemctl; the stub logs every call.
         log = self.root / "systemctl.log"
         for line in (log.read_text().splitlines() if log.exists() else []):
-            self.assertIn(" show hades-extractor.service", line, out)
+            self.assertTrue(" show hades-extractor.service" in line
+                            or line.endswith(" show-environment"), line)
         return code, out
 
     def refused(self, text):
@@ -411,6 +417,14 @@ class ExtractorUnitCheck(CheckoutFixture):
         """HADES_EXTRACTOR_FALLBACK in the effective Environment is a startup error."""
         self.show(environment="A=b HADES_EXTRACTOR_FALLBACK=1")
         self.refused("HADES_EXTRACTOR_FALLBACK")
+
+    def test_the_fallback_variable_in_the_user_manager_environment_is_refused(self):
+        """The service inherits the manager's environment, which show does not list."""
+        self.show()
+        env = self.root / "manager.env"
+        env.write_text("HOME=/h\nHADES_EXTRACTOR_FALLBACK=1\n")
+        self.env["STUB_MANAGER_ENV"] = str(env)
+        self.refused("unset-environment HADES_EXTRACTOR_FALLBACK")
 
     def test_a_wildcard_environment_file_that_sets_the_fallback_is_refused(self):
         """The glob is expanded and a spaced assignment still counts."""
