@@ -371,8 +371,14 @@ class ExtractorUnitCheck(CheckoutFixture):
         self.assertIn(text, out)
 
     def passed(self):
-        """Assert the run got past the extractor check."""
+        """Assert the run got past the extractor check.
+
+        Positive evidence, not only absent refusal texts: the hash check that
+        follows the extractor check in install-main has to have run, so any
+        refusal from the check, whatever its wording, fails this assertion.
+        """
         code, out = self.check()
+        self.assertIn("+ sha256sum -c", out)
         self.assertNotIn("hades-extractor.service", out)
         self.assertNotIn("HADES_EXTRACTOR_FALLBACK", out)
 
