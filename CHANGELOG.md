@@ -322,6 +322,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The system `embedder.conf` now carries the measured gpu2 profile for the 16 GiB
+  RTX 2000 Ada (32,768 tokens, batch 1) instead of the code default of 15,000
+  tokens with batch 4, and sets `TRITON_CACHE_DIR` under `/var/cache/hades`
+  (s13). `hades-daemon.service` starts after `network-online.target`, which a
+  LAN MCP bind needs at boot, and the proxy-only drop-in after both proxies.
+
 - `services/pyproject.toml` declares `torchvision>=0.29.1` for the embedder.
   Jina V4's remote code builds a Qwen2-VL video processor at load, and
   transformers 4.52.4 raises ImportError without torchvision. Python Docling
@@ -472,6 +478,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   branch; outgoing-call behavior remains covered (#179, #186).
 
 ### Fixed
+
+- `docs/installation.md`: with MCP on, the daemon's default database is served to
+  every token holder, so the guide no longer leaves `_system` there, and the
+  system embedder install names three requirements found on VM 180: relabel
+  copied files for SELinux, name the model directory `jinaai--jina-embeddings-v4`,
+  and keep the Triton cache writable (s13, `docs/evidence/vm180-services-2026-12-17.json`).
 
 - `hades-extractor` scanned test `unreadable_page_logs_a_fixed_category` no longer
   flakes (about 6 runs in 40 saw empty log capture). The capture used a
