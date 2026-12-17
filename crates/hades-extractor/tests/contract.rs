@@ -521,6 +521,57 @@ async fn pdf_route_passes_scanned_verdict() {
     assert!(!calls[1].full_page_ocr);
 }
 
+/// s18: a PDF over `HADES_EXTRACTOR_MAX_PAGES` (default 2,000) is refused by
+/// name before a converter sees it, by path and as an upload, and the refusal
+/// frees its lease and its upload. A file of exactly the cap converts.
+#[tokio::test]
+async fn pdf_over_the_page_cap_is_refused_before_conversion() {
+    let h = harness(&[]).await;
+    let pages = vec![PageSpec::letter(); 2001];
+    let path = write_pdf(h.work.path(), "long.pdf", &pages);
+    let s = status(
+        h.client
+            .extract_file(&path, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert_eq!(
+        s.message(),
+        "PDF has 2001 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)"
+    );
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+
+    let s = status(
+        h.client
+            .extract_bytes("long.pdf", build_pdf(&pages), ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert!(h.upload_dir_is_empty());
+
+    let ok = write_pdf(h.work.path(), "ok.pdf", &vec![PageSpec::letter(); 2000]);
+    let r = h
+        .client
+        .extract_file(&ok, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(r.metadata["format"], "pdf");
+    assert_eq!(h.shared.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn page_cap_zero_converts_any_length() {
+    let h = harness(&[("HADES_EXTRACTOR_MAX_PAGES", "0")]).await;
+    let path = write_pdf(h.work.path(), "long.pdf", &vec![PageSpec::letter(); 2001]);
+    h.client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(h.shared.calls().len(), 1);
+}
+
 #[tokio::test]
 async fn undetectable_pdf_converts_with_auto_ocr() {
     let h = harness(&[]).await;
