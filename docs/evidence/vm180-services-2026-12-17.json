@@ -1,0 +1,146 @@
+{
+ "schema": "hades-vm180-services/1",
+ "step": "s13",
+ "date_utc": "2026-12-17",
+ "machine": "VM 180 (Fedora 45, 12 vCPU, 62 GiB, RTX 2000 Ada passed through as its only GPU), SELinux enforcing",
+ "redactions": "LAN addresses shown as <vm-lan-ip>; no passwords or tokens",
+ "revision": "main 1982f30",
+ "services": {
+  "hades-embedder.service": {
+   "unit": "services/systemd/hades-embedder.service with @SERVICES_DIR@=/opt/hades/services",
+   "enabled": true,
+   "config": "/etc/hades/embedder.conf: gpu2 profile, CUDA_VISIBLE_DEVICES=0, MAX_TOKENS 32768, BATCH_SIZE 1, 127.0.0.1:8087, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1, TRITON_CACHE_DIR=/var/cache/hades/triton",
+   "code": "services/ and proto/ at 1982f30 in /opt/hades (root-owned)",
+   "venv": "copy of the venv the gpu2 32k measurements used: torch 2.14.1+cu130, transformers 4.52.4, peft 0.15.2, accelerate 1.15.0, Python 3.12",
+   "model": "snapshot 853c867b in /var/lib/hades/models/jinaai--jina-embeddings-v4 (root:hades, 0750/0640), both weight shards and the adapter sha256-equal to the source copy"
+  },
+  "hades-daemon.service": {
+   "unit": "services/systemd/hades-daemon.service plus hades-daemon.service.d/proxy-only.conf, and a local drop-in ordering it after network-online and both proxies (now in the shipped unit and drop-in)",
+   "enabled": true,
+   "binary": "/usr/local/bin/hades at 1982f30, sha256 ebedb04365c4a52fe8c64c0d73b9a1c0187b5cbe619f608f447797e9b803c2b3, libssl.so.3 from openssl3-libs",
+   "config": "/etc/hades/hades.yaml (template, proxy sockets, fallback false, batch 8, gpu cuda:0) and /etc/hades/daemon.conf (root:hades 0640)",
+   "default_database": "mcp_home, created empty and seeded with db schema init --seed empty",
+   "arangodb_route": "reader /run/arango-roproxy/readonly.sock, writer /run/arango-rwproxy/readwrite.sock, fallback false; SupplementaryGroups weaver-admin arango-ro arango-rw; the hades account is in neither proxy group",
+   "mcp": {
+    "bind": "<vm-lan-ip>:10443",
+    "auth": "shared bearer token, /etc/hades/mcp-token root:hades 0640",
+    "provisioning_prefix": "mcp_",
+    "ingest_root": "/srv/hades-ingest (operator:hades 2750)",
+    "allowed_origins": "none"
+   }
+  },
+  "hades-extractor.service": {
+   "enabled": true,
+   "note": "running since the s18 check; enabled at boot in s13"
+  }
+ },
+ "checks": {
+  "model_check": {
+   "command": "scripts/install/check_jina_model.py as the hades user, cuda:0",
+   "result": {
+    "shape": [
+     1,
+     2048
+    ],
+    "finite": true,
+    "adapter_tensors_verified": 1518,
+    "seconds": 7.2
+   }
+  },
+  "models_endpoint": {
+   "max_seq_length": 32768,
+   "profile": "gpu2",
+   "device": "cuda:0",
+   "dimension": 2048
+  },
+  "embed_short_query": {
+   "ok": true,
+   "dim": 2048,
+   "seconds": 6.92,
+   "note": "first request, includes the model load"
+  },
+  "embed_long_passage": {
+   "ok": true,
+   "dim": 2048,
+   "seconds": 11.48,
+   "chars": 123101,
+   "text": "extractor output of two corpus PDFs concatenated",
+   "card_peak_mib": 11308,
+   "card_total_mib": 16380,
+   "tokens": "unmeasured: the service reports no token count"
+  },
+  "mcp_unauthenticated": "401 from the VM, without and with a wrong token",
+  "mcp_workflow": {
+   "command": "scripts/check_mcp_workflow.py on the VM through a loopback forwarder to the LAN bind (the checker refuses non-loopback HTTP)",
+   "result": {
+    "success": true,
+    "created_database": "mcp_check_s13_002",
+    "authored_writes_and_duplicate_protection": true,
+    "ingest_status": "completed",
+    "semantic_retrieval": true,
+    "traversal_to_ingested_document": true,
+    "counts": {
+     "research_nodes": {
+      "collection": "research_nodes",
+      "count": 2
+     },
+     "research_edges": {
+      "collection": "research_edges",
+      "count": 2
+     },
+     "documents": {
+      "collection": "documents",
+      "count": 1
+     },
+     "chunks": {
+      "collection": "chunks",
+      "count": 1
+     },
+     "embeddings": {
+      "collection": "embeddings",
+      "count": 1
+     }
+    }
+   },
+   "tools_advertised": 25
+  },
+  "service_state_after": {
+   "all six units": "active, NRestarts 0",
+   "selinux_denials_today": 0
+  }
+ },
+ "findings": [
+  {
+   "what": "SELinux: the venv and model copied from a home directory kept user_home_t, and systemd could not execute the interpreter (203/EXEC, Permission denied)",
+   "fix": "restorecon -R; documented in docs/installation.md"
+  },
+  {
+   "what": "Triton cached under the hades user's home, read-only under ProtectSystem=strict: PermissionError on /var/lib/hades/.triton at the first load",
+   "fix": "TRITON_CACHE_DIR=/var/cache/hades/triton in services/systemd/embedder.conf"
+  },
+  {
+   "what": "First ingest failed: response model '/var/lib/hades/models/jina-v4-853c867b' is incompatible with requested model 'jinaai/jina-embeddings-v4'. The client accepts a served path only when its last component is jinaai--jina-embeddings-v4",
+   "fix": "model directory renamed; the rule documented in embedder.conf and docs/installation.md. The failed check left database mcp_check_s13_001 (the proxy refuses drops)"
+  },
+  {
+   "what": "The MCP endpoint always serves the daemon's default database, so the install guide's HADES_DATABASE=_system would offer _system to every token holder once MCP is on",
+   "fix": "warning and an mcp_home recipe in docs/installation.md"
+  },
+  {
+   "what": "The shipped system embedder.conf ran the 16 GiB card at the code default of 15,000 tokens with batch 4, an unmeasured pair",
+   "fix": "aligned to the measured gpu2 profile: 32,768 tokens, batch 1"
+  },
+  {
+   "what": "The daemon unit had no network-online ordering, which a LAN MCP bind needs at boot",
+   "fix": "After/Wants network-online.target in hades-daemon.service; proxy ordering in proxy-only.conf"
+  },
+  {
+   "what": "From a LAN client on the home network, port 10443 times out: VM 180's Proxmox firewall drops inbound traffic except SSH from the admin set, and its rules file reserves an MCP rule for machines the owner names",
+   "fix": "open: hub choice c-mxru62pj"
+  }
+ ],
+ "not_done": [
+  "reboot test of boot ordering (the VM was not rebooted)",
+  "s14 end-to-end ingest of a mixed PDF folder from a LAN client"
+ ]
+}

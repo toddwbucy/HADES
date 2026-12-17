@@ -233,6 +233,34 @@ database. For guided reading, run a daemon against the chosen reading database
 and configure the viewer with the matching database and socket. The optional MCP
 transport has separate allowlist and provisioning rules.
 
+**With MCP on, do not use `_system`.** The MCP endpoint always serves the
+daemon's default database (`HADES_DATABASE`), whatever `HADES_MCP_DBS` lists,
+so `_system` would be offered to every client holding the token. Create an
+empty database for the endpoint before the daemon starts, and set
+`HADES_DATABASE` to it in `/etc/hades/daemon.conf` in place of the `_system` line
+above. VM 180 uses `mcp_home`, under its provisioning prefix `mcp_`:
+
+```bash
+HADES_DATABASE=mcp_home
+```
+
+The commands below connect to ArangoDB directly, so give them the daemon's
+settings: the installed config, the password, and on a proxy-only install the
+three socket lines above. Your account must be in the `hades` group to read
+`/etc/hades/hades.yaml` (`root:hades`, mode `0640`), and on a proxy-only install
+in `arango-ro` and `arango-rw`:
+
+```bash
+export HADES_CONFIG=/etc/hades/hades.yaml
+export ARANGO_PASSWORD='<password-you-set-for-the-hades-user>'
+# Proxy-only install only:
+# export ARANGO_RO_SOCKET=/run/arango-roproxy/readonly.sock
+# export ARANGO_RW_SOCKET=/run/arango-rwproxy/readwrite.sock
+# export ARANGO_SOCKET_FALLBACK=false
+hades --database _system db create-database mcp_home
+hades --database mcp_home db schema init --seed empty
+```
+
 ## 7. Enable and start the daemon
 
 Review the unit before installation. Its `SupplementaryGroups` includes
@@ -294,6 +322,23 @@ see [Python services](../services/README.md). The extractor is a Rust binary
 and needs no Python; see the next section. The supplied units are templates.
 Measure context and batch limits on the target hardware. A running process
 alone does not verify extraction or embedding.
+
+Installing the embedder as the system unit, three things the unit's sandbox and
+the client require (VM 180, 2026-12-17):
+
+- **SELinux.** A venv or model copied out of a home directory keeps its
+  `user_home_t` label, and systemd then cannot execute the interpreter (status
+  `203/EXEC`, "Permission denied"). Run `sudo restorecon -R` on the copies.
+- **Model directory name.** Name the snapshot directory
+  `jinaai--jina-embeddings-v4`. The client accepts a served model path as Jina v4
+  only under that name; any other name fails every embedding as an incompatible
+  model.
+- **Triton cache.** Set `TRITON_CACHE_DIR` under `/var/cache/hades`. Its default
+  is under the `hades` user's home, which `ProtectSystem=strict` makes
+  read-only. The shipped `embedder.conf` sets it.
+
+Then check the model as the service user before starting the unit, with
+`scripts/install/check_jina_model.py` (see [Python services](../services/README.md)).
 
 ## Extraction service (hades-extractor)
 

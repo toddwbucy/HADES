@@ -1,8 +1,11 @@
 [Unit]
 Description=HADES Knowledge-Graph Daemon
 Documentation=https://github.com/toddwbucy/HADES
-After=arangodb3.service
-Wants=arangodb3.service
+After=arangodb3.service network-online.target
+Wants=arangodb3.service network-online.target
+# network-online: with HADES_MCP_BIND set to a LAN address the daemon binds an
+# address that does not exist until the network is up. Without the ordering a
+# boot can race it and use up StartLimitBurst before it is assigned.
 # NOTE: deliberately NO After=weaver-embedder.service. HADES is a DBA tool
 # that uses the embedder opportunistically when ingesting; embedder
 # unavailability must not block the daemon's primary admin/query functions.
