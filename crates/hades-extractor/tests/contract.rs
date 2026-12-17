@@ -561,6 +561,35 @@ async fn pdf_over_the_page_cap_is_refused_before_conversion() {
     assert_eq!(h.shared.calls().len(), 1);
 }
 
+/// docling.rs reads a file whose extension it does not know by its bytes, so
+/// a PDF named `.bin`, or with no extension, reaches its PDF pipeline through
+/// the generic route. The cap follows the format docling.rs will use, not the
+/// route's extension.
+#[tokio::test]
+async fn pdf_bytes_under_another_name_are_capped() {
+    let h = harness(&[]).await;
+    let bytes = build_pdf(&vec![PageSpec::letter(); 2001]);
+    for name in ["long.bin", "long"] {
+        let path = h.file(name, &bytes);
+        let s = status(
+            h.client
+                .extract_file(&path, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(s.code(), Code::InvalidArgument, "{name}");
+    }
+    let s = status(
+        h.client
+            .extract_bytes("long.bin", bytes, ExtractOptions::all())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(s.code(), Code::InvalidArgument);
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+    assert!(h.upload_dir_is_empty());
+}
+
 #[tokio::test]
 async fn page_cap_zero_converts_any_length() {
     let h = harness(&[("HADES_EXTRACTOR_MAX_PAGES", "0")]).await;

@@ -11,7 +11,7 @@ On VM 180, a 28 MB PDF of 200,000 blank pages held one of three workers at about
 
 - **Setting.** `HADES_EXTRACTOR_MAX_PAGES`, default `2000`. `0` turns the cap off, as `0` does for `HADES_EXTRACTOR_IDLE_TIMEOUT`. A value that does not parse stops the service with exit 2, and the journal names the setting.
 - **Count.** `docling::pdf_page_count(bytes, None)`, run on the bytes the conversion reads. It opens the document with the object model the conversion uses, and renders nothing.
-- **Where.** In the `DoclingPdf` route, inside the blocking task, before the converter runs. Archives and images are untouched: LaTeX and METS archives hold no PDFs this route reads.
+- **Where.** In the `DoclingPdf` route, inside the blocking task, before the converter runs. Also on the generic `Docling` route when docling.rs would read the file as a PDF: an extension its table does not know, or none, with bytes that sniff as PDF (added in review, 2026-12-17). Archives and images are untouched: LaTeX and METS archives hold no PDFs this route reads.
 - **Refusal.** gRPC `INVALID_ARGUMENT`, with the message "PDF has N pages, over HADES_EXTRACTOR_MAX_PAGES (2000)". The HADES client fails that one file, and the ingest goes on to the next.
 - **A count that fails.** The conversion runs as today and reports its own parse error. The cap adds no new failure for a damaged file.
 - **Files.** `crates/hades-extractor/src/config.rs`, `service.rs`, `services/systemd/extractor.conf`, `deploy/systemd/extractor.env.example`, `docs/specs/rust-extractor.md` (its Configuration table), `CHANGELOG.md`.

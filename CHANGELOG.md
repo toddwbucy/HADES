@@ -22,7 +22,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `hades-extractor` refuses a PDF with more pages than
   `HADES_EXTRACTOR_MAX_PAGES` (default 2000, `0` turns the cap off) with
   `INVALID_ARGUMENT`, "PDF has N pages, over HADES_EXTRACTOR_MAX_PAGES (2000)",
-  before it converts or scans the file (s18). Admitted work is never
+  before it converts or scans the file (s18). A PDF under an extension
+  docling.rs does not know, or none, is capped too, since docling.rs reads it
+  as a PDF by its bytes. Admitted work is never
   cancelled, and a 200,000-page file held a worker at about 5 cores for 28
   minutes on VM 180 after its client gave up. The count is docling.rs's own;
   a count that fails leaves the conversion to report its own error. A value

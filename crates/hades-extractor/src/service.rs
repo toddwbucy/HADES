@@ -380,19 +380,9 @@ fn invalid_argument(msg: impl Into<String>) -> Failure {
 /// docling.rs's own (`pdf_page_count`: its object model, rendering nothing),
 /// so the cap sees the document the conversion would. A count that fails is
 /// not a refusal: the conversion runs and reports its own error, so the cap
-/// adds no failure for a damaged file.
-fn check_page_cap(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
-    let Some(cap) = max_pages else {
-        return Ok(());
-    };
-    let pages = match std::fs::read(path) {
-        Ok(bytes) => docling::pdf_page_count(&bytes, None),
-        Err(e) => {
-            tracing::debug!(error = %e, "page count skipped: file unreadable");
-            return Ok(());
-        }
-    };
-    match pages {
+/// adds no failure for a damaged file (spec, "A count that fails").
+fn check_page_cap(bytes: &[u8], cap: usize) -> Result<(), Failure> {
+    match docling::pdf_page_count(bytes, None) {
         Ok(n) if n > cap => {
             tracing::warn!(pages = n, cap, "PDF refused: over the page cap");
             Err(invalid_argument(format!(
@@ -402,6 +392,49 @@ fn check_page_cap(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> 
         Ok(_) => Ok(()),
         Err(e) => {
             tracing::debug!(error = %e, "page count failed; converting anyway");
+            Ok(())
+        }
+    }
+}
+
+/// The cap for a file the route already knows is a PDF.
+fn cap_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
+    let Some(cap) = max_pages else {
+        return Ok(());
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => check_page_cap(&bytes, cap),
+        Err(e) => {
+            tracing::debug!(error = %e, "page count skipped: file unreadable");
+            Ok(())
+        }
+    }
+}
+
+/// The cap for a file on the generic route. docling.rs picks the format from
+/// the extension and, for one its table does not know or none, from the
+/// bytes (`SourceDocument::from_file`), so a PDF named `.bin` reaches its
+/// PDF pipeline here. The same rule decides whether the cap applies; a known
+/// extension is never read twice.
+fn cap_sniffed_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
+    let Some(cap) = max_pages else {
+        return Ok(());
+    };
+    let known = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .and_then(|e| docling::InputFormat::from_extension(&e));
+    if known.is_some() {
+        return Ok(());
+    }
+    match std::fs::read(path) {
+        Ok(bytes) if docling::InputFormat::detect(&bytes) == Some(docling::InputFormat::Pdf) => {
+            check_page_cap(&bytes, cap)
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::debug!(error = %e, "page count skipped: file unreadable");
             Ok(())
         }
     }
@@ -675,7 +708,7 @@ impl<C: Converter> Inner<C> {
                 ocr_policy()?;
                 // Before `detect_scanned`, which walks every page with lopdf:
                 // a refused file is read once, for the count, and no more.
-                check_page_cap(&path, self.config.max_pages)?;
+                cap_pdf(&path, self.config.max_pages)?;
                 (path.clone(), detect_scanned(&path), None)
             }
             Route::LatexArchive => match probe(&path, &self.limits) {
@@ -691,7 +724,12 @@ impl<C: Converter> Inner<C> {
                 // Python's LaTeX backend prefix, for the probe as well.
                 Err(e) => return Err(internal(format!("LaTeX extraction failed: {e}"))),
             },
-            Route::Docling | Route::MetsArchive | Route::Passthrough => {
+            Route::Docling => {
+                ocr_policy()?;
+                cap_sniffed_pdf(&path, self.config.max_pages)?;
+                (path.clone(), Scanned::No, None)
+            }
+            Route::MetsArchive | Route::Passthrough => {
                 ocr_policy()?;
                 (path.clone(), Scanned::No, None)
             }
