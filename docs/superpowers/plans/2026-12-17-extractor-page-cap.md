@@ -42,7 +42,7 @@
 **Interfaces:**
 - Produces: `pub const DEFAULT_MAX_PAGES: usize = 2000;` and `Config::max_pages: Option<usize>` (`None` = no cap). Task 2 reads `self.config.max_pages`.
 
-- [ ] **Step 1: Write the failing config tests** in `config.rs`'s test module, using its `load_with` helper:
+- [x] **Step 1: Write the failing config tests** in `config.rs`'s test module, using its `load_with` helper:
 
 ```rust
 #[test]
@@ -73,23 +73,23 @@ fn max_pages_must_be_a_plain_number() {
 }
 ```
 
-- [ ] **Step 2: Write the failing binary test** in `tests/binary.rs`: `bad_max_pages_exits_2`. Run the built binary (as the other tests there do, via `env!("CARGO_BIN_EXE_hades-extractor")`) with `DOCLING_RS_MODELS_DIR` set to `fake_models()`, a socket under a tempdir, and `HADES_EXTRACTOR_MAX_PAGES=2k`. Assert exit code `Some(2)` within 10 s and that stderr contains `HADES_EXTRACTOR_MAX_PAGES`.
+- [x] **Step 2: Write the failing binary test** in `tests/binary.rs`: `bad_max_pages_exits_2`. Run the built binary (as the other tests there do, via `env!("CARGO_BIN_EXE_hades-extractor")`) with `DOCLING_RS_MODELS_DIR` set to `fake_models()`, a socket under a tempdir, and `HADES_EXTRACTOR_MAX_PAGES=2k`. Assert exit code `Some(2)` within 10 s and that stderr contains `HADES_EXTRACTOR_MAX_PAGES`.
 
-- [ ] **Step 3: Run them to see them fail**
+- [x] **Step 3: Run them to see them fail**
 
 Run: `cargo test -p hades-extractor --lib config:: && cargo test -p hades-extractor --test binary bad_max_pages`
 Expected: compile error, no field `max_pages`; the binary test exits 0 or is killed, not 2.
 
-- [ ] **Step 4: Implement** `DEFAULT_MAX_PAGES` and `max_pages` with `parse_num::<usize>`, mapping `0` to `None` as `idle_timeout` does. The why-comment cites the 200,000-page file that held a worker for 28 minutes on VM 180.
+- [x] **Step 4: Implement** `DEFAULT_MAX_PAGES` and `max_pages` with `parse_num::<usize>`, mapping `0` to `None` as `idle_timeout` does. The why-comment cites the 200,000-page file that held a worker for 28 minutes on VM 180.
 
-- [ ] **Step 5: Document the setting.** In `extractor.conf` and `extractor.env.example`, after `HADES_EXTRACTOR_WORKERS`, add a two-line comment and `HADES_EXTRACTOR_MAX_PAGES=2000`. Comment text: `# A PDF with more pages is refused (INVALID_ARGUMENT) before conversion. 0 turns the cap off.` In `rust-extractor.md`, add the table row `| HADES_EXTRACTOR_MAX_PAGES | 2000 | a PDF over this many pages is refused before conversion, 0 no cap |` (with backticks as the other rows) and a line under "The service refuses to start if:" for a value that does not parse.
+- [x] **Step 5: Document the setting.** In `extractor.conf` and `extractor.env.example`, after `HADES_EXTRACTOR_WORKERS`, add a two-line comment and `HADES_EXTRACTOR_MAX_PAGES=2000`. Comment text: `# A PDF with more pages is refused (INVALID_ARGUMENT) before conversion. 0 turns the cap off.` In `rust-extractor.md`, add the table row `| HADES_EXTRACTOR_MAX_PAGES | 2000 | a PDF over this many pages is refused before conversion, 0 no cap |` (with backticks as the other rows) and a line under "The service refuses to start if:" for a value that does not parse.
 
-- [ ] **Step 6: Run to verify**
+- [x] **Step 6: Run to verify**
 
 Run: `cargo test -p hades-extractor --lib config:: && cargo test -p hades-extractor --test binary bad_max_pages`
 Expected: PASS.
 
-- [ ] **Step 7: Commit** `Add HADES_EXTRACTOR_MAX_PAGES, default 2000 (s18)`. No CHANGELOG yet: the setting does nothing until Task 2, which writes the entry.
+- [x] **Step 7: Commit** `Add HADES_EXTRACTOR_MAX_PAGES, default 2000 (s18)`. No CHANGELOG yet: the setting does nothing until Task 2, which writes the entry.
 
 ### Task 2: The refusal
 
@@ -103,7 +103,7 @@ Expected: PASS.
 - Consumes: `Config::max_pages: Option<usize>` from Task 1.
 - Produces: `struct Failure { code: tonic::Code, msg: String }`, `fn internal(msg) -> Failure` (code `Internal`, unchanged callers), `fn invalid_argument(msg) -> Failure`. The handler maps it with `Status::new(f.code, f.msg)`. Keep `Failure` small: `tonic::Code` is a fieldless enum, so `clippy::result_large_err` still holds.
 
-- [ ] **Step 1: Write the failing contract tests** in `tests/contract.rs`, with `build_pdf`/`write_pdf` from `tests/common/pdf_fixture.rs` and `vec![PageSpec::letter(); n]`:
+- [x] **Step 1: Write the failing contract tests** in `tests/contract.rs`, with `build_pdf`/`write_pdf` from `tests/common/pdf_fixture.rs` and `vec![PageSpec::letter(); n]`:
 
 ```rust
 #[tokio::test]
@@ -140,28 +140,28 @@ async fn page_cap_zero_converts_any_length() {
 
 Adjust helper names to what the file has if they differ (`extract_bytes`, `upload_dir_is_empty`, `status` exist today).
 
-- [ ] **Step 2: Run them to see them fail**
+- [x] **Step 2: Run them to see them fail**
 
 Run: `cargo test -p hades-extractor --test contract page_cap`
 Expected: FAIL, the 2,001-page file converts.
 
-- [ ] **Step 3: Implement.** Convert `Failure` and the handler's map as in Interfaces. In `process`, the `Route::DoclingPdf` arm becomes: `ocr_policy()?`, then the cap, then `detect_scanned`. The cap order matters: `detect_scanned` walks every page with lopdf, so it must not run on a file the cap refuses. The cap reads the file with `std::fs::read`, calls `docling::pdf_page_count(&bytes, None)`, and drops the bytes before conversion. `Ok(n)` over the cap returns `invalid_argument(...)` with the exact message and logs `tracing::warn!(pages = n, cap, "PDF refused: over the page cap")`. `Err(_)` logs at debug and falls through. Skip the read entirely when `max_pages` is `None`.
+- [x] **Step 3: Implement.** Convert `Failure` and the handler's map as in Interfaces. In `process`, the `Route::DoclingPdf` arm becomes: `ocr_policy()?`, then the cap, then `detect_scanned`. The cap order matters: `detect_scanned` walks every page with lopdf, so it must not run on a file the cap refuses. The cap reads the file with `std::fs::read`, calls `docling::pdf_page_count(&bytes, None)`, and drops the bytes before conversion. `Ok(n)` over the cap returns `invalid_argument(...)` with the exact message and logs `tracing::warn!(pages = n, cap, "PDF refused: over the page cap")`. `Err(_)` logs at debug and falls through. Skip the read entirely when `max_pages` is `None`.
 
-- [ ] **Step 4: Run the whole crate**
+- [x] **Step 4: Run the whole crate**
 
 Run: `cargo test -p hades-extractor && cargo clippy -p hades-extractor --all-targets -- -D warnings && cargo fmt --all -- --check`
 Expected: all pass, including the unchanged `undetectable_pdf_converts_with_auto_ocr` and every existing `INTERNAL` message assertion.
 
-- [ ] **Step 5: CHANGELOG and spec.** Entry under `[Unreleased]` / `### Added`: the extractor refuses a PDF over `HADES_EXTRACTOR_MAX_PAGES` (default 2,000, `0` off) with `INVALID_ARGUMENT` before conversion, after a 200,000-page file held a worker for 28 minutes on VM 180. One sentence in `rust-extractor.md` "Concurrency and lifecycle" after "A request is never cancelled midway": a PDF over the cap is refused before it reaches a converter, so the no-cancel rule never holds a worker on it.
+- [x] **Step 5: CHANGELOG and spec.** Entry under `[Unreleased]` / `### Added`: the extractor refuses a PDF over `HADES_EXTRACTOR_MAX_PAGES` (default 2,000, `0` off) with `INVALID_ARGUMENT` before conversion, after a 200,000-page file held a worker for 28 minutes on VM 180. One sentence in `rust-extractor.md` "Concurrency and lifecycle" after "A request is never cancelled midway": a PDF over the cap is refused before it reaches a converter, so the no-cancel rule never holds a worker on it.
 
-- [ ] **Step 6: Commit** `Refuse a PDF over the page cap before conversion (s18)`.
+- [x] **Step 6: Commit** `Refuse a PDF over the page cap before conversion (s18)`.
 
 ### Task 3: Check on VM 180 (controller, not a subagent)
 
 **Files:**
 - Create: `docs/evidence/extractor-page-cap-2026-12-17.json`
 
-- [ ] **Step 1:** Build `cargo build --release --locked -p hades-extractor`, copy to VM 180, install to `/usr/local/bin/hades-extractor` (keep the soaked binary as `.pre-s18`), `systemctl restart hades-extractor`. `/etc/hades/extractor.conf` gets no new line: the default applies.
-- [ ] **Step 2:** Send `/srv/hades-check` 200,000-page bomb by path with a 30 s client deadline. Expected: `INVALID_ARGUMENT`, message `PDF has 200000 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)`, wall time under 1 s, `NRestarts` unchanged.
-- [ ] **Step 3:** Run the 12-file corpus as in the 2026-12-17 checks. Expected: 12/12 ok, each `full_text` sha256 equal to the pre-s18 binary's run on the same files.
-- [ ] **Step 4:** Write the evidence JSON (bomb row, corpus hashes both ways, binary sha256s), commit `Record the page-cap check on VM 180 (s18)`.
+- [x] **Step 1:** Build `cargo build --release --locked -p hades-extractor`, copy to VM 180, install to `/usr/local/bin/hades-extractor` (keep the soaked binary as `.pre-s18`), `systemctl restart hades-extractor`. `/etc/hades/extractor.conf` gets no new line: the default applies.
+- [x] **Step 2:** Send `/srv/hades-check` 200,000-page bomb by path with a 30 s client deadline. Expected: `INVALID_ARGUMENT`, message `PDF has 200000 pages, over HADES_EXTRACTOR_MAX_PAGES (2000)`, wall time under 1 s, `NRestarts` unchanged.
+- [x] **Step 3:** Run the 12-file corpus as in the 2026-12-17 checks. Expected: 12/12 ok, each `full_text` sha256 equal to the pre-s18 binary's run on the same files.
+- [x] **Step 4:** Write the evidence JSON (bomb row, corpus hashes both ways, binary sha256s), commit `Record the page-cap check on VM 180 (s18)`.
