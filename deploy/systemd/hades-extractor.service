@@ -37,6 +37,12 @@ RestartPreventExitStatus=2
 # conversion took 161 s on VM 180, and the 90 s default would SIGKILL the
 # drain mid-work.
 TimeoutStopSec=600
+# A drain past TimeoutStopSec is expected, not a crash: kill it rather than
+# abort, which would leave a core dump holding the documents being converted.
+# A distribution drop-in can force abort back (Fedora ships one for every
+# service), so LimitCORE=0 is what keeps document text out of core files.
+TimeoutStopFailureMode=kill
+LimitCORE=0
 
 UMask=0077
 LimitNOFILE=65536

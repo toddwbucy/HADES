@@ -29,6 +29,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the superseded Python one. The install guide covers Fedora 45: create
   `/etc/sysusers.d` and `/etc/tmpfiles.d` first, a taken GID 985 is reassigned,
   and the fallback fonts' Fedora package names.
+
+### Security
+
+- `services/systemd/hades-extractor.service` is hardened for a service that
+  parses untrusted documents: no capabilities, devices, kernel or cgroup knobs,
+  namespaces, or syscalls outside `@system-service`, plus
+  `MemoryDenyWriteExecute`. `systemd-analyze security` went from 7.5 EXPOSED to
+  0.7 SAFE on VM 180 with the same output and no slowdown (s13).
+- Both extractor units set `LimitCORE=0` and `TimeoutStopFailureMode=kill`. A
+  drain past `TimeoutStopSec` is expected, since admitted work is never
+  cancelled, and Fedora's vendor drop-in turned it into a SIGABRT that wrote a
+  1.46 GB core holding the documents being converted (s13).
 - The design and plan for retiring the Python Docling extractor (s9):
   `docs/specs/retire-python-docling.md` and
   `docs/superpowers/plans/2026-12-16-retire-python-docling.md`. They list what
