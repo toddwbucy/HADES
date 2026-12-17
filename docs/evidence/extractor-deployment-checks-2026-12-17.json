@@ -86,12 +86,13 @@
    {
     "file": "nested_array_100k.pdf",
     "outcome": "ok",
-    "seconds": 0.6,
-    "chars": 0,
+    "seconds": 1.1,
+    "chars": 5,
     "detail": null,
     "control_after": "ok",
     "bytes": 200525,
-    "construction": "a 100,000-deep nested array in the page dictionary"
+    "construction": "a 100,000-deep nested array in the page dictionary",
+    "note": "re-run 2026-12-17 02:12 UTC under the hardened unit after the generator was fixed to write exact xref offsets (the first file's offsets were 12 bytes short); the page text 'deep' came back, so the parser reached the 100,000-deep array"
    },
    {
     "file": "form_fanout_1e30.pdf",

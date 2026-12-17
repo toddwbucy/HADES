@@ -83,10 +83,11 @@ write_pdf(out / "form_self_reference.pdf",
 
 # 6. A 100,000-deep nested array in the page dictionary (parser recursion).
 deep = b"[" * 100_000 + b"]" * 100_000
-write_pdf(out / "nested_array_100k.pdf",
-          one_page(stream(b"", b"BT /F1 12 Tf 72 720 Td (deep) Tj ET"), extra={5: deep}))
-p = out / "nested_array_100k.pdf"
-p.write_bytes(p.read_bytes().replace(b"/Contents 4 0 R", b"/Contents 4 0 R /Deep 5 0 R", 1))
+# The page names it before write_pdf computes offsets, so the xref stays exact
+# and a reader reaches the array rather than rejecting the table.
+objs = one_page(stream(b"", b"BT /F1 12 Tf 72 720 Td (deep) Tj ET"), extra={5: deep})
+objs[3] = objs[3].replace(b"/Contents 4 0 R", b"/Contents 4 0 R /Deep 5 0 R", 1)
+write_pdf(out / "nested_array_100k.pdf", objs)
 
 # 7. A truncated file: the first 4 KiB of a valid PDF.
 (out / "truncated.pdf").write_bytes((out / "form_self_reference.pdf").read_bytes()[:300])

@@ -233,6 +233,10 @@ RestartSec=10
 RestartPreventExitStatus=2
 # SIGTERM drains admitted conversions; one took 161 s on VM 180.
 TimeoutStopSec=600
+# A drain past the timeout is killed, not aborted, and no core file keeps
+# document text (added 2026-12-16, PR 270).
+TimeoutStopFailureMode=kill
+LimitCORE=0
 UMask=0077
 LimitNOFILE=65536
 MemoryMax=16G
