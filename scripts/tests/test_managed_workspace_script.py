@@ -55,9 +55,11 @@ case "$*" in
       cat "$STUB_EXTRACTOR_SHOW"; exit 0
     fi ;;
   *"show-environment"*)
+    if [ "$STUB_MANAGER_ENV" = fail ]; then exit 1; fi
     if [ -n "$STUB_MANAGER_ENV" ] && [ -f "$STUB_MANAGER_ENV" ]; then
-      cat "$STUB_MANAGER_ENV"; exit 0
-    fi ;;
+      cat "$STUB_MANAGER_ENV"
+    fi
+    exit 0 ;;
 esac
 exit 1
 """
@@ -425,6 +427,12 @@ class ExtractorUnitCheck(CheckoutFixture):
         env.write_text("HOME=/h\nHADES_EXTRACTOR_FALLBACK=1\n")
         self.env["STUB_MANAGER_ENV"] = str(env)
         self.refused("unset-environment HADES_EXTRACTOR_FALLBACK")
+
+    def test_a_failed_manager_environment_query_is_refused(self):
+        """No answer about the manager's environment cannot vouch for the variable."""
+        self.show()
+        self.env["STUB_MANAGER_ENV"] = "fail"
+        self.refused("show-environment failed")
 
     def test_a_wildcard_environment_file_that_sets_the_fallback_is_refused(self):
         """The glob is expanded and a spaced assignment still counts."""

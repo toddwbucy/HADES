@@ -667,7 +667,7 @@ combined_backup() {
 # directory, appended ExecStart= commands, `Environment = X` spacing, quoting and
 # EnvironmentFile= wildcards are all its rules, and a copy of them in bash drifts.
 check_extractor_unit() {
-  local fix shown load reload exec_line env_line files_line count path file
+  local fix shown load reload exec_line env_line files_line count path file manager_env
   local -a candidates
   fix="install deploy/systemd/hades-extractor.service and extractor.env.example as"
   fix+=" described in deploy/systemd/README.md (Extraction service), then re-run"
@@ -703,9 +703,13 @@ check_extractor_unit() {
   fi
   # A user service also inherits the user manager's own environment (set-environment,
   # environment.d), which the unit's Environment property does not show. A failed
-  # query reads as empty: the unit-level checks above still hold.
-  if systemctl --user show-environment 2>/dev/null |
-    grep -q '^HADES_EXTRACTOR_FALLBACK='; then
+  # query refuses, as a failed unit query does: it cannot vouch for the variable.
+  if ! manager_env=$(systemctl --user show-environment 2>/dev/null); then
+    refuse "could not read the systemd user manager's environment" \
+      "(systemctl --user show-environment failed); re-run once it answers"
+    return 0
+  fi
+  if grep -q '^HADES_EXTRACTOR_FALLBACK=' <<<"$manager_env"; then
     refuse "the systemd user manager's environment sets HADES_EXTRACTOR_FALLBACK, which" \
       "hades-extractor.service inherits; run systemctl --user unset-environment" \
       "HADES_EXTRACTOR_FALLBACK and remove it from environment.d"
