@@ -685,7 +685,9 @@ check_extractor_unit() {
     return 0
   fi
   exec_line=$(sed -n 's/^ExecStart=//p' <<<"$shown")
-  count=$(grep -o '{ path=' <<<"$exec_line" | wc -l)
+  # awk, not grep -c: grep exits 1 on no match, which set -e and pipefail turn into
+  # an exit before the refusal below can say why.
+  count=$(awk -v s="$exec_line" 'BEGIN { print gsub(/\{ path=/, "", s) }')
   path=$(sed -n 's/^{ path=\([^;]*[^ ;]\) *;.*/\1/p' <<<"$exec_line")
   if ((count != 1)) || [[ ${path##*/} != hades-extractor ]]; then
     refuse "hades-extractor.service must run exactly one command, hades-extractor" \

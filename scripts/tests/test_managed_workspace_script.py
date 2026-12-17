@@ -388,6 +388,11 @@ class ExtractorUnitCheck(CheckoutFixture):
         self.show(commands=[self.BIN, "/usr/bin/true"])
         self.refused("exactly one command")
 
+    def test_a_unit_with_no_execstart_is_refused_with_a_reason(self):
+        """Zero commands reach the refusal rather than ending the script under set -e."""
+        self.show(commands=[])
+        self.refused("found 0")
+
     def test_another_binary_naming_the_extractor_in_its_arguments_is_refused(self):
         """The path decides, not an argument that mentions hades-extractor."""
         path = "/usr/bin/echo"
