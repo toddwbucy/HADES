@@ -658,6 +658,88 @@ combined_backup() {
   run cp "$BACKUP_DIR/manifest.json" "$RECORD/$name-manifest.json"
 }
 
+# The extractor unit must run the Rust binary. A Python `-m extraction.server` unit
+# stops working once the checkout carries the s9 removal, and HADES_EXTRACTOR_FALLBACK
+# is a startup error in the binary; either would surface only as a failed unit after the
+# daemon was already restarted. Read-only, and nothing is installed or started (the
+# build and the 2.1 GB model fetch stay manual). systemd is asked for the effective
+# configuration rather than the unit files being parsed here: drop-ins in any unit
+# directory, appended ExecStart= commands, `Environment = X` spacing, quoting and
+# EnvironmentFile= wildcards are all its rules, and a copy of them in bash drifts.
+check_extractor_unit() {
+  local fix shown load reload exec_line env_line files_line count path file manager_env
+  local -a candidates
+  fix="install deploy/systemd/hades-extractor.service and extractor.env.example as"
+  fix+=" described in deploy/systemd/README.md (Extraction service), then re-run"
+  shown=$(systemctl --user show hades-extractor.service -p LoadState \
+    -p NeedDaemonReload -p ExecStart -p Environment -p EnvironmentFiles 2>/dev/null) ||
+    shown=""
+  load=$(sed -n 's/^LoadState=//p' <<<"$shown")
+  if [[ $load != loaded ]]; then
+    refuse "the user unit hades-extractor.service is not loaded (${load:-no answer}); $fix"
+    return 0
+  fi
+  reload=$(sed -n 's/^NeedDaemonReload=//p' <<<"$shown")
+  if [[ $reload == yes ]]; then
+    refuse "the unit changed on disk; run systemctl --user daemon-reload and re-run"
+    return 0
+  fi
+  exec_line=$(sed -n 's/^ExecStart=//p' <<<"$shown")
+  # awk, not grep -c: grep exits 1 on no match, which set -e and pipefail turn into
+  # an exit before the refusal below can say why.
+  count=$(awk -v s="$exec_line" 'BEGIN { print gsub(/\{ path=/, "", s) }')
+  path=$(sed -n 's/^{ path=\([^;]*[^ ;]\) *;.*/\1/p' <<<"$exec_line")
+  if ((count != 1)) || [[ ${path##*/} != hades-extractor ]]; then
+    refuse "hades-extractor.service must run exactly one command, hades-extractor" \
+      "(found $count, path ${path:-none}; a Python extraction.server unit no longer" \
+      "works); $fix"
+    return 0
+  fi
+  env_line=$(sed -n 's/^Environment=//p' <<<"$shown")
+  if grep -Eq '(^|[[:space:]"])HADES_EXTRACTOR_FALLBACK=' <<<"$env_line"; then
+    refuse "hades-extractor.service sets HADES_EXTRACTOR_FALLBACK, which is a startup" \
+      "error; remove it"
+    return 0
+  fi
+  # A user service also inherits the user manager's own environment (set-environment,
+  # environment.d), which the unit's Environment property does not show. A failed
+  # query refuses, as a failed unit query does: it cannot vouch for the variable.
+  if ! manager_env=$(systemctl --user show-environment 2>/dev/null); then
+    refuse "could not read the systemd user manager's environment" \
+      "(systemctl --user show-environment failed); re-run once it answers"
+    return 0
+  fi
+  if grep -q '^HADES_EXTRACTOR_FALLBACK=' <<<"$manager_env"; then
+    refuse "the systemd user manager's environment sets HADES_EXTRACTOR_FALLBACK, which" \
+      "hades-extractor.service inherits; run systemctl --user unset-environment" \
+      "HADES_EXTRACTOR_FALLBACK and remove it from environment.d"
+    return 0
+  fi
+  # Entries read `PATH (ignore_errors=yes|no)`; PATH may be a glob.
+  files_line=$(sed -n 's/^EnvironmentFiles=//p' <<<"$shown" |
+    sed 's/[[:space:]]*(ignore_errors=[a-z]*)[[:space:]]*/\n/g')
+  # IFS is a newline here so an unquoted PATH still globs but a path with spaces
+  # is not split into words.
+  local IFS=$'\n'
+  shopt -s nullglob
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue
+    # shellcheck disable=SC2206
+    candidates=($path)
+    for file in "${candidates[@]}"; do
+      [[ -f $file ]] || continue
+      if grep -Eq '^[[:space:]]*(export[[:space:]]+)?HADES_EXTRACTOR_FALLBACK[[:space:]]*=' \
+        "$file"; then
+        shopt -u nullglob
+        refuse "$file sets HADES_EXTRACTOR_FALLBACK, which is a startup error; remove it"
+        return 0
+      fi
+    done
+  done <<<"$files_line"
+  shopt -u nullglob
+  return 0
+}
+
 # Steps ---------------------------------------------------------------------------------
 
 act_install_main() {
@@ -665,6 +747,11 @@ act_install_main() {
   snapshot=(python3 -c 'import json, runpy, sys
 s = runpy.run_path(sys.argv[1])["snapshot"]()
 print(json.dumps(s, sort_keys=True))' "$LOCAL_INSTALL/preflight-224.py")
+  # The marker certifies the earlier executable checks, not that the extractor unit
+  # suits the checkout about to be installed, so every run that acts checks the unit.
+  if [[ ! -f $STATE/install-main.checked ]] || ! checkout_at_installer; then
+    check_extractor_unit
+  fi
   if [[ ! -f $STATE/install-main.checked ]]; then
     if ! installed_build; then
       check_hashes "$HADES_SHA256" "$BUILD/hades" "$VIEWER_SHA256" "$BUILD/hades-viewer"

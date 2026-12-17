@@ -145,13 +145,18 @@ HADES_EMBEDDER_SOCKET=http://127.0.0.1:8087/v1
 
 ## `~/.config/hades/extractor.env`
 
+Switched to the Rust `hades-extractor` on 2026-12-16; the Python-era file set
+`HADES_EXTRACTOR_DEVICE=cpu`, `HADES_EXTRACTOR_OCR=false` and `HF_HOME`, none of
+which the binary wants (`DEVICE` and `FALLBACK` must stay unset).
+
 ```ini
 HADES_EXTRACTOR_SOCKET=/home/todd/.local/share/hades/run/extractor.sock
-HADES_EXTRACTOR_DEVICE=cpu
-HADES_EXTRACTOR_OCR=false
-HF_HOME=/home/todd/.cache/hades/huggingface
-OMP_NUM_THREADS=4
-OPENBLAS_NUM_THREADS=1
+DOCLING_RS_MODELS_DIR=/home/todd/.local/share/hades/docling-models
+HADES_EXTRACTOR_OCR=true
+HADES_EXTRACTOR_PICTURE_OCR=true
+HADES_EXTRACTOR_FORMULA_ENRICHMENT=true
+HADES_EXTRACTOR_IDLE_TIMEOUT=900
+HADES_EXTRACTOR_WORKERS=3
 ```
 
 ## `~/.config/hades/embedder.env`
@@ -206,28 +211,42 @@ WantedBy=default.target
 
 ## `~/.config/systemd/user/hades-extractor.service`
 
-Superseded. This unit runs the Python extractor, which s9 removed from the
-tree (see [its retirement](specs/retire-python-docling.md)). Once the checkout
-it names has that change, the unit fails at its next start. Before pulling it,
-point `ExecStart` at a `hades-extractor` binary and give `extractor.env` a
-`DOCLING_RS_MODELS_DIR` in place of `HF_HOME`, as
-[installation](installation.md#extraction-service-hades-extractor) describes.
-The snapshot below is kept as recorded.
+Switched from the Python extractor to the Rust binary on 2026-12-16 (s9 removed
+the Python service; see [its retirement](specs/retire-python-docling.md)). This
+is the unit as installed; the template is `deploy/systemd/hades-extractor.service`
+and the installer's `install-main` step checks for it.
 
 ```ini
 [Unit]
-Description=HADES local CPU extraction
+Description=HADES local CPU extraction (hades-extractor, docling.rs)
 After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
-WorkingDirectory=/home/todd/Projects/HADES/services
 EnvironmentFile=/home/todd/.config/hades/extractor.env
-ExecStart=/home/todd/Projects/HADES/services/.venv/bin/python -m extraction.server
+ExecStart=/home/todd/.local/bin/hades-extractor
 Restart=on-failure
 RestartSec=10
+# Exit 2 is a configuration error; restarting cannot fix it.
+RestartPreventExitStatus=2
+# SIGTERM drains admitted conversions; one took 161 s on VM 180.
+TimeoutStopSec=600
+# A drain past the timeout is killed, not aborted, and no core file keeps
+# document text (added 2026-12-16, PR 270).
+TimeoutStopFailureMode=kill
+LimitCORE=0
 UMask=0077
 LimitNOFILE=65536
+MemoryMax=16G
+NoNewPrivileges=true
+# docling.rs caches optimized ONNX graphs here (%C is ~/.cache in a user unit).
+CacheDirectory=hades-extractor
+Environment=DOCLING_RS_GRAPH_CACHE_DIR=%C/hades-extractor
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-extractor
 
 [Install]
 WantedBy=default.target

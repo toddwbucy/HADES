@@ -44,6 +44,16 @@ RestartPreventExitStatus=2
 # conversion took 161 s on VM 180, and the 90 s default would SIGKILL the
 # drain mid-work.
 TimeoutStopSec=600
+# A drain that outlives TimeoutStopSec is expected (admitted work is never
+# cancelled, and nothing caps a PDF's page count), not a crash. The default,
+# abort, made systemd-coredump write a 1.46 GB core holding the documents being
+# converted to /var/lib/systemd/coredump on VM 180 (2026-12-17). kill ends it
+# without a dump. Fedora overrides it: its vendor drop-in
+# /usr/lib/systemd/system/service.d/10-timeout-abort.conf sets abort on every
+# service, and a drop-in outranks this file. So LimitCORE=0 is what actually
+# keeps document text out of core files, for a crash as much as a timeout.
+TimeoutStopFailureMode=kill
+LimitCORE=0
 
 # Resource limits
 LimitNOFILE=65536
@@ -72,6 +82,36 @@ Environment=DOCLING_RS_GRAPH_CACHE_DIR=%C/hades-extractor
 # handed, so a mistake cannot become a network fetch.
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
+# The service parses untrusted documents, so it gets no capabilities, devices,
+# kernel or cgroup knobs, namespaces, or syscalls outside @system-service.
+# Measured on VM 180 (Fedora 45, systemd 262, SELinux enforcing, 2026-12-17):
+# systemd-analyze security went from 7.5 EXPOSED to 0.7 SAFE; the 12-file
+# corpus, the PDF bomb set and a crash restart all behaved as before; one paper
+# extracted three times each way gave the same full_text sha256 and overlapping
+# times. MemoryDenyWriteExecute holds because ONNX Runtime's CPU kernels are
+# compiled ahead of time, not generated at run time.
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+PrivateUsers=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 
 # Logging
 StandardOutput=journal

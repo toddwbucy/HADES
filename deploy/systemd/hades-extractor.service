@@ -1,0 +1,62 @@
+# HADES document extraction (hades-extractor, docling.rs gRPC), user level.
+#
+# The user-level counterpart of services/systemd/hades-extractor.service. Install
+# the binary to ~/.local/bin, fetch the models with
+# scripts/install/fetch_docling_models.sh, then:
+#
+#   cp hades-extractor.service ~/.config/systemd/user/
+#   cp extractor.env.example ~/.config/hades/extractor.env   # edit the paths
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hades-extractor
+#
+# No ProtectSystem, ProtectHome or PrivateTmp, unlike the system unit: a user
+# manager cannot always set up those mount namespaces, and this unit is handed
+# paths the user owns (their own trees under $HOME), which a read-only home or a
+# private /tmp would hide from the service.
+
+[Unit]
+Description=HADES local CPU extraction (hades-extractor, docling.rs)
+Documentation=https://github.com/toddwbucy/HADES
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# HADES_EXTRACTOR_SOCKET and DOCLING_RS_MODELS_DIR are read from here; see
+# extractor.env.example. %h is not expanded inside that file.
+EnvironmentFile=%h/.config/hades/extractor.env
+ExecStart=%h/.local/bin/hades-extractor
+
+Restart=on-failure
+RestartSec=10
+# Exit 2 is a configuration error (a bad value, a missing model). Restarting
+# cannot fix it, so systemd does not try; the journal names the setting.
+RestartPreventExitStatus=2
+# On SIGTERM the service drains: admitted conversions run to the end. One
+# conversion took 161 s on VM 180, and the 90 s default would SIGKILL the
+# drain mid-work.
+TimeoutStopSec=600
+# A drain past TimeoutStopSec is expected, not a crash: kill it rather than
+# abort, which would leave a core dump holding the documents being converted.
+# A distribution drop-in can force abort back (Fedora ships one for every
+# service), so LimitCORE=0 is what keeps document text out of core files.
+TimeoutStopFailureMode=kill
+LimitCORE=0
+
+UMask=0077
+LimitNOFILE=65536
+MemoryMax=16G
+NoNewPrivileges=true
+
+# ONNX Runtime's optimized model graphs, which docling.rs caches so a reload
+# skips the optimizer. %C is ~/.cache for a user unit.
+CacheDirectory=hades-extractor
+Environment=DOCLING_RS_GRAPH_CACHE_DIR=%C/hades-extractor
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-extractor
+
+[Install]
+WantedBy=default.target

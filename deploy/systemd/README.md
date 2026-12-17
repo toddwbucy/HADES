@@ -13,11 +13,34 @@ environment at execution time.
 | `hades-embedder-verified.service` | `~/.config/systemd/user/` | verified provider for managed databases, one space on a private Unix socket |
 | `embedder-profile-gpu*.conf.example` | `~/.config/hades/embedder-profiles/<name>.conf` | one load profile per GPU: card, ceiling, batch, VRAM floor |
 | `hades-embedder-profile` | anywhere on `PATH` | switch the embedder between profiles |
+| `hades-extractor.service` | `~/.config/systemd/user/` | document extraction (Rust `hades-extractor`, docling.rs), CPU only |
+| `extractor.env.example` | `~/.config/hades/extractor.env` | extractor socket, model directory, OCR and worker settings |
 | `arangod.conf.example` | your ArangoDB instance directory | storage, endpoints, vector index |
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now hades-daemon
+```
+
+## Extraction service
+
+The user-level extractor runs the Rust binary. The managed-workspace installer
+(`scripts/install/thinkpad-managed-workspace.sh install-main`) checks, read-only,
+that this unit exists, runs `hades-extractor` and sets no
+`HADES_EXTRACTOR_FALLBACK`; it does not install or start it, because the build
+takes minutes and the model fetch is 2.1 GB.
+
+```bash
+cargo build --release --locked -p hades-extractor
+install -d ~/.local/bin
+install -m 755 target/release/hades-extractor ~/.local/bin/
+scripts/install/fetch_docling_models.sh ~/.local/share/hades/docling-models  # pinned, 2.1 GB
+install -d ~/.config/systemd/user ~/.config/hades ~/.local/share/hades/run
+cp deploy/systemd/hades-extractor.service ~/.config/systemd/user/
+cp deploy/systemd/extractor.env.example ~/.config/hades/extractor.env
+$EDITOR ~/.config/hades/extractor.env            # absolute paths; no %h or ~
+systemctl --user daemon-reload
+systemctl --user enable --now hades-extractor
 ```
 
 ## Load profiles: the ceiling is a property of the card

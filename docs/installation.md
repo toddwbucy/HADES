@@ -121,13 +121,18 @@ runtime directory. They must run **before** step 4 because the config
 file's group ownership references `hades`.
 
 ```bash
+# A minimal Fedora 45 install has neither folder yet (VM 180, 2026-12-16).
+sudo install -d -m 755 /etc/sysusers.d /etc/tmpfiles.d
 sudo install -m 644 services/systemd/hades-sysusers.conf  /etc/sysusers.d/hades.conf
 sudo install -m 644 services/systemd/hades-tmpfiles.conf  /etc/tmpfiles.d/hades.conf
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create
 ```
 
-After this, `getent group hades` should show the group exists.
+After this, `getent group hades` should show the group exists. The file asks
+for UID and GID 985. Where another group already holds GID 985, as
+`arango-rw` does on a proxy-only host, `systemd-sysusers` says so and picks a
+free GID. Nothing in HADES depends on the number.
 
 ## 4. Install the binary
 
@@ -334,7 +339,9 @@ See [its retirement](specs/retire-python-docling.md). The design is in
    `/etc/hades/extractor.conf`.
 
    ```bash
-   sudo apt-get install -y fonts-liberation fonts-dejavu-core
+   sudo apt-get install -y fonts-liberation fonts-dejavu-core   # Debian, Ubuntu
+   sudo dnf install -y liberation-sans-fonts liberation-serif-fonts \
+     liberation-mono-fonts dejavu-sans-fonts                   # Fedora
    ```
 
 5. Start it:
@@ -350,14 +357,14 @@ binary. `HADES_EXTRACTOR_DEVICE=auto` is now refused at startup: set it to
 refused setting exits with status 2, which the unit does not restart, and the
 journal names the setting.
 
-This section installs the system unit only. The managed-workspace installer
-under `scripts/install/` is not yet wired for the Rust extractor. It expects a
-user-level `hades-extractor` unit, and `deploy/systemd/` has no user-level
-template for the Rust binary. Wiring both is separate deployment work. A
-user-level unit that still runs `python -m extraction.server` fails at its
-next start once its checkout has the s9 removal: point it at the
-`hades-extractor` binary, with `DOCLING_RS_MODELS_DIR` in its environment,
-before pulling.
+This section installs the system unit. For a user-level install, use
+`deploy/systemd/hades-extractor.service` and `extractor.env.example`; the steps
+are in [deploy/systemd/README.md](../deploy/systemd/README.md#extraction-service).
+The managed-workspace installer (`scripts/install/`) does not install the
+extractor, but its `install-main` step refuses to run until the user-level
+`hades-extractor.service` exists, runs the `hades-extractor` binary and sets no
+`HADES_EXTRACTOR_FALLBACK`. A unit that still runs `python -m extraction.server`
+fails at its next start once its checkout has the s9 removal.
 
 ## Updating the daemon's ArangoDB password
 
