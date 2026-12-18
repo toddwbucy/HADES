@@ -447,34 +447,42 @@ pub async fn fetch_document_figure(
 ) -> Result<FetchedFigure, FigureRefusal> {
     use crate::persephone::extraction::{ExtractionError, RegionRequest};
 
-    let permit = fetch_slot().await?;
     let (resolved, exists) = resolve_in_scope(source_path, scope)?;
     if !exists {
         return Err(FigureRefusal::Missing);
     }
-    let rendered = client
-        .render_region(RegionRequest {
+    // No fetch slot is held while waiting on the extractor. The slots bound
+    // the daemon's decode memory, and the extractor bounds its own load, but
+    // it admits a render and then queues it for a worker, so a busy one holds
+    // the call for minutes. Two such calls would have starved every fetch,
+    // `file` figures included. The wait has its own deadline instead.
+    let rendered = tokio::time::timeout(
+        render_budget(),
+        client.render_region(RegionRequest {
             file_path: resolved,
             page_no,
             bbox,
             max_side: RETURN_MAX_SIDE,
             expected_sha256: content_hash.to_string(),
-        })
-        .await
-        .map_err(|e| match e {
-            ExtractionError::RegionChanged => FigureRefusal::Changed,
-            ExtractionError::RegionMissing => FigureRefusal::Missing,
-            ExtractionError::RegionInvalid(why) => {
-                FigureRefusal::Unavailable(format!("the region cannot be rendered: {why}"))
-            }
-            // The detail of a transport or status error can name the socket
-            // or the path, so only the fact goes to the agent.
-            other => {
-                tracing::warn!(error = %other, "render_region failed");
-                FigureRefusal::Unavailable("the extraction service could not render it".into())
-            }
-        })?;
+        }),
+    )
+    .await
+    .map_err(|_| FigureRefusal::Unavailable("the extraction service is busy".into()))?
+    .map_err(|e| match e {
+        ExtractionError::RegionChanged => FigureRefusal::Changed,
+        ExtractionError::RegionMissing => FigureRefusal::Missing,
+        ExtractionError::RegionInvalid(why) => {
+            FigureRefusal::Unavailable(format!("the region cannot be rendered: {why}"))
+        }
+        // The detail of a transport or status error can name the socket
+        // or the path, so only the fact goes to the agent.
+        other => {
+            tracing::warn!(error = %other, "render_region failed");
+            FigureRefusal::Unavailable("the extraction service could not render it".into())
+        }
+    })?;
     // Decode and re-encode on the blocking pool, holding the slot until done.
+    let permit = fetch_slot().await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let (image, _) = decode_upright(&rendered.png)
@@ -487,6 +495,28 @@ pub async fn fetch_document_figure(
             "the picture worker failed: {e}"
         )))
     })
+}
+
+/// Longest wait for a render when the request carries no deadline.
+const RENDER_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time kept back from the request deadline for the decode, the encode and
+/// the answer.
+const RENDER_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long to wait for the extractor: what is left of the request deadline
+/// less a margin, never more than [`RENDER_CAP`]. The outer request timeout
+/// would otherwise fire first and answer INTERNAL, not a refusal.
+fn render_budget() -> std::time::Duration {
+    let left = crate::dispatch::REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .ok();
+    match left {
+        Some(left) => left
+            .saturating_sub(RENDER_MARGIN)
+            .max(std::time::Duration::from_millis(500))
+            .min(RENDER_CAP),
+        None => RENDER_CAP,
+    }
 }
 
 /// Connect to the extractor at `socket` for [`fetch_document_figure`], bounded

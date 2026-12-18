@@ -43,6 +43,8 @@ struct Extractor {
 enum RenderAnswer {
     Png(u32, u32),
     Status(tonic::Code),
+    /// Hold the call this long, as an extractor with every worker busy does.
+    Sleep(std::time::Duration),
 }
 #[tonic::async_trait]
 impl ExtractionService for Extractor {
@@ -71,7 +73,11 @@ impl ExtractionService for Extractor {
     ) -> Result<Response<RenderRegionResponse>, Status> {
         self.renders.lock().unwrap().push(request.into_inner());
         let answer = *self.render_answer.lock().unwrap();
+        if let RenderAnswer::Sleep(wait) = answer {
+            tokio::time::sleep(wait).await;
+        }
         match answer {
+            RenderAnswer::Sleep(_) => Err(Status::unavailable("too late")),
             RenderAnswer::Status(code) => Err(Status::new(code, "mock render refusal")),
             RenderAnswer::Png(width, height) => {
                 let img = image::RgbImage::from_fn(width, height, |x, y| {
@@ -1758,6 +1764,45 @@ async fn a_down_extractor_makes_a_pdf_figure_unavailable() {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(12));
         assert!(h.renders.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+/// A render that never comes back in time must answer `unavailable` inside the
+/// request deadline, not hold a fetch slot until the outer timeout turns it
+/// into INTERNAL, and must leave the slots free for the next fetch.
+#[tokio::test]
+async fn a_stuck_render_is_unavailable_within_the_deadline() {
+    with_temp_db("figures_pdf_stuck", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        *h.render_answer.lock().unwrap() = RenderAnswer::Sleep(std::time::Duration::from_secs(30));
+        let config = config_for(&pool, &h);
+        let started = std::time::Instant::now();
+        let resp = handle_request(
+            &pool,
+            &config,
+            rooted(&h),
+            &serde_json::to_vec(
+                &json!({"command":"db.figure","params":{"figure_key":"paper_fig_0"}}),
+            )
+            .unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(message.contains("busy"), "{message}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Three stuck calls in a row would hold both slots if they kept them.
+        *h.render_answer.lock().unwrap() = RenderAnswer::Png(300, 200);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.success, "{resp:?}");
     })
     .await;
 }

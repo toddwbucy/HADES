@@ -359,7 +359,9 @@ The extractor's answers map to reasons. A file that no longer hashes to the
 a file that is not a PDF, an empty or off-page region, an extractor that is
 unreachable or busy, and any other extractor error are `unavailable`. The
 extractor is the one in `extraction.service.socket`. Connecting is bounded to 5
-seconds. Renders share the two fetch slots that `file` figures use.
+seconds. The wait for a render ends before the request deadline and gives
+`unavailable` (the service is busy). The two fetch slots that `file` figures
+use cover the decode and encode of a render, not the wait for the extractor.
 
 ### `db.get` (Agent)
 
