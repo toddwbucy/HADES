@@ -146,6 +146,20 @@ pub enum HandlerError {
     /// The operation would destroy existing state it was not told to replace.
     #[error("{0}")]
     Conflict(String),
+
+    /// `db.figure` returns no picture, for the named reason (s15/g6 design 8).
+    ///
+    /// One stable code, `FIGURE_REFUSED`, for every reason, so an agent can
+    /// tell "this picture will not come" from a broken query. The message
+    /// starts with the reason string (`outside_attach_root`, `changed`,
+    /// `unavailable`, `missing`, `too_large`) and `: `. The detail names the
+    /// figure key and `source_rel`, never the absolute `source_path`, because
+    /// the message goes to network agents.
+    #[error("{reason}: {detail}")]
+    FigureRefused {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +238,20 @@ pub struct DbGetParams {
     pub fields: Option<Vec<String>>,
     pub collection: String,
     pub key: String,
+}
+
+/// Params for `db.figure`: one stored figure's picture (s15/g6 design 8).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbFigureParams {
+    /// `_key` of the row in `figures`, as `db.query` lists it.
+    pub figure_key: String,
+    /// Folders the source file may be read from. Never on the wire: skipped
+    /// both ways, so a request naming `scope` fails as an unknown field, and
+    /// `service::handle_request` sets it from the transport's policy before
+    /// dispatch. Its default permits nothing.
+    #[serde(skip)]
+    pub scope: crate::figures::AttachScope,
 }
 
 /// Indexed equality lookup; keys remain storage identities (#173).
@@ -804,6 +832,9 @@ pub enum DaemonCommand {
     #[serde(rename = "db.get")]
     DbGet(DbGetParams),
 
+    #[serde(rename = "db.figure")]
+    DbFigure(DbFigureParams),
+
     #[serde(rename = "db.lookup")]
     DbLookup(DbLookupParams),
 
@@ -1044,7 +1075,7 @@ impl DaemonCommand {
     ///
     /// **Agent** — bounded reads, task management, semantic search,
     /// graph traversal, recorded code smell associations:
-    /// - `db.query`, `db.get`, `db.list`, `db.count`, `db.check`, `db.recent`
+    /// - `db.query`, `db.get`, `db.figure`, `db.list`, `db.count`, `db.check`, `db.recent`
     /// - `db.graph.traverse`, `db.graph.neighbors`, `db.graph.shortest_path`
     /// - `embed.text`, `graph_embed.embed`, `graph_embed.neighbors`
     /// - `task.*` (all task management)
@@ -1077,6 +1108,9 @@ impl DaemonCommand {
             Self::Orient(_) => AccessTier::Agent,
             Self::DbQuery { .. } => AccessTier::Agent,
             Self::DbGet(_) => AccessTier::Agent,
+            // A bounded read of one picture. Which files it may read is
+            // authority the transport sets on the params, not the tier.
+            Self::DbFigure(_) => AccessTier::Agent,
             Self::DbLookup(_) => AccessTier::Agent,
             Self::DbList(_) => AccessTier::Agent,
             Self::DbCount(_) => AccessTier::Agent,
@@ -1273,6 +1307,11 @@ pub async fn dispatch(
         )
         .await
         .map_err(DispatchError::Handler),
+        DaemonCommand::DbFigure(params) => {
+            handlers::db_figure(pool, &params.figure_key, &params.scope)
+                .await
+                .map_err(DispatchError::Handler)
+        }
         DaemonCommand::DbCount(params) => handlers::db_count(pool, &params.collection)
             .await
             .map_err(DispatchError::Handler),
@@ -1768,6 +1807,155 @@ mod handlers {
                 collection: collection.into(),
                 key: key.into(),
             })
+    }
+
+    /// One stored figure's picture, read fresh from its source file
+    /// (s15/g6 design 8).
+    ///
+    /// The database holds a pointer to the picture, never its pixels, so this
+    /// looks up the figure and its document's `source_path`, then has
+    /// [`crate::figures::fetch_file_figure`] check the path against `scope`
+    /// and the bytes against `image_sha256`. A refusal names its reason, the
+    /// figure key and `source_rel`. The absolute path goes to the server log
+    /// only: the response and the refusal reach network agents.
+    pub async fn db_figure(
+        pool: &ArangoPool,
+        figure_key: &str,
+        scope: &crate::figures::AttachScope,
+    ) -> Result<Value, HandlerError> {
+        use crate::figures::{FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
+        use base64::Engine as _;
+
+        if figure_key.is_empty() || figure_key.contains('/') {
+            return Err(HandlerError::InvalidParameter {
+                name: "figure_key".into(),
+                reason: "must be a figure key from db_query's figures list, without '/'".into(),
+            });
+        }
+        // `db.figure` has no collection argument: figures are stored only
+        // under the default profile (the codebase profile names none).
+        let profile = CollectionProfile::default_profile();
+        let figures_col = profile.figures.ok_or_else(|| {
+            HandlerError::ServiceError("the default profile names no figures collection".into())
+        })?;
+        let aql = "FOR f IN @@figures FILTER f._key == @key LIMIT 1 \
+                   LET d = DOCUMENT(CONCAT(@metadata, '/', f[@fk])) \
+                   RETURN { figure_key: f._key, parent_key: f[@fk], kind: f.kind, \
+                            image_sha256: f.image_sha256, \
+                            source_path: d.source_path, source_rel: d.source_rel }";
+        let bind = json!({
+            "@figures": figures_col,
+            "metadata": profile.metadata,
+            "fk": profile.foreign_key,
+            "key": figure_key,
+        });
+        let not_found = || HandlerError::DocumentNotFound {
+            collection: figures_col.into(),
+            key: figure_key.into(),
+        };
+        let found = query::query(pool, aql, Some(&bind), None, false, ExecutionTarget::Reader)
+            .await
+            .map_err(|source| {
+                // A database ingested before s15 has no figures collection.
+                if source.is_not_found() {
+                    not_found()
+                } else {
+                    HandlerError::Query {
+                        context: format!("failed to get figure '{figure_key}'"),
+                        source,
+                    }
+                }
+            })?
+            .results
+            .into_iter()
+            .next()
+            .filter(|row| !row.is_null())
+            .ok_or_else(not_found)?;
+
+        let text = |field: &str| found.get(field).and_then(Value::as_str);
+        let source_rel = text("source_rel");
+        let refuse = |refusal: FigureRefusal| {
+            let place = match source_rel {
+                Some(rel) => format!("figure '{figure_key}' (source_rel '{rel}')"),
+                None => format!("figure '{figure_key}'"),
+            };
+            let detail = match &refusal {
+                FigureRefusal::OutsideAttachRoot => format!(
+                    "{place} is not under a folder this endpoint may read pictures from \
+                     (--mcp-attach-root)"
+                ),
+                FigureRefusal::Changed => format!(
+                    "{place}: the file changed since it was ingested; re-ingest it to \
+                     fetch the picture"
+                ),
+                FigureRefusal::Missing => format!("{place}: the source file is gone"),
+                FigureRefusal::TooLarge => format!(
+                    "{place}: even scaled to {} px the picture passes the response cap",
+                    crate::figures::RETURN_MAX_SIDE
+                ),
+                FigureRefusal::Unavailable(why) => format!("{place}: {why}"),
+            };
+            HandlerError::FigureRefused {
+                reason: refusal.as_str(),
+                detail,
+            }
+        };
+
+        match text("kind") {
+            Some("file") => {}
+            Some("figure") => {
+                return Err(refuse(FigureRefusal::Unavailable(
+                    "a figure inside a PDF cannot be fetched yet; PDF figures arrive in s16".into(),
+                )));
+            }
+            other => {
+                return Err(refuse(FigureRefusal::Unavailable(format!(
+                    "unknown figure kind {}",
+                    other.map_or("(none)".to_string(), |k| format!("'{k}'"))
+                ))));
+            }
+        }
+        let Some(source_path) = text("source_path") else {
+            // Its document is gone, or predates `source_path` being recorded:
+            // there is no file to read.
+            return Err(refuse(FigureRefusal::Missing));
+        };
+        let Some(sha) = text("image_sha256") else {
+            return Err(refuse(FigureRefusal::Unavailable(
+                "the figure row records no image_sha256, so the file cannot be checked".into(),
+            )));
+        };
+
+        let fetched = match fetch_file_figure(
+            std::path::Path::new(source_path),
+            sha,
+            scope,
+            FIGURE_BASE64_BUDGET,
+        )
+        .await
+        {
+            Ok(fetched) => fetched,
+            Err(refusal) => {
+                // The absolute path is for the operator, not the agent.
+                tracing::info!(
+                    figure_key,
+                    source_path,
+                    reason = refusal.as_str(),
+                    "db.figure refused"
+                );
+                return Err(refuse(refusal));
+            }
+        };
+        Ok(json!({
+            "figure_key": found["figure_key"],
+            "parent_key": found["parent_key"],
+            "kind": found["kind"],
+            "source_rel": found["source_rel"],
+            "mime_type": "image/jpeg",
+            "width": fetched.width,
+            "height": fetched.height,
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&fetched.jpeg),
+        }))
     }
 
     /// Vertex reads default to metadata: corpus text and vectors can dwarf the

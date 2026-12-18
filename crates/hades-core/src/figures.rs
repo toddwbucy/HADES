@@ -4,11 +4,15 @@
 //! source, never the pixels (owner decision, g6 design). What lives here is the
 //! pure half: decoding and scaling an image file for the embedder, and shaping
 //! the `figures` / `figure_embeddings` rows. The pipeline does the I/O.
+//!
+//! [`fetch_file_figure`] is the read side of `db_figure`: it reads one stored
+//! picture back from its source file, inside the folders the transport allows.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
 
 use hades_proto::extraction::ImageRef;
-use image::{DynamicImage, ImageFormat, ImageReader, imageops::FilterType};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -149,6 +153,324 @@ pub fn file_figure_rows(
     (figure, embedding)
 }
 
+// ---------------------------------------------------------------------------
+// db_figure: one picture, read fresh from its source file (design section 8)
+// ---------------------------------------------------------------------------
+
+/// Longest side, in pixels, of the picture `db_figure` returns.
+///
+/// The same bound as [`EMBED_MAX_SIDE`]: what the agent sees is what was
+/// embedded, and 1,024 px keeps a typical photo far under the response cap.
+pub const RETURN_MAX_SIDE: u32 = 1024;
+
+/// JPEG quality of the returned picture.
+///
+/// 85 is the usual point past which a photo's file size climbs fast for
+/// little visible gain. An agent reads the picture, it does not print it.
+pub const RETURN_JPEG_QUALITY: u8 = 85;
+
+/// Largest base64 picture `db_figure` returns in production.
+///
+/// The MCP endpoint refuses any tool result over 2 MiB (`MAX_RESPONSE` in
+/// `hades-cli/src/commands/mcp_server.rs`). The result holds the base64 image
+/// block plus a text block with the envelope (figure key, `source_rel`,
+/// dimensions, a timestamp), and JSON framing around both. 64 KiB of headroom
+/// covers that text block many times over even with a long `source_rel`
+/// (paths are at most 4 KiB on Linux), so the picture may use the rest. The
+/// MCP server asserts this relation at compile time.
+pub const FIGURE_BASE64_BUDGET: usize = 2 * 1024 * 1024 - 64 * 1024;
+
+/// Largest source file `db_figure` will read.
+///
+/// The read happens before the hash check, so without a bound one stored path
+/// to a huge file would pull it whole into the daemon's memory. Ingest
+/// accepted the file, and the embedder refuses images over 50 MP, so a real
+/// figure is far below this (an uncompressed 50 MP RGB TIFF is 150 MB).
+pub const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Which folders `db_figure` may read a source file from.
+///
+/// Set by the transport (`service::handle_request`, from the connection
+/// policy), never by request bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachScope {
+    /// Any path. Only a local admin connection with no attach roots named
+    /// gets this: the same operator could read the file with the CLI.
+    Unrestricted,
+    /// Only paths that canonicalize to somewhere inside one of these.
+    Roots(Vec<PathBuf>),
+}
+
+impl Default for AttachScope {
+    /// No roots, so a scope nobody set permits nothing.
+    fn default() -> Self {
+        Self::Roots(Vec::new())
+    }
+}
+
+/// A picture ready to return: JPEG bytes and their dimensions.
+#[derive(Debug, Clone)]
+pub struct FetchedFigure {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Why `db_figure` returns no picture. Never a wrong picture instead.
+///
+/// No variant carries the source path, because the reason goes to network
+/// agents, which see `source_rel` only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FigureRefusal {
+    /// The source path does not resolve under an attach root.
+    #[error("the source does not resolve under an attach root")]
+    OutsideAttachRoot,
+    /// The file's bytes no longer hash to the stored `image_sha256`.
+    #[error("the file changed since it was ingested")]
+    Changed,
+    /// The picture cannot be produced; the detail says why.
+    #[error("{0}")]
+    Unavailable(String),
+    /// The file is gone.
+    #[error("the source file is gone")]
+    Missing,
+    /// The scaled picture would still pass the response cap, or the source
+    /// is past [`MAX_SOURCE_BYTES`].
+    #[error("the picture is too large to return")]
+    TooLarge,
+}
+
+impl FigureRefusal {
+    /// The reason as the stable string agents match on (design section 8).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OutsideAttachRoot => "outside_attach_root",
+            Self::Changed => "changed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Missing => "missing",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// Read a `file` figure from `source_path`, check it is the file that was
+/// ingested, and return it as a JPEG at most [`RETURN_MAX_SIDE`] on its long
+/// side, whose base64 fits `max_base64_bytes`.
+///
+/// The checks run in an order that never reads outside the roots: resolve the
+/// path, check it against the scope, check it exists, then read and hash the
+/// raw bytes (not the decoded image, which is what ingest hashed), then
+/// decode, scale and encode. All of it is blocking file and CPU work, so it
+/// runs on the blocking pool.
+pub async fn fetch_file_figure(
+    source_path: &Path,
+    expected_sha256: &str,
+    scope: &AttachScope,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    // A decode may allocate up to the `image` crate's default 512 MiB limit,
+    // and the MCP endpoint admits 64 calls at once, so unbounded fetches of
+    // one large picture could hold tens of GiB. Two at a time keeps the worst
+    // case near 1 GiB. Later callers wait, inside the request timeout.
+    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = FETCHES
+        .acquire()
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))?;
+    let source_path = source_path.to_path_buf();
+    let expected = expected_sha256.to_string();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || {
+        fetch_file_figure_blocking(&source_path, &expected, &scope, max_base64_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })
+}
+
+fn fetch_file_figure_blocking(
+    source_path: &Path,
+    expected_sha256: &str,
+    scope: &AttachScope,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    // A relative path would resolve against the daemon's working directory,
+    // which is a guess, not the file that was ingested.
+    if !source_path.is_absolute() {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    let (resolved, exists) = resolve(source_path)?;
+    if !within_scope(&resolved, scope) {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    if !exists {
+        return Err(FigureRefusal::Missing);
+    }
+
+    // Open what was checked, not the stored path: `resolved` has no symlink
+    // left in it. Someone able to write inside an attach root could still
+    // swap a component between the check and the open, but the attach roots
+    // are operator folders that no agent writes to.
+    let file = match std::fs::File::open(&resolved) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FigureRefusal::Missing),
+        Err(e) => {
+            return Err(FigureRefusal::Unavailable(format!(
+                "cannot open the source: {}",
+                e.kind()
+            )));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot stat the source: {}", e.kind())))?;
+    if !meta.is_file() {
+        return Err(FigureRefusal::Missing);
+    }
+    if meta.len() > MAX_SOURCE_BYTES {
+        return Err(FigureRefusal::TooLarge);
+    }
+    // `take` bounds the read even if the file grows after the stat.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot read the source: {}", e.kind())))?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(FigureRefusal::TooLarge);
+    }
+    // The hash is over the file's raw bytes, as `prepare_image` took it at
+    // ingest, so any change to the file shows, even one that decodes the same.
+    if !keys::hex_digest(&Sha256::digest(&bytes)).eq_ignore_ascii_case(expected_sha256) {
+        return Err(FigureRefusal::Changed);
+    }
+
+    let image = decode_upright(&bytes)?;
+    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
+        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
+        // scaled the way the embedded one was.
+        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    let rgb = flatten_on_white(scaled);
+    let (width, height) = rgb.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
+    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
+        return Err(FigureRefusal::TooLarge);
+    }
+    Ok(FetchedFigure {
+        jpeg,
+        width,
+        height,
+    })
+}
+
+/// Canonicalize `path`, or, when it does not exist, its nearest existing
+/// ancestor with the missing tail appended. Returns whether the path exists.
+///
+/// A missing file still has to be placed inside or outside the roots, so that
+/// a refusal says `missing` only for a file the scope covers and never reports
+/// on what exists beyond the roots. A tail that is not plain names (a `..`
+/// after the missing part) cannot be placed, so it is refused as outside.
+fn resolve(path: &Path) -> Result<(PathBuf, bool), FigureRefusal> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => return Ok((resolved, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Permission denied or a symlink loop: the path cannot be resolved, so
+        // it cannot be shown to be inside a root.
+        Err(_) => return Err(FigureRefusal::OutsideAttachRoot),
+    }
+    let mut tail = Vec::new();
+    let mut ancestor = path;
+    loop {
+        let Some(parent) = ancestor.parent() else {
+            return Err(FigureRefusal::OutsideAttachRoot);
+        };
+        match ancestor.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => return Err(FigureRefusal::OutsideAttachRoot),
+        }
+        if !matches!(
+            ancestor.components().next_back(),
+            Some(Component::Normal(_))
+        ) {
+            return Err(FigureRefusal::OutsideAttachRoot);
+        }
+        match std::fs::canonicalize(parent) {
+            Ok(mut resolved) => {
+                for name in tail.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok((resolved, false));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ancestor = parent,
+            Err(_) => return Err(FigureRefusal::OutsideAttachRoot),
+        }
+    }
+}
+
+/// Whether a resolved path lies inside the scope. Roots are canonicalized
+/// too, so a root named through a symlink still matches; a root that does not
+/// exist matches nothing.
+fn within_scope(resolved: &Path, scope: &AttachScope) -> bool {
+    match scope {
+        AttachScope::Unrestricted => true,
+        AttachScope::Roots(roots) => roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|root| resolved.starts_with(root))
+                .unwrap_or(false)
+        }),
+    }
+}
+
+/// Decode an image and turn it the way its EXIF orientation says, so a phone
+/// portrait photo comes back upright rather than on its side.
+fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, FigureRefusal> {
+    let undecodable = |e: &dyn std::fmt::Display| {
+        FigureRefusal::Unavailable(format!("cannot decode the picture: {e}"))
+    };
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| undecodable(&e))?
+        .into_decoder()
+        .map_err(|e| undecodable(&e))?;
+    // `ImageReader::decode` reserves the decoded size against the default
+    // limits before allocating; going through the decoder directly must do
+    // the same, or a hostile header could ask for any allocation.
+    let mut limits = Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| undecodable(&e))?;
+    // An unreadable orientation is not worth refusing the picture over.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| undecodable(&e))?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// JPEG has no alpha channel. Dropping alpha would show transparent pixels as
+/// whatever colour they happen to store (often black), so composite them over
+/// white, the background a picture with transparency is usually drawn on.
+fn flatten_on_white(image: DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8();
+    }
+    let rgba = image.into_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let over = |c: u8| ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a))) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +608,245 @@ mod tests {
         // A whole file is the figure: its place on a page means nothing.
         assert!(figure.get("page_no").is_none());
         assert!(figure.get("bbox").is_none());
+    }
+
+    // ── fetch_file_figure (db_figure, s15/g6 design 8) ──────────────────
+
+    /// Budget large enough that only the noise test can hit it.
+    const ROOMY: usize = FIGURE_BASE64_BUDGET;
+
+    fn hex_sha(bytes: &[u8]) -> String {
+        keys::hex_digest(&Sha256::digest(bytes))
+    }
+
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap();
+        (img.width(), img.height())
+    }
+
+    /// A root holding one file, plus a sibling directory outside the root.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        root: std::path::PathBuf,
+        outside: std::path::PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        Tree {
+            _tmp: tmp,
+            root,
+            outside,
+        }
+    }
+
+    fn roots(t: &Tree) -> AttachScope {
+        AttachScope::Roots(vec![t.root.clone()])
+    }
+
+    #[tokio::test]
+    async fn a_file_figure_is_returned_as_a_scaled_jpeg() {
+        let t = tree();
+        let source = png(2000, 2000);
+        let path = t.root.join("big.png");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (1024, 1024));
+        assert_eq!(jpeg_dims(&fetched.jpeg), (1024, 1024));
+        assert_eq!(&fetched.jpeg[..2], &[0xFF, 0xD8], "JPEG magic");
+    }
+
+    #[tokio::test]
+    async fn a_small_figure_keeps_its_size() {
+        let t = tree();
+        let source = png(300, 120);
+        let path = t.root.join("small.png");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (300, 120));
+        assert_eq!(jpeg_dims(&fetched.jpeg), (300, 120));
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let path = t.root.join("a.png");
+        std::fs::write(&path, &source).unwrap();
+        let stale = hex_sha(b"what was ingested");
+        let err = fetch_file_figure(&path, &stale, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Changed), "{err:?}");
+        assert_eq!(err.as_str(), "changed");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_refused() {
+        let t = tree();
+        let path = t.root.join("gone.png");
+        let err = fetch_file_figure(&path, &hex_sha(b"x"), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+        assert_eq!(err.as_str(), "missing");
+        // A missing file in a missing folder under the root is still missing.
+        let deeper = t.root.join("sub/dir/gone.png");
+        let err = fetch_file_figure(&deeper, &hex_sha(b"x"), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_path_outside_the_roots_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let path = t.outside.join("secret.png");
+        std::fs::write(&path, &source).unwrap();
+        let sha = hex_sha(&source);
+        for candidate in [path.clone(), t.root.join("../outside/secret.png")] {
+            let err = fetch_file_figure(&candidate, &sha, &roots(&t), ROOMY)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+            assert_eq!(err.as_str(), "outside_attach_root");
+        }
+        // A missing file outside the roots says outside, not missing, so the
+        // refusal never reports on what exists beyond the roots.
+        let err = fetch_file_figure(&t.outside.join("nope.png"), &sha, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // No roots at all permits nothing.
+        let err = fetch_file_figure(&path, &sha, &AttachScope::default(), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // A relative path cannot be shown to be inside a root.
+        let err = fetch_file_figure(Path::new("secret.png"), &sha, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // Unrestricted (a local admin with no roots named) reads it.
+        assert!(
+            fetch_file_figure(&path, &sha, &AttachScope::Unrestricted, ROOMY)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_symlink_out_of_a_root_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let target = t.outside.join("secret.png");
+        std::fs::write(&target, &source).unwrap();
+        let link = t.root.join("innocent.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = fetch_file_figure(&link, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // A linked folder walks out the same way.
+        let dir_link = t.root.join("linked");
+        std::os::unix::fs::symlink(&t.outside, &dir_link).unwrap();
+        let err = fetch_file_figure(
+            &dir_link.join("secret.png"),
+            &hex_sha(&source),
+            &roots(&t),
+            ROOMY,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_for_the_response_is_refused() {
+        // Noise does not compress, so its JPEG is large; a small budget makes
+        // the refusal certain without relying on noise passing 2 MiB.
+        let t = tree();
+        let mut state: u32 = 0x9E37_79B9;
+        let noise = image::RgbImage::from_fn(1024, 1024, |_, _| {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            };
+            image::Rgb([next(), next(), next()])
+        });
+        let mut source = std::io::Cursor::new(Vec::new());
+        noise
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let source = source.into_inner();
+        let path = t.root.join("noise.png");
+        std::fs::write(&path, &source).unwrap();
+        let err = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::TooLarge), "{err:?}");
+        assert_eq!(err.as_str(), "too_large");
+    }
+
+    #[tokio::test]
+    async fn exif_orientation_is_applied_to_a_jpeg() {
+        // A 40x20 JPEG tagged "rotate 90 clockwise" (EXIF orientation 6) is
+        // shown upright as 20x40, the way a phone portrait photo should be.
+        let t = tree();
+        let img = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 200, 30]));
+        let exif: Vec<u8> = [
+            b"MM\x00\x2a".as_slice(),
+            &8u32.to_be_bytes(),
+            &1u16.to_be_bytes(),
+            &0x0112u16.to_be_bytes(),
+            &3u16.to_be_bytes(),
+            &1u32.to_be_bytes(),
+            &6u16.to_be_bytes(),
+            &[0, 0],
+            &0u32.to_be_bytes(),
+        ]
+        .concat();
+        let mut source = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut source);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder
+                .write_image(img.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+        let path = t.root.join("portrait.jpg");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (20, 40));
+    }
+
+    #[test]
+    fn refusal_strings_are_the_documented_reasons() {
+        assert_eq!(
+            FigureRefusal::OutsideAttachRoot.as_str(),
+            "outside_attach_root"
+        );
+        assert_eq!(FigureRefusal::Changed.as_str(), "changed");
+        assert_eq!(
+            FigureRefusal::Unavailable("x".into()).as_str(),
+            "unavailable"
+        );
+        assert_eq!(FigureRefusal::Missing.as_str(), "missing");
+        assert_eq!(FigureRefusal::TooLarge.as_str(), "too_large");
+        assert_eq!(AttachScope::default(), AttachScope::Roots(Vec::new()));
     }
 }

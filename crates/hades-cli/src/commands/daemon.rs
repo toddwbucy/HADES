@@ -51,6 +51,10 @@ pub struct McpOptions {
     /// the default. A path must canonicalize to somewhere inside one of these,
     /// so `..` and symlinks cannot walk out.
     pub provision_ingest_roots: Vec<std::path::PathBuf>,
+    /// Directories `db_figure` may read a picture's source file from
+    /// (`--mcp-attach-root`). Empty means the ingest roots; with those empty
+    /// too, the endpoint serves no picture.
+    pub attach_roots: Vec<std::path::PathBuf>,
     /// Origin allowlist from `--mcp-allowed-origin`; empty defers to the
     /// environment, then the config file.
     pub allowed_origins: Vec<String>,
@@ -85,6 +89,84 @@ pub fn resolve_allowed_origins(
         config
     };
     mcp_server::validate_allowed_origins(chosen)
+}
+
+/// The MCP endpoint's connection policy, from its flags. Pure over `opts`, so
+/// the startup rules are testable without opening a socket.
+fn mcp_policy(opts: &McpOptions) -> Result<ConnectionPolicy> {
+    // Provisioning needs BOTH a name prefix and an ingest root. The
+    // earlier `&&` here enabled it when either was given, so
+    // `--mcp-ingest-root` alone granted a LAN token the ingest command
+    // with no bound on which database it could write, which is the
+    // opposite of what the flag help and the deployment document say.
+    //
+    // A blank prefix is rejected rather than ignored: it is a prefix of
+    // every name, so it would widen both the creation gate and the MCP
+    // read allowlist to everything. Checked before the listener opens,
+    // like the bind and token checks around it.
+    for prefix in &opts.provision_db_prefixes {
+        anyhow::ensure!(
+            !prefix.trim().is_empty(),
+            "--mcp-db-prefix was given an empty value, which would permit \
+             every database name. Remove the flag to disable provisioning."
+        );
+    }
+    let mut policy = if opts.guided_reading {
+        anyhow::ensure!(
+            !opts.provision_db_prefixes.is_empty(),
+            "--mcp-guided-reading requires an explicit --mcp-db-prefix"
+        );
+        ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: opts.provision_db_prefixes.clone(),
+            ingest_roots: vec![],
+        })
+    } else if opts.provision_db_prefixes.is_empty() || opts.provision_ingest_roots.is_empty() {
+        if !opts.provision_db_prefixes.is_empty() || !opts.provision_ingest_roots.is_empty() {
+            tracing::warn!(
+                "provisioning needs both --mcp-db-prefix and --mcp-ingest-root; \
+                 only one was given, so it stays disabled"
+            );
+        }
+        ConnectionPolicy::agent_only()
+    } else {
+        let limits = service::ProvisioningLimits {
+            database_prefixes: opts.provision_db_prefixes.clone(),
+            ingest_roots: opts.provision_ingest_roots.clone(),
+        };
+        tracing::warn!(
+            prefixes = ?limits.database_prefixes,
+            roots = ?limits.ingest_roots,
+            "MCP provisioning enabled: this endpoint can create databases and \
+             start ingests that read the named directories"
+        );
+        ConnectionPolicy::agent_with_provisioning(limits)
+    };
+    policy.guided_reading = opts.guided_reading;
+    // `db_figure` reads from the attach roots, defaulting to the ingest roots
+    // (design section 8): a picture an agent could have ingested is one it may
+    // see. This holds for every policy above, the agent-only one included.
+    // With neither flag the list is empty, which on this transport permits no
+    // picture at all.
+    //
+    // Blank entries are dropped first: a bare `--mcp-attach-root=` or an empty
+    // `HADES_MCP_ATTACH_ROOTS=` is one empty value after clap's delimiter, and
+    // it must not stop the default from applying. An empty path matches
+    // nothing either way, since it does not canonicalize.
+    let named: Vec<_> = opts
+        .attach_roots
+        .iter()
+        .filter(|root| !root.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    policy.attach_roots = if named.is_empty() {
+        opts.provision_ingest_roots.clone()
+    } else {
+        named
+    };
+    if !policy.attach_roots.is_empty() {
+        tracing::info!(roots = ?policy.attach_roots, "MCP db_figure attach roots");
+    }
+    Ok(policy)
 }
 
 /// Default socket path per the daemon protocol spec.
@@ -188,57 +270,7 @@ async fn run_inner(
                 tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
             }
 
-            // Provisioning needs BOTH a name prefix and an ingest root. The
-            // earlier `&&` here enabled it when either was given, so
-            // `--mcp-ingest-root` alone granted a LAN token the ingest command
-            // with no bound on which database it could write, which is the
-            // opposite of what the flag help and the deployment document say.
-            //
-            // A blank prefix is rejected rather than ignored: it is a prefix of
-            // every name, so it would widen both the creation gate and the MCP
-            // read allowlist to everything. Checked before the listener opens,
-            // like the bind and token checks around it.
-            for prefix in &opts.provision_db_prefixes {
-                anyhow::ensure!(
-                    !prefix.trim().is_empty(),
-                    "--mcp-db-prefix was given an empty value, which would permit \
-                     every database name. Remove the flag to disable provisioning."
-                );
-            }
-            let mut policy = if opts.guided_reading {
-                anyhow::ensure!(
-                    !opts.provision_db_prefixes.is_empty(),
-                    "--mcp-guided-reading requires an explicit --mcp-db-prefix"
-                );
-                ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
-                    database_prefixes: opts.provision_db_prefixes.clone(),
-                    ingest_roots: vec![],
-                })
-            } else if opts.provision_db_prefixes.is_empty()
-                || opts.provision_ingest_roots.is_empty()
-            {
-                if !opts.provision_db_prefixes.is_empty() || !opts.provision_ingest_roots.is_empty()
-                {
-                    tracing::warn!(
-                        "provisioning needs both --mcp-db-prefix and --mcp-ingest-root; \
-                         only one was given, so it stays disabled"
-                    );
-                }
-                ConnectionPolicy::agent_only()
-            } else {
-                let limits = service::ProvisioningLimits {
-                    database_prefixes: opts.provision_db_prefixes.clone(),
-                    ingest_roots: opts.provision_ingest_roots.clone(),
-                };
-                tracing::warn!(
-                    prefixes = ?limits.database_prefixes,
-                    roots = ?limits.ingest_roots,
-                    "MCP provisioning enabled: this endpoint can create databases and \
-                     start ingests that read the named directories"
-                );
-                ConnectionPolicy::agent_with_provisioning(limits)
-            };
-            policy.guided_reading = opts.guided_reading;
+            let policy = mcp_policy(&opts)?;
             // Build the full app before spawning: router/pool-cache
             // failures stop daemon startup here instead of dying silently
             // in a background task.
@@ -538,6 +570,7 @@ mod tests {
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
+            attach_roots: vec![],
             allowed_origins: vec![],
         };
         let err = run_inner(&config, Some(not_a_socket.to_str().unwrap()), Some(opts))
@@ -682,5 +715,75 @@ mod route_check_tests {
         assert_eq!(pool.reader().socket_path(), Some(ro.as_path()));
         assert_eq!(pool.writer().socket_path(), Some(rw.as_path()));
         assert_eq!(warn_unhealthy_routes(&pool).await, 0);
+    }
+}
+
+#[cfg(test)]
+mod mcp_policy_tests {
+    //! The MCP endpoint's policy, built from its flags before any socket opens.
+    use super::*;
+    use std::path::PathBuf;
+
+    fn opts(prefixes: &[&str], ingest: &[&str], attach: &[&str]) -> McpOptions {
+        McpOptions {
+            guided_reading: false,
+            bind: "127.0.0.1:0".into(),
+            token_file: PathBuf::from("/dev/null"),
+            extra_dbs: vec![],
+            provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+            provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),
+            attach_roots: attach.iter().map(PathBuf::from).collect(),
+            allowed_origins: vec![],
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn attach_roots_default_to_the_ingest_roots() {
+        // Provisioning on: the folders an agent may ingest from are the folders
+        // it may fetch pictures from, unless named separately.
+        let policy = mcp_policy(&opts(&["bident_"], &["/srv/hades-ingest"], &[])).unwrap();
+        assert!(policy.allow_provisioning);
+        assert_eq!(policy.attach_roots, paths(&["/srv/hades-ingest"]));
+        // The agent-only policy (provisioning off, since no prefix was given)
+        // takes the same default.
+        let policy = mcp_policy(&opts(&[], &["/srv/hades-ingest"], &[])).unwrap();
+        assert!(!policy.allow_provisioning);
+        assert_eq!(policy.attach_roots, paths(&["/srv/hades-ingest"]));
+    }
+
+    #[test]
+    fn a_named_attach_root_replaces_the_default() {
+        let policy = mcp_policy(&opts(
+            &["bident_"],
+            &["/srv/hades-ingest"],
+            &["/srv/photos"],
+        ))
+        .unwrap();
+        assert_eq!(policy.attach_roots, paths(&["/srv/photos"]));
+        let policy = mcp_policy(&opts(&[], &[], &["/srv/photos"])).unwrap();
+        assert_eq!(policy.attach_roots, paths(&["/srv/photos"]));
+    }
+
+    #[test]
+    fn no_roots_at_all_reads_no_figures() {
+        let policy = mcp_policy(&opts(&[], &[], &[])).unwrap();
+        assert!(policy.attach_roots.is_empty());
+        assert_eq!(
+            policy.attach_scope(),
+            hades_core::figures::AttachScope::Roots(Vec::new())
+        );
+    }
+
+    #[test]
+    fn guided_reading_also_takes_the_attach_roots() {
+        let mut o = opts(&["bident_"], &["/srv/hades-ingest"], &[]);
+        o.guided_reading = true;
+        let policy = mcp_policy(&o).unwrap();
+        assert!(policy.guided_reading);
+        assert_eq!(policy.attach_roots, paths(&["/srv/hades-ingest"]));
     }
 }

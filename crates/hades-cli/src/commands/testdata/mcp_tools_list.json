@@ -58,6 +58,30 @@
     "name": "db_count"
   },
   {
+    "description": "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Ask only for a picture you need: db_query's figures list is text and costs no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "figure_key": {
+          "description": "A `figure_key` from db_query's `figures` list, e.g. 'lake_fig_0'",
+          "type": "string"
+        }
+      },
+      "required": [
+        "figure_key"
+      ],
+      "type": "object"
+    },
+    "name": "db_figure"
+  },
+  {
     "description": "Fetch a single document by collection and _key.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

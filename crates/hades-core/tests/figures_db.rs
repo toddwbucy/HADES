@@ -823,3 +823,123 @@ async fn figures_state_names_why_the_list_is_empty() {
     })
     .await;
 }
+
+// ── db.figure (s15/g6 design 8) ─────────────────────────────────────────
+
+/// `db.figure` through the public service envelope under `policy`.
+async fn fetch(pool: &ArangoPool, policy: ConnectionPolicy, key: &str) -> DaemonResponse {
+    handle_request(
+        pool,
+        &HadesConfig::with_database(pool.database()),
+        policy,
+        &serde_json::to_vec(&json!({"command":"db.figure","params":{"figure_key":key}})).unwrap(),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn db_figure_returns_the_ingested_image() {
+    with_temp_db("figures_fetch", Fixtures::Empty, |pool| async move {
+        use base64::Engine as _;
+        use hades_core::dispatch::{DaemonCommand, DbFigureParams, dispatch};
+        use hades_core::figures::AttachScope;
+
+        create_profile_collections(&pool).await;
+        let h = harness(pool.clone(), "", vec![], &["text", "image"]).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        ingest(&pool, &h, "lake.png", "lake", &lake).await;
+        let absolute = h.dir.path().join("lake.png").display().to_string();
+
+        // The handler, with the scope a transport would set.
+        let data = dispatch(
+            &pool,
+            &HadesConfig::with_database(pool.database()),
+            DaemonCommand::DbFigure(DbFigureParams {
+                figure_key: "lake_fig_0".into(),
+                scope: AttachScope::Roots(vec![h.dir.path().to_path_buf()]),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["figure_key"], "lake_fig_0");
+        assert_eq!(data["parent_key"], "lake");
+        assert_eq!(data["kind"], "file");
+        assert_eq!(data["mime_type"], "image/jpeg");
+        assert_eq!(data["source_rel"], "corpus/lake.png");
+        assert_eq!(
+            (data["width"].as_u64(), data["height"].as_u64()),
+            (Some(64), Some(48))
+        );
+        assert!(data.get("source_path").is_none(), "{data}");
+        assert!(
+            !data.to_string().contains(&absolute),
+            "absolute path leaked"
+        );
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(data["data_base64"].as_str().unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 48));
+
+        // Through the service: a network endpoint with the folder named as an
+        // attach root serves it, and one with no roots refuses it.
+        let mut rooted = ConnectionPolicy::agent_only();
+        rooted.attach_roots = vec![h.dir.path().to_path_buf()];
+        let served = fetch(&pool, rooted.clone(), "lake_fig_0").await;
+        assert!(served.success, "{served:?}");
+        let refused = fetch(&pool, ConnectionPolicy::agent_only(), "lake_fig_0").await;
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{refused:?}"
+        );
+        let message = refused.error.unwrap();
+        assert!(message.starts_with("outside_attach_root: "), "{message}");
+        assert!(message.contains("corpus/lake.png"), "{message}");
+        assert!(!message.contains(&absolute), "{message}");
+
+        // A figure nobody stored is not found.
+        let unknown = fetch(&pool, rooted.clone(), "nothing_fig_0").await;
+        assert_eq!(
+            unknown.error_code.as_deref(),
+            Some("NOT_FOUND"),
+            "{unknown:?}"
+        );
+
+        // The file changed after ingest: refused, never a different picture.
+        std::fs::write(
+            h.dir.path().join("lake.png"),
+            image_bytes(image::ImageFormat::Png, 99),
+        )
+        .unwrap();
+        let changed = fetch(&pool, rooted.clone(), "lake_fig_0").await;
+        assert_eq!(
+            changed.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{changed:?}"
+        );
+        assert!(changed.error.unwrap().starts_with("changed: "));
+
+        // The file is gone.
+        std::fs::remove_file(h.dir.path().join("lake.png")).unwrap();
+        let missing = fetch(&pool, rooted, "lake_fig_0").await;
+        assert_eq!(
+            missing.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{missing:?}"
+        );
+        assert!(missing.error.unwrap().starts_with("missing: "));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn db_figure_on_a_database_without_figures_is_not_found() {
+    with_temp_db("figures_fetch_none", Fixtures::Empty, |pool| async move {
+        // A database ingested before s15 has no figures collection.
+        let resp = fetch(&pool, ConnectionPolicy::local_admin(), "lake_fig_0").await;
+        assert_eq!(resp.error_code.as_deref(), Some("NOT_FOUND"), "{resp:?}");
+    })
+    .await;
+}

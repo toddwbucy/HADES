@@ -19,6 +19,44 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Image figures (s15). A picture is stored as its own row with its own image
+  vector, and the database keeps a pointer to its source, never its pixels.
+  - The embedder serves images. A `/v1/embeddings` request may carry `images`,
+    base64 image bytes, with an empty `input` beside each. Each image is scaled
+    to at most 1,024 pixels on its long side before it is embedded. Bytes that
+    do not decode as an image are refused with `PE_INVALID_IMAGE`, as is an
+    image over 50,000,000 pixels. More than 32 images in one request are
+    refused with `PE_INVALID_INPUT`.
+  - `GET /v1/models` reports `modalities`, a list of `"text"` and `"image"`.
+    The Rust client checks it before it sends an image, and a text-only
+    embedder is refused by name (`ImagesUnsupported`).
+  - The extractor reports each picture's page, box, class and OCR text.
+  - An image file (`.bmp`, `.jpeg`, `.jpg`, `.png`, `.tif`, `.tiff`, `.webp`) is
+    stored as a document with exactly one figure in the new `figures` and
+    `figure_embeddings` collections. The figure row records `image_sha256`
+    over the file's bytes, with the image's width, height and MIME type. Any
+    OCR text is also stored as passages. A re-ingest replaces the figure.
+  - `db.query` lists figures beside the passages in `figures`, with
+    `figure_count`, ranked by image vector against the same query. Each entry
+    names a `figure_key` and its `source_rel` and carries no image.
+    `figure_limit` (default 3, at most 10, `0` for none) sets how many.
+    `figures_state` says why the list holds what it holds: `ok`, `off`,
+    `absent`, `failed` (with `figures_error`) or `unsupported_profile`. A
+    figure failure never costs the passages. `hades db query` takes
+    `--figure-limit`.
+  - `db.figure` (MCP `db_figure`), an Agent-tier read, returns one figure's
+    picture. It reads the source file again, checks its SHA-256 against
+    `image_sha256`, and returns a JPEG at most 1,024 pixels on its long side.
+    Over MCP it is a text block naming the figure, then an image block, so an
+    agent pays for a picture only when it asks for one. A refusal is
+    `FIGURE_REFUSED`, with the reason first: `outside_attach_root`, `changed`,
+    `unavailable`, `missing` or `too_large`. Neither the response nor a
+    refusal shows the absolute source path. PDF figures arrive in s16.
+  - `hades daemon --mcp-attach-root` (env `HADES_MCP_ATTACH_ROOTS`, repeatable
+    or comma-separated) names the folders `db_figure` may read on the MCP
+    endpoint. It defaults to the `--mcp-ingest-root` list. With neither, the
+    endpoint serves no picture. The scope comes from the transport and never
+    from the request.
 - `scripts/check_retrieval_eval.py` scores retrieval over MCP: it can ingest a
   folder with `ingest_start`, asks each question in
   `docs/evaluation/s14-questions.json` once in plain and once in hybrid mode,
@@ -332,6 +370,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- An image file with no text is now stored, as a document with one figure
+  (s15). Before, it failed as a document with no content. Ingesting an image
+  now needs an image-capable embedder and fails by name on a text-only one, so
+  an image with OCR text that a text-only embedder used to store as text now
+  fails instead. Update the embedder before the client.
 - The system `embedder.conf` now carries the measured gpu2 profile for the 16 GiB
   RTX 2000 Ada (32,768 tokens, batch 1) instead of the code default of 15,000
   tokens with batch 4, and sets `TRITON_CACHE_DIR` under `/var/cache/hades`

@@ -55,7 +55,7 @@ Every daemon command is classified into exactly one tier:
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `db.query` | `text`, `limit?`, `collection?`, `hybrid?` | Ranked document list with scores | Primary search — vector similarity with optional hybrid (BM25 + vector) |
+| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?` | Ranked document list with scores, plus a text-only `figures` list | Primary search — vector similarity with optional hybrid (BM25 + vector) |
 | `embed.text` | `text` | Embedding vector, model name, dimension | Generate embedding for downstream use |
 
 ### 3.3 Document Retrieval
@@ -63,6 +63,7 @@ Every daemon command is classified into exactly one tier:
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
 | `db.get` | `collection`, `key`, `fields?` | Single document | Fetch by known key |
+| `db.figure` | `figure_key` | One picture as a JPEG, after a text block naming the figure | Look at a figure that `db.query` listed. The agent pays for a picture only when it asks for one. The transport decides which folders it may read |
 | `db.lookup` | `collection`, `field`, `value`, `limit?`, `fields?` | Bounded document array | Equality lookup using a persistent leading-field index; never scans |
 | `db.list` | `collection?`, `limit?`, `paper?`, `fields?` | Document array | Browse with pagination |
 | `db.count` | `collection` | Integer count | Collection size |

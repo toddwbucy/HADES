@@ -46,8 +46,8 @@ use tokio_util::task::TaskTracker;
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::{
-    DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbGetParams,
-    DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
+    DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
+    DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
     IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams, KgCreateParams,
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
@@ -889,6 +889,14 @@ struct DbGetArgs {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct DbFigureArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "A `figure_key` from db_query's `figures` list, e.g. 'lake_fig_0'")]
+    figure_key: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct DbListArgs {
     #[schemars(description = db_field_doc!())]
     db: Option<String>,
@@ -1058,6 +1066,22 @@ impl HadesMcpServer {
 
     /// Route a command through the dispatcher under the request's transport
     /// authority and wrap the response envelope as a tool result.
+    async fn run(
+        &self,
+        tool: &'static str,
+        parts: &Parts,
+        db: Option<String>,
+        cmd: DaemonCommand,
+    ) -> Result<CallToolResult, McpError> {
+        match self.call(tool, parts, db, cmd).await? {
+            Ok(resp) => envelope_result(&resp),
+            Err(refused) => Ok(refused),
+        }
+    }
+
+    /// Route a command through the dispatcher and return its envelope, or the
+    /// tool result that refused it before dispatch (busy, shutting down, a
+    /// database this endpoint does not serve).
     ///
     /// The frame is built from typed tool arguments and never carries a
     /// top-level `session`, so the service layer resolves the session to the
@@ -1068,13 +1092,13 @@ impl HadesMcpServer {
     /// Dropping this future (the client hung up) drops only the wait; the
     /// dispatch runs to its end and its permit returns then. `tool` names the
     /// dispatch in the shutdown drain's warning.
-    async fn run(
+    async fn call(
         &self,
         tool: &'static str,
         parts: &Parts,
         db: Option<String>,
         cmd: DaemonCommand,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<Result<DaemonResponse, CallToolResult>, McpError> {
         // Fail closed: a `/mcp` mounted without the authentication middleware
         // has no authority to act under, so it must not fall back to one.
         let Some(Authority { policy }) = parts.extensions.get::<Authority>().cloned() else {
@@ -1090,7 +1114,8 @@ impl HadesMcpServer {
                 "the MCP endpoint is shutting down and admits no new calls; \
                  retry once it is back"
                     .to_string(),
-            );
+            )
+            .map(Err);
         }
         let Ok(permit) = self.gate.permits.clone().try_acquire_owned() else {
             return gate_refusal(
@@ -1099,7 +1124,8 @@ impl HadesMcpServer {
                     "the MCP endpoint has {} calls in flight; retry with backoff",
                     self.gate.capacity
                 ),
-            );
+            )
+            .map(Err);
         };
         let payload =
             serde_json::to_vec(&cmd).map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -1116,22 +1142,63 @@ impl HadesMcpServer {
             tracing::error!(tool, error = %e, "MCP dispatch task failed");
             McpError::internal_error(format!("MCP_DISPATCH_FAILED: {e}"), None)
         })?;
-        let resp = match outcome {
-            Ok(resp) => resp,
+        Ok(match outcome {
+            Ok(resp) => Ok(resp),
             Err(DispatchError::Refused(msg)) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+                Err(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
-        };
-        let success = resp.success;
-        let text = serde_json::to_string(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        bound_response(if success {
-            CallToolResult::success(vec![ContentBlock::text(text)])
-        } else {
-            CallToolResult::error(vec![ContentBlock::text(text)])
         })
     }
 }
+
+/// The envelope as one text block: a tool result on success, a tool error
+/// otherwise, bounded by [`MAX_RESPONSE`].
+fn envelope_result(resp: &DaemonResponse) -> Result<CallToolResult, McpError> {
+    let text =
+        serde_json::to_string(resp).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    bound_response(if resp.success {
+        CallToolResult::success(vec![ContentBlock::text(text)])
+    } else {
+        CallToolResult::error(vec![ContentBlock::text(text)])
+    })
+}
+
+/// A `db_figure` envelope as a text block naming the figure, then the picture
+/// as an image block (s15/g6 design 8). The base64 is moved out of the text,
+/// so the agent pays for the picture once. A refusal or any envelope without
+/// a picture goes back as `run` would send it.
+fn figure_result(mut resp: DaemonResponse) -> Result<CallToolResult, McpError> {
+    let picture = match resp
+        .data
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        Some(data) if resp.success => data.remove("data_base64"),
+        _ => None,
+    };
+    let Some(serde_json::Value::String(picture)) = picture else {
+        return envelope_result(&resp);
+    };
+    let mime_type = resp
+        .data
+        .as_ref()
+        .and_then(|data| data.get("mime_type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let text =
+        serde_json::to_string(&resp).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    bound_response(CallToolResult::success(vec![
+        ContentBlock::text(text),
+        ContentBlock::image(picture, mime_type),
+    ]))
+}
+
+// The handler's picture budget must leave the text block room under the cap.
+const _: () = assert!(
+    hades_core::figures::FIGURE_BASE64_BUDGET + 32 * 1024 <= MAX_RESPONSE,
+    "db_figure's base64 budget leaves no room for its text block"
+);
 
 #[tool_router]
 impl HadesMcpServer {
@@ -1454,6 +1521,26 @@ impl HadesMcpServer {
             }),
         )
         .await
+    }
+
+    #[tool(
+        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Ask only for a picture you need: db_query's figures list is text and costs no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
+    )]
+    async fn db_figure(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<DbFigureArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let cmd = DaemonCommand::DbFigure(DbFigureParams {
+            figure_key: a.figure_key,
+            // Not sent: the field is skipped on the wire, and the service sets
+            // it from this request's transport authority.
+            scope: Default::default(),
+        });
+        match self.call("db_figure", &parts, a.db, cmd).await? {
+            Ok(resp) => figure_result(resp),
+            Err(refused) => Ok(refused),
+        }
     }
 
     #[tool(
@@ -2155,6 +2242,127 @@ mod tests {
         );
     }
 
+    /// Answers every call with one fixed envelope and records the frame it
+    /// was given, so a tool's result shape is testable without ArangoDB.
+    struct CannedDispatcher {
+        response: DaemonResponse,
+        frames: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl Dispatcher for CannedDispatcher {
+        fn dispatch(
+            &self,
+            _db: Option<String>,
+            _policy: ConnectionPolicy,
+            payload: Vec<u8>,
+        ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+            self.frames
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&payload).unwrap());
+            let response = self.response.clone();
+            async move { Ok(response) }.boxed()
+        }
+    }
+
+    async fn call_db_figure(
+        response: DaemonResponse,
+    ) -> (Result<CallToolResult, McpError>, Vec<serde_json::Value>) {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let server = HadesMcpServer::new(
+            Arc::new(CannedDispatcher {
+                response,
+                frames: frames.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let result = server
+            .db_figure(
+                Extension(agent_parts()),
+                Parameters(DbFigureArgs {
+                    db: Some("bident_burn".into()),
+                    figure_key: "lake_fig_0".into(),
+                }),
+            )
+            .await;
+        let frames = frames.lock().unwrap().clone();
+        (result, frames)
+    }
+
+    #[tokio::test]
+    async fn db_figure_answers_with_text_then_an_image_block() {
+        let (result, frames) = call_db_figure(DaemonResponse::ok(serde_json::json!({
+            "figure_key": "lake_fig_0",
+            "parent_key": "lake",
+            "kind": "file",
+            "source_rel": "corpus/lake.png",
+            "mime_type": "image/jpeg",
+            "width": 30,
+            "height": 20,
+            "data_base64": "/9j/AAAA",
+        })))
+        .await;
+        let result = result.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.content.len(), 2, "{result:?}");
+        let text = result.content[0].as_text().expect("first block is text");
+        let envelope: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+        assert_eq!(envelope["success"], true);
+        assert_eq!(envelope["data"]["figure_key"], "lake_fig_0");
+        assert_eq!(envelope["data"]["source_rel"], "corpus/lake.png");
+        assert!(
+            !text.text.contains("data_base64"),
+            "the picture rides in the image block only: {}",
+            text.text
+        );
+        let image = result.content[1]
+            .as_image()
+            .expect("second block is an image");
+        assert_eq!(image.mime_type, "image/jpeg");
+        assert_eq!(image.data, "/9j/AAAA");
+
+        // The frame names the figure and carries no scope: the service sets
+        // that from the transport.
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["command"], "db.figure");
+        assert_eq!(
+            frames[0]["params"],
+            serde_json::json!({"figure_key": "lake_fig_0"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_figure_is_one_error_text_block() {
+        let (result, _) = call_db_figure(DaemonResponse::err(
+            "FIGURE_REFUSED",
+            "outside_attach_root: figure 'lake_fig_0' (source_rel 'corpus/lake.png') ...",
+        ))
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.content.len(), 1);
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains("FIGURE_REFUSED"), "{text}");
+        assert!(text.contains("outside_attach_root: "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_figure_over_the_response_cap_is_refused_not_sent() {
+        // The handler's budget keeps a real picture under the cap; this is
+        // the backstop if it ever did not.
+        let (result, _) = call_db_figure(DaemonResponse::ok(serde_json::json!({
+            "figure_key": "lake_fig_0",
+            "mime_type": "image/jpeg",
+            "data_base64": "A".repeat(MAX_RESPONSE),
+        })))
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            error.message.contains("MCP_RESPONSE_TOO_LARGE"),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn mcp_lookup_forwards_indexed_query_at_network_agent_ceiling() {
         let mut mock = cursor_mock::Mock::new(vec![
@@ -2461,7 +2669,11 @@ mod tests {
         let lines: Vec<&str> = production.lines().collect();
         let mut literals = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            let Some((_, after)) = line.split_once("self.run(") else {
+            // `db_figure` calls `self.call` directly to shape its own result.
+            let Some((_, after)) = line
+                .split_once("self.run(")
+                .or_else(|| line.split_once("self.call("))
+            else {
                 continue;
             };
             let text = if after.trim().is_empty() {
@@ -2469,6 +2681,11 @@ mod tests {
             } else {
                 after
             };
+            // `run` forwards its own `tool` argument to `call`; only call
+            // sites that name a tool carry a literal.
+            if text.trim_start().starts_with("tool,") {
+                continue;
+            }
             let name = text.split('"').nth(1).expect("tool name literal");
             literals.push(name.to_string());
         }
@@ -2477,7 +2694,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -2507,6 +2724,7 @@ mod tests {
                 "create_database",
                 "db_collections",
                 "db_count",
+                "db_figure",
                 "db_get",
                 "db_list",
                 "db_lookup",
@@ -2854,7 +3072,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
