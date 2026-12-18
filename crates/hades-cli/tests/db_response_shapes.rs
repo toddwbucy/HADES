@@ -35,9 +35,12 @@ async fn run_root_with_vectors(
             let method = request.method().as_str();
             // These response-shape cases use an unbound legacy database. Keep
             // admission probes separate from the scripted cursor responses.
+            // It predates s15, so its figure collections answer absent too.
             if method == "GET" && matches!(request.uri().path(),
                 "/_db/fixture/_api/collection/hades_workspace/properties" |
-                "/_db/fixture/_api/collection/hades_setup/properties") {
+                "/_db/fixture/_api/collection/hades_setup/properties" |
+                "/_db/fixture/_api/collection/figure_embeddings/properties" |
+                "/_db/fixture/_api/collection/figures/properties") {
                 return (axum::http::StatusCode::NOT_FOUND,
                     Json(json!({"error":true,"code":404,"errorNum":1203,"errorMessage":"collection not found"}))).into_response();
             }
@@ -934,6 +937,9 @@ async fn search_envelope_reports_structural_disposition() {
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(envelope["data"]["structural_applied"], expected.is_none());
         assert_eq!(envelope["data"]["structural_reason"], json!(expected));
+        // A database without figure collections lists none, and still succeeds.
+        assert_eq!(envelope["data"]["figures"], json!([]));
+        assert_eq!(envelope["data"]["figure_count"], 0);
     }
 }
 

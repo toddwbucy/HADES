@@ -2,11 +2,14 @@
 //! figure and its own image vector, on a disposable database with private
 //! extraction and embedding peers.
 use hades_core::chunking::{ChunkingStrategy, TextChunk};
+use hades_core::config::HadesConfig;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud};
+use hades_core::dispatch::DaemonResponse;
 use hades_core::persephone::{embedding::EmbeddingClient, extraction::ExtractionClient};
 use hades_core::pipeline::{Pipeline, PipelineConfig};
+use hades_core::service::{ConnectionPolicy, handle_request};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use hades_proto::extraction::extraction_service_server::{
     ExtractionService, ExtractionServiceServer,
@@ -434,6 +437,252 @@ async fn a_text_document_with_no_content_still_fails() {
                 .unwrap_err()
                 .is_not_found()
         );
+    })
+    .await;
+}
+
+// ── db_query lists figures beside passages (s15/g6 design section 7) ─────────
+
+// The search tests share dispatch's process-wide four-search budget, not
+// database state, so they take turns rather than race for admission.
+static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `db.query` through the public service envelope, embedding against the
+/// harness's private mock on the legacy path.
+async fn search(pool: &ArangoPool, h: &Harness, params: Value) -> DaemonResponse {
+    let mut config = HadesConfig::with_database(pool.database());
+    config.embedding.service.socket = h
+        .dir
+        .path()
+        .join("embed.sock")
+        .to_string_lossy()
+        .into_owned();
+    handle_request(
+        pool,
+        &config,
+        ConnectionPolicy::agent_only(),
+        &serde_json::to_vec(&json!({"command":"db.query","params":params})).unwrap(),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Query text the mock embeds as this image's own vector, the same base64 of
+/// the same prepared PNG the ingest sent.
+fn query_for(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let png = hades_core::figures::prepare_image(bytes).unwrap().embed_png;
+    format!(
+        "{}{}",
+        embedding_mock::IMAGE_QUERY_PREFIX,
+        base64::engine::general_purpose::STANDARD.encode(png)
+    )
+}
+
+/// Ingest a file and stamp the source identity the CLI writes after
+/// `process_document` (ingest.rs), which the figures list reports.
+async fn ingest(pool: &ArangoPool, h: &Harness, name: &str, key: &str, bytes: &[u8]) {
+    let path = write(h.dir.path(), name, bytes);
+    let result = h.pipeline.process_document(&path, key, &OneChunk).await;
+    assert!(result.success, "{result:?}");
+    crud::update_document(
+        pool,
+        "documents",
+        key,
+        &json!({"source_path": path.display().to_string(), "source_rel": format!("corpus/{name}")}),
+    )
+    .await
+    .unwrap();
+}
+
+fn figures(data: &Value) -> &Vec<Value> {
+    data["figures"].as_array().expect("figures list")
+}
+
+#[tokio::test]
+async fn a_search_returns_figures_beside_passages() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_search", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        let city = image_bytes(image::ImageFormat::Png, 90);
+        let images = harness(pool.clone(), "", vec![], &["text", "image"]).await;
+        ingest(&pool, &images, "lake.png", "lake", &lake).await;
+        ingest(&pool, &images, "city.png", "city", &city).await;
+        let text = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &text, "notes.txt", "notes", b"harbour survey notes").await;
+
+        let response = search(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "limit": 5, "figure_limit": 3}),
+        )
+        .await;
+        assert!(response.success, "{response:?}");
+        let data = response.data.unwrap();
+        assert!(!data["results"].as_array().unwrap().is_empty(), "{data}");
+        let list = figures(&data);
+        assert_eq!(list.len(), 2, "{data}");
+        assert_eq!(data["figure_count"], 2);
+        assert_eq!(list[0]["figure_key"], "lake_fig_0");
+        assert_eq!(list[0]["parent_key"], "lake");
+        assert_eq!(list[0]["kind"], "file");
+        assert_eq!(list[0]["source_rel"], "corpus/lake.png");
+        assert!((list[0]["score"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(list[1]["figure_key"], "city_fig_0");
+        assert!(list[1]["score"].as_f64().unwrap() < list[0]["score"].as_f64().unwrap());
+        let fields: std::collections::BTreeSet<&str> = [
+            "figure_key",
+            "parent_key",
+            "kind",
+            "page_no",
+            "class_name",
+            "caption",
+            "ocr_text",
+            "chunk_key",
+            "source_rel",
+            "score",
+        ]
+        .into();
+        for entry in list {
+            // A network agent sees the relative path only, never the absolute one.
+            let keys: std::collections::BTreeSet<&str> = entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, fields, "{entry}");
+        }
+
+        // Hybrid re-scores passages only; figures keep their vector ranking.
+        let hybrid = search(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "limit": 5, "figure_limit": 3, "hybrid": true}),
+        )
+        .await;
+        assert!(hybrid.success, "{hybrid:?}");
+        assert_eq!(hybrid.data.unwrap()["figures"], data["figures"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn figure_limit_caps_and_zero_turns_it_off() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_limit", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        let h = harness(pool.clone(), "", vec![], &["text", "image"]).await;
+        ingest(&pool, &h, "lake.png", "lake", &lake).await;
+        ingest(
+            &pool,
+            &h,
+            "city.png",
+            "city",
+            &image_bytes(image::ImageFormat::Png, 90),
+        )
+        .await;
+
+        let one = search(
+            &pool,
+            &h,
+            json!({"text": query_for(&lake), "figure_limit": 1}),
+        )
+        .await;
+        assert!(one.success, "{one:?}");
+        let one = one.data.unwrap();
+        assert_eq!(figures(&one).len(), 1, "{one}");
+        assert_eq!(one["figure_count"], 1);
+        assert_eq!(figures(&one)[0]["figure_key"], "lake_fig_0");
+
+        // Omitted, the default of 3 covers both stored figures.
+        let default = search(&pool, &h, json!({"text": query_for(&lake)})).await;
+        assert!(default.success, "{default:?}");
+        assert_eq!(figures(&default.data.unwrap()).len(), 2);
+
+        let off = search(
+            &pool,
+            &h,
+            json!({"text": query_for(&lake), "figure_limit": 0}),
+        )
+        .await;
+        assert!(off.success, "{off:?}");
+        let off = off.data.unwrap();
+        assert_eq!(off["figures"], json!([]));
+        assert_eq!(off["figure_count"], 0);
+
+        let over = search(
+            &pool,
+            &h,
+            json!({"text": query_for(&lake), "figure_limit": 11}),
+        )
+        .await;
+        assert!(!over.success, "{over:?}");
+        assert_eq!(over.error_code.as_deref(), Some("INVALID_PARAMS"));
+        assert!(over.error.unwrap().contains("figure_limit"));
+    })
+    .await;
+}
+
+/// A database ingested before s15 has no figure collections. Its search
+/// still succeeds, with an empty figures list rather than a 404.
+#[tokio::test]
+async fn a_database_without_figure_collections_returns_no_figures() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_absent", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let h = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &h, "notes.txt", "notes", b"harbour survey notes").await;
+        let p = profile();
+        for name in [p.figures.unwrap(), p.figure_embeddings.unwrap()] {
+            crud::drop_collection(&pool, name, false).await.unwrap();
+        }
+
+        let response = search(&pool, &h, json!({"text": "harbour", "figure_limit": 3})).await;
+        assert!(response.success, "{response:?}");
+        let data = response.data.unwrap();
+        assert_eq!(data["results"].as_array().unwrap().len(), 1, "{data}");
+        assert_eq!(data["figures"], json!([]));
+        assert_eq!(data["figure_count"], 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ocr_text_in_a_result_is_cut_to_500_characters() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_ocr_cut", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        // Two-byte characters, so a byte cut would differ from a character cut.
+        let picture = ImageRef {
+            ocr_text: "ü".repeat(700),
+            ..Default::default()
+        };
+        let h = harness(pool.clone(), "", vec![picture], &["text", "image"]).await;
+        let sign = image_bytes(image::ImageFormat::Png, 40);
+        ingest(&pool, &h, "sign.png", "sign", &sign).await;
+        let stored = rows(&pool, "figures", "sign").await;
+        assert_eq!(stored[0]["ocr_text"].as_str().unwrap().chars().count(), 700);
+
+        let response = search(&pool, &h, json!({"text": query_for(&sign)})).await;
+        assert!(response.success, "{response:?}");
+        let data = response.data.unwrap();
+        assert_eq!(figures(&data).len(), 1, "{data}");
+        assert_eq!(figures(&data)[0]["ocr_text"], "ü".repeat(500));
     })
     .await;
 }

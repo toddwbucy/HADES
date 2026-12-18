@@ -794,6 +794,7 @@ fn run() -> anyhow::Result<()> {
             hybrid,
             structural,
             rerank,
+            figure_limit,
             ..
         }) => {
             if rerank {
@@ -812,6 +813,7 @@ fn run() -> anyhow::Result<()> {
                 collection.as_deref(),
                 hybrid,
                 structural,
+                figure_limit,
                 &format,
             ))
         }

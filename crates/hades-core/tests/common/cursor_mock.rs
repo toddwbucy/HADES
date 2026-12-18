@@ -100,8 +100,11 @@ impl Mock {
                             let mut body = if length == 0 { Value::Null } else { serde_json::from_slice(&bytes[header_end+4..header_end+4+length]).unwrap() };
                             // Legacy-only fixture: answer profile presence probes explicitly,
                             // without consuming cursor/transaction fault replies or events.
+                            // The figure collections answer absent too: this fixture is a
+                            // database from before s15, whose search lists no figures.
                             let policy_probe = legacy_policy && method == "GET" && matches!(path,
-                                "collection/hades_workspace/properties" | "collection/hades_setup/properties");
+                                "collection/hades_workspace/properties" | "collection/hades_setup/properties"
+                                | "collection/figure_embeddings/properties" | "collection/figures/properties");
                             let reply = if policy_probe {
                                 Reply { status: 404, body: json!({"error":true,"code":404,"errorNum":1203,"errorMessage":"collection not found"}), gate:None }
                             } else if method == "DELETE" {

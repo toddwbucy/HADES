@@ -211,6 +211,15 @@
             "null"
           ]
         },
+        "figure_limit": {
+          "description": "Figures (pictures) to list beside the passages in `figures`, ranked by image vector against the same query (default 3, max 10, 0 turns the list off). Each names a `figure_key`; the list carries no image.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "hybrid": {
           "description": "Blend vector similarity with keyword term-coverage (the fraction of distinct query terms present; not BM25 — no term frequency, IDF, or length normalization)",
           "type": [

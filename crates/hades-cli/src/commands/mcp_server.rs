@@ -855,6 +855,12 @@ struct DbQueryArgs {
     rerank: Option<bool>,
     #[schemars(description = "Blend in structural (graph-topology) embedding similarity")]
     structural: Option<bool>,
+    #[schemars(
+        description = "Figures (pictures) to list beside the passages in `figures`, ranked \
+                       by image vector against the same query (default 3, max 10, 0 turns \
+                       the list off). Each names a `figure_key`; the list carries no image."
+    )]
+    figure_limit: Option<u32>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1402,6 +1408,7 @@ impl HadesMcpServer {
                 // reach the handler's guard and be refused out loud.
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
+                figure_limit: a.figure_limit,
             },
         )
         .await

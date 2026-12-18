@@ -15,7 +15,8 @@ use hades_core::dispatch::{self, DaemonCommand};
 
 use super::output::{self, OutputFormat};
 
-/// `hades db query TEXT [--limit N] [--collection C] [--hybrid] [--structural] [--format F]`
+/// `hades db query TEXT [--limit N] [--collection C] [--hybrid] [--structural]
+/// [--figure-limit N] [--format F]`
 #[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     config: &HadesConfig,
@@ -24,6 +25,7 @@ pub async fn run_query(
     collection: Option<&str>,
     hybrid: bool,
     structural: bool,
+    figure_limit: u32,
     format: &str,
 ) -> Result<()> {
     let fmt = OutputFormat::parse(format)?;
@@ -50,6 +52,9 @@ pub async fn run_query(
             // `--rerank` is rejected in main.rs before reaching this point.
             rerank: false,
             structural,
+            // Range-checked by the shared handler, so the CLI refuses an
+            // out-of-range value with the same error the daemon and MCP give.
+            figure_limit: Some(figure_limit),
         },
     )
     .await?;

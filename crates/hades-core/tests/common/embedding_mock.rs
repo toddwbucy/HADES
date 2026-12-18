@@ -96,6 +96,11 @@ async fn serve(
                         "char_start":b[0],"char_end":b[1],"embedding":vector})
                         })
                         .collect::<Vec<_>>()
+                } else if let Some(image) = request["input"][0]
+                    .as_str()
+                    .and_then(|text| text.strip_prefix(IMAGE_QUERY_PREFIX))
+                {
+                    vec![json!({"index":0,"embedding":image_vector(&json!(image))})]
                 } else {
                     vec![json!({"index":0,"embedding":vector})]
                 };
@@ -110,6 +115,13 @@ async fn serve(
         }
     })
 }
+
+/// A text input of this prefix and an image's base64 is embedded as that
+/// image's own vector, so a search contract can aim a query at one figure
+/// and check the ranking (s15: real query text and image vectors share the
+/// Jina v4 space; the fixed text vector here would tie every figure at 0).
+#[allow(dead_code)]
+pub(super) const IMAGE_QUERY_PREFIX: &str = "mock-image-query:";
 
 /// A one-hot vector whose axis is keyed by the image's bytes, never axis 0
 /// (text's), so a test can tell a re-embedded image from a stale one (s15).

@@ -20,6 +20,15 @@ pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
 const MAX_LIMIT: u32 = 1000;
 
+/// `db.query`'s figures list length when the request names none (s15/g6
+/// design section 7): enough for a picture question to find its figure in the
+/// top 3, small enough that a text question pays little for the list.
+pub const DEFAULT_FIGURE_LIMIT: u32 = 3;
+
+/// The most figures one `db.query` lists. Rejected above rather than clamped,
+/// for the same reason as `limit`. `0` is valid and turns the list off.
+pub const MAX_FIGURE_LIMIT: u32 = 10;
+
 /// Validate `db.query`'s `limit`, rejecting rather than clamping.
 ///
 /// `0` is rejected because `0.min(MAX_LIMIT)` is `0`: the search returned
@@ -783,6 +792,10 @@ pub enum DaemonCommand {
         rerank: bool,
         #[serde(default)]
         structural: bool,
+        /// Figures to list beside the passages, `0..=10`; omitted means
+        /// [`DEFAULT_FIGURE_LIMIT`] (s15/g6).
+        #[serde(default)]
+        figure_limit: Option<u32>,
     },
 
     #[serde(rename = "db.aql")]
@@ -1529,6 +1542,7 @@ pub async fn dispatch(
             hybrid,
             rerank,
             structural,
+            figure_limit,
         } => {
             let limit = validated_query_limit(limit).map_err(DispatchError::Handler)?;
             handlers::db_query(
@@ -1540,6 +1554,7 @@ pub async fn dispatch(
                 hybrid,
                 rerank,
                 structural,
+                figure_limit.unwrap_or(DEFAULT_FIGURE_LIMIT),
             )
             .await
             .map_err(DispatchError::Handler)
@@ -5567,6 +5582,8 @@ mod handlers {
     /// 3. Cosine-similarity in Rust, take top-K.
     /// 4. Batch-fetch chunk text + metadata for the top-K only.
     /// 5. Optional hybrid keyword rerank, then optional structural fusion.
+    /// 6. Rank stored figure vectors against the same query vector into a
+    ///    separate `figures` list of up to `figure_limit` entries (s15/g6).
     ///
     /// Stored vectors are folded one bounded page at a time into a top-K heap.
     /// Shared admission remains charged through cursor cleanup on cancellation.
@@ -5580,6 +5597,7 @@ mod handlers {
         hybrid: bool,
         rerank: bool,
         structural: bool,
+        figure_limit: u32,
     ) -> Result<Value, HandlerError> {
         use crate::persephone::embedding::EmbeddingClient;
 
@@ -5593,6 +5611,15 @@ mod handlers {
         }
 
         let _limit = super::validated_query_limit(Some(limit))?;
+        if figure_limit > super::MAX_FIGURE_LIMIT {
+            return Err(HandlerError::InvalidParameter {
+                name: "figure_limit".into(),
+                reason: format!(
+                    "must be 0..={}, got {figure_limit}; 0 turns the figures list off",
+                    super::MAX_FIGURE_LIMIT
+                ),
+            });
+        }
         if text.len() > 64 * 1024 {
             return Err(HandlerError::InvalidParameter {
                 name: "text".into(),
@@ -5654,6 +5681,11 @@ mod handlers {
                 "scanned": result.scanned, "embedding_profile_state": "ready",
                 "embedding_binding": result.binding,
                 "structural_applied": false, "structural_reason": "not_requested",
+                // s15/g6 design section 9: the managed path stores no figures
+                // yet. The state names why the list is empty, so an agent does
+                // not read it as "no picture matched".
+                "figures": [], "figure_count": 0,
+                "figures_state": "unsupported_profile",
             }));
         }
 
@@ -5802,14 +5834,48 @@ mod handlers {
             reason
         };
 
-        if serde_json::to_vec(&results)
-            .map_err(|e| HandlerError::ServiceError(e.to_string()))?
-            .len()
-            > 1024 * 1024
-        {
+        // 7. Figures, ranked by the same query vector. Hybrid and structural
+        //    above touched `results` only: a picture has no passage text to
+        //    match terms against, so it keeps its vector score (s15/g6).
+        let figures = if figure_limit == 0 {
+            Vec::new()
+        } else {
+            match (profile.figures, profile.figure_embeddings) {
+                (Some(figures_col), Some(vectors_col)) => {
+                    rank_figures(
+                        pool,
+                        FigureScan {
+                            figures_col,
+                            vectors_col,
+                            metadata_col: profile.metadata,
+                            foreign_key: fk,
+                            query: query_vec,
+                            model: &embed_result.model,
+                            limit: figure_limit,
+                            limits,
+                        },
+                        admission.clone(),
+                    )
+                    .await?
+                }
+                // The codebase profile stores no figures.
+                _ => Vec::new(),
+            }
+        };
+
+        // One budget for everything the response carries, so a figures list
+        // cannot push a full page of passages over the transport cap.
+        let encoded = |v: &Vec<Value>| {
+            serde_json::to_vec(v)
+                .map(|b| b.len())
+                .map_err(|e| HandlerError::ServiceError(e.to_string()))
+        };
+        if encoded(&results)? + encoded(&figures)? > 1024 * 1024 {
             return Err(HandlerError::InvalidParameter {
                 name: "limit".into(),
-                reason: "search result byte budget exceeded; request fewer results".into(),
+                reason: "search result byte budget exceeded; request fewer results or a \
+                         smaller figure_limit"
+                    .into(),
             });
         }
 
@@ -5823,7 +5889,160 @@ mod handlers {
             "results": results,
             "structural_applied": structural_reason.is_none(),
             "structural_reason": structural_reason,
+            "figure_count": figures.len(),
+            "figures": figures,
         }))
+    }
+
+    /// What one figure scan reads and how far it may go.
+    struct FigureScan<'a> {
+        figures_col: &'static str,
+        vectors_col: &'static str,
+        metadata_col: &'static str,
+        foreign_key: &'static str,
+        query: &'a [f32],
+        model: &'a str,
+        limit: u32,
+        limits: query::FoldLimits,
+    }
+
+    /// Whether `name` exists, from the collection's own properties response.
+    ///
+    /// Only 404 with 1203 (data source not found) means absent, as in
+    /// `embedding_profile::admission::is_managed`; any other failure is an
+    /// error, never a quiet "no figures". It takes the writer route that
+    /// `is_managed` already takes on every search, so a proxy-only deployment
+    /// sees no new kind of request.
+    async fn collection_exists(pool: &ArangoPool, name: &str) -> Result<bool, HandlerError> {
+        let client = pool
+            .writer()
+            .clone()
+            .with_response_limit(64 * 1024)
+            .map_err(|source| HandlerError::Query {
+                context: "cannot check figure collections".into(),
+                source,
+            })?;
+        match client.get(&format!("collection/{name}/properties")).await {
+            Ok(_) => Ok(true),
+            Err(crate::db::ArangoError::Api {
+                status: 404,
+                error_num: 1203,
+                ..
+            }) => Ok(false),
+            Err(source) => Err(HandlerError::Query {
+                context: format!("cannot check figure collection '{name}'"),
+                source,
+            }),
+        }
+    }
+
+    /// Rank stored figure vectors against the query vector and join each hit
+    /// to its figure row and its document's `source_rel` (s15/g6 design 7).
+    ///
+    /// A database ingested before s15 has neither collection and gets an empty
+    /// list rather than a failed search. The scan reuses `TopK` and the text
+    /// scan's fold limits and admission, so it is bounded and validated the
+    /// same way: the fetch names `figure_key` `chunk_key`, which is the row
+    /// shape `TopK::insert` checks, and a vector from another model fails the
+    /// search by name exactly as a text vector would.
+    async fn rank_figures(
+        pool: &ArangoPool,
+        scan: FigureScan<'_>,
+        admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
+    ) -> Result<Vec<Value>, HandlerError> {
+        if !collection_exists(pool, scan.vectors_col).await?
+            || !collection_exists(pool, scan.figures_col).await?
+        {
+            return Ok(Vec::new());
+        }
+        let fk = scan.foreign_key;
+        let fetch_aql = format!(
+            "FOR emb IN @@embeddings RETURN {{ chunk_key: emb.figure_key, \
+             {fk}: emb.{fk}, model: emb.model, dimension: emb.dimension, embedding: emb.embedding }}"
+        );
+        let top = crate::retrieval::TopK::new(
+            scan.query.to_vec(),
+            scan.model.to_string(),
+            fk,
+            scan.limit as usize,
+        )
+        .map_err(|source| HandlerError::Query {
+            context: "invalid query embedding".into(),
+            source,
+        })?;
+        let top = query::query_fold(
+            pool,
+            &fetch_aql,
+            json!({"@embeddings": scan.vectors_col}),
+            scan.limits,
+            top,
+            |top, row| top.insert(row),
+            admission.clone(),
+        )
+        .await
+        .map_err(|source| HandlerError::Query {
+            context: "bounded figure search failed".into(),
+            source,
+        })?;
+        let items = top.into_items();
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Network agents see `source_rel`, never the absolute `source_path`
+        // (design section 8). OCR text is cut to 500 characters: enough to
+        // tell a chart from a sign, without a scanned page of text riding
+        // along in every search. A vector whose figure row is gone is not
+        // listed, because `db_figure` could only refuse its key.
+        let detail_aql = "FOR item IN @items \
+                 LET fig = DOCUMENT(CONCAT(@figures_col, '/', item.chunk_key)) \
+                 FILTER fig != null \
+                 LET meta = DOCUMENT(CONCAT(@metadata_col, '/', item.parent_key)) \
+                 RETURN { \
+                     figure_key: item.chunk_key, \
+                     parent_key: item.parent_key, \
+                     kind: fig.kind, \
+                     page_no: fig.page_no, \
+                     class_name: fig.class_name, \
+                     caption: fig.caption, \
+                     ocr_text: IS_STRING(fig.ocr_text) ? SUBSTRING(fig.ocr_text, 0, 500) : null, \
+                     chunk_key: fig.chunk_key, \
+                     source_rel: meta.source_rel, \
+                     score: item.score \
+                 }";
+        let (figures, _) = query::query_fold(
+            pool,
+            detail_aql,
+            json!({
+                "figures_col": scan.figures_col,
+                "metadata_col": scan.metadata_col,
+                "items": items,
+            }),
+            query::FoldLimits {
+                max_rows: u64::from(scan.limit),
+                batch_size: 1,
+                response_bytes: 1024 * 1024 + 64 * 1024,
+                ..scan.limits
+            },
+            (Vec::new(), 0_usize),
+            |(rows, bytes), row| {
+                let size = serde_json::to_vec(&row)?.len();
+                *bytes = bytes
+                    .checked_add(size)
+                    .filter(|n| *n <= 1024 * 1024)
+                    .ok_or_else(|| {
+                        crate::db::ArangoError::Request("search result byte budget exceeded".into())
+                    })?;
+                rows.push(row);
+                Ok(())
+            },
+            admission,
+        )
+        .await
+        .map_err(|source| HandlerError::Query {
+            context: "bounded figure retrieval failed".into(),
+            source,
+        })?;
+        Ok(figures)
     }
 
     // ── Search scoring helpers ────────────────────────────────────────
@@ -7716,6 +7935,56 @@ mod tests {
         let cmd: DaemonCommand = serde_json::from_value(json).unwrap();
         assert!(
             matches!(cmd, DaemonCommand::DbQuery { ref text, hybrid: true, .. } if text == "attention")
+        );
+    }
+
+    #[test]
+    fn db_query_carries_figure_limit_and_leaves_it_unset_when_omitted() {
+        let cmd: DaemonCommand = serde_json::from_value(serde_json::json!({
+            "command": "db.query",
+            "params": { "text": "lake", "figure_limit": 2 }
+        }))
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            DaemonCommand::DbQuery {
+                figure_limit: Some(2),
+                ..
+            }
+        ));
+        let cmd: DaemonCommand = serde_json::from_value(serde_json::json!({
+            "command": "db.query", "params": { "text": "lake" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            DaemonCommand::DbQuery {
+                figure_limit: None,
+                ..
+            }
+        ));
+    }
+
+    /// The bound is checked before any admission, embedding or database call,
+    /// so a dead pool is enough to see it (s15/g6).
+    #[tokio::test]
+    async fn db_query_refuses_a_figure_limit_over_10_before_any_io() {
+        let (_dir, pool) = pinned_dead_pool();
+        let config = crate::config::HadesConfig::with_database("route_db");
+        let error = handlers::db_query(&pool, &config, "lake", 5, None, false, false, false, 11)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HandlerError::InvalidParameter { ref name, .. } if name == "figure_limit"),
+            "{error:?}"
+        );
+        // 10 passes the bound and fails later, on the dead pool.
+        let error = handlers::db_query(&pool, &config, "lake", 5, None, false, false, false, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(error, HandlerError::InvalidParameter { .. }),
+            "{error:?}"
         );
     }
 
