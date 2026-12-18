@@ -338,24 +338,10 @@ fn fetch_file_figure_blocking(
     // Open what was checked, not the stored path: `resolved` has no symlink
     // left in it. Someone able to write inside an attach root could still
     // swap a component between the check and the open, but the attach roots
-    // are operator folders that no agent writes to. `O_NONBLOCK` closes the
-    // same window for a FIFO swapped in after the stat: the open returns at
-    // once, and the `is_file` check on the open handle refuses it. On a
-    // regular file the flag changes nothing.
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&resolved)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FigureRefusal::Missing),
-        Err(e) => {
-            return Err(FigureRefusal::Unavailable(format!(
-                "cannot open the source: {}",
-                e.kind()
-            )));
-        }
-    };
+    // are operator folders that no agent writes to. `open_checked` narrows
+    // that window for the final component (`O_NOFOLLOW`) and for a FIFO
+    // swapped in after the stat (`O_NONBLOCK`).
+    let file = open_checked(&resolved)?;
     let meta = file
         .metadata()
         .map_err(|e| FigureRefusal::Unavailable(format!("cannot stat the source: {}", e.kind())))?;
@@ -402,6 +388,32 @@ fn fetch_file_figure_blocking(
         width,
         height,
     })
+}
+
+/// Open the checked, symlink-free path for reading.
+///
+/// `O_NOFOLLOW`: `resolve` canonicalized the path, so a symlink found at its
+/// last component now was swapped in after the check. The open fails with
+/// `ELOOP` rather than read wherever the link points. That is refused as
+/// `missing`, the reason a FIFO or directory at the path gets: the regular
+/// file ingest read is no longer there, and re-ingesting is the remedy.
+/// `O_NONBLOCK`: a FIFO swapped in after the stat opens at once instead of
+/// waiting for a writer, and the `is_file` check on the handle refuses it. On
+/// a regular file neither flag changes anything.
+fn open_checked(resolved: &Path) -> Result<std::fs::File, FigureRefusal> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(resolved)
+    {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FigureRefusal::Missing),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(FigureRefusal::Missing),
+        Err(e) => Err(FigureRefusal::Unavailable(format!(
+            "cannot open the source: {}",
+            e.kind()
+        ))),
+    }
 }
 
 /// Canonicalize `path`, or, when it does not exist, its nearest existing
@@ -476,21 +488,30 @@ fn decode_upright(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
     let format = reader
         .format()
         .ok_or_else(|| "unrecognised image format".to_string())?;
-    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
-    // `ImageReader::decode` reserves the decoded size against the default
-    // limits before allocating; going through the decoder directly must do
-    // the same, or a hostile header could ask for any allocation.
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    Ok((decode_within_limits(decoder)?, format))
+}
+
+/// Decode, the way `ImageReader::decode` does, and turn the picture upright.
+fn decode_within_limits(mut decoder: impl ImageDecoder) -> Result<DynamicImage, String> {
+    // `ImageReader::decode` (image 0.25) reserves the decoded size against
+    // the default limits before allocating, then hands the decoder what is
+    // left. Going through the decoder directly must do both: without the
+    // reserve a hostile header could ask for any allocation, and without
+    // `set_limits` the decoder keeps the full budget for its own working
+    // buffers (TIFF's strip buffers, for one) on top of the picture.
     let mut limits = Limits::default();
     limits
         .reserve(decoder.total_bytes())
         .map_err(|e| e.to_string())?;
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
     // An unreadable orientation is not worth refusing the picture over.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    Ok((image, format))
+    Ok(image)
 }
 
 /// JPEG has no alpha channel. Dropping alpha would show transparent pixels as
@@ -805,6 +826,65 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+    }
+
+    /// The final component is opened without following a link, so a symlink
+    /// swapped in after `resolve` checked the path fails at the open instead
+    /// of reading wherever it points (s15 review).
+    #[test]
+    fn the_open_does_not_follow_a_symlink_at_the_checked_path() {
+        let t = tree();
+        let source = png(20, 20);
+        let target = t.root.join("real.png");
+        std::fs::write(&target, &source).unwrap();
+        // Stands for the race: `resolved` named a regular file when it was
+        // checked, and a link sits there by the time of the open. Even a link
+        // to a file inside the root is refused, since it is not what was checked.
+        let swapped = t.root.join("swapped.png");
+        std::os::unix::fs::symlink(&target, &swapped).unwrap();
+        let err = open_checked(&swapped).unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+        // The regular file itself still opens.
+        assert!(open_checked(&target).is_ok());
+    }
+
+    /// A decoder fed only the default allocation budget would let its own
+    /// working buffers spend again what the decoded picture already took
+    /// (s15 review). This one records the limits it is handed.
+    struct BudgetProbe(std::sync::Arc<std::sync::Mutex<Option<Limits>>>);
+    impl ImageDecoder for BudgetProbe {
+        fn dimensions(&self) -> (u32, u32) {
+            (4, 3)
+        }
+        fn color_type(&self) -> image::ColorType {
+            image::ColorType::Rgb8
+        }
+        fn set_limits(&mut self, limits: Limits) -> image::ImageResult<()> {
+            *self.0.lock().unwrap() = Some(limits);
+            Ok(())
+        }
+        fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+            buf.fill(7);
+            Ok(())
+        }
+        fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+            (*self).read_image(buf)
+        }
+    }
+
+    #[test]
+    fn the_decoder_gets_only_the_budget_the_picture_leaves() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let image = decode_within_limits(BudgetProbe(seen.clone())).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 3));
+        let limits = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("set_limits was not called");
+        let full = Limits::default().max_alloc.unwrap();
+        // 4 x 3 RGB8 pixels is 36 bytes, reserved before the decoder runs.
+        assert_eq!(limits.max_alloc, Some(full - 36));
     }
 
     #[tokio::test]
