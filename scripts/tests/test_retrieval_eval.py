@@ -114,18 +114,23 @@ class Peer:
 
     def call(self, name, args, expect_error=False):
         self.calls.append((name, args))
-        return {'results': self.answers.get(args['text'], [])}
+        # Like the server since s20: an omitted mode is hybrid here.
+        return {'results': self.answers.get(args['text'], []), 'hybrid_applied': args.get('hybrid', True)}
 
 
 class Score(unittest.TestCase):
-    def test_each_question_is_asked_in_both_modes_and_unscored_ones_stay_out(self):
+    def test_each_question_is_asked_in_every_mode_and_unscored_ones_stay_out(self):
         rows = [question('q01'), question('q02', scored=False)]
         rows[1]['text'] = 'Where is the lake?'
         peer = Peer({'What does the archive keep?': [{'parent_key': 'paper', 'text': 'keeps every revision'}]})
         report = evaluation.score(peer, 'mcp_eval', rows)
-        self.assertEqual({(args['hybrid'], args['text']) for _, args in peer.calls},
-                         {(False, rows[0]['text']), (True, rows[0]['text']),
-                          (False, rows[1]['text']), (True, rows[1]['text'])})
+        # The default mode sends no hybrid at all, so the server's own default is
+        # what gets scored (s20).
+        self.assertEqual({(args.get('hybrid', 'omitted'), args['text']) for _, args in peer.calls},
+                         {(False, rows[0]['text']), (True, rows[0]['text']), ('omitted', rows[0]['text']),
+                          (False, rows[1]['text']), (True, rows[1]['text']), ('omitted', rows[1]['text'])})
+        self.assertEqual([report[mode]['hybrid_applied'] for mode in ('plain', 'hybrid', 'default')],
+                         [[False], [True], [True]])
         self.assertTrue(all(args['db'] == 'mcp_eval' and args['limit'] == evaluation.LIMIT for _, args in peer.calls))
         self.assertEqual(report['plain']['summary']['scored'], 1)
         self.assertEqual(report['plain']['questions'][1]['rank'], None)

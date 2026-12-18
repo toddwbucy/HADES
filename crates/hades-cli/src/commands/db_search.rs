@@ -48,7 +48,9 @@ pub async fn run_query(
             text: search_text.to_string(),
             limit: Some(limit),
             collection,
-            hybrid,
+            // The CLI states its mode: plain unless `--hybrid` is given. The
+            // hybrid-where-supported default is for callers that omit it (s20).
+            hybrid: Some(hybrid),
             // `--rerank` is rejected in main.rs before reaching this point.
             rerank: false,
             structural,

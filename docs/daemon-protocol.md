@@ -254,17 +254,21 @@ configuration.
 
 ### `db.query` (Agent)
 
-Semantic search over documents (vector similarity + optional hybrid).
+Semantic search over documents (vector similarity, with the hybrid rerank by
+default where the database supports it).
 
 | Param        | Type     | Default | Description                        |
 |--------------|----------|---------|------------------------------------|
 | `text`       | `string` | required | Search query text                 |
 | `limit`      | `int`    | 10      | Max results. `0` or above 1000 returns `INVALID_PARAMS` rather than clamping |
 | `collection` | `string` | null    | Restrict to collection profile    |
-| `hybrid`     | `bool`   | false   | Blend vector similarity with keyword term-coverage (not BM25) |
+| `hybrid`     | `bool`   | see text | Blend vector similarity with keyword term-coverage (not BM25). Omitted: hybrid on an unmanaged database, plain on a managed one. `false` asks for plain. `true` on a managed database returns `INVALID_PARAMS` |
 | `rerank`     | `bool`   | false   | **Not available.** Sending `true` returns `INVALID_PARAMS`; the cross-encoder does not ship with HADES. Use `hybrid` and/or `structural` |
 | `structural` | `bool`   | false   | Include structural embeddings     |
 | `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
+
+`hybrid_applied` in the response says which ranking ran (s20). The CLI sends
+`false` unless `--hybrid` is given, so `hades db query` stays plain by default.
 
 The response lists pictures beside the passages (s15). They are ranked by their
 image vectors against the same query vector. Hybrid and structural scoring
