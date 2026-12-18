@@ -74,6 +74,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     non-string is reported as null in `db.query` figures, in the `db.figure`
     response and in a `FIGURE_REFUSED` reason. `hades ingest --metadata` can
     no longer replace the `source_rel` derived from the tree.
+  - The Rust client checks the model named in every image response, not only
+    the first, and refuses a batch whose model changes between images, as the
+    text path already did.
 - `ingest.status` reports `partial` for a background ingest that stored some
   files and failed others, so a poller can tell it from one that stored
   nothing. The tree envelope carries the same `outcome` field

@@ -763,8 +763,19 @@ impl EmbeddingClient {
                 &data[0]["embedding"],
                 self.config.expected_dimension,
             )?);
-            if first_model.is_none() {
-                first_model = Some(validated_response_model(&resp, &self.config.model)?);
+            // Every response, not only the first: one request per image means
+            // the backend can change under the batch, and vectors from two
+            // models stored under one label are two vector spaces passed off
+            // as one. The late-chunked text path checks the same way.
+            let model = validated_response_model(&resp, &self.config.model)?;
+            match &first_model {
+                Some(first) if first != &model => {
+                    return Err(EmbeddingError::InvalidResponse(format!(
+                        "model identity changed across images: '{first}' then '{model}'"
+                    )));
+                }
+                Some(_) => {}
+                None => first_model = Some(model),
             }
         }
         Ok(EmbedResult {

@@ -106,6 +106,50 @@ async fn embed_images_sends_one_empty_input_per_image() {
     }
 }
 
+/// Every image response is checked for its model, not only the first: a
+/// batch whose vectors come from two models is two vector spaces under one
+/// label (s15 review). The stable two-model batch is
+/// `embed_images_sends_one_empty_input_per_image`.
+#[tokio::test]
+async fn embed_images_refuses_a_model_change_mid_batch() {
+    let images = vec![vec![1u8, 2, 3], vec![9u8, 8, 7, 6]];
+    for second in [
+        // Not the configured model at all, with the same 2048 dimension.
+        "other/embedder",
+        // An accepted alias of the configured model, but not the name the
+        // first image's response gave: the text batch path refuses that too.
+        "/models/jinaai--jina-embeddings-v4",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("e.sock");
+        let server = embedding_mock::start_embedder_with_models(
+            &socket,
+            2,
+            &["jinaai/jina-embeddings-v4", second],
+        )
+        .await;
+        let client = EmbeddingClient::connect(EmbeddingClientConfig {
+            endpoint: EmbeddingEndpoint::Unix(socket),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let err = match client.embed_images(&images, "retrieval.passage").await {
+            Ok(result) => panic!(
+                "{second}: accepted a batch from two models, labelled '{}'",
+                result.model
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, EmbeddingError::InvalidResponse(_)),
+            "{second}: {err}"
+        );
+        assert!(err.to_string().contains("model"), "{second}: {err}");
+        server.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn embed_images_refuses_a_text_only_backend() {
     let dir = tempfile::tempdir().unwrap();

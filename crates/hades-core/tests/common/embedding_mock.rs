@@ -15,7 +15,7 @@ pub(super) async fn start_embedder_with_ceiling(
     count: usize,
     ceiling: u32,
 ) -> tokio::task::JoinHandle<()> {
-    serve(socket, count, ceiling, &["text", "image"], None).await
+    serve(socket, count, ceiling, &["text", "image"], None, &[]).await
 }
 /// Like `start_embedder`, but the `/v1/models` listing reports `modalities`
 /// (s15: a text-only backend must be refused before any image is sent).
@@ -25,7 +25,7 @@ pub(super) async fn start_embedder_with_modalities(
     count: usize,
     modalities: &[&str],
 ) -> tokio::task::JoinHandle<()> {
-    serve(socket, count, 11892, modalities, None).await
+    serve(socket, count, 11892, modalities, None, &[]).await
 }
 /// Records every POST body so a test can assert what the client sent.
 #[allow(dead_code)]
@@ -38,8 +38,18 @@ pub(super) async fn start_embedder_recording(
     Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let handle = serve(socket, count, 11892, modalities, Some(log.clone())).await;
+    let handle = serve(socket, count, 11892, modalities, Some(log.clone()), &[]).await;
     (handle, log)
+}
+/// Names `models[n]` as the serving model in its answer to the nth POST, and
+/// the last entry after that, so a test can change the model mid-batch (s15).
+#[allow(dead_code)]
+pub(super) async fn start_embedder_with_models(
+    socket: &std::path::Path,
+    count: usize,
+    models: &[&str],
+) -> tokio::task::JoinHandle<()> {
+    serve(socket, count, 11892, &["text", "image"], None, models).await
 }
 async fn serve(
     socket: &std::path::Path,
@@ -47,8 +57,10 @@ async fn serve(
     ceiling: u32,
     modalities: &[&str],
     log: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
+    models: &[&str],
 ) -> tokio::task::JoinHandle<()> {
     let modalities: Vec<String> = modalities.iter().map(|m| m.to_string()).collect();
+    let served: Vec<String> = models.iter().map(|m| m.to_string()).collect();
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::spawn(async move {
         let mut embedded = 0;
@@ -76,6 +88,11 @@ async fn serve(
             let body = if models {
                 json!({"data":[{"id":"jinaai/jina-embeddings-v4","dimension":2048,"max_seq_length":ceiling,"modalities":modalities}]}).to_string()
             } else {
+                let model = served
+                    .get(embedded)
+                    .or(served.last())
+                    .map_or("jinaai/jina-embeddings-v4", String::as_str)
+                    .to_string();
                 embedded += 1;
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 if let Some(log) = &log {
@@ -104,7 +121,7 @@ async fn serve(
                 } else {
                     vec![json!({"index":0,"embedding":vector})]
                 };
-                json!({"model":"jinaai/jina-embeddings-v4","data":data}).to_string()
+                json!({"model":model,"data":data}).to_string()
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
