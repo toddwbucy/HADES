@@ -217,7 +217,7 @@ git commit -m "Report picture page, box, class and OCR text from the extractor (
 
 - [ ] **Step 2: Run and watch them fail**
 
-Run: `cargo test -p hades-core --lib figures ingest_routing`
+Run: `cargo test -p hades-core --lib figures && cargo test -p hades-core --lib ingest_routing`
 Expected: compile errors.
 
 - [ ] **Step 3: Implement** `figures.rs`, the keys, the profile fields and the routing helper. Use a `Lanczos3` resize.
@@ -358,7 +358,7 @@ git commit -m "List figures beside passages in db_query (s15)"
 
 - [ ] **Step 2: Run and watch them fail**
 
-Run: `cargo test -p hades-core --lib figures service && cargo test -p hades-cli daemon`
+Run: `cargo test -p hades-core --lib figures && cargo test -p hades-core --lib service && cargo test -p hades-cli daemon`
 Expected: compile errors.
 
 - [ ] **Step 3: Implement.**

@@ -156,6 +156,10 @@ async fn harness_with(
             // The CLI asks for no pictures on ordinary documents; an image file
             // must ask regardless.
             extract_options: Default::default(),
+            // The profile the fixtures provision, by name: `PipelineConfig`'s
+            // default follows `HADES_DEFAULT_COLLECTION`, and a run with that
+            // set to `codebase` would write where no figure collections exist.
+            profile: profile(),
             ..config
         },
     );
