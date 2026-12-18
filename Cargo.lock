@@ -1635,6 +1635,7 @@ dependencies = [
  "hyper-util",
  "hyperlocal",
  "ignore",
+ "image",
  "libc",
  "md-5",
  "moka",

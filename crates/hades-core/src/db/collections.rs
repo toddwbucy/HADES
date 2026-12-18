@@ -40,6 +40,15 @@ pub struct CollectionProfile {
     /// `hades ingest src/main.py` embedded with `code` into the `default`
     /// profile, whose queries use `retrieval.query`.
     pub passage_task: &'static str,
+    /// Figure rows: one per picture, kind `file` or `figure` (s15/g6).
+    ///
+    /// `None` for a profile whose sources carry no pictures. A separate
+    /// collection rather than extra `chunks` rows, because image and text
+    /// vectors score on different scales and a mixed list crowds pictures out
+    /// (design option B).
+    pub figures: Option<&'static str>,
+    /// Image vectors for [`Self::figures`], keyed `{figure_key}_emb`.
+    pub figure_embeddings: Option<&'static str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -56,6 +65,8 @@ static DEFAULT: CollectionProfile = CollectionProfile {
     foreign_key: "parent_key",
     query_task: "retrieval.query",
     passage_task: "retrieval.passage",
+    figures: Some("figures"),
+    figure_embeddings: Some("figure_embeddings"),
 };
 
 static ALL_PROFILES: [(&str, &CollectionProfile); 2] =
@@ -75,6 +86,9 @@ static CODEBASE_PROFILE: CollectionProfile = CollectionProfile {
     // use it too. See the field's documentation for the measurement.
     query_task: "code",
     passage_task: "code",
+    // Source files are not pictures; nothing writes or scans figures here.
+    figures: None,
+    figure_embeddings: None,
 };
 
 /// Extended collection set for codebase ingestion.
@@ -178,8 +192,8 @@ impl CollectionProfile {
     }
 
     /// Every physical collection name referenced by the compiled-in schema:
-    /// each registered profile's metadata/chunks/embeddings triple plus the
-    /// full codebase collection set. Sorted and de-duplicated.
+    /// each registered profile's metadata/chunks/embeddings triple and figure
+    /// collections, plus the full codebase collection set. Sorted and de-duplicated.
     ///
     /// Used by destructive `db` commands (`truncate`, `drop-collection`) to
     /// warn when a target is still part of the active schema. This is the
@@ -189,6 +203,8 @@ impl CollectionProfile {
         let mut names: Vec<&'static str> = Vec::new();
         for (_, p) in ALL_PROFILES.iter() {
             names.extend([p.metadata, p.chunks, p.embeddings]);
+            names.extend(p.figures);
+            names.extend(p.figure_embeddings);
         }
         // Reuse CODEBASE.all_collections() (the canonical list) so new codebase
         // collections are picked up automatically instead of drifting from a
@@ -217,6 +233,19 @@ mod tests {
         assert_eq!(p.metadata, "documents");
         assert_eq!(p.chunks, "chunks");
         assert_eq!(p.embeddings, "embeddings");
+    }
+
+    /// s15/g6: documents get figure collections; code files have no pictures.
+    #[test]
+    fn test_figure_collections_per_profile() {
+        let d = CollectionProfile::get("default").unwrap();
+        assert_eq!(d.figures, Some("figures"));
+        assert_eq!(d.figure_embeddings, Some("figure_embeddings"));
+        let c = CollectionProfile::get("codebase").unwrap();
+        assert_eq!(c.figures, None);
+        assert_eq!(c.figure_embeddings, None);
+        assert!(CollectionProfile::is_schema_referenced("figures"));
+        assert!(CollectionProfile::is_schema_referenced("figure_embeddings"));
     }
 
     #[test]
