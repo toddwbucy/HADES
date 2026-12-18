@@ -550,7 +550,7 @@ async fn extract_maps_every_field_the_client_reads() {
 
 #[tokio::test]
 async fn crops_and_offsets_arrive_only_when_asked() {
-    let h = harness(&[]).await;
+    let mut h = harness(&[]).await;
     h.shared.set_mode(Mode::Placeholder);
     let path = h.file("paper.md", b"# A Small Paper\n");
     let asked = ExtractOptions {
@@ -572,7 +572,22 @@ async fn crops_and_offsets_arrive_only_when_asked() {
         .await
         .unwrap();
     assert!(r.images[0].image.is_empty() && r.images[0].mime_type.is_empty());
-    assert!(r.images[0].text_offset >= 0);
+    // The extractor still sends the offset without a crop, but the client
+    // reads an offset only beside a crop, because an extractor older than
+    // the field sends 0 for every picture and never a crop.
+    assert_eq!(r.images[0].text_offset, -1);
+    let wire = h
+        .raw
+        .extract(ExtractRequest {
+            file_path: path.to_string_lossy().into_owned(),
+            extract_images: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(wire.images[0].image.is_empty());
+    assert!(wire.images[0].text_offset >= 0);
 }
 
 #[tokio::test]

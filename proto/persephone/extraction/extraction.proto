@@ -157,6 +157,11 @@ message ImageRef {
   // Byte offset of this picture's "<!-- image -->" placeholder in full_text,
   // so a figure can be tied to the passage it sits in. -1 when unknown, which
   // includes a document whose pictures and placeholders do not pair up.
+  // Clients read it only when image is set and treat it as -1 otherwise.
+  // Under proto3 an extractor older than this field reports 0, a real
+  // offset, for every picture. Such an extractor sends no image, so tying
+  // the offset to the image keeps an old extractor from linking every
+  // picture to the first passage.
   int64 text_offset = 9;
 
   // The picture's crop, JPEG at quality 85 scaled to at most 1,024 px on the

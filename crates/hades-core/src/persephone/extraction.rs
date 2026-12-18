@@ -432,11 +432,14 @@ impl ExtractionClient {
             "extraction complete"
         );
 
+        let mut images = response.images;
+        offsets_known_only_with_bytes(&mut images);
+
         Ok(ExtractResult {
             full_text: response.full_text,
             tables: response.tables,
             equations: response.equations,
-            images: response.images,
+            images,
             metadata: response.metadata,
             source_type,
             reading_document_json: response.reading_document_json,
@@ -476,6 +479,20 @@ impl ExtractionClient {
             .await?;
 
         Ok(channel)
+    }
+}
+
+/// Mark the placeholder offset of every picture that came with no crop as
+/// unknown (-1).
+///
+/// `text_offset` is proto3, so an extractor older than s16 leaves it at 0 for
+/// every picture, and 0 is a real offset that would tie each picture to the
+/// first passage. Such an extractor also never sends a crop. Reading the
+/// offset only when a crop came with it makes that safe on purpose rather
+/// than because ingest happens to skip a picture with no bytes.
+fn offsets_known_only_with_bytes(images: &mut [hades_proto::extraction::ImageRef]) {
+    for picture in images.iter_mut().filter(|p| p.image.is_empty()) {
+        picture.text_offset = -1;
     }
 }
 
@@ -612,6 +629,36 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("run/extractor.sock"), "{message}");
         assert!(message.contains(ENDPOINT_ENV), "{message}");
+    }
+
+    /// A pre-s16 extractor never sets `text_offset`, so proto3 hands the
+    /// client 0 for every picture, which would tie each one to the first
+    /// passage. Such an extractor also sends no crop, so a picture with no
+    /// bytes is read as having no known offset whatever the field says.
+    #[test]
+    fn a_picture_without_bytes_has_no_known_offset() {
+        use hades_proto::extraction::ImageRef;
+        let mut images = vec![
+            ImageRef {
+                index: 0,
+                text_offset: 0,
+                ..Default::default()
+            },
+            ImageRef {
+                index: 1,
+                text_offset: 42,
+                image: vec![0xff, 0xd8],
+                ..Default::default()
+            },
+            ImageRef {
+                index: 2,
+                text_offset: 17,
+                ..Default::default()
+            },
+        ];
+        offsets_known_only_with_bytes(&mut images);
+        let offsets: Vec<i64> = images.iter().map(|i| i.text_offset).collect();
+        assert_eq!(offsets, [-1, 42, -1]);
     }
 
     #[test]
