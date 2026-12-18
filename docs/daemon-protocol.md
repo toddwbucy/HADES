@@ -284,7 +284,9 @@ change `results` only.
 - `absent`: the database has no figure collections. A database ingested before
   s15 has none, and the `codebase` profile stores no figures.
 - `failed`: the figure part failed. The passages in `results` are unchanged,
-  and `figures_error` names the cause.
+  and `figures_error` names the cause. This includes a figure search that ran
+  out of time: over the daemon or MCP, the figures stop 2 seconds before the
+  request's time limit so the finished passages are still returned.
 - `unsupported_profile`: the database has a stored embedding profile (a managed
   database). Figures are not stored there yet.
 

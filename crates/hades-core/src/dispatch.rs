@@ -29,6 +29,27 @@ pub const DEFAULT_FIGURE_LIMIT: u32 = 3;
 /// for the same reason as `limit`. `0` is valid and turns the list off.
 pub const MAX_FIGURE_LIMIT: u32 = 10;
 
+tokio::task_local! {
+    /// When the transport gives up on the request being dispatched.
+    ///
+    /// `service::handle_request` wraps the whole dispatch in one timeout, and
+    /// an expiry there answers `INTERNAL: request timed out` with nothing
+    /// else. `db.query`'s figure phase runs after the passages are finished,
+    /// so it reads this to stop in time and hand the passages back rather
+    /// than lose them to a slow figure scan (s15/g6). A task-local rather
+    /// than a parameter: the deadline belongs to the transport, and
+    /// threading it through `dispatch` would touch every command for the
+    /// sake of one. Unset outside the service (the CLI, direct calls), where
+    /// no outer timeout exists and the figure phase is not bounded.
+    pub static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+/// Time the figure phase leaves of the request deadline, for building the
+/// response once it stops. Building the envelope takes milliseconds, so two
+/// seconds is generous against the 60 s MCP request timeout and still leaves
+/// the figures most of what the passages did not use.
+pub const FIGURE_DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Validate `db.query`'s `limit`, rejecting rather than clamping.
 ///
 /// `0` is rejected because `0.min(MAX_LIMIT)` is `0`: the search returned
@@ -6102,6 +6123,7 @@ mod handlers {
         //    scores do not drop). Any failure in this part, from the probes
         //    through the join, is reported beside the unchanged `results` as
         //    `figures_state: "failed"` with the cause, never as a failed search.
+        //    Running out of the request's time limit is one such failure.
         let encoded = |v: &Vec<Value>| {
             serde_json::to_vec(v)
                 .map(|b| b.len())
@@ -6128,25 +6150,35 @@ mod handlers {
                         limit: figure_limit,
                         limits,
                     };
-                    match rank_figures(pool, scan, admission.clone()).await {
-                        Ok(Some(figures)) => {
-                            // One budget for everything the response carries;
-                            // past it, the figures go and the passages stay.
-                            match encoded(&figures) {
-                                Ok(n) if results_bytes + n <= 1024 * 1024 => {
-                                    FigureOutcome::Ok(figures)
-                                }
-                                Ok(_) => FigureOutcome::Failed(
-                                    "figures would push the search past its 1 MiB result \
+                    // The passages are finished. Bound the figures by what the
+                    // transport's timeout leaves, so a slow scan costs the
+                    // figures and not the whole response.
+                    let budget = figure_budget(
+                        super::REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
+                        tokio::time::Instant::now(),
+                    );
+                    within_figure_budget(budget, async {
+                        match rank_figures(pool, scan, admission.clone()).await {
+                            Ok(Some(figures)) => {
+                                // One budget for everything the response carries;
+                                // past it, the figures go and the passages stay.
+                                match encoded(&figures) {
+                                    Ok(n) if results_bytes + n <= 1024 * 1024 => {
+                                        FigureOutcome::Ok(figures)
+                                    }
+                                    Ok(_) => FigureOutcome::Failed(
+                                        "figures would push the search past its 1 MiB result \
                                      budget; request fewer results or a smaller figure_limit"
-                                        .into(),
-                                ),
-                                Err(e) => FigureOutcome::Failed(error_chain(&e)),
+                                            .into(),
+                                    ),
+                                    Err(e) => FigureOutcome::Failed(error_chain(&e)),
+                                }
                             }
+                            Ok(None) => FigureOutcome::Absent,
+                            Err(e) => FigureOutcome::Failed(error_chain(&e)),
                         }
-                        Ok(None) => FigureOutcome::Absent,
-                        Err(e) => FigureOutcome::Failed(error_chain(&e)),
-                    }
+                    })
+                    .await
                 }
                 // The codebase profile stores no figures.
                 _ => FigureOutcome::Absent,
@@ -6186,11 +6218,48 @@ mod handlers {
         Ok(response)
     }
 
+    /// How long the figure phase may run: what is left before `deadline`, less
+    /// [`super::FIGURE_DEADLINE_MARGIN`] for building the response. `None`
+    /// without a deadline (no transport timeout to beat), and zero once the
+    /// margin is reached, so a late phase stops at its first wait.
+    pub(super) fn figure_budget(
+        deadline: Option<tokio::time::Instant>,
+        now: tokio::time::Instant,
+    ) -> Option<std::time::Duration> {
+        deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .saturating_sub(super::FIGURE_DEADLINE_MARGIN)
+        })
+    }
+
+    /// Run the figure phase within `budget`, turning an expiry into a
+    /// `failed` outcome so the finished passages still go back (s15/g6).
+    ///
+    /// Dropping the scan at the expiry is safe: it holds only reads, and a
+    /// server-side cursor it leaves open expires on the cursor's own TTL.
+    pub(super) async fn within_figure_budget(
+        budget: Option<std::time::Duration>,
+        scan: impl std::future::Future<Output = FigureOutcome>,
+    ) -> FigureOutcome {
+        let Some(budget) = budget else {
+            return scan.await;
+        };
+        match tokio::time::timeout(budget, scan).await {
+            Ok(outcome) => outcome,
+            Err(_) => FigureOutcome::Failed(format!(
+                "the figure search ran out of time: it had {} ms of the request's time \
+                 limit left after the passages, which are complete",
+                budget.as_millis()
+            )),
+        }
+    }
+
     /// What the figures part of a legacy search came to. Each maps to one
     /// `figures_state` value, so an agent can tell "nothing matched" (`ok`
     /// with `[]`) from "this database has no figures" (`absent`), "you asked
     /// for none" (`off`) and "the figures part broke" (`failed`).
-    enum FigureOutcome {
+    pub(super) enum FigureOutcome {
         Off,
         Absent,
         Ok(Vec<Value>),
@@ -8288,6 +8357,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_figure_budget_is_what_the_deadline_leaves_past_the_margin() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            handlers::figure_budget(None, now),
+            None,
+            "no deadline, no bound"
+        );
+        assert_eq!(
+            handlers::figure_budget(Some(now + Duration::from_secs(10)), now),
+            Some(Duration::from_secs(10) - FIGURE_DEADLINE_MARGIN)
+        );
+        // Inside the margin, or past the deadline: no time for figures at all.
+        assert_eq!(
+            handlers::figure_budget(Some(now + FIGURE_DEADLINE_MARGIN / 2), now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            handlers::figure_budget(Some(now), now + Duration::from_secs(1)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    /// A figure scan still running when its budget ends becomes a `failed`
+    /// figures outcome, which `db_query` reports beside the finished
+    /// passages, instead of running on into the request timeout (s15/g6).
+    #[tokio::test]
+    async fn a_figure_scan_past_its_budget_fails_the_figures_only() {
+        use std::time::Duration;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            handlers::within_figure_budget(
+                Some(Duration::from_millis(20)),
+                std::future::pending::<handlers::FigureOutcome>(),
+            ),
+        )
+        .await
+        .expect("the figure budget must end the scan, not the request timeout");
+        let handlers::FigureOutcome::Failed(error) = outcome else {
+            panic!("an expired figure budget must be a failed outcome");
+        };
+        assert!(error.contains("ran out of time"), "{error}");
+
+        // Without a budget the scan's own outcome passes through.
+        let outcome =
+            handlers::within_figure_budget(None, async { handlers::FigureOutcome::Absent }).await;
+        assert!(matches!(outcome, handlers::FigureOutcome::Absent));
+        // A scan that ends inside its budget is untouched.
+        let outcome = handlers::within_figure_budget(Some(Duration::from_secs(5)), async {
+            handlers::FigureOutcome::Ok(Vec::new())
+        })
+        .await;
+        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref v) if v.is_empty()));
     }
 
     /// A stored `source_rel` reaches network agents, so only a plain

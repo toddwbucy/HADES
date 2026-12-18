@@ -462,7 +462,13 @@ pub async fn handle_request(
     // Preserve command payload for NotImplemented subprocess fallback.
     let cmd_value = serde_json::to_value(&cmd).ok();
 
-    match timeout(request_timeout, dispatch::dispatch(pool, config, cmd)).await {
+    // The deadline is published to the handlers as well as enforced here, so
+    // a handler with optional work (db.query's figures) can stop that work in
+    // time and still answer, rather than lose everything to the timeout.
+    let deadline = tokio::time::Instant::now() + request_timeout;
+    let dispatched =
+        dispatch::REQUEST_DEADLINE.scope(deadline, dispatch::dispatch(pool, config, cmd));
+    match timeout(request_timeout, dispatched).await {
         Ok(Ok(data)) => DaemonResponse::ok(data).with_request_id(request_id),
         Ok(Err(DispatchError::NotImplemented(name))) => {
             let mut resp = DaemonResponse::err(

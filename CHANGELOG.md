@@ -74,6 +74,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     non-string is reported as null in `db.query` figures, in the `db.figure`
     response and in a `FIGURE_REFUSED` reason. `hades ingest --metadata` can
     no longer replace the `source_rel` derived from the tree.
+  - A slow figure search no longer turns a finished `db.query` into
+    `INTERNAL: request timed out`. Over the daemon or MCP the figures stop 2
+    seconds before the request's time limit, and the passages come back with
+    `figures: []`, `figures_state: "failed"` and a `figures_error` that says
+    the figure search ran out of time.
   - The Rust client checks the model named in every image response, not only
     the first, and refuses a batch whose model changes between images, as the
     text path already did.

@@ -481,6 +481,16 @@ static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// `db.query` through the public service envelope, embedding against the
 /// harness's private mock on the legacy path.
 async fn search(pool: &ArangoPool, h: &Harness, params: Value) -> DaemonResponse {
+    search_within(pool, h, params, std::time::Duration::from_secs(15)).await
+}
+
+/// [`search`] under the request timeout given.
+async fn search_within(
+    pool: &ArangoPool,
+    h: &Harness,
+    params: Value,
+    request_timeout: std::time::Duration,
+) -> DaemonResponse {
     let mut config = HadesConfig::with_database(pool.database());
     config.embedding.service.socket = h
         .dir
@@ -493,7 +503,7 @@ async fn search(pool: &ArangoPool, h: &Harness, params: Value) -> DaemonResponse
         &config,
         ConnectionPolicy::agent_only(),
         &serde_json::to_vec(&json!({"command":"db.query","params":params})).unwrap(),
-        std::time::Duration::from_secs(15),
+        request_timeout,
     )
     .await
 }
@@ -817,6 +827,57 @@ async fn text_results_are_identical_with_figures_on_and_off() {
         assert_eq!(figures(&on).len(), 1, "{on}");
         assert!(off.get("figures_error").is_none(), "{off}");
         assert!(on.get("figures_error").is_none(), "{on}");
+    })
+    .await;
+}
+
+/// A request whose timeout is no more than the figure margin leaves the
+/// figure phase no time at all, so the scan must stop at once and the
+/// passages come back with `figures_state: "failed"`, not lost to
+/// `INTERNAL: request timed out` (s15/g6 review).
+#[tokio::test]
+async fn a_figure_scan_out_of_time_keeps_the_passages() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_deadline", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        let images = harness(pool.clone(), "", vec![], &["text", "image"]).await;
+        ingest(&pool, &images, "lake.png", "lake", &lake).await;
+        let text = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &text, "notes.txt", "notes", b"harbour survey notes").await;
+
+        let off = search(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "figure_limit": 0}),
+        )
+        .await;
+        assert!(off.success, "{off:?}");
+        let off = off.data.unwrap();
+        let late = search_within(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "figure_limit": 3}),
+            hades_core::dispatch::FIGURE_DEADLINE_MARGIN,
+        )
+        .await;
+        assert!(late.success, "{late:?}");
+        let late = late.data.unwrap();
+        assert!(!off["results"].as_array().unwrap().is_empty(), "{off}");
+        assert_eq!(late["results"], off["results"]);
+        assert_eq!(late["figures"], json!([]));
+        assert_eq!(late["figure_count"], 0);
+        assert_eq!(late["figures_state"], "failed", "{late}");
+        let error = late["figures_error"]
+            .as_str()
+            .expect("figures_error string");
+        assert!(error.contains("ran out of time"), "{error}");
     })
     .await;
 }
