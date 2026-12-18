@@ -151,6 +151,121 @@ pub fn file_figure_rows(
     (figure, embedding)
 }
 
+/// Most figures one document stores. A scanned book can report thousands of
+/// pictures, and each costs an image embedding, so the rest are skipped and
+/// counted rather than failing the document (s16).
+pub const MAX_DOCUMENT_FIGURES: usize = 100;
+
+/// Whether a picture inside a document is worth storing as a figure.
+///
+/// Logos and signatures are decoration, not content a reader searches for. A
+/// picture with no crop bytes cannot be embedded: the extractor leaves `image`
+/// empty when a crop failed to decode or the response's byte budget ran out.
+pub fn keep_picture(img: &ImageRef) -> bool {
+    !img.image.is_empty() && !matches!(img.class_name.as_str(), "logo" | "signature")
+}
+
+/// The `chunk_index` of the chunk holding byte `offset` of the document text,
+/// or `None` when the offset is unknown (negative) or past the text.
+///
+/// Chunks may overlap or leave gaps where the chunker dropped whitespace, so
+/// the first chunk that contains the offset wins, and an offset in a gap goes
+/// to the chunk before it. The end of the text belongs to the last chunk,
+/// because a placeholder that closes the document still sits in a passage.
+/// The returned value is the stored `chunk_index`, which is what
+/// `keys::chunk_key` names, not the position in `chunks`.
+pub fn chunk_for_offset(chunks: &[crate::chunking::TextChunk], offset: i64) -> Option<usize> {
+    let offset = usize::try_from(offset).ok()?;
+    if offset > chunks.iter().map(|c| c.end_char).max()? {
+        return None;
+    }
+    chunks
+        .iter()
+        .find(|c| c.start_char <= offset && offset < c.end_char)
+        .or_else(|| {
+            chunks
+                .iter()
+                .filter(|c| c.start_char <= offset)
+                .max_by_key(|c| c.start_char)
+        })
+        .or_else(|| chunks.iter().min_by_key(|c| c.start_char))
+        .map(|c| c.chunk_index)
+}
+
+/// The `figures` and `figure_embeddings` rows for the pictures inside a
+/// document, in picture order.
+///
+/// `prepared` lines up with `images`, with `None` for a picture that was
+/// skipped. `vectors` has one entry per `Some`, in order. A figure's index
+/// counts stored figures, so a skipped picture leaves no gap in the keys.
+/// Callers add the profile's foreign key to both rows, as `store` does for
+/// chunks, so the overwrite delete finds them.
+///
+/// `image_sha256` is of the crop the extractor sent. `width`, `height` and
+/// `mime_type` describe it after `prepare_image`. `page_no` and `bbox` are what
+/// `db_figure` renders the picture from, so they are left out when the
+/// extractor reported none. `chunk_key` is left out when the picture's offset
+/// is unknown.
+pub fn document_figure_rows(
+    doc_key: &str,
+    images: &[ImageRef],
+    chunks: &[crate::chunking::TextChunk],
+    prepared: &[Option<PreparedImage>],
+    vectors: &[Vec<f32>],
+    model: &str,
+) -> Vec<(Value, Value)> {
+    let mut vectors = vectors.iter();
+    let mut rows = Vec::new();
+    for (picture, image) in images.iter().zip(prepared) {
+        let Some(image) = image else { continue };
+        let Some(vector) = vectors.next() else { break };
+        let index = rows.len();
+        let figure_key = keys::figure_key(doc_key, index);
+        let mut figure = json!({
+            "_key": figure_key,
+            "kind": "figure",
+            "index": index,
+            "image_sha256": image.sha256,
+            "width": image.width,
+            "height": image.height,
+            "mime_type": image.mime_type,
+        });
+        if picture.page_no > 0 {
+            figure["page_no"] = json!(picture.page_no);
+        }
+        if let Some(b) = &picture.bbox {
+            figure["bbox"] = json!({
+                "l": b.l, "t": b.t, "r": b.r, "b": b.b,
+                "coord_origin": b.coord_origin,
+            });
+        }
+        for (field, text) in [
+            ("caption", &picture.caption),
+            ("ocr_text", &picture.ocr_text),
+        ] {
+            if !text.is_empty() {
+                figure[field] = json!(text);
+            }
+        }
+        if !picture.class_name.is_empty() {
+            figure["class_name"] = json!(picture.class_name);
+            figure["class_confidence"] = json!(picture.class_confidence);
+        }
+        if let Some(chunk_index) = chunk_for_offset(chunks, picture.text_offset) {
+            figure["chunk_key"] = json!(keys::chunk_key(doc_key, chunk_index));
+        }
+        let embedding = json!({
+            "_key": keys::figure_embedding_key(&figure_key),
+            "figure_key": figure_key,
+            "embedding": vector,
+            "model": model,
+            "dimension": vector.len(),
+        });
+        rows.push((figure, embedding));
+    }
+    rows
+}
+
 // ---------------------------------------------------------------------------
 // db_figure: one picture, read fresh from its source file (design section 8)
 // ---------------------------------------------------------------------------
@@ -1027,5 +1142,117 @@ mod tests {
         assert_eq!(FigureRefusal::Missing.as_str(), "missing");
         assert_eq!(FigureRefusal::TooLarge.as_str(), "too_large");
         assert_eq!(AttachScope::default(), AttachScope::Roots(Vec::new()));
+    }
+
+    fn span(index: usize, start: usize, end: usize) -> crate::chunking::TextChunk {
+        crate::chunking::TextChunk {
+            text: String::new(),
+            start_char: start,
+            end_char: end,
+            chunk_index: index,
+            total_chunks: 2,
+        }
+    }
+
+    #[test]
+    fn chunk_for_offset_picks_the_containing_chunk() {
+        let chunks = [span(0, 0, 100), span(1, 100, 200)];
+        assert_eq!(chunk_for_offset(&chunks, 150), Some(1));
+        assert_eq!(chunk_for_offset(&chunks, 0), Some(0));
+        assert_eq!(chunk_for_offset(&chunks, 100), Some(1));
+        assert_eq!(chunk_for_offset(&chunks, 200), Some(1), "end of the text");
+        assert_eq!(chunk_for_offset(&chunks, 201), None);
+        assert_eq!(chunk_for_offset(&chunks, -1), None);
+        assert_eq!(chunk_for_offset(&[], 0), None);
+    }
+
+    #[test]
+    fn chunk_for_offset_returns_the_stored_index_not_the_position() {
+        let chunks = [span(4, 0, 100), span(7, 100, 200)];
+        assert_eq!(chunk_for_offset(&chunks, 150), Some(7));
+    }
+
+    #[test]
+    fn logos_and_signatures_are_not_kept() {
+        let picture = |class: &str, bytes: &[u8]| ImageRef {
+            class_name: class.into(),
+            image: bytes.to_vec(),
+            ..Default::default()
+        };
+        assert!(keep_picture(&picture("bar_chart", b"x")));
+        assert!(keep_picture(&picture("", b"x")));
+        assert!(!keep_picture(&picture("logo", b"x")));
+        assert!(!keep_picture(&picture("signature", b"x")));
+        assert!(!keep_picture(&picture("bar_chart", b"")), "no crop bytes");
+    }
+
+    #[test]
+    fn document_figure_rows_number_stored_figures_and_link_passages() {
+        let chunks = [span(0, 0, 10), span(1, 10, 25)];
+        let picture = |offset: i64| ImageRef {
+            page_no: 3,
+            bbox: Some(hades_proto::extraction::BoundingBox {
+                l: 1.0,
+                t: 2.0,
+                r: 3.0,
+                b: 4.0,
+                coord_origin: "TOPLEFT".into(),
+            }),
+            class_name: "bar_chart".into(),
+            class_confidence: 0.5,
+            caption: "Revenue".into(),
+            text_offset: offset,
+            ..Default::default()
+        };
+        let images = [picture(12), picture(-1), picture(3)];
+        let first = prepare_image(&png(40, 30)).unwrap();
+        let third = prepare_image(&png(20, 10)).unwrap();
+        let prepared = [Some(first.clone()), None, Some(third)];
+        let vectors = [vec![0.5, 0.25], vec![0.1, 0.2]];
+        let rows = document_figure_rows("paper", &images, &chunks, &prepared, &vectors, "m");
+        assert_eq!(rows.len(), 2, "the skipped picture takes no index");
+
+        let (figure, embedding) = &rows[0];
+        assert_eq!(figure["_key"], "paper_fig_0");
+        assert_eq!(figure["kind"], "figure");
+        assert_eq!(figure["index"], 0);
+        assert_eq!(figure["page_no"], 3);
+        assert_eq!(figure["bbox"]["coord_origin"], "TOPLEFT");
+        assert_eq!(figure["bbox"]["r"], 3.0);
+        assert_eq!(figure["class_name"], "bar_chart");
+        assert_eq!(figure["caption"], "Revenue");
+        assert!(figure.get("ocr_text").is_none(), "empty text is left out");
+        assert_eq!(figure["chunk_key"], "paper_chunk_1");
+        assert_eq!(figure["image_sha256"], first.sha256);
+        assert_eq!(figure["width"], 40);
+        assert_eq!(embedding["_key"], "paper_fig_0_emb");
+        assert_eq!(embedding["figure_key"], "paper_fig_0");
+        assert_eq!(embedding["dimension"], 2);
+        assert_eq!(embedding["model"], "m");
+
+        let (figure, _) = &rows[1];
+        assert_eq!(figure["_key"], "paper_fig_1");
+        assert_eq!(figure["index"], 1);
+        assert_eq!(figure["chunk_key"], "paper_chunk_0");
+    }
+
+    #[test]
+    fn a_figure_with_an_unknown_offset_has_no_chunk_key() {
+        let images = [ImageRef {
+            text_offset: -1,
+            ..Default::default()
+        }];
+        let prepared = [Some(prepare_image(&png(8, 8)).unwrap())];
+        let rows = document_figure_rows(
+            "paper",
+            &images,
+            &[span(0, 0, 10)],
+            &prepared,
+            &[vec![1.0]],
+            "m",
+        );
+        assert!(rows[0].0.get("chunk_key").is_none());
+        assert!(rows[0].0.get("page_no").is_none());
+        assert!(rows[0].0.get("bbox").is_none());
     }
 }

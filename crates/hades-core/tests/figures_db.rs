@@ -31,6 +31,7 @@ struct Extractor {
     text: &'static str,
     images: Vec<ImageRef>,
     asked_for_images: Arc<Mutex<Vec<bool>>>,
+    asked_for_bytes: Arc<Mutex<Vec<bool>>>,
 }
 #[tonic::async_trait]
 impl ExtractionService for Extractor {
@@ -42,6 +43,10 @@ impl ExtractionService for Extractor {
             .lock()
             .unwrap()
             .push(request.get_ref().extract_images);
+        self.asked_for_bytes
+            .lock()
+            .unwrap()
+            .push(request.get_ref().include_image_bytes);
         Ok(Response::new(ExtractResponse {
             full_text: self.text.into(),
             images: self.images.clone(),
@@ -91,6 +96,7 @@ impl Drop for Peers {
 struct Harness {
     pipeline: Pipeline,
     asked_for_images: Arc<Mutex<Vec<bool>>>,
+    asked_for_bytes: Arc<Mutex<Vec<bool>>>,
     dir: tempfile::TempDir,
     _peers: Peers,
 }
@@ -134,10 +140,12 @@ async fn harness_with(
         Some((next, listener))
     });
     let asked_for_images = Arc::new(Mutex::new(Vec::new()));
+    let asked_for_bytes = Arc::new(Mutex::new(Vec::new()));
     let extractor = Extractor {
         text,
         images,
         asked_for_images: asked_for_images.clone(),
+        asked_for_bytes: asked_for_bytes.clone(),
     };
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
@@ -175,6 +183,7 @@ async fn harness_with(
     Harness {
         pipeline,
         asked_for_images,
+        asked_for_bytes,
         dir,
         _peers: Peers(vec![server, embedder]),
     }
@@ -1192,6 +1201,230 @@ async fn an_image_embeds_with_the_passage_task_whatever_the_text_task() {
             .collect();
         assert_eq!(images.len(), 1, "{requests:?}");
         assert_eq!(images[0]["task"], "retrieval.passage", "{:?}", images[0]);
+    })
+    .await;
+}
+
+/// Splits "intro <!-- image --> more" into the passage before the placeholder
+/// and the passage that holds it.
+struct AtPlaceholder;
+impl ChunkingStrategy for AtPlaceholder {
+    fn chunk(&self, text: &str) -> Vec<TextChunk> {
+        let Some(cut) = text.find("<!--") else {
+            return Vec::new();
+        };
+        [(0, cut), (cut, text.len())]
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, end))| TextChunk {
+                text: text[start..end].into(),
+                start_char: start,
+                end_char: end,
+                chunk_index: i,
+                total_chunks: 2,
+            })
+            .collect()
+    }
+}
+
+const PDF_TEXT: &str = "intro <!-- image --> more";
+
+/// A picture inside a PDF, as the extractor reports it with crops requested.
+fn crop(index: u32, bytes: Vec<u8>, offset: i64, class: &str) -> ImageRef {
+    ImageRef {
+        index,
+        page_no: 2 + index,
+        bbox: Some(hades_proto::extraction::BoundingBox {
+            l: 10.0,
+            t: 20.0,
+            r: 110.0,
+            b: 220.0,
+            coord_origin: "TOPLEFT".into(),
+        }),
+        class_name: class.into(),
+        class_confidence: if class.is_empty() { 0.0 } else { 0.9 },
+        image: bytes,
+        mime_type: "image/jpeg".into(),
+        text_offset: offset,
+        ..Default::default()
+    }
+}
+
+/// A picture the extractor found inside a PDF becomes a `figure` row beside
+/// the passage it sits in, with its own vector from the passage task (s16).
+#[tokio::test]
+async fn a_pdf_figure_is_stored_and_linked_to_its_passage() {
+    with_temp_db("figures_pdf", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let bytes = image_bytes(image::ImageFormat::Jpeg, 30);
+        let mut log = None;
+        let h = harness_with(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, bytes.clone(), 6, "bar_chart")],
+            &["text", "image"],
+            PipelineConfig::default(),
+            Some(&mut log),
+        )
+        .await;
+        let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+        let result = h
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (1, 0));
+        assert_eq!(result.chunk_count, 2);
+        assert_eq!(*h.asked_for_bytes.lock().unwrap(), [true]);
+
+        let figures = rows(&pool, "figures", "paper").await;
+        assert_eq!(figures.len(), 1, "{figures:?}");
+        let figure = &figures[0];
+        assert_eq!(figure["_key"], "paper_fig_0");
+        assert_eq!(figure["kind"], "figure");
+        assert_eq!(figure["chunk_key"], "paper_chunk_1");
+        assert_eq!(figure["page_no"], 2);
+        assert_eq!(figure["bbox"]["l"], 10.0);
+        assert_eq!(figure["bbox"]["b"], 220.0);
+        assert_eq!(figure["bbox"]["coord_origin"], "TOPLEFT");
+        assert_eq!(figure["class_name"], "bar_chart");
+        assert_eq!(figure["image_sha256"], sha256(&bytes));
+        assert_eq!(figure["mime_type"], "image/jpeg");
+        // The row a passage-link points at is the stored chunk row.
+        let chunks = rows(&pool, "chunks", "paper").await;
+        assert!(chunks.iter().any(|c| c["_key"] == figure["chunk_key"]));
+
+        let vectors = rows(&pool, "figure_embeddings", "paper").await;
+        assert_eq!(vectors.len(), 1, "{vectors:?}");
+        assert_eq!(vectors[0]["figure_key"], "paper_fig_0");
+
+        let requests = log.unwrap().lock().unwrap().clone();
+        let images: Vec<&Value> = requests
+            .iter()
+            .filter(|r| r.get("images").is_some())
+            .collect();
+        assert_eq!(images.len(), 1, "{requests:?}");
+        assert_eq!(images[0]["task"], "retrieval.passage");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pictures_without_bytes_are_skipped_and_counted() {
+    with_temp_db("figures_pdf_skips", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let jpeg = |shade| image_bytes(image::ImageFormat::Jpeg, shade);
+        let pictures = vec![
+            crop(0, Vec::new(), 6, ""),
+            crop(1, jpeg(5), 6, "logo"),
+            crop(2, jpeg(6), 6, "photograph"),
+        ];
+        let h = harness(pool.clone(), PDF_TEXT, pictures, &["text", "image"]).await;
+        let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+        let result = h
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (1, 2));
+        let figures = rows(&pool, "figures", "paper").await;
+        assert_eq!(figures.len(), 1, "{figures:?}");
+        assert_eq!(figures[0]["_key"], "paper_fig_0");
+        assert_eq!(figures[0]["class_name"], "photograph");
+        assert_eq!(figures[0]["page_no"], 4, "the third picture's page");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reingesting_a_pdf_replaces_its_figures() {
+    with_temp_db("figures_pdf_reingest", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let jpeg = |shade| image_bytes(image::ImageFormat::Jpeg, shade);
+        let first = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![
+                crop(0, jpeg(1), 6, ""),
+                crop(1, jpeg(2), 6, ""),
+                crop(2, jpeg(3), 6, ""),
+            ],
+            &["text", "image"],
+        )
+        .await;
+        let path = write(first.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+        let result = first
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(rows(&pool, "figures", "paper").await.len(), 3);
+
+        let second = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, jpeg(1), 6, ""), crop(1, jpeg(2), 6, "")],
+            &["text", "image"],
+        )
+        .await;
+        let result = second
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.figures, 2);
+        let figures = rows(&pool, "figures", "paper").await;
+        let keys: Vec<&Value> = figures.iter().map(|f| &f["_key"]).collect();
+        assert_eq!(keys, ["paper_fig_0", "paper_fig_1"]);
+        let vectors = rows(&pool, "figure_embeddings", "paper").await;
+        assert_eq!(vectors.len(), 2, "{vectors:?}");
+    })
+    .await;
+}
+
+/// A PDF whose pictures are all skipped, and one with no text at all, both
+/// store sensibly: passages as today, or figures alone.
+#[tokio::test]
+async fn a_pdf_with_no_kept_figures_stores_as_before_and_one_without_text_keeps_its_figures() {
+    with_temp_db("figures_pdf_edges", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let jpeg = |shade| image_bytes(image::ImageFormat::Jpeg, shade);
+        let h = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, jpeg(1), 6, "logo")],
+            &["text", "image"],
+        )
+        .await;
+        let path = write(h.dir.path(), "all-skipped.pdf", b"%PDF-1.7 stand-in");
+        let result = h
+            .pipeline
+            .process_document(&path, "all_skipped", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (0, 1));
+        assert!(rows(&pool, "figures", "all_skipped").await.is_empty());
+        assert_eq!(rows(&pool, "chunks", "all_skipped").await.len(), 2);
+
+        let h = harness(
+            pool.clone(),
+            "",
+            vec![crop(0, jpeg(1), -1, "")],
+            &["text", "image"],
+        )
+        .await;
+        let path = write(h.dir.path(), "scan.pdf", b"%PDF-1.7 stand-in");
+        let result = h
+            .pipeline
+            .process_document(&path, "scan", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.chunk_count, result.figures), (0, 1));
+        let figures = rows(&pool, "figures", "scan").await;
+        assert_eq!(figures.len(), 1);
+        assert!(figures[0].get("chunk_key").is_none());
     })
     .await;
 }

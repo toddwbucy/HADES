@@ -99,6 +99,12 @@ pub struct DocumentResult {
     pub success: bool,
     /// Number of chunks produced.
     pub chunk_count: usize,
+    /// Figures stored with the document: the picture of an image file, or the
+    /// kept pictures inside a PDF.
+    pub figures: usize,
+    /// Pictures inside the document that were not stored: a logo or signature,
+    /// no crop bytes, one that would not decode, or one past the cap.
+    pub figures_skipped: usize,
     /// Wall-clock time for this document.
     pub duration_ms: u64,
     /// Error message if processing failed.
@@ -177,18 +183,22 @@ impl Pipeline {
         let doc_key = keys::normalize_document_key(doc_id);
 
         match self.process_inner(file_path, &doc_key, chunker).await {
-            Ok(chunk_count) => {
+            Ok(stored) => {
                 let duration = start.elapsed().as_millis() as u64;
                 info!(
                     doc_key,
-                    chunk_count,
+                    chunk_count = stored.chunk_count,
+                    figures = stored.figures,
+                    figures_skipped = stored.figures_skipped,
                     duration_ms = duration,
                     "document processed"
                 );
                 DocumentResult {
                     doc_key,
                     success: true,
-                    chunk_count,
+                    chunk_count: stored.chunk_count,
+                    figures: stored.figures,
+                    figures_skipped: stored.figures_skipped,
                     duration_ms: duration,
                     error: None,
                 }
@@ -200,6 +210,8 @@ impl Pipeline {
                     doc_key,
                     success: false,
                     chunk_count: 0,
+                    figures: 0,
+                    figures_skipped: 0,
                     duration_ms: duration,
                     error: Some(e.to_string()),
                 }
@@ -233,6 +245,8 @@ impl Pipeline {
                         doc_key: keys::normalize_document_key(id),
                         success: false,
                         chunk_count: 0,
+                        figures: 0,
+                        figures_skipped: 0,
                         duration_ms: 0,
                         error: Some(error.to_string()),
                     })
@@ -257,10 +271,12 @@ impl Pipeline {
                 let outcome = self.process_image(path, &doc_key, chunker).await;
                 let duration = extract_start.elapsed().as_millis() as u64;
                 results.push(match outcome {
-                    Ok(chunk_count) => DocumentResult {
+                    Ok(stored) => DocumentResult {
                         doc_key,
                         success: true,
-                        chunk_count,
+                        chunk_count: stored.chunk_count,
+                        figures: stored.figures,
+                        figures_skipped: stored.figures_skipped,
                         duration_ms: duration,
                         error: None,
                     },
@@ -270,6 +286,8 @@ impl Pipeline {
                             doc_key,
                             success: false,
                             chunk_count: 0,
+                            figures: 0,
+                            figures_skipped: 0,
                             duration_ms: duration,
                             error: Some(e.to_string()),
                         }
@@ -280,7 +298,7 @@ impl Pipeline {
             }
             match self
                 .extractor
-                .extract_file(path, self.config.extract_options.clone())
+                .extract_file(path, self.document_options())
                 .await
             {
                 Ok(result) => {
@@ -300,6 +318,8 @@ impl Pipeline {
                         doc_key,
                         success: false,
                         chunk_count: 0,
+                        figures: 0,
+                        figures_skipped: 0,
                         duration_ms: extraction_ms,
                         error: Some(format!("extraction: {e}")),
                     });
@@ -320,13 +340,21 @@ impl Pipeline {
                 .chunk_embed_store(&doc_key, &extract_result, chunker)
                 .await
             {
-                Ok(chunk_count) => {
+                Ok(stored) => {
                     let duration = extraction_ms + phase2_start.elapsed().as_millis() as u64;
-                    info!(doc_key, chunk_count, duration_ms = duration, "stored");
+                    info!(
+                        doc_key,
+                        chunk_count = stored.chunk_count,
+                        figures = stored.figures,
+                        duration_ms = duration,
+                        "stored"
+                    );
                     results.push(DocumentResult {
                         doc_key,
                         success: true,
-                        chunk_count,
+                        chunk_count: stored.chunk_count,
+                        figures: stored.figures,
+                        figures_skipped: stored.figures_skipped,
                         duration_ms: duration,
                         error: None,
                     });
@@ -338,6 +366,8 @@ impl Pipeline {
                         doc_key,
                         success: false,
                         chunk_count: 0,
+                        figures: 0,
+                        figures_skipped: 0,
                         duration_ms: duration,
                         error: Some(e.to_string()),
                     });
@@ -367,7 +397,7 @@ impl Pipeline {
         file_path: &Path,
         doc_key: &str,
         chunker: &(dyn ChunkingStrategy + Send + Sync),
-    ) -> Result<usize, PipelineError> {
+    ) -> Result<Stored, PipelineError> {
         crate::embedding_profile::admission::require_legacy(&self.db, "document ingestion").await?;
         if self.stores_figures_for(file_path) {
             return self.process_image(file_path, doc_key, chunker).await;
@@ -375,7 +405,7 @@ impl Pipeline {
         // 1. Extract
         let extract_result = self
             .extractor
-            .extract_file(file_path, self.config.extract_options.clone())
+            .extract_file(file_path, self.document_options())
             .await?;
 
         // 2-4. Chunk, embed, store
@@ -404,7 +434,7 @@ impl Pipeline {
         file_path: &Path,
         doc_key: &str,
         chunker: &(dyn ChunkingStrategy + Send + Sync),
-    ) -> Result<usize, PipelineError> {
+    ) -> Result<Stored, PipelineError> {
         let file = file_path.display().to_string();
         let bytes =
             tokio::fs::read(file_path)
@@ -492,33 +522,157 @@ impl Pipeline {
             dimension,
         )
         .await?;
-        Ok(text.map_or(0, |t| t.chunks.len()))
+        Ok(Stored {
+            chunk_count: text.map_or(0, |t| t.chunks.len()),
+            figures: 1,
+            figures_skipped: 0,
+        })
     }
 
-    /// Chunk extracted text, embed chunks, store in ArangoDB.
+    /// Extraction options for a document: the configured ones, plus the
+    /// crop of each picture when the profile has somewhere to put figures.
+    /// Crops are up to about 1 MiB each, so a profile without figure
+    /// collections never asks for them.
+    fn document_options(&self) -> ExtractOptions {
+        let profile = self.config.profile;
+        ExtractOptions {
+            include_image_bytes: self.config.extract_options.include_image_bytes
+                || (profile.figures.is_some() && profile.figure_embeddings.is_some()),
+            ..self.config.extract_options.clone()
+        }
+    }
+
+    /// Chunk extracted text, embed chunks and the pictures inside it, store in
+    /// ArangoDB.
+    ///
+    /// A document with no text but at least one kept picture is stored with
+    /// its figures alone, the way an image file with no OCR text is. A
+    /// document with neither is still `EmptyChunks`.
     async fn chunk_embed_store(
         &self,
         doc_key: &str,
         extract_result: &ExtractResult,
         chunker: &(dyn ChunkingStrategy + Send + Sync),
-    ) -> Result<usize, PipelineError> {
-        let text = self
-            .embed_text(extract_result, chunker)
-            .await?
-            .ok_or(PipelineError::EmptyChunks)?;
+    ) -> Result<Stored, PipelineError> {
+        let text = self.embed_text(extract_result, chunker).await?;
+        let chunks: &[TextChunk] = text.as_ref().map_or(&[], |t| &t.chunks);
+        let pictures = self.embed_figures(doc_key, extract_result, chunks).await?;
+
+        let (model, dimension) = match (&text, &pictures.embedded_with) {
+            (Some(t), _) => (t.embed_result.model.clone(), t.embed_result.dimension),
+            (None, Some((model, dimension))) => (model.clone(), *dimension),
+            (None, None) => return Err(PipelineError::EmptyChunks),
+        };
+        let stored = Stored {
+            chunk_count: chunks.len(),
+            figures: pictures.rows.len(),
+            figures_skipped: pictures.skipped,
+        };
 
         // 4. Store
         self.store(
             doc_key,
             extract_result,
-            Some(&text),
-            Vec::new(),
-            &text.embed_result.model,
-            text.embed_result.dimension,
+            text.as_ref(),
+            pictures.rows,
+            &model,
+            dimension,
         )
         .await?;
 
-        Ok(text.chunks.len())
+        Ok(stored)
+    }
+
+    /// Turn the pictures an extraction found inside a document into figure
+    /// rows (s16).
+    ///
+    /// Each picture that is kept ([`figures::keep_picture`]), within
+    /// [`figures::MAX_DOCUMENT_FIGURES`], and decodes goes to the embedder
+    /// with the profile's passage task, like an image file. Everything else is
+    /// counted in `skipped` and never fails the document: one bad crop must
+    /// not cost a paper its text. A backend with no image modality skips them
+    /// all for the same reason, where an image file would fail by name,
+    /// because here the pictures are an extra and the text is the document.
+    async fn embed_figures(
+        &self,
+        doc_key: &str,
+        extract_result: &ExtractResult,
+        chunks: &[TextChunk],
+    ) -> Result<DocumentFigures, PipelineError> {
+        let profile = self.config.profile;
+        let images = &extract_result.images;
+        let mut out = DocumentFigures::default();
+        if profile.figures.is_none() || profile.figure_embeddings.is_none() || images.is_empty() {
+            return Ok(out);
+        }
+
+        let mut prepared = Vec::with_capacity(images.len());
+        let mut kept = 0;
+        for picture in images {
+            let candidate = if !figures::keep_picture(picture)
+                || kept >= figures::MAX_DOCUMENT_FIGURES
+            {
+                None
+            } else {
+                match figures::prepare_image(&picture.image) {
+                    Ok(image) => Some(image),
+                    Err(e) => {
+                        tracing::warn!(doc_key, index = picture.index, error = %e, "skipping picture");
+                        None
+                    }
+                }
+            };
+            kept += usize::from(candidate.is_some());
+            prepared.push(candidate);
+        }
+        out.skipped = images.len() - kept;
+        if kept == 0 {
+            return Ok(out);
+        }
+
+        let pngs: Vec<Vec<u8>> = prepared
+            .iter_mut()
+            .flatten()
+            .map(|p| std::mem::take(&mut p.embed_png))
+            .collect();
+        let embedded = match self
+            .embedder
+            .embed_images(&pngs, profile.passage_task)
+            .await
+        {
+            Ok(embedded) => embedded,
+            Err(EmbeddingError::ImagesUnsupported { model }) => {
+                tracing::warn!(
+                    doc_key,
+                    model,
+                    "backend has no image modality; storing text only"
+                );
+                out.skipped += kept;
+                return Ok(out);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if embedded.embeddings.len() != kept {
+            return Err(PipelineError::Other(format!(
+                "figure embedding count mismatch: expected {kept}, got {}",
+                embedded.embeddings.len()
+            )));
+        }
+
+        out.rows = figures::document_figure_rows(
+            doc_key,
+            images,
+            chunks,
+            &prepared,
+            &embedded.embeddings,
+            &embedded.model,
+        );
+        for (figure, embedding) in &mut out.rows {
+            set_foreign_key(figure, profile, doc_key);
+            set_foreign_key(embedding, profile, doc_key);
+        }
+        out.embedded_with = Some((embedded.model, embedded.dimension));
+        Ok(out)
     }
 
     /// Chunk and embed the extracted text. `None` when the chunker yields
@@ -727,6 +881,22 @@ impl Pipeline {
         }).await?;
         Ok(())
     }
+}
+
+/// What one document stored, for its [`DocumentResult`].
+struct Stored {
+    chunk_count: usize,
+    figures: usize,
+    figures_skipped: usize,
+}
+
+/// The figure rows of one document and what became of its pictures.
+#[derive(Default)]
+struct DocumentFigures {
+    rows: Vec<(Value, Value)>,
+    skipped: usize,
+    /// Model and dimension of the image embedding, when one ran.
+    embedded_with: Option<(String, u32)>,
 }
 
 /// Embedded text of one document, ready to store.

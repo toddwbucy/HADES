@@ -905,6 +905,8 @@ async fn ingest_file(
 
     Ok(json!({
         "num_chunks": result.chunk_count,
+        "figures": result.figures,
+        "figures_skipped": result.figures_skipped,
         "source_git": source_git,
     }))
 }

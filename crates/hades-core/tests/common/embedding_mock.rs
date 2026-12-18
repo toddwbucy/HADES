@@ -119,7 +119,12 @@ async fn serve(
                 {
                     vec![json!({"index":0,"embedding":image_vector(&json!(image))})]
                 } else {
-                    vec![json!({"index":0,"embedding":vector})]
+                    // One vector per input text, so a document of several
+                    // passages embeds (s16). A single input answers as before.
+                    let inputs = request["input"].as_array().map_or(1, Vec::len).max(1);
+                    (0..inputs)
+                        .map(|i| json!({"index":i,"embedding":vector}))
+                        .collect::<Vec<_>>()
                 };
                 json!({"model":model,"data":data}).to_string()
             };

@@ -412,6 +412,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   page to a PNG of at most 1,024 px. The caller passes the stored
   `content_hash` as `expected_sha256`, and a file that no longer hashes to it
   is refused with `FAILED_PRECONDITION` rather than rendered.
+  Ingest now stores each picture inside a document as a `figure` row with its
+  own image vector, beside the passages, in the same transaction. A figure
+  carries its `page_no`, `bbox`, class, caption and OCR text, the SHA-256 of
+  its crop, and a `chunk_key` naming the passage it sits in when the extractor
+  knew where. Logos, signatures, and pictures with no crop bytes are skipped,
+  as is anything past 100 figures per document, and a picture that does not
+  decode is skipped too. Skips are counted, never failures: each document row
+  in the ingest results reports `figures` and `figures_skipped`. A backend with
+  no image modality skips every picture and stores the text as before. A
+  document with figures but no text is stored with its figures alone.
 
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image
