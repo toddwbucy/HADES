@@ -327,6 +327,9 @@ async fn own_start(
     {
         Ok(child) => child,
         Err(()) => {
+            // The child may have checkpointed before confirmation failed. It is
+            // reaped by now, so it cannot write the file again after this.
+            let _ = std::fs::remove_file(&state_file);
             reservation.release_tree();
             persist(
                 &pool,
@@ -732,6 +735,57 @@ mod tests {
         assert!(
             mock.events.try_recv().is_err(),
             "missing git must fail before database admission"
+        );
+    }
+
+    /// A child may checkpoint before its running state is confirmed. When that
+    /// confirmation fails the child is reaped, and its checkpoint must go with it:
+    /// a job is never resumed, so nothing would ever read or remove the file
+    /// (CodeRabbit on PR 275).
+    #[tokio::test]
+    async fn an_unconfirmed_job_leaves_no_checkpoint() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap().to_owned();
+        let state = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("fixture");
+        config.batch_processing.state_dir = Some(state.path().to_path_buf());
+        let gate = Arc::new(Notify::new());
+        let mut replies = admission();
+        replies.extend([
+            ok(),
+            Reply {
+                gate: Some(gate.clone()),
+                ..unavailable()
+            },
+            ok(),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let child = python(
+            "import json,os,sys,time\nfd=int(sys.argv[sys.argv.index('--resolved-config-fd')+1])\ns=json.loads(os.pread(fd,65536,0))\nopen(s['config']['batch_processing']['state_file'],'w').write('{}')\ntime.sleep(10)",
+        );
+        let pool = mock.pool.clone();
+        let start =
+            tokio::spawn(
+                async move { start_with(&pool, &config, &path, false, false, child).await },
+            );
+        let row = inserted(&mut mock).await;
+        let job = row["_key"].as_str().unwrap().to_owned();
+        let checkpoint = state.path().join(format!("ingest-{job}.json"));
+        timeout(Duration::from_secs(5), async {
+            while !checkpoint.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the child never wrote its checkpoint");
+        gate.notify_one();
+        let error = start.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("running state not confirmed"));
+        released(&job).await;
+        assert!(
+            !checkpoint.exists(),
+            "an unconfirmed job left its checkpoint"
         );
     }
 
