@@ -224,6 +224,11 @@ async fn service_search_returns_verified_identity_and_matching_source_text() {
         assert_eq!(result["results"][0]["total_chunks"], 2);
         assert_eq!(result["results"][0]["score"], 1.0);
         assert_eq!(result["scanned"], 2);
+        // s15/g6: managed databases do not store figures yet, and say so
+        // rather than leaving an agent to guess why the list is empty.
+        assert_eq!(result["figures"], json!([]));
+        assert_eq!(result["figure_count"], 0);
+        assert_eq!(result["figures_state"], "unsupported_profile");
         assert_eq!(
             rows(&pool).await,
             before,

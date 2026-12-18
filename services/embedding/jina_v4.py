@@ -590,6 +590,28 @@ class JinaV4Embedder:
             return np.vstack(all_embeddings).astype(np.float32, copy=False)
         return np.empty((0, EMBEDDING_DIM), dtype=np.float32)
 
+    @_guard_artifacts
+    def embed_images(
+        self,
+        images: list[Any],
+        task: str = "retrieval.passage",
+    ) -> np.ndarray:
+        """Embed PIL images into the same 2048-dim space as text (s15 / g6).
+
+        One image per `encode_image` call, so peak VRAM is bounded by a single
+        figure rather than by how many a request carried. The caller has
+        already scaled each image, so this does no resizing of its own.
+        """
+        model = self.model  # triggers lazy load
+        adapter = _TASK_TO_ADAPTER.get(task, "retrieval")
+        rows: list[np.ndarray] = []
+        with self._infer_lock, torch.no_grad():
+            for image in images:
+                rows.append(self._to_numpy(model.encode_image(images=[image], task=adapter)))
+        if rows:
+            return np.vstack(rows).astype(np.float32, copy=False)
+        return np.empty((0, EMBEDDING_DIM), dtype=np.float32)
+
     def _assert_inputs_fit(self, texts: list[str]) -> None:
         """Refuse inputs longer than this profile's ceiling.
 

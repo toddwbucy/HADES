@@ -218,6 +218,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
+| `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -263,6 +264,78 @@ Semantic search over documents (vector similarity + optional hybrid).
 | `hybrid`     | `bool`   | false   | Blend vector similarity with keyword term-coverage (not BM25) |
 | `rerank`     | `bool`   | false   | **Not available.** Sending `true` returns `INVALID_PARAMS`; the cross-encoder does not ship with HADES. Use `hybrid` and/or `structural` |
 | `structural` | `bool`   | false   | Include structural embeddings     |
+| `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
+
+The response lists pictures beside the passages (s15). They are ranked by their
+image vectors against the same query vector. Hybrid and structural scoring
+change `results` only.
+
+| Field           | Type     | Description |
+|-----------------|----------|-------------|
+| `figures`       | `array`  | Up to `figure_limit` entries. Each has `figure_key`, `parent_key`, `kind`, `page_no`, `class_name`, `caption`, `ocr_text` (cut to 500 characters), `chunk_key`, `source_rel` and `score`. No entry carries an image or the absolute `source_path`. Fetch a picture with `db.figure` |
+| `figure_count`  | `int`    | Length of `figures` |
+| `figures_state` | `string` | Why `figures` holds what it holds. See below |
+| `figures_error` | `string` | Present only when `figures_state` is `failed`. Names the cause |
+
+`figures_state` takes one of five values:
+
+- `ok`: the figure scan ran. An empty list means no figure matched.
+- `off`: the request set `figure_limit` to `0`.
+- `absent`: the database has no figure collections. A database ingested before
+  s15 has none, and the `codebase` profile stores no figures.
+- `failed`: the figure part failed. The passages in `results` are unchanged,
+  and `figures_error` names the cause. This includes a figure search that ran
+  out of time: over the daemon or MCP, the figures stop 2 seconds before the
+  request's time limit so the finished passages are still returned.
+- `unsupported_profile`: the database has a stored embedding profile (a managed
+  database). Figures are not stored there yet.
+
+### `db.figure` (Agent)
+
+Fetch one stored figure's picture (s15). MCP exposes `db_figure`. The database
+stores a pointer to the picture, never its pixels. So this reads the figure's
+source file again, checks it, and returns it as a JPEG.
+
+| Param        | Type     | Default  | Description |
+|--------------|----------|----------|-------------|
+| `figure_key` | `string` | required | A `figure_key` from the `figures` list of `db.query` |
+
+The response is `{figure_key, parent_key, kind, source_rel, mime_type, width,
+height, data_base64}`. `mime_type` is always `image/jpeg`. `width` and `height`
+are the size of the returned picture. The long side is at most 1,024 pixels. A
+JPEG with an EXIF orientation is turned upright. The response carries
+`source_rel` and never the absolute `source_path`. A `source_rel` that is not a
+plain relative path (absolute, empty, or with a `..` part) comes back as `null`,
+here, in a `FIGURE_REFUSED` reason and in `db.query` figures. Over MCP the tool returns two
+content blocks: the envelope as text without `data_base64`, then the picture as
+an image block.
+
+**Which files it may read comes from the transport, never from the request.**
+The params have no field for it. A request that sends one fails with
+`UNKNOWN_COMMAND`. The service sets the scope from the connection policy before
+dispatch:
+
+- On the Unix socket, a local admin connection may read any path.
+- The MCP endpoint may read only files that canonicalize to somewhere inside an
+  `--mcp-attach-root` folder. That list defaults to the `--mcp-ingest-root`
+  list. With neither flag, every figure is refused.
+
+A picture that cannot be returned fails with `FIGURE_REFUSED`. The message
+starts with one of these reasons, then `: `, then the figure key and its
+`source_rel`:
+
+| Reason                | Meaning |
+|-----------------------|---------|
+| `outside_attach_root` | The source path does not resolve inside an attach root. This includes a path that leaves a root through `..` or a symlink |
+| `changed`             | The SHA-256 of the file's bytes differs from the `image_sha256` stored at ingest. Re-ingest the file |
+| `unavailable`         | The picture cannot be produced. A PDF figure (`kind: "figure"`) gives this until s16 |
+| `missing`             | The file, or its document's `source_path`, is gone |
+| `too_large`           | The picture, scaled to 1,024 pixels, would still pass the response cap |
+
+The checks run in that order of reading: resolve the path, check the root,
+check the file exists, read and hash it, then decode, scale and encode. Nothing
+outside the roots is read. A figure key that matches no stored figure, or a
+database without a `figures` collection, gives `NOT_FOUND`.
 
 ### `db.get` (Agent)
 
@@ -383,6 +456,28 @@ Delete a document and all connected edges.
 | Param         | Type     | Default  | Description       |
 |---------------|----------|----------|-------------------|
 | `document_id` | `string` | required | Full `_id` string |
+
+For a `documents` row, the purge removes the metadata row, its `chunks` and
+`embeddings`, and its `figures` and `figure_embeddings` rows, in one query, so
+all of it commits or none of it does. A purged image is then gone from the
+`db.query` figures list, and `db.figure` answers `NOT_FOUND` for its key.
+A database ingested before s15 has no figure collections. Its purge skips them
+and reports 0 for each.
+
+`deleted` counts the rows removed from each collection, and `total_deleted` is
+their sum:
+
+```json
+{
+  "document_id": "documents/lake",
+  "deleted": {"metadata": 1, "chunks": 0, "embeddings": 0,
+              "figures": 1, "figure_embeddings": 1},
+  "total_deleted": 3
+}
+```
+
+A `codebase_files` row reports its symbols and edge collections instead and
+has no figure counts.
 
 ---
 

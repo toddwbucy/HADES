@@ -49,6 +49,21 @@ const DOCUMENT_EXTENSIONS: &[&str] = &[
     "xhtml", "xls", "xlsm", "xlsx", "xlt", "xml",
 ];
 
+/// Extensions of whole image files, stored as a document with one figure (s15/g6).
+///
+/// A subset of [`DOCUMENT_EXTENSIONS`]: routing still sends these down the
+/// document pipeline, which then stores the picture itself beside whatever text
+/// OCR found. Without this, a photo with no text failed as "extraction returned
+/// no content" and could be neither stored nor found.
+const IMAGE_EXTENSIONS: &[&str] = &["bmp", "jpeg", "jpg", "png", "tif", "tiff", "webp"];
+
+/// Whether `path` is a whole image file, by extension, in any case.
+pub fn is_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 /// Route one path by its extension.
 ///
 /// Code wins over documents where both could claim an extension, because a
@@ -141,6 +156,27 @@ mod tests {
             route_for(&PathBuf::from("image.unsupported")),
             Route::Unrouted
         );
+    }
+
+    #[test]
+    fn image_extensions_are_recognised_in_any_case() {
+        for file in [
+            "a.PNG", "b.webp", "c.tif", "d.JpEg", "e.bmp", "f.tiff", "g.jpg",
+        ] {
+            assert!(is_image_file(Path::new(file)), "{file}");
+        }
+        for file in ["d.pdf", "notes.txt", "png", "photo.gif"] {
+            assert!(!is_image_file(Path::new(file)), "{file}");
+        }
+    }
+
+    /// An image file reaches the image branch only through the document route,
+    /// so every image extension must also be a document extension.
+    #[test]
+    fn every_image_extension_routes_to_documents() {
+        for ext in IMAGE_EXTENSIONS {
+            assert!(is_document_extension(ext), "{ext}");
+        }
     }
 
     /// `.ts` has no analyzer and no registered grammar today, so it must not

@@ -1,0 +1,180 @@
+{
+  "step": "s15",
+  "date": "2026-12-18",
+  "revision": "f14657a",
+  "host": "VM 180 (RTX 2000 Ada 16 GiB, gpu2 profile, ArangoDB 3.12.14 behind roproxy and rwproxy)",
+  "binaries_sha256": {
+    "hades": "72843f7bb08fdde8236979cc3b387ec239f2115e820d4772a00886da01a59821",
+    "hades-extractor": "a72f381a6fc29002218e3b28a4353c8f70b091b69dd48bfd182e02ef32638f90"
+  },
+  "embedder_models": {
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "max_seq_length": 32768,
+    "profile": "gpu2",
+    "device": "cuda:0"
+  },
+  "ingest": {
+    "transport": "MCP ingest_start over an SSH tunnel",
+    "database": "mcp_s15_check",
+    "folder": "s14 corpus (12 files)",
+    "status": "completed",
+    "seconds": 450,
+    "outcome": "completed",
+    "documents": {
+      "total": 12,
+      "completed": 12,
+      "failed": 0
+    },
+    "before_s15": "s19 run: partial, 11 of 12, photo-lake.jpg failed"
+  },
+  "text_retrieval": {
+    "plain": {
+      "scored": 19,
+      "hit_at_1": 8,
+      "hit_at_5": 18,
+      "mrr": 0.6268
+    },
+    "hybrid": {
+      "scored": 19,
+      "hit_at_1": 12,
+      "hit_at_5": 18,
+      "mrr": 0.7675
+    }
+  },
+  "text_retrieval_before_s15": {
+    "plain": {
+      "hit_at_5": 18,
+      "mrr": 0.6268
+    },
+    "hybrid": {
+      "hit_at_5": 18,
+      "mrr": 0.7675
+    }
+  },
+  "figure_queries": {
+    "a photograph of a lake": {
+      "figures_state": "ok",
+      "figure_count": 3,
+      "figures": [
+        {
+          "figure_key": "photo-lake_fig_0",
+          "kind": "file",
+          "class_name": null,
+          "source_rel": "photo-lake.jpg",
+          "score": 0.6098166280354008
+        },
+        {
+          "figure_key": "diagram-agent_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "diagram-agent.png",
+          "score": 0.3703589521948939
+        },
+        {
+          "figure_key": "page-render-tapered-p2_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "page-render-tapered-p2.png",
+          "score": 0.3466340598857877
+        }
+      ],
+      "result_count": 5,
+      "leaks_source_path": false
+    },
+    "a bar chart": {
+      "figures_state": "ok",
+      "figure_count": 3,
+      "figures": [
+        {
+          "figure_key": "chart-tapered-p9_fig_0",
+          "kind": "file",
+          "class_name": "line_chart",
+          "source_rel": "chart-tapered-p9.png",
+          "score": 0.3880569424169258
+        },
+        {
+          "figure_key": "page-render-tapered-p2_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "page-render-tapered-p2.png",
+          "score": 0.34787067963659773
+        },
+        {
+          "figure_key": "diagram-agent_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "diagram-agent.png",
+          "score": 0.30618048993652874
+        }
+      ],
+      "result_count": 5,
+      "leaks_source_path": false
+    },
+    "a diagram of an agent loop": {
+      "figures_state": "ok",
+      "figure_count": 3,
+      "figures": [
+        {
+          "figure_key": "diagram-agent_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "diagram-agent.png",
+          "score": 0.6154224719663917
+        },
+        {
+          "figure_key": "page-render-tapered-p2_fig_0",
+          "kind": "file",
+          "class_name": "flow_chart",
+          "source_rel": "page-render-tapered-p2.png",
+          "score": 0.4039227909820566
+        },
+        {
+          "figure_key": "chart-tapered-p9_fig_0",
+          "kind": "file",
+          "class_name": "line_chart",
+          "source_rel": "chart-tapered-p9.png",
+          "score": 0.3558526893907414
+        }
+      ],
+      "result_count": 5,
+      "leaks_source_path": false
+    }
+  },
+  "lake_photo_first": true,
+  "db_figure": {
+    "block_types": [
+      "text",
+      "image"
+    ],
+    "is_error": false,
+    "text_has_absolute_path": false,
+    "mime_type": "image/jpeg",
+    "jpeg_bytes": 145300,
+    "base64_bytes": 193736,
+    "jpeg_sha256": "605d343c80a3ed41",
+    "response_bytes": 194141
+  },
+  "db_figure_visual_check": "returned JPEG 1024x682, upright, shows the lake photo",
+  "changed_file": {
+    "probe": "copy of diagram-agent.png ingested into mcp_s15_check, then 5 bytes appended",
+    "before_change_blocks": [
+      "text",
+      "image"
+    ],
+    "after_change_is_error": true,
+    "error_code_FIGURE_REFUSED": true,
+    "reason_changed": true,
+    "absolute_path_in_refusal": false,
+    "refusal_text": "changed: figure 'probe_fig_0' (source_rel 'probe.png'): the file changed since it was ingested; re-ingest it to fetch the picture"
+  },
+  "gpu": {
+    "card_peak_mib": 9732,
+    "card_total_mib": 16380,
+    "samples_1s": 493,
+    "note": "nvidia-gpu-metrics.timer paused during the run and restarted after"
+  },
+  "journal_warnings": "none from hades-embedder, hades-extractor or hades-daemon during the run"
+}

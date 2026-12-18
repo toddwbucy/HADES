@@ -39,6 +39,11 @@ pub enum DbCmd {
         #[arg(short = 'S', long)]
         structural: bool,
 
+        /// Figures to list beside the passages, ranked by image vector against
+        /// the same query (0 to 10; 0 turns the list off).
+        #[arg(long, default_value_t = hades_core::dispatch::DEFAULT_FIGURE_LIMIT)]
+        figure_limit: u32,
+
         /// Verbose output.
         #[arg(short = 'V', long)]
         verbose: bool,

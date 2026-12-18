@@ -42,7 +42,11 @@ const CODE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Keys that user-provided metadata cannot override.
-const PROTECTED_KEYS: &[&str] = &["_key", "status", "source", "source_git"];
+///
+/// `source_rel` is derived from the tree: the collision check compares it and
+/// network agents are shown it in place of the absolute path (s15), so a
+/// `--metadata` value must not replace it.
+const PROTECTED_KEYS: &[&str] = &["_key", "status", "source", "source_git", "source_rel"];
 
 /// Parse once at command entry and retain the same values through tree validation and execution.
 struct DocumentOptions {
@@ -78,7 +82,9 @@ pub struct IngestFailure {
     pub failed: usize,
 }
 
-/// Create the document profile's three collections when they are missing.
+/// Create the document profile's collections when they are missing: the
+/// metadata/chunks/embeddings triple and, when the profile names them, the
+/// figure pair (s15/g6).
 ///
 /// `codebase ingest` has always created its own nine collections and its named
 /// graph on the fly; the document path did not create its three, so the first
@@ -92,7 +98,14 @@ async fn ensure_document_collections(db: &ArangoPool, profile: &CollectionProfil
         .context("failed to list collections")?;
     let names: Vec<&str> = existing.iter().map(|c| c.name.as_str()).collect();
 
-    for name in [profile.metadata, profile.chunks, profile.embeddings] {
+    // The figure pair is created for every document ingest, not only for
+    // image files, because each document's store transaction names it: a
+    // re-ingest clears stale figures by parent key whatever the file type.
+    let figure_collections = profile.figures.into_iter().chain(profile.figure_embeddings);
+    for name in [profile.metadata, profile.chunks, profile.embeddings]
+        .into_iter()
+        .chain(figure_collections)
+    {
         if !names.contains(&name) {
             info!(collection = name, "creating collection");
             hades_core::db::crud::create_collection(db, name, Some(2))
@@ -1043,6 +1056,23 @@ mod tests {
         assert_eq!(super::take_enrichment_failures(&mut None), (0, Vec::new()));
     }
     use super::*;
+
+    #[test]
+    fn metadata_cannot_replace_the_derived_source_rel() {
+        // `source_rel` is the identity the collision check compares and what
+        // network agents are shown in place of the absolute path (s15), so a
+        // `--metadata` value must not stand in for the one derived from the tree.
+        let mut doc = serde_json::json!({"source_rel": "corpus/lake.png", "status": "PROCESSED"});
+        let extra = serde_json::json!({"source_rel": "/etc/passwd", "topic": "lakes"});
+        merge_extra_metadata(&mut doc, Some(&extra));
+        assert_eq!(doc["source_rel"], "corpus/lake.png");
+        assert_eq!(doc["topic"], "lakes");
+
+        // Absent from the tree (files named, not a root): still not settable.
+        let mut doc = serde_json::json!({"source_rel": null});
+        merge_extra_metadata(&mut doc, Some(&extra));
+        assert!(doc["source_rel"].is_null(), "{doc}");
+    }
 
     #[test]
     fn a_daemon_job_checkpoints_where_the_daemon_says() {

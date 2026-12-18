@@ -66,6 +66,11 @@ tower-service = "0.3"
 # Encoding
 base64 = "0.22"
 
+# Image decode/scale for figures (s15/g6): an image file is scaled to a
+# 1,024 px long side before it is embedded. Only the formats the image route
+# claims are enabled, so no other codec reaches the build.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
+
 # Regex
 regex = "1"
 

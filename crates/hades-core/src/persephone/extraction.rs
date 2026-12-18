@@ -118,6 +118,12 @@ impl Default for ExtractionClientConfig {
 /// Error type for extraction client operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractionError {
+    /// The extractor succeeded but found nothing. A distinct variant, not an
+    /// `InvalidResponse` string, so a caller that expects this (an image file
+    /// with no text) can match it without parsing messages.
+    #[error("extraction returned no content (empty text, no tables, equations, or images)")]
+    NoContent,
+
     /// gRPC transport/connection error.
     #[error("connection error: {0}")]
     Connection(#[from] tonic::transport::Error),
@@ -319,10 +325,7 @@ impl ExtractionClient {
             && response.equations.is_empty()
             && response.images.is_empty()
         {
-            return Err(ExtractionError::InvalidResponse(
-                "extraction returned no content (empty text, no tables, equations, or images)"
-                    .to_string(),
-            ));
+            return Err(ExtractionError::NoContent);
         }
 
         let source_type = response

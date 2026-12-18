@@ -57,14 +57,15 @@ Discover the model the backend has loaded. OpenAI-compatible response shape.
 
       "device": "cuda:0",
       "physical_device": "cuda:1",
-      "profile": "gpu1"
+      "profile": "gpu1",
+      "modalities": ["text", "image"]
     }
   ]
 }
 ```
 
-`dimension`, `max_seq_length`, `supported_tasks`, `device`, `physical_device` and
-`profile` are **PE-API extensions** to OpenAI's model object.
+`dimension`, `max_seq_length`, `supported_tasks`, `device`, `physical_device`,
+`profile` and `modalities` are **PE-API extensions** to OpenAI's model object.
 
 - **`supported_tasks` is REQUIRED.** Conforming backends MUST include it, accurately reflecting the tasks they can serve (see Implementation requirements). Clients use this field to validate `task` values before sending requests, avoiding unnecessary round-trips that would only fail with `PE_INVALID_TASK`.
 - **`dimension` and `max_seq_length` are OPTIONAL.** Backends MAY omit them; clients that need either value can determine it via an embedding round-trip (`/v1/embeddings` with a probe input).
@@ -225,7 +226,11 @@ Backends that don't honor `task` (e.g., a backend serving Jina V4 with a single 
 
 ## Multimodal (text + images)
 
-When `images` is provided, it must be the same length as `input`. Each `input[i]` is paired with `images[i]` as a multimodal input. `images[i]` is a base64-encoded image (PNG, JPEG; format detected from bytes).
+When `images` is provided, it must be the same length as `input`. `images[i]` is a base64-encoded image (PNG, JPEG; format detected from bytes).
+
+The reference backend embeds an image alone. `input[i]` may be `""` when `images[i]` is given, and the input is then embedded as the image and nothing else. Text paired with an image in one input is refused with `PE_MULTIMODAL_UNSUPPORTED`, because the text would otherwise be dropped without notice. `late_chunk` cannot be combined with `images` and is refused with `PE_INVALID_INPUT`. Each image is converted to RGB and scaled so that neither side exceeds 1,024 pixels before it is embedded. Bytes that do not decode as an image are refused with `PE_INVALID_IMAGE`.
+
+`GET /v1/models` reports `modalities`, a list of `"text"` and `"image"` for what the backend embeds. A client that needs images should check for `"image"` first.
 
 A backend that does not support multimodal **must** reject requests with non-empty `images` with HTTP 400, rather than silently ignoring images and producing text-only embeddings (which would be silently lower-quality and cohort-mismatched against multimodal-corpus data).
 
@@ -252,7 +257,8 @@ PE-API-specific error codes:
 |------|------|---------|
 | `PE_INVALID_TASK` | 400 | `task` value not in backend's `supported_tasks` |
 | `PE_UNSUPPORTED_ENCODING_FORMAT` | 400 | `encoding_format` value other than `"float"` (only `"float"` is supported in v1.0) |
-| `PE_MULTIMODAL_UNSUPPORTED` | 400 | `images` provided but backend serves text-only model |
+| `PE_MULTIMODAL_UNSUPPORTED` | 400 | `images` provided but backend serves text-only model, or an input pairs non-empty text with an image |
+| `PE_INVALID_IMAGE` | 400 | An `images` entry is not valid base64 or does not decode as an image |
 | `PE_INPUT_IMAGES_LENGTH_MISMATCH` | 400 | `len(images) != input_count`, where `input_count = 1` if `input` is a string, else `len(input)` |
 | `PE_INPUT_TOO_LARGE` | 400 | An input exceeds `max_seq_length`. Backends MUST refuse rather than truncate, and SHOULD name the input's index, its token count and the ceiling, so a client can pre-chunk to a known target instead of probing |
 | `PE_MODEL_NOT_LOADED` | 503 | Model is unloaded (e.g., idle-timeout); retry after warm-up |

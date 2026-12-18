@@ -258,6 +258,22 @@ enum Commands {
             value_delimiter = ','
         )]
         mcp_ingest_roots: Vec<std::path::PathBuf>,
+
+        /// Directories `db_figure` may READ PICTURES FROM (repeatable or
+        /// comma-separated).
+        ///
+        /// `db_figure` reads a stored figure's source file off the daemon's
+        /// filesystem, so only files that canonicalize to somewhere inside one
+        /// of these are served. Defaults to the `--mcp-ingest-root` list. With
+        /// neither given, the endpoint serves no picture. A database ingested
+        /// from a folder outside these still lists its figures, but
+        /// `db_figure` refuses them with `outside_attach_root`.
+        #[arg(
+            long = "mcp-attach-root",
+            env = "HADES_MCP_ATTACH_ROOTS",
+            value_delimiter = ','
+        )]
+        mcp_attach_roots: Vec<std::path::PathBuf>,
         /// Permit guided-reading proposals while denying direct MCP graph/ingest writes.
         #[arg(long, requires = "mcp_bind")]
         mcp_guided_reading: bool,
@@ -760,6 +776,7 @@ fn run() -> anyhow::Result<()> {
             mcp_dbs,
             mcp_db_prefixes,
             mcp_ingest_roots,
+            mcp_attach_roots,
             mcp_guided_reading,
             mcp_allowed_origins,
         } => {
@@ -772,6 +789,7 @@ fn run() -> anyhow::Result<()> {
                     extra_dbs: mcp_dbs,
                     provision_db_prefixes: mcp_db_prefixes,
                     provision_ingest_roots: mcp_ingest_roots,
+                    attach_roots: mcp_attach_roots,
                     allowed_origins: mcp_allowed_origins,
                 }),
                 (Some(_), None) => anyhow::bail!(
@@ -794,6 +812,7 @@ fn run() -> anyhow::Result<()> {
             hybrid,
             structural,
             rerank,
+            figure_limit,
             ..
         }) => {
             if rerank {
@@ -812,6 +831,7 @@ fn run() -> anyhow::Result<()> {
                 collection.as_deref(),
                 hybrid,
                 structural,
+                figure_limit,
                 &format,
             ))
         }

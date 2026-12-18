@@ -310,7 +310,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
 }
 
 #[tokio::test]

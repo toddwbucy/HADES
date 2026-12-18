@@ -24,6 +24,7 @@ use crate::db::ArangoPool;
 use crate::dispatch::{
     self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
 };
+use crate::figures::AttachScope;
 
 // ---------------------------------------------------------------------------
 // Session policy
@@ -61,6 +62,13 @@ pub struct ConnectionPolicy {
     /// What a provisioned connection may name. Ignored when
     /// `allow_provisioning` is false.
     pub provisioning: ProvisioningLimits,
+    /// Folders `db.figure` may read a picture's source file from (s15/g6).
+    ///
+    /// Separate from `provisioning.ingest_roots` because reading a picture
+    /// back is not provisioning: an agent-only endpoint may serve pictures
+    /// without being able to ingest. The MCP endpoint defaults it to the
+    /// ingest roots. See [`Self::attach_scope`] for what empty means.
+    pub attach_roots: Vec<PathBuf>,
 }
 
 /// Bounds on what a provisioned connection may create and read.
@@ -97,6 +105,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Admin,
             allow_provisioning: true,
             provisioning: ProvisioningLimits::default(),
+            attach_roots: Vec::new(),
         }
     }
 
@@ -108,6 +117,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Agent,
             allow_provisioning: false,
             provisioning: ProvisioningLimits::default(),
+            attach_roots: Vec::new(),
         }
     }
 
@@ -122,6 +132,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Agent,
             allow_provisioning: true,
             provisioning: limits,
+            attach_roots: Vec::new(),
         }
     }
 
@@ -166,6 +177,35 @@ impl ConnectionPolicy {
                 .map(|root| candidate.starts_with(root))
                 .unwrap_or(false)
         })
+    }
+}
+
+impl ConnectionPolicy {
+    /// The folders `db.figure` may read from on this connection.
+    ///
+    /// A local admin transport with no attach roots named is unrestricted,
+    /// like its empty provisioning limits: the operator on that socket could
+    /// read the file with the CLI. Every other policy gets exactly its roots,
+    /// and an empty list permits nothing, so a network endpoint started with
+    /// neither `--mcp-attach-root` nor `--mcp-ingest-root` serves no picture.
+    pub fn attach_scope(&self) -> AttachScope {
+        if self.max_tier == SessionKind::Admin && self.attach_roots.is_empty() {
+            AttachScope::Unrestricted
+        } else {
+            AttachScope::Roots(self.attach_roots.clone())
+        }
+    }
+}
+
+/// Put the authority the transport grants onto a parsed command.
+///
+/// Today that is `db.figure`'s attach scope. Its params skip the field on the
+/// wire, so a request cannot name one, and this overwrites whatever the
+/// command held, so a command built in-process cannot carry one past here
+/// either.
+pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
+    if let DaemonCommand::DbFigure(params) = cmd {
+        params.scope = policy.attach_scope();
     }
 }
 
@@ -300,7 +340,8 @@ pub async fn handle_request(
     };
 
     let request_id = parsed.request_id;
-    let cmd = parsed.command;
+    let mut cmd = parsed.command;
+    apply_transport_authority(&mut cmd, &policy);
 
     if policy.guided_reading
         && cmd.access_tier() == AccessTier::Provisioning
@@ -421,7 +462,13 @@ pub async fn handle_request(
     // Preserve command payload for NotImplemented subprocess fallback.
     let cmd_value = serde_json::to_value(&cmd).ok();
 
-    match timeout(request_timeout, dispatch::dispatch(pool, config, cmd)).await {
+    // The deadline is published to the handlers as well as enforced here, so
+    // a handler with optional work (db.query's figures) can stop that work in
+    // time and still answer, rather than lose everything to the timeout.
+    let deadline = tokio::time::Instant::now() + request_timeout;
+    let dispatched =
+        dispatch::REQUEST_DEADLINE.scope(deadline, dispatch::dispatch(pool, config, cmd));
+    match timeout(request_timeout, dispatched).await {
         Ok(Ok(data)) => DaemonResponse::ok(data).with_request_id(request_id),
         Ok(Err(DispatchError::NotImplemented(name))) => {
             let mut resp = DaemonResponse::err(
@@ -463,6 +510,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::SearchOverloaded => "SEARCH_OVERLOADED",
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
+        HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
     }
 }
 
@@ -1797,5 +1845,195 @@ mod compliance_outcome_tests {
         );
         assert_eq!(error_code_from_stderr("error_code: SOMETHING_ELSE\n"), None);
         assert_eq!(error_code_from_stderr("no code here"), None);
+    }
+}
+
+#[cfg(test)]
+mod db_figure_tests {
+    //! `db.figure` reads a file off the server, so which folders it may read
+    //! is authority, and authority comes from the transport (s15/g6 design 8).
+    use super::*;
+    use crate::cursor_mock;
+    use crate::figures::AttachScope;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    fn figure_request() -> Value {
+        json!({"command":"db.figure","params":{"figure_key":"lake_fig_0"}})
+    }
+
+    #[test]
+    fn db_figure_is_agent_tier() {
+        let parsed = parse_request(&serde_json::to_vec(&figure_request()).unwrap()).unwrap();
+        assert!(matches!(parsed.command, DaemonCommand::DbFigure(_)));
+        assert_eq!(parsed.command.access_tier(), AccessTier::Agent);
+    }
+
+    #[test]
+    fn attach_scope_follows_the_transport() {
+        // A local operator with no roots named is not narrowed: the CLI on the
+        // same host could read the file anyway.
+        assert_eq!(
+            ConnectionPolicy::local_admin().attach_scope(),
+            AttachScope::Unrestricted
+        );
+        // A network endpoint with no roots reads nothing.
+        assert_eq!(
+            ConnectionPolicy::agent_only().attach_scope(),
+            AttachScope::Roots(Vec::new())
+        );
+        let mut named = ConnectionPolicy::agent_only();
+        named.attach_roots = vec![PathBuf::from("/srv/hades-ingest")];
+        assert_eq!(
+            named.attach_scope(),
+            AttachScope::Roots(vec![PathBuf::from("/srv/hades-ingest")])
+        );
+        let mut local = ConnectionPolicy::local_admin();
+        local.attach_roots = vec![PathBuf::from("/srv/a")];
+        assert_eq!(
+            local.attach_scope(),
+            AttachScope::Roots(vec![PathBuf::from("/srv/a")])
+        );
+    }
+
+    /// The row the handler's one query returns for `lake_fig_0`.
+    fn row(source_path: &Path, sha: &str, kind: &str) -> cursor_mock::Reply {
+        cursor_mock::Reply::page(json!({"result":[{
+            "figure_key": "lake_fig_0",
+            "parent_key": "lake",
+            "kind": kind,
+            "image_sha256": sha,
+            "source_path": source_path.display().to_string(),
+            "source_rel": "corpus/lake.png",
+        }],"hasMore":false}))
+    }
+
+    async fn call(
+        policy: ConnectionPolicy,
+        reply: cursor_mock::Reply,
+        request: Value,
+    ) -> DaemonResponse {
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let mock = cursor_mock::Mock::new(vec![reply]).await;
+        handle_request(
+            &mock.pool,
+            &config,
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    fn lake(dir: &Path) -> (PathBuf, String) {
+        let img = image::RgbImage::from_pixel(30, 20, image::Rgb([20, 90, 200]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        let path = dir.join("lake.png");
+        std::fs::write(&path, &bytes).unwrap();
+        (path, crate::db::keys::hex_digest(&Sha256::digest(&bytes)))
+    }
+
+    #[tokio::test]
+    async fn db_figure_scope_comes_from_the_policy_not_the_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, sha) = lake(tmp.path());
+
+        // A request cannot name its own scope: the field is not on the wire.
+        let mut smuggled = figure_request();
+        smuggled["params"]["scope"] = json!({"Unrestricted": null});
+        let refused = parse_request(&serde_json::to_vec(&smuggled).unwrap()).unwrap_err();
+        assert_eq!(refused.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        smuggled["params"]["scope"] = json!("Unrestricted");
+        assert!(parse_request(&serde_json::to_vec(&smuggled).unwrap()).is_err());
+
+        // A network endpoint with no attach root refuses a file it could read.
+        let resp = call(
+            ConnectionPolicy::agent_only(),
+            row(&path, &sha, "file"),
+            figure_request(),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error_code.as_deref(), Some("FIGURE_REFUSED"));
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("outside_attach_root: "), "{message}");
+        assert!(message.contains("lake_fig_0"), "{message}");
+        assert!(message.contains("corpus/lake.png"), "{message}");
+        let absolute = path.display().to_string();
+        assert!(
+            !message.contains(&absolute),
+            "a refusal must not show the absolute path: {message}"
+        );
+
+        // The same endpoint with the folder named as an attach root serves it.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.attach_roots = vec![tmp.path().to_path_buf()];
+        let resp = call(policy, row(&path, &sha, "file"), figure_request()).await;
+        assert!(resp.success, "{resp:?}");
+        let data = resp.data.unwrap();
+        assert_eq!(data["figure_key"], "lake_fig_0");
+        assert_eq!(data["parent_key"], "lake");
+        assert_eq!(data["kind"], "file");
+        assert_eq!(data["source_rel"], "corpus/lake.png");
+        assert_eq!(data["mime_type"], "image/jpeg");
+        assert_eq!(data["width"], 30);
+        assert_eq!(data["height"], 20);
+        assert!(data["data_base64"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(data.get("source_path").is_none(), "{data}");
+        assert!(!data.to_string().contains(&absolute), "{data}");
+    }
+
+    #[test]
+    fn the_transport_scope_overwrites_whatever_the_command_held() {
+        let mut cmd = DaemonCommand::DbFigure(dispatch::DbFigureParams {
+            figure_key: "k".into(),
+            scope: AttachScope::Unrestricted,
+        });
+        apply_transport_authority(&mut cmd, &ConnectionPolicy::agent_only());
+        let DaemonCommand::DbFigure(params) = cmd else {
+            unreachable!()
+        };
+        assert_eq!(params.scope, AttachScope::Roots(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn every_refusal_reason_comes_back_under_one_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, sha) = lake(tmp.path());
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.attach_roots = vec![tmp.path().to_path_buf()];
+        let cases = [
+            (row(&path, &"0".repeat(64), "file"), "changed: "),
+            (row(&tmp.path().join("gone.png"), &sha, "file"), "missing: "),
+            (row(&path, &sha, "figure"), "unavailable: "),
+        ];
+        for (reply, prefix) in cases {
+            let resp = call(policy.clone(), reply, figure_request()).await;
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("FIGURE_REFUSED"),
+                "{resp:?}"
+            );
+            let message = resp.error.unwrap();
+            assert!(message.starts_with(prefix), "{message}");
+            assert!(
+                !message.contains(&tmp.path().display().to_string()),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_figure_is_not_found() {
+        let resp = call(
+            ConnectionPolicy::agent_only(),
+            cursor_mock::Reply::page(json!({"result":[],"hasMore":false})),
+            figure_request(),
+        )
+        .await;
+        assert_eq!(resp.error_code.as_deref(), Some("NOT_FOUND"), "{resp:?}");
     }
 }

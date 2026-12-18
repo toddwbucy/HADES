@@ -1,0 +1,1031 @@
+//! Figures: a picture stored as its own row with its own image vector (s15/g6).
+//!
+//! The database keeps a description of the picture and a pointer to its
+//! source, never the pixels (owner decision, g6 design). What lives here is the
+//! pure half: decoding and scaling an image file for the embedder, and shaping
+//! the `figures` / `figure_embeddings` rows. The pipeline does the I/O.
+//!
+//! [`fetch_file_figure`] is the read side of `db_figure`: it reads one stored
+//! picture back from its source file, inside the folders the transport allows.
+
+use std::io::{Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Component, Path, PathBuf};
+
+use hades_proto::extraction::ImageRef;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::db::collections::CollectionProfile;
+use crate::db::keys;
+
+/// Longest side, in pixels, of the image sent to the embedder.
+///
+/// Vision tokens grow with pixel count, and the embedder shares a 16 GB card
+/// with 32k-token text (g6 constraints). The service scales again on its side;
+/// scaling here as well keeps the request body small.
+pub const EMBED_MAX_SIDE: u32 = 1024;
+
+/// Why a picture could not be turned into a figure.
+#[derive(Debug, thiserror::Error)]
+pub enum FigureError {
+    /// The bytes are not an image any enabled decoder can read. The pipeline
+    /// wraps this with the file's path, so the failure names the file.
+    #[error("not a decodable image: {0}")]
+    Undecodable(String),
+}
+
+/// An image file ready to embed, with the facts a `figures` row records about
+/// its source.
+#[derive(Debug, Clone)]
+pub struct PreparedImage {
+    /// PNG of the source, scaled to at most [`EMBED_MAX_SIDE`] on its long side.
+    pub embed_png: Vec<u8>,
+    /// MIME type of the source format (not of `embed_png`).
+    pub mime_type: &'static str,
+    /// Width in pixels of the source once turned upright by its EXIF
+    /// orientation, so it describes the picture as embedded and as
+    /// `db_figure` shows it, not as the sensor stored it.
+    pub width: u32,
+    /// Height in pixels, upright as [`Self::width`] is.
+    pub height: u32,
+    /// Lowercase hex SHA-256 of the source bytes. Taken over the file, not the
+    /// scaled PNG, so `db_figure` can re-hash the file and tell whether it
+    /// changed since ingest (s15 controller ruling).
+    pub sha256: String,
+}
+
+/// Decode `bytes` upright, scale to a long side of at most
+/// [`EMBED_MAX_SIDE`], and re-encode as PNG.
+///
+/// The decode is [`decode_upright`], the one `db_figure` uses, so a phone
+/// portrait photo is embedded the way it is shown rather than on its side,
+/// under the same allocation limits.
+pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
+    let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
+    let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
+    let (width, height) = (decoded.width(), decoded.height());
+
+    let scaled = if width.max(height) > EMBED_MAX_SIDE {
+        // `resize` keeps the aspect ratio inside the bound. Lanczos3 because a
+        // downscale by 3x or more aliases badly with the cheaper filters.
+        decoded.resize(EMBED_MAX_SIDE, EMBED_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    // PNG cannot carry every decoded colour type (a float TIFF decodes to
+    // Rgb32F), so normalise to 8-bit first. Depth beyond 8 bits adds nothing
+    // to an embedding.
+    let scaled = if scaled.color().has_alpha() {
+        DynamicImage::ImageRgba8(scaled.into_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(scaled.into_rgb8())
+    };
+    let mut embed_png = Cursor::new(Vec::new());
+    scaled
+        .write_to(&mut embed_png, ImageFormat::Png)
+        .map_err(|e| undecodable(&e))?;
+
+    Ok(PreparedImage {
+        embed_png: embed_png.into_inner(),
+        mime_type: format.to_mime_type(),
+        width,
+        height,
+        sha256: keys::hex_digest(&Sha256::digest(bytes)),
+    })
+}
+
+/// The `figures` row and the `figure_embeddings` row for a whole image file.
+///
+/// Exactly the design's section-4 fields: a `file` figure has no `page_no`,
+/// `bbox` or `chunk_key`, because the file is the figure. The text fields come
+/// from the extractor's picture when it reported one, and are left out when
+/// empty so a reader sees "absent" rather than an empty string that looks like
+/// an answer.
+pub fn file_figure_rows(
+    profile: &CollectionProfile,
+    doc_key: &str,
+    image: &PreparedImage,
+    picture: Option<&ImageRef>,
+    vector: &[f32],
+    model: &str,
+    dimension: u32,
+) -> (Value, Value) {
+    let figure_key = keys::figure_key(doc_key, 0);
+    let mut figure = json!({
+        "_key": figure_key,
+        "kind": "file",
+        "index": 0,
+        "image_sha256": image.sha256,
+        "width": image.width,
+        "height": image.height,
+        "mime_type": image.mime_type,
+    });
+    if let Some(picture) = picture {
+        for (field, text) in [
+            ("caption", &picture.caption),
+            ("ocr_text", &picture.ocr_text),
+        ] {
+            if !text.is_empty() {
+                figure[field] = json!(text);
+            }
+        }
+        if !picture.class_name.is_empty() {
+            figure["class_name"] = json!(picture.class_name);
+            figure["class_confidence"] = json!(picture.class_confidence);
+        }
+    }
+    // The profile's foreign key, the same field chunk rows carry and the
+    // overwrite delete filters on, so a re-ingest finds these rows (#165).
+    figure[profile.foreign_key] = json!(doc_key);
+
+    let mut embedding = json!({
+        "_key": keys::figure_embedding_key(&figure_key),
+        "figure_key": figure_key,
+        "embedding": vector,
+        "model": model,
+        "dimension": dimension,
+    });
+    embedding[profile.foreign_key] = json!(doc_key);
+    (figure, embedding)
+}
+
+// ---------------------------------------------------------------------------
+// db_figure: one picture, read fresh from its source file (design section 8)
+// ---------------------------------------------------------------------------
+
+/// Longest side, in pixels, of the picture `db_figure` returns.
+///
+/// The same bound as [`EMBED_MAX_SIDE`], and both sides decode through
+/// `decode_upright`, so the agent sees the picture at the size and the way up
+/// it was embedded. Only the encoding differs (JPEG, with any transparency
+/// drawn over white). 1,024 px keeps a typical photo far under the response
+/// cap.
+pub const RETURN_MAX_SIDE: u32 = 1024;
+
+/// JPEG quality of the returned picture.
+///
+/// 85 is the usual point past which a photo's file size climbs fast for
+/// little visible gain. An agent reads the picture, it does not print it.
+pub const RETURN_JPEG_QUALITY: u8 = 85;
+
+/// Largest base64 picture `db_figure` returns in production.
+///
+/// The MCP endpoint refuses any tool result over 2 MiB (`MAX_RESPONSE` in
+/// `hades-cli/src/commands/mcp_server.rs`). The result holds the base64 image
+/// block plus a text block with the envelope (figure key, `source_rel`,
+/// dimensions, a timestamp), and JSON framing around both. 64 KiB of headroom
+/// covers that text block many times over even with a long `source_rel`
+/// (paths are at most 4 KiB on Linux), so the picture may use the rest. The
+/// MCP server asserts this relation at compile time.
+pub const FIGURE_BASE64_BUDGET: usize = 2 * 1024 * 1024 - 64 * 1024;
+
+/// Largest source file `db_figure` will read.
+///
+/// The read happens before the hash check, so without a bound one stored path
+/// to a huge file would pull it whole into the daemon's memory. Ingest
+/// accepted the file, and the embedder refuses images over 50 MP, so a real
+/// figure is far below this (an uncompressed 50 MP RGB TIFF is 150 MB).
+pub const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Which folders `db_figure` may read a source file from.
+///
+/// Set by the transport (`service::handle_request`, from the connection
+/// policy), never by request bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachScope {
+    /// Any path. Only a local admin connection with no attach roots named
+    /// gets this: the same operator could read the file with the CLI.
+    Unrestricted,
+    /// Only paths that canonicalize to somewhere inside one of these.
+    Roots(Vec<PathBuf>),
+}
+
+impl Default for AttachScope {
+    /// No roots, so a scope nobody set permits nothing.
+    fn default() -> Self {
+        Self::Roots(Vec::new())
+    }
+}
+
+/// A picture ready to return: JPEG bytes and their dimensions.
+#[derive(Debug, Clone)]
+pub struct FetchedFigure {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Why `db_figure` returns no picture. Never a wrong picture instead.
+///
+/// No variant carries the source path, because the reason goes to network
+/// agents, which see `source_rel` only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FigureRefusal {
+    /// The source path does not resolve under an attach root.
+    #[error("the source does not resolve under an attach root")]
+    OutsideAttachRoot,
+    /// The file's bytes no longer hash to the stored `image_sha256`.
+    #[error("the file changed since it was ingested")]
+    Changed,
+    /// The picture cannot be produced; the detail says why.
+    #[error("{0}")]
+    Unavailable(String),
+    /// The file is gone.
+    #[error("the source file is gone")]
+    Missing,
+    /// The scaled picture would still pass the response cap, or the source
+    /// is past [`MAX_SOURCE_BYTES`].
+    #[error("the picture is too large to return")]
+    TooLarge,
+}
+
+impl FigureRefusal {
+    /// The reason as the stable string agents match on (design section 8).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OutsideAttachRoot => "outside_attach_root",
+            Self::Changed => "changed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Missing => "missing",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// Read a `file` figure from `source_path`, check it is the file that was
+/// ingested, and return it as a JPEG at most [`RETURN_MAX_SIDE`] on its long
+/// side, whose base64 fits `max_base64_bytes`.
+///
+/// The checks run in an order that never reads outside the roots: resolve the
+/// path, check it against the scope, check it exists, then read and hash the
+/// raw bytes (not the decoded image, which is what ingest hashed), then
+/// decode, scale and encode. All of it is blocking file and CPU work, so it
+/// runs on the blocking pool.
+pub async fn fetch_file_figure(
+    source_path: &Path,
+    expected_sha256: &str,
+    scope: &AttachScope,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    // A decode may allocate up to the `image` crate's default 512 MiB limit,
+    // and the MCP endpoint admits 64 calls at once, so unbounded fetches of
+    // one large picture could hold tens of GiB. Two at a time keeps the worst
+    // case near 1 GiB. Later callers wait, inside the request timeout.
+    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = FETCHES
+        .acquire()
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))?;
+    let source_path = source_path.to_path_buf();
+    let expected = expected_sha256.to_string();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || {
+        // The permit lives as long as the decode, not as long as this future.
+        // A request timeout drops the future, but the blocking work runs on to
+        // the end, and its memory must still count against the two slots.
+        let _permit = permit;
+        fetch_file_figure_blocking(&source_path, &expected, &scope, max_base64_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })
+}
+
+fn fetch_file_figure_blocking(
+    source_path: &Path,
+    expected_sha256: &str,
+    scope: &AttachScope,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    // A relative path would resolve against the daemon's working directory,
+    // which is a guess, not the file that was ingested.
+    if !source_path.is_absolute() {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    let (resolved, exists) = resolve(source_path)?;
+    if !within_scope(&resolved, scope) {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    if !exists {
+        return Err(FigureRefusal::Missing);
+    }
+
+    // Only a regular file can be the picture that was ingested. Opening a
+    // FIFO for reading blocks until a writer appears, which would hold a
+    // blocking thread and a fetch slot with no end, so anything else is
+    // refused before the open. The refusal is `missing`, not `unavailable`:
+    // ingest read a regular file at this path, and whatever is there now
+    // (a FIFO, a directory, a device) is not it and can never hash to it,
+    // so the ingested file is gone, and re-ingesting is the remedy, as for
+    // a deleted file. The same reason is given after the open below.
+    match std::fs::metadata(&resolved) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(FigureRefusal::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FigureRefusal::Missing),
+        Err(e) => {
+            return Err(FigureRefusal::Unavailable(format!(
+                "cannot stat the source: {}",
+                e.kind()
+            )));
+        }
+    }
+
+    // Open what was checked, not the stored path: `resolved` has no symlink
+    // left in it. Someone able to write inside an attach root could still
+    // swap a component between the check and the open, but the attach roots
+    // are operator folders that no agent writes to. `open_checked` narrows
+    // that window for the final component (`O_NOFOLLOW`) and for a FIFO
+    // swapped in after the stat (`O_NONBLOCK`).
+    let file = open_checked(&resolved)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot stat the source: {}", e.kind())))?;
+    if !meta.is_file() {
+        return Err(FigureRefusal::Missing);
+    }
+    if meta.len() > MAX_SOURCE_BYTES {
+        return Err(FigureRefusal::TooLarge);
+    }
+    // `take` bounds the read even if the file grows after the stat.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot read the source: {}", e.kind())))?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(FigureRefusal::TooLarge);
+    }
+    // The hash is over the file's raw bytes, as `prepare_image` took it at
+    // ingest, so any change to the file shows, even one that decodes the same.
+    if !keys::hex_digest(&Sha256::digest(&bytes)).eq_ignore_ascii_case(expected_sha256) {
+        return Err(FigureRefusal::Changed);
+    }
+
+    let (image, _) = decode_upright(&bytes)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the picture: {e}")))?;
+    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
+        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
+        // scaled the way the embedded one was.
+        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    let rgb = flatten_on_white(scaled);
+    let (width, height) = rgb.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
+    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
+        return Err(FigureRefusal::TooLarge);
+    }
+    Ok(FetchedFigure {
+        jpeg,
+        width,
+        height,
+    })
+}
+
+/// Open the checked, symlink-free path for reading.
+///
+/// `O_NOFOLLOW`: `resolve` canonicalized the path, so a symlink found at its
+/// last component now was swapped in after the check. The open fails with
+/// `ELOOP` rather than read wherever the link points. That is refused as
+/// `missing`, the reason a FIFO or directory at the path gets: the regular
+/// file ingest read is no longer there, and re-ingesting is the remedy.
+/// `O_NONBLOCK`: a FIFO swapped in after the stat opens at once instead of
+/// waiting for a writer, and the `is_file` check on the handle refuses it. On
+/// a regular file neither flag changes anything.
+fn open_checked(resolved: &Path) -> Result<std::fs::File, FigureRefusal> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(resolved)
+    {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FigureRefusal::Missing),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(FigureRefusal::Missing),
+        Err(e) => Err(FigureRefusal::Unavailable(format!(
+            "cannot open the source: {}",
+            e.kind()
+        ))),
+    }
+}
+
+/// Canonicalize `path`, or, when it does not exist, its nearest existing
+/// ancestor with the missing tail appended. Returns whether the path exists.
+///
+/// A missing file still has to be placed inside or outside the roots, so that
+/// a refusal says `missing` only for a file the scope covers and never reports
+/// on what exists beyond the roots. A tail that is not plain names (a `..`
+/// after the missing part) cannot be placed, so it is refused as outside.
+fn resolve(path: &Path) -> Result<(PathBuf, bool), FigureRefusal> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => return Ok((resolved, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Permission denied or a symlink loop: the path cannot be resolved, so
+        // it cannot be shown to be inside a root.
+        Err(_) => return Err(FigureRefusal::OutsideAttachRoot),
+    }
+    let mut tail = Vec::new();
+    let mut ancestor = path;
+    loop {
+        let Some(parent) = ancestor.parent() else {
+            return Err(FigureRefusal::OutsideAttachRoot);
+        };
+        match ancestor.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => return Err(FigureRefusal::OutsideAttachRoot),
+        }
+        if !matches!(
+            ancestor.components().next_back(),
+            Some(Component::Normal(_))
+        ) {
+            return Err(FigureRefusal::OutsideAttachRoot);
+        }
+        match std::fs::canonicalize(parent) {
+            Ok(mut resolved) => {
+                for name in tail.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok((resolved, false));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ancestor = parent,
+            Err(_) => return Err(FigureRefusal::OutsideAttachRoot),
+        }
+    }
+}
+
+/// Whether a resolved path lies inside the scope. Roots are canonicalized
+/// too, so a root named through a symlink still matches; a root that does not
+/// exist matches nothing.
+fn within_scope(resolved: &Path, scope: &AttachScope) -> bool {
+    match scope {
+        AttachScope::Unrestricted => true,
+        AttachScope::Roots(roots) => roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|root| resolved.starts_with(root))
+                .unwrap_or(false)
+        }),
+    }
+}
+
+/// Decode an image and turn it the way its EXIF orientation says, so a phone
+/// portrait photo comes out upright rather than on its side. Returns the
+/// picture and its source format.
+///
+/// Ingest (`prepare_image`) and `db_figure` both decode through here, so the
+/// picture embedded and the picture shown are the same way up. The error is
+/// the decoder's message, which each caller wraps in its own error type.
+fn decode_upright(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "unrecognised image format".to_string())?;
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    Ok((decode_within_limits(decoder)?, format))
+}
+
+/// Decode, the way `ImageReader::decode` does, and turn the picture upright.
+fn decode_within_limits(mut decoder: impl ImageDecoder) -> Result<DynamicImage, String> {
+    // `ImageReader::decode` (image 0.25) reserves the decoded size against
+    // the default limits before allocating, then hands the decoder what is
+    // left. Going through the decoder directly must do both: without the
+    // reserve a hostile header could ask for any allocation, and without
+    // `set_limits` the decoder keeps the full budget for its own working
+    // buffers (TIFF's strip buffers, for one) on top of the picture.
+    let mut limits = Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| e.to_string())?;
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    // An unreadable orientation is not worth refusing the picture over.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// JPEG has no alpha channel. Dropping alpha would show transparent pixels as
+/// whatever colour they happen to store (often black), so composite them over
+/// white, the background a picture with transparency is usually drawn on.
+fn flatten_on_white(image: DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8();
+    }
+    let rgba = image.into_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let over = |c: u8| ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a))) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::collections::CollectionProfile;
+    use hades_proto::extraction::ImageRef;
+    use sha2::{Digest, Sha256};
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([200, 40, 10]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn dims(bytes: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).unwrap();
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn prepare_image_scales_the_long_side_to_1024() {
+        let source = png(3000, 1000);
+        let prepared = prepare_image(&source).unwrap();
+        assert_eq!(dims(&prepared.embed_png), (1024, 341));
+        assert_eq!((prepared.width, prepared.height), (3000, 1000));
+        assert_eq!(prepared.mime_type, "image/png");
+        let expected: String = Sha256::digest(&source)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(prepared.sha256, expected, "hash is over the source bytes");
+    }
+
+    #[test]
+    fn prepare_image_leaves_a_small_image_its_size() {
+        let prepared = prepare_image(&png(300, 200)).unwrap();
+        assert_eq!(dims(&prepared.embed_png), (300, 200));
+        assert_eq!((prepared.width, prepared.height), (300, 200));
+    }
+
+    #[test]
+    fn prepare_image_reports_the_source_format() {
+        let img = image::RgbImage::from_pixel(40, 30, image::Rgb([1, 2, 3]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let prepared = prepare_image(jpeg.get_ref()).unwrap();
+        assert_eq!(prepared.mime_type, "image/jpeg");
+        // What is embedded is always PNG, whatever the source was.
+        assert_eq!(dims(&prepared.embed_png), (40, 30));
+    }
+
+    #[test]
+    fn prepare_image_refuses_bytes_that_are_not_an_image() {
+        let err = prepare_image(b"not a png").unwrap_err();
+        assert!(matches!(err, FigureError::Undecodable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn file_figure_rows_carry_the_spec_fields() {
+        let profile = CollectionProfile::get("default").unwrap();
+        let prepared = prepare_image(&png(10, 20)).unwrap();
+        let (figure, embedding) = file_figure_rows(
+            profile,
+            "doc",
+            &prepared,
+            None,
+            &[0.5, 0.25],
+            "served-model",
+            2,
+        );
+        assert_eq!(figure["_key"], "doc_fig_0");
+        assert_eq!(figure["parent_key"], "doc");
+        assert_eq!(figure["kind"], "file");
+        assert_eq!(figure["index"], 0);
+        assert_eq!(figure["image_sha256"], prepared.sha256.as_str());
+        assert_eq!(figure["width"], 10);
+        assert_eq!(figure["height"], 20);
+        assert_eq!(figure["mime_type"], "image/png");
+        for absent in [
+            "page_no",
+            "bbox",
+            "chunk_key",
+            "class_name",
+            "class_confidence",
+            "caption",
+            "ocr_text",
+        ] {
+            assert!(figure.get(absent).is_none(), "{absent} must be absent");
+        }
+        assert_eq!(embedding["_key"], "doc_fig_0_emb");
+        assert_eq!(embedding["figure_key"], "doc_fig_0");
+        assert_eq!(embedding["parent_key"], "doc");
+        assert_eq!(embedding["embedding"], serde_json::json!([0.5, 0.25]));
+        assert_eq!(embedding["model"], "served-model");
+        assert_eq!(embedding["dimension"], 2);
+        let mut fields: Vec<&str> = embedding
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "_key",
+                "dimension",
+                "embedding",
+                "figure_key",
+                "model",
+                "parent_key"
+            ]
+        );
+    }
+
+    #[test]
+    fn file_figure_rows_take_text_fields_from_the_picture() {
+        let profile = CollectionProfile::get("default").unwrap();
+        let prepared = prepare_image(&png(10, 10)).unwrap();
+        let picture = ImageRef {
+            caption: "Figure 1".into(),
+            class_name: "bar_chart".into(),
+            class_confidence: 0.75,
+            ocr_text: "Quarterly revenue".into(),
+            page_no: 1,
+            bbox: Some(hades_proto::extraction::BoundingBox::default()),
+            ..Default::default()
+        };
+        let (figure, _) =
+            file_figure_rows(profile, "doc", &prepared, Some(&picture), &[1.0], "m", 1);
+        assert_eq!(figure["caption"], "Figure 1");
+        assert_eq!(figure["class_name"], "bar_chart");
+        assert_eq!(figure["class_confidence"], 0.75);
+        assert_eq!(figure["ocr_text"], "Quarterly revenue");
+        // A whole file is the figure: its place on a page means nothing.
+        assert!(figure.get("page_no").is_none());
+        assert!(figure.get("bbox").is_none());
+    }
+
+    // ── fetch_file_figure (db_figure, s15/g6 design 8) ──────────────────
+
+    /// Budget large enough that only the noise test can hit it.
+    const ROOMY: usize = FIGURE_BASE64_BUDGET;
+
+    fn hex_sha(bytes: &[u8]) -> String {
+        keys::hex_digest(&Sha256::digest(bytes))
+    }
+
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap();
+        (img.width(), img.height())
+    }
+
+    /// A root holding one file, plus a sibling directory outside the root.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        root: std::path::PathBuf,
+        outside: std::path::PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        Tree {
+            _tmp: tmp,
+            root,
+            outside,
+        }
+    }
+
+    fn roots(t: &Tree) -> AttachScope {
+        AttachScope::Roots(vec![t.root.clone()])
+    }
+
+    #[tokio::test]
+    async fn a_file_figure_is_returned_as_a_scaled_jpeg() {
+        let t = tree();
+        let source = png(2000, 2000);
+        let path = t.root.join("big.png");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (1024, 1024));
+        assert_eq!(jpeg_dims(&fetched.jpeg), (1024, 1024));
+        assert_eq!(&fetched.jpeg[..2], &[0xFF, 0xD8], "JPEG magic");
+    }
+
+    #[tokio::test]
+    async fn a_small_figure_keeps_its_size() {
+        let t = tree();
+        let source = png(300, 120);
+        let path = t.root.join("small.png");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (300, 120));
+        assert_eq!(jpeg_dims(&fetched.jpeg), (300, 120));
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let path = t.root.join("a.png");
+        std::fs::write(&path, &source).unwrap();
+        let stale = hex_sha(b"what was ingested");
+        let err = fetch_file_figure(&path, &stale, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Changed), "{err:?}");
+        assert_eq!(err.as_str(), "changed");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_refused() {
+        let t = tree();
+        let path = t.root.join("gone.png");
+        let err = fetch_file_figure(&path, &hex_sha(b"x"), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+        assert_eq!(err.as_str(), "missing");
+        // A missing file in a missing folder under the root is still missing.
+        let deeper = t.root.join("sub/dir/gone.png");
+        let err = fetch_file_figure(&deeper, &hex_sha(b"x"), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_path_outside_the_roots_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let path = t.outside.join("secret.png");
+        std::fs::write(&path, &source).unwrap();
+        let sha = hex_sha(&source);
+        for candidate in [path.clone(), t.root.join("../outside/secret.png")] {
+            let err = fetch_file_figure(&candidate, &sha, &roots(&t), ROOMY)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+            assert_eq!(err.as_str(), "outside_attach_root");
+        }
+        // A missing file outside the roots says outside, not missing, so the
+        // refusal never reports on what exists beyond the roots.
+        let err = fetch_file_figure(&t.outside.join("nope.png"), &sha, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // No roots at all permits nothing.
+        let err = fetch_file_figure(&path, &sha, &AttachScope::default(), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // A relative path cannot be shown to be inside a root.
+        let err = fetch_file_figure(Path::new("secret.png"), &sha, &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // Unrestricted (a local admin with no roots named) reads it.
+        assert!(
+            fetch_file_figure(&path, &sha, &AttachScope::Unrestricted, ROOMY)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_symlink_out_of_a_root_is_refused() {
+        let t = tree();
+        let source = png(20, 20);
+        let target = t.outside.join("secret.png");
+        std::fs::write(&target, &source).unwrap();
+        let link = t.root.join("innocent.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = fetch_file_figure(&link, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+        // A linked folder walks out the same way.
+        let dir_link = t.root.join("linked");
+        std::os::unix::fs::symlink(&t.outside, &dir_link).unwrap();
+        let err = fetch_file_figure(
+            &dir_link.join("secret.png"),
+            &hex_sha(&source),
+            &roots(&t),
+            ROOMY,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FigureRefusal::OutsideAttachRoot), "{err:?}");
+    }
+
+    /// The final component is opened without following a link, so a symlink
+    /// swapped in after `resolve` checked the path fails at the open instead
+    /// of reading wherever it points (s15 review).
+    #[test]
+    fn the_open_does_not_follow_a_symlink_at_the_checked_path() {
+        let t = tree();
+        let source = png(20, 20);
+        let target = t.root.join("real.png");
+        std::fs::write(&target, &source).unwrap();
+        // Stands for the race: `resolved` named a regular file when it was
+        // checked, and a link sits there by the time of the open. Even a link
+        // to a file inside the root is refused, since it is not what was checked.
+        let swapped = t.root.join("swapped.png");
+        std::os::unix::fs::symlink(&target, &swapped).unwrap();
+        let err = open_checked(&swapped).unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+        // The regular file itself still opens.
+        assert!(open_checked(&target).is_ok());
+    }
+
+    /// A decoder fed only the default allocation budget would let its own
+    /// working buffers spend again what the decoded picture already took
+    /// (s15 review). This one records the limits it is handed.
+    struct BudgetProbe(std::sync::Arc<std::sync::Mutex<Option<Limits>>>);
+    impl ImageDecoder for BudgetProbe {
+        fn dimensions(&self) -> (u32, u32) {
+            (4, 3)
+        }
+        fn color_type(&self) -> image::ColorType {
+            image::ColorType::Rgb8
+        }
+        fn set_limits(&mut self, limits: Limits) -> image::ImageResult<()> {
+            *self.0.lock().unwrap() = Some(limits);
+            Ok(())
+        }
+        fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+            buf.fill(7);
+            Ok(())
+        }
+        fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+            (*self).read_image(buf)
+        }
+    }
+
+    #[test]
+    fn the_decoder_gets_only_the_budget_the_picture_leaves() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let image = decode_within_limits(BudgetProbe(seen.clone())).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 3));
+        let limits = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("set_limits was not called");
+        let full = Limits::default().max_alloc.unwrap();
+        // 4 x 3 RGB8 pixels is 36 bytes, reserved before the decoder runs.
+        assert_eq!(limits.max_alloc, Some(full - 36));
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_for_the_response_is_refused() {
+        // Noise does not compress, so its JPEG is large; a small budget makes
+        // the refusal certain without relying on noise passing 2 MiB.
+        let t = tree();
+        let mut state: u32 = 0x9E37_79B9;
+        let noise = image::RgbImage::from_fn(1024, 1024, |_, _| {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            };
+            image::Rgb([next(), next(), next()])
+        });
+        let mut source = std::io::Cursor::new(Vec::new());
+        noise
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let source = source.into_inner();
+        let path = t.root.join("noise.png");
+        std::fs::write(&path, &source).unwrap();
+        let err = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FigureRefusal::TooLarge), "{err:?}");
+        assert_eq!(err.as_str(), "too_large");
+    }
+
+    /// A JPEG of `img` tagged "rotate 90 clockwise" (EXIF orientation 6), the
+    /// way a phone stores a portrait photo taken with the sensor sideways.
+    fn jpeg_rotated_90(img: &image::RgbImage) -> Vec<u8> {
+        let exif: Vec<u8> = [
+            b"MM\x00\x2a".as_slice(),
+            &8u32.to_be_bytes(),
+            &1u16.to_be_bytes(),
+            &0x0112u16.to_be_bytes(),
+            &3u16.to_be_bytes(),
+            &1u32.to_be_bytes(),
+            &6u16.to_be_bytes(),
+            &[0, 0],
+            &0u32.to_be_bytes(),
+        ]
+        .concat();
+        let mut source = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut source);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder
+                .write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+        }
+        source
+    }
+
+    #[test]
+    fn prepare_image_applies_exif_orientation() {
+        // Stored 200x100 with the left half red and the right half blue.
+        // Turned 90 degrees clockwise it is 100x200, red on top, blue below.
+        // Ingest must embed that upright picture, the one db_figure shows.
+        let img = image::RgbImage::from_fn(200, 100, |x, _| {
+            if x < 100 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        let prepared = prepare_image(&jpeg_rotated_90(&img)).unwrap();
+        assert_eq!((prepared.width, prepared.height), (100, 200));
+        let embedded = image::load_from_memory_with_format(&prepared.embed_png, ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(embedded.dimensions(), (100, 200));
+        let [r, _, b] = embedded.get_pixel(50, 40).0;
+        assert!(r > 150 && b < 100, "top is red: {r} {b}");
+        let [r, _, b] = embedded.get_pixel(50, 160).0;
+        assert!(b > 150 && r < 100, "bottom is blue: {r} {b}");
+    }
+
+    #[tokio::test]
+    async fn exif_orientation_is_applied_to_a_jpeg() {
+        // A 40x20 JPEG tagged "rotate 90 clockwise" (EXIF orientation 6) is
+        // shown upright as 20x40, the way a phone portrait photo should be.
+        let t = tree();
+        let img = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 200, 30]));
+        let source = jpeg_rotated_90(&img);
+        let path = t.root.join("portrait.jpg");
+        std::fs::write(&path, &source).unwrap();
+        let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
+            .await
+            .unwrap();
+        assert_eq!((fetched.width, fetched.height), (20, 40));
+    }
+
+    #[tokio::test]
+    async fn a_fifo_source_is_refused_without_blocking() {
+        // Opening a FIFO for reading blocks until a writer appears, so a
+        // stored source path that now names one must be refused, not wait.
+        let t = tree();
+        let fifo = t.root.join("photo.png");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (sha, scope) = (hex_sha(b"x"), roots(&t));
+        let fetch = fetch_file_figure(&fifo, &sha, &scope, ROOMY);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), fetch).await;
+        if outcome.is_err() {
+            // A reader stuck in open() would keep the runtime from shutting
+            // down. Opening read-write never blocks on Linux and counts as a
+            // writer, which releases it, so the test fails rather than hangs.
+            let _writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo);
+            panic!("fetching a FIFO source blocked");
+        }
+        let err = outcome.unwrap().unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
+    }
+
+    #[test]
+    fn refusal_strings_are_the_documented_reasons() {
+        assert_eq!(
+            FigureRefusal::OutsideAttachRoot.as_str(),
+            "outside_attach_root"
+        );
+        assert_eq!(FigureRefusal::Changed.as_str(), "changed");
+        assert_eq!(
+            FigureRefusal::Unavailable("x".into()).as_str(),
+            "unavailable"
+        );
+        assert_eq!(FigureRefusal::Missing.as_str(), "missing");
+        assert_eq!(FigureRefusal::TooLarge.as_str(), "too_large");
+        assert_eq!(AttachScope::default(), AttachScope::Roots(Vec::new()));
+    }
+}

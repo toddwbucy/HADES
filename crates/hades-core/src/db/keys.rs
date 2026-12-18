@@ -63,6 +63,30 @@ pub fn embedding_key(chunk_key: &str) -> String {
     format!("{chunk_key}_emb")
 }
 
+/// Build a figure key from a normalized document key and the figure's position
+/// among that document's figures (s15/g6).
+///
+/// # Examples
+/// ```
+/// # use hades_core::db::keys::figure_key;
+/// assert_eq!(figure_key("2501_12345", 0), "2501_12345_fig_0");
+/// ```
+pub fn figure_key(doc_key: &str, index: usize) -> String {
+    format!("{doc_key}_fig_{index}")
+}
+
+/// Build a figure-embedding key from a figure key, the way
+/// [`embedding_key`] does for chunks.
+///
+/// # Examples
+/// ```
+/// # use hades_core::db::keys::figure_embedding_key;
+/// assert_eq!(figure_embedding_key("2501_12345_fig_0"), "2501_12345_fig_0_emb");
+/// ```
+pub fn figure_embedding_key(figure_key: &str) -> String {
+    format!("{figure_key}_emb")
+}
+
 /// Versioned, collision-resistant file identity in an unscoped namespace.
 /// Production ingest uses [`scoped_file_key`] with its canonical root.
 pub fn file_key(rel_path: &str) -> String {
@@ -352,6 +376,13 @@ mod tests {
     fn test_chunk_key() {
         assert_eq!(chunk_key("doc_key", 0), "doc_key_chunk_0");
         assert_eq!(chunk_key("2501_12345", 3), "2501_12345_chunk_3");
+    }
+
+    #[test]
+    fn test_figure_keys() {
+        assert_eq!(figure_key("doc", 0), "doc_fig_0");
+        assert_eq!(figure_key("2501_12345", 4), "2501_12345_fig_4");
+        assert_eq!(figure_embedding_key("doc_fig_0"), "doc_fig_0_emb");
     }
 
     #[test]

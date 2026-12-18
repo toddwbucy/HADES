@@ -18,6 +18,7 @@ context for the whole session, so the surface has to earn its size.
 | `orient` | collections, counts, shape of a database |
 | `db_query` | semantic search — **embeds the query, needs the embedder** |
 | `db_get` / `db_list` / `db_count` | document access |
+| `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
 | `smell_report` | recorded code smells for a file |
 | `task_list` / `task_show` / `task_create` / `task_update` | kanban board |
@@ -342,6 +343,42 @@ its *own* filesystem, so without this a bearer token could have it read
 back out through `db_query`. That is exfiltration wearing a retrieval interface.
 Paths are canonicalized before the check, so `..` and symlinks cannot escape a
 listed root, and a path that does not exist is refused rather than guessed at.
+
+### Pictures: `--mcp-attach-root`
+
+`db_figure` returns one stored picture. The database stores a pointer to the
+picture and never its pixels, so the tool reads the source file again on the
+daemon's own filesystem. `--mcp-attach-root` names the folders it may read. It
+is repeatable and comma-separated, and `HADES_MCP_ATTACH_ROOTS` sets it from the
+environment.
+
+- It defaults to the `--mcp-ingest-root` list. A picture an agent could ingest
+  is a picture it may see.
+- The default applies whether or not provisioning is on.
+- With neither flag, the endpoint serves no picture. Every file read is
+  refused with `outside_attach_root`. A call can be answered before the read:
+  an unknown figure key answers `NOT_FOUND`, a `kind: figure` row or a row
+  with no image hash answers `unavailable`, and a row whose document records
+  no `source_path` answers `missing`.
+- Paths are canonicalized before the check, as for ingest roots. A source that
+  leaves a root through `..` or a symlink is refused.
+
+A database ingested with the CLI from some other folder still lists its figures
+in `db_query`. `db_figure` refuses them until that folder is named here. On VM
+180 the value is `/srv/hades-ingest`.
+
+```
+hades daemon \
+  --mcp-bind <private-lan-ip>:10443 \
+  --mcp-token-file ~/.config/hades/mcp-token \
+  --mcp-ingest-root /srv/hades-ingest \
+  --mcp-attach-root /srv/hades-ingest,/srv/photos
+```
+
+A refusal comes back as `FIGURE_REFUSED`, with a reason first. The reasons are
+in `docs/daemon-protocol.md` under `db.figure`. Neither the picture's envelope
+nor a refusal shows the absolute source path. The daemon logs that path, so the
+operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
