@@ -128,6 +128,32 @@ message ImageRef {
 
   // Zero-based index of this image in the document.
   uint32 index = 3;
+
+  // One-based page the picture sits on; 0 when the source has no pages.
+  uint32 page_no = 4;
+
+  // Position on that page; unset when the extractor reported none.
+  BoundingBox bbox = 5;
+
+  // Highest-confidence picture class (e.g. "bar_chart"); empty if unclassified.
+  string class_name = 6;
+
+  // Confidence of class_name, 0.0 when unclassified.
+  float class_confidence = 7;
+
+  // Text docling read from or described for the picture (OCR); may be empty.
+  string ocr_text = 8;
+}
+
+// A rectangle on a page, in the units and origin the extractor reports.
+message BoundingBox {
+  float l = 1;
+  float t = 2;
+  float r = 3;
+  float b = 4;
+
+  // "TOPLEFT" or "BOTTOMLEFT": which corner the coordinates count from.
+  string coord_origin = 5;
 }
 
 // Empty request for the Capabilities RPC.

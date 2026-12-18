@@ -157,3 +157,59 @@ async fn deployed_fallback_response_is_rejected() {
             .contains("degraded pymupdf_fallback extraction rejected")
     );
 }
+
+/// An empty extraction is its own variant so a caller that legitimately
+/// expects nothing (an image file with no text) can match on it, not on text.
+#[tokio::test]
+async fn empty_extraction_is_no_content() {
+    use hades_core::persephone::extraction::{ExtractionClient, ExtractionError};
+    use hades_proto::extraction::extraction_service_server::{
+        ExtractionService, ExtractionServiceServer,
+    };
+    use hades_proto::extraction::{
+        CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo,
+    };
+    use tonic::{Request, Response, Status};
+    struct Empty;
+    #[tonic::async_trait]
+    impl ExtractionService for Empty {
+        async fn extract(
+            &self,
+            _: Request<ExtractRequest>,
+        ) -> Result<Response<ExtractResponse>, Status> {
+            Ok(Response::new(ExtractResponse::default()))
+        }
+        async fn capabilities(
+            &self,
+            _: Request<CapabilitiesRequest>,
+        ) -> Result<Response<ExtractorInfo>, Status> {
+            Ok(Response::new(ExtractorInfo::default()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extract.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let next = listener.accept().await.map(|(stream, _)| stream);
+        Some((next, listener))
+    });
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ExtractionServiceServer::new(Empty))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let client = ExtractionClient::connect_unix_at(path).await.unwrap();
+    let result = client
+        .extract_file(std::path::Path::new("fixture.png"), Default::default())
+        .await;
+    server.abort();
+    let _ = server.await;
+    let err = result.unwrap_err();
+    assert!(matches!(err, ExtractionError::NoContent), "got {err:?}");
+    assert_eq!(
+        err.to_string(),
+        "extraction returned no content (empty text, no tables, equations, or images)"
+    );
+}

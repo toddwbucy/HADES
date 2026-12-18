@@ -4,7 +4,7 @@
 //! `full_text` is not produced here; the converter exports it as markdown
 //! with `traverse_pictures = true`.
 
-use hades_proto::extraction::{Equation, ImageRef, Table};
+use hades_proto::extraction::{BoundingBox, Equation, ImageRef, Table};
 use serde_json::Value;
 
 /// hades-core refuses a larger reading view (`reading/mod.rs`), so fail here
@@ -240,10 +240,17 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
         for (i, pic) in array("pictures").iter().enumerate() {
             // Images are not persisted, so there is no path to give; Python
             // sent "" too, and a path into a temp dir would mislead the client.
+            let (class_name, class_confidence) = picture_class(pic);
+            let (page_no, bbox) = picture_prov(pic);
             mapped.images.push(ImageRef {
                 path: String::new(),
                 caption: caption_text(doc, pic)?,
                 index: i as u32,
+                page_no,
+                bbox,
+                class_name,
+                class_confidence,
+                ocr_text: picture_description(pic),
             });
         }
     }
@@ -251,6 +258,63 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
         mapped.reading_document_json = crate::reading::reading_document(doc)?;
     }
     Ok(mapped)
+}
+
+/// Page and box from `prov[0]`. Absent prov (a picture the backend could not
+/// place) maps to page 0 and no box rather than a guessed position.
+fn picture_prov(pic: &Value) -> (u32, Option<BoundingBox>) {
+    let Some(prov) = pic.get("prov").and_then(|p| p.get(0)) else {
+        return (0, None);
+    };
+    let page_no = prov
+        .get("page_no")
+        .and_then(Value::as_u64)
+        .map_or(0, |n| n as u32);
+    let bbox = prov.get("bbox").map(|b| {
+        let side = |k: &str| b.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        BoundingBox {
+            l: side("l"),
+            t: side("t"),
+            r: side("r"),
+            b: side("b"),
+            coord_origin: b
+                .get("coord_origin")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }
+    });
+    (page_no, bbox)
+}
+
+/// The classifier's top prediction. docling lists every class, and the order
+/// is not a contract, so pick by confidence instead of taking the first.
+fn picture_class(pic: &Value) -> (String, f32) {
+    pic.pointer("/meta/classification/predictions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p.get("class_name")?.as_str()?;
+            let conf = p.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+            Some((name.to_string(), conf as f32))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or_default()
+}
+
+/// `meta.description` is `{created_by, text}` in docling-core 2.100.1; a bare
+/// string is accepted too so a shape change degrades to text, not to loss.
+fn picture_description(pic: &Value) -> String {
+    match pic.pointer("/meta/description") {
+        Some(Value::String(s)) => s.clone(),
+        Some(d) => d
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +335,52 @@ mod tests {
             include_reading_document: true,
             formula_enrichment: true,
         }
+    }
+
+    #[test]
+    fn picture_fields_come_from_prov_and_meta() {
+        // Shape taken from docling-core 2.100.1 json.rs: prov[] carries
+        // page_no and a bbox with coord_origin; meta.classification.predictions
+        // is unordered by confidence; meta.description is an object with text.
+        let doc = json!({"body": {"children": []}, "pictures": [{
+            "prov": [{"page_no": 2, "bbox": {"l": 10.0, "t": 20.0, "r": 110.0, "b": 220.0,
+                "coord_origin": "BOTTOMLEFT"}, "charspan": [0, 0]}],
+            "meta": {
+                "classification": {"predictions": [
+                    {"class_name": "bar_chart", "confidence": 0.4},
+                    {"class_name": "pie_chart", "confidence": 0.9}]},
+                "description": {"created_by": "ocr", "text": "Q3 revenue"}
+            }
+        }]});
+        let m = map_document(&doc, &opts()).unwrap();
+        let img = &m.images[0];
+        assert_eq!(img.page_no, 2);
+        let b = img.bbox.as_ref().expect("bbox");
+        assert_eq!((b.l, b.t, b.r, b.b), (10.0, 20.0, 110.0, 220.0));
+        assert_eq!(b.coord_origin, "BOTTOMLEFT");
+        assert_eq!(img.class_name, "pie_chart");
+        assert!((img.class_confidence - 0.9).abs() < 1e-6);
+        assert_eq!(img.ocr_text, "Q3 revenue");
+    }
+
+    #[test]
+    fn a_picture_description_may_be_a_plain_string() {
+        let doc =
+            json!({"body": {"children": []}, "pictures": [{"meta": {"description": "plain"}}]});
+        let m = map_document(&doc, &opts()).unwrap();
+        assert_eq!(m.images[0].ocr_text, "plain");
+    }
+
+    #[test]
+    fn a_picture_without_prov_or_meta_maps_to_zero_and_empty() {
+        let doc = json!({"body": {"children": []}, "pictures": [{}]});
+        let m = map_document(&doc, &opts()).unwrap();
+        let img = &m.images[0];
+        assert_eq!(img.page_no, 0);
+        assert!(img.bbox.is_none());
+        assert_eq!(img.class_name, "");
+        assert_eq!(img.class_confidence, 0.0);
+        assert_eq!(img.ocr_text, "");
     }
 
     #[test]
