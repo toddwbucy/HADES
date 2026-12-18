@@ -289,6 +289,12 @@ pub async fn run_unified(
     let code_failure = code.as_ref().and_then(|o| o.failure.as_ref());
     let doc_failure = documents.as_ref().and_then(|o| o.failure.as_ref());
     let success = code_failure.is_none() && doc_failure.is_none() && document_setup_error.is_none();
+    let stored = [&code, &documents]
+        .into_iter()
+        .flatten()
+        .map(|outcome| outcome.data["completed"].as_u64().unwrap_or(0))
+        .sum();
+    let outcome = tree_outcome(success, document_setup_error.is_some(), stored);
 
     let mut result_data = json!({
         "enrichment_degraded": failed_request_count > 0,
@@ -308,6 +314,7 @@ pub async fn run_unified(
         // command exists to close, so it has to be nameable from stdout.
         "unrouted": found.unrouted,
         "document_phase_error": document_setup_error,
+        "outcome": outcome,
         "duration_ms": cmd_start.elapsed().as_millis(),
     });
     if let Some(pin) = tree_pin {
@@ -346,6 +353,36 @@ pub async fn run_unified(
 
 // Unified output owns one sample, not a copy of each analyzer's list (#185).
 // Counts survive both extraction-level and aggregation-level sampling.
+/// Where a batch checkpoints: the file the daemon names for its job, else the
+/// working directory's `.hades-batch-state.json`. A single file has none.
+fn batch_state_file(
+    config: &HadesConfig,
+    batch: bool,
+    resume: bool,
+    files: usize,
+) -> Option<PathBuf> {
+    (batch || resume || files > 1).then(|| {
+        config
+            .batch_processing
+            .state_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".hades-batch-state.json"))
+    })
+}
+
+/// A tree run's outcome. `partial` means files were stored and others failed:
+/// the run still exits non-zero (#166), but a job poller can tell it from a
+/// run that stored nothing (s19).
+fn tree_outcome(success: bool, setup_error: bool, stored: u64) -> &'static str {
+    if success {
+        "completed"
+    } else if !setup_error && stored > 0 {
+        "partial"
+    } else {
+        "failed"
+    }
+}
+
 fn take_enrichment_failures(code: &mut Option<PhaseOutcome>) -> (u64, Vec<Value>) {
     let mut count = 0;
     let mut sample = Vec::new();
@@ -544,11 +581,7 @@ async fn run_phase(
 
     let batch_config = BatchProcessorConfig {
         concurrency: batch_concurrency,
-        state_file: if batch || resume || file_paths.len() > 1 {
-            Some(PathBuf::from(".hades-batch-state.json"))
-        } else {
-            None
-        },
+        state_file: batch_state_file(config, batch, resume, file_paths.len()),
         resume,
         reset,
         progress_interval: Duration::from_secs_f64(config.batch_processing.progress_interval_secs),
@@ -1010,6 +1043,33 @@ mod tests {
         assert_eq!(super::take_enrichment_failures(&mut None), (0, Vec::new()));
     }
     use super::*;
+
+    #[test]
+    fn a_daemon_job_checkpoints_where_the_daemon_says() {
+        // The daemon's working directory is `/`, read-only under the system
+        // unit; the relative default failed every job with a failed file (s19).
+        let mut config = HadesConfig::default();
+        assert_eq!(
+            batch_state_file(&config, false, false, 12),
+            Some(PathBuf::from(".hades-batch-state.json"))
+        );
+        assert_eq!(batch_state_file(&config, false, false, 1), None);
+        config.batch_processing.state_file = Some(PathBuf::from("/var/lib/hades/ingest-ab.json"));
+        assert_eq!(
+            batch_state_file(&config, false, false, 12),
+            Some(PathBuf::from("/var/lib/hades/ingest-ab.json"))
+        );
+        assert_eq!(batch_state_file(&config, false, false, 1), None);
+    }
+
+    #[test]
+    fn a_tree_with_some_files_stored_and_some_failed_is_partial() {
+        assert_eq!(tree_outcome(true, false, 12), "completed");
+        assert_eq!(tree_outcome(false, false, 11), "partial");
+        assert_eq!(tree_outcome(false, false, 0), "failed");
+        // A phase that could not start is not a partial store.
+        assert_eq!(tree_outcome(false, true, 11), "failed");
+    }
 
     /// The defect this exists for: eleven `README.md` files, one key.
     #[test]
