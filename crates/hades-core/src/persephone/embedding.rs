@@ -128,6 +128,12 @@ pub enum EmbeddingError {
     /// I/O error (socket not found, etc.).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The backend does not report the `image` modality (s15/g6). Refused
+    /// before any image is sent, so a text-only model is never handed bytes it
+    /// would embed as noise or reject per request.
+    #[error("embedding backend model {model} reports no `image` modality")]
+    ImagesUnsupported { model: String },
 }
 
 impl EmbeddingError {
@@ -205,6 +211,10 @@ pub struct ProviderInfo {
     /// The backend's load profile name, when it reports one.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Input modalities the backend serves (`"text"`, `"image"`). Empty when
+    /// the backend does not say, which `embed_images` treats as text-only.
+    #[serde(default)]
+    pub modalities: Vec<String>,
 }
 
 /// Client for the embedding service.
@@ -706,6 +716,65 @@ impl EmbeddingClient {
         })
     }
 
+    /// Embed images, one request per image (s15/g6).
+    ///
+    /// Checks `/v1/models` first and refuses with `ImagesUnsupported` when the
+    /// backend does not report `image`. One image per request keeps every call
+    /// far under the service's 32-image cap and bounds a single request's
+    /// memory; each carries `input: [""]` because the service pairs `images`
+    /// with an empty text slot. Returns one vector per image, in order.
+    pub async fn embed_images(
+        &self,
+        images: &[Vec<u8>],
+        task: &str,
+    ) -> Result<EmbedResult, EmbeddingError> {
+        use base64::Engine as _;
+        let info = self.info().await?;
+        if !info.modalities.iter().any(|m| m == "image") {
+            return Err(EmbeddingError::ImagesUnsupported {
+                model: info.model_name,
+            });
+        }
+        let started = std::time::Instant::now();
+        let mut embeddings = Vec::with_capacity(images.len());
+        let mut first_model: Option<String> = None;
+        for image in images {
+            let mut body = serde_json::json!({
+                "model": self.config.model,
+                "input": [""],
+                "images": [base64::engine::general_purpose::STANDARD.encode(image)],
+                "encoding_format": "float",
+            });
+            if !task.is_empty() {
+                body["task"] = serde_json::json!(task);
+            }
+            let resp = self
+                .request(Method::POST, "/embeddings", Some(&body))
+                .await?;
+            let data = resp["data"]
+                .as_array()
+                .filter(|d| d.len() == 1)
+                .ok_or_else(|| {
+                    EmbeddingError::InvalidResponse(
+                        "expected exactly one embedding for one image".into(),
+                    )
+                })?;
+            embeddings.push(validated_vector(
+                &data[0]["embedding"],
+                self.config.expected_dimension,
+            )?);
+            if first_model.is_none() {
+                first_model = Some(validated_response_model(&resp, &self.config.model)?);
+            }
+        }
+        Ok(EmbedResult {
+            embeddings,
+            model: first_model.unwrap_or_else(|| self.config.model.clone()),
+            dimension: self.config.expected_dimension,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     /// Embed a single text string.
     pub async fn embed_one(&self, text: &str, task: &str) -> Result<Vec<f32>, EmbeddingError> {
         let result = self.embed(&[text.to_string()], task, None).await?;
@@ -769,6 +838,15 @@ impl EmbeddingClient {
                 }
             });
 
+        let modalities = entry
+            .and_then(|item| item["modalities"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         debug!(
             model = %configured_model,
             loaded = model_loaded,
@@ -782,6 +860,7 @@ impl EmbeddingClient {
             dimension,
             max_seq_length,
             profile,
+            modalities,
         })
     }
 

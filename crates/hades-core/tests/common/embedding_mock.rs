@@ -1,17 +1,54 @@
 //! Private fixed-vector embedder for isolated contracts and memory measurements.
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[allow(dead_code)]
 pub(super) async fn start_embedder(
     socket: &std::path::Path,
     count: usize,
 ) -> tokio::task::JoinHandle<()> {
     start_embedder_with_ceiling(socket, count, 11892).await
 }
+#[allow(dead_code)]
 pub(super) async fn start_embedder_with_ceiling(
     socket: &std::path::Path,
     count: usize,
     ceiling: u32,
 ) -> tokio::task::JoinHandle<()> {
+    serve(socket, count, ceiling, &["text", "image"], None).await
+}
+/// Like `start_embedder`, but the `/v1/models` listing reports `modalities`
+/// (s15: a text-only backend must be refused before any image is sent).
+#[allow(dead_code)]
+pub(super) async fn start_embedder_with_modalities(
+    socket: &std::path::Path,
+    count: usize,
+    modalities: &[&str],
+) -> tokio::task::JoinHandle<()> {
+    serve(socket, count, 11892, modalities, None).await
+}
+/// Records every POST body so a test can assert what the client sent.
+#[allow(dead_code)]
+pub(super) async fn start_embedder_recording(
+    socket: &std::path::Path,
+    count: usize,
+    modalities: &[&str],
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let handle = serve(socket, count, 11892, modalities, Some(log.clone())).await;
+    (handle, log)
+}
+async fn serve(
+    socket: &std::path::Path,
+    count: usize,
+    ceiling: u32,
+    modalities: &[&str],
+    log: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
+) -> tokio::task::JoinHandle<()> {
+    let modalities: Vec<String> = modalities.iter().map(|m| m.to_string()).collect();
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::spawn(async move {
         let mut embedded = 0;
@@ -37,11 +74,18 @@ pub(super) async fn start_embedder_with_ceiling(
             let mut vector = vec![0.0; 2048];
             vector[0] = 1.0;
             let body = if models {
-                json!({"data":[{"id":"jinaai/jina-embeddings-v4","dimension":2048,"max_seq_length":ceiling}]}).to_string()
+                json!({"data":[{"id":"jinaai/jina-embeddings-v4","dimension":2048,"max_seq_length":ceiling,"modalities":modalities}]}).to_string()
             } else {
                 embedded += 1;
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let data = if let Some(bounds) = request["late_chunk"]["boundaries"].as_array() {
+                if let Some(log) = &log {
+                    log.lock().unwrap().push(request.clone());
+                }
+                let data = if let Some(images) = request["images"].as_array() {
+                    (0..images.len())
+                        .map(|i| json!({"index":i,"embedding":vector}))
+                        .collect::<Vec<_>>()
+                } else if let Some(bounds) = request["late_chunk"]["boundaries"].as_array() {
                     bounds
                         .iter()
                         .enumerate()
