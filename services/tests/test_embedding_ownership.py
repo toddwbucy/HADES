@@ -31,6 +31,8 @@ def server(monkeypatch):
             return np.ones((count, 2048), dtype=np.float32)
         def embed_texts(self, texts, **kwargs):
             return self.work(len(texts))
+        def embed_images(self, images, **kwargs):
+            return self.work(len(list(images)))
         def embed_late_chunked(self, text, **kwargs):
             return self.work(1), [(0, 1, 0, len(text))]
         def unload(self):
