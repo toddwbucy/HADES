@@ -60,7 +60,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     agent pays for a picture only when it asks for one. A refusal is
     `FIGURE_REFUSED`, with the reason first: `outside_attach_root`, `changed`,
     `unavailable`, `missing` or `too_large`. Neither the response nor a
-    refusal shows the absolute source path. PDF figures arrive in s16.
+    refusal shows the absolute source path. A figure inside a PDF is fetched
+    too (s16).
   - `hades daemon --mcp-attach-root` (env `HADES_MCP_ATTACH_ROOTS`, repeatable
     or comma-separated) names the folders `db_figure` may read on the MCP
     endpoint. It defaults to the `--mcp-ingest-root` list. With neither, the
@@ -422,6 +423,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   in the ingest results reports `figures` and `figures_skipped`. A backend with
   no image modality skips every picture and stores the text as before. A
   document with figures but no text is stored with its figures alone.
+  `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
+  the stored `page_no` and `bbox` through the extractor, passing the
+  document's `content_hash` so a changed file is refused as `changed` rather
+  than drawn. A figure with no `content_hash` on its document, no page or
+  region, or a `coord_origin` other than `TOPLEFT` or `BOTTOMLEFT` is
+  `unavailable`, as is an extractor that cannot be reached. The extractor is
+  the one named by `extraction.service.socket`.
 
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image

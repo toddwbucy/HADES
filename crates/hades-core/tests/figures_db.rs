@@ -16,6 +16,7 @@ use hades_proto::extraction::extraction_service_server::{
 };
 use hades_proto::extraction::{
     CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, ImageRef,
+    RenderRegionRequest, RenderRegionResponse,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,6 +33,16 @@ struct Extractor {
     images: Vec<ImageRef>,
     asked_for_images: Arc<Mutex<Vec<bool>>>,
     asked_for_bytes: Arc<Mutex<Vec<bool>>>,
+    /// Every `RenderRegion` request, in order, so a test can assert what the
+    /// handler asked for.
+    renders: Arc<Mutex<Vec<RenderRegionRequest>>>,
+    /// What `RenderRegion` answers: a PNG of this size, or this status code.
+    render_answer: Arc<Mutex<RenderAnswer>>,
+}
+#[derive(Clone, Copy)]
+enum RenderAnswer {
+    Png(u32, u32),
+    Status(tonic::Code),
 }
 #[tonic::async_trait]
 impl ExtractionService for Extractor {
@@ -56,12 +67,25 @@ impl ExtractionService for Extractor {
     }
     async fn render_region(
         &self,
-        _: tonic::Request<hades_proto::extraction::RenderRegionRequest>,
-    ) -> std::result::Result<
-        tonic::Response<hades_proto::extraction::RenderRegionResponse>,
-        tonic::Status,
-    > {
-        Err(tonic::Status::unimplemented("render_region"))
+        request: Request<RenderRegionRequest>,
+    ) -> Result<Response<RenderRegionResponse>, Status> {
+        self.renders.lock().unwrap().push(request.into_inner());
+        let answer = *self.render_answer.lock().unwrap();
+        match answer {
+            RenderAnswer::Status(code) => Err(Status::new(code, "mock render refusal")),
+            RenderAnswer::Png(width, height) => {
+                let img = image::RgbImage::from_fn(width, height, |x, y| {
+                    image::Rgb([(x % 251) as u8, (y % 241) as u8, 90])
+                });
+                let mut png = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+                Ok(Response::new(RenderRegionResponse {
+                    png: png.into_inner(),
+                    width,
+                    height,
+                }))
+            }
+        }
     }
     async fn capabilities(
         &self,
@@ -97,6 +121,8 @@ struct Harness {
     pipeline: Pipeline,
     asked_for_images: Arc<Mutex<Vec<bool>>>,
     asked_for_bytes: Arc<Mutex<Vec<bool>>>,
+    renders: Arc<Mutex<Vec<RenderRegionRequest>>>,
+    render_answer: Arc<Mutex<RenderAnswer>>,
     dir: tempfile::TempDir,
     _peers: Peers,
 }
@@ -141,11 +167,15 @@ async fn harness_with(
     });
     let asked_for_images = Arc::new(Mutex::new(Vec::new()));
     let asked_for_bytes = Arc::new(Mutex::new(Vec::new()));
+    let renders = Arc::new(Mutex::new(Vec::new()));
+    let render_answer = Arc::new(Mutex::new(RenderAnswer::Png(1500, 1000)));
     let extractor = Extractor {
         text,
         images,
         asked_for_images: asked_for_images.clone(),
         asked_for_bytes: asked_for_bytes.clone(),
+        renders: renders.clone(),
+        render_answer: render_answer.clone(),
     };
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
@@ -184,6 +214,8 @@ async fn harness_with(
         pipeline,
         asked_for_images,
         asked_for_bytes,
+        renders,
+        render_answer,
         dir,
         _peers: Peers(vec![server, embedder]),
     }
@@ -1425,6 +1457,307 @@ async fn a_pdf_with_no_kept_figures_stores_as_before_and_one_without_text_keeps_
         let figures = rows(&pool, "figures", "scan").await;
         assert_eq!(figures.len(), 1);
         assert!(figures[0].get("chunk_key").is_none());
+    })
+    .await;
+}
+
+// ── db.figure for a figure inside a PDF (s16) ───────────────────────────
+
+/// A configuration whose extractor is the harness's mock.
+fn config_for(pool: &ArangoPool, h: &Harness) -> HadesConfig {
+    let mut config = HadesConfig::with_database(pool.database());
+    config.extraction.service.socket = h.dir.path().join("extract.sock").display().to_string();
+    config
+}
+
+/// `db.figure` through the service, with the extractor named by `config`.
+async fn fetch_pdf(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    policy: ConnectionPolicy,
+    key: &str,
+) -> DaemonResponse {
+    handle_request(
+        pool,
+        config,
+        policy,
+        &serde_json::to_vec(&json!({"command":"db.figure","params":{"figure_key":key}})).unwrap(),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Ingest a stand-in PDF with one stored picture, and stamp the source
+/// identity the CLI writes. Returns the harness and the file's bytes.
+async fn pdf_with_figure(pool: &ArangoPool) -> (Harness, Vec<u8>) {
+    let bytes = b"%PDF-1.7 stand-in for a paper".to_vec();
+    let h = harness(
+        pool.clone(),
+        PDF_TEXT,
+        vec![crop(0, image_bytes(image::ImageFormat::Jpeg, 30), 6, "")],
+        &["text", "image"],
+    )
+    .await;
+    let path = write(h.dir.path(), "paper.pdf", &bytes);
+    let result = h
+        .pipeline
+        .process_document(&path, "paper", &AtPlaceholder)
+        .await;
+    assert!(result.success, "{result:?}");
+    crud::update_document(
+        pool,
+        "documents",
+        "paper",
+        // The CLI stamps `content_hash` (over the raw bytes) beside these.
+        &json!({
+            "source_path": path.display().to_string(),
+            "source_rel": "corpus/paper.pdf",
+            "content_hash": sha256(&bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    (h, bytes)
+}
+
+fn rooted(h: &Harness) -> ConnectionPolicy {
+    let mut policy = ConnectionPolicy::agent_only();
+    policy.attach_roots = vec![h.dir.path().to_path_buf()];
+    policy
+}
+
+#[tokio::test]
+async fn a_pdf_figure_is_rendered_on_request() {
+    with_temp_db("figures_pdf_fetch", Fixtures::Empty, |pool| async move {
+        use base64::Engine as _;
+        create_profile_collections(&pool).await;
+        let (h, bytes) = pdf_with_figure(&pool).await;
+        let config = config_for(&pool, &h);
+        let absolute = h.dir.path().join("paper.pdf").display().to_string();
+
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.success, "{resp:?}");
+        let data = resp.data.unwrap();
+        assert_eq!(data["figure_key"], "paper_fig_0");
+        assert_eq!(data["parent_key"], "paper");
+        assert_eq!(data["kind"], "figure");
+        assert_eq!(data["source_rel"], "corpus/paper.pdf");
+        assert_eq!(data["mime_type"], "image/jpeg");
+        assert!(
+            !data.to_string().contains(&absolute),
+            "absolute path leaked"
+        );
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(data["data_base64"].as_str().unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        // The mock renders 1500x1000, so the long side is scaled down.
+        assert_eq!(decoded.width().max(decoded.height()), 1024);
+        assert_eq!(data["width"], decoded.width());
+        assert_eq!(data["height"], decoded.height());
+
+        let renders = h.renders.lock().unwrap();
+        assert_eq!(renders.len(), 1);
+        assert_eq!(renders[0].expected_sha256, sha256(&bytes));
+        assert_eq!(renders[0].page_no, 2);
+        assert_eq!(renders[0].max_side, 1024);
+        let bbox = renders[0].bbox.as_ref().unwrap();
+        assert_eq!(
+            (bbox.l, bbox.t, bbox.r, bbox.b, bbox.coord_origin.as_str()),
+            (10.0, 20.0, 110.0, 220.0, "TOPLEFT")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_changed_pdf_figure_is_refused_as_changed() {
+    with_temp_db("figures_pdf_changed", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        *h.render_answer.lock().unwrap() = RenderAnswer::Status(tonic::Code::FailedPrecondition);
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("changed: "), "{message}");
+
+        // The file is gone: the extractor says NOT_FOUND.
+        *h.render_answer.lock().unwrap() = RenderAnswer::Status(tonic::Code::NotFound);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.error.unwrap().starts_with("missing: "));
+
+        // A region the page cannot hold is unavailable, never a wrong picture.
+        *h.render_answer.lock().unwrap() = RenderAnswer::Status(tonic::Code::InvalidArgument);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.error.unwrap().starts_with("unavailable: "));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pdf_figure_without_a_content_hash_is_unavailable() {
+    with_temp_db("figures_pdf_nohash", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        // A document ingested before s16 carries no hash of its raw bytes.
+        query::query(
+            &pool,
+            "REPLACE 'paper' WITH UNSET(DOCUMENT('documents/paper'), \
+             '_id', '_key', '_rev', 'content_hash') IN documents",
+            None,
+            None,
+            false,
+            ExecutionTarget::Writer,
+        )
+        .await
+        .unwrap();
+        let doc = crud::get_document(&pool, "documents", "paper")
+            .await
+            .unwrap();
+        assert!(doc.get("content_hash").is_none(), "{doc}");
+
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(message.to_lowercase().contains("re-ingest"), "{message}");
+        assert!(h.renders.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pdf_figure_with_no_page_or_an_unknown_origin_is_unavailable() {
+    with_temp_db("figures_pdf_nobox", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        let config = config_for(&pool, &h);
+        let patch = |fields: Value| {
+            let pool = pool.clone();
+            async move {
+                // Replace the whole row so an absent field stays absent.
+                let mut row = crud::get_document(&pool, "figures", "paper_fig_0")
+                    .await
+                    .unwrap();
+                for (k, v) in fields.as_object().unwrap() {
+                    if v.is_null() {
+                        row.as_object_mut().unwrap().remove(k);
+                    } else {
+                        row[k] = v.clone();
+                    }
+                }
+                for k in ["_id", "_rev"] {
+                    row.as_object_mut().unwrap().remove(k);
+                }
+                query::query(
+                    &pool,
+                    "REPLACE @key WITH @row IN figures",
+                    Some(&json!({"key": "paper_fig_0", "row": row})),
+                    None,
+                    false,
+                    ExecutionTarget::Writer,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        for (what, fields) in [
+            ("no page", json!({"page_no": null})),
+            ("page zero", json!({"page_no": 0})),
+            ("no bbox", json!({"page_no": 2, "bbox": null})),
+            (
+                "unknown origin",
+                json!({"page_no": 2, "bbox": {"l": 10.0, "t": 20.0, "r": 110.0, "b": 220.0, "coord_origin": "CENTER"}}),
+            ),
+            (
+                "empty origin",
+                json!({"page_no": 2, "bbox": {"l": 10.0, "t": 20.0, "r": 110.0, "b": 220.0, "coord_origin": ""}}),
+            ),
+        ] {
+            patch(fields).await;
+            let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+            assert_eq!(resp.error_code.as_deref(), Some("FIGURE_REFUSED"), "{what}: {resp:?}");
+            let message = resp.error.unwrap();
+            assert!(message.starts_with("unavailable: "), "{what}: {message}");
+        }
+        assert!(h.renders.lock().unwrap().is_empty(), "nothing was rendered");
+
+        // BOTTOMLEFT is a known origin and is passed through as stored.
+        patch(json!({"page_no": 2, "bbox": {"l": 10.0, "t": 220.0, "r": 110.0, "b": 20.0, "coord_origin": "BOTTOMLEFT"}})).await;
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.success, "{resp:?}");
+        let renders = h.renders.lock().unwrap();
+        assert_eq!(renders[0].bbox.as_ref().unwrap().coord_origin, "BOTTOMLEFT");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pdf_figure_outside_the_attach_roots_is_refused_before_any_render() {
+    with_temp_db("figures_pdf_scope", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(
+            &pool,
+            &config,
+            ConnectionPolicy::agent_only(),
+            "paper_fig_0",
+        )
+        .await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("outside_attach_root: "), "{message}");
+        assert!(
+            !message.contains(&h.dir.path().display().to_string()),
+            "{message}"
+        );
+        assert!(h.renders.lock().unwrap().is_empty(), "no render was asked");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_down_extractor_makes_a_pdf_figure_unavailable() {
+    with_temp_db("figures_pdf_down", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        let mut config = config_for(&pool, &h);
+        config.extraction.service.socket = h
+            .dir
+            .path()
+            .join("nobody-listens.sock")
+            .display()
+            .to_string();
+        let started = std::time::Instant::now();
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(
+            !message.contains(&h.dir.path().display().to_string()),
+            "{message}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(12));
+        assert!(h.renders.lock().unwrap().is_empty());
     })
     .await;
 }

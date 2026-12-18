@@ -384,15 +384,7 @@ pub async fn fetch_file_figure(
     scope: &AttachScope,
     max_base64_bytes: usize,
 ) -> Result<FetchedFigure, FigureRefusal> {
-    // A decode may allocate up to the `image` crate's default 512 MiB limit,
-    // and the MCP endpoint admits 64 calls at once, so unbounded fetches of
-    // one large picture could hold tens of GiB. Two at a time keeps the worst
-    // case near 1 GiB. Later callers wait, inside the request timeout.
-    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let permit = FETCHES
-        .acquire()
-        .await
-        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))?;
+    let permit = fetch_slot().await?;
     let source_path = source_path.to_path_buf();
     let expected = expected_sha256.to_string();
     let scope = scope.clone();
@@ -411,12 +403,120 @@ pub async fn fetch_file_figure(
     })
 }
 
-fn fetch_file_figure_blocking(
+/// Wait for one of the two process-wide figure slots.
+///
+/// A decode may allocate up to the `image` crate's default 512 MiB limit,
+/// and the MCP endpoint admits 64 calls at once, so unbounded fetches of
+/// one large picture could hold tens of GiB. Two at a time keeps the worst
+/// case near 1 GiB. Later callers wait, inside the request timeout. Both the
+/// `file` and the PDF path take a slot, so the bound holds across them.
+async fn fetch_slot() -> Result<tokio::sync::SemaphorePermit<'static>, FigureRefusal> {
+    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    FETCHES
+        .acquire()
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))
+}
+
+/// How long to wait for a connection to the extractor before calling the
+/// figure unavailable. The client's own connect timeout is 10 s, which would
+/// eat most of a 15 s request budget.
+const EXTRACTOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Render a figure inside a PDF through the extractor and return it as a JPEG
+/// at most [`RETURN_MAX_SIDE`] on its long side, whose base64 fits
+/// `max_base64_bytes`.
+///
+/// The scope check runs before anything is sent, so a path outside the roots
+/// never reaches the extractor. `content_hash` goes to the extractor as
+/// `expected_sha256`: it hashes the bytes it reads and refuses a file that no
+/// longer matches, which is what keeps this from drawing a region of a changed
+/// PDF. `client` is built by the caller from `extraction.service.socket`.
+///
+/// Every extractor failure other than a missing file or a changed one is
+/// `unavailable`: the agent can do nothing about a busy or absent service, and
+/// the refusal text never carries the path.
+pub async fn fetch_document_figure(
+    client: &crate::persephone::extraction::ExtractionClient,
     source_path: &Path,
-    expected_sha256: &str,
     scope: &AttachScope,
+    content_hash: &str,
+    page_no: u32,
+    bbox: crate::persephone::extraction::BoundingBox,
     max_base64_bytes: usize,
 ) -> Result<FetchedFigure, FigureRefusal> {
+    use crate::persephone::extraction::{ExtractionError, RegionRequest};
+
+    let permit = fetch_slot().await?;
+    let (resolved, exists) = resolve_in_scope(source_path, scope)?;
+    if !exists {
+        return Err(FigureRefusal::Missing);
+    }
+    let rendered = client
+        .render_region(RegionRequest {
+            file_path: resolved,
+            page_no,
+            bbox,
+            max_side: RETURN_MAX_SIDE,
+            expected_sha256: content_hash.to_string(),
+        })
+        .await
+        .map_err(|e| match e {
+            ExtractionError::RegionChanged => FigureRefusal::Changed,
+            ExtractionError::RegionMissing => FigureRefusal::Missing,
+            ExtractionError::RegionInvalid(why) => {
+                FigureRefusal::Unavailable(format!("the region cannot be rendered: {why}"))
+            }
+            // The detail of a transport or status error can name the socket
+            // or the path, so only the fact goes to the agent.
+            other => {
+                tracing::warn!(error = %other, "render_region failed");
+                FigureRefusal::Unavailable("the extraction service could not render it".into())
+            }
+        })?;
+    // Decode and re-encode on the blocking pool, holding the slot until done.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (image, _) = decode_upright(&rendered.png)
+            .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the render: {e}")))?;
+        encode_return_jpeg(image, max_base64_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })
+}
+
+/// Connect to the extractor at `socket` for [`fetch_document_figure`], bounded
+/// so that an absent service is `unavailable` and never a stall.
+pub async fn connect_extractor(
+    socket: &str,
+) -> Result<crate::persephone::extraction::ExtractionClient, FigureRefusal> {
+    let unavailable =
+        || FigureRefusal::Unavailable("the extraction service is not reachable".into());
+    match tokio::time::timeout(
+        EXTRACTOR_CONNECT_TIMEOUT,
+        crate::persephone::extraction::ExtractionClient::connect_at(socket),
+    )
+    .await
+    {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "extraction service connect failed");
+            Err(unavailable())
+        }
+        Err(_) => Err(unavailable()),
+    }
+}
+
+/// Resolve `source_path`, and refuse it unless it lies inside `scope`.
+/// Returns the symlink-free path and whether it exists.
+fn resolve_in_scope(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(PathBuf, bool), FigureRefusal> {
     // A relative path would resolve against the daemon's working directory,
     // which is a guess, not the file that was ingested.
     if !source_path.is_absolute() {
@@ -426,6 +526,52 @@ fn fetch_file_figure_blocking(
     if !within_scope(&resolved, scope) {
         return Err(FigureRefusal::OutsideAttachRoot);
     }
+    Ok((resolved, exists))
+}
+
+/// Refuse a path outside `scope` without touching the file. The handler runs
+/// this before connecting to the extractor, so a path outside the roots is
+/// refused as such even while the extractor is down.
+pub fn check_attach_scope(source_path: &Path, scope: &AttachScope) -> Result<(), FigureRefusal> {
+    resolve_in_scope(source_path, scope).map(|_| ())
+}
+
+/// Scale to at most [`RETURN_MAX_SIDE`], flatten any transparency, encode as
+/// JPEG, and check the base64 against `max_base64_bytes`.
+fn encode_return_jpeg(
+    image: DynamicImage,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
+        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
+        // scaled the way the embedded one was.
+        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    let rgb = flatten_on_white(scaled);
+    let (width, height) = rgb.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
+    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
+        return Err(FigureRefusal::TooLarge);
+    }
+    Ok(FetchedFigure {
+        jpeg,
+        width,
+        height,
+    })
+}
+
+fn fetch_file_figure_blocking(
+    source_path: &Path,
+    expected_sha256: &str,
+    scope: &AttachScope,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    let (resolved, exists) = resolve_in_scope(source_path, scope)?;
     if !exists {
         return Err(FigureRefusal::Missing);
     }
@@ -482,27 +628,7 @@ fn fetch_file_figure_blocking(
 
     let (image, _) = decode_upright(&bytes)
         .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the picture: {e}")))?;
-    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
-        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
-        // scaled the way the embedded one was.
-        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
-    } else {
-        image
-    };
-    let rgb = flatten_on_white(scaled);
-    let (width, height) = rgb.dimensions();
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
-        .encode_image(&rgb)
-        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
-    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
-        return Err(FigureRefusal::TooLarge);
-    }
-    Ok(FetchedFigure {
-        jpeg,
-        width,
-        height,
-    })
+    encode_return_jpeg(image, max_base64_bytes)
 }
 
 /// Open the checked, symlink-free path for reading.
