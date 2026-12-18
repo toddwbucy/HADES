@@ -496,7 +496,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 - A background ingest with any failed file no longer ends on "state file error:
   Read-only file system". Each job checkpoints to its own file under
-  `$STATE_DIRECTORY` (the daemon unit now sets `StateDirectory=hades`), else
+  `$STATE_DIRECTORY` (the daemon unit now sets `StateDirectory=hades/jobs`), else
   `$XDG_STATE_HOME/hades` or `~/.local/state/hades`, or
   `batch_processing.state_dir`. The file is removed when the job ends, and two
   jobs no longer share one checkpoint (s19).
