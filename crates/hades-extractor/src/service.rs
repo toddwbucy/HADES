@@ -749,7 +749,6 @@ impl<C: Converter> Inner<C> {
             });
         let version = lease.worker().version();
         drop(unpacked);
-        drop(lease);
         let converted = converted?;
 
         let mapped = map_document(
@@ -767,7 +766,11 @@ impl<C: Converter> Inner<C> {
         .map_err(|e| {
             tracing::warn!(?route, "converter output could not be mapped");
             internal(format!("Docling output could not be mapped: {e}"))
-        })?;
+        });
+        // Held through the mapping: decoding and scaling every crop is the
+        // CPU-heavy part, and the lease is what bounds concurrent work.
+        drop(lease);
+        let mapped = mapped?;
 
         let flag = |b: bool| b.to_string();
         metadata.extend([

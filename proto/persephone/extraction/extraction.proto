@@ -156,7 +156,9 @@ message ImageRef {
   // The picture's crop, JPEG at quality 85 scaled to at most 1,024 px on the
   // long side. Empty unless the request set include_image_bytes, when the
   // picture has no decodable image, or when the response's crop budget (8 MiB
-  // across all pictures) ran out before this one.
+  // across all pictures, and what the rest of the response leaves under the
+  // 16 MiB message cap) ran out at or before this one. The first picture
+  // that does not fit ends the crops, so every later picture is empty too.
   bytes image = 10;
 
   // MIME type of image: "image/jpeg" when image is set, else empty.

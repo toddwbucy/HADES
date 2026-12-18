@@ -24,9 +24,19 @@ pub enum MapError {
 
 /// One extraction carries at most this many crop bytes. The response must stay
 /// under the 16 MiB gRPC cap with the markdown, tables and reading view beside
-/// it, so the crops get half. A picture past the budget is sent with empty
-/// `image` and the client falls back to rendering the region.
+/// it, so the crops get at most half. The text can already run to 12 MiB, so
+/// the real budget is also clamped to what the rest of the response leaves
+/// (`crop_budget`). A picture past the budget, and every picture after it, is
+/// sent with empty `image` and the client falls back to rendering the region.
 pub const IMAGE_BYTES_BUDGET: usize = 8 * 1024 * 1024;
+/// Room kept back for the response's metadata map and framing.
+const RESPONSE_MARGIN: usize = 1024 * 1024;
+/// A crop is a PDF picture rendered at page resolution. Anything larger than
+/// this is not one, and is refused before its pixels are allocated.
+const CROP_MAX_DECODE_SIDE: u32 = 8192;
+const CROP_MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Largest base64 payload decoded at all.
+const CROP_MAX_URI_BYTES: usize = 48 * 1024 * 1024;
 /// Longest side of a crop, the same bound s15 puts on an embedded image.
 const CROP_MAX_SIDE: u32 = 1024;
 const CROP_JPEG_QUALITY: u8 = 85;
@@ -264,20 +274,16 @@ pub(crate) fn map_document_with_budget(
             });
         }
     }
+    if opts.include_reading_document {
+        mapped.reading_document_json = crate::reading::reading_document(doc)?;
+    }
     if opts.extract_images {
         let offsets = picture_offsets(markdown, doc);
-        let mut image_bytes = 0usize;
         for (i, pic) in array("pictures").iter().enumerate() {
             // Images are not persisted, so there is no path to give; Python
             // sent "" too, and a path into a temp dir would mislead the client.
             let (class_name, class_confidence) = picture_class(pic);
             let (page_no, bbox) = picture_prov(pic);
-            let crop = if opts.include_image_bytes {
-                picture_crop(pic, i, &mut image_bytes, image_budget)
-            } else {
-                None
-            };
-            let (image, mime_type) = crop.unwrap_or_default();
             mapped.images.push(ImageRef {
                 path: String::new(),
                 caption: caption_text(doc, pic)?,
@@ -288,15 +294,58 @@ pub(crate) fn map_document_with_budget(
                 class_confidence,
                 ocr_text: picture_description(pic),
                 text_offset: offsets.get(i).copied().unwrap_or(-1),
-                image,
-                mime_type,
+                image: Vec::new(),
+                mime_type: String::new(),
             });
         }
-    }
-    if opts.include_reading_document {
-        mapped.reading_document_json = crate::reading::reading_document(doc)?;
+        if opts.include_image_bytes {
+            // After everything else is mapped, so the budget can be what the
+            // rest of the response leaves.
+            let budget = crop_budget(markdown, &mapped, image_budget);
+            let mut used = 0usize;
+            for (i, pic) in array("pictures").iter().enumerate() {
+                // The first crop that does not fit ends the crops: decoding
+                // later pictures costs CPU and memory for bytes that would
+                // be dropped, and skipping around would send them out of order.
+                match picture_crop(pic, i, &mut used, budget) {
+                    Crop::Sent(jpeg) => {
+                        mapped.images[i].image = jpeg;
+                        mapped.images[i].mime_type = "image/jpeg".to_string();
+                    }
+                    Crop::Absent => {}
+                    Crop::OverBudget => break,
+                }
+            }
+        }
     }
     Ok(mapped)
+}
+
+/// What is left of the one gRPC message once everything but the crops is in
+/// it, capped at `image_budget`. Zero when the text alone fills the message.
+fn crop_budget(markdown: &str, mapped: &Mapped, image_budget: usize) -> usize {
+    let text: usize = markdown.len()
+        + mapped.reading_document_json.len()
+        + mapped
+            .tables
+            .iter()
+            .map(|t| t.content.len() + t.caption.len())
+            .sum::<usize>()
+        + mapped
+            .equations
+            .iter()
+            .map(|e| e.latex.len() + e.text.len())
+            .sum::<usize>()
+        + mapped
+            .images
+            .iter()
+            .map(|i| i.caption.len() + i.ocr_text.len() + i.class_name.len() + 64)
+            .sum::<usize>();
+    image_budget.min(
+        crate::service::MAX_MESSAGE_BYTES
+            .saturating_sub(text)
+            .saturating_sub(RESPONSE_MARGIN),
+    )
 }
 
 /// Byte offset of each picture's `<!-- image -->` placeholder in `markdown`,
@@ -370,21 +419,29 @@ fn collect_picture_refs(
     }
 }
 
-/// The picture's crop as `(jpeg bytes, mime)`, or `None` when it has none, is
-/// undecodable, or would pass the budget. Never an error: a figure without
-/// bytes is still a figure, and the client can render the region instead.
-fn picture_crop(
-    pic: &Value,
-    index: usize,
-    used: &mut usize,
-    budget: usize,
-) -> Option<(Vec<u8>, String)> {
-    let uri = pic.pointer("/image/uri").and_then(Value::as_str)?;
+/// What `picture_crop` found.
+enum Crop {
+    Sent(Vec<u8>),
+    /// No image, or one that cannot be decoded. Never an error: a figure
+    /// without bytes is still a figure, and the client can render the region.
+    Absent,
+    /// The budget is spent. The caller stops asking for more.
+    OverBudget,
+}
+
+fn picture_crop(pic: &Value, index: usize, used: &mut usize, budget: usize) -> Crop {
+    // Before any decode: once the budget is gone there is nothing to buy.
+    if *used >= budget {
+        return Crop::OverBudget;
+    }
+    let Some(uri) = pic.pointer("/image/uri").and_then(Value::as_str) else {
+        return Crop::Absent;
+    };
     let jpeg = match encode_crop(uri) {
         Ok(jpeg) => jpeg,
         Err(why) => {
             tracing::warn!(picture = index, "picture crop not sent: {why}");
-            return None;
+            return Crop::Absent;
         }
     };
     if used.saturating_add(jpeg.len()) > budget {
@@ -392,10 +449,10 @@ fn picture_crop(
             picture = index,
             "picture crop not sent: over the byte budget"
         );
-        return None;
+        return Crop::OverBudget;
     }
     *used += jpeg.len();
-    Some((jpeg, "image/jpeg".to_string()))
+    Crop::Sent(jpeg)
 }
 
 /// Decode a `data:<mime>;base64,<...>` URI, scale it to `CROP_MAX_SIDE`, and
@@ -409,6 +466,9 @@ fn encode_crop(uri: &str) -> Result<Vec<u8>, String> {
     if !header.ends_with(";base64") {
         return Err("data URI is not base64".into());
     }
+    if payload.len() > CROP_MAX_URI_BYTES {
+        return Err("data URI is too large".into());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.trim())
         .map_err(|e| e.to_string())?;
@@ -420,7 +480,12 @@ fn encode_crop(uri: &str) -> Result<Vec<u8>, String> {
     let mut decoder = decoder;
     // Mirrors figures.rs: reserve the decoded size against the default limits
     // and hand the decoder what is left, as `ImageReader::decode` would.
+    // Tighter than the defaults (512 MiB): a PDF crop is a page-sized render,
+    // and the picture comes from an untrusted document.
     let mut limits = Limits::default();
+    limits.max_image_width = Some(CROP_MAX_DECODE_SIDE);
+    limits.max_image_height = Some(CROP_MAX_DECODE_SIDE);
+    limits.max_alloc = Some(CROP_MAX_DECODE_ALLOC);
     limits
         .reserve(decoder.total_bytes())
         .map_err(|e| e.to_string())?;
@@ -617,6 +682,63 @@ mod tests {
         let m = map_document_with_budget(&doc, "", &crop_opts(), one * 5 / 2).unwrap();
         assert!(!m.images[0].image.is_empty() && !m.images[1].image.is_empty());
         assert!(m.images[2].image.is_empty() && m.images[2].mime_type.is_empty());
+    }
+
+    #[test]
+    fn a_large_markdown_leaves_no_room_for_crops() {
+        // The response is one gRPC message, so crops may only use what the
+        // text leaves. A 15.5 MiB markdown leaves less than the margin.
+        let doc = doc_with_pictures(&[png_uri(64, 64, false)]);
+        let big = format!(
+            "{}<!-- image -->",
+            "x".repeat(15 * 1024 * 1024 + 512 * 1024)
+        );
+        let m = map_document(&doc, &big, &crop_opts()).unwrap();
+        assert!(m.images[0].image.is_empty());
+        let m = map_document(&doc, "<!-- image -->", &crop_opts()).unwrap();
+        assert!(!m.images[0].image.is_empty());
+    }
+
+    #[test]
+    fn the_whole_response_stays_under_the_message_cap() {
+        // 12 MiB of markdown is a supported response. Crops plus the rest
+        // must still fit one message.
+        let doc = doc_with_pictures(&[png_uri(200, 200, true), png_uri(200, 200, true)]);
+        let md = "x".repeat(15 * 1024 * 1024 + 700 * 1024);
+        let m = map_document(&doc, &md, &crop_opts()).unwrap();
+        let crops: usize = m.images.iter().map(|i| i.image.len()).sum();
+        assert!(
+            md.len() + crops + m.reading_document_json.len() < crate::service::MAX_MESSAGE_BYTES
+        );
+    }
+
+    #[test]
+    fn the_first_crop_over_the_budget_stops_the_rest() {
+        // A later, smaller picture must not be decoded once the budget has
+        // run out: its decode costs CPU and memory for a crop that is dropped
+        // anyway, and skipping around would also send crops out of order.
+        let big = png_uri(200, 200, true);
+        let doc = doc_with_pictures(&[big, png_uri(8, 8, false)]);
+        let one = map_document(&doc, "", &crop_opts()).unwrap().images[0]
+            .image
+            .len();
+        let m = map_document_with_budget(&doc, "", &crop_opts(), one / 2).unwrap();
+        assert!(m.images[0].image.is_empty());
+        assert!(m.images[1].image.is_empty());
+    }
+
+    #[test]
+    fn a_crop_wider_than_a_page_render_is_refused_before_decoding() {
+        let img = image::GrayImage::from_pixel(9000, 2, image::Luma([7]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        );
+        let doc = doc_with_pictures(&[uri]);
+        let m = map_document(&doc, "", &crop_opts()).unwrap();
+        assert!(m.images[0].image.is_empty());
     }
 
     #[test]
