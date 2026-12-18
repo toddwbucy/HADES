@@ -453,6 +453,28 @@ Delete a document and all connected edges.
 |---------------|----------|----------|-------------------|
 | `document_id` | `string` | required | Full `_id` string |
 
+For a `documents` row, the purge removes the metadata row, its `chunks` and
+`embeddings`, and its `figures` and `figure_embeddings` rows, in one query, so
+all of it commits or none of it does. A purged image is then gone from the
+`db.query` figures list, and `db.figure` answers `NOT_FOUND` for its key.
+A database ingested before s15 has no figure collections. Its purge skips them
+and reports 0 for each.
+
+`deleted` counts the rows removed from each collection, and `total_deleted` is
+their sum:
+
+```json
+{
+  "document_id": "documents/lake",
+  "deleted": {"metadata": 1, "chunks": 0, "embeddings": 0,
+              "figures": 1, "figure_embeddings": 1},
+  "total_deleted": 3
+}
+```
+
+A `codebase_files` row reports its symbols and edge collections instead and
+has no figure counts.
+
 ---
 
 ## Commands — Database Infrastructure

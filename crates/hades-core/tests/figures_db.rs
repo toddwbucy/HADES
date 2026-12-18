@@ -943,3 +943,108 @@ async fn db_figure_on_a_database_without_figures_is_not_found() {
     })
     .await;
 }
+
+// ── db.purge removes a document's figures with it ───────────────────────
+
+/// `db.purge` through the public service envelope as a local admin.
+async fn purge(pool: &ArangoPool, document_id: &str) -> DaemonResponse {
+    handle_request(
+        pool,
+        &HadesConfig::with_database(pool.database()),
+        ConnectionPolicy::local_admin(),
+        &serde_json::to_vec(&json!({"command":"db.purge","params":{"document_id":document_id}}))
+            .unwrap(),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Purging an image document must not leave its figure listed by `db_query`
+/// with its caption and OCR text, nor a `db_figure` that answers `missing`.
+#[tokio::test]
+async fn purging_an_image_document_removes_its_figures() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_purge", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let picture = ImageRef {
+            caption: "Lake at dawn".into(),
+            ocr_text: "NO SWIMMING".into(),
+            ..Default::default()
+        };
+        let h = harness(pool.clone(), "", vec![picture], &["text", "image"]).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        ingest(&pool, &h, "lake.png", "lake", &lake).await;
+        // Another document's figure row, which the purge must leave alone.
+        crud::insert_documents(
+            &pool,
+            "figures",
+            &[json!({"_key":"other_fig_0","parent_key":"other","kind":"file","index":0})],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows(&pool, "figures", "lake").await.len(), 1);
+        assert_eq!(rows(&pool, "figure_embeddings", "lake").await.len(), 1);
+
+        let purged = purge(&pool, "documents/lake").await;
+        assert!(purged.success, "{purged:?}");
+        let data = purged.data.unwrap();
+        assert_eq!(data["deleted"]["metadata"], 1, "{data}");
+        assert_eq!(data["deleted"]["figures"], 1, "{data}");
+        assert_eq!(data["deleted"]["figure_embeddings"], 1, "{data}");
+        // One metadata row, no passages (the image has no text), one figure
+        // and its vector.
+        assert_eq!(data["total_deleted"], 3, "{data}");
+
+        assert!(rows(&pool, "figures", "lake").await.is_empty());
+        assert!(rows(&pool, "figure_embeddings", "lake").await.is_empty());
+        assert_eq!(rows(&pool, "figures", "other").await.len(), 1);
+
+        let response = search(&pool, &h, json!({"text": query_for(&lake)})).await;
+        assert!(response.success, "{response:?}");
+        let data = response.data.unwrap();
+        assert_eq!(data["figures"], json!([]), "{data}");
+        assert_eq!(data["figures_state"], "ok");
+
+        let fetched = fetch(&pool, ConnectionPolicy::local_admin(), "lake_fig_0").await;
+        assert_eq!(
+            fetched.error_code.as_deref(),
+            Some("NOT_FOUND"),
+            "{fetched:?}"
+        );
+    })
+    .await;
+}
+
+/// A database ingested before s15 has no figure collections. Its purge must
+/// not fail on them (AQL against a missing collection is error 1203).
+#[tokio::test]
+async fn purge_works_on_a_database_without_figure_collections() {
+    with_temp_db("figures_purge_absent", Fixtures::Empty, |pool| async move {
+        let p = profile();
+        for name in [p.metadata, p.chunks, p.embeddings] {
+            crud::create_collection(&pool, name, Some(2)).await.unwrap();
+        }
+        crud::insert_documents(&pool, "documents", &[json!({"_key":"notes"})], false)
+            .await
+            .unwrap();
+        crud::insert_documents(
+            &pool,
+            "chunks",
+            &[json!({"_key":"notes_chunk_0","parent_key":"notes"})],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let purged = purge(&pool, "documents/notes").await;
+        assert!(purged.success, "{purged:?}");
+        let data = purged.data.unwrap();
+        assert_eq!(data["deleted"]["metadata"], 1, "{data}");
+        assert_eq!(data["deleted"]["chunks"], 1, "{data}");
+        assert_eq!(data["deleted"]["figures"], 0, "{data}");
+        assert_eq!(data["deleted"]["figure_embeddings"], 0, "{data}");
+        assert_eq!(data["total_deleted"], 2, "{data}");
+    })
+    .await;
+}

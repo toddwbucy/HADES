@@ -36,6 +36,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     `figure_embeddings` collections. The figure row records `image_sha256`
     over the file's bytes, with the image's width, height and MIME type. Any
     OCR text is also stored as passages. A re-ingest replaces the figure.
+  - `db.purge` of a document also removes its `figures` and
+    `figure_embeddings` rows in the same query, and counts them in `deleted`
+    and `total_deleted`. A database with no figure collections purges as
+    before and reports 0 for each.
   - `db.query` lists figures beside the passages in `figures`, with
     `figure_count`, ranked by image vector against the same query. Each entry
     names a `figure_key` and its `source_rel` and carries no image.

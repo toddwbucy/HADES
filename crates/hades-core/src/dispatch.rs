@@ -2577,20 +2577,56 @@ mod handlers {
         })?;
 
         let fk = profile.foreign_key;
-        let aql = format!(
-            "LET meta = (FOR d IN @@meta FILTER d._key == @key REMOVE d IN @@meta RETURN 1) \
-             LET chunks = (FOR d IN @@chunks FILTER d.{fk} == @key REMOVE d IN @@chunks RETURN 1) \
-             LET embs = (FOR d IN @@embs FILTER d.{fk} == @key REMOVE d IN @@embs RETURN 1) \
-             RETURN {{ metadata: LENGTH(meta), chunks: LENGTH(chunks), embeddings: LENGTH(embs) }}"
-        );
-
-        let bind = json!({
+        let mut lets = vec![
+            "LET meta = (FOR d IN @@meta FILTER d._key == @key REMOVE d IN @@meta RETURN 1)"
+                .to_string(),
+            format!(
+                "LET chunks = (FOR d IN @@chunks FILTER d.{fk} == @key REMOVE d IN @@chunks RETURN 1)"
+            ),
+            format!(
+                "LET embs = (FOR d IN @@embs FILTER d.{fk} == @key REMOVE d IN @@embs RETURN 1)"
+            ),
+        ];
+        let mut fields = vec![
+            "metadata: LENGTH(meta)".to_string(),
+            "chunks: LENGTH(chunks)".to_string(),
+            "embeddings: LENGTH(embs)".to_string(),
+        ];
+        let mut bind = json!({
             "@meta": profile.metadata,
             "@chunks": profile.chunks,
             "@embs": profile.embeddings,
             "key": key,
         });
+        let mut counted = vec!["metadata", "chunks", "embeddings"];
 
+        // A document's figures and their vectors go with it (s15), or a purged
+        // image stays listed by `db_query` with its caption and OCR text, and
+        // `db_figure` answers `missing` for a picture nobody stored any more.
+        // Both rows carry the profile's foreign key, as `file_figure_rows`
+        // writes them. A database ingested before s15 has neither collection,
+        // and AQL naming a missing one fails with 1203, so each joins the
+        // same single query only when it exists; one that does not counts 0.
+        if let (Some(figures), Some(figure_embeddings)) =
+            (profile.figures, profile.figure_embeddings)
+        {
+            for (field, var, collection) in [
+                ("figures", "figs", figures),
+                ("figure_embeddings", "fig_embs", figure_embeddings),
+            ] {
+                counted.push(field);
+                if collection_exists(pool, collection).await? {
+                    lets.push(format!(
+                        "LET {var} = (FOR d IN @@{var} FILTER d.{fk} == @key REMOVE d IN @@{var} RETURN 1)"
+                    ));
+                    fields.push(format!("{field}: LENGTH({var})"));
+                    bind[format!("@{var}")] = json!(collection);
+                }
+            }
+        }
+
+        // One query, so the whole cascade commits or none of it does.
+        let aql = format!("{} RETURN {{ {} }}", lets.join(" "), fields.join(", "));
         let result = query::query_single(pool, &aql, Some(&bind), ExecutionTarget::Writer)
             .await
             .map_err(|e| HandlerError::Query {
@@ -2598,10 +2634,16 @@ mod handlers {
                 source: e,
             })?;
 
-        let counts = result.unwrap_or(json!({"metadata": 0, "chunks": 0, "embeddings": 0}));
-        let total = counts["metadata"].as_u64().unwrap_or(0)
-            + counts["chunks"].as_u64().unwrap_or(0)
-            + counts["embeddings"].as_u64().unwrap_or(0);
+        let mut counts = result.unwrap_or_else(|| json!({}));
+        for field in &counted {
+            if counts.get(*field).is_none() {
+                counts[*field] = json!(0);
+            }
+        }
+        let total: u64 = counted
+            .iter()
+            .map(|field| counts[*field].as_u64().unwrap_or(0))
+            .sum();
 
         Ok(json!({
             "document_id": document_id,
