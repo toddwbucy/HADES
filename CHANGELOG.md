@@ -39,7 +39,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   - Ingest turns an image upright by its EXIF orientation before embedding
     it, as `db.figure` does before showing it, so a phone portrait photo is
     not embedded on its side. The recorded width and height are the upright
-    ones.
+    ones. The image is embedded with the profile's passage task
+    (`retrieval.passage`) whatever `--task` names for the text.
   - `db.purge` of a document also removes its `figures` and
     `figure_embeddings` rows in the same query, and counts them in `deleted`
     and `total_deleted`. A database with no figure collections purges as

@@ -92,6 +92,30 @@ async fn harness(
     images: Vec<ImageRef>,
     modalities: &[&str],
 ) -> Harness {
+    harness_with(
+        pool,
+        text,
+        images,
+        modalities,
+        PipelineConfig::default(),
+        None,
+    )
+    .await
+}
+
+/// Embedder request bodies, as the recording mock saw them.
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+/// [`harness`] with the pipeline config given, and the embedder recording
+/// every request body into `log` when one is given.
+async fn harness_with(
+    pool: ArangoPool,
+    text: &'static str,
+    images: Vec<ImageRef>,
+    modalities: &[&str],
+    config: PipelineConfig,
+    log: Option<&mut Option<Requests>>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let extract_path = dir.path().join("extract.sock");
     let embed_path = dir.path().join("embed.sock");
@@ -113,8 +137,15 @@ async fn harness(
             .await
             .unwrap();
     });
-    let embedder =
-        embedding_mock::start_embedder_with_modalities(&embed_path, 100, modalities).await;
+    let embedder = match log {
+        Some(log) => {
+            let (embedder, requests) =
+                embedding_mock::start_embedder_recording(&embed_path, 100, modalities).await;
+            *log = Some(requests);
+            embedder
+        }
+        None => embedding_mock::start_embedder_with_modalities(&embed_path, 100, modalities).await,
+    };
     let pipeline = Pipeline::new(
         ExtractionClient::connect_unix_at(&extract_path)
             .await
@@ -125,7 +156,7 @@ async fn harness(
             // The CLI asks for no pictures on ordinary documents; an image file
             // must ask regardless.
             extract_options: Default::default(),
-            ..PipelineConfig::default()
+            ..config
         },
     );
     Harness {
@@ -1045,6 +1076,48 @@ async fn purge_works_on_a_database_without_figure_collections() {
         assert_eq!(data["deleted"]["figures"], 0, "{data}");
         assert_eq!(data["deleted"]["figure_embeddings"], 0, "{data}");
         assert_eq!(data["total_deleted"], 2, "{data}");
+    })
+    .await;
+}
+
+// ── images embed with the profile's passage task ────────────────────────
+
+/// The spec embeds pictures with the passage task (Jina's `retrieval`
+/// adapter). `--task` picks the text adapter only: `code` there must not send
+/// an image through the code adapter.
+#[tokio::test]
+async fn an_image_embeds_with_the_passage_task_whatever_the_text_task() {
+    with_temp_db("figures_passage_task", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let mut log = None;
+        let config = PipelineConfig {
+            embed_task: "code".into(),
+            ..PipelineConfig::default()
+        };
+        let h = harness_with(
+            pool.clone(),
+            "",
+            vec![],
+            &["text", "image"],
+            config,
+            Some(&mut log),
+        )
+        .await;
+        let path = write(
+            h.dir.path(),
+            "photo.png",
+            &image_bytes(image::ImageFormat::Png, 10),
+        );
+
+        let result = h.pipeline.process_document(&path, "photo", &OneChunk).await;
+        assert!(result.success, "{result:?}");
+        let requests = log.unwrap().lock().unwrap().clone();
+        let images: Vec<&Value> = requests
+            .iter()
+            .filter(|r| r.get("images").is_some())
+            .collect();
+        assert_eq!(images.len(), 1, "{requests:?}");
+        assert_eq!(images[0]["task"], "retrieval.passage", "{:?}", images[0]);
     })
     .await;
 }

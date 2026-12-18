@@ -439,11 +439,15 @@ impl Pipeline {
 
         // The picture first: a text-only backend refuses it by name before any
         // text is embedded, and nothing is stored for a figure with no vector.
+        // A picture is a passage whatever `--task` picked for the text: the
+        // spec embeds images with the profile's passage task (Jina's
+        // `retrieval` adapter), and `db_query` searches figures with the
+        // matching query task. `code` would put it in another adapter's space.
         let image_embed = self
             .embedder
             .embed_images(
                 std::slice::from_ref(&prepared.embed_png),
-                &self.config.embed_task,
+                self.config.profile.passage_task,
             )
             .await?;
         let [vector] = image_embed.embeddings.as_slice() else {
