@@ -1,9 +1,13 @@
 """The retrieval scorer must count only the expected passage, and never a near miss."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     'retrieval_eval', Path(__file__).resolve().parents[1] / 'check_retrieval_eval.py')
@@ -86,6 +90,16 @@ class LoadQuestions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'quote'):
             evaluation.load_questions(write([question(expected=[{'doc': 'paper', 'quote': ' '}])]))
 
+    def test_a_root_that_is_not_an_object_is_refused(self):
+        path = write([])
+        path.write_text('[]')
+        with self.assertRaisesRegex(ValueError, 'object'):
+            evaluation.load_questions(path)
+
+    def test_a_question_that_is_not_an_object_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'object'):
+            evaluation.load_questions(write([question('q01'), None]))
+
     def test_the_shipped_set_has_twenty_questions_and_nineteen_scored(self):
         rows = evaluation.load_questions(QUESTIONS)
         self.assertEqual(len(rows), 20)
@@ -125,6 +139,31 @@ class Score(unittest.TestCase):
         report = evaluation.score(peer, 'mcp_eval', [question('q01')])
         self.assertEqual(report['plain']['questions'][0]['top'],
                          [{'doc': 'paper', 'chunk': 3, 'score': 0.5}])
+
+class Main(unittest.TestCase):
+    def test_a_missing_question_file_fails_before_connecting(self):
+        # A missing file used to become an empty list, so the run reported
+        # success without asking one question (CodeRabbit on #273).
+        connected = []
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                connected.append(args)
+
+        token = write([])
+        token.write_text('secret\n')
+        argv = ['check_retrieval_eval.py', '--url', 'http://127.0.0.1:1/mcp', '--token-file', str(token),
+                '--database', 'mcp_eval', '--questions', str(token.with_name('no-such-questions.json'))]
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(evaluation.mcp_check, 'McpClient', Client), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = evaluation.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual(code, 1)
+        self.assertFalse(report['success'])
+        self.assertIn('no-such-questions.json', report['error'])
+        self.assertEqual(connected, [])
+
 
 if __name__ == '__main__':
     unittest.main()

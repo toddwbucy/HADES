@@ -71,11 +71,16 @@ def passes(summary, bar=PASS_AT_FIVE):
 
 def load_questions(path):
     """Read and check the question file, refusing anything the scorer could miscount."""
-    rows = json.loads(Path(path).read_text(encoding='utf-8')).get('questions')
+    document = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(document, dict):
+        raise ValueError('question file must be a JSON object')
+    rows = document.get('questions')
     if not isinstance(rows, list) or not rows:
         raise ValueError('question file must hold a nonempty "questions" list')
     seen = set()
     for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('every question must be a JSON object')
         qid = row.get('id')
         if not isinstance(qid, str) or not qid:
             raise ValueError('every question needs an id')
@@ -156,6 +161,9 @@ def main():
     args = parser.parse_args()
     report = {'success': False, 'database': args.database}
     try:
+        # Load before connecting: a missing or malformed file must fail the run,
+        # not become an empty set that reports success with no question asked.
+        questions = load_questions(args.questions)
         tokens = [line.strip() for line in args.token_file.read_text().splitlines()
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
@@ -164,13 +172,9 @@ def main():
         client.connect()
         if args.ingest:
             ingest(client, args.database, args.ingest, args.timeout, report)
-        questions = load_questions(args.questions) if args.questions.exists() else []
-        if questions:
-            report.update(score(client, args.database, questions))
-            report['pass_bar'] = {'mode': 'plain', 'hit_at_5': PASS_AT_FIVE}
-            report['success'] = passes(report['plain']['summary'])
-        else:
-            report['success'] = 'ingest' in report
+        report.update(score(client, args.database, questions))
+        report['pass_bar'] = {'mode': 'plain', 'hit_at_5': PASS_AT_FIVE}
+        report['success'] = passes(report['plain']['summary'])
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         report['error'] = str(error)
     encoded = json.dumps(report, indent=2) + '\n'
