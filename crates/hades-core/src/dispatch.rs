@@ -1833,8 +1833,13 @@ mod handlers {
             });
         }
         // `db.figure` has no collection argument: figures are stored only
-        // under the default profile (the codebase profile names none).
-        let profile = CollectionProfile::default_profile();
+        // under the profile named `default` (the codebase profile names none).
+        // Chosen by name, not by `CollectionProfile::default_profile()`, which
+        // follows `HADES_DEFAULT_COLLECTION`: a daemon run with that set to
+        // `codebase` would otherwise fail every figure fetch.
+        let profile = CollectionProfile::get("default").ok_or_else(|| {
+            HandlerError::ServiceError("no collection profile is named 'default'".into())
+        })?;
         let figures_col = profile.figures.ok_or_else(|| {
             HandlerError::ServiceError("the default profile names no figures collection".into())
         })?;

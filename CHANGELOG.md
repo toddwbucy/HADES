@@ -66,6 +66,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     endpoint. It defaults to the `--mcp-ingest-root` list. With neither, the
     endpoint serves no picture. The scope comes from the transport and never
     from the request.
+  - `db.figure` reads from the `default` profile whatever
+    `HADES_DEFAULT_COLLECTION` names. With that set to `codebase`, every fetch
+    failed, since the codebase profile stores no figures.
 - `ingest.status` reports `partial` for a background ingest that stored some
   files and failed others, so a poller can tell it from one that stored
   nothing. The tree envelope carries the same `outcome` field
