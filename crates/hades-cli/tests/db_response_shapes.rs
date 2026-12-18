@@ -940,6 +940,7 @@ async fn search_envelope_reports_structural_disposition() {
         // A database without figure collections lists none, and still succeeds.
         assert_eq!(envelope["data"]["figures"], json!([]));
         assert_eq!(envelope["data"]["figure_count"], 0);
+        assert_eq!(envelope["data"]["figures_state"], "absent");
     }
 }
 

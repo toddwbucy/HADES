@@ -530,6 +530,7 @@ async fn a_search_returns_figures_beside_passages() {
         let list = figures(&data);
         assert_eq!(list.len(), 2, "{data}");
         assert_eq!(data["figure_count"], 2);
+        assert_eq!(data["figures_state"], "ok");
         assert_eq!(list[0]["figure_key"], "lake_fig_0");
         assert_eq!(list[0]["parent_key"], "lake");
         assert_eq!(list[0]["kind"], "file");
@@ -658,6 +659,7 @@ async fn a_database_without_figure_collections_returns_no_figures() {
         assert_eq!(data["results"].as_array().unwrap().len(), 1, "{data}");
         assert_eq!(data["figures"], json!([]));
         assert_eq!(data["figure_count"], 0);
+        assert_eq!(data["figures_state"], "absent");
     })
     .await;
 }
@@ -683,6 +685,141 @@ async fn ocr_text_in_a_result_is_cut_to_500_characters() {
         let data = response.data.unwrap();
         assert_eq!(figures(&data).len(), 1, "{data}");
         assert_eq!(figures(&data)[0]["ocr_text"], "ü".repeat(500));
+    })
+    .await;
+}
+
+/// A figure scan that fails must not take the passages with it: the text
+/// results come back unchanged and the figures part names its own failure
+/// (s15/g6 anti-goal: the s14 text scores do not drop).
+#[tokio::test]
+async fn a_broken_figure_vector_does_not_cost_the_text_results() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_broken", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let h = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &h, "notes.txt", "notes", b"harbour survey notes").await;
+        let mut vector = vec![0.0; 2048];
+        vector[5] = 1.0;
+        crud::insert_documents(
+            &pool,
+            "figures",
+            &[json!({"_key":"bad_fig_0","parent_key":"bad","kind":"file","index":0})],
+            false,
+        )
+        .await
+        .unwrap();
+        crud::insert_documents(
+            &pool,
+            "figure_embeddings",
+            &[
+                json!({"_key":"bad_fig_0_emb","figure_key":"bad_fig_0","parent_key":"bad",
+                     "model":"some/other-model","dimension":2048,"embedding":vector}),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let off = search(&pool, &h, json!({"text": "harbour", "figure_limit": 0})).await;
+        assert!(off.success, "{off:?}");
+        let off = off.data.unwrap();
+        let on = search(&pool, &h, json!({"text": "harbour"})).await;
+        assert!(on.success, "{on:?}");
+        let on = on.data.unwrap();
+        assert_eq!(on["results"], off["results"]);
+        assert_eq!(on["result_count"], 1, "{on}");
+        assert_eq!(on["figures"], json!([]));
+        assert_eq!(on["figure_count"], 0);
+        assert_eq!(on["figures_state"], "failed");
+        let error = on["figures_error"].as_str().expect("figures_error string");
+        assert!(!error.is_empty());
+        // The message names the cause, not only the step that failed.
+        assert!(error.contains("incompatible"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn text_results_are_identical_with_figures_on_and_off() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_on_off", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let lake = image_bytes(image::ImageFormat::Png, 10);
+        let images = harness(pool.clone(), "", vec![], &["text", "image"]).await;
+        ingest(&pool, &images, "lake.png", "lake", &lake).await;
+        let text = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &text, "notes.txt", "notes", b"harbour survey notes").await;
+
+        let off = search(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "figure_limit": 0}),
+        )
+        .await;
+        assert!(off.success, "{off:?}");
+        let off = off.data.unwrap();
+        let on = search(
+            &pool,
+            &images,
+            json!({"text": query_for(&lake), "figure_limit": 3}),
+        )
+        .await;
+        assert!(on.success, "{on:?}");
+        let on = on.data.unwrap();
+        assert!(!off["results"].as_array().unwrap().is_empty(), "{off}");
+        assert_eq!(on["results"], off["results"]);
+        assert_eq!(off["figures_state"], "off");
+        assert_eq!(on["figures_state"], "ok");
+        assert_eq!(figures(&on).len(), 1, "{on}");
+        assert!(off.get("figures_error").is_none(), "{off}");
+        assert!(on.get("figures_error").is_none(), "{on}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn figures_state_names_why_the_list_is_empty() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db("figures_state", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let h = harness(
+            pool.clone(),
+            "harbour survey notes",
+            vec![],
+            &["text", "image"],
+        )
+        .await;
+        ingest(&pool, &h, "notes.txt", "notes", b"harbour survey notes").await;
+
+        // Present but empty: the scan ran and matched nothing.
+        let empty = search(&pool, &h, json!({"text": "harbour"})).await;
+        assert!(empty.success, "{empty:?}");
+        let empty = empty.data.unwrap();
+        assert_eq!(empty["figures"], json!([]));
+        assert_eq!(empty["figures_state"], "ok");
+
+        let p = profile();
+        for name in [p.figures.unwrap(), p.figure_embeddings.unwrap()] {
+            crud::drop_collection(&pool, name, false).await.unwrap();
+        }
+        let absent = search(&pool, &h, json!({"text": "harbour"})).await;
+        assert!(absent.success, "{absent:?}");
+        let absent = absent.data.unwrap();
+        assert_eq!(absent["figures"], json!([]));
+        assert_eq!(absent["figures_state"], "absent");
     })
     .await;
 }

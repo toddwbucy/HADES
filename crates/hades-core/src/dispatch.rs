@@ -5837,49 +5837,76 @@ mod handlers {
         // 7. Figures, ranked by the same query vector. Hybrid and structural
         //    above touched `results` only: a picture has no passage text to
         //    match terms against, so it keeps its vector score (s15/g6).
-        let figures = if figure_limit == 0 {
-            Vec::new()
-        } else {
-            match (profile.figures, profile.figure_embeddings) {
-                (Some(figures_col), Some(vectors_col)) => {
-                    rank_figures(
-                        pool,
-                        FigureScan {
-                            figures_col,
-                            vectors_col,
-                            metadata_col: profile.metadata,
-                            foreign_key: fk,
-                            query: query_vec,
-                            model: &embed_result.model,
-                            limit: figure_limit,
-                            limits,
-                        },
-                        admission.clone(),
-                    )
-                    .await?
-                }
-                // The codebase profile stores no figures.
-                _ => Vec::new(),
-            }
-        };
-
-        // One budget for everything the response carries, so a figures list
-        // cannot push a full page of passages over the transport cap.
+        //
+        //    Figures never cost the passages (g6 anti-goal: the s14 text
+        //    scores do not drop). Any failure in this part, from the probes
+        //    through the join, is reported beside the unchanged `results` as
+        //    `figures_state: "failed"` with the cause, never as a failed search.
         let encoded = |v: &Vec<Value>| {
             serde_json::to_vec(v)
                 .map(|b| b.len())
                 .map_err(|e| HandlerError::ServiceError(e.to_string()))
         };
-        if encoded(&results)? + encoded(&figures)? > 1024 * 1024 {
+        let results_bytes = encoded(&results)?;
+        if results_bytes > 1024 * 1024 {
             return Err(HandlerError::InvalidParameter {
                 name: "limit".into(),
-                reason: "search result byte budget exceeded; request fewer results or a \
-                         smaller figure_limit"
-                    .into(),
+                reason: "search result byte budget exceeded; request fewer results".into(),
             });
         }
+        let scanned = if figure_limit == 0 {
+            FigureOutcome::Off
+        } else {
+            match (profile.figures, profile.figure_embeddings) {
+                (Some(figures_col), Some(vectors_col)) => {
+                    let scan = FigureScan {
+                        figures_col,
+                        vectors_col,
+                        metadata_col: profile.metadata,
+                        query: query_vec,
+                        model: &embed_result.model,
+                        limit: figure_limit,
+                        limits,
+                    };
+                    match rank_figures(pool, scan, admission.clone()).await {
+                        Ok(Some(figures)) => {
+                            // One budget for everything the response carries;
+                            // past it, the figures go and the passages stay.
+                            match encoded(&figures) {
+                                Ok(n) if results_bytes + n <= 1024 * 1024 => {
+                                    FigureOutcome::Ok(figures)
+                                }
+                                Ok(_) => FigureOutcome::Failed(
+                                    "figures would push the search past its 1 MiB result \
+                                     budget; request fewer results or a smaller figure_limit"
+                                        .into(),
+                                ),
+                                Err(e) => FigureOutcome::Failed(error_chain(&e)),
+                            }
+                        }
+                        Ok(None) => FigureOutcome::Absent,
+                        Err(e) => FigureOutcome::Failed(error_chain(&e)),
+                    }
+                }
+                // The codebase profile stores no figures.
+                _ => FigureOutcome::Absent,
+            }
+        };
+        let (figures, figures_state, figures_error) = match scanned {
+            FigureOutcome::Off => (Vec::new(), "off", None),
+            FigureOutcome::Absent => (Vec::new(), "absent", None),
+            FigureOutcome::Ok(figures) => (figures, "ok", None),
+            FigureOutcome::Failed(error) => {
+                tracing::warn!(
+                    database = %pool.database(),
+                    error = %error,
+                    "figure search failed; returning passages without figures"
+                );
+                (Vec::new(), "failed", Some(error))
+            }
+        };
 
-        Ok(json!({
+        let mut response = json!({
             "query": text,
             "collection": profile_name,
             "model": embed_result.model,
@@ -5891,7 +5918,36 @@ mod handlers {
             "structural_reason": structural_reason,
             "figure_count": figures.len(),
             "figures": figures,
-        }))
+            "figures_state": figures_state,
+        });
+        if let Some(error) = figures_error {
+            response["figures_error"] = json!(error);
+        }
+        Ok(response)
+    }
+
+    /// What the figures part of a legacy search came to. Each maps to one
+    /// `figures_state` value, so an agent can tell "nothing matched" (`ok`
+    /// with `[]`) from "this database has no figures" (`absent`), "you asked
+    /// for none" (`off`) and "the figures part broke" (`failed`).
+    enum FigureOutcome {
+        Off,
+        Absent,
+        Ok(Vec<Value>),
+        Failed(String),
+    }
+
+    /// An error and every source under it, because `HandlerError::Query`
+    /// prints only its context and `figures_error` must name the cause.
+    fn error_chain(error: &dyn std::error::Error) -> String {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        message
     }
 
     /// What one figure scan reads and how far it may go.
@@ -5899,7 +5955,6 @@ mod handlers {
         figures_col: &'static str,
         vectors_col: &'static str,
         metadata_col: &'static str,
-        foreign_key: &'static str,
         query: &'a [f32],
         model: &'a str,
         limit: u32,
@@ -5939,8 +5994,8 @@ mod handlers {
     /// Rank stored figure vectors against the query vector and join each hit
     /// to its figure row and its document's `source_rel` (s15/g6 design 7).
     ///
-    /// A database ingested before s15 has neither collection and gets an empty
-    /// list rather than a failed search. The scan reuses `TopK` and the text
+    /// `None` means a figure collection is absent: a database ingested before
+    /// s15 has neither, and its search lists no figures. The scan reuses `TopK` and the text
     /// scan's fold limits and admission, so it is bounded and validated the
     /// same way: the fetch names `figure_key` `chunk_key`, which is the row
     /// shape `TopK::insert` checks, and a vector from another model fails the
@@ -5949,21 +6004,21 @@ mod handlers {
         pool: &ArangoPool,
         scan: FigureScan<'_>,
         admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
-    ) -> Result<Vec<Value>, HandlerError> {
+    ) -> Result<Option<Vec<Value>>, HandlerError> {
         if !collection_exists(pool, scan.vectors_col).await?
             || !collection_exists(pool, scan.figures_col).await?
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let fk = scan.foreign_key;
-        let fetch_aql = format!(
-            "FOR emb IN @@embeddings RETURN {{ chunk_key: emb.figure_key, \
-             {fk}: emb.{fk}, model: emb.model, dimension: emb.dimension, embedding: emb.embedding }}"
-        );
+        // Design section 4 names the field `parent_key` on every
+        // `figure_embeddings` row, whatever the profile's foreign key is.
+        let fetch_aql = "FOR emb IN @@embeddings RETURN { chunk_key: emb.figure_key, \
+             parent_key: emb.parent_key, model: emb.model, dimension: emb.dimension, \
+             embedding: emb.embedding }";
         let top = crate::retrieval::TopK::new(
             scan.query.to_vec(),
             scan.model.to_string(),
-            fk,
+            "parent_key",
             scan.limit as usize,
         )
         .map_err(|source| HandlerError::Query {
@@ -5972,7 +6027,7 @@ mod handlers {
         })?;
         let top = query::query_fold(
             pool,
-            &fetch_aql,
+            fetch_aql,
             json!({"@embeddings": scan.vectors_col}),
             scan.limits,
             top,
@@ -5986,7 +6041,7 @@ mod handlers {
         })?;
         let items = top.into_items();
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         // Network agents see `source_rel`, never the absolute `source_path`
         // (design section 8). OCR text is cut to 500 characters: enough to
@@ -6042,7 +6097,7 @@ mod handlers {
             context: "bounded figure retrieval failed".into(),
             source,
         })?;
-        Ok(figures)
+        Ok(Some(figures))
     }
 
     // ── Search scoring helpers ────────────────────────────────────────
