@@ -16,6 +16,17 @@ use tonic::{Request, Response, Status};
 #[path = "common/embedding_mock.rs"]
 mod embedding_mock;
 
+/// Every collection the default profile writes in one document transaction.
+/// The figure pair joins it in s15 because re-ingest clears stale figures for
+/// every document, so the transaction names them even for text.
+const PROFILE_COLLECTIONS: [&str; 5] = [
+    "documents",
+    "chunks",
+    "embeddings",
+    "figures",
+    "figure_embeddings",
+];
+
 struct Extractor(&'static str);
 #[tonic::async_trait]
 impl ExtractionService for Extractor {
@@ -60,7 +71,7 @@ impl Drop for Peers {
 #[tokio::test]
 async fn document_overwrite_failure_boundary() {
     with_temp_db("document_replace", Fixtures::Empty, |pool| async move {
-        for collection in ["documents", "chunks", "embeddings"] {
+        for collection in PROFILE_COLLECTIONS {
             crud::create_collection(&pool, collection, Some(2)).await.unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
@@ -166,7 +177,7 @@ mod document_gate;
 #[tokio::test]
 async fn cancelled_pipeline_rolls_back_acknowledged_writes() {
     with_temp_db("document_cancel", Fixtures::Empty, |pool| async move {
-        for collection in ["documents", "chunks", "embeddings"] {
+        for collection in PROFILE_COLLECTIONS {
             crud::create_collection(&pool, collection, Some(2))
                 .await
                 .unwrap();
@@ -339,7 +350,7 @@ async fn assert_generation(pool: &hades_core::db::ArangoPool, text: &str, axis: 
 #[tokio::test]
 async fn competing_pipelines_commit_complete_generations() {
     with_temp_db("document_writers", Fixtures::Empty, |pool| async move {
-        for collection in ["documents", "chunks", "embeddings"] {
+        for collection in PROFILE_COLLECTIONS {
             crud::create_collection(&pool, collection, Some(2))
                 .await
                 .unwrap();
@@ -441,7 +452,10 @@ async fn cleanup_acknowledgment_is_strict_before_document_writes() {
             Reply::page(response),
         ];
         if valid {
-            replies.push(Reply::page(json!({"hasMore":false,"result":[]})));
+            // embeddings, figures and figure_embeddings cleanups (s15).
+            for _ in 0..3 {
+                replies.push(Reply::page(json!({"hasMore":false,"result":[]})));
+            }
             for key in ["doc", "doc_chunk_0", "doc_chunk_0_emb"] {
                 replies.push(Reply::page(
                     json!([{"_key":key,"_rev":"fixture","error":false}]),
@@ -466,7 +480,9 @@ async fn cleanup_acknowledgment_is_strict_before_document_writes() {
         mock.event("GET document/documents/doc").await;
         mock.event("POST cursor").await;
         if valid {
-            mock.event("POST cursor").await;
+            for _ in 0..3 {
+                mock.event("POST cursor").await;
+            }
             for collection in ["documents", "chunks", "embeddings"] {
                 mock.event(&format!("POST document/{collection}?overwriteMode=replace"))
                     .await;
@@ -487,7 +503,7 @@ async fn document_late_windows_persist_exact_mapping_and_profile_provenance() {
     use hades_core::chunking::prechunk::PrechunkConfig;
     const TEXT: &str = "zero one two three four five six seven eight nine ten eleven twelve";
     with_temp_db("document_windows", Fixtures::Empty, |pool| async move {
-        for collection in ["documents", "chunks", "embeddings"] {
+        for collection in PROFILE_COLLECTIONS {
             crud::create_collection(&pool, collection, Some(2))
                 .await
                 .unwrap();

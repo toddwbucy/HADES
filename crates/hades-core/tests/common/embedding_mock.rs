@@ -82,8 +82,10 @@ async fn serve(
                     log.lock().unwrap().push(request.clone());
                 }
                 let data = if let Some(images) = request["images"].as_array() {
-                    (0..images.len())
-                        .map(|i| json!({"index":i,"embedding":vector}))
+                    images
+                        .iter()
+                        .enumerate()
+                        .map(|(i, image)| json!({"index":i,"embedding":image_vector(image)}))
                         .collect::<Vec<_>>()
                 } else if let Some(bounds) = request["late_chunk"]["boundaries"].as_array() {
                     bounds
@@ -107,4 +109,21 @@ async fn serve(
             stream.write_all(response.as_bytes()).await.unwrap();
         }
     })
+}
+
+/// A one-hot vector whose axis is keyed by the image's bytes, never axis 0
+/// (text's), so a test can tell a re-embedded image from a stale one (s15).
+fn image_vector(image: &serde_json::Value) -> Vec<f32> {
+    // FNV-1a over the base64 text: stable, dependency-free, and distinct
+    // enough for a handful of fixture images.
+    let hash = image
+        .as_str()
+        .unwrap_or_default()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    let mut vector = vec![0.0; 2048];
+    vector[1 + (hash % 2047) as usize] = 1.0;
+    vector
 }

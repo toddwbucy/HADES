@@ -6,11 +6,14 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tracing::{debug, error, info, instrument};
 
+use crate::chunking::windows::WindowPlan;
 use crate::chunking::{ChunkingStrategy, TextChunk};
 use crate::db::ArangoPool;
 use crate::db::collections::CollectionProfile;
 use crate::db::keys;
 use crate::db::{ArangoError, transaction};
+use crate::figures::{self, FigureError};
+use crate::ingest_routing::is_image_file;
 use crate::persephone::embedding::{EmbedResult, EmbeddingClient, EmbeddingError};
 use crate::persephone::extraction::{
     ExtractOptions, ExtractResult, ExtractionClient, ExtractionError,
@@ -64,6 +67,24 @@ pub enum PipelineError {
 
     #[error("chunking produced no content")]
     EmptyChunks,
+
+    /// An image file could not be read. Names the file, because the failure
+    /// is about this file and not the services (s15/g6).
+    #[error("cannot read image {file}: {source}")]
+    ImageRead {
+        file: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// An image file could not be turned into a figure, typically because it
+    /// does not decode. Names the file (s15/g6).
+    #[error("image {file}: {source}")]
+    Figure {
+        file: String,
+        #[source]
+        source: FigureError,
+    },
 
     #[error("pipeline error: {0}")]
     Other(String),
@@ -229,6 +250,34 @@ impl Pipeline {
         for &(path, doc_id) in documents {
             let doc_key = keys::normalize_document_key(doc_id);
             let extract_start = Instant::now();
+            // An image file is stored with its figure (s15/g6), which phase 2
+            // does not know how to do, so it runs its whole path here rather
+            // than failing as "no content" or losing its picture.
+            if self.stores_figures_for(path) {
+                let outcome = self.process_image(path, &doc_key, chunker).await;
+                let duration = extract_start.elapsed().as_millis() as u64;
+                results.push(match outcome {
+                    Ok(chunk_count) => DocumentResult {
+                        doc_key,
+                        success: true,
+                        chunk_count,
+                        duration_ms: duration,
+                        error: None,
+                    },
+                    Err(e) => {
+                        error!(doc_key, error = %e, "image ingest failed");
+                        DocumentResult {
+                            doc_key,
+                            success: false,
+                            chunk_count: 0,
+                            duration_ms: duration,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                });
+                extractions.push(None);
+                continue;
+            }
             match self
                 .extractor
                 .extract_file(path, self.config.extract_options.clone())
@@ -320,6 +369,9 @@ impl Pipeline {
         chunker: &(dyn ChunkingStrategy + Send + Sync),
     ) -> Result<usize, PipelineError> {
         crate::embedding_profile::admission::require_legacy(&self.db, "document ingestion").await?;
+        if self.stores_figures_for(file_path) {
+            return self.process_image(file_path, doc_key, chunker).await;
+        }
         // 1. Extract
         let extract_result = self
             .extractor
@@ -331,6 +383,114 @@ impl Pipeline {
             .await
     }
 
+    /// Whether `path` is an image file this pipeline stores as a figure: the
+    /// extension says image and the profile names somewhere to put figures.
+    /// A profile without figure collections keeps the plain document path.
+    fn stores_figures_for(&self, path: &Path) -> bool {
+        let profile = self.config.profile;
+        is_image_file(path) && profile.figures.is_some() && profile.figure_embeddings.is_some()
+    }
+
+    /// An image file: one document, passages only if OCR found text, and
+    /// exactly one figure of kind `file` with its own image vector (s15/g6,
+    /// design section 5).
+    ///
+    /// The file is decoded before anything else, so an undecodable image fails
+    /// by name without spending extraction or embedding on it. "No content"
+    /// from the extractor is not a failure here: a photo with no text is still
+    /// a picture worth finding.
+    async fn process_image(
+        &self,
+        file_path: &Path,
+        doc_key: &str,
+        chunker: &(dyn ChunkingStrategy + Send + Sync),
+    ) -> Result<usize, PipelineError> {
+        let file = file_path.display().to_string();
+        let bytes =
+            tokio::fs::read(file_path)
+                .await
+                .map_err(|source| PipelineError::ImageRead {
+                    file: file.clone(),
+                    source,
+                })?;
+        let prepared = figures::prepare_image(&bytes)
+            .map_err(|source| PipelineError::Figure { file, source })?;
+        drop(bytes);
+
+        // Pictures are asked for whatever the configured options say: the
+        // class and OCR fields of the figure come from them.
+        let options = ExtractOptions {
+            extract_images: true,
+            ..self.config.extract_options.clone()
+        };
+        let extract_result = match self.extractor.extract_file(file_path, options).await {
+            Ok(result) => result,
+            Err(ExtractionError::NoContent) => ExtractResult {
+                reading_document_json: String::new(),
+                full_text: String::new(),
+                tables: Vec::new(),
+                equations: Vec::new(),
+                images: Vec::new(),
+                metadata: Default::default(),
+                source_type: hades_proto::extraction::SourceType::Unknown,
+            },
+            Err(e) => return Err(e.into()),
+        };
+
+        // The picture first: a text-only backend refuses it by name before any
+        // text is embedded, and nothing is stored for a figure with no vector.
+        let image_embed = self
+            .embedder
+            .embed_images(
+                std::slice::from_ref(&prepared.embed_png),
+                &self.config.embed_task,
+            )
+            .await?;
+        let [vector] = image_embed.embeddings.as_slice() else {
+            return Err(PipelineError::Other(format!(
+                "image embedding count mismatch: expected 1, got {}",
+                image_embed.embeddings.len()
+            )));
+        };
+
+        let text = if extract_result.full_text.trim().is_empty() {
+            None
+        } else {
+            self.embed_text(&extract_result, chunker).await?
+        };
+
+        // Class and OCR fields only when docling saw exactly one picture: with
+        // several, nothing says which one is the file, and an image file yields
+        // one figure, never one per picture inside it (design section 5).
+        let picture = match extract_result.images.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        };
+        let rows = figures::file_figure_rows(
+            self.config.profile,
+            doc_key,
+            &prepared,
+            picture,
+            vector,
+            &image_embed.model,
+            image_embed.dimension,
+        );
+        let (model, dimension) = match &text {
+            Some(t) => (t.embed_result.model.as_str(), t.embed_result.dimension),
+            None => (image_embed.model.as_str(), image_embed.dimension),
+        };
+        self.store(
+            doc_key,
+            &extract_result,
+            text.as_ref(),
+            vec![rows],
+            model,
+            dimension,
+        )
+        .await?;
+        Ok(text.map_or(0, |t| t.chunks.len()))
+    }
+
     /// Chunk extracted text, embed chunks, store in ArangoDB.
     async fn chunk_embed_store(
         &self,
@@ -338,6 +498,33 @@ impl Pipeline {
         extract_result: &ExtractResult,
         chunker: &(dyn ChunkingStrategy + Send + Sync),
     ) -> Result<usize, PipelineError> {
+        let text = self
+            .embed_text(extract_result, chunker)
+            .await?
+            .ok_or(PipelineError::EmptyChunks)?;
+
+        // 4. Store
+        self.store(
+            doc_key,
+            extract_result,
+            Some(&text),
+            Vec::new(),
+            &text.embed_result.model,
+            text.embed_result.dimension,
+        )
+        .await?;
+
+        Ok(text.chunks.len())
+    }
+
+    /// Chunk and embed the extracted text. `None` when the chunker yields
+    /// nothing: a text document turns that into `EmptyChunks`, an image file
+    /// stores its figure alone.
+    async fn embed_text(
+        &self,
+        extract_result: &ExtractResult,
+        chunker: &(dyn ChunkingStrategy + Send + Sync),
+    ) -> Result<Option<EmbeddedText>, PipelineError> {
         let window = self
             .config
             .prechunk
@@ -346,7 +533,7 @@ impl Pipeline {
             .map_err(|e| PipelineError::Other(e.to_string()))?;
         let input = chunker.chunk(&extract_result.full_text);
         if input.is_empty() {
-            return Err(PipelineError::EmptyChunks);
+            return Ok(None);
         }
         let (chunks, parents, embed_result, window_plan) = crate::chunking::prechunk::embed_chunks(
             &self.embedder,
@@ -370,35 +557,40 @@ impl Pipeline {
                 embed_result.embeddings.len()
             )));
         }
-
-        // 4. Store
-        self.store(
-            doc_key,
-            extract_result,
-            &chunks,
-            &embed_result,
-            &parents,
-            window.tokens,
-            window_plan.as_ref(),
-        )
-        .await?;
-
-        Ok(chunks.len())
+        Ok(Some(EmbeddedText {
+            chunks,
+            parents,
+            embed_result,
+            window_tokens: window.tokens,
+            window_plan,
+        }))
     }
 
-    /// Store metadata, chunks, and embeddings in ArangoDB.
-    #[allow(clippy::too_many_arguments)]
+    /// Store metadata, chunks, embeddings and figures in one transaction.
+    ///
+    /// `text` is absent for an image file with no text. `figure_rows` pairs a
+    /// `figures` row with its `figure_embeddings` row. `embedding_model` and
+    /// `embedding_dimension` describe whichever embedding ran, text first.
     async fn store(
         &self,
         doc_key: &str,
         extract_result: &ExtractResult,
-        chunks: &[TextChunk],
-        embed_result: &EmbedResult,
-        parents: &[usize],
-        window_tokens: u32,
-        window_plan: Option<&crate::chunking::windows::WindowPlan>,
+        text: Option<&EmbeddedText>,
+        figure_rows: Vec<(Value, Value)>,
+        embedding_model: &str,
+        embedding_dimension: u32,
     ) -> Result<(), PipelineError> {
         let profile = self.config.profile;
+        let (chunks, parents, window_tokens, window_plan): (&[TextChunk], &[usize], u32, _) =
+            match text {
+                Some(t) => (
+                    &t.chunks,
+                    &t.parents,
+                    t.window_tokens,
+                    t.window_plan.as_ref(),
+                ),
+                None => (&[], &[], 0, None),
+            };
 
         // -- Metadata document ---------------------------------------------
         let metadata_doc = json!({
@@ -408,8 +600,8 @@ impl Pipeline {
             "equations": extract_result.equations.len(),
             "images": extract_result.images.len(),
             "chunk_count": chunks.len(),
-            "embedding_model": embed_result.model,
-            "embedding_dimension": embed_result.dimension,
+            "embedding_model": embedding_model,
+            "embedding_dimension": embedding_dimension,
             "embedding_window_plan": window_plan,
             "extractor_metadata": extract_result.metadata,
         });
@@ -426,11 +618,17 @@ impl Pipeline {
 
         // -- Embedding documents -------------------------------------------
         let summary = window_plan.map(|p| p.summary()).unwrap_or(Value::Null);
-        let embedding_docs: Vec<Value> = embed_result
-            .embeddings
-            .iter()
-            .zip(chunks)
-            .map(|(emb, chunk)| {
+        let embedding_docs: Vec<Value> = text
+            .into_iter()
+            .flat_map(|t| {
+                let embed_result = &t.embed_result;
+                embed_result
+                    .embeddings
+                    .iter()
+                    .zip(&t.chunks)
+                    .map(move |(emb, chunk)| (embed_result, emb, chunk))
+            })
+            .map(|(embed_result, emb, chunk)| {
                 let mut row = embedding_doc(
                     profile,
                     doc_key,
@@ -449,11 +647,31 @@ impl Pipeline {
             })
             .collect();
 
-        let batches = vec![
+        let mut batches = vec![
             (profile.metadata, vec![metadata_doc]),
             (profile.chunks, chunk_docs),
             (profile.embeddings, embedding_docs),
         ];
+        // Figure collections join every transaction the profile names them
+        // for, not only an image's, because the overwrite delete below clears
+        // them for every document: a re-ingested PDF must not keep a figure
+        // its new version no longer has (s15 ruling 3).
+        let figure_collections: Vec<&'static str> = profile
+            .figures
+            .into_iter()
+            .chain(profile.figure_embeddings)
+            .collect();
+        if let [figures, figure_embeddings] = figure_collections[..] {
+            let (figure_docs, figure_embedding_docs) = figure_rows.into_iter().unzip();
+            batches.push((figures, figure_docs));
+            batches.push((figure_embeddings, figure_embedding_docs));
+        } else if !figure_rows.is_empty() {
+            return Err(PipelineError::Other(format!(
+                "profile with metadata collection {} has no figure collections; refusing to drop {} figure(s)",
+                profile.metadata,
+                figure_rows.len()
+            )));
+        }
         let collections = batches.iter().map(|(name, _)| name.to_string()).collect();
         let overwrite = self.config.overwrite;
         let doc_key = doc_key.to_owned();
@@ -472,7 +690,7 @@ impl Pipeline {
                 }
             }
             if overwrite {
-                for collection in [profile.chunks, profile.embeddings] {
+                for collection in [profile.chunks, profile.embeddings].into_iter().chain(figure_collections) {
                     let response = client.post("cursor", &json!({
                         "query": "FOR d IN @@collection FILTER d.doc_key == @key OR d[@foreign_key] == @key REMOVE d IN @@collection",
                         "bindVars": {"@collection":collection,"key":doc_key,"foreign_key":profile.foreign_key},
@@ -505,6 +723,15 @@ impl Pipeline {
         }).await?;
         Ok(())
     }
+}
+
+/// Embedded text of one document, ready to store.
+struct EmbeddedText {
+    chunks: Vec<TextChunk>,
+    parents: Vec<usize>,
+    embed_result: EmbedResult,
+    window_tokens: u32,
+    window_plan: Option<WindowPlan>,
 }
 
 /// Recognize both the current pipeline envelope and legacy extractor metadata.

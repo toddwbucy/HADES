@@ -78,7 +78,9 @@ pub struct IngestFailure {
     pub failed: usize,
 }
 
-/// Create the document profile's three collections when they are missing.
+/// Create the document profile's collections when they are missing: the
+/// metadata/chunks/embeddings triple and, when the profile names them, the
+/// figure pair (s15/g6).
 ///
 /// `codebase ingest` has always created its own nine collections and its named
 /// graph on the fly; the document path did not create its three, so the first
@@ -92,7 +94,14 @@ async fn ensure_document_collections(db: &ArangoPool, profile: &CollectionProfil
         .context("failed to list collections")?;
     let names: Vec<&str> = existing.iter().map(|c| c.name.as_str()).collect();
 
-    for name in [profile.metadata, profile.chunks, profile.embeddings] {
+    // The figure pair is created for every document ingest, not only for
+    // image files, because each document's store transaction names it: a
+    // re-ingest clears stale figures by parent key whatever the file type.
+    let figure_collections = profile.figures.into_iter().chain(profile.figure_embeddings);
+    for name in [profile.metadata, profile.chunks, profile.embeddings]
+        .into_iter()
+        .chain(figure_collections)
+    {
         if !names.contains(&name) {
             info!(collection = name, "creating collection");
             hades_core::db::crud::create_collection(db, name, Some(2))
