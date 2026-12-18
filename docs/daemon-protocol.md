@@ -304,7 +304,9 @@ The response is `{figure_key, parent_key, kind, source_rel, mime_type, width,
 height, data_base64}`. `mime_type` is always `image/jpeg`. `width` and `height`
 are the size of the returned picture. The long side is at most 1,024 pixels. A
 JPEG with an EXIF orientation is turned upright. The response carries
-`source_rel` and never the absolute `source_path`. Over MCP the tool returns two
+`source_rel` and never the absolute `source_path`. A `source_rel` that is not a
+plain relative path (absolute, empty, or with a `..` part) comes back as `null`,
+here, in a `FIGURE_REFUSED` reason and in `db.query` figures. Over MCP the tool returns two
 content blocks: the envelope as text without `data_base64`, then the picture as
 an image block.
 
