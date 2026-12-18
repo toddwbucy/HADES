@@ -43,9 +43,11 @@ pub struct PreparedImage {
     pub embed_png: Vec<u8>,
     /// MIME type of the source format (not of `embed_png`).
     pub mime_type: &'static str,
-    /// Source width in pixels.
+    /// Width in pixels of the source once turned upright by its EXIF
+    /// orientation, so it describes the picture as embedded and as
+    /// `db_figure` shows it, not as the sensor stored it.
     pub width: u32,
-    /// Source height in pixels.
+    /// Height in pixels, upright as [`Self::width`] is.
     pub height: u32,
     /// Lowercase hex SHA-256 of the source bytes. Taken over the file, not the
     /// scaled PNG, so `db_figure` can re-hash the file and tell whether it
@@ -53,20 +55,15 @@ pub struct PreparedImage {
     pub sha256: String,
 }
 
-/// Decode `bytes`, scale to a long side of at most [`EMBED_MAX_SIDE`], and
-/// re-encode as PNG.
+/// Decode `bytes` upright, scale to a long side of at most
+/// [`EMBED_MAX_SIDE`], and re-encode as PNG.
 ///
-/// Decoding goes through the `image` crate's default limits, which cap the
-/// allocation a hostile header can ask for.
+/// The decode is [`decode_upright`], the one `db_figure` uses, so a phone
+/// portrait photo is embedded the way it is shown rather than on its side,
+/// under the same allocation limits.
 pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
     let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| undecodable(&e))?;
-    let format = reader
-        .format()
-        .ok_or_else(|| FigureError::Undecodable("unrecognised image format".into()))?;
-    let decoded = reader.decode().map_err(|e| undecodable(&e))?;
+    let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
     let (width, height) = (decoded.width(), decoded.height());
 
     let scaled = if width.max(height) > EMBED_MAX_SIDE {
@@ -159,8 +156,11 @@ pub fn file_figure_rows(
 
 /// Longest side, in pixels, of the picture `db_figure` returns.
 ///
-/// The same bound as [`EMBED_MAX_SIDE`]: what the agent sees is what was
-/// embedded, and 1,024 px keeps a typical photo far under the response cap.
+/// The same bound as [`EMBED_MAX_SIDE`], and both sides decode through
+/// `decode_upright`, so the agent sees the picture at the size and the way up
+/// it was embedded. Only the encoding differs (JPEG, with any transparency
+/// drawn over white). 1,024 px keeps a typical photo far under the response
+/// cap.
 pub const RETURN_MAX_SIDE: u32 = 1024;
 
 /// JPEG quality of the returned picture.
@@ -347,7 +347,8 @@ fn fetch_file_figure_blocking(
         return Err(FigureRefusal::Changed);
     }
 
-    let image = decode_upright(&bytes)?;
+    let (image, _) = decode_upright(&bytes)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the picture: {e}")))?;
     let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
         // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
         // scaled the way the embedded one was.
@@ -430,30 +431,34 @@ fn within_scope(resolved: &Path, scope: &AttachScope) -> bool {
 }
 
 /// Decode an image and turn it the way its EXIF orientation says, so a phone
-/// portrait photo comes back upright rather than on its side.
-fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, FigureRefusal> {
-    let undecodable = |e: &dyn std::fmt::Display| {
-        FigureRefusal::Unavailable(format!("cannot decode the picture: {e}"))
-    };
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
+/// portrait photo comes out upright rather than on its side. Returns the
+/// picture and its source format.
+///
+/// Ingest (`prepare_image`) and `db_figure` both decode through here, so the
+/// picture embedded and the picture shown are the same way up. The error is
+/// the decoder's message, which each caller wraps in its own error type.
+fn decode_upright(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
+    let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| undecodable(&e))?
-        .into_decoder()
-        .map_err(|e| undecodable(&e))?;
+        .map_err(|e| e.to_string())?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "unrecognised image format".to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     // `ImageReader::decode` reserves the decoded size against the default
     // limits before allocating; going through the decoder directly must do
     // the same, or a hostile header could ask for any allocation.
     let mut limits = Limits::default();
     limits
         .reserve(decoder.total_bytes())
-        .map_err(|e| undecodable(&e))?;
+        .map_err(|e| e.to_string())?;
     // An unreadable orientation is not worth refusing the picture over.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| undecodable(&e))?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    Ok(image)
+    Ok((image, format))
 }
 
 /// JPEG has no alpha channel. Dropping alpha would show transparent pixels as
@@ -799,12 +804,9 @@ mod tests {
         assert_eq!(err.as_str(), "too_large");
     }
 
-    #[tokio::test]
-    async fn exif_orientation_is_applied_to_a_jpeg() {
-        // A 40x20 JPEG tagged "rotate 90 clockwise" (EXIF orientation 6) is
-        // shown upright as 20x40, the way a phone portrait photo should be.
-        let t = tree();
-        let img = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 200, 30]));
+    /// A JPEG of `img` tagged "rotate 90 clockwise" (EXIF orientation 6), the
+    /// way a phone stores a portrait photo taken with the sensor sideways.
+    fn jpeg_rotated_90(img: &image::RgbImage) -> Vec<u8> {
         let exif: Vec<u8> = [
             b"MM\x00\x2a".as_slice(),
             &8u32.to_be_bytes(),
@@ -823,9 +825,48 @@ mod tests {
             let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut source);
             encoder.set_exif_metadata(exif).unwrap();
             encoder
-                .write_image(img.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+                .write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
                 .unwrap();
         }
+        source
+    }
+
+    #[test]
+    fn prepare_image_applies_exif_orientation() {
+        // Stored 200x100 with the left half red and the right half blue.
+        // Turned 90 degrees clockwise it is 100x200, red on top, blue below.
+        // Ingest must embed that upright picture, the one db_figure shows.
+        let img = image::RgbImage::from_fn(200, 100, |x, _| {
+            if x < 100 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        let prepared = prepare_image(&jpeg_rotated_90(&img)).unwrap();
+        assert_eq!((prepared.width, prepared.height), (100, 200));
+        let embedded = image::load_from_memory_with_format(&prepared.embed_png, ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(embedded.dimensions(), (100, 200));
+        let [r, _, b] = embedded.get_pixel(50, 40).0;
+        assert!(r > 150 && b < 100, "top is red: {r} {b}");
+        let [r, _, b] = embedded.get_pixel(50, 160).0;
+        assert!(b > 150 && r < 100, "bottom is blue: {r} {b}");
+    }
+
+    #[tokio::test]
+    async fn exif_orientation_is_applied_to_a_jpeg() {
+        // A 40x20 JPEG tagged "rotate 90 clockwise" (EXIF orientation 6) is
+        // shown upright as 20x40, the way a phone portrait photo should be.
+        let t = tree();
+        let img = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 200, 30]));
+        let source = jpeg_rotated_90(&img);
         let path = t.root.join("portrait.jpg");
         std::fs::write(&path, &source).unwrap();
         let fetched = fetch_file_figure(&path, &hex_sha(&source), &roots(&t), ROOMY)
