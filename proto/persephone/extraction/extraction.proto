@@ -65,6 +65,10 @@ message ExtractRequest {
 
   // Opt-in structured reading surface, separate from embedding text.
   bool include_reading_document = 8;
+
+  // Send each picture's crop in ImageRef.image. Off by default: a crop is up
+  // to about 1 MiB, and only figure ingest from PDFs has a use for it.
+  bool include_image_bytes = 9;
 }
 
 // Extracted content from a document.
@@ -143,6 +147,20 @@ message ImageRef {
 
   // Text docling read from or described for the picture (OCR); may be empty.
   string ocr_text = 8;
+
+  // Byte offset of this picture's "<!-- image -->" placeholder in full_text,
+  // so a figure can be tied to the passage it sits in. -1 when unknown, which
+  // includes a document whose pictures and placeholders do not pair up.
+  int64 text_offset = 9;
+
+  // The picture's crop, JPEG at quality 85 scaled to at most 1,024 px on the
+  // long side. Empty unless the request set include_image_bytes, when the
+  // picture has no decodable image, or when the response's crop budget (8 MiB
+  // across all pictures) ran out before this one.
+  bytes image = 10;
+
+  // MIME type of image: "image/jpeg" when image is set, else empty.
+  string mime_type = 11;
 }
 
 // A rectangle on a page, in the units and origin the extractor reports.

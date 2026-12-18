@@ -4,8 +4,11 @@
 //! `full_text` is not produced here; the converter exports it as markdown
 //! with `traverse_pictures = true`.
 
+use base64::Engine as _;
 use hades_proto::extraction::{BoundingBox, Equation, ImageRef, Table};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops::FilterType};
 use serde_json::Value;
+use std::io::Cursor;
 
 /// hades-core refuses a larger reading view (`reading/mod.rs`), so fail here
 /// where the cause can be named rather than let the source be marked failed.
@@ -19,6 +22,17 @@ pub enum MapError {
     ReadingTooLarge(usize),
 }
 
+/// One extraction carries at most this many crop bytes. The response must stay
+/// under the 16 MiB gRPC cap with the markdown, tables and reading view beside
+/// it, so the crops get half. A picture past the budget is sent with empty
+/// `image` and the client falls back to rendering the region.
+pub const IMAGE_BYTES_BUDGET: usize = 8 * 1024 * 1024;
+/// Longest side of a crop, the same bound s15 puts on an embedded image.
+const CROP_MAX_SIDE: u32 = 1024;
+const CROP_JPEG_QUALITY: u8 = 85;
+/// What docling writes where a picture sits in the markdown export.
+const IMAGE_PLACEHOLDER: &str = "<!-- image -->";
+
 #[derive(Debug, Clone, Copy)]
 pub struct MapOptions {
     pub extract_tables: bool,
@@ -26,6 +40,9 @@ pub struct MapOptions {
     pub extract_images: bool,
     pub include_reading_document: bool,
     pub formula_enrichment: bool,
+    /// Send each picture's crop (`ImageRef.image`). Off by default because a
+    /// crop is up to about 1 MiB and only s16's PDF figure ingest wants it.
+    pub include_image_bytes: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -196,7 +213,18 @@ pub fn table_markdown(table: &Value) -> Result<String, MapError> {
     Ok(out)
 }
 
-pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> {
+pub fn map_document(doc: &Value, markdown: &str, opts: &MapOptions) -> Result<Mapped, MapError> {
+    map_document_with_budget(doc, markdown, opts, IMAGE_BYTES_BUDGET)
+}
+
+/// `map_document` with the crop budget as a parameter. A real crop is about
+/// 1 MiB at most, so a test cannot reach the 8 MiB budget with a few pictures.
+pub(crate) fn map_document_with_budget(
+    doc: &Value,
+    markdown: &str,
+    opts: &MapOptions,
+    image_budget: usize,
+) -> Result<Mapped, MapError> {
     if !doc.is_object() || doc.get("body").is_none() {
         return Err(MapError::Schema("document has no body".into()));
     }
@@ -237,11 +265,19 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
         }
     }
     if opts.extract_images {
+        let offsets = picture_offsets(markdown, doc);
+        let mut image_bytes = 0usize;
         for (i, pic) in array("pictures").iter().enumerate() {
             // Images are not persisted, so there is no path to give; Python
             // sent "" too, and a path into a temp dir would mislead the client.
             let (class_name, class_confidence) = picture_class(pic);
             let (page_no, bbox) = picture_prov(pic);
+            let crop = if opts.include_image_bytes {
+                picture_crop(pic, i, &mut image_bytes, image_budget)
+            } else {
+                None
+            };
+            let (image, mime_type) = crop.unwrap_or_default();
             mapped.images.push(ImageRef {
                 path: String::new(),
                 caption: caption_text(doc, pic)?,
@@ -251,6 +287,9 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
                 class_name,
                 class_confidence,
                 ocr_text: picture_description(pic),
+                text_offset: offsets.get(i).copied().unwrap_or(-1),
+                image,
+                mime_type,
             });
         }
     }
@@ -258,6 +297,160 @@ pub fn map_document(doc: &Value, opts: &MapOptions) -> Result<Mapped, MapError> 
         mapped.reading_document_json = crate::reading::reading_document(doc)?;
     }
     Ok(mapped)
+}
+
+/// Byte offset of each picture's `<!-- image -->` placeholder in `markdown`,
+/// one entry per `pictures[i]`, or -1 where it is unknown.
+///
+/// The markdown carries no picture identity, only the placeholder in reading
+/// order, so a picture is paired with a placeholder by position: the body's
+/// depth-first order of `#/pictures/N` refs against the placeholders in
+/// order. The pairing holds only when the counts match. A mismatch means a
+/// picture was dropped from one side, and a guessed pairing would put a
+/// figure on the wrong passage, so every entry is -1 then.
+pub fn picture_offsets(markdown: &str, document: &Value) -> Vec<i64> {
+    let count = document
+        .get("pictures")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut offsets = vec![-1i64; count];
+    let mut order = Vec::new();
+    if let Some(body) = document.get("body") {
+        let mut seen = std::collections::HashSet::new();
+        collect_picture_refs(document, body, 0, &mut seen, &mut order);
+    }
+    let placeholders: Vec<i64> = markdown
+        .match_indices(IMAGE_PLACEHOLDER)
+        .map(|(at, _)| at as i64)
+        .collect();
+    if order.len() != placeholders.len() {
+        return offsets;
+    }
+    for (picture, at) in order.into_iter().zip(placeholders) {
+        if let Some(slot) = offsets.get_mut(picture) {
+            *slot = at;
+        }
+    }
+    offsets
+}
+
+/// Pictures under `node` in reading order, depth-first through groups.
+fn collect_picture_refs(
+    doc: &Value,
+    node: &Value,
+    depth: usize,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<usize>,
+) {
+    if depth > MAX_TREE_DEPTH {
+        return;
+    }
+    let Some(children) = node.get("children").and_then(Value::as_array) else {
+        return;
+    };
+    for child in children {
+        let Some(path) = child
+            .get("$ref")
+            .or_else(|| child.get("cref"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        // A node reached twice would repeat its pictures and spoil the count.
+        if !seen.insert(path.to_string()) {
+            continue;
+        }
+        if let Some(n) = path.strip_prefix("#/pictures/") {
+            if let Ok(n) = n.parse::<usize>() {
+                out.push(n);
+            }
+        } else if let Ok(next) = resolve(doc, child) {
+            collect_picture_refs(doc, next, depth + 1, seen, out);
+        }
+    }
+}
+
+/// The picture's crop as `(jpeg bytes, mime)`, or `None` when it has none, is
+/// undecodable, or would pass the budget. Never an error: a figure without
+/// bytes is still a figure, and the client can render the region instead.
+fn picture_crop(
+    pic: &Value,
+    index: usize,
+    used: &mut usize,
+    budget: usize,
+) -> Option<(Vec<u8>, String)> {
+    let uri = pic.pointer("/image/uri").and_then(Value::as_str)?;
+    let jpeg = match encode_crop(uri) {
+        Ok(jpeg) => jpeg,
+        Err(why) => {
+            tracing::warn!(picture = index, "picture crop not sent: {why}");
+            return None;
+        }
+    };
+    if used.saturating_add(jpeg.len()) > budget {
+        tracing::warn!(
+            picture = index,
+            "picture crop not sent: over the byte budget"
+        );
+        return None;
+    }
+    *used += jpeg.len();
+    Some((jpeg, "image/jpeg".to_string()))
+}
+
+/// Decode a `data:<mime>;base64,<...>` URI, scale it to `CROP_MAX_SIDE`, and
+/// encode JPEG. The URI comes from the converter's reading of an untrusted
+/// document, so the decode runs under the `image` crate's allocation limits.
+fn encode_crop(uri: &str) -> Result<Vec<u8>, String> {
+    let (header, payload) = uri
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .ok_or("not a data URI")?;
+    if !header.ends_with(";base64") {
+        return Err("data URI is not base64".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .map_err(|e| e.to_string())?;
+    let decoder = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    let mut decoder = decoder;
+    // Mirrors figures.rs: reserve the decoded size against the default limits
+    // and hand the decoder what is left, as `ImageReader::decode` would.
+    let mut limits = Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| e.to_string())?;
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    let mut decoded = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if decoded.width().max(decoded.height()) > CROP_MAX_SIDE {
+        // Lanczos3, as s15's `prepare_image`: a 3x downscale aliases with
+        // the cheaper filters.
+        decoded = decoded.resize(CROP_MAX_SIDE, CROP_MAX_SIDE, FilterType::Lanczos3);
+    }
+    let rgb = flatten_on_white(decoded);
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, CROP_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// JPEG has no alpha. Transparent pixels often store black, so composite over
+/// white, the usual page background, rather than drop the channel.
+fn flatten_on_white(image: DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8();
+    }
+    let rgba = image.into_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let over = |c: u8| ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a))) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
 }
 
 /// Page and box from `prov[0]`. Absent prov (a picture the backend could not
@@ -334,7 +527,111 @@ mod tests {
             extract_images: true,
             include_reading_document: true,
             formula_enrichment: true,
+            include_image_bytes: false,
         }
+    }
+
+    fn png_uri(w: u32, h: u32, noise: bool) -> String {
+        let mut seed = 0x2545_f491u32;
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            if noise {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = seed.to_be_bytes();
+                image::Rgb([b[0], b[1], b[2]])
+            } else {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+            }
+        });
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        )
+    }
+
+    fn doc_with_pictures(uris: &[String]) -> Value {
+        let children: Vec<Value> = (0..uris.len())
+            .map(|i| json!({"$ref": format!("#/pictures/{i}")}))
+            .collect();
+        let pictures: Vec<Value> = uris
+            .iter()
+            .enumerate()
+            .map(|(i, u)| json!({"self_ref": format!("#/pictures/{i}"), "label": "picture", "image": {"uri": u}}))
+            .collect();
+        json!({"body": {"children": children}, "pictures": pictures})
+    }
+
+    fn crop_opts() -> MapOptions {
+        MapOptions {
+            include_image_bytes: true,
+            ..opts()
+        }
+    }
+
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap();
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn offsets_point_at_each_pictures_placeholder() {
+        let md = "intro\n\n<!-- image -->\n\nmiddle\n\n<!-- image -->\n";
+        let doc = json!({
+            "body": {"children": [
+                {"$ref": "#/groups/0"},
+                {"$ref": "#/pictures/0"}
+            ]},
+            "groups": [{"children": [{"$ref": "#/pictures/1"}]}],
+            "pictures": [{}, {}]
+        });
+        assert_eq!(picture_offsets(md, &doc), vec![31, 7]);
+    }
+
+    #[test]
+    fn offsets_are_all_unknown_when_placeholders_and_pictures_disagree() {
+        let doc = json!({
+            "body": {"children": [{"$ref": "#/pictures/0"}, {"$ref": "#/pictures/1"}]},
+            "pictures": [{}, {}]
+        });
+        assert_eq!(picture_offsets("a\n<!-- image -->\n", &doc), vec![-1, -1]);
+    }
+
+    #[test]
+    fn crops_are_scaled_to_1024_and_sent_as_jpeg() {
+        let doc = doc_with_pictures(&[png_uri(2048, 512, false)]);
+        let m = map_document(&doc, "<!-- image -->", &crop_opts()).unwrap();
+        assert_eq!(m.images[0].mime_type, "image/jpeg");
+        assert_eq!(jpeg_dims(&m.images[0].image), (1024, 256));
+        assert_eq!(m.images[0].text_offset, 0);
+    }
+
+    #[test]
+    fn crops_past_the_budget_are_sent_empty() {
+        let uri = png_uri(200, 200, true);
+        let doc = doc_with_pictures(&[uri.clone(), uri.clone(), uri]);
+        let one = map_document(&doc, "", &crop_opts()).unwrap().images[0]
+            .image
+            .len();
+        // Room for two crops and a half, so the third does not fit.
+        let m = map_document_with_budget(&doc, "", &crop_opts(), one * 5 / 2).unwrap();
+        assert!(!m.images[0].image.is_empty() && !m.images[1].image.is_empty());
+        assert!(m.images[2].image.is_empty() && m.images[2].mime_type.is_empty());
+    }
+
+    #[test]
+    fn no_bytes_without_include_image_bytes() {
+        let doc = doc_with_pictures(&[png_uri(64, 64, false)]);
+        let m = map_document(&doc, "<!-- image -->", &opts()).unwrap();
+        assert!(m.images[0].image.is_empty() && m.images[0].mime_type.is_empty());
+        assert_eq!(m.images[0].text_offset, 0);
+    }
+
+    #[test]
+    fn an_undecodable_crop_is_sent_empty_not_an_error() {
+        let doc = doc_with_pictures(&["data:image/png;base64,AAAA".to_string()]);
+        let m = map_document(&doc, "", &crop_opts()).unwrap();
+        assert!(m.images[0].image.is_empty());
     }
 
     #[test]
@@ -352,7 +649,7 @@ mod tests {
                 "description": {"created_by": "ocr", "text": "Q3 revenue"}
             }
         }]});
-        let m = map_document(&doc, &opts()).unwrap();
+        let m = map_document(&doc, "", &opts()).unwrap();
         let img = &m.images[0];
         assert_eq!(img.page_no, 2);
         let b = img.bbox.as_ref().expect("bbox");
@@ -367,14 +664,14 @@ mod tests {
     fn a_picture_description_may_be_a_plain_string() {
         let doc =
             json!({"body": {"children": []}, "pictures": [{"meta": {"description": "plain"}}]});
-        let m = map_document(&doc, &opts()).unwrap();
+        let m = map_document(&doc, "", &opts()).unwrap();
         assert_eq!(m.images[0].ocr_text, "plain");
     }
 
     #[test]
     fn a_picture_without_prov_or_meta_maps_to_zero_and_empty() {
         let doc = json!({"body": {"children": []}, "pictures": [{}]});
-        let m = map_document(&doc, &opts()).unwrap();
+        let m = map_document(&doc, "", &opts()).unwrap();
         let img = &m.images[0];
         assert_eq!(img.page_no, 0);
         assert!(img.bbox.is_none());
@@ -385,7 +682,7 @@ mod tests {
 
     #[test]
     fn tables_map_markdown_and_caption() {
-        let m = map_document(&fixture(), &opts()).unwrap();
+        let m = map_document(&fixture(), "", &opts()).unwrap();
         assert_eq!(m.tables.len(), 1);
         let t = &m.tables[0];
         assert_eq!(t.index, 0);
@@ -396,7 +693,7 @@ mod tests {
 
     #[test]
     fn equations_carry_latex_only_with_enrichment() {
-        let m = map_document(&fixture(), &opts()).unwrap();
+        let m = map_document(&fixture(), "", &opts()).unwrap();
         assert_eq!(m.equations.len(), 2);
         assert_eq!(m.equations[0].latex, "E = mc^2");
         assert_eq!(m.equations[0].text, "E = mc^2");
@@ -405,7 +702,7 @@ mod tests {
             formula_enrichment: false,
             ..opts()
         };
-        let m = map_document(&fixture(), &off).unwrap();
+        let m = map_document(&fixture(), "", &off).unwrap();
         assert_eq!(m.equations[0].latex, "");
         assert_eq!(m.equations[0].text, "E = mc^2");
         assert!(m.equations.iter().all(|e| !e.is_inline));
@@ -413,7 +710,7 @@ mod tests {
 
     #[test]
     fn images_map_uri_and_caption() {
-        let m = map_document(&fixture(), &opts()).unwrap();
+        let m = map_document(&fixture(), "", &opts()).unwrap();
         assert_eq!(m.images.len(), 1);
         assert_eq!(m.images[0].caption, "Figure 1: The agent.");
         assert_eq!(m.images[0].path, "");
@@ -428,28 +725,29 @@ mod tests {
             extract_images: false,
             include_reading_document: false,
             formula_enrichment: true,
+            include_image_bytes: false,
         };
-        let m = map_document(&fixture(), &off).unwrap();
+        let m = map_document(&fixture(), "", &off).unwrap();
         assert!(m.tables.is_empty() && m.equations.is_empty() && m.images.is_empty());
         assert!(m.reading_document_json.is_empty());
     }
 
     #[test]
     fn num_pages_counts_pages() {
-        assert_eq!(map_document(&fixture(), &opts()).unwrap().num_pages, 2);
+        assert_eq!(map_document(&fixture(), "", &opts()).unwrap().num_pages, 2);
     }
 
     #[test]
     fn missing_body_is_a_schema_error() {
         assert!(matches!(
-            map_document(&json!({"texts": []}), &opts()),
+            map_document(&json!({"texts": []}), "", &opts()),
             Err(MapError::Schema(_))
         ));
     }
 
     #[test]
     fn reading_view_shape() {
-        let m = map_document(&fixture(), &opts()).unwrap();
+        let m = map_document(&fixture(), "", &opts()).unwrap();
         let v: Value = serde_json::from_str(&m.reading_document_json).unwrap();
         assert_eq!(v["format"], "docling-blocks-v1");
         assert_eq!(v["page_count"], 2);
@@ -535,7 +833,7 @@ mod tests {
         assert!(schema_err(reading_document(&doc)).contains("#/texts/99"));
         let mut doc = fixture();
         doc["tables"][0]["captions"] = json!([{"$ref": "#/texts/77"}]);
-        assert!(schema_err(map_document(&doc, &opts())).contains("#/texts/77"));
+        assert!(schema_err(map_document(&doc, "", &opts())).contains("#/texts/77"));
     }
 
     #[test]
@@ -552,13 +850,13 @@ mod tests {
     fn cell_outside_declared_size_is_a_schema_error() {
         let mut doc = fixture();
         doc["tables"][0]["data"]["table_cells"][1]["end_row_offset_idx"] = json!(3);
-        schema_err(map_document(&doc, &opts()));
+        schema_err(map_document(&doc, "", &opts()));
         let mut doc = fixture();
         doc["tables"][0]["data"]["table_cells"][1]["end_col_offset_idx"] = json!(0);
-        schema_err(map_document(&doc, &opts()));
+        schema_err(map_document(&doc, "", &opts()));
         let mut doc = fixture();
         doc["tables"][0]["data"]["table_cells"][1]["start_row_offset_idx"] = json!(u64::MAX);
-        schema_err(map_document(&doc, &opts()));
+        schema_err(map_document(&doc, "", &opts()));
     }
 
     #[test]
@@ -566,9 +864,9 @@ mod tests {
         let mut doc = fixture();
         doc["tables"][0]["data"]["num_rows"] = json!(1_000_000_000_000u64);
         doc["tables"][0]["data"]["num_cols"] = json!(1_000_000_000_000u64);
-        schema_err(map_document(&doc, &opts()));
+        schema_err(map_document(&doc, "", &opts()));
         doc["tables"][0]["data"]["num_cols"] = json!(2);
-        schema_err(map_document(&doc, &opts()));
+        schema_err(map_document(&doc, "", &opts()));
     }
 
     #[test]

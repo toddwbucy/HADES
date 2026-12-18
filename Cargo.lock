@@ -1673,11 +1673,13 @@ name = "hades-extractor"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "docling",
  "flate2",
  "futures",
  "hades-core",
  "hades-proto",
+ "image",
  "libc",
  "lopdf",
  "prost",

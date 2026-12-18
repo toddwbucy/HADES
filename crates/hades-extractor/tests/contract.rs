@@ -45,6 +45,8 @@ enum Mode {
     Block,
     /// Answer with this many bytes of markdown.
     Large(usize),
+    /// Answer with markdown that has the picture's placeholder in it.
+    Placeholder,
     /// Panic inside `convert`, as a converter bug would.
     Panic,
 }
@@ -129,6 +131,20 @@ impl Shared {
     }
 }
 
+/// Give the fixture's picture the `data:` URI docling.rs writes for it.
+fn with_picture_image(mut doc: serde_json::Value) -> serde_json::Value {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_pixel(32, 16, image::Rgb([200, 30, 30]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let uri = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    doc["pictures"][0]["image"] = serde_json::json!({"mimetype": "image/png", "uri": uri});
+    doc
+}
+
 struct FakeConverter {
     id: usize,
     shared: Arc<Shared>,
@@ -175,13 +191,14 @@ impl Converter for FakeConverter {
                 }
             }
             Mode::Large(n) => Ok("x".repeat(n)),
+            Mode::Placeholder => Ok(format!("{MARKDOWN}\n<!-- image -->\n")),
             Mode::Panic => unreachable!("handled above"),
         };
         s.converting.fetch_sub(1, Ordering::SeqCst);
         s.finished.fetch_add(1, Ordering::SeqCst);
         result.map(|markdown| Converted {
             markdown,
-            document: serde_json::from_str(FIXTURE).unwrap(),
+            document: with_picture_image(serde_json::from_str(FIXTURE).unwrap()),
             num_pages: 2,
         })
     }
@@ -483,6 +500,33 @@ async fn extract_maps_every_field_the_client_reads() {
         .await
         .unwrap();
     assert!(r.reading_document_json.is_empty());
+}
+
+#[tokio::test]
+async fn crops_and_offsets_arrive_only_when_asked() {
+    let h = harness(&[]).await;
+    h.shared.set_mode(Mode::Placeholder);
+    let path = h.file("paper.md", b"# A Small Paper\n");
+    let asked = ExtractOptions {
+        include_image_bytes: true,
+        ..ExtractOptions::all()
+    };
+    let r = h.client.extract_file(&path, asked).await.unwrap();
+    let picture = &r.images[0];
+    assert_eq!(
+        picture.text_offset,
+        r.full_text.find("<!-- image -->").unwrap() as i64
+    );
+    assert_eq!(picture.mime_type, "image/jpeg");
+    assert!(!picture.image.is_empty());
+
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.images[0].image.is_empty() && r.images[0].mime_type.is_empty());
+    assert!(r.images[0].text_offset >= 0);
 }
 
 #[tokio::test]

@@ -754,12 +754,14 @@ impl<C: Converter> Inner<C> {
 
         let mapped = map_document(
             &converted.document,
+            &converted.markdown,
             &MapOptions {
                 extract_tables: req.extract_tables,
                 extract_equations: req.extract_equations,
                 extract_images: req.extract_images,
                 include_reading_document: req.include_reading_document,
                 formula_enrichment: self.config.formula_enrichment,
+                include_image_bytes: req.include_image_bytes,
             },
         )
         .map_err(|e| {

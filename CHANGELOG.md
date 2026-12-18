@@ -403,6 +403,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Figures inside PDFs (s16). Binary files now carry `content_hash`, taken over
   their raw bytes, so unchanged PDFs and images are skipped on resync. A
   document ingested before this re-ingests once.
+  The extractor now reports each picture's `text_offset` (the byte offset of
+  its `<!-- image -->` placeholder in `full_text`, -1 when unknown) and, when
+  the request sets `include_image_bytes`, a JPEG crop in `image` and
+  `mime_type`. Crops are at most 1,024 px on the long side, and one response
+  carries at most 8 MiB of them.
 
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image

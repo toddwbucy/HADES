@@ -230,6 +230,7 @@ impl ExtractionClient {
             extract_images: options.extract_images,
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
+            include_image_bytes: options.include_image_bytes,
         };
 
         self.do_extract(request).await
@@ -255,6 +256,7 @@ impl ExtractionClient {
             extract_images: options.extract_images,
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
+            include_image_bytes: options.include_image_bytes,
         };
 
         self.do_extract(request).await
@@ -404,6 +406,9 @@ pub struct ExtractOptions {
     pub use_ocr: bool,
     /// Preserve a structured representation for guided reading.
     pub include_reading_document: bool,
+    /// Ask for each picture's JPEG crop in `ImageRef.image`. Off in `all()`
+    /// because a crop is up to about 1 MiB and few callers want one.
+    pub include_image_bytes: bool,
 }
 
 impl ExtractOptions {
@@ -420,6 +425,7 @@ impl ExtractOptions {
             extract_images: true,
             use_ocr: false,
             include_reading_document: false,
+            include_image_bytes: false,
         }
     }
 }
