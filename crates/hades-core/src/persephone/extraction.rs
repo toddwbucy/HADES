@@ -7,9 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use hades_proto::extraction::BoundingBox;
 use hades_proto::extraction::extraction_service_client::ExtractionServiceClient;
 use hades_proto::extraction::{
-    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, SourceType,
+    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, RenderRegionRequest,
+    SourceType,
 };
 use hyper_util::rt::TokioIo;
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -139,12 +141,52 @@ pub enum ExtractionError {
     /// Invalid response from the service.
     #[error("invalid response: {0}")]
     InvalidResponse(String),
+
+    /// `render_region` only: the file's bytes no longer hash to
+    /// `expected_sha256` (the extractor's `FAILED_PRECONDITION`). The
+    /// recorded box describes a file that has since changed.
+    #[error("region source changed since ingest")]
+    RegionChanged,
+
+    /// `render_region` only: the file is gone (the extractor's `NOT_FOUND`).
+    #[error("region source file is missing")]
+    RegionMissing,
+
+    /// `render_region` only: the request cannot be satisfied (the
+    /// extractor's `INVALID_ARGUMENT`): not a PDF, page out of range, no
+    /// bbox, an empty or off-page bbox, or a page too large to decode.
+    #[error("region request invalid: {0}")]
+    RegionInvalid(String),
 }
 
 impl From<tonic::Status> for ExtractionError {
     fn from(status: tonic::Status) -> Self {
         Self::Status(Box::new(status))
     }
+}
+
+/// One region of one PDF page to render.
+#[derive(Debug, Clone)]
+pub struct RegionRequest {
+    /// Path on the service's filesystem.
+    pub file_path: PathBuf,
+    /// 1-based page number.
+    pub page_no: u32,
+    /// The region, in page points.
+    pub bbox: BoundingBox,
+    /// Longest side in pixels. 0 means the service default of 1024.
+    pub max_side: u32,
+    /// Lowercase hex SHA-256 of the file as recorded at ingest.
+    pub expected_sha256: String,
+}
+
+/// A rendered region.
+#[derive(Debug, Clone)]
+pub struct RenderedRegion {
+    /// PNG bytes.
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Client for the Persephone extraction service.
@@ -260,6 +302,52 @@ impl ExtractionClient {
         };
 
         self.do_extract(request).await
+    }
+
+    /// Render one region of one PDF page to PNG.
+    ///
+    /// The three region-specific errors are `RegionMissing` (`NOT_FOUND`),
+    /// `RegionChanged` (`FAILED_PRECONDITION`) and `RegionInvalid`
+    /// (`INVALID_ARGUMENT`). Every other failure keeps the boxed
+    /// `ExtractionError::Status` or `Connection` mapping: `INTERNAL` (a render
+    /// failure, a file over 128 MiB, a directory, FIFO or permission error),
+    /// `UNAVAILABLE` (the service is closing), `RESOURCE_EXHAUSTED` (busy) and
+    /// transport errors. A caller that only needs to tell the operator what to
+    /// do should treat those, and `RegionInvalid`, as "unavailable".
+    ///
+    /// The mapping lives here and not in `From<tonic::Status>` so the other
+    /// RPCs, where `NOT_FOUND` means something else, keep their old behavior.
+    #[instrument(skip(self, req), fields(path = %req.file_path.display(), page = req.page_no))]
+    pub async fn render_region(
+        &self,
+        req: RegionRequest,
+    ) -> Result<RenderedRegion, ExtractionError> {
+        let request = RenderRegionRequest {
+            file_path: req.file_path.to_string_lossy().to_string(),
+            page_no: req.page_no,
+            bbox: Some(req.bbox),
+            max_side: req.max_side,
+            expected_sha256: req.expected_sha256,
+        };
+        let response = self
+            .inner
+            .clone()
+            .render_region(request)
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::NotFound => ExtractionError::RegionMissing,
+                tonic::Code::FailedPrecondition => ExtractionError::RegionChanged,
+                tonic::Code::InvalidArgument => {
+                    ExtractionError::RegionInvalid(status.message().to_string())
+                }
+                _ => ExtractionError::from(status),
+            })?
+            .into_inner();
+        Ok(RenderedRegion {
+            png: response.png,
+            width: response.width,
+            height: response.height,
+        })
     }
 
     /// Query the extractor's capabilities and supported formats.
