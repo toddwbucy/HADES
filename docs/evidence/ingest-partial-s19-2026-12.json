@@ -1,0 +1,44 @@
+{
+ "schema": "hades-ingest-partial-check/1",
+ "step": "s19",
+ "date_utc": "2026-12-18",
+ "machine": "VM 180: Fedora 45, hades-daemon system unit, ArangoDB 3.12.14 behind the read and write proxies",
+ "binary": "/usr/local/bin/hades built on VM 180 from 1ecc59a (release, --locked), sha256 f7628cfaf580d0c0c66f3b28240f4b9c113e8a16857f2efde4fa4728bd61a3e8. Previous binary kept as hades.pre-s19.",
+ "unit": "drop-in hades-daemon.service.d/state-dir.conf: StateDirectory=hades/jobs, StateDirectoryMode=0700. /var/lib/hades and its model folders stay root-owned. jobs/ is hades:hades 0700.",
+ "client": "the laptop over the MCP endpoint (bearer token), through an SSH tunnel, scripts/check_retrieval_eval.py --ingest",
+ "database": "mcp_s19_check (fresh)",
+ "path": "/srv/hades-ingest/s14-corpus (the 12-file set)",
+ "job": {
+  "status": "partial",
+  "seconds": 385,
+  "outcome": "partial",
+  "documents": {
+   "total": 12,
+   "completed": 11,
+   "failed": 1
+  },
+  "failed_files": [
+   {
+    "input": "photo-lake.jpg",
+    "error": "extraction failed: invalid response: extraction returned no content (empty text, no tables, equations, or images)"
+   }
+  ],
+  "state_file_error": false
+ },
+ "checkpoint": "/var/lib/hades/jobs was written during the job (mtime changed) and is empty after it: the per-job file was removed. The daemon journal for the run has no \"state file error\" or \"Read-only file system\" line.",
+ "before": "s14 (2026-12-18): the same ingest ended failed with \"batch processing error: state file error: Read-only file system (os error 30)\".",
+ "retrieval_unchanged": {
+  "plain": {
+   "scored": 19,
+   "hit_at_1": 8,
+   "hit_at_5": 18,
+   "mrr": 0.6268
+  },
+  "hybrid": {
+   "scored": 19,
+   "hit_at_1": 12,
+   "hit_at_5": 18,
+   "mrr": 0.7675
+  }
+ }
+}

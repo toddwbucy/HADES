@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,14 @@ impl BatchState {
         self.last_updated = Some(chrono::Utc::now().to_rfc3339());
         let json = serde_json::to_string_pretty(self)?;
 
+        // A daemon job names a file under a state folder that may not exist yet
+        // (s19). Private: checkpoints name every file of the tree.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
         let tmp_path = path.with_extension("json.tmp");
         fs::write(&tmp_path, json)?;
         fs::rename(&tmp_path, path)?;
@@ -119,6 +128,25 @@ impl Default for BatchState {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn save_creates_a_missing_private_state_folder() {
+        // A daemon job checkpoints under a state folder nothing has made yet (s19).
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir
+            .path()
+            .join("state")
+            .join("hades")
+            .join("ingest-job.json");
+        BatchState::new().save(&path).unwrap();
+        assert!(BatchState::load(&path).unwrap().is_some());
+        let mode = fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     #[test]
     fn test_state_roundtrip() {

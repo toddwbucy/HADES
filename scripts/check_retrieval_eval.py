@@ -138,8 +138,11 @@ def ingest(client, database, path, timeout, report):
     started = time.monotonic()
     while True:
         status = client.call('ingest_status', {'db': database, 'job_id': job['job_id']})
-        if status.get('status') == 'completed':
-            report['ingest'].update(seconds=round(time.monotonic() - started), result=status.get('result'))
+        # partial: some files stored, others failed (the photo has no text
+        # until g6). The stored files are what the questions are asked of (s19).
+        if status.get('status') in ('completed', 'partial'):
+            report['ingest'].update(status=status['status'], seconds=round(time.monotonic() - started),
+                                    result=status.get('result'))
             return
         if status.get('status') not in ('starting', 'running'):
             raise RuntimeError('ingest did not succeed: ' + json.dumps(status)[:2000])

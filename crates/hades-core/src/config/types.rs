@@ -4,6 +4,7 @@
 //! so missing YAML keys produce identical behavior to the Python system.
 
 use std::env;
+use std::path::PathBuf;
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
@@ -568,6 +569,15 @@ pub struct BatchProcessingConfig {
     pub rate_limit_rps: f64,
     /// Maximum retry attempts for rate-limited requests.
     pub rate_limit_retries: u32,
+    /// Folder for background ingest jobs' checkpoint files. Unset: systemd's
+    /// `$STATE_DIRECTORY`, else `$XDG_STATE_HOME/hades`, else
+    /// `~/.local/state/hades`. The daemon's working directory is `/`, read-only
+    /// under the system unit, so a relative checkpoint failed jobs (s19).
+    pub state_dir: Option<PathBuf>,
+    /// Checkpoint file for this run. Set by the daemon for each job it starts;
+    /// unset, a batch checkpoints to `.hades-batch-state.json` in the working
+    /// directory as before.
+    pub state_file: Option<PathBuf>,
 }
 
 impl Default for BatchProcessingConfig {
@@ -577,6 +587,8 @@ impl Default for BatchProcessingConfig {
             progress_interval_secs: 1.0,
             rate_limit_rps: 0.0,
             rate_limit_retries: 3,
+            state_dir: None,
+            state_file: None,
         }
     }
 }
