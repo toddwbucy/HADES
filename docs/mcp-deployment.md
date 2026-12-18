@@ -355,8 +355,11 @@ environment.
 - It defaults to the `--mcp-ingest-root` list. A picture an agent could ingest
   is a picture it may see.
 - The default applies whether or not provisioning is on.
-- With neither flag, the endpoint serves no picture. Every `db_figure` call is
-  refused with `outside_attach_root`.
+- With neither flag, the endpoint serves no picture. Every file read is
+  refused with `outside_attach_root`. A call can be answered before the read:
+  an unknown figure key answers `NOT_FOUND`, a `kind: figure` row or a row
+  with no image hash answers `unavailable`, and a row whose document records
+  no `source_path` answers `missing`.
 - Paths are canonicalized before the check, as for ingest roots. A source that
   leaves a root through `..` or a symlink is refused.
 

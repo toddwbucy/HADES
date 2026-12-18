@@ -55,7 +55,7 @@ Every daemon command is classified into exactly one tier:
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?` | Ranked document list with scores, plus a text-only `figures` list | Primary search — vector similarity with optional hybrid (BM25 + vector) |
+| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?` | Ranked document list with scores, plus a text-only `figures` list | Primary search: vector similarity, with an optional hybrid of vector and keyword term frequency |
 | `embed.text` | `text` | Embedding vector, model name, dimension | Generate embedding for downstream use |
 
 ### 3.3 Document Retrieval

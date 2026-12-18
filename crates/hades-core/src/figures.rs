@@ -9,6 +9,7 @@
 //! picture back from its source file, inside the folders the transport allows.
 
 use std::io::{Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use hades_proto::extraction::ImageRef;
@@ -273,7 +274,7 @@ pub async fn fetch_file_figure(
     // one large picture could hold tens of GiB. Two at a time keeps the worst
     // case near 1 GiB. Later callers wait, inside the request timeout.
     static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _permit = FETCHES
+    let permit = FETCHES
         .acquire()
         .await
         .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))?;
@@ -281,6 +282,10 @@ pub async fn fetch_file_figure(
     let expected = expected_sha256.to_string();
     let scope = scope.clone();
     tokio::task::spawn_blocking(move || {
+        // The permit lives as long as the decode, not as long as this future.
+        // A request timeout drops the future, but the blocking work runs on to
+        // the end, and its memory must still count against the two slots.
+        let _permit = permit;
         fetch_file_figure_blocking(&source_path, &expected, &scope, max_base64_bytes)
     })
     .await
@@ -310,11 +315,38 @@ fn fetch_file_figure_blocking(
         return Err(FigureRefusal::Missing);
     }
 
+    // Only a regular file can be the picture that was ingested. Opening a
+    // FIFO for reading blocks until a writer appears, which would hold a
+    // blocking thread and a fetch slot with no end, so anything else is
+    // refused before the open. The refusal is `missing`, not `unavailable`:
+    // ingest read a regular file at this path, and whatever is there now
+    // (a FIFO, a directory, a device) is not it and can never hash to it,
+    // so the ingested file is gone, and re-ingesting is the remedy, as for
+    // a deleted file. The same reason is given after the open below.
+    match std::fs::metadata(&resolved) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(FigureRefusal::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FigureRefusal::Missing),
+        Err(e) => {
+            return Err(FigureRefusal::Unavailable(format!(
+                "cannot stat the source: {}",
+                e.kind()
+            )));
+        }
+    }
+
     // Open what was checked, not the stored path: `resolved` has no symlink
     // left in it. Someone able to write inside an attach root could still
     // swap a component between the check and the open, but the attach roots
-    // are operator folders that no agent writes to.
-    let file = match std::fs::File::open(&resolved) {
+    // are operator folders that no agent writes to. `O_NONBLOCK` closes the
+    // same window for a FIFO swapped in after the stat: the open returns at
+    // once, and the `is_file` check on the open handle refuses it. On a
+    // regular file the flag changes nothing.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&resolved)
+    {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FigureRefusal::Missing),
         Err(e) => {
@@ -873,6 +905,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((fetched.width, fetched.height), (20, 40));
+    }
+
+    #[tokio::test]
+    async fn a_fifo_source_is_refused_without_blocking() {
+        // Opening a FIFO for reading blocks until a writer appears, so a
+        // stored source path that now names one must be refused, not wait.
+        let t = tree();
+        let fifo = t.root.join("photo.png");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (sha, scope) = (hex_sha(b"x"), roots(&t));
+        let fetch = fetch_file_figure(&fifo, &sha, &scope, ROOMY);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), fetch).await;
+        if outcome.is_err() {
+            // A reader stuck in open() would keep the runtime from shutting
+            // down. Opening read-write never blocks on Linux and counts as a
+            // writer, which releases it, so the test fails rather than hangs.
+            let _writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo);
+            panic!("fetching a FIFO source blocked");
+        }
+        let err = outcome.unwrap().unwrap_err();
+        assert!(matches!(err, FigureRefusal::Missing), "{err:?}");
     }
 
     #[test]
