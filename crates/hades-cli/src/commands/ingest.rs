@@ -798,12 +798,12 @@ async fn ingest_file(
     });
     // The file's own hash, so a re-ingest can tell "unchanged" from "already
     // seen". Code file nodes have carried `content_hash` from the start, which is
-    // what makes the code half incremental; documents carried nothing, so the skip
+    // what makes the code half incremental. Documents carried nothing, so the skip
     // below keyed on the document merely existing and an edited spec was skipped
-    // forever. `--force` was the only way to pick it up, and it redoes the corpus.
-    let content_hash = std::fs::read_to_string(path)
-        .ok()
-        .map(|text| hades_core::code::compute_content_hash(&text));
+    // forever. It is taken over the raw bytes, not the decoded text, because a PDF
+    // or an image is not UTF-8 and used to get null here, which re-ingested it on
+    // every resync. `db_figure` also checks a PDF figure against this value.
+    let content_hash = file_content_hash(path);
 
     if let Some(stored) = existing_source_identity(db, profile.metadata, &doc_key).await? {
         let (stored_rel, stored_path) = (stored.source_rel, stored.source_path);
@@ -1027,8 +1027,70 @@ fn is_code_file(path: &Path) -> bool {
         .is_some_and(|ext| CODE_EXTENSIONS.contains(&ext))
 }
 
+/// Hex SHA-256 of a file's raw bytes, or `None` when it cannot be read.
+///
+/// For a UTF-8 file this equals `compute_content_hash` of its text, so rows
+/// ingested before binary files were hashed keep matching. Reading bytes is what
+/// lets a PDF or image carry a hash at all.
+fn file_content_hash(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
+    fn hex_sha256(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn binary_files_get_a_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        let bytes = [0x25, 0x50, 0x44, 0x46, 0xff, 0xfe];
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(super::file_content_hash(&path), Some(hex_sha256(&bytes)));
+    }
+
+    #[test]
+    fn a_utf8_file_keeps_its_old_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "héllo\n").unwrap();
+        assert_eq!(
+            super::file_content_hash(&path),
+            Some(hades_core::code::compute_content_hash("héllo\n"))
+        );
+    }
+
+    #[test]
+    fn a_changed_binary_file_gets_a_different_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, [0x25, 0x50, 0x44, 0x46, 0xff, 0xfe]).unwrap();
+        let before = super::file_content_hash(&path);
+        std::fs::write(&path, [0x25, 0x50, 0x44, 0x46, 0xff, 0xfd]).unwrap();
+        let after = super::file_content_hash(&path);
+        assert!(before.is_some() && after.is_some());
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn an_unreadable_file_has_no_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::file_content_hash(&dir.path().join("missing")), None);
+    }
 
     #[test]
     fn enrichment_summary_merges_counts_without_duplicating_samples() {

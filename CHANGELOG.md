@@ -400,6 +400,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- Figures inside PDFs (s16). Binary files now carry `content_hash`, taken over
+  their raw bytes, so unchanged PDFs and images are skipped on resync. A
+  document ingested before this re-ingests once.
+
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image
   now needs an image-capable embedder and fails by name on a text-only one, so
