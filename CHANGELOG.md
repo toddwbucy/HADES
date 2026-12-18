@@ -66,6 +66,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     endpoint. It defaults to the `--mcp-ingest-root` list. With neither, the
     endpoint serves no picture. The scope comes from the transport and never
     from the request.
+- `ingest.status` reports `partial` for a background ingest that stored some
+  files and failed others, so a poller can tell it from one that stored
+  nothing. The tree envelope carries the same `outcome` field
+  (`completed`/`partial`/`failed`). The CLI still exits non-zero when any file
+  fails (#166) (s19).
 - `scripts/check_retrieval_eval.py` scores retrieval over MCP: it can ingest a
   folder with `ingest_start`, asks each question in
   `docs/evaluation/s14-questions.json` once in plain and once in hybrid mode,
@@ -541,6 +546,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- A background ingest with any failed file no longer ends on "state file error:
+  Read-only file system". Each job checkpoints to its own file under
+  `$STATE_DIRECTORY` (the daemon unit now sets `StateDirectory=hades/jobs`), else
+  `$XDG_STATE_HOME/hades` or `~/.local/state/hades`, or
+  `batch_processing.state_dir`. The file is removed when the job ends, and two
+  jobs no longer share one checkpoint (s19).
 - `docs/installation.md`: with MCP on, the daemon's default database is served to
   every token holder, so the guide no longer leaves `_system` there, and the
   system embedder install names three requirements found on VM 180: relabel

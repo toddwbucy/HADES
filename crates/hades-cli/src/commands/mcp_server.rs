@@ -1419,7 +1419,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
+        description = "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
     )]
     async fn ingest_status(
         &self,

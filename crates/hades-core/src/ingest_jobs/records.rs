@@ -6,6 +6,7 @@ use crate::dispatch::HandlerError;
 use futures::FutureExt;
 use serde_json::{Value, json};
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -176,6 +177,10 @@ async fn start_with(
     let job = format!("{:032x}", rand::random::<u128>());
     let mut child_config = config.clone();
     child_config.ingest_binding = Some(binding);
+    // One checkpoint per job, in a folder the service may write: the CLI's
+    // relative default resolved against the daemon's `/` (s19).
+    let state_file = job_state_dir(config)?.join(format!("ingest-{job}.json"));
+    child_config.batch_processing.state_file = Some(state_file.clone());
     let snapshot = crate::config::snapshot::Snapshot::with_provenance(
         &child_config,
         provenance.snapshot().await.map_err(service)?,
@@ -206,7 +211,14 @@ async fn start_with(
     let (reply, receive) = oneshot::channel();
     // Ownership transfers before the first job insertion await. A cancelled
     // caller cannot strand a starting row without its cleanup task.
-    tokio::spawn(own_start(pool, row, command, reservation, reply));
+    tokio::spawn(own_start(
+        pool,
+        row,
+        command,
+        reservation,
+        state_file,
+        reply,
+    ));
     receive
         .await
         .map_err(|_| service("ingest startup owner stopped"))?
@@ -260,6 +272,7 @@ async fn own_start(
     row: Value,
     mut command: tokio::process::Command,
     reservation: Reservation,
+    state_file: PathBuf,
     reply: oneshot::Sender<Result<Value, HandlerError>>,
 ) {
     let job = row["_key"]
@@ -314,6 +327,9 @@ async fn own_start(
     {
         Ok(child) => child,
         Err(()) => {
+            // The child may have checkpointed before confirmation failed. It is
+            // reaped by now, so it cannot write the file again after this.
+            let _ = std::fs::remove_file(&state_file);
             reservation.release_tree();
             persist(
                 &pool,
@@ -332,6 +348,8 @@ async fn own_start(
         Ok(output) => outcome(output),
         Err(error) => failed(&error.to_string()),
     };
+    // A job is never resumed, so its checkpoint has no reader once it ends.
+    let _ = std::fs::remove_file(&state_file);
     // The child is reaped. A client may read this outcome and start the next job
     // over the same tree before this write returns, so the tree is freed first; the
     // reservation, dropped on return, still holds shutdown drain over the write.
@@ -365,6 +383,32 @@ async fn confirm_child_running<E>(
     Err(())
 }
 
+/// Where this service keeps job checkpoints: the configured folder, else
+/// systemd's `$STATE_DIRECTORY`, else the XDG state folder.
+fn job_state_dir(config: &HadesConfig) -> Result<PathBuf, HandlerError> {
+    let dir = match &config.batch_processing.state_dir {
+        Some(dir) => dir.clone(),
+        None => std::env::var_os("STATE_DIRECTORY")
+            .and_then(|dirs| std::env::split_paths(&dirs).next())
+            .or_else(|| std::env::var_os("XDG_STATE_HOME").map(|d| PathBuf::from(d).join("hades")))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/hades"))
+            })
+            .ok_or_else(|| {
+                service("no folder for ingest checkpoints: set batch_processing.state_dir")
+            })?,
+    };
+    if !dir.is_absolute() {
+        return Err(service(format!(
+            "batch_processing.state_dir must be absolute, got {}",
+            dir.display()
+        )));
+    }
+    // Created by the child on its first save (`BatchState::save`), so starting
+    // a job touches no disk; systemd creates `$STATE_DIRECTORY` itself.
+    Ok(dir)
+}
+
 fn outcome(output: super::process::Output) -> Value {
     let parsed = serde_json::from_slice::<Value>(&output.stdout);
     let mut diagnostic = String::from_utf8_lossy(&output.stderr_tail).into_owned();
@@ -375,6 +419,12 @@ fn outcome(output: super::process::Output) -> Value {
     let truncated = start != 0 || output.stderr_bytes > output.stderr_tail.len() as u64;
     diagnostic.drain(..start);
     let success = output.status.success() && parsed.is_ok();
+    // The child exits non-zero when any file failed (#166). Its envelope says
+    // whether others were stored, which a poller cannot see from "failed" (s19).
+    let partial = !success
+        && parsed
+            .as_ref()
+            .is_ok_and(|value| value["data"]["outcome"] == "partial");
     let detail = if success {
         None
     } else {
@@ -393,7 +443,14 @@ fn outcome(output: super::process::Output) -> Value {
     } else {
         crate::service::error_code_from_stderr(&diagnostic)
     };
-    json!({"status":if success {"completed"} else {"failed"},"finished_at":chrono::Utc::now().to_rfc3339(),"detail":detail,"result":parsed.ok(),"stderr_bytes":output.stderr_bytes,"stderr_truncated":truncated,"error_code":error_code})
+    let status = if success {
+        "completed"
+    } else if partial {
+        "partial"
+    } else {
+        "failed"
+    };
+    json!({"status":status,"finished_at":chrono::Utc::now().to_rfc3339(),"detail":detail,"result":parsed.ok(),"stderr_bytes":output.stderr_bytes,"stderr_truncated":truncated,"error_code":error_code})
 }
 
 pub(crate) async fn status(pool: &ArangoPool, job: &str) -> Result<Value, HandlerError> {
@@ -681,6 +738,57 @@ mod tests {
         );
     }
 
+    /// A child may checkpoint before its running state is confirmed. When that
+    /// confirmation fails the child is reaped, and its checkpoint must go with it:
+    /// a job is never resumed, so nothing would ever read or remove the file
+    /// (CodeRabbit on PR 275).
+    #[tokio::test]
+    async fn an_unconfirmed_job_leaves_no_checkpoint() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap().to_owned();
+        let state = tempfile::tempdir().unwrap();
+        let mut config = HadesConfig::with_database("fixture");
+        config.batch_processing.state_dir = Some(state.path().to_path_buf());
+        let gate = Arc::new(Notify::new());
+        let mut replies = admission();
+        replies.extend([
+            ok(),
+            Reply {
+                gate: Some(gate.clone()),
+                ..unavailable()
+            },
+            ok(),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let child = python(
+            "import json,os,sys,time\nfd=int(sys.argv[sys.argv.index('--resolved-config-fd')+1])\ns=json.loads(os.pread(fd,65536,0))\nopen(s['config']['batch_processing']['state_file'],'w').write('{}')\ntime.sleep(10)",
+        );
+        let pool = mock.pool.clone();
+        let start =
+            tokio::spawn(
+                async move { start_with(&pool, &config, &path, false, false, child).await },
+            );
+        let row = inserted(&mut mock).await;
+        let job = row["_key"].as_str().unwrap().to_owned();
+        let checkpoint = state.path().join(format!("ingest-{job}.json"));
+        timeout(Duration::from_secs(5), async {
+            while !checkpoint.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the child never wrote its checkpoint");
+        gate.notify_one();
+        let error = start.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("running state not confirmed"));
+        released(&job).await;
+        assert!(
+            !checkpoint.exists(),
+            "an unconfirmed job left its checkpoint"
+        );
+    }
+
     fn ok() -> Reply {
         Reply::page(json!({}))
     }
@@ -882,6 +990,37 @@ mod tests {
         assert_eq!(done["status"], "completed");
         assert_eq!(done["result"], json!({"preserved":true}));
         assert!(!done.to_string().contains("fixture-snapshot-secret"));
+        released(job).await;
+
+        // Each job checkpoints to its own file under a writable state folder. The
+        // daemon's working directory is `/`, read-only under the system unit, so
+        // the CLI's relative default failed every job with a failed file (s19).
+        let state = tempfile::tempdir().unwrap();
+        let mut stateful = config.clone();
+        stateful.batch_processing.state_dir = Some(state.path().join("hades"));
+        let command = python(
+            "import json,os,sys\nfd=int(sys.argv[sys.argv.index('--resolved-config-fd')+1])\ns=json.loads(os.pread(fd,65536,0))\np=s['config']['batch_processing']['state_file']\nos.makedirs(os.path.dirname(p),exist_ok=True)\nopen(p,'w').write('{}')\nprint(json.dumps({'state_file':p}))",
+        );
+        let mut replies = admission();
+        replies.extend([ok(), ok(), ok()]);
+        let mut mock = Mock::new(replies).await;
+        start_with(&mock.pool, &stateful, path, false, false, command)
+            .await
+            .unwrap();
+        let row = inserted(&mut mock).await;
+        let job = row["_key"].as_str().unwrap();
+        mock.event(&format!("PATCH document/{COLLECTION}/{job}"))
+            .await;
+        let done = mock
+            .event(&format!("PATCH document/{COLLECTION}/{job}"))
+            .await;
+        let expected = state
+            .path()
+            .join("hades")
+            .join(format!("ingest-{job}.json"));
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["result"]["state_file"], expected.to_str().unwrap());
+        assert!(!expected.exists(), "the job's state file outlives the job");
         released(job).await;
 
         // A failed spawn receives a terminal record before returning its error.
@@ -1179,5 +1318,21 @@ mod tests {
         let ok = outcome(finished);
         assert_eq!(ok["status"], "completed");
         assert!(ok["error_code"].is_null(), "{ok}");
+    }
+
+    #[test]
+    fn ingest_outcome_is_partial_only_when_the_child_says_so() {
+        // Some files stored and some failed: the child still exits non-zero
+        // (#166), and its envelope names the run partial (s19).
+        let mut some = child_output(1, "Error: 1 of 12 items failed\n");
+        some.stdout = br#"{"success":false,"data":{"outcome":"partial"}}"#.to_vec();
+        let partial = outcome(some);
+        assert_eq!(partial["status"], "partial", "{partial}");
+        assert!(partial["detail"].as_str().unwrap().contains("1 of 12"));
+        assert_eq!(partial["result"]["data"]["outcome"], "partial");
+
+        let mut none = child_output(1, "Error: 12 of 12 items failed\n");
+        none.stdout = br#"{"success":false,"data":{"outcome":"failed"}}"#.to_vec();
+        assert_eq!(outcome(none)["status"], "failed");
     }
 }

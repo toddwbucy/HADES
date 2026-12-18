@@ -140,6 +140,29 @@ class Score(unittest.TestCase):
         self.assertEqual(report['plain']['questions'][0]['top'],
                          [{'doc': 'paper', 'chunk': 3, 'score': 0.5}])
 
+class Ingest(unittest.TestCase):
+    class Jobs:
+        """An MCP peer whose ingest job ends in the given status."""
+
+        def __init__(self, final):
+            self.final = final
+
+        def call(self, name, args, expect_error=False):
+            return {'create_database': {'created': True}, 'db_schema_init': {},
+                    'ingest_start': {'job_id': 'j1'},
+                    'ingest_status': {'status': self.final, 'result': {'data': {'outcome': self.final}}}}[name]
+
+    def test_a_partial_ingest_is_recorded_and_scoring_goes_on(self):
+        # The s14 folder stores 11 files and fails the photo: partial, not an error (s19).
+        report = {}
+        evaluation.ingest(self.Jobs('partial'), 'mcp_eval', '/srv/corpus', 10, report)
+        self.assertEqual(report['ingest']['status'], 'partial')
+
+    def test_a_failed_ingest_stops_the_run(self):
+        with self.assertRaisesRegex(RuntimeError, 'did not succeed'):
+            evaluation.ingest(self.Jobs('failed'), 'mcp_eval', '/srv/corpus', 10, {})
+
+
 class Main(unittest.TestCase):
     def test_a_missing_question_file_fails_before_connecting(self):
         # A missing file used to become an empty list, so the run reported

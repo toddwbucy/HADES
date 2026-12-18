@@ -48,6 +48,12 @@ PrivateTmp=true
 # Embedder + arango sockets are accessed via group permission, not path
 # permission, so they don't need ReadWritePaths entries.
 ReadWritePaths=/run/hades
+# Background ingest jobs checkpoint here, one file per job, removed when the
+# job ends (/var/lib/hades/jobs). The working directory is / and read-only
+# (s19). Not StateDirectory=hades: systemd hands an existing state folder to
+# User= recursively, and /var/lib/hades holds the root-owned model weights.
+StateDirectory=hades/jobs
+StateDirectoryMode=0700
 
 StandardOutput=journal
 StandardError=journal
