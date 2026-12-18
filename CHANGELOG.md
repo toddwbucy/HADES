@@ -69,6 +69,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   - `db.figure` reads from the `default` profile whatever
     `HADES_DEFAULT_COLLECTION` names. With that set to `codebase`, every fetch
     failed, since the codebase profile stores no figures.
+  - `source_rel` is shown to agents only as a plain relative path. An
+    absolute path, a path with a `..` component, an empty string or a
+    non-string is reported as null in `db.query` figures, in the `db.figure`
+    response and in a `FIGURE_REFUSED` reason. `hades ingest --metadata` can
+    no longer replace the `source_rel` derived from the tree.
 - `ingest.status` reports `partial` for a background ingest that stored some
   files and failed others, so a poller can tell it from one that stored
   nothing. The tree envelope carries the same `outcome` field

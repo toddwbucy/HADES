@@ -1809,6 +1809,31 @@ mod handlers {
             })
     }
 
+    /// A stored `source_rel`, as it may be shown to an agent: a relative path
+    /// without a `..` component, or null.
+    ///
+    /// Ingest derives `source_rel` from the tree, but the row is only data by
+    /// the time a search or `db.figure` reads it: an older ingest, a manual
+    /// edit or a `--metadata` value written before that key was protected can
+    /// leave an absolute path or a climb out of the corpus there. Network
+    /// agents are promised `source_rel` in place of `source_path` (design
+    /// section 8), so anything that is not a plain relative path is dropped
+    /// rather than passed on.
+    pub(crate) fn safe_source_rel(value: &Value) -> Value {
+        use std::path::{Component, Path};
+        match value.as_str() {
+            Some(rel)
+                if !rel.is_empty()
+                    && Path::new(rel)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) =>
+            {
+                Value::String(rel.to_string())
+            }
+            _ => Value::Null,
+        }
+    }
+
     /// One stored figure's picture, read fresh from its source file
     /// (s15/g6 design 8).
     ///
@@ -1878,9 +1903,9 @@ mod handlers {
             .ok_or_else(not_found)?;
 
         let text = |field: &str| found.get(field).and_then(Value::as_str);
-        let source_rel = text("source_rel");
+        let source_rel = safe_source_rel(&found["source_rel"]);
         let refuse = |refusal: FigureRefusal| {
-            let place = match source_rel {
+            let place = match source_rel.as_str() {
                 Some(rel) => format!("figure '{figure_key}' (source_rel '{rel}')"),
                 None => format!("figure '{figure_key}'"),
             };
@@ -1955,7 +1980,7 @@ mod handlers {
             "figure_key": found["figure_key"],
             "parent_key": found["parent_key"],
             "kind": found["kind"],
-            "source_rel": found["source_rel"],
+            "source_rel": source_rel,
             "mime_type": "image/jpeg",
             "width": fetched.width,
             "height": fetched.height,
@@ -6299,7 +6324,7 @@ mod handlers {
                      source_rel: meta.source_rel, \
                      score: item.score \
                  }";
-        let (figures, _) = query::query_fold(
+        let (mut figures, _) = query::query_fold(
             pool,
             detail_aql,
             json!({
@@ -6332,6 +6357,16 @@ mod handlers {
             context: "bounded figure retrieval failed".into(),
             source,
         })?;
+        // The AQL above passes `meta.source_rel` through as stored. Checked
+        // here, after the fold, so the rule lives in one Rust helper shared
+        // with `db_figure` rather than a second copy in AQL. Dropping a value
+        // only shrinks a row, so the byte budget the fold enforced still holds.
+        for figure in &mut figures {
+            if let Some(row) = figure.as_object_mut() {
+                let safe = safe_source_rel(row.get("source_rel").unwrap_or(&Value::Null));
+                row.insert("source_rel".into(), safe);
+            }
+        }
         Ok(Some(figures))
     }
 
@@ -8253,6 +8288,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A stored `source_rel` reaches network agents, so only a plain
+    /// relative path is passed on (s15/g6 review).
+    #[test]
+    fn source_rel_output_keeps_only_a_plain_relative_path() {
+        use serde_json::json;
+        for kept in [
+            "corpus/lake.png",
+            "lake.png",
+            "./corpus/lake.png",
+            "a/b..c/d.png",
+        ] {
+            assert_eq!(
+                handlers::safe_source_rel(&json!(kept)),
+                json!(kept),
+                "{kept}"
+            );
+        }
+        for dropped in [
+            json!("/home/op/corpus/lake.png"),
+            json!("../outside/lake.png"),
+            json!("corpus/../../etc/passwd"),
+            json!("corpus/.."),
+            json!(""),
+            json!(null),
+            json!(42),
+            json!(["corpus/lake.png"]),
+            json!({"path": "corpus/lake.png"}),
+        ] {
+            assert_eq!(
+                handlers::safe_source_rel(&dropped),
+                Value::Null,
+                "{dropped}"
+            );
+        }
     }
 
     /// The bound is checked before any admission, embedding or database call,
