@@ -30,7 +30,8 @@ use hades_proto::extraction::extraction_service_server::{
     ExtractionService, ExtractionServiceServer,
 };
 use hades_proto::extraction::{
-    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, SourceType,
+    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, RenderRegionRequest,
+    RenderRegionResponse, SourceType,
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -40,6 +41,7 @@ use crate::archive::{ArchiveKind, ArchiveLimits, UnpackedSource, probe, unpack_l
 use crate::config::Config;
 use crate::converter::{ConvertRequest, Converter};
 use crate::mapping::{MapOptions, map_document};
+use crate::region::{RegionError, crop_and_encode, effective_max_side, render_scale};
 use crate::route::{Route, file_format, route, source_type_for, upload_suffix};
 use crate::scanned;
 
@@ -209,6 +211,7 @@ pub fn capabilities(config: &Config) -> ExtractorInfo {
             "tables".into(),
             "equations".into(),
             "images".into(),
+            "render-region".into(),
             "ocr".into(),
             "latex".into(),
             "docling-fail-closed".into(),
@@ -365,6 +368,20 @@ struct Failure {
 fn internal(msg: impl Into<String>) -> Failure {
     Failure {
         code: Code::Internal,
+        msg: msg.into(),
+    }
+}
+
+fn not_found(msg: impl Into<String>) -> Failure {
+    Failure {
+        code: Code::NotFound,
+        msg: msg.into(),
+    }
+}
+
+fn failed_precondition(msg: impl Into<String>) -> Failure {
+    Failure {
+        code: Code::FailedPrecondition,
         msg: msg.into(),
     }
 }
@@ -628,6 +645,79 @@ impl<C: Converter> Inner<C> {
                 tracing::error!(?route, "extraction worker panicked");
                 Err(internal("extraction worker panicked"))
             })
+    }
+
+    /// `RenderRegion`: the checks in the order the contract promises, then the
+    /// render, all on a blocking thread under a lease. Reading the file and
+    /// cropping the page are what the lease bounds, so neither happens outside
+    /// it.
+    async fn render_region(
+        self: Arc<Self>,
+        req: RenderRegionRequest,
+    ) -> Result<RenderRegionResponse, Failure> {
+        let lease = self.lease().await;
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || inner.render_region_blocking(&lease, &req))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::error!("render worker panicked");
+                Err(internal("render worker panicked"))
+            })
+    }
+
+    fn render_region_blocking(
+        &self,
+        lease: &Lease<C>,
+        req: &RenderRegionRequest,
+    ) -> Result<RenderRegionResponse, Failure> {
+        use sha2::{Digest, Sha256};
+        let path = Path::new(&req.file_path);
+        // A missing file is its own answer, so the caller can say "missing"
+        // rather than "unavailable". `check_input` reports it as INTERNAL.
+        if matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Err(not_found(format!("File not found: {}", path.display())));
+        }
+        check_input(path)?;
+        let bytes = read_passthrough(path, MAX_SCAN_PDF_BYTES)?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !digest.eq_ignore_ascii_case(&req.expected_sha256) {
+            return Err(failed_precondition(
+                "the file no longer matches the hash it was ingested with",
+            ));
+        }
+        if docling::InputFormat::detect(&bytes) != Some(docling::InputFormat::Pdf) {
+            return Err(invalid_argument("the file is not a PDF"));
+        }
+        if let Some(cap) = self.config.max_pages {
+            check_page_cap(&bytes, cap)?;
+        }
+        let pages = docling::pdf_page_count(&bytes, None)
+            .map_err(|_| invalid_argument("the PDF could not be read"))?;
+        let page_no = req.page_no as usize;
+        if page_no == 0 || page_no > pages {
+            return Err(invalid_argument(format!(
+                "page {page_no} is outside this {pages}-page PDF"
+            )));
+        }
+        let bbox = req
+            .bbox
+            .as_ref()
+            .ok_or_else(|| invalid_argument("the request has no bbox"))?;
+        let scale = render_scale(bbox, req.max_side);
+        let page = lease
+            .worker()
+            .render_page(&bytes, page_no, scale)
+            .map_err(|e| {
+                tracing::warn!(error = %e, "page render failed");
+                internal(format!("The page could not be rendered: {e}"))
+            })?;
+        let target = effective_max_side(req.max_side);
+        let (png, width, height) = crop_and_encode(&page.png, bbox, scale, target)
+            .map_err(|e: RegionError| invalid_argument(e.to_string()))?;
+        Ok(RenderRegionResponse { png, width, height })
     }
 
     /// Everything that touches the filesystem or a converter, on a blocking
@@ -1013,6 +1103,37 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         }
     }
 
+    async fn render_region(
+        &self,
+        request: Request<RenderRegionRequest>,
+    ) -> Result<Response<RenderRegionResponse>, Status> {
+        let req = request.into_inner();
+        // Counted against the same in-flight cap as `extract`, so a drain
+        // waits for a render and a flood of renders is refused, not queued.
+        let in_flight = match self.inner.admit() {
+            Ok(in_flight) => in_flight,
+            Err(Refusal::Closing) => {
+                return Err(Status::unavailable("extraction service is closing"));
+            }
+            Err(Refusal::Busy(n)) => {
+                return Err(Status::resource_exhausted(format!(
+                    "{n} extraction requests in flight; retry with backoff"
+                )));
+            }
+        };
+        let inner = self.inner.clone();
+        let task = tokio::spawn(async move {
+            let _in_flight = in_flight;
+            inner.render_region(req).await
+        });
+        match task.await {
+            Ok(result) => result
+                .map(Response::new)
+                .map_err(|Failure { code, msg }| Status::new(code, msg)),
+            Err(_) => Err(Status::internal("render task failed")),
+        }
+    }
+
     async fn capabilities(
         &self,
         _request: Request<CapabilitiesRequest>,
@@ -1025,7 +1146,7 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
 mod tests {
     use super::*;
     use crate::config::REQUIRED_MODELS;
-    use crate::converter::{ConvertError, Converted};
+    use crate::converter::{ConvertError, Converted, PageImage};
 
     /// A converter `admit` never reaches.
     struct Unused;
@@ -1033,6 +1154,9 @@ mod tests {
     impl Converter for Unused {
         fn convert(&self, _: &ConvertRequest) -> Result<Converted, ConvertError> {
             Err(ConvertError("not used by these tests".into()))
+        }
+        fn render_page(&self, _: &[u8], _: usize, _: f32) -> Result<PageImage, ConvertError> {
+            unreachable!("not used by these tests")
         }
         fn unload(&self) {}
         fn version(&self) -> &'static str {

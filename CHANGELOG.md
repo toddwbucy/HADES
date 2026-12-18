@@ -408,6 +408,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the request sets `include_image_bytes`, a JPEG crop in `image` and
   `mime_type`. Crops are at most 1,024 px on the long side, and one response
   carries at most 8 MiB of them.
+  The extractor also serves `RenderRegion`, which renders one region of one PDF
+  page to a PNG of at most 1,024 px. The caller passes the stored
+  `content_hash` as `expected_sha256`, and a file that no longer hashes to it
+  is refused with `FAILED_PRECONDITION` rather than rendered.
 
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image

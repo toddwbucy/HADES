@@ -258,6 +258,15 @@ async fn invalid_extractions_are_persisted_and_recoverable() {
                 ..Default::default()
             }))
         }
+        async fn render_region(
+            &self,
+            _: tonic::Request<hades_proto::extraction::RenderRegionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<hades_proto::extraction::RenderRegionResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("render_region"))
+        }
         async fn capabilities(
             &self,
             _: Request<CapabilitiesRequest>,

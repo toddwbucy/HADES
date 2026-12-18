@@ -123,6 +123,15 @@ async fn deployed_fallback_response_is_rejected() {
                 ..Default::default()
             }))
         }
+        async fn render_region(
+            &self,
+            _: tonic::Request<hades_proto::extraction::RenderRegionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<hades_proto::extraction::RenderRegionResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("render_region"))
+        }
         async fn capabilities(
             &self,
             _: Request<CapabilitiesRequest>,
@@ -178,6 +187,15 @@ async fn empty_extraction_is_no_content() {
             _: Request<ExtractRequest>,
         ) -> Result<Response<ExtractResponse>, Status> {
             Ok(Response::new(ExtractResponse::default()))
+        }
+        async fn render_region(
+            &self,
+            _: tonic::Request<hades_proto::extraction::RenderRegionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<hades_proto::extraction::RenderRegionResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("render_region"))
         }
         async fn capabilities(
             &self,

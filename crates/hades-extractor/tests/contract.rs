@@ -18,13 +18,15 @@ use common::pdf_fixture::{PageSpec, build_pdf, write_pdf};
 use hades_core::ingest_routing::document_extensions;
 use hades_core::persephone::extraction::{ExtractOptions, ExtractionClient, ExtractionError};
 use hades_extractor::config::{Config, REQUIRED_MODELS};
-use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter};
+use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter, PageImage};
 use hades_extractor::route::{Route, route};
 use hades_extractor::service::{
     ExtractorService, MAX_MESSAGE_BYTES, READING_EXTENSIONS, capabilities, grpc_server,
 };
+use hades_proto::extraction::extraction_service_client::ExtractionServiceClient;
 use hades_proto::extraction::extraction_service_server::ExtractionService;
-use hades_proto::extraction::{ExtractRequest, SourceType};
+use hades_proto::extraction::{BoundingBox, ExtractRequest, RenderRegionRequest, SourceType};
+use sha2::{Digest, Sha256};
 use tonic::Code;
 
 const FIXTURE: &str = include_str!("fixtures/doc-small.json");
@@ -145,6 +147,26 @@ fn with_picture_image(mut doc: serde_json::Value) -> serde_json::Value {
     doc
 }
 
+/// The page the fake renders: 1224x1584 px (US Letter at scale 2.0), white,
+/// with a red 400x400 square at (144, 144) whose top-left 10x10 corner is blue.
+fn fixture_page() -> PageImage {
+    let mut img = image::RgbImage::from_pixel(1224, 1584, image::Rgb([255, 255, 255]));
+    for y in 144..544 {
+        for x in 144..544 {
+            let corner = x < 154 && y < 154;
+            let c = if corner { [0, 0, 255] } else { [255, 0, 0] };
+            img.put_pixel(x, y, image::Rgb(c));
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    PageImage {
+        png: png.into_inner(),
+        width: 1224,
+        height: 1584,
+    }
+}
+
 struct FakeConverter {
     id: usize,
     shared: Arc<Shared>,
@@ -201,6 +223,15 @@ impl Converter for FakeConverter {
             document: with_picture_image(serde_json::from_str(FIXTURE).unwrap()),
             num_pages: 2,
         })
+    }
+
+    fn render_page(
+        &self,
+        _pdf: &[u8],
+        _page_no: usize,
+        _scale: f32,
+    ) -> Result<PageImage, ConvertError> {
+        Ok(fixture_page())
     }
 
     fn unload(&self) {
@@ -300,6 +331,8 @@ impl Service {
 struct Harness {
     svc: Service,
     client: ExtractionClient,
+    /// The generated client, for RPCs `ExtractionClient` does not wrap yet.
+    raw: ExtractionServiceClient<tonic::transport::Channel>,
     server: tokio::task::JoinHandle<()>,
     _sock: tempfile::TempDir,
 }
@@ -335,9 +368,22 @@ async fn harness(extra: &[(&str, &str)]) -> Harness {
             .unwrap();
     });
     let client = ExtractionClient::connect_unix_at(&path).await.unwrap();
+    let raw_path = path.clone();
+    let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let p = raw_path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(p).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap();
     Harness {
         svc,
         client,
+        raw: ExtractionServiceClient::new(channel),
         server,
         _sock: sock,
     }
@@ -1405,6 +1451,7 @@ async fn capabilities_report_the_pinned_lists() {
             "tables",
             "equations",
             "images",
+            "render-region",
             "ocr",
             "latex",
             "docling-fail-closed",
@@ -1793,4 +1840,128 @@ async fn docling_json_behind_another_extension_is_refused() {
         let named = h.client.extract_file(&path, ExtractOptions::all()).await;
         assert_refused(named, &secret, name);
     }
+}
+
+// ---------------------------------------------------------------------------
+// RenderRegion (s16)
+// ---------------------------------------------------------------------------
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A 200x200 pt box at (72, 72) from the top-left of a Letter page.
+fn region(path: &Path, page_no: u32, max_side: u32, sha: &str) -> RenderRegionRequest {
+    RenderRegionRequest {
+        file_path: path.to_string_lossy().into_owned(),
+        page_no,
+        bbox: Some(BoundingBox {
+            l: 72.0,
+            t: 720.0,
+            r: 272.0,
+            b: 520.0,
+            coord_origin: "BOTTOMLEFT".into(),
+        }),
+        max_side,
+        expected_sha256: sha.into(),
+    }
+}
+
+fn two_page_pdf(h: &Harness) -> (PathBuf, String) {
+    let bytes = build_pdf(&[PageSpec::letter(), PageSpec::letter()]);
+    let sha = sha_hex(&bytes);
+    (h.file("two.pdf", &bytes), sha)
+}
+
+#[tokio::test]
+async fn render_returns_the_cropped_region() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    // 200 pt at max_side 400 renders at scale 2.0, the fixture page's scale.
+    let r = h
+        .raw
+        .render_region(region(&path, 2, 400, &sha))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((r.width, r.height), (400, 400));
+    let img = image::load_from_memory(&r.png).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (400, 400));
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 255], "the marked corner");
+    assert_eq!(img.get_pixel(200, 200).0, [255, 0, 0]);
+    assert_eq!(img.get_pixel(399, 399).0, [255, 0, 0]);
+
+    // A smaller max_side scales the crop down, never up.
+    let r = h
+        .raw
+        .render_region(region(&path, 1, 100, &sha))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((r.width, r.height), (100, 100));
+}
+
+#[tokio::test]
+async fn render_refuses_bytes_that_do_not_match_the_expected_hash() {
+    let mut h = harness(&[]).await;
+    let (path, _) = two_page_pdf(&h);
+    let s = h
+        .raw
+        .render_region(region(&path, 1, 400, &sha_hex(b"another file")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn render_refuses_a_page_past_the_last() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    for page in [0, 3] {
+        let s = h
+            .raw
+            .render_region(region(&path, page, 400, &sha))
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), Code::InvalidArgument, "page {page}");
+    }
+}
+
+#[tokio::test]
+async fn render_refuses_a_missing_bbox_a_non_pdf_and_an_off_page_box() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    let mut req = region(&path, 1, 400, &sha);
+    req.bbox = None;
+    let s = h.raw.render_region(req).await.unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+
+    let mut req = region(&path, 1, 400, &sha);
+    req.bbox.as_mut().unwrap().l = 5000.0;
+    req.bbox.as_mut().unwrap().r = 5200.0;
+    let s = h.raw.render_region(req).await.unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+
+    let text = h.file("note.txt", b"not a pdf");
+    let s = h
+        .raw
+        .render_region(region(&text, 1, 400, &sha_hex(b"not a pdf")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn render_of_a_missing_file_is_not_found() {
+    let mut h = harness(&[]).await;
+    let gone = h.work.path().join("gone.pdf");
+    let s = h
+        .raw
+        .render_region(region(&gone, 1, 400, &sha_hex(b"x")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::NotFound);
 }

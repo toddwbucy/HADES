@@ -15,6 +15,12 @@ service ExtractionService {
 
   // Query extractor capabilities (supported formats, features).
   rpc Capabilities(CapabilitiesRequest) returns (ExtractorInfo);
+
+  // Render one region of one PDF page to a PNG, on request. The caller holds
+  // the document's stored content hash, so a file changed since ingest is
+  // refused (FAILED_PRECONDITION) rather than drawn as if it were the one
+  // the figure was found in.
+  rpc RenderRegion(RenderRegionRequest) returns (RenderRegionResponse);
 }
 
 // Source document type.
@@ -174,6 +180,34 @@ message BoundingBox {
 
   // "TOPLEFT" or "BOTTOMLEFT": which corner the coordinates count from.
   string coord_origin = 5;
+}
+
+// One region of one PDF page to render.
+message RenderRegionRequest {
+  // Path on the service's filesystem, as for Extract.
+  string file_path = 1;
+
+  // 1-based page number.
+  uint32 page_no = 2;
+
+  // The region, in page points. Its coord_origin says where y counts from.
+  BoundingBox bbox = 3;
+
+  // Longest side of the result in pixels. 0 means 1024, and the service
+  // never returns more than 1024.
+  uint32 max_side = 4;
+
+  // Lowercase hex SHA-256 of the file's raw bytes, as recorded at ingest.
+  // The file is refused unless it hashes to this.
+  string expected_sha256 = 5;
+}
+
+// A rendered region.
+message RenderRegionResponse {
+  // PNG bytes.
+  bytes png = 1;
+  uint32 width = 2;
+  uint32 height = 3;
 }
 
 // Empty request for the Capabilities RPC.
