@@ -1,5 +1,6 @@
 {
  "corpus": "docs/evidence/extractor-deployment-checks-2026-12-17.json (the 12-file set)",
+ "key_rule": "A question is answered by any stored passage that states the fact it asks for. Each expected entry is one such passage: a document key and a quote that passage contains. The key lists every such passage found in the 12-file set, not only the first.",
  "questions": [
   {
    "id": "q01",
@@ -22,6 +23,14 @@
     {
      "doc": "2607_08716",
      "quote": "Terminal-Bench 2.0 evaluates autonomous agents operating in realistic command-line environments"
+    },
+    {
+     "doc": "2607_08716",
+     "quote": "covering both autonomous command-line"
+    },
+    {
+     "doc": "2607_08716",
+     "quote": "We run the Terminal-Bench 2.0 full set"
     }
    ]
   },
@@ -34,6 +43,18 @@
     {
      "doc": "2608_17528",
      "quote": "In harnessed agentic RL, the harness owns this loop"
+    },
+    {
+     "doc": "2608_17528",
+     "quote": "The harness, rather than the trainer, owns context construction, tool execution, and the agent-environment interaction loop"
+    },
+    {
+     "doc": "2608_17528",
+     "quote": "the harness owns the environment interaction loop"
+    },
+    {
+     "doc": "2608_17528",
+     "quote": "not the training engine, owns the environment interaction loop"
     }
    ]
   },
@@ -58,6 +79,18 @@
     {
      "doc": "2611_06500",
      "quote": "compresses tool observations into latent tokens"
+    },
+    {
+     "doc": "2611_06500",
+     "quote": "compresses lengthy tool observations into a small number of latent tokens"
+    },
+    {
+     "doc": "2611_06500",
+     "quote": "encodes tool observations into a small number of latent tokens"
+    },
+    {
+     "doc": "2611_06500",
+     "quote": "compresses tool observations into continuous latent representations"
     }
    ]
   },
@@ -82,6 +115,22 @@
     {
      "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
      "quote": "achieves 0.93 AUC in distinguishing easy from hard problems"
+    },
+    {
+     "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+     "quote": "AUC rising from 0.81 at layer 0 to 0.93 at layer 21"
+    },
+    {
+     "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+     "quote": "peaking at 0.93 at layer 21"
+    },
+    {
+     "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+     "quote": "0.93 in predicting whether a mathematical problem is easy"
+    },
+    {
+     "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+     "quote": "predicts problem difficulty with AUC"
     }
    ]
   },
@@ -94,6 +143,10 @@
     {
      "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
      "quote": "trajectories with flatter eigenvalue spectra correspond to harder tasks"
+    },
+    {
+     "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+     "quote": "harder tasks necessarily induce higher-dimensional trajectories"
     }
    ]
   },
@@ -110,6 +163,18 @@
     {
      "doc": "page-render-tapered-p2",
      "quote": "Wider-early achieves the lowest perplexity at 15.96"
+    },
+    {
+     "doc": "Tapered_Language_Models_2606_23670",
+     "quote": "Wider-early achieves the lowest perplexity at"
+    },
+    {
+     "doc": "page-render-tapered-p2",
+     "quote": "Wider-early achieves the lowest perplexity at"
+    },
+    {
+     "doc": "tapered_tar",
+     "quote": "Wider-early achieves the lowest perplexity at"
     }
    ]
   },
@@ -126,6 +191,22 @@
     {
      "doc": "tapered_tar",
      "quote": "the additional hidden dimension is not being put to use"
+    },
+    {
+     "doc": "Tapered_Language_Models_2606_23670",
+     "quote": "aligned with the residual rather than orthogonal to it"
+    },
+    {
+     "doc": "tapered_tar",
+     "quote": "aligned with the residual rather than orthogonal to it"
+    },
+    {
+     "doc": "Tapered_Language_Models_2606_23670",
+     "quote": "MLP outputs become progressively more aligned with the residual stream at greater depths"
+    },
+    {
+     "doc": "tapered_tar",
+     "quote": "MLP outputs become progressively more aligned with the residual stream at greater depths"
     }
    ]
   },
@@ -138,6 +219,22 @@
     {
      "doc": "BourdieuTechandTech",
      "quote": "technologies are little crystallized parts of habitus"
+    },
+    {
+     "doc": "BourdieuTechandTech",
+     "quote": "technologies are essentially subsets of habitus"
+    },
+    {
+     "doc": "BourdieuTechandTech",
+     "quote": "technologies are crystallizations of socially organized action"
+    },
+    {
+     "doc": "BourdieuTechandTech",
+     "quote": "little crystallized set of operations incorporated into the habitus"
+    },
+    {
+     "doc": "BourdieuTechandTech",
+     "quote": "crystallized subsets of practices, positions and dispositions in the habitus"
     }
    ]
   },
@@ -190,6 +287,10 @@
     {
      "doc": "tapered_tar",
      "quote": "Transformer, Gated Attention, Hope-attention, and Titans"
+    },
+    {
+     "doc": "tapered_tar",
+     "quote": "Gated Attention[qiu2025gated], Hope-attention[behrouz2025nested], and Titans"
     }
    ]
   },

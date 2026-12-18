@@ -1,0 +1,1717 @@
+{
+ "schema": "hades-retrieval-eval/1",
+ "step": "s14",
+ "date_utc": "2026-12-18",
+ "machine": "VM 180: Fedora 45, RTX 2000 Ada 16 GB, ArangoDB 3.12.14 behind the read and write proxies, embedder profile gpu2",
+ "client": "the laptop, over the MCP endpoint on port 10443 (bearer token), through an SSH tunnel",
+ "questions": "docs/evaluation/s14-questions.json (20 questions, 19 scored; q20 is the photo gap g6 closes)",
+ "pass_rule": "15 of 19 scored questions find an accepted passage in the top 5, plain mode",
+ "ingest": {
+  "tool": "ingest_start then ingest_status",
+  "database": "mcp_s14_eval",
+  "files": 12,
+  "stored": 11,
+  "chunks_per_document": {
+   "2607_08716": 24,
+   "2608_17528": 36,
+   "2611_06500": 36,
+   "BourdieuTechandTech": 35,
+   "Geometric_Signatures_of_Reasoning_2607_01571": 29,
+   "Latour_Mixing": 31,
+   "Tapered_Language_Models_2606_23670": 30,
+   "chart-tapered-p9": 1,
+   "diagram-agent": 1,
+   "page-render-tapered-p2": 2,
+   "tapered_tar": 19
+  },
+  "chunks_total": 244,
+  "failed": {
+   "photo-lake.jpg": "extraction returned no content (a photo with no text; the g6 gap)"
+  },
+  "job_status": "failed, although 11 files were stored: the batch state file is written relative to the daemon working directory, which is / and read-only under the unit. Tracked separately, not fixed here."
+ },
+ "scripted": {
+  "note": "One db_query per question as written, limit 10. Run 2 uses the widened key; run 1 used one passage per question and is kept to show the difference.",
+  "run_1_narrow_key": {
+   "plain": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 4,
+     "hit_at_5": 15,
+     "mrr": 0.4479
+    },
+    "ranks": {
+     "q01": 1,
+     "q02": 3,
+     "q03": 8,
+     "q04": 1,
+     "q05": 3,
+     "q06": 2,
+     "q07": null,
+     "q08": 2,
+     "q09": 2,
+     "q10": 7,
+     "q11": 3,
+     "q12": 8,
+     "q13": 2,
+     "q14": 5,
+     "q15": 3,
+     "q16": 1,
+     "q17": 3,
+     "q18": 1,
+     "q19": 4,
+     "q20": null
+    }
+   },
+   "hybrid": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 7,
+     "hit_at_5": 17,
+     "mrr": 0.5921
+    },
+    "ranks": {
+     "q01": 1,
+     "q02": 1,
+     "q03": 2,
+     "q04": 1,
+     "q05": 3,
+     "q06": 1,
+     "q07": null,
+     "q08": 2,
+     "q09": 2,
+     "q10": 4,
+     "q11": 4,
+     "q12": 2,
+     "q13": 1,
+     "q14": 2,
+     "q15": 1,
+     "q16": 1,
+     "q17": 4,
+     "q18": 6,
+     "q19": 2,
+     "q20": null
+    }
+   }
+  },
+  "run_2_widened_key": {
+   "plain": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 8,
+     "hit_at_5": 18,
+     "mrr": 0.6268
+    },
+    "ranks": {
+     "q01": 1,
+     "q02": 1,
+     "q03": 2,
+     "q04": 1,
+     "q05": 3,
+     "q06": 2,
+     "q07": 1,
+     "q08": 2,
+     "q09": 1,
+     "q10": 1,
+     "q11": 3,
+     "q12": 8,
+     "q13": 2,
+     "q14": 5,
+     "q15": 3,
+     "q16": 1,
+     "q17": 3,
+     "q18": 1,
+     "q19": 4,
+     "q20": null
+    }
+   },
+   "hybrid": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 12,
+     "hit_at_5": 18,
+     "mrr": 0.7675
+    },
+    "ranks": {
+     "q01": 1,
+     "q02": 1,
+     "q03": 1,
+     "q04": 1,
+     "q05": 3,
+     "q06": 1,
+     "q07": 1,
+     "q08": 1,
+     "q09": 1,
+     "q10": 1,
+     "q11": 3,
+     "q12": 2,
+     "q13": 1,
+     "q14": 2,
+     "q15": 1,
+     "q16": 1,
+     "q17": 4,
+     "q18": 6,
+     "q19": 2,
+     "q20": null
+    }
+   }
+  },
+  "run_2_detail": {
+   "plain": [
+    {
+     "id": "q01",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.23,
+     "top": [
+      {
+       "doc": "2607_08716",
+       "chunk": 1,
+       "score": 0.6427657318918873
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 0,
+       "score": 0.6310469094821626
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 3,
+       "score": 0.5897236109088387
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 2,
+       "score": 0.5769035389045808
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 4,
+       "score": 0.5685897756222308
+      }
+     ]
+    },
+    {
+     "id": "q02",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2607_08716",
+       "chunk": 13,
+       "score": 0.676178215977664
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 14,
+       "score": 0.6474322719250445
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 12,
+       "score": 0.6214620598428722
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 19,
+       "score": 0.5974946463621108
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 15,
+       "score": 0.5910320292804792
+      }
+     ]
+    },
+    {
+     "id": "q03",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2608_17528",
+       "chunk": 3,
+       "score": 0.7242128254991174
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 2,
+       "score": 0.6978621478773703
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 4,
+       "score": 0.6809959419841672
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 1,
+       "score": 0.6775681914676452
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 6,
+       "score": 0.6772134378853822
+      }
+     ]
+    },
+    {
+     "id": "q04",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2608_17528",
+       "chunk": 15,
+       "score": 0.7609785490474177
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 16,
+       "score": 0.6877624807774212
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 14,
+       "score": 0.6681818326209521
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 13,
+       "score": 0.6358055884267213
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 26,
+       "score": 0.6039763996663775
+      }
+     ]
+    },
+    {
+     "id": "q05",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2611_06500",
+       "chunk": 5,
+       "score": 0.7064523924580132
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 4,
+       "score": 0.702618797680084
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 0,
+       "score": 0.6855453570929452
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 19,
+       "score": 0.681547856678395
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 12,
+       "score": 0.6787106381235289
+      }
+     ]
+    },
+    {
+     "id": "q06",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2611_06500",
+       "chunk": 21,
+       "score": 0.6452530533410585
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 15,
+       "score": 0.6443987410017946
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 19,
+       "score": 0.6226746354653376
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 20,
+       "score": 0.6144516157343047
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 14,
+       "score": 0.6137647127652872
+      }
+     ]
+    },
+    {
+     "id": "q07",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 19,
+       "score": 0.6546927889986983
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 20,
+       "score": 0.6461189821291006
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 15,
+       "score": 0.6255410926504125
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 16,
+       "score": 0.6136223793356964
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 21,
+       "score": 0.6065443142876368
+      }
+     ]
+    },
+    {
+     "id": "q08",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 1,
+       "score": 0.6934139854078677
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 0,
+       "score": 0.6760433805947963
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 4,
+       "score": 0.6725779454801512
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 20,
+       "score": 0.6610910123580099
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 16,
+       "score": 0.6587657127972654
+      }
+     ]
+    },
+    {
+     "id": "q09",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.6369405066348907
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 0,
+       "score": 0.6311730761579906
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 8,
+       "score": 0.6297095905380355
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 2,
+       "score": 0.6126694306030629
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 1,
+       "score": 0.5965920794069905
+      }
+     ]
+    },
+    {
+     "id": "q10",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 4,
+       "score": 0.662983028160101
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 3,
+       "score": 0.6557645247590858
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 0,
+       "score": 0.6504047689830005
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.6473602207308302
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 0,
+       "score": 0.647031259695247
+      }
+     ]
+    },
+    {
+     "id": "q11",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 26,
+       "score": 0.7337337940908104
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 27,
+       "score": 0.6893461264527093
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 14,
+       "score": 0.6890344235785054
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 5,
+       "score": 0.688965062499657
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 15,
+       "score": 0.6880556894884244
+      }
+     ]
+    },
+    {
+     "id": "q12",
+     "scored": true,
+     "rank": 8,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 2,
+       "score": 0.7497990113355805
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 5,
+       "score": 0.7377670975670881
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 6,
+       "score": 0.7342818607756095
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 3,
+       "score": 0.7330446519746816
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 30,
+       "score": 0.7222618612634398
+      }
+     ]
+    },
+    {
+     "id": "q13",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 25,
+       "score": 0.7051103690257501
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 0,
+       "score": 0.7048326435705868
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 24,
+       "score": 0.6913033828708635
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 1,
+       "score": 0.6838997457924595
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 30,
+       "score": 0.6781561091660058
+      }
+     ]
+    },
+    {
+     "id": "q14",
+     "scored": true,
+     "rank": 5,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 15,
+       "score": 0.6339925915361141
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 16,
+       "score": 0.5284141102112839
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 17,
+       "score": 0.5142648298748709
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 22,
+       "score": 0.5101143886946689
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 14,
+       "score": 0.5089154067075454
+      }
+     ]
+    },
+    {
+     "id": "q15",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.2,
+     "top": [
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 18,
+       "score": 0.5442825463244223
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 3,
+       "score": 0.5323076147550161
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 4,
+       "score": 0.5309793254212292
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 1,
+       "score": 0.5265396380838803
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 17,
+       "score": 0.5138102302955249
+      }
+     ]
+    },
+    {
+     "id": "q16",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 17,
+       "score": 0.7253947166698218
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 12,
+       "score": 0.7185705299851114
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 15,
+       "score": 0.693028985633324
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 11,
+       "score": 0.6757060238099022
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 7,
+       "score": 0.6744114701879964
+      }
+     ]
+    },
+    {
+     "id": "q17",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 13,
+       "score": 0.6352413800047084
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 14,
+       "score": 0.5900992793457837
+      },
+      {
+       "doc": "chart-tapered-p9",
+       "chunk": 0,
+       "score": 0.5795278566795092
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 18,
+       "score": 0.5783158958506833
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 12,
+       "score": 0.5446069045502925
+      }
+     ]
+    },
+    {
+     "id": "q18",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "diagram-agent",
+       "chunk": 0,
+       "score": 0.6713984296956668
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 6,
+       "score": 0.6673156611421033
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 9,
+       "score": 0.6490246621989773
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 10,
+       "score": 0.6469811256630899
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 8,
+       "score": 0.6400275721388707
+      }
+     ]
+    },
+    {
+     "id": "q19",
+     "scored": true,
+     "rank": 4,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 11,
+       "score": 0.6041869426374713
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 8,
+       "score": 0.6021674649827203
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 0,
+       "score": 0.5870841399524243
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 0,
+       "score": 0.5862562871877445
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 9,
+       "score": 0.582009090836455
+      }
+     ]
+    },
+    {
+     "id": "q20",
+     "scored": false,
+     "rank": null,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 17,
+       "score": 0.41032524448201574
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 7,
+       "score": 0.4036666841756939
+      },
+      {
+       "doc": "chart-tapered-p9",
+       "chunk": 0,
+       "score": 0.40166407194637327
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 16,
+       "score": 0.3911403674736678
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 15,
+       "score": 0.3910106622225033
+      }
+     ]
+    }
+   ],
+   "hybrid": [
+    {
+     "id": "q01",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2607_08716",
+       "chunk": 1,
+       "score": 0.6374360123243211
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 0,
+       "score": 0.6292328366375137
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 5,
+       "score": 0.5818925636428133
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 2,
+       "score": 0.5725824772332065
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 3,
+       "score": 0.5628065276361871
+      }
+     ]
+    },
+    {
+     "id": "q02",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "2607_08716",
+       "chunk": 12,
+       "score": 0.6750234418900105
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 14,
+       "score": 0.6632025903475312
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 13,
+       "score": 0.6533247511843647
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 18,
+       "score": 0.6155380286473426
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 19,
+       "score": 0.5982462524534775
+      }
+     ]
+    },
+    {
+     "id": "q03",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "2608_17528",
+       "chunk": 2,
+       "score": 0.7612307762414319
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 0,
+       "score": 0.754719690390511
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 1,
+       "score": 0.7470250067546244
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 6,
+       "score": 0.7467766792470403
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 28,
+       "score": 0.7389569706666504
+      }
+     ]
+    },
+    {
+     "id": "q04",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "2608_17528",
+       "chunk": 15,
+       "score": 0.7865311381793462
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 14,
+       "score": 0.6984965136038972
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 13,
+       "score": 0.6527562195910126
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 26,
+       "score": 0.6304757874587719
+      },
+      {
+       "doc": "2608_17528",
+       "chunk": 16,
+       "score": 0.6198952750057333
+      }
+     ]
+    },
+    {
+     "id": "q05",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2611_06500",
+       "chunk": 19,
+       "score": 0.6833334996748764
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 4,
+       "score": 0.6793331583760587
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 0,
+       "score": 0.6673817499650616
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 5,
+       "score": 0.6632666747206092
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 12,
+       "score": 0.6625974466864702
+      }
+     ]
+    },
+    {
+     "id": "q06",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "2611_06500",
+       "chunk": 14,
+       "score": 0.6696352989357011
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 20,
+       "score": 0.6501161310140133
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 21,
+       "score": 0.6316771373387409
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 19,
+       "score": 0.6158722448257363
+      },
+      {
+       "doc": "2611_06500",
+       "chunk": 15,
+       "score": 0.6110791187012562
+      }
+     ]
+    },
+    {
+     "id": "q07",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 19,
+       "score": 0.672570666584803
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 20,
+       "score": 0.6451404303475132
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 21,
+       "score": 0.63886673428706
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 1,
+       "score": 0.635796075644953
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 15,
+       "score": 0.6307359077124316
+      }
+     ]
+    },
+    {
+     "id": "q08",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 4,
+       "score": 0.7246507156822596
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 0,
+       "score": 0.7039995971855881
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 1,
+       "score": 0.693082097477815
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 16,
+       "score": 0.6919052297273165
+      },
+      {
+       "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+       "chunk": 2,
+       "score": 0.6837587026377119
+      }
+     ]
+    },
+    {
+     "id": "q09",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.6708583546444233
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 0,
+       "score": 0.6668211533105933
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 2,
+       "score": 0.653868601422144
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 1,
+       "score": 0.6361738492593285
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 1,
+       "score": 0.6176144555848934
+      }
+     ]
+    },
+    {
+     "id": "q10",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 3,
+       "score": 0.6898043981005908
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.6839213852808119
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 4,
+       "score": 0.6831014325523177
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 14,
+       "score": 0.6830937683716618
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 5,
+       "score": 0.6826210100130056
+      }
+     ]
+    },
+    {
+     "id": "q11",
+     "scored": true,
+     "rank": 3,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 23,
+       "score": 0.7125783242092956
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 27,
+       "score": 0.6825422885168965
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 5,
+       "score": 0.6822755437497598
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 15,
+       "score": 0.681638982641897
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 26,
+       "score": 0.6802803225302338
+      }
+     ]
+    },
+    {
+     "id": "q12",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 2,
+       "score": 0.6884956715712699
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 0,
+       "score": 0.6865798649828246
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 3,
+       "score": 0.6767676200186407
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 6,
+       "score": 0.650360938906563
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 4,
+       "score": 0.6364781857917499
+      }
+     ]
+    },
+    {
+     "id": "q13",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 0,
+       "score": 0.7505257076422679
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 24,
+       "score": 0.6339123680096044
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 10,
+       "score": 0.6216026947090298
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 5,
+       "score": 0.6178498856197835
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 1,
+       "score": 0.6073012506261501
+      }
+     ]
+    },
+    {
+     "id": "q14",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 15,
+       "score": 0.6347039049843707
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 14,
+       "score": 0.5471498756043727
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 16,
+       "score": 0.5335262407842624
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 22,
+       "score": 0.5207164357226318
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 17,
+       "score": 0.49634901727604597
+      }
+     ]
+    },
+    {
+     "id": "q15",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 4,
+       "score": 0.6050188611281937
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 17,
+       "score": 0.5930004945402008
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 5,
+       "score": 0.5870816933134765
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 3,
+       "score": 0.5726153303285112
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.5571423526555114
+      }
+     ]
+    },
+    {
+     "id": "q16",
+     "scored": true,
+     "rank": 1,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 17,
+       "score": 0.7077763016688752
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 15,
+       "score": 0.6851202899433267
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 9,
+       "score": 0.6686506190738799
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 10,
+       "score": 0.6633635203052398
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 10,
+       "score": 0.6515353850083637
+      }
+     ]
+    },
+    {
+     "id": "q17",
+     "scored": true,
+     "rank": 4,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 13,
+       "score": 0.7130900186348748
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 18,
+       "score": 0.6732421797270572
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 14,
+       "score": 0.6183326534367853
+      },
+      {
+       "doc": "chart-tapered-p9",
+       "chunk": 0,
+       "score": 0.5793537102019722
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 0,
+       "score": 0.5653262761040243
+      }
+     ]
+    },
+    {
+     "id": "q18",
+     "scored": true,
+     "rank": 6,
+     "seconds": 0.21,
+     "top": [
+      {
+       "doc": "2607_08716",
+       "chunk": 6,
+       "score": 0.6921209627994722
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 9,
+       "score": 0.6605672635392841
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 10,
+       "score": 0.6403867879641629
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 8,
+       "score": 0.6355193004972095
+      },
+      {
+       "doc": "2607_08716",
+       "chunk": 11,
+       "score": 0.6145043325260643
+      }
+     ]
+    },
+    {
+     "id": "q19",
+     "scored": true,
+     "rank": 2,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "tapered_tar",
+       "chunk": 8,
+       "score": 0.6465172254879041
+      },
+      {
+       "doc": "page-render-tapered-p2",
+       "chunk": 0,
+       "score": 0.6353794010314211
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 11,
+       "score": 0.6291808598462298
+      },
+      {
+       "doc": "Tapered_Language_Models_2606_23670",
+       "chunk": 2,
+       "score": 0.6279665490155126
+      },
+      {
+       "doc": "tapered_tar",
+       "chunk": 2,
+       "score": 0.6259211775769555
+      }
+     ]
+    },
+    {
+     "id": "q20",
+     "scored": false,
+     "rank": null,
+     "seconds": 0.22,
+     "top": [
+      {
+       "doc": "2611_06500",
+       "chunk": 2,
+       "score": 0.44354751104470014
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 17,
+       "score": 0.407227671137411
+      },
+      {
+       "doc": "BourdieuTechandTech",
+       "chunk": 7,
+       "score": 0.4025666789229857
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 16,
+       "score": 0.3937982572315675
+      },
+      {
+       "doc": "Latour_Mixing",
+       "chunk": 15,
+       "score": 0.3937074635557523
+      }
+     ]
+    }
+   ]
+  },
+  "pass": true
+ },
+ "agent": {
+  "note": "A separate Claude Code session on Sonnet with no built-in tools and no file access, given only the 20 question texts and the read-only HADES MCP tools. It searched as it saw fit and reported doc, chunk and verbatim evidence. Answers were then checked against the stored passages and the widened key.",
+  "model": "sonnet",
+  "allowed_tools": [
+   "db_collections",
+   "db_count",
+   "db_get",
+   "db_list",
+   "db_lookup",
+   "db_query",
+   "graph_list",
+   "graph_neighbors",
+   "graph_traverse",
+   "orient",
+   "reading_context"
+  ],
+  "tool_calls": {
+   "orient": 1,
+   "db_query": 23,
+   "db_list": 1
+  },
+  "seconds": 40.4,
+  "cost_usd": 0.52,
+  "scored_correct": 19,
+  "scored": 19,
+  "invented_evidence": 0,
+  "q20": "reported not found, as expected",
+  "answers": [
+   {
+    "id": "q01",
+    "scored": true,
+    "found": true,
+    "doc": "2607_08716",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "They call it behavioral state decay."
+   },
+   {
+    "id": "q02",
+    "scored": true,
+    "found": true,
+    "doc": "2607_08716",
+    "chunk": 13,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "It evaluates autonomous command-line execution by an action agent in a containerized terminal, scored as pass@1 from a task verifier."
+   },
+   {
+    "id": "q03",
+    "scored": true,
+    "found": true,
+    "doc": "2608_17528",
+    "chunk": 1,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "The agent harness owns the environment interaction loop."
+   },
+   {
+    "id": "q04",
+    "scored": true,
+    "found": true,
+    "doc": "2608_17528",
+    "chunk": 15,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "slime."
+   },
+   {
+    "id": "q05",
+    "scored": true,
+    "found": true,
+    "doc": "2611_06500",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Yes, Coca-Cola compresses tool observations into latent tokens fed to the agent."
+   },
+   {
+    "id": "q06",
+    "scored": true,
+    "found": true,
+    "doc": "2611_06500",
+    "chunk": 14,
+    "matches_key": true,
+    "searches": 2,
+    "answer": "Table 1 (Qwen models) and Table 2 (GLM models) compare token usage and runtime on four web-search QA datasets."
+   },
+   {
+    "id": "q07",
+    "scored": true,
+    "found": true,
+    "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+    "chunk": 20,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "AUC of about 0.93, peaking at layer 21."
+   },
+   {
+    "id": "q08",
+    "scored": true,
+    "found": true,
+    "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+    "chunk": 20,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Hard problems trace higher-dimensional hidden-state trajectories, so the effective dimension of the trajectory reveals difficulty."
+   },
+   {
+    "id": "q09",
+    "scored": true,
+    "found": true,
+    "doc": "tapered_tar",
+    "chunk": 2,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Perplexity 15.96."
+   },
+   {
+    "id": "q10",
+    "scored": true,
+    "found": true,
+    "doc": "Tapered_Language_Models_2606_23670",
+    "chunk": 15,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Late MLP outputs are aligned with the existing residual stream, so they add little new information and the extra hidden dimension goes unused."
+   },
+   {
+    "id": "q11",
+    "scored": true,
+    "found": true,
+    "doc": "BourdieuTechandTech",
+    "chunk": 5,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Sterne describes technologies as subsets of habitus, meaning organized forms of movement."
+   },
+   {
+    "id": "q12",
+    "scored": true,
+    "found": true,
+    "doc": "BourdieuTechandTech",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 2,
+    "answer": "The binary divisions technology/society and subject/object."
+   },
+   {
+    "id": "q13",
+    "scored": true,
+    "found": true,
+    "doc": "Latour_Mixing",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "A door-closer."
+   },
+   {
+    "id": "q14",
+    "scored": true,
+    "found": true,
+    "doc": "Latour_Mixing",
+    "chunk": 14,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "It was a machine, not a human."
+   },
+   {
+    "id": "q15",
+    "scored": true,
+    "found": true,
+    "doc": "tapered_tar",
+    "chunk": 2,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "Transformer, Gated Attention, Hope-attention, and Titans."
+   },
+   {
+    "id": "q16",
+    "scored": true,
+    "found": true,
+    "doc": "Tapered_Language_Models_2606_23670",
+    "chunk": 17,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "An average score of 56.80."
+   },
+   {
+    "id": "q17",
+    "scored": true,
+    "found": true,
+    "doc": "chart-tapered-p9",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 2,
+    "answer": "Figure 4."
+   },
+   {
+    "id": "q18",
+    "scored": true,
+    "found": true,
+    "doc": "diagram-agent",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "The diagram-agent image, which is the memory-intervention architecture diagram (Figure 1a)."
+   },
+   {
+    "id": "q19",
+    "scored": true,
+    "found": true,
+    "doc": "page-render-tapered-p2",
+    "chunk": 0,
+    "matches_key": true,
+    "searches": 1,
+    "answer": "The page-render-tapered-p2 page (Figure 2 of the tapered paper)."
+   },
+   {
+    "id": "q20",
+    "scored": false,
+    "found": false,
+    "doc": null,
+    "chunk": null,
+    "matches_key": false,
+    "searches": 3,
+    "answer": ""
+   }
+  ]
+ }
+}

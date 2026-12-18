@@ -116,7 +116,7 @@ def score(client, database, questions):
             rank = rank_of(hits, row['expected']) if row['expected'] else None
             rows.append({'id': row['id'], 'scored': row['scored'], 'rank': rank,
                          'seconds': round(time.monotonic() - started, 2),
-                         'top': [{'doc': hit.get('parent_key'), 'chunk': hit.get('_key') or hit.get('key'),
+                         'top': [{'doc': hit.get('parent_key'), 'chunk': hit.get('chunk_index'),
                                   'score': hit.get('score')} for hit in hits[:TOP] if isinstance(hit, dict)]})
         report[mode] = {'summary': summarize([r['rank'] for r in rows if r['scored']]), 'questions': rows}
     return report

@@ -117,5 +117,14 @@ class Score(unittest.TestCase):
         self.assertEqual(report['plain']['questions'][1]['rank'], None)
         self.assertFalse(report['plain']['questions'][1]['scored'])
 
+    def test_the_top_hits_record_their_chunk_index(self):
+        # db_query hits carry chunk_index, not a _key: the first live run logged
+        # every chunk as null, which hid which passage each rank came from.
+        peer = Peer({'What does the archive keep?': [
+            {'parent_key': 'paper', 'chunk_index': 3, 'text': 'keeps every revision', 'score': 0.5}]})
+        report = evaluation.score(peer, 'mcp_eval', [question('q01')])
+        self.assertEqual(report['plain']['questions'][0]['top'],
+                         [{'doc': 'paper', 'chunk': 3, 'score': 0.5}])
+
 if __name__ == '__main__':
     unittest.main()

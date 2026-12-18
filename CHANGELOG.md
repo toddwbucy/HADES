@@ -19,6 +19,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `scripts/check_retrieval_eval.py` scores retrieval over MCP: it can ingest a
+  folder with `ingest_start`, asks each question in
+  `docs/evaluation/s14-questions.json` once in plain and once in hybrid mode,
+  and reports hit@1, hit@5 and MRR; it succeeds when 15 of the 19 scored
+  questions find an accepted passage in the top 5 (s14). The key accepts every
+  stored passage that states the fact, since a fact often recurs across an
+  abstract, a results section and a LaTeX copy. On VM 180 it scored 18 of 19 in
+  both modes (MRR 0.63 plain, 0.77 hybrid), and a Sonnet session given only the
+  questions and the read-only MCP tools answered 19 of 19 from stored passages.
+  Evidence: `docs/evidence/retrieval-eval-s14-2026-12.json`.
 - `hades-extractor` refuses a PDF with more pages than
   `HADES_EXTRACTOR_MAX_PAGES` (default 2000, `0` turns the cap off) with
   `INVALID_ARGUMENT`, "PDF has N pages, over HADES_EXTRACTOR_MAX_PAGES (2000)",
