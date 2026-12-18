@@ -20,6 +20,8 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import logging
 import os
 import time
@@ -27,6 +29,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Optional, Union
 
 import uvicorn
+from PIL import Image
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -61,10 +64,10 @@ class EmbedRequest(BaseModel):
     images: Optional[list[str]] = Field(
         default=None,
         description=(
-            "PE-API multimodal inputs. Declared so the request can be REFUSED "
-            "rather than silently dropped: this backend is text-only, and "
-            "returning a text embedding for a request that supplied an image "
-            "is the failure the contract exists to prevent."
+            "PE-API multimodal inputs: base64 image bytes, one per input. "
+            "`input[i]` must be empty when `images[i]` is given, because an "
+            "image is embedded alone. Text paired with an image is refused "
+            "rather than silently dropped."
         ),
     )
     # Vendor extensions
@@ -169,6 +172,9 @@ class ModelInfo(BaseModel):
     # inferred.
     physical_device: str = ""
     profile: str = ""
+    # What this backend embeds. "image" is served since s15 / g6: a figure is
+    # an image file, embedded alone and never paired with caption text.
+    modalities: list[str] = Field(default_factory=lambda: ["text", "image"])
 
 
 class ModelsResponse(BaseModel):
@@ -405,6 +411,22 @@ def _physical_device(device: str) -> str:
     return f"cuda:{entries[ordinal]}"
 
 
+def _decode_image(index: int, raw: str):
+    """Decode one base64 image to RGB, scaled so neither side exceeds 1,024 px.
+
+    The cap bounds activation memory on the 16 GiB card, and a figure that
+    large is already past what the vision tower resolves usefully (s15 / g6).
+    """
+    try:
+        image = Image.open(io.BytesIO(base64.b64decode(raw, validate=True)))
+        image = image.convert("RGB")
+    except Exception as exc:
+        raise PEError(400, "PE_INVALID_IMAGE",
+                      f"images[{index}] is not a decodable image", "images") from exc
+    image.thumbnail((1024, 1024))
+    return image
+
+
 @app.get("/v1/models", response_model=ModelsResponse)
 async def list_models() -> ModelsResponse:
     """OpenAI `/v1/models` — single entry for the configured Jina V4 model."""
@@ -451,9 +473,21 @@ async def create_embeddings(req: EmbedRequest) -> EmbedResponse:
         raise PEError(400, "PE_UNSUPPORTED_ENCODING_FORMAT",
                       "Only float encoding is supported", "encoding_format")
 
+    # Checked in this order so each refusal names the real problem: late
+    # chunking has no meaning for an image, the counts must pair up, and an
+    # image is embedded alone (text beside it would be silently ignored).
+    pil_images: list = []
     if req.images:
-        raise PEError(400, "PE_MULTIMODAL_UNSUPPORTED",
-                      "This backend serves text only", "images")
+        if req.late_chunk is not None:
+            raise PEError(400, "PE_INVALID_INPUT",
+                          "late_chunk cannot be combined with images", "late_chunk")
+        if len(req.images) != len(texts):
+            raise PEError(400, "PE_INPUT_IMAGES_LENGTH_MISMATCH",
+                          "images must have one entry per input", "images")
+        if any(t != "" for t in texts):
+            raise PEError(400, "PE_MULTIMODAL_UNSUPPORTED",
+                          "Text paired with an image is not supported; send input \"\"", "input")
+        pil_images = [_decode_image(i, raw) for i, raw in enumerate(req.images)]
 
     # `model` is deliberately NOT validated against the served model. The Rust
     # client sends a configured alias ("jinaai/jina-embeddings-v4") while this
@@ -479,7 +513,12 @@ async def create_embeddings(req: EmbedRequest) -> EmbedResponse:
         # Inference is sync (PyTorch); run in the default executor pool to
         # avoid blocking the event loop. Don't share a future across requests
         # — each call creates its own.
-        if req.late_chunk is not None:
+        if pil_images:
+            late_meta = None
+            vectors = await state.run_work(
+                lambda: state.embedder.embed_images(pil_images, task=task),
+            )
+        elif req.late_chunk is not None:
             # Late chunking: one forward pass per input, pooled per chunk, so
             # each vector carries the surrounding document's context. Inputs
             # are handled one at a time because each yields its own number of

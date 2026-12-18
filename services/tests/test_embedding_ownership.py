@@ -243,7 +243,7 @@ def test_specification_error_envelopes(server):
                 for label, request, expected_status, expected_code in [
                     ('task', dict(body(), task='invalid'), 400, 'PE_INVALID_TASK'),
                     ('encoding', dict(body(), encoding_format='base64'), 400, 'PE_UNSUPPORTED_ENCODING_FORMAT'),
-                    ('images', dict(body(), images=['synthetic']), 400, 'PE_MULTIMODAL_UNSUPPORTED'),
+                    ('images', dict(body(), input=[''], images=['synthetic']), 400, 'PE_INVALID_IMAGE'),
                     ('empty_input', dict(body(), input=[]), 400, 'PE_INVALID_INPUT'),
                     ('invalid_shape', {'input': 'synthetic'}, 422, 'PE_INVALID_REQUEST'),
                 ]:
