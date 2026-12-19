@@ -45,8 +45,18 @@ const CODE_EXTENSIONS: &[&str] = &[
 ///
 /// `source_rel` is derived from the tree: the collision check compares it and
 /// network agents are shown it in place of the absolute path (s15), so a
-/// `--metadata` value must not replace it.
-const PROTECTED_KEYS: &[&str] = &["_key", "status", "source", "source_git", "source_rel"];
+/// `--metadata` value must not replace it. `content_hash` is the raw-byte
+/// digest `db.figure` hands the extractor as the hash the PDF must still
+/// have; replaced or nulled, every figure of the document becomes
+/// unfetchable and the next run re-ingests an unchanged file (PR 278 review).
+const PROTECTED_KEYS: &[&str] = &[
+    "_key",
+    "status",
+    "source",
+    "source_git",
+    "source_rel",
+    "content_hash",
+];
 
 /// Parse once at command entry and retain the same values through tree validation and execution.
 struct DocumentOptions {
@@ -1136,6 +1146,21 @@ mod tests {
         let mut doc = serde_json::json!({"source_rel": null});
         merge_extra_metadata(&mut doc, Some(&extra));
         assert!(doc["source_rel"].is_null(), "{doc}");
+    }
+
+    #[test]
+    fn metadata_cannot_replace_or_null_the_content_hash() {
+        // `db.figure` hands `content_hash` to the extractor as the digest the
+        // PDF must still hash to; a `--metadata` value replacing or nulling it
+        // would make every figure of the document unfetchable (PR 278 review).
+        let digest = "ab".repeat(32);
+        for value in [serde_json::json!(null), serde_json::json!("00")] {
+            let mut doc = serde_json::json!({"content_hash": digest});
+            let extra = serde_json::json!({"content_hash": value, "topic": "lakes"});
+            merge_extra_metadata(&mut doc, Some(&extra));
+            assert_eq!(doc["content_hash"], digest, "{value}");
+            assert_eq!(doc["topic"], "lakes", "ordinary metadata still merges");
+        }
     }
 
     #[test]

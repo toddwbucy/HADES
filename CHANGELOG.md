@@ -439,6 +439,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Binary files now carry `content_hash`, taken over their raw bytes, so
   unchanged PDFs and images are skipped on resync (s16, with figures inside
   PDFs under Added). A document ingested before this re-ingests once.
+  `--metadata` cannot replace or null it.
 - `db.query` (and MCP `db_query`) ranks with the hybrid keyword rerank when a
   request leaves `hybrid` out, on a database that supports it, and plain on a
   managed database, which ranks by exact cosine only (s20). Before, an omitted
