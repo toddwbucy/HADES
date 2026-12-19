@@ -1,0 +1,475 @@
+{
+  "corpus": "docs/evidence/extractor-deployment-checks-2026-12-17.json (the 12-file set)",
+  "key_rule": "A question is answered by any stored passage that states the fact it asks for. Each expected entry is one such passage: a document key and a quote that passage contains. The key lists every such passage found in the 12-file set, not only the first. A figure question is answered by a figure in db_query's figures list. Each expected_figures entry is a document key, and a page when the figure sits inside a PDF. A whole image file is matched by its document alone. Where the corpus stores the same picture twice, both are listed.",
+  "questions": [
+    {
+      "id": "q01",
+      "kind": "direct",
+      "text": "What do the authors call the failure where decision-relevant state gets buried as an agent trajectory grows?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2607_08716",
+          "quote": "We call this failure mode behavioral state decay"
+        }
+      ]
+    },
+    {
+      "id": "q02",
+      "kind": "direct",
+      "text": "What does Terminal-Bench 2.0 evaluate in the proactive memory agent experiments?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2607_08716",
+          "quote": "Terminal-Bench 2.0 evaluates autonomous agents operating in realistic command-line environments"
+        },
+        {
+          "doc": "2607_08716",
+          "quote": "covering both autonomous command-line"
+        },
+        {
+          "doc": "2607_08716",
+          "quote": "We run the Terminal-Bench 2.0 full set"
+        }
+      ]
+    },
+    {
+      "id": "q03",
+      "kind": "direct",
+      "text": "In harnessed agentic RL, which component owns the environment interaction loop?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2608_17528",
+          "quote": "In harnessed agentic RL, the harness owns this loop"
+        },
+        {
+          "doc": "2608_17528",
+          "quote": "The harness, rather than the trainer, owns context construction, tool execution, and the agent-environment interaction loop"
+        },
+        {
+          "doc": "2608_17528",
+          "quote": "the harness owns the environment interaction loop"
+        },
+        {
+          "doc": "2608_17528",
+          "quote": "not the training engine, owns the environment interaction loop"
+        }
+      ]
+    },
+    {
+      "id": "q04",
+      "kind": "direct",
+      "text": "Which framework uses a rollout-level token-mean loss that pools all response tokens of a rollout?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2608_17528",
+          "quote": "implements a rollout-level token-mean loss"
+        }
+      ]
+    },
+    {
+      "id": "q05",
+      "kind": "paraphrase",
+      "text": "Is there a method that hands tool results to an agent as compressed embeddings instead of words?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2611_06500",
+          "quote": "compresses tool observations into latent tokens"
+        },
+        {
+          "doc": "2611_06500",
+          "quote": "compresses lengthy tool observations into a small number of latent tokens"
+        },
+        {
+          "doc": "2611_06500",
+          "quote": "encodes tool observations into a small number of latent tokens"
+        },
+        {
+          "doc": "2611_06500",
+          "quote": "compresses tool observations into continuous latent representations"
+        }
+      ]
+    },
+    {
+      "id": "q06",
+      "kind": "direct",
+      "text": "Which table compares token usage and runtime of context compression methods on web-search QA datasets?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "2611_06500",
+          "quote": "Efficiency comparison across four web-search QA datasets"
+        }
+      ]
+    },
+    {
+      "id": "q07",
+      "kind": "direct",
+      "text": "What AUC does the effective dimension reach at separating easy from hard MATH500 problems?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "achieves 0.93 AUC in distinguishing easy from hard problems"
+        },
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "AUC rising from 0.81 at layer 0 to 0.93 at layer 21"
+        },
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "peaking at 0.93 at layer 21"
+        },
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "0.93 in predicting whether a mathematical problem is easy"
+        },
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "predicts problem difficulty with AUC"
+        }
+      ]
+    },
+    {
+      "id": "q08",
+      "kind": "paraphrase",
+      "text": "How can the hidden states of a model reveal that a reasoning problem is difficult?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "trajectories with flatter eigenvalue spectra correspond to harder tasks"
+        },
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "quote": "harder tasks necessarily induce higher-dimensional trajectories"
+        }
+      ]
+    },
+    {
+      "id": "q09",
+      "kind": "direct",
+      "text": "What perplexity did the wider-early MLP allocation reach in the 440M-parameter transformer experiment?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "Wider-early achieves the lowest perplexity at 15.96"
+        },
+        {
+          "doc": "page-render-tapered-p2",
+          "quote": "Wider-early achieves the lowest perplexity at 15.96"
+        },
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "Wider-early achieves the lowest perplexity at"
+        },
+        {
+          "doc": "page-render-tapered-p2",
+          "quote": "Wider-early achieves the lowest perplexity at"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "Wider-early achieves the lowest perplexity at"
+        }
+      ]
+    },
+    {
+      "id": "q10",
+      "kind": "paraphrase",
+      "text": "Why is extra width in the last MLP layers of a language model wasted?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "the additional hidden dimension is not being put to use"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "the additional hidden dimension is not being put to use"
+        },
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "aligned with the residual rather than orthogonal to it"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "aligned with the residual rather than orthogonal to it"
+        },
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "MLP outputs become progressively more aligned with the residual stream at greater depths"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "MLP outputs become progressively more aligned with the residual stream at greater depths"
+        }
+      ]
+    },
+    {
+      "id": "q11",
+      "kind": "direct",
+      "text": "How does Sterne describe technologies in relation to habitus?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "technologies are little crystallized parts of habitus"
+        },
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "technologies are essentially subsets of habitus"
+        },
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "technologies are crystallizations of socially organized action"
+        },
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "little crystallized set of operations incorporated into the habitus"
+        },
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "crystallized subsets of practices, positions and dispositions in the habitus"
+        }
+      ]
+    },
+    {
+      "id": "q12",
+      "kind": "paraphrase",
+      "text": "Which oppositions can technology studies get past by using Bourdieu's concepts?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "BourdieuTechandTech",
+          "quote": "overcome the binary divisions such as technology/society and subject/object"
+        }
+      ]
+    },
+    {
+      "id": "q13",
+      "kind": "direct",
+      "text": "What humble technical artifact does the sociology paper analyze as a moral and social actor?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Latour_Mixing",
+          "quote": "chooses one very humble nonhuman, a door-closer"
+        }
+      ]
+    },
+    {
+      "id": "q14",
+      "kind": "paraphrase",
+      "text": "What did the author realise the flag-waving road worker on the freeway was?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Latour_Mixing",
+          "quote": "I recognized it to be a machine"
+        }
+      ]
+    },
+    {
+      "id": "q15",
+      "kind": "direct",
+      "text": "On which architecture families was depth-aware capacity allocation tested?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "Transformer, Gated Attention, Hope-attention, and Titans"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "Transformer, Gated Attention, Hope-attention, and Titans"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "Gated Attention[qiu2025gated], Hope-attention[behrouz2025nested], and Titans"
+        }
+      ]
+    },
+    {
+      "id": "q16",
+      "kind": "direct",
+      "text": "What average score did Gated Attention with tapering reach at 1.3B parameters and 100B tokens?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "quote": "56.80"
+        },
+        {
+          "doc": "tapered_tar",
+          "quote": "56.80"
+        }
+      ]
+    },
+    {
+      "id": "q17",
+      "kind": "image",
+      "text": "Which figure plots the cosine similarity of layer updates with the residual stream for GPT-2 models from 124M to 1.5B?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "chart-tapered-p9",
+          "quote": "Layer updates become more aligned with the residual stream at greater depths"
+        }
+      ]
+    },
+    {
+      "id": "q18",
+      "kind": "image",
+      "text": "Show the diagram where a memory agent writes to a memory store and an action agent executes commands in tmux.",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "diagram-agent",
+          "quote": "Execute commands in tmux"
+        }
+      ]
+    },
+    {
+      "id": "q19",
+      "kind": "image",
+      "text": "Which page shows perplexity 16.28 for the uniform baseline against wider-early and wider-late MLP widths?",
+      "scored": true,
+      "expected": [
+        {
+          "doc": "page-render-tapered-p2",
+          "quote": "Perplexity: 16.28"
+        }
+      ]
+    },
+    {
+      "id": "q20",
+      "kind": "image",
+      "text": "Find the photograph of a lake.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "photo-lake"
+        }
+      ]
+    },
+    {
+      "id": "f01",
+      "kind": "figure",
+      "text": "Find the timeline that compares synchronous, asynchronous and collocated asynchronous scheduling of full rollouts, partial rollouts and updates across GPUs.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "2608_17528",
+          "page_no": 10
+        }
+      ]
+    },
+    {
+      "id": "f02",
+      "kind": "figure",
+      "text": "Show the architecture diagram where agent harnesses such as OpenHands connect through an API gateway, a rollout controller and a customized trainer to an inference engine and a training engine.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "2608_17528",
+          "page_no": 1
+        }
+      ]
+    },
+    {
+      "id": "f03",
+      "kind": "figure",
+      "text": "Find the line chart of F1 and compression rate plotted against the number of latent tokens.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "2611_06500",
+          "page_no": 10
+        }
+      ]
+    },
+    {
+      "id": "f04",
+      "kind": "figure",
+      "text": "Show the three-part overview of a context-aware encoder with a latent adapter, training against a frozen target agent, and inference that replaces raw tool observations with latent tokens.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "2611_06500",
+          "page_no": 5
+        }
+      ]
+    },
+    {
+      "id": "f05",
+      "kind": "figure",
+      "text": "Find the figure where easy and hard questions trace hidden-state trajectories in 3D and a histogram of effective dimension separates them.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+          "page_no": 2
+        }
+      ]
+    },
+    {
+      "id": "f06",
+      "kind": "figure",
+      "text": "Show the diagram of three stacked MLP blocks in uniform, wider-early, wider-late and wider-middle layouts, with a perplexity above each.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "page_no": 2
+        },
+        {
+          "doc": "page-render-tapered-p2"
+        }
+      ]
+    },
+    {
+      "id": "f07",
+      "kind": "figure",
+      "text": "Find the two-panel line chart, Block and MLP, of cosine similarity against relative layer depth for models from 124M to 1.5B parameters.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "Tapered_Language_Models_2606_23670",
+          "page_no": 9
+        },
+        {
+          "doc": "chart-tapered-p9"
+        }
+      ]
+    },
+    {
+      "id": "f08",
+      "kind": "figure",
+      "text": "Show the diagram where an action agent and a memory agent run in one orchestration loop inside a tmux and docker environment.",
+      "scored": true,
+      "expected": [],
+      "expected_figures": [
+        {
+          "doc": "2607_08716",
+          "page_no": 4
+        },
+        {
+          "doc": "diagram-agent"
+        }
+      ]
+    }
+  ]
+}

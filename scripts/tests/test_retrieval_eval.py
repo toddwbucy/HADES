@@ -15,6 +15,7 @@ evaluation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evaluation)
 
 QUESTIONS = Path(__file__).resolve().parents[2] / 'docs' / 'evaluation' / 's14-questions.json'
+S17_QUESTIONS = QUESTIONS.with_name('s17-questions.json')
 
 
 def question(qid='q01', scored=True, expected=None):
@@ -163,6 +164,21 @@ class LoadQuestions(unittest.TestCase):
                 evaluation.load_questions(write([figure_question(expected_figures=[{'doc': 'paper', 'page_no': page}])]))
         with self.assertRaisesRegex(ValueError, 'f01'):
             evaluation.load_questions(write([figure_question(expected_figures=[{'doc': ''}])]))
+
+    def test_the_s17_set_has_nineteen_text_and_nine_figure_questions(self):
+        rows = evaluation.load_questions(S17_QUESTIONS)
+        s14 = [row for row in evaluation.load_questions(QUESTIONS) if row['scored']]
+        text = [row for row in rows if row['scored'] and row['expected']]
+        figures = [row for row in rows if row['scored'] and row.get('expected_figures')]
+        self.assertEqual(len(rows), 28)
+        self.assertTrue(all(row['scored'] for row in rows))
+        # The text half is the s14 set, unchanged, so its scores stay comparable.
+        self.assertEqual([(r['id'], r['text'], r['expected']) for r in text],
+                         [(r['id'], r['text'], r['expected']) for r in s14])
+        self.assertEqual([row['id'] for row in figures], ['q20'] + ['f%02d' % i for i in range(1, 9)])
+        q20 = next(row for row in rows if row['id'] == 'q20')
+        self.assertEqual((q20['expected'], q20['expected_figures']), ([], [{'doc': 'photo-lake'}]))
+        self.assertEqual(evaluation.DEFAULT_QUESTIONS, S17_QUESTIONS)
 
     def test_the_shipped_set_has_twenty_questions_and_nineteen_scored(self):
         rows = evaluation.load_questions(QUESTIONS)

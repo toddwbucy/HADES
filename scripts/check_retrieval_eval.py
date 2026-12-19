@@ -31,6 +31,9 @@ import unicodedata
 LIMIT = 10
 TOP = 5
 PASS_AT_FIVE = 15
+# The s14 text questions plus the figure questions (s17). The s14 file stays as
+# the record of the s14 run.
+DEFAULT_QUESTIONS = Path(__file__).resolve().parents[1] / 'docs' / 'evaluation' / 's17-questions.json'
 # Figures listed per search, and the rank a figure question must reach (s17).
 FIGURE_TOP = 3
 # `default` sends no hybrid at all and scores whatever the server picks when a
@@ -217,8 +220,7 @@ def main():
     parser.add_argument('--url', required=True)
     parser.add_argument('--token-file', required=True, type=Path)
     parser.add_argument('--database', required=True)
-    parser.add_argument('--questions', type=Path,
-                        default=Path(__file__).resolve().parents[1] / 'docs' / 'evaluation' / 's14-questions.json')
+    parser.add_argument('--questions', type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument('--ingest', metavar='SERVER_PATH', help='create the database and ingest this server-side folder first')
     parser.add_argument('--timeout', type=float, default=3600, help='ingest wait in seconds')
     parser.add_argument('--output', type=Path)
