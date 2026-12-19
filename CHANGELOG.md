@@ -450,6 +450,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- MCP tool, parameter and server-instruction text now reads as a library
+  catalog (s27). It states what is held, how to retrieve it, what it costs and
+  what is refused, and no longer tells the agent what to do. For example,
+  `orient` no longer says "Call this first", and `db_figure` no longer says
+  "Ask only for a picture you need". A protocol test fails on directive
+  phrasing, and the rule is in `docs/model-operation-vocabulary.md`.
+
 - Binary files now carry `content_hash`, taken over their raw bytes, so
   unchanged PDFs and images are skipped on resync (s16, with figures inside
   PDFs under Added). A document ingested before this re-ingests once.

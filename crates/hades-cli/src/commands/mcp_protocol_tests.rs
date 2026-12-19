@@ -297,6 +297,105 @@ async fn discover_lists_all_versions_and_instructions() {
     );
 }
 
+/// Every description string under `value`: tool descriptions and the
+/// `description` of every input-schema property.
+fn descriptions(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                match (key.as_str(), inner) {
+                    ("description", Value::String(text)) => out.push(text.clone()),
+                    _ => descriptions(inner, out),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| descriptions(item, out)),
+        _ => {}
+    }
+}
+
+/// Phrases that direct an agent's behaviour instead of describing what the
+/// catalog holds. The MCP surface is a card catalog over the library: it says
+/// what is held, how to retrieve it, what it costs and what is refused, and
+/// leaves the research to whoever is reading it (s27).
+const DIRECTIVE_PHRASES: &[&str] = &[
+    "you ",
+    "you.",
+    "your",
+    "yourself",
+    "call this first",
+    "start here",
+    "start with `",
+    "ask only",
+    "rather than waiting",
+    "rather than retrying",
+    "before guessing",
+    "read session state first",
+    "poll explicitly",
+    "reuse the exact",
+    "use the ",
+    "use `",
+    "seed it with",
+    "include ",
+    "use create_database",
+    "include standing",
+    "there was no way",
+    "should ",
+    "must not ",
+];
+
+fn directive_phrases(text: &str) -> Vec<&'static str> {
+    let lower = text.to_lowercase();
+    DIRECTIVE_PHRASES
+        .iter()
+        .copied()
+        .filter(|phrase| lower.contains(phrase))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
+    let router = router(ok_fake());
+    let mut texts = Vec::new();
+    for (id, method) in [(40, "server/discover"), (41, "tools/list")] {
+        let body = modern_body(id, method, json!({}), meta("2026-07-28", "t"));
+        let (status, _, value) =
+            post(&router, &body, &modern_headers("2026-07-28", method, None)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        if let Some(instructions) = value["result"]["instructions"].as_str() {
+            texts.push(instructions.to_string());
+        }
+        descriptions(&value["result"]["tools"], &mut texts);
+    }
+    assert!(texts.len() > 26, "found only {} texts", texts.len());
+    let offending: Vec<String> = texts
+        .iter()
+        .filter_map(|text| {
+            let found = directive_phrases(text);
+            (!found.is_empty()).then(|| format!("{found:?} in: {text}"))
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "{} directive texts:\n{}",
+        offending.len(),
+        offending.join("\n\n")
+    );
+}
+
+#[test]
+fn the_directive_check_catches_a_planted_instruction() {
+    let found = directive_phrases("Orient yourself. Call this first in a new session.");
+    assert!(
+        found.contains(&"yourself") && found.contains(&"call this first"),
+        "{found:?}"
+    );
+    assert!(
+        directive_phrases("Graph name: start with a letter. Omitted: the default profile.")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn modern_tools_list_has_no_session_header() {
     let router = router(ok_fake());

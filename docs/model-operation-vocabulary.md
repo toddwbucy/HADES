@@ -17,6 +17,18 @@ AI model agents (24-32B Mistral, Qwen, etc.) interact with the HADES knowledge g
 
 The daemon enforces this boundary via `AccessTier` classification on every `DaemonCommand` variant. Commands not in the `Agent` tier are rejected for model sessions.
 
+### The Catalog Voice
+
+HADES is a library, and its MCP endpoint is the library's card catalog. Any agent that connects is a patron, in the same position as a person standing at the catalog. The catalog lets a patron find and retrieve anything the library holds. How the patron researches is the agent's side of RAG, not HADES's (s27).
+
+Every text an agent reads from HADES follows from that: tool descriptions, parameter descriptions, and the server instructions.
+
+- It states what is held, how to retrieve it, what it costs, and what is refused.
+- It never directs the agent. There is no "call this first", "start here", "ask only for what you need" or "rather than retrying". A cost is stated as a fact, such as "each call returns one image", and the agent weighs it.
+- It carries no history of the code. Why a tool exists belongs in code comments and the CHANGELOG.
+
+`every_agent_facing_text_reads_as_a_catalog_not_directions` in `crates/hades-cli/src/commands/mcp_protocol_tests.rs` fails when any of those texts uses directive phrasing. When a new directive slips past it, add the phrase to `DIRECTIVE_PHRASES`.
+
 ### Naming Alignment
 
 All operation names use vocabulary well-represented in the training distribution of 24-32B parameter models:

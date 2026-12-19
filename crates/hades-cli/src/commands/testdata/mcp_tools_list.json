@@ -1,6 +1,6 @@
 [
   {
-    "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Seed it with db_schema_init before ingesting. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
+    "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -17,7 +17,7 @@
     "name": "create_database"
   },
   {
-    "description": "Enumerate the collections in a database with their document counts and types. Start here when surveying an unfamiliar graph: orient reports collection *profiles*, which do not name the symbol or edge collections a code graph also holds.",
+    "description": "Enumerate the collections in a database with their document counts and types. Covers every collection, including the symbol and edge collections of a code graph, which the collection *profiles* orient reports do not name.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -58,7 +58,7 @@
     "name": "db_count"
   },
   {
-    "description": "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Ask only for a picture you need: db_query's figures list is text and costs no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large.",
+    "description": "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -304,7 +304,7 @@
     "name": "db_schema_init"
   },
   {
-    "description": "List the named graphs in a database with their edge definitions. A traversal needs a graph name, and without this there was no way to learn one, or to learn whether any graph was defined at all.",
+    "description": "List the named graphs in a database with their edge definitions. graph_traverse and graph_neighbors take one of these names. An empty list means the database defines no graph.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -453,7 +453,7 @@
     "name": "graph_traverse"
   },
   {
-    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. Ingests run for minutes, so poll ingest_status with the returned job_id rather than waiting on this call. Requires provisioning, and writes only into a database whose name matches a provisioning prefix.",
+    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -589,7 +589,7 @@
     "name": "kg_add_node"
   },
   {
-    "description": "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and a database matching the configured prefix. Use create_database first for a new database.",
+    "description": "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database matching the configured prefix.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -613,7 +613,7 @@
     "name": "kg_create"
   },
   {
-    "description": "Orient yourself in a HADES knowledge graph: collections, counts, and schema hints. Call this first in a new session.",
+    "description": "Overview of a HADES knowledge graph: its collection profiles, document counts, and schema hints. With `collection`, the detail of that one collection.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -637,7 +637,7 @@
     "name": "orient"
   },
   {
-    "description": "Read guided-reading sessions, current human focus, pins, and proposal decisions. Exact source references do not imply that the agent sees the browser. Poll explicitly; reading does not trigger execution.",
+    "description": "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -666,7 +666,7 @@
     "name": "reading_context"
   },
   {
-    "description": "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Use the exchange_id supplied with the user message.",
+    "description": "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -688,7 +688,7 @@
     "name": "reading_exchange_context"
   },
   {
-    "description": "Propose a sourced note/relationship from a human highlight or post a named pin set. Read session state first for the current revision and highlight IDs. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages. Acceptance occurs in the human viewer. Reuse the exact request ID and payload after a lost response.",
+    "description": "Propose a sourced note/relationship from a human highlight or post a named pin set. Takes the current revision and highlight IDs that reading_context reports. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages: acceptance occurs in the human viewer. A repeated request ID with the same payload returns the original result.",
     "inputSchema": {
       "$defs": {
         "Draft": {
@@ -835,10 +835,10 @@
       "properties": {
         "action": {
           "$ref": "#/$defs/ReadingAgentAction",
-          "description": "Example: {\"action\":\"propose\",\"id\":\"note1\",\"draft\":{\"title\":\"A title\",\"note\":\"A sourced note\",\"is\":null,\"is_not\":null,\"standing\":\"Source status or qualification\",\"highlight\":\"existing_human_highlight_id\",\"basis\":\"Why this belongs within the reading boundaries\",\"from\":null,\"to\":null,\"relation\":null,\"inferred\":false,\"rationale\":null}}. The highlight key is named \"highlight\", not \"highlight_id\". Include standing, basis, and inferred. Alternatively: {\"action\":\"pins\",\"name\":\"context\",\"pins\":[{\"reference\":\"existing_reference_id\",\"note\":\"Reason for pinning\",\"seen\":false}]}. Only these two actions are permitted."
+          "description": "Example: {\"action\":\"propose\",\"id\":\"note1\",\"draft\":{\"title\":\"A title\",\"note\":\"A sourced note\",\"is\":null,\"is_not\":null,\"standing\":\"Source status or qualification\",\"highlight\":\"existing_human_highlight_id\",\"basis\":\"Why this belongs within the reading boundaries\",\"from\":null,\"to\":null,\"relation\":null,\"inferred\":false,\"rationale\":null}}. The highlight key is named \"highlight\", not \"highlight_id\". standing, basis and inferred are required. The other action: {\"action\":\"pins\",\"name\":\"context\",\"pins\":[{\"reference\":\"existing_reference_id\",\"note\":\"Reason for pinning\",\"seen\":false}]}. Only these two actions are permitted."
         },
         "actor": {
-          "description": "Attribution label, not a credential. Include harness/model identity when known.",
+          "description": "Attribution label, not a credential: the harness and model identity, when known.",
           "type": "string"
         },
         "db": {

@@ -697,9 +697,9 @@ struct ReadingProposeArgs {
     session: String,
     request_id: String,
     expected_revision: u64,
-    /// Attribution label, not a credential. Include harness/model identity when known.
+    /// Attribution label, not a credential: the harness and model identity, when known.
     actor: String,
-    /// Example: {"action":"propose","id":"note1","draft":{"title":"A title","note":"A sourced note","is":null,"is_not":null,"standing":"Source status or qualification","highlight":"existing_human_highlight_id","basis":"Why this belongs within the reading boundaries","from":null,"to":null,"relation":null,"inferred":false,"rationale":null}}. The highlight key is named "highlight", not "highlight_id". Include standing, basis, and inferred. Alternatively: {"action":"pins","name":"context","pins":[{"reference":"existing_reference_id","note":"Reason for pinning","seen":false}]}. Only these two actions are permitted.
+    /// Example: {"action":"propose","id":"note1","draft":{"title":"A title","note":"A sourced note","is":null,"is_not":null,"standing":"Source status or qualification","highlight":"existing_human_highlight_id","basis":"Why this belongs within the reading boundaries","from":null,"to":null,"relation":null,"inferred":false,"rationale":null}}. The highlight key is named "highlight", not "highlight_id". standing, basis and inferred are required. The other action: {"action":"pins","name":"context","pins":[{"reference":"existing_reference_id","note":"Reason for pinning","seen":false}]}. Only these two actions are permitted.
     action: ReadingAgentAction,
 }
 /// Publish the actual nested schema so a model need not guess required draft fields.
@@ -1206,7 +1206,7 @@ const _: () = assert!(
 #[tool_router]
 impl HadesMcpServer {
     #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Use the exchange_id supplied with the user message."
+        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
     )]
     async fn reading_exchange_context(
         &self,
@@ -1224,7 +1224,7 @@ impl HadesMcpServer {
         .await
     }
     #[tool(
-        description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Exact source references do not imply that the agent sees the browser. Poll explicitly; reading does not trigger execution."
+        description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
     async fn reading_context(
         &self,
@@ -1244,7 +1244,7 @@ impl HadesMcpServer {
         .await
     }
     #[tool(
-        description = "Propose a sourced note/relationship from a human highlight or post a named pin set. Read session state first for the current revision and highlight IDs. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages. Acceptance occurs in the human viewer. Reuse the exact request ID and payload after a lost response."
+        description = "Propose a sourced note/relationship from a human highlight or post a named pin set. Takes the current revision and highlight IDs that reading_context reports. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages: acceptance occurs in the human viewer. A repeated request ID with the same payload returns the original result."
     )]
     async fn reading_propose(
         &self,
@@ -1268,7 +1268,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Enumerate the collections in a database with their document counts and types. Start here when surveying an unfamiliar graph: orient reports collection *profiles*, which do not name the symbol or edge collections a code graph also holds."
+        description = "Enumerate the collections in a database with their document counts and types. Covers every collection, including the symbol and edge collections of a code graph, which the collection *profiles* orient reports do not name."
     )]
     async fn db_collections(
         &self,
@@ -1285,7 +1285,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "List the named graphs in a database with their edge definitions. A traversal needs a graph name, and without this there was no way to learn one, or to learn whether any graph was defined at all."
+        description = "List the named graphs in a database with their edge definitions. graph_traverse and graph_neighbors take one of these names. An empty list means the database defines no graph."
     )]
     async fn graph_list(
         &self,
@@ -1317,7 +1317,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Seed it with db_schema_init before ingesting. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet."
+        description = "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet."
     )]
     async fn create_database(
         &self,
@@ -1338,7 +1338,7 @@ impl HadesMcpServer {
 
     /// Expose graph creation to provisioning-enabled MCP clients.
     #[tool(
-        description = "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and a database matching the configured prefix. Use create_database first for a new database."
+        description = "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database matching the configured prefix."
     )]
     async fn kg_create(
         &self,
@@ -1401,7 +1401,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. Ingests run for minutes, so poll ingest_status with the returned job_id rather than waiting on this call. Requires provisioning, and writes only into a database whose name matches a provisioning prefix."
+        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix."
     )]
     async fn ingest_start(
         &self,
@@ -1439,7 +1439,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Orient yourself in a HADES knowledge graph: collections, counts, and schema hints. Call this first in a new session."
+        description = "Overview of a HADES knowledge graph: its collection profiles, document counts, and schema hints. With `collection`, the detail of that one collection."
     )]
     async fn orient(
         &self,
@@ -1529,7 +1529,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Ask only for a picture you need: db_query's figures list is text and costs no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
+        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
     )]
     async fn db_figure(
         &self,
@@ -1760,26 +1760,25 @@ impl ServerHandler for HadesMcpServer {
             // have their own collections so source ingest retains its owner.
             .with_instructions(
                 "HADES knowledge-graph tools. Every result is the HADES JSON \
-             envelope: {success, data, error, error_code}. Start with `orient` to \
-             discover collections, and pass `db` to target a database.\n\n\
+             envelope: {success, data, error, error_code}. `orient` gives an overview \
+             of a database's collections, and `db` names the database.\n\n\
              Searching: `db_query` takes a collection *profile*, not a collection. \
-             Use `codebase` for code and omit it for documents, since each is \
-             embedded with a different model adapter and the two do not share a \
+             `codebase` holds code and the default profile holds documents. Each is \
+             embedded with a different model adapter, and the two do not share a \
              vector space.\n\n\
              Traversal: `graph_traverse` and `graph_neighbors` resolve the graph \
              when the database has exactly one, and otherwise the error names the \
              graphs to choose from. A code graph built by ingest is \
              `codebase_graph`. `graph_list` reports each graph with its edge \
-             definitions, which is also how to learn the real edge-collection \
-             names before guessing at them.\n\n\
+             definitions, which name the real edge collections.\n\n\
              Building a graph: `create_database`, then `kg_create`, creates an \
              authored graph. `kg_add_node` adds keyed nodes and `kg_add_edge` \
              links them to other authored nodes or existing `documents` and \
-             `codebase_files`. Use `graph_list` to inspect the graph. \
+             `codebase_files`. `graph_list` reports the result. \
              `ingest_start` takes one directory and routes every \
              file by extension, code to the analyzers and documents to extraction, \
-             into the same graph. It returns a job id immediately because ingests \
-             run for minutes, so poll `ingest_status` rather than waiting. Files \
+             into the same graph. It returns a job id at once, because ingests \
+             run for minutes, and `ingest_status` reports progress. Files \
              nothing claims are listed under `unrouted` rather than skipped.\n\n\
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
              purge, insert and graph drop are unavailable. `create_database`, \
@@ -1788,8 +1787,8 @@ impl ServerHandler for HadesMcpServer {
              the operator's provisioning prefixes, including when `db` is omitted, \
              and `ingest_start` reads only from specific directories. \
              `db_schema_init` seeds only a database with no schema yet; it never \
-             replaces one. A refusal names what would have been permitted, so read \
-             the error rather than retrying.\n\n\
+             replaces one. A refusal names what would have been permitted, and the \
+             same request is refused again.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
