@@ -49,6 +49,8 @@ const CODE_EXTENSIONS: &[&str] = &[
 /// digest `db.figure` hands the extractor as the hash the PDF must still
 /// have; replaced or nulled, every figure of the document becomes
 /// unfetchable and the next run re-ingests an unchanged file (PR 278 review).
+/// `source_path` is the canonical path `db.figure` opens; a stale one from a
+/// metadata template makes every figure `missing` (PR 278 review).
 const PROTECTED_KEYS: &[&str] = &[
     "_key",
     "status",
@@ -56,6 +58,7 @@ const PROTECTED_KEYS: &[&str] = &[
     "source_git",
     "source_rel",
     "content_hash",
+    "source_path",
 ];
 
 /// Parse once at command entry and retain the same values through tree validation and execution.
@@ -1161,6 +1164,17 @@ mod tests {
             assert_eq!(doc["content_hash"], digest, "{value}");
             assert_eq!(doc["topic"], "lakes", "ordinary metadata still merges");
         }
+    }
+
+    #[test]
+    fn metadata_cannot_replace_the_recorded_source_path() {
+        // `db.figure` reads `source_path` to open the PDF; a stale path from a
+        // metadata template would make every figure `missing` (PR 278 review).
+        let mut doc = serde_json::json!({"source_path": "/real/a.pdf"});
+        let extra = serde_json::json!({"source_path": "/old/a.pdf", "topic": "lakes"});
+        merge_extra_metadata(&mut doc, Some(&extra));
+        assert_eq!(doc["source_path"], "/real/a.pdf");
+        assert_eq!(doc["topic"], "lakes");
     }
 
     #[test]

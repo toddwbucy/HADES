@@ -52,6 +52,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `PE_INVALID_IMAGE`, `PE_INPUT_TOO_LARGE` and `PE_REQUEST_TOO_LARGE` skip
   one picture and go on. A document with figures
   but no text is stored with its figures alone.
+  `--metadata` can no longer replace `source_path`, the path `db.figure` opens.
   `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
   the stored `page_no` and `bbox` through the extractor, passing the
   document's `content_hash` so a changed file is refused as `changed` rather
