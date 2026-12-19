@@ -44,7 +44,7 @@ const CROP_JPEG_QUALITY: u8 = 85;
 /// What docling writes where a picture sits in the markdown export.
 const IMAGE_PLACEHOLDER: &str = "<!-- image -->";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MapOptions {
     pub extract_tables: bool,
     pub extract_equations: bool,
@@ -54,6 +54,9 @@ pub struct MapOptions {
     /// Send each picture's crop (`ImageRef.image`). Off by default because a
     /// crop is up to about 1 MiB and only s16's PDF figure ingest wants it.
     pub include_image_bytes: bool,
+    /// With `include_image_bytes`, send only the crop whose SHA-256 is this
+    /// lowercase hex value (s28). `None` or empty sends every crop.
+    pub only_image_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -304,7 +307,26 @@ pub(crate) fn map_document_with_budget(
             // rest of the response leaves.
             let budget = crop_budget(markdown, &mapped, image_budget);
             let mut used = 0usize;
+            let only = opts.only_image_sha256.as_deref().filter(|s| !s.is_empty());
             for (i, pic) in array("pictures").iter().enumerate() {
+                // A caller naming one crop gets that crop alone. The others
+                // are encoded to be hashed but never counted against the
+                // budget, so a target late in the document still fits.
+                if let Some(wanted) = only {
+                    if let Some(jpeg) = matching_crop(pic, i, wanted) {
+                        if jpeg.len() <= budget {
+                            mapped.images[i].image = jpeg;
+                            mapped.images[i].mime_type = "image/jpeg".to_string();
+                        } else {
+                            tracing::warn!(
+                                picture = i,
+                                "picture crop not sent: over the byte budget"
+                            );
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 // The first crop that does not fit ends the crops: decoding
                 // later pictures costs CPU and memory for bytes that would
                 // be dropped, and skipping around would send them out of order.
@@ -456,6 +478,21 @@ fn picture_crop(pic: &Value, index: usize, used: &mut usize, budget: usize) -> C
     Crop::Sent(jpeg)
 }
 
+/// The crop of `pic` when its SHA-256 is `wanted` (lowercase hex), else
+/// `None`. A picture with no image or one that does not decode matches nothing.
+fn matching_crop(pic: &Value, index: usize, wanted: &str) -> Option<Vec<u8>> {
+    use sha2::Digest as _;
+    let uri = pic.pointer("/image/uri").and_then(Value::as_str)?;
+    let jpeg = encode_crop(uri)
+        .map_err(|why| tracing::warn!(picture = index, "picture crop not hashed: {why}"))
+        .ok()?;
+    let sha: String = sha2::Sha256::digest(&jpeg)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    sha.eq_ignore_ascii_case(wanted).then_some(jpeg)
+}
+
 /// Decode a `data:<mime>;base64,<...>` URI, scale it to `CROP_MAX_SIDE`, and
 /// encode JPEG. The URI comes from the converter's reading of an untrusted
 /// document, so the decode runs under the `image` crate's allocation limits.
@@ -473,12 +510,11 @@ fn encode_crop(uri: &str) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.trim())
         .map_err(|e| e.to_string())?;
-    let decoder = ImageReader::new(Cursor::new(&bytes))
+    let mut decoder = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .into_decoder()
         .map_err(|e| e.to_string())?;
-    let mut decoder = decoder;
     // Mirrors figures.rs: reserve the decoded size against the default limits
     // and hand the decoder what is left, as `ImageReader::decode` would.
     // Tighter than the defaults (512 MiB): a PDF crop is a page-sized render,
@@ -594,6 +630,7 @@ mod tests {
             include_reading_document: true,
             formula_enrichment: true,
             include_image_bytes: false,
+            only_image_sha256: None,
         }
     }
 
@@ -683,6 +720,75 @@ mod tests {
         let m = map_document_with_budget(&doc, "", &crop_opts(), one * 5 / 2).unwrap();
         assert!(!m.images[0].image.is_empty() && !m.images[1].image.is_empty());
         assert!(m.images[2].image.is_empty() && m.images[2].mime_type.is_empty());
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn filter_opts(sha: &str) -> MapOptions {
+        MapOptions {
+            only_image_sha256: Some(sha.to_string()),
+            ..crop_opts()
+        }
+    }
+
+    #[test]
+    fn only_the_matching_crop_is_sent() {
+        let doc = doc_with_pictures(&[
+            png_uri(120, 80, false),
+            png_uri(90, 90, true),
+            png_uri(60, 140, false),
+        ]);
+        let all = map_document(&doc, "", &crop_opts()).unwrap();
+        let wanted = sha_hex(&all.images[1].image);
+        let m = map_document(&doc, "", &filter_opts(&wanted)).unwrap();
+        assert_eq!(m.images.len(), 3);
+        assert_eq!(m.images[1].image, all.images[1].image);
+        assert_eq!(m.images[1].mime_type, "image/jpeg");
+        assert!(m.images[0].image.is_empty() && m.images[2].image.is_empty());
+    }
+
+    #[test]
+    fn non_matching_crops_do_not_spend_the_budget() {
+        let doc = doc_with_pictures(&[
+            png_uri(200, 200, true),
+            png_uri(180, 180, true),
+            png_uri(160, 200, false),
+        ]);
+        let all = map_document(&doc, "", &crop_opts()).unwrap();
+        let wanted = sha_hex(&all.images[2].image);
+        // Room for the asked-for crop alone: spending budget on pictures 0
+        // and 1 would leave none for picture 2.
+        let budget = all.images[2].image.len();
+        let m = map_document_with_budget(&doc, "", &filter_opts(&wanted), budget).unwrap();
+        assert_eq!(m.images[2].image, all.images[2].image);
+    }
+
+    #[test]
+    fn two_identical_pictures_send_the_first() {
+        let uri = png_uri(100, 100, true);
+        let doc = doc_with_pictures(&[uri.clone(), uri]);
+        let all = map_document(&doc, "", &crop_opts()).unwrap();
+        let wanted = sha_hex(&all.images[0].image);
+        let m = map_document(&doc, "", &filter_opts(&wanted)).unwrap();
+        assert_eq!(m.images[0].image, all.images[0].image);
+        assert!(m.images[1].image.is_empty());
+    }
+
+    #[test]
+    fn an_empty_filter_sends_every_crop() {
+        let doc = doc_with_pictures(&[png_uri(50, 50, false), png_uri(70, 30, true)]);
+        let all = map_document(&doc, "", &crop_opts()).unwrap();
+        let empty = map_document(&doc, "", &filter_opts("")).unwrap();
+        for (a, b) in all.images.iter().zip(&empty.images) {
+            assert!(!a.image.is_empty());
+            assert_eq!(a.image, b.image);
+        }
     }
 
     #[test]
@@ -849,6 +955,7 @@ mod tests {
             include_reading_document: false,
             formula_enrichment: true,
             include_image_bytes: false,
+            only_image_sha256: None,
         };
         let m = map_document(&fixture(), "", &off).unwrap();
         assert!(m.tables.is_empty() && m.equations.is_empty() && m.images.is_empty());

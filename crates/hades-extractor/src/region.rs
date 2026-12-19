@@ -17,9 +17,11 @@ pub const REGION_MAX_SIDE: u32 = 1024;
 const MIN_SCALE: f32 = 1.0;
 const MAX_SCALE: f32 = 4.0;
 
-/// Decode limits for the page render. docling caps a huge MediaBox itself, but
-/// the bytes are still decoded under limits of our own: a page at scale 4.0 of
-/// 2,000 pt is 8,000 px, so 8,192 admits it and nothing much larger.
+/// Decode limits for the page render. docling does not shrink a huge page: it
+/// refuses a render past 15,000 px a side (`DOCLING_RS_MAX_RENDER_PIXELS`), which
+/// is far more than this module wants to decode. So the bytes are decoded under
+/// limits of our own: a page at scale 4.0 of 2,000 pt is 8,000 px, so 8,192
+/// admits it and nothing much larger (s28 corrects an earlier comment).
 const PAGE_MAX_DECODE_SIDE: u32 = 8192;
 const PAGE_MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
@@ -38,8 +40,9 @@ pub enum RegionError {
 /// The pixel rectangle `(x, y, w, h)` of `bbox` on a page rendered at `scale`
 /// pixels per point, clamped to the page. `page_h_px / scale` is the page's
 /// height in points, which a BOTTOMLEFT origin needs to flip y. It is taken
-/// from the rendered size rather than the PDF's MediaBox because docling may
-/// cap a huge page, and the pixels are what we crop.
+/// from the rendered size rather than the PDF's MediaBox because docling
+/// renders the CropBox clipped to the MediaBox, with `/Rotate` applied, and
+/// the pixels are what we crop.
 pub fn crop_rect(
     bbox: &BoundingBox,
     page_w_px: u32,

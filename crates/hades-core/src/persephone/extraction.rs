@@ -273,6 +273,7 @@ impl ExtractionClient {
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
             include_image_bytes: options.include_image_bytes,
+            only_image_sha256: String::new(),
         };
 
         self.do_extract(request).await
@@ -299,6 +300,7 @@ impl ExtractionClient {
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
             include_image_bytes: options.include_image_bytes,
+            only_image_sha256: String::new(),
         };
 
         self.do_extract(request).await

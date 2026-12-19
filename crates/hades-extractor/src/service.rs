@@ -909,6 +909,7 @@ impl<C: Converter> Inner<C> {
                 include_reading_document: req.include_reading_document,
                 formula_enrichment: self.config.formula_enrichment,
                 include_image_bytes: req.include_image_bytes,
+                only_image_sha256: Some(req.only_image_sha256.clone()).filter(|s| !s.is_empty()),
             },
         )
         .map_err(|e| {
