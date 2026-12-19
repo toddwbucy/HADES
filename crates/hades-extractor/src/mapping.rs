@@ -27,7 +27,8 @@ pub enum MapError {
 /// it, so the crops get at most half. The text can already run to 12 MiB, so
 /// the real budget is also clamped to what the rest of the response leaves
 /// (`crop_budget`). A picture past the budget, and every picture after it, is
-/// sent with empty `image` and the client falls back to rendering the region.
+/// sent with empty `image`. Ingest skips and counts a picture with no bytes,
+/// so a document past the budget stores fewer figures but keeps its text.
 pub const IMAGE_BYTES_BUDGET: usize = 8 * 1024 * 1024;
 /// Room kept back for the response's metadata map and framing.
 const RESPONSE_MARGIN: usize = 1024 * 1024;

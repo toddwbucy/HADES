@@ -19,6 +19,41 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Figures inside PDFs (s16). The `content_hash` change that goes with it is
+  under Changed.
+  The extractor now reports each picture's `text_offset` (the byte offset of
+  its `<!-- image -->` placeholder in `full_text`, -1 when unknown) and, when
+  the request sets `include_image_bytes`, a JPEG crop in `image` and
+  `mime_type`. Crops are at most 1,024 px on the long side, and one response
+  carries at most 8 MiB of them. The client reads `text_offset` only beside a
+  crop, because an older extractor sends 0 for every picture and no crop.
+  The extractor also serves `RenderRegion`, which renders one region of one PDF
+  page to a PNG of at most 1,024 px. The caller passes the stored
+  `content_hash` as `expected_sha256`, and a file that no longer hashes to it
+  is refused with `FAILED_PRECONDITION` rather than rendered. Renders have
+  their own admission cap of one per worker, apart from `Extract`'s, and a
+  render whose caller gives up while it waits for a worker gives back its
+  slot before any work starts, so figure requests cannot get an ingest's
+  files refused.
+  Ingest now stores each picture inside a document as a `figure` row with its
+  own image vector, beside the passages, in the same transaction. A figure
+  carries its `page_no`, `bbox`, class, caption and OCR text, the SHA-256 of
+  its crop, and a `chunk_key` naming the passage it sits in when the extractor
+  knew where. Logos, signatures, and pictures with no crop bytes are skipped,
+  as is anything past 100 figures per document, and a picture that does not
+  decode or that the embedder refuses is skipped too. Skips are counted,
+  never failures: each document row in the ingest results reports `figures`
+  and `figures_skipped`. A backend with no image modality skips every picture
+  and stores the text as before, and so does an embedder that fails part way
+  through, for every picture it has not yet embedded. A document with figures
+  but no text is stored with its figures alone.
+  `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
+  the stored `page_no` and `bbox` through the extractor, passing the
+  document's `content_hash` so a changed file is refused as `changed` rather
+  than drawn. A figure with no `content_hash` on its document, no page or
+  region, or a `coord_origin` other than `TOPLEFT` or `BOTTOMLEFT` is
+  `unavailable`, as is an extractor that cannot be reached. The extractor is
+  the one named by `extraction.service.socket`.
 - Image figures (s15). A picture is stored as its own row with its own image
   vector, and the database keeps a pointer to its source, never its pixels.
   - The embedder serves images. A `/v1/embeddings` request may carry `images`,
@@ -401,36 +436,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
-- Figures inside PDFs (s16). Binary files now carry `content_hash`, taken over
-  their raw bytes, so unchanged PDFs and images are skipped on resync. A
-  document ingested before this re-ingests once.
-  The extractor now reports each picture's `text_offset` (the byte offset of
-  its `<!-- image -->` placeholder in `full_text`, -1 when unknown) and, when
-  the request sets `include_image_bytes`, a JPEG crop in `image` and
-  `mime_type`. Crops are at most 1,024 px on the long side, and one response
-  carries at most 8 MiB of them.
-  The extractor also serves `RenderRegion`, which renders one region of one PDF
-  page to a PNG of at most 1,024 px. The caller passes the stored
-  `content_hash` as `expected_sha256`, and a file that no longer hashes to it
-  is refused with `FAILED_PRECONDITION` rather than rendered.
-  Ingest now stores each picture inside a document as a `figure` row with its
-  own image vector, beside the passages, in the same transaction. A figure
-  carries its `page_no`, `bbox`, class, caption and OCR text, the SHA-256 of
-  its crop, and a `chunk_key` naming the passage it sits in when the extractor
-  knew where. Logos, signatures, and pictures with no crop bytes are skipped,
-  as is anything past 100 figures per document, and a picture that does not
-  decode is skipped too. Skips are counted, never failures: each document row
-  in the ingest results reports `figures` and `figures_skipped`. A backend with
-  no image modality skips every picture and stores the text as before. A
-  document with figures but no text is stored with its figures alone.
-  `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
-  the stored `page_no` and `bbox` through the extractor, passing the
-  document's `content_hash` so a changed file is refused as `changed` rather
-  than drawn. A figure with no `content_hash` on its document, no page or
-  region, or a `coord_origin` other than `TOPLEFT` or `BOTTOMLEFT` is
-  `unavailable`, as is an extractor that cannot be reached. The extractor is
-  the one named by `extraction.service.socket`.
-
+- Binary files now carry `content_hash`, taken over their raw bytes, so
+  unchanged PDFs and images are skipped on resync (s16, with figures inside
+  PDFs under Added). A document ingested before this re-ingests once.
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image
   now needs an image-capable embedder and fails by name on a text-only one, so
