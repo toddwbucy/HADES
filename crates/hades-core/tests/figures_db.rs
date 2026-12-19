@@ -1186,3 +1186,88 @@ async fn an_image_embeds_with_the_passage_task_whatever_the_text_task() {
     })
     .await;
 }
+
+/// s20: an omitted `hybrid` ranks passages with the hybrid rerank on this
+/// (unmanaged) database, exactly as an explicit `true` does, and says so in
+/// `hybrid_applied`. An explicit `false` still asks for plain vector order.
+#[tokio::test]
+async fn omitted_hybrid_ranks_like_explicit_hybrid() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db(
+        "figures_hybrid_default",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let h = harness(pool.clone(), "a lake at dawn", vec![], &["text", "image"]).await;
+
+            let run = |params: Value| {
+                let (pool, h) = (&pool, &h);
+                async move {
+                    let response = search(pool, h, params).await;
+                    assert!(response.success, "{response:?}");
+                    response.data.unwrap()
+                }
+            };
+
+            // Nothing to rerank yet: hybrid was asked for but did not run, so
+            // the response must not claim it did.
+            let empty = run(json!({"text": "lake", "limit": 5, "figure_limit": 0})).await;
+            assert_eq!(empty["results"], json!([]), "{empty}");
+            assert_eq!(empty["hybrid_applied"], json!(false), "{empty}");
+
+            ingest(
+                &pool,
+                &h,
+                "lake.png",
+                "lake",
+                &image_bytes(image::ImageFormat::Png, 10),
+            )
+            .await;
+            ingest(
+                &pool,
+                &h,
+                "city.png",
+                "city",
+                &image_bytes(image::ImageFormat::Png, 90),
+            )
+            .await;
+
+            let omitted = run(json!({"text": "lake", "limit": 5, "figure_limit": 0})).await;
+            let hybrid =
+                run(json!({"text": "lake", "limit": 5, "figure_limit": 0, "hybrid": true})).await;
+            let plain =
+                run(json!({"text": "lake", "limit": 5, "figure_limit": 0, "hybrid": false})).await;
+
+            assert_eq!(omitted["hybrid_applied"], json!(true), "{omitted}");
+            assert_eq!(hybrid["hybrid_applied"], json!(true), "{hybrid}");
+            assert_eq!(plain["hybrid_applied"], json!(false), "{plain}");
+            assert_eq!(omitted["results"], hybrid["results"]);
+
+            // The scores themselves, so the test fails if the handler stops
+            // calling the rerank even when every response still agrees. Every
+            // passage reads "a lake at dawn", so "lake" is a full keyword hit.
+            let hits = hybrid["results"].as_array().unwrap();
+            assert!(!hits.is_empty(), "{hybrid}");
+            for hit in hits {
+                let vector = hit["vector_score"].as_f64().expect("vector_score");
+                assert_eq!(hit["keyword_score"], json!(1.0), "{hit}");
+                let blended = hit["score"].as_f64().unwrap();
+                assert!((blended - (0.7 * vector + 0.3)).abs() < 1e-9, "{hit}");
+            }
+            for hit in plain["results"].as_array().unwrap() {
+                assert!(hit.get("keyword_score").is_none(), "{hit}");
+                assert!(hit.get("vector_score").is_none(), "{hit}");
+            }
+
+            // A query with no usable terms ("a" is under two characters) gets
+            // no keyword scoring, so hybrid did not run.
+            let termless = run(json!({"text": "a", "limit": 5, "figure_limit": 0})).await;
+            assert!(
+                !termless["results"].as_array().unwrap().is_empty(),
+                "{termless}"
+            );
+            assert_eq!(termless["hybrid_applied"], json!(false), "{termless}");
+        },
+    )
+    .await;
+}

@@ -839,7 +839,10 @@ struct DbQueryArgs {
     #[schemars(
         description = "Blend vector similarity with keyword term-coverage (the \
                        fraction of distinct query terms present; not BM25 — no term \
-                       frequency, IDF, or length normalization)"
+                       frequency, IDF, or length normalization). Omitted: hybrid where \
+                       the database supports it, plain where it does not. Pass false \
+                       for plain vector ranking. hybrid_applied in the response says \
+                       which ran"
     )]
     hybrid: Option<bool>,
     // Accepted but not advertised. The cross-encoder it needs does not ship, so
@@ -1470,7 +1473,9 @@ impl HadesMcpServer {
                 text: a.text,
                 limit: a.limit,
                 collection: a.collection,
-                hybrid: a.hybrid.unwrap_or(false),
+                // Passed through unset, so the handler picks hybrid where the
+                // database supports it (s20).
+                hybrid: a.hybrid,
                 // Forwarded, not forced: an unadvertised `rerank: true` must
                 // reach the handler's guard and be refused out loud.
                 rerank: a.rerank.unwrap_or(false),

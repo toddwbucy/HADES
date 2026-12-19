@@ -835,8 +835,13 @@ pub enum DaemonCommand {
         #[serde(default)]
         limit: Option<u32>,
         collection: Option<String>,
+        /// Hybrid keyword rerank. Omitted means hybrid wherever the database
+        /// supports it and plain where it does not (a managed database ranks
+        /// by exact cosine only), so the better ranking is the default without
+        /// breaking a plain query on a managed database (s20). The s14 scored
+        /// run put hybrid at MRR 0.77 against plain's 0.63, same hits at 5.
         #[serde(default)]
-        hybrid: bool,
+        hybrid: Option<bool>,
         #[serde(default)]
         rerank: bool,
         #[serde(default)]
@@ -5875,7 +5880,7 @@ mod handlers {
         text: &str,
         limit: u32,
         collection: Option<&str>,
-        hybrid: bool,
+        hybrid: Option<bool>,
         rerank: bool,
         structural: bool,
         figure_limit: u32,
@@ -5933,7 +5938,9 @@ mod handlers {
                 source,
             })?
         {
-            if profile.metadata != "documents" || hybrid || structural {
+            // Only an explicit `true` is refused: an omitted `hybrid` is plain
+            // here, the one ranking a managed database supports (s20).
+            if profile.metadata != "documents" || hybrid == Some(true) || structural {
                 return Err(HandlerError::InvalidParameter {
                     name: "collection/hybrid/structural".into(),
                     reason: "model-bound search currently supports document passages and exact cosine ranking only; code, hybrid and structural search are unavailable".into(),
@@ -5961,6 +5968,7 @@ mod handlers {
                 "result_count": result.items.len(), "results": result.items,
                 "scanned": result.scanned, "embedding_profile_state": "ready",
                 "embedding_binding": result.binding,
+                "hybrid_applied": false,
                 "structural_applied": false, "structural_reason": "not_requested",
                 // s15/g6 design section 9: the managed path stores no figures
                 // yet. The state names why the list is empty, so an agent does
@@ -5969,6 +5977,10 @@ mod handlers {
                 "figures_state": "unsupported_profile",
             }));
         }
+
+        // The legacy path supports the hybrid rerank, so an omitted `hybrid`
+        // takes it (s20). The response says which ranking ran.
+        let hybrid = hybrid.unwrap_or(true);
 
         // 2. Embed the query text with the adapter this profile's corpus was
         //    embedded with. The adapters do not share a vector space, so a
@@ -6101,8 +6113,11 @@ mod handlers {
         };
 
         // 6. Optional reranking passes.
+        // Whether keyword scoring ran, not whether it was asked for: an empty
+        // result or a query with no usable terms is reported as plain.
+        let mut hybrid_applied = false;
         if hybrid && !results.is_empty() {
-            results = hybrid_rerank(text, results);
+            (results, hybrid_applied) = hybrid_rerank(text, results);
         }
         let structural_reason = if !structural {
             Some("not_requested")
@@ -6206,6 +6221,7 @@ mod handlers {
             "embedding_profile_state": "legacy_unverified",
             "result_count": results.len(),
             "results": results,
+            "hybrid_applied": hybrid_applied,
             "structural_applied": structural_reason.is_none(),
             "structural_reason": structural_reason,
             "figure_count": figures.len(),
@@ -6498,10 +6514,14 @@ mod handlers {
 
     /// Blend vector similarity with keyword term coverage:
     /// `0.7 * vector + 0.3 * keyword`, then re-sort.
-    fn hybrid_rerank(query_text: &str, mut results: Vec<Value>) -> Vec<Value> {
+    ///
+    /// The flag says whether any scoring ran. A query with no usable terms
+    /// leaves the vector order alone, and `hybrid_applied` must then say so
+    /// rather than echo what was asked for (PR 277 review).
+    fn hybrid_rerank(query_text: &str, mut results: Vec<Value>) -> (Vec<Value>, bool) {
         let query_terms = tokenize(query_text);
         if query_terms.is_empty() {
-            return results;
+            return (results, false);
         }
 
         for result in &mut results {
@@ -6520,7 +6540,7 @@ mod handlers {
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        results
+        (results, true)
     }
 
     /// Blend search scores with RGCN structural-embedding similarity.
@@ -7852,7 +7872,8 @@ mod handlers {
                 json!({"score": 0.9, "text": "unrelated content"}),
                 json!({"score": 0.8, "text": "tool trait implementation"}),
             ];
-            let reranked = hybrid_rerank("tool trait", results);
+            let (reranked, scored) = hybrid_rerank("tool trait", results);
+            assert!(scored);
             // 0.7*0.8 + 0.3*1.0 = 0.86 beats 0.7*0.9 + 0.3*0.0 = 0.63.
             assert_eq!(reranked[0]["text"], "tool trait implementation");
             assert_eq!(reranked[0]["vector_score"], 0.8);
@@ -7862,8 +7883,9 @@ mod handlers {
         #[test]
         fn hybrid_rerank_with_no_query_terms_is_a_noop() {
             let results = vec![json!({"score": 0.5, "text": "a b"})];
-            let reranked = hybrid_rerank("a", results.clone());
+            let (reranked, scored) = hybrid_rerank("a", results.clone());
             assert_eq!(reranked, results);
+            assert!(!scored);
         }
 
         // ── Profile resolution ────────────────────────────────────────
@@ -8328,8 +8350,35 @@ mod tests {
         });
         let cmd: DaemonCommand = serde_json::from_value(json).unwrap();
         assert!(
-            matches!(cmd, DaemonCommand::DbQuery { ref text, hybrid: true, .. } if text == "attention")
+            matches!(cmd, DaemonCommand::DbQuery { ref text, hybrid: Some(true), .. } if text == "attention")
         );
+    }
+
+    /// s20: an omitted `hybrid` stays unset so the handler can choose hybrid
+    /// where the database supports it; an explicit `false` still means plain.
+    #[test]
+    fn db_query_leaves_hybrid_unset_when_omitted() {
+        let omitted: DaemonCommand = serde_json::from_value(serde_json::json!({
+            "command": "db.query",
+            "params": { "text": "lake" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            omitted,
+            DaemonCommand::DbQuery { hybrid: None, .. }
+        ));
+        let plain: DaemonCommand = serde_json::from_value(serde_json::json!({
+            "command": "db.query",
+            "params": { "text": "lake", "hybrid": false }
+        }))
+        .unwrap();
+        assert!(matches!(
+            plain,
+            DaemonCommand::DbQuery {
+                hybrid: Some(false),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -8457,17 +8506,37 @@ mod tests {
     async fn db_query_refuses_a_figure_limit_over_10_before_any_io() {
         let (_dir, pool) = pinned_dead_pool();
         let config = crate::config::HadesConfig::with_database("route_db");
-        let error = handlers::db_query(&pool, &config, "lake", 5, None, false, false, false, 11)
-            .await
-            .unwrap_err();
+        let error = handlers::db_query(
+            &pool,
+            &config,
+            "lake",
+            5,
+            None,
+            Some(false),
+            false,
+            false,
+            11,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, HandlerError::InvalidParameter { ref name, .. } if name == "figure_limit"),
             "{error:?}"
         );
         // 10 passes the bound and fails later, on the dead pool.
-        let error = handlers::db_query(&pool, &config, "lake", 5, None, false, false, false, 10)
-            .await
-            .unwrap_err();
+        let error = handlers::db_query(
+            &pool,
+            &config,
+            "lake",
+            5,
+            None,
+            Some(false),
+            false,
+            false,
+            10,
+        )
+        .await
+        .unwrap_err();
         assert!(
             !matches!(error, HandlerError::InvalidParameter { .. }),
             "{error:?}"
