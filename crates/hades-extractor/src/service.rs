@@ -2,15 +2,22 @@
 //!
 //! Ported from `services/extraction/server.py`. The lifecycle rules it keeps:
 //!
-//! - Admitted work is never cancelled. Each request runs in a detached task,
-//!   so a client that goes away drops only the handler future; the upload,
-//!   the worker and the in-flight count are released when the work ends, as
-//!   Python's `_wait_owned` did.
+//! - Admitted extraction is never cancelled. Each `Extract` runs in a
+//!   detached task, so a client that goes away drops only the handler future;
+//!   the upload, the worker and the in-flight count are released when the
+//!   work ends, as Python's `_wait_owned` did.
+//! - A `RenderRegion` is the exception. Its wait for a worker stays in the
+//!   handler future, so a caller that gives up while it is queued takes its
+//!   admission with it, and only the render itself, once a worker is held,
+//!   runs on detached. A render has no upload to keep and one reader, so a
+//!   queued render nobody waits for is pure cost, and it would otherwise hold
+//!   a slot until a worker freed.
 //! - Admission and the in-flight count change under one lock (a `watch`
 //!   channel), so `stop_admission` followed by `drain_and_unload` cannot miss
 //!   a request admitted at the same moment. The same check bounds how many
 //!   requests may be in flight at once (`requests_in_flight_cap`), so a
-//!   refusal happens before any work is detached.
+//!   refusal happens before any work is detached. Renders have their own
+//!   smaller cap and take nothing from `Extract`'s.
 //! - Unloading, idle or on drain, first takes every worker permit, so models
 //!   are never unloaded under a conversion and no conversion starts while
 //!   they unload.
@@ -68,6 +75,17 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// not retry a refusal; RESOURCE_EXHAUSTED fails that one file in its batch,
 /// and re-running the ingest picks it up.
 const REQUESTS_PER_WORKER: usize = 4;
+
+/// Admitted `RenderRegion` requests allowed per worker, queued and running
+/// together, counted apart from `REQUESTS_PER_WORKER`.
+///
+/// Renders come from `db_figure`, so an agent can ask for them while an
+/// ingest holds every worker. Counted against the `Extract` cap, renders
+/// would take the slots the ingest's next files need and get those files
+/// refused, and the ingest does not retry. A cap of their own keeps that from
+/// happening. One per worker is enough for an agent looking at figures one
+/// at a time, and a render past it is refused as busy rather than queued.
+const RENDERS_PER_WORKER: usize = 1;
 
 /// PDFs above this skip scanned detection and convert with OCR `auto`.
 /// Uploads are at most 8 MiB, so only a large PDF named by path reaches it.
@@ -236,7 +254,11 @@ pub fn grpc_server<C: Converter>(
 #[derive(Debug)]
 struct State {
     closing: bool,
+    /// Every admitted request, renders included, so a drain and the idle
+    /// monitor wait for a render as for an extraction.
     in_flight: usize,
+    /// The renders among `in_flight`, which have their own cap.
+    renders: usize,
     /// Set when a request takes a worker, cleared by an unload. Python's
     /// `is_loaded` check: an idle service that never loaded unloads nothing.
     loaded: bool,
@@ -251,9 +273,12 @@ struct Inner<C: Converter> {
     free: Mutex<Vec<usize>>,
     permits: Arc<Semaphore>,
     worker_count: u32,
-    /// Most requests admitted and not yet finished, `REQUESTS_PER_WORKER` per
-    /// worker.
+    /// Most `Extract` requests admitted and not yet finished,
+    /// `REQUESTS_PER_WORKER` per worker.
     max_in_flight: usize,
+    /// Most renders admitted and not yet finished, `RENDERS_PER_WORKER` per
+    /// worker.
+    max_renders: usize,
     state: watch::Sender<State>,
     /// Where each upload's private directory is made: the system temp
     /// directory, which under the unit is the service's `PrivateTmp`.
@@ -273,18 +298,30 @@ pub struct ExtractorService<C: Converter> {
 enum Refusal {
     /// Admission is closed for the drain.
     Closing,
-    /// This many requests are already in flight, the cap.
+    /// This many requests of the same kind are already in flight, the cap.
     Busy(usize),
 }
 
+/// Which cap a request is admitted against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Extract,
+    Render,
+}
+
 /// One admitted request. Dropping it, on any exit including a panic in the
-/// task that owns it, gives back its in-flight count.
-struct InFlight<C: Converter>(Arc<Inner<C>>);
+/// task that owns it or a dropped handler future, gives back its count.
+struct InFlight<C: Converter> {
+    inner: Arc<Inner<C>>,
+    work: Work,
+}
 
 impl<C: Converter> Drop for InFlight<C> {
     fn drop(&mut self) {
-        self.0.state.send_modify(|s| {
+        let render = self.work == Work::Render;
+        self.inner.state.send_modify(|s| {
             s.in_flight -= 1;
+            s.renders -= usize::from(render);
             s.last_activity = Instant::now();
         });
     }
@@ -548,26 +585,35 @@ fn detect_scanned(path: &Path) -> Scanned {
 }
 
 impl<C: Converter> Inner<C> {
-    /// Admit a request unless admission is closed or `max_in_flight`
-    /// requests are already admitted. The checks and the count change under
-    /// one lock, which is what lets a drain trust the count and keeps
-    /// concurrent admits from overshooting the cap.
-    fn admit(self: &Arc<Self>) -> Result<InFlight<C>, Refusal> {
+    /// Admit a request unless admission is closed or its kind's cap is
+    /// reached: `max_in_flight` extractions or `max_renders` renders. The
+    /// checks and the counts change under one lock, which is what lets a
+    /// drain trust the count and keeps concurrent admits from overshooting a
+    /// cap.
+    fn admit(self: &Arc<Self>, work: Work) -> Result<InFlight<C>, Refusal> {
         let mut outcome = Err(Refusal::Closing);
         self.state.send_if_modified(|s| {
             if s.closing {
                 return false;
             }
-            if s.in_flight >= self.max_in_flight {
-                outcome = Err(Refusal::Busy(s.in_flight));
+            let (count, cap) = match work {
+                Work::Extract => (s.in_flight - s.renders, self.max_in_flight),
+                Work::Render => (s.renders, self.max_renders),
+            };
+            if count >= cap {
+                outcome = Err(Refusal::Busy(count));
                 return false;
             }
             s.in_flight += 1;
+            s.renders += usize::from(work == Work::Render);
             s.last_activity = Instant::now();
             outcome = Ok(());
             true
         });
-        outcome.map(|()| InFlight(self.clone()))
+        outcome.map(|()| InFlight {
+            inner: self.clone(),
+            work,
+        })
     }
 
     async fn lease(self: &Arc<Self>) -> Lease<C> {
@@ -647,22 +693,34 @@ impl<C: Converter> Inner<C> {
             })
     }
 
-    /// `RenderRegion`: the checks in the order the contract promises, then the
-    /// render, all on a blocking thread under a lease. Reading the file and
-    /// cropping the page are what the lease bounds, so neither happens outside
-    /// it.
+    /// `RenderRegion`: wait for a worker, then the checks in the order the
+    /// contract promises and the render, on a blocking thread under the
+    /// lease. Reading the file and cropping the page are what the lease
+    /// bounds, so neither happens outside it.
+    ///
+    /// The wait runs in the caller's future, never a detached task, so a
+    /// caller that gives up while queued drops `in_flight` and frees its slot
+    /// before any work starts. Once the lease is held the blocking thread owns
+    /// both, because a render cannot be stopped part way, and they are given
+    /// back when it ends.
     async fn render_region(
         self: Arc<Self>,
+        in_flight: InFlight<C>,
         req: RenderRegionRequest,
     ) -> Result<RenderRegionResponse, Failure> {
         let lease = self.lease().await;
         let inner = self.clone();
-        tokio::task::spawn_blocking(move || inner.render_region_blocking(&lease, &req))
-            .await
-            .unwrap_or_else(|_| {
-                tracing::error!("render worker panicked");
-                Err(internal("render worker panicked"))
-            })
+        tokio::task::spawn_blocking(move || {
+            // Declared in this order so the worker goes back before the slot.
+            let _in_flight = in_flight;
+            let lease = lease;
+            inner.render_region_blocking(&lease, &req)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!("render worker panicked");
+            Err(internal("render worker panicked"))
+        })
     }
 
     fn render_region_blocking(
@@ -940,6 +998,7 @@ impl<C: Converter> ExtractorService<C> {
         let (state, _) = watch::channel(State {
             closing: false,
             in_flight: 0,
+            renders: 0,
             loaded: false,
             last_activity: Instant::now(),
         });
@@ -949,6 +1008,7 @@ impl<C: Converter> ExtractorService<C> {
                 free: Mutex::new((0..workers.len()).collect()),
                 permits: Arc::new(Semaphore::new(workers.len())),
                 max_in_flight: workers.len().saturating_mul(REQUESTS_PER_WORKER),
+                max_renders: workers.len().saturating_mul(RENDERS_PER_WORKER),
                 workers,
                 worker_count,
                 state,
@@ -1036,13 +1096,14 @@ impl<C: Converter> ExtractorService<C> {
         }
     }
 
-    /// Requests admitted and not yet finished.
+    /// Requests admitted and not yet finished, renders included.
     pub fn in_flight(&self) -> usize {
         self.inner.state.borrow().in_flight
     }
 
-    /// Most requests admitted at once; one more is refused with
-    /// RESOURCE_EXHAUSTED until one of them finishes.
+    /// Most `Extract` requests admitted at once; one more is refused with
+    /// RESOURCE_EXHAUSTED until one of them finishes. Renders do not count
+    /// against it.
     pub fn requests_in_flight_cap(&self) -> usize {
         self.inner.max_in_flight
     }
@@ -1062,7 +1123,7 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         let req = request.into_inner();
         // Refused before the payload is handed to a detached task, so a
         // refusal holds nothing past this handler.
-        let in_flight = match self.inner.admit() {
+        let in_flight = match self.inner.admit(Work::Extract) {
             Ok(in_flight) => in_flight,
             Err(Refusal::Closing) => {
                 return Err(Status::unavailable("extraction service is closing"));
@@ -1108,30 +1169,29 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         request: Request<RenderRegionRequest>,
     ) -> Result<Response<RenderRegionResponse>, Status> {
         let req = request.into_inner();
-        // Counted against the same in-flight cap as `extract`, so a drain
-        // waits for a render and a flood of renders is refused, not queued.
-        let in_flight = match self.inner.admit() {
+        // Counted in `in_flight`, so a drain waits for a render, but against
+        // a cap of its own, so renders cannot get an ingest's files refused.
+        // A flood of renders is refused, not queued.
+        let in_flight = match self.inner.admit(Work::Render) {
             Ok(in_flight) => in_flight,
             Err(Refusal::Closing) => {
                 return Err(Status::unavailable("extraction service is closing"));
             }
             Err(Refusal::Busy(n)) => {
+                tracing::warn!(renders = n, "render request refused: render cap reached");
                 return Err(Status::resource_exhausted(format!(
-                    "{n} extraction requests in flight; retry with backoff"
+                    "{n} render requests in flight; retry with backoff"
                 )));
             }
         };
-        let inner = self.inner.clone();
-        let task = tokio::spawn(async move {
-            let _in_flight = in_flight;
-            inner.render_region(req).await
-        });
-        match task.await {
-            Ok(result) => result
-                .map(Response::new)
-                .map_err(|Failure { code, msg }| Status::new(code, msg)),
-            Err(_) => Err(Status::internal("render task failed")),
-        }
+        // Not spawned, unlike `extract`: dropping this future while the
+        // render waits for a worker must drop its admission too.
+        self.inner
+            .clone()
+            .render_region(in_flight, req)
+            .await
+            .map(Response::new)
+            .map_err(|Failure { code, msg }| Status::new(code, msg))
     }
 
     async fn capabilities(
@@ -1190,23 +1250,79 @@ mod tests {
         let mut held: Vec<_> = (0..cap)
             .map(|i| {
                 svc.inner
-                    .admit()
+                    .admit(Work::Extract)
                     .unwrap_or_else(|r| panic!("admit {i} refused: {r:?}"))
             })
             .collect();
         assert_eq!(svc.in_flight(), cap);
-        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+        assert_eq!(
+            svc.inner.admit(Work::Extract).err(),
+            Some(Refusal::Busy(cap))
+        );
         assert_eq!(svc.in_flight(), cap, "a refusal must not count");
 
         drop(held.pop());
         assert_eq!(svc.in_flight(), cap - 1);
-        held.push(svc.inner.admit().expect("a finished request frees a slot"));
-        assert_eq!(svc.inner.admit().err(), Some(Refusal::Busy(cap)));
+        held.push(
+            svc.inner
+                .admit(Work::Extract)
+                .expect("a finished request frees a slot"),
+        );
+        assert_eq!(
+            svc.inner.admit(Work::Extract).err(),
+            Some(Refusal::Busy(cap))
+        );
 
         // Closing takes precedence, so a drain reports UNAVAILABLE.
         svc.stop_admission();
-        assert_eq!(svc.inner.admit().err(), Some(Refusal::Closing));
+        assert_eq!(svc.inner.admit(Work::Extract).err(), Some(Refusal::Closing));
+        assert_eq!(svc.inner.admit(Work::Render).err(), Some(Refusal::Closing));
         drop(held);
+        assert_eq!(svc.in_flight(), 0);
+    }
+
+    /// Renders have their own small cap and take nothing from `Extract`'s,
+    /// so renders an agent asks for while an ingest runs cannot get the
+    /// ingest's files refused. They still count in `in_flight`, which is what
+    /// a drain and the idle monitor wait on.
+    #[test]
+    fn renders_have_their_own_cap_and_leave_extract_admission_alone() {
+        let (svc, _models) = service(2);
+        let cap = svc.requests_in_flight_cap();
+        let render_cap = 2 * RENDERS_PER_WORKER;
+
+        let renders: Vec<_> = (0..render_cap)
+            .map(|i| {
+                svc.inner
+                    .admit(Work::Render)
+                    .unwrap_or_else(|r| panic!("render {i} refused: {r:?}"))
+            })
+            .collect();
+        assert_eq!(
+            svc.inner.admit(Work::Render).err(),
+            Some(Refusal::Busy(render_cap))
+        );
+
+        let extracts: Vec<_> = (0..cap)
+            .map(|i| {
+                svc.inner
+                    .admit(Work::Extract)
+                    .unwrap_or_else(|r| panic!("extract {i} refused beside renders: {r:?}"))
+            })
+            .collect();
+        assert_eq!(
+            svc.inner.admit(Work::Extract).err(),
+            Some(Refusal::Busy(cap))
+        );
+        assert_eq!(svc.in_flight(), cap + render_cap);
+
+        drop(renders);
+        assert_eq!(svc.in_flight(), cap);
+        let again = svc
+            .inner
+            .admit(Work::Render)
+            .expect("a finished render frees a render slot");
+        drop((again, extracts));
         assert_eq!(svc.in_flight(), 0);
     }
 

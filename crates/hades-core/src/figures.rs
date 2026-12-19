@@ -455,7 +455,9 @@ pub async fn fetch_document_figure(
     // the daemon's decode memory, and the extractor bounds its own load, but
     // it admits a render and then queues it for a worker, so a busy one holds
     // the call for minutes. Two such calls would have starved every fetch,
-    // `file` figures included. The wait has its own deadline instead.
+    // `file` figures included. The wait has its own deadline instead. Giving
+    // up drops the call, and the extractor then frees the queued render's
+    // admission, so a render nobody waits for holds no slot there either.
     let rendered = tokio::time::timeout(
         render_budget(),
         client.render_region(RegionRequest {

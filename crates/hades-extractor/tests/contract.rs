@@ -106,6 +106,8 @@ struct Shared {
     started: AtomicUsize,
     finished: AtomicUsize,
     converting: AtomicUsize,
+    /// `render_page` calls, so a test can show an abandoned render did no work.
+    renders: AtomicUsize,
     delay_ms: AtomicU64,
     /// Worker id per `unload` call, in order.
     unloads: Mutex<Vec<usize>>,
@@ -231,6 +233,7 @@ impl Converter for FakeConverter {
         _page_no: usize,
         _scale: f32,
     ) -> Result<PageImage, ConvertError> {
+        self.shared.renders.fetch_add(1, Ordering::SeqCst);
         Ok(fixture_page())
     }
 
@@ -1967,6 +1970,110 @@ async fn render_refuses_a_missing_bbox_a_non_pdf_and_an_off_page_box() {
         .await
         .unwrap_err();
     assert_eq!(s.code(), Code::InvalidArgument);
+}
+
+/// A render abandoned while it waits for a worker gives back its admission,
+/// so renders nobody will read cannot fill the cap and starve an ingest's
+/// `Extract` (s16 final review). The handler future is dropped directly here,
+/// as a client cancel or a daemon deadline drops it.
+#[tokio::test]
+async fn a_render_dropped_while_queued_frees_its_slot() {
+    let s = Service::new(&[("HADES_EXTRACTOR_WORKERS", "1")]);
+    let cap = s.service.requests_in_flight_cap();
+    s.shared.set_mode(Mode::Block);
+    let bytes = build_pdf(&[PageSpec::letter()]);
+    let path = s.file("one.pdf", &bytes);
+    let sha = sha_hex(&bytes);
+
+    // An ingest holds the only worker.
+    let service = s.service.clone();
+    let ingest = tokio::spawn(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("a.md", b"# a\n"))).await
+    });
+    until("the ingest to take the worker", || {
+        s.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // An agent asks for as many renders as the whole cap and gives up on
+    // each while it waits. However many are admitted, none may keep a slot.
+    for i in 0..cap {
+        let service = s.service.clone();
+        let req = region(&path, 1, 400, &sha);
+        let mut render = Box::pin(async move {
+            ExtractionService::render_region(&*service, tonic::Request::new(req)).await
+        });
+        let before = s.service.in_flight();
+        tokio::select! {
+            biased;
+            answer = &mut render => {
+                let status = answer.expect_err("a render finished with the only worker busy");
+                assert_eq!(status.code(), Code::ResourceExhausted, "render {i}: {status:?}");
+            }
+            _ = until("the render to be admitted", || s.service.in_flight() > before) => {}
+        }
+        drop(render);
+    }
+    until("abandoned renders to give back their slots", || {
+        s.service.in_flight() == 1
+    })
+    .await;
+
+    // The ingest's next file is still admitted, and waits for the worker.
+    let service = s.service.clone();
+    let next = tokio::spawn(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("b.md", b"# b\n"))).await
+    });
+    until("the next file to be admitted", || {
+        s.service.in_flight() == 2 || next.is_finished()
+    })
+    .await;
+    assert!(!next.is_finished(), "{:?}", next.await);
+
+    s.shared.gate.release();
+    ingest.await.unwrap().unwrap();
+    next.await.unwrap().unwrap();
+    until("the work to finish", || s.service.in_flight() == 0).await;
+    assert_eq!(
+        s.shared.renders.load(Ordering::SeqCst),
+        0,
+        "an abandoned render must not render once a worker frees"
+    );
+}
+
+/// The same over the transport: the daemon's deadline drops the call, which
+/// resets the stream, and the queued render's slot comes back.
+#[tokio::test]
+async fn a_render_whose_client_gives_up_while_queued_frees_its_slot() {
+    let mut h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
+    h.shared.set_mode(Mode::Block);
+    let (path, sha) = two_page_pdf(&h);
+    let client = h.client.clone();
+    let ingest = tokio::spawn(async move {
+        client
+            .extract_bytes("a.md", b"# a\n".to_vec(), ExtractOptions::all())
+            .await
+    });
+    until("the ingest to take the worker", || {
+        h.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        h.raw.render_region(region(&path, 1, 400, &sha)),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the render answered with the worker busy");
+    until("the abandoned render to give back its slot", || {
+        h.service.in_flight() == 1
+    })
+    .await;
+
+    h.shared.gate.release();
+    ingest.await.unwrap().unwrap();
+    until("the work to finish", || h.service.in_flight() == 0).await;
+    assert_eq!(h.shared.renders.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
