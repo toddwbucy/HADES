@@ -580,7 +580,7 @@ pub async fn fetch_document_figure(
 /// rather than an ingest's, and frees it if the call is dropped while queued.
 /// A conversion that has started runs to its end.
 pub async fn fetch_embedded_figure(
-    client: &crate::persephone::extraction::ExtractionClient,
+    extractor_socket: &str,
     source_path: &Path,
     scope: &AttachScope,
     content_hash: &str,
@@ -596,6 +596,12 @@ pub async fn fetch_embedded_figure(
     let wait = render_wait()?;
     let deadline = tokio::time::Instant::now() + wait;
     let busy = || FigureRefusal::Unavailable("the extraction service is busy".into());
+    // The hash takes a fetch slot, held on the blocking thread until the read
+    // ends, so concurrent opens of a large document stream it two at a time
+    // at most, and it stops reading at the deadline (PR 283 review).
+    let permit = tokio::time::timeout_at(deadline, fetch_slot())
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
     // RenderRegion checks the file's hash next to the bytes it reads. Extract
     // has no such check, so the file is hashed here before it is converted.
     // The extractor opens the path again, so a file swapped in between would
@@ -605,12 +611,16 @@ pub async fn fetch_embedded_figure(
     // attach roots are operator folders no agent writes to, as for the other
     // figure kinds (s28 security review).
     let to_hash = resolved.clone();
+    let read_until = deadline.into_std();
     let hashed = tokio::time::timeout_at(
         deadline,
-        tokio::task::spawn_blocking(move || hash_source(&to_hash)),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_source(&to_hash, read_until)
+        }),
     )
     .await
-    .map_err(|_| busy())?
+    .map_err(|_| FigureRefusal::Unavailable("reading the source took too long".into()))?
     .unwrap_or_else(|e| {
         Err(FigureRefusal::Unavailable(format!(
             "the picture worker failed: {e}"
@@ -619,6 +629,9 @@ pub async fn fetch_embedded_figure(
     if !hashed.eq_ignore_ascii_case(content_hash) {
         return Err(FigureRefusal::Changed);
     }
+    // Only now is the extractor contacted, so an edited file is `changed`
+    // even while the extractor is down (PR 283 review).
+    let client = connect_extractor(extractor_socket).await?;
     // No fetch slot is held while the extractor works, as for a render: the
     // extractor bounds this work with its render cap (s28 final review).
     let extracted = tokio::time::timeout_at(
@@ -671,7 +684,10 @@ pub async fn fetch_embedded_figure(
 /// document can be far larger than a picture, and only its hash is needed.
 /// Anything other than a regular file is `missing`, as in
 /// [`fetch_file_figure_blocking`].
-fn hash_source(resolved: &Path) -> Result<String, FigureRefusal> {
+///
+/// Reading stops at `deadline`: a caller that timed out no longer waits, and
+/// the rest of a large file is not worth a blocking thread (PR 283 review).
+fn hash_source(resolved: &Path, deadline: std::time::Instant) -> Result<String, FigureRefusal> {
     let mut file = open_checked(resolved)?;
     let meta = file
         .metadata()
@@ -682,6 +698,11 @@ fn hash_source(resolved: &Path) -> Result<String, FigureRefusal> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(FigureRefusal::Unavailable(
+                "reading the source took too long".into(),
+            ));
+        }
         let n = file.read(&mut buf).map_err(|e| {
             FigureRefusal::Unavailable(format!("cannot read the source: {}", e.kind()))
         })?;
@@ -1117,6 +1138,23 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    /// A hash still running at the request deadline stops reading rather
+    /// than stream the rest of a large file nobody waits for (PR 283 review).
+    #[test]
+    fn a_source_hash_stops_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deck.pptx");
+        std::fs::write(&path, vec![7u8; 256 * 1024]).unwrap();
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let err = hash_source(&path, past).unwrap_err();
+        assert!(
+            matches!(&err, FigureRefusal::Unavailable(why) if why.contains("too long")),
+            "{err:?}"
+        );
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(hash_source(&path, later).unwrap().len(), 64);
     }
 
     #[test]

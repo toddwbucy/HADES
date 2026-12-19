@@ -387,8 +387,11 @@ this order:
 1. The attach scope, exactly as for a `file`.
 2. The document has a `content_hash`, as for a PDF figure.
 3. The figure has an `image_sha256`. Without one the reason is `unavailable`.
-4. The source file is read and hashed. A hash that differs from the
-   `content_hash` is `changed`, and the extractor is not contacted.
+4. The source file is read and hashed, holding one of the two fetch slots. A
+   hash that differs from the `content_hash` is `changed`, and the extractor
+   is not contacted, so an edited file is `changed` even while the extractor
+   is down. A read still running at the deadline stops and is `unavailable`
+   (reading the source took too long).
 5. The extractor converts the file again, with `only_image_sha256` set to the
    figure's `image_sha256`, so it sends only the crop with that hash.
 6. HADES hashes each crop it receives and keeps the first that matches. An

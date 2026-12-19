@@ -657,6 +657,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   - The extractor admits such a conversion against its render cap, not the
     `Extract` cap ingest uses, and frees it when the call is dropped while
     queued, so figure requests cannot get an ingest's files refused.
+  - The source is hashed before the extractor is contacted, holding a fetch
+    slot and stopping at the request deadline.
   - A file that is unchanged but no longer yields its picture, as after an
     extractor upgrade, is refused as `changed` with a detail saying an
     ingest with `force` stores its figures again.

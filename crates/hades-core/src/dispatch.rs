@@ -2071,9 +2071,10 @@ mod handlers {
                     "the figure records no image hash".into(),
                 ));
             };
-            let client = connect_extractor(&config.extraction.service.socket).await?;
+            // The source is hashed before the extractor is contacted, so the
+            // connect happens inside (PR 283 review).
             return fetch_embedded_figure(
-                &client,
+                &config.extraction.service.socket,
                 path,
                 scope,
                 content_hash,

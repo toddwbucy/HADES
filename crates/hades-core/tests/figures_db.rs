@@ -2730,3 +2730,73 @@ async fn a_slide_picture_with_a_page_and_box_opens_through_extract() {
     })
     .await;
 }
+
+/// The source is hashed before the extractor is contacted, so an edited
+/// file is `changed` even while the extractor is down (PR 283 review).
+#[tokio::test]
+async fn a_changed_docx_is_changed_with_the_extractor_down() {
+    with_temp_db("figures_docx_down", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, path) = docx_with_figures(&pool).await;
+        std::fs::write(&path, b"PK an edited report").unwrap();
+        let mut config = config_for(&pool, &h);
+        config.extraction.service.socket = h
+            .dir
+            .path()
+            .join("nobody-listens.sock")
+            .display()
+            .to_string();
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "report_fig_0").await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("changed: "), "{message}");
+    })
+    .await;
+}
+
+/// Hashing a source takes one of the two fetch slots, so concurrent opens
+/// of a large document cannot each stream it on a blocking thread of their
+/// own. With both slots held the open is `unavailable` inside the request
+/// deadline, and nothing is hashed or converted (PR 283 review).
+#[tokio::test]
+async fn a_source_hash_waits_for_a_fetch_slot() {
+    let _serial = SLOTS.lock().await;
+    with_temp_db("figures_docx_slots", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = docx_with_figures(&pool).await;
+        let before = h.extracts.lock().unwrap().len();
+        let config = config_for(&pool, &h);
+        let held = hades_core::figures::hold_fetch_slots_for_test().await;
+        let started = std::time::Instant::now();
+        let resp = handle_request(
+            &pool,
+            &config,
+            rooted(&h),
+            &serde_json::to_vec(
+                &json!({"command":"db.figure","params":{"figure_key":"report_fig_0"}}),
+            )
+            .unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        drop(held);
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(7));
+        assert_eq!(
+            h.extracts.lock().unwrap().len(),
+            before,
+            "nothing was converted"
+        );
+    })
+    .await;
+}
