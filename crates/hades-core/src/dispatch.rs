@@ -6113,8 +6113,11 @@ mod handlers {
         };
 
         // 6. Optional reranking passes.
+        // Whether keyword scoring ran, not whether it was asked for: an empty
+        // result or a query with no usable terms is reported as plain.
+        let mut hybrid_applied = false;
         if hybrid && !results.is_empty() {
-            results = hybrid_rerank(text, results);
+            (results, hybrid_applied) = hybrid_rerank(text, results);
         }
         let structural_reason = if !structural {
             Some("not_requested")
@@ -6218,7 +6221,7 @@ mod handlers {
             "embedding_profile_state": "legacy_unverified",
             "result_count": results.len(),
             "results": results,
-            "hybrid_applied": hybrid,
+            "hybrid_applied": hybrid_applied,
             "structural_applied": structural_reason.is_none(),
             "structural_reason": structural_reason,
             "figure_count": figures.len(),
@@ -6511,10 +6514,14 @@ mod handlers {
 
     /// Blend vector similarity with keyword term coverage:
     /// `0.7 * vector + 0.3 * keyword`, then re-sort.
-    fn hybrid_rerank(query_text: &str, mut results: Vec<Value>) -> Vec<Value> {
+    ///
+    /// The flag says whether any scoring ran. A query with no usable terms
+    /// leaves the vector order alone, and `hybrid_applied` must then say so
+    /// rather than echo what was asked for (PR 277 review).
+    fn hybrid_rerank(query_text: &str, mut results: Vec<Value>) -> (Vec<Value>, bool) {
         let query_terms = tokenize(query_text);
         if query_terms.is_empty() {
-            return results;
+            return (results, false);
         }
 
         for result in &mut results {
@@ -6533,7 +6540,7 @@ mod handlers {
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        results
+        (results, true)
     }
 
     /// Blend search scores with RGCN structural-embedding similarity.
@@ -7865,7 +7872,8 @@ mod handlers {
                 json!({"score": 0.9, "text": "unrelated content"}),
                 json!({"score": 0.8, "text": "tool trait implementation"}),
             ];
-            let reranked = hybrid_rerank("tool trait", results);
+            let (reranked, scored) = hybrid_rerank("tool trait", results);
+            assert!(scored);
             // 0.7*0.8 + 0.3*1.0 = 0.86 beats 0.7*0.9 + 0.3*0.0 = 0.63.
             assert_eq!(reranked[0]["text"], "tool trait implementation");
             assert_eq!(reranked[0]["vector_score"], 0.8);
@@ -7875,8 +7883,9 @@ mod handlers {
         #[test]
         fn hybrid_rerank_with_no_query_terms_is_a_noop() {
             let results = vec![json!({"score": 0.5, "text": "a b"})];
-            let reranked = hybrid_rerank("a", results.clone());
+            let (reranked, scored) = hybrid_rerank("a", results.clone());
             assert_eq!(reranked, results);
+            assert!(!scored);
         }
 
         // ── Profile resolution ────────────────────────────────────────

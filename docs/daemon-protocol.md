@@ -267,7 +267,9 @@ default where the database supports it).
 | `structural` | `bool`   | false   | Include structural embeddings     |
 | `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
 
-`hybrid_applied` in the response says which ranking ran (s20). The CLI sends
+`hybrid_applied` in the response says which ranking ran (s20). It is `true` only
+when keyword scoring ran. An empty result, or a query with no term of two or more
+characters, is ranked by vector alone and reports `false`. The CLI sends
 `false` unless `--hybrid` is given, so `hades db query` stays plain by default.
 
 The response lists pictures beside the passages (s15). They are ranked by their
