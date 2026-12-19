@@ -654,6 +654,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   - A picture the source no longer yields is refused as `changed`.
   - Only a PDF is rendered by region. A PDF picture with no region stays
     `unavailable`.
+  - The extractor admits such a conversion against its render cap, not the
+    `Extract` cap ingest uses, and frees it when the call is dropped while
+    queued, so figure requests cannot get an ingest's files refused.
+  - A file that is unchanged but no longer yields its picture, as after an
+    extractor upgrade, is refused as `changed` with a detail saying an
+    ingest with `force` stores its figures again.
   - Each `db_query` figure entry now carries `openable`, and `not_openable`
     names the reason (`no_content_hash`) when `db_figure` cannot open it.
 - The ingest result counts skipped pictures by reason in

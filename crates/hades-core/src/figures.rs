@@ -380,6 +380,12 @@ pub enum FigureRefusal {
     /// The file's bytes no longer hash to the stored `image_sha256`.
     #[error("the file changed since it was ingested")]
     Changed,
+    /// The file is unchanged, but converting it again no longer yields a
+    /// crop with the stored `image_sha256`: the extractor's decode or encode
+    /// changed since ingest. Reported as `changed`, since the stored figure
+    /// no longer matches its source either way (s28).
+    #[error("the file no longer yields this picture")]
+    PictureNotYielded,
     /// The picture cannot be produced; the detail says why.
     #[error("{0}")]
     Unavailable(String),
@@ -397,7 +403,7 @@ impl FigureRefusal {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OutsideAttachRoot => "outside_attach_root",
-            Self::Changed => "changed",
+            Self::Changed | Self::PictureNotYielded => "changed",
             Self::Unavailable(_) => "unavailable",
             Self::Missing => "missing",
             Self::TooLarge => "too_large",
@@ -570,8 +576,9 @@ pub async fn fetch_document_figure(
 ///
 /// The conversion is the whole document's, so it shares the render's wait:
 /// a large deck or a busy extractor is `unavailable` inside the request
-/// deadline. The extractor finishes a conversion it started even when the
-/// caller has stopped waiting.
+/// deadline. The extractor admits it as figure work, against the render cap
+/// rather than an ingest's, and frees it if the call is dropped while queued.
+/// A conversion that has started runs to its end.
 pub async fn fetch_embedded_figure(
     client: &crate::persephone::extraction::ExtractionClient,
     source_path: &Path,
@@ -612,7 +619,8 @@ pub async fn fetch_embedded_figure(
     if !hashed.eq_ignore_ascii_case(content_hash) {
         return Err(FigureRefusal::Changed);
     }
-    // No fetch slot is held while the extractor works, as for a render.
+    // No fetch slot is held while the extractor works, as for a render: the
+    // extractor bounds this work with its render cap (s28 final review).
     let extracted = tokio::time::timeout_at(
         deadline,
         client.extract_file(
@@ -641,7 +649,7 @@ pub async fn fetch_embedded_figure(
             !bytes.is_empty()
                 && keys::hex_digest(&Sha256::digest(bytes)).eq_ignore_ascii_case(image_sha256)
         })
-        .ok_or(FigureRefusal::Changed)?;
+        .ok_or(FigureRefusal::PictureNotYielded)?;
     let permit = tokio::time::timeout_at(deadline, fetch_slot())
         .await
         .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
@@ -1679,6 +1687,7 @@ mod tests {
             "outside_attach_root"
         );
         assert_eq!(FigureRefusal::Changed.as_str(), "changed");
+        assert_eq!(FigureRefusal::PictureNotYielded.as_str(), "changed");
         assert_eq!(
             FigureRefusal::Unavailable("x".into()).as_str(),
             "unavailable"

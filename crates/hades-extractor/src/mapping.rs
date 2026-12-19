@@ -493,6 +493,12 @@ fn matching_crop(pic: &Value, index: usize, wanted: &str) -> Option<Vec<u8>> {
     sha.eq_ignore_ascii_case(wanted).then_some(jpeg)
 }
 
+/// The bytes this returns are a stored key: HADES records their SHA-256 as
+/// a figure's `image_sha256`, and `db_figure` finds a DOCX, PPTX or archive
+/// picture again by matching it (s28). Any change to the decode, the scale
+/// or the JPEG encode here invalidates every such stored figure until it is
+/// ingested again with force.
+///
 /// Decode a `data:<mime>;base64,<...>` URI, scale it to `CROP_MAX_SIDE`, and
 /// encode JPEG. The URI comes from the converter's reading of an untrusted
 /// document, so the decode runs under the `image` crate's allocation limits.
@@ -735,6 +741,14 @@ mod tests {
             only_image_sha256: Some(sha.to_string()),
             ..crop_opts()
         }
+    }
+
+    /// A crop's bytes are a stored key (see `encode_crop`), so the same
+    /// picture must encode to the same bytes every time (s28 review).
+    #[test]
+    fn a_crop_encodes_to_the_same_bytes_every_time() {
+        let uri = png_uri(300, 200, true);
+        assert_eq!(encode_crop(&uri).unwrap(), encode_crop(&uri).unwrap());
     }
 
     #[test]

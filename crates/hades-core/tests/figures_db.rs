@@ -2496,6 +2496,10 @@ async fn a_picture_the_source_no_longer_yields_is_changed() {
             );
             let message = resp.error.unwrap();
             assert!(message.starts_with("changed: "), "honor {honor}: {message}");
+            // The file itself is unchanged, so the plain resync would skip it:
+            // the detail names what does store the picture again (s28 review).
+            assert!(!message.contains("the file changed"), "{message}");
+            assert!(message.contains("force"), "{message}");
         }
     })
     .await;

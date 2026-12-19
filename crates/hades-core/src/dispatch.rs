@@ -1948,6 +1948,13 @@ mod handlers {
                     "{place}: the file changed since it was ingested; re-ingest it to \
                      fetch the picture"
                 ),
+                // The file hash still matches, so a resync skips the file; only
+                // an ingest with `force` stores its figures again (s28 review).
+                FigureRefusal::PictureNotYielded => format!(
+                    "{place}: the file is unchanged since it was ingested but no longer \
+                     yields this picture, as after an extractor upgrade; an ingest with \
+                     force stores its figures again"
+                ),
                 FigureRefusal::Missing => format!("{place}: the source file is gone"),
                 FigureRefusal::TooLarge => format!(
                     "{place}: even scaled to {} px the picture passes the response cap",

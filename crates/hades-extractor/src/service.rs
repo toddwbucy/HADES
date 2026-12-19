@@ -77,7 +77,9 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const REQUESTS_PER_WORKER: usize = 4;
 
 /// Admitted `RenderRegion` requests allowed per worker, queued and running
-/// together, counted apart from `REQUESTS_PER_WORKER`.
+/// together, counted apart from `REQUESTS_PER_WORKER`. An `Extract` naming one
+/// picture by `only_image_sha256` counts here too: it is `db_figure` reopening
+/// a figure from a DOCX, PPTX or archive (s28).
 ///
 /// Renders come from `db_figure`, so an agent can ask for them while an
 /// ingest holds every worker. Counted against the `Extract` cap, renders
@@ -674,8 +676,13 @@ impl<C: Converter> Inner<C> {
         }
     }
 
+    /// Wait for a worker, then convert on a blocking thread. `in_flight` moves
+    /// onto that thread with the lease, so a caller dropped while queued
+    /// gives back its admission before any work starts, and one dropped
+    /// during the conversion keeps it until the conversion ends.
     async fn run(
         self: Arc<Self>,
+        in_flight: InFlight<C>,
         req: ExtractRequest,
         route: Route,
         suffix: Option<String>,
@@ -685,12 +692,15 @@ impl<C: Converter> Inner<C> {
             _ => Some(self.lease().await),
         };
         let inner = self.clone();
-        tokio::task::spawn_blocking(move || inner.process(req, route, suffix, lease))
-            .await
-            .unwrap_or_else(|_| {
-                tracing::error!(?route, "extraction worker panicked");
-                Err(internal("extraction worker panicked"))
-            })
+        tokio::task::spawn_blocking(move || {
+            let _in_flight = in_flight;
+            inner.process(req, route, suffix, lease)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!(?route, "extraction worker panicked");
+            Err(internal("extraction worker panicked"))
+        })
     }
 
     /// `RenderRegion`: wait for a worker, then the checks in the order the
@@ -1122,9 +1132,16 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         request: Request<ExtractRequest>,
     ) -> Result<Response<ExtractResponse>, Status> {
         let req = request.into_inner();
+        // An `Extract` naming one picture by hash is `db_figure` reopening a
+        // figure, not an ingest file (s28). It is figure work like a render:
+        // admitted against the render cap, so an agent's opens cannot take
+        // the slots an ingest's next files need, and run in this future below
+        // rather than detached, so one abandoned while queued frees its slot.
+        let figure = !req.only_image_sha256.is_empty();
+        let work = if figure { Work::Render } else { Work::Extract };
         // Refused before the payload is handed to a detached task, so a
         // refusal holds nothing past this handler.
-        let in_flight = match self.inner.admit(Work::Extract) {
+        let in_flight = match self.inner.admit(work) {
             Ok(in_flight) => in_flight,
             Err(Refusal::Closing) => {
                 return Err(Status::unavailable("extraction service is closing"));
@@ -1148,12 +1165,16 @@ impl<C: Converter> ExtractionService for ExtractorService<C> {
         };
         tracing::info!(?route, upload_bytes = req.content.len(), "extract request");
         let inner = self.inner.clone();
+        if figure {
+            return inner
+                .run(in_flight, req, route, suffix)
+                .await
+                .map(Response::new)
+                .map_err(|Failure { code, msg }| Status::new(code, msg));
+        }
         // Detached: dropping this handler future (a client disconnect or
         // deadline) detaches the task rather than cancelling it.
-        let task = tokio::spawn(async move {
-            let _in_flight = in_flight;
-            inner.run(req, route, suffix).await
-        });
+        let task = tokio::spawn(async move { inner.run(in_flight, req, route, suffix).await });
         match task.await {
             Ok(result) => result
                 .map(Response::new)
