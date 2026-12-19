@@ -1,0 +1,175 @@
+{
+ "schema": "hades-figure-check/1",
+ "step": "s28",
+ "date_utc": "2026-12-19",
+ "machine": "VM 180 (RTX 2000 Ada 16 GiB, ArangoDB 3.12.14 behind the read and write proxies)",
+ "build": {
+  "branch": "feat/s28-cleanup",
+  "note": "hades and hades-extractor built in release from the branch and installed over main ba41e82, with the main binaries kept as .pre-s28"
+ },
+ "retrieval_check": {
+  "tool": "scripts/check_retrieval_eval.py over MCP",
+  "database": "mcp_s28_check",
+  "ingest": {
+   "folder": "the s14 corpus (12 files)",
+   "status": "completed",
+   "seconds": 470
+  },
+  "modes": {
+   "plain": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 8,
+     "hit_at_5": 18,
+     "mrr": 0.6268
+    },
+    "figure_summary": {
+     "scored": 9,
+     "hit_at_1": 7,
+     "hit_at_3": 9,
+     "mrr": 0.8889
+    },
+    "hybrid_applied": [
+     false
+    ],
+    "text_misses": [
+     {
+      "id": "q12",
+      "rank": 8
+     }
+    ]
+   },
+   "hybrid": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 12,
+     "hit_at_5": 18,
+     "mrr": 0.7675
+    },
+    "figure_summary": {
+     "scored": 9,
+     "hit_at_1": 7,
+     "hit_at_3": 9,
+     "mrr": 0.8889
+    },
+    "hybrid_applied": [
+     true
+    ],
+    "text_misses": [
+     {
+      "id": "q18",
+      "rank": 6
+     }
+    ]
+   },
+   "default": {
+    "summary": {
+     "scored": 19,
+     "hit_at_1": 12,
+     "hit_at_5": 18,
+     "mrr": 0.7675
+    },
+    "figure_summary": {
+     "scored": 9,
+     "hit_at_1": 7,
+     "hit_at_3": 9,
+     "mrr": 0.8889
+    },
+    "hybrid_applied": [
+     true
+    ],
+    "text_misses": [
+     {
+      "id": "q18",
+      "rank": 6
+     }
+    ]
+   }
+  },
+  "equal_to_s17": {
+   "plain": true,
+   "hybrid": true,
+   "default": true
+  },
+  "note": "Scored on the first s28 build. The later fix changed only how db_figure routes a non-PDF figure, not ingest or search."
+ },
+ "gpu": {
+  "card": "RTX 2000 Ada",
+  "peak_mib": 9712,
+  "samples": 1612,
+  "sampler": "nvidia-smi every 500 ms, metrics timer paused"
+ },
+ "fixtures": {
+  "script": "scripts/make_s28_fixtures.py",
+  "files": [
+   "s28-figures.docx (one bar chart)",
+   "s28-deck.pptx (one pie chart)"
+  ],
+  "ingest": [
+   {
+    "file": "s28-figures.docx",
+    "success": true,
+    "figures": 1,
+    "figures_skipped": 0,
+    "figures_skipped_reasons": {}
+   },
+   {
+    "file": "s28-deck.pptx",
+    "success": true,
+    "figures": 1,
+    "figures_skipped": 0,
+    "figures_skipped_reasons": {}
+   },
+   {
+    "note": "Each row is from the run that stored the file. The last resync skipped both as unchanged, by content hash."
+   }
+  ]
+ },
+ "db_figure": [
+  {
+   "figure_key": "s28-figures_fig_0",
+   "success": true,
+   "kind": "figure",
+   "source_rel": "s28-figures.docx",
+   "width": 400,
+   "height": 300,
+   "bytes": 12215
+  },
+  {
+   "figure_key": "s28-deck_fig_0",
+   "success": true,
+   "kind": "figure",
+   "source_rel": "s28-deck.pptx",
+   "width": 400,
+   "height": 300,
+   "bytes": 10135
+  },
+  {
+   "figure_key": "tapered_tar_fig_0",
+   "success": true,
+   "kind": "figure",
+   "source_rel": "tapered.tar.gz",
+   "width": 1024,
+   "height": 310,
+   "bytes": 47762
+  },
+  {
+   "figure_key": "Tapered_Language_Models_2606_23670_fig_0",
+   "success": true,
+   "kind": "figure",
+   "source_rel": "Tapered_Language_Models_2606.23670v1.pdf",
+   "width": 1024,
+   "height": 308,
+   "bytes": 45633
+  }
+ ],
+ "db_figure_viewed": "Each returned JPEG was viewed: the bar chart, the pie chart, and the taper figure from the tar archive and from the PDF.",
+ "figures_list": {
+  "entries_checked": 20,
+  "all_openable": true
+ },
+ "findings": [
+  "A PPTX picture records its slide as a page and a box on the slide. The first build sent it to RenderRegion, which renders PDFs only, and it was refused as unavailable. The route now goes by source type: only a PDF is rendered by region. Test a_slide_picture_with_a_page_and_box_opens_through_extract.",
+  "The first fixture names, s28-figures.docx and s28-figures.pptx, reduce to one document key, and ingest refused the second as intended. The deck was renamed s28-deck.pptx."
+ ]
+}

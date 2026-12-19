@@ -2675,3 +2675,54 @@ async fn a_text_only_embedder_is_not_asked_for_crops() {
     )
     .await;
 }
+
+/// A PPTX picture records its slide as a page and a box on the slide, but
+/// only a PDF can be rendered by region, so it is found by its hash like any
+/// other non-PDF picture (s28 VM check: RenderRegion answered "the file is
+/// not a PDF").
+#[tokio::test]
+async fn a_slide_picture_with_a_page_and_box_opens_through_extract() {
+    with_temp_db("figures_pptx_fetch", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let bytes = b"PK stand-in for a deck".to_vec();
+        let h = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, image_bytes(image::ImageFormat::Jpeg, 200), 6, "")],
+            &["text", "image"],
+        )
+        .await;
+        let path = write(h.dir.path(), "deck.pptx", &bytes);
+        let result = h
+            .pipeline
+            .process_document(&path, "deck", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        crud::update_document(
+            &pool,
+            "documents",
+            "deck",
+            &json!({
+                "source_path": path.display().to_string(),
+                "source_rel": "corpus/deck.pptx",
+                "content_hash": sha256(&bytes),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = crud::get_document(&pool, "figures", "deck_fig_0")
+            .await
+            .unwrap();
+        assert_eq!(stored["page_no"], 2, "{stored}");
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "deck_fig_0").await;
+        assert!(resp.success, "{resp:?}");
+        let (_, shade) = returned_shade(&resp.data.unwrap());
+        assert!(near(shade, 200), "shade {shade}");
+        assert!(
+            h.renders.lock().unwrap().is_empty(),
+            "no region was rendered"
+        );
+    })
+    .await;
+}

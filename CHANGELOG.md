@@ -641,6 +641,28 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- `db_figure` opens pictures stored from documents other than PDFs:
+  DOCX, PPTX, HTML and archives (s28). Before, it refused them as
+  `unavailable`: they record no page, or, for a PPTX, a slide and box that
+  only a PDF region render could use.
+  - It checks the source file against its `content_hash`, then converts
+    the file again. The new `ExtractRequest.only_image_sha256` asks the
+    extractor for only the crop whose hash matches the stored
+    `image_sha256`.
+  - HADES checks the hash of what comes back, so an older extractor that
+    ignores the field still yields the right picture.
+  - A picture the source no longer yields is refused as `changed`.
+  - Only a PDF is rendered by region. A PDF picture with no region stays
+    `unavailable`.
+  - Each `db_query` figure entry now carries `openable`, and `not_openable`
+    names the reason (`no_content_hash`) when `db_figure` cannot open it.
+- The ingest result counts skipped pictures by reason in
+  `figures_skipped_reasons`, beside the existing `figures_skipped` total.
+- A text-only embedder is no longer sent picture crops it would discard.
+- Crop preparation runs on the blocking pool.
+- Extractor refusal text in a `db_figure` refusal is cut to 200 characters.
+- Corrected comments in `region.rs`: docling refuses a render wider than
+  15,000 px rather than capping the page.
 - The `cli-lifecycle` database contract passes again. Since s19 a refused
   degraded-enrichment ingest ends as `partial`, but
   `unified_and_remote_degraded_enrichment_is_explicit` still waited for
