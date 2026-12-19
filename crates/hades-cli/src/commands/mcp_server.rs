@@ -1672,7 +1672,9 @@ impl HadesMcpServer {
         .await
     }
 
-    #[tool(description = "Show one task in full, including its log and relationships.")]
+    #[tool(
+        description = "Return one task document by its key. Its log entries and relationship edges are stored separately and are not included."
+    )]
     async fn task_show(
         &self,
         Extension(parts): Extension<Parts>,

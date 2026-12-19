@@ -456,6 +456,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `orient` no longer says "Call this first", and `db_figure` no longer says
   "Ask only for a picture you need". A protocol test fails on directive
   phrasing, and the rule is in `docs/model-operation-vocabulary.md`.
+  `task_show` no longer claims to include the log and relationships, which it
+  never returned. The same doc now lists every kind of stored thing against
+  its MCP route.
 
 - Binary files now carry `content_hash`, taken over their raw bytes, so
   unchanged PDFs and images are skipped on resync (s16, with figures inside
