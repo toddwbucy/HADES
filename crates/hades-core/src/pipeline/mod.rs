@@ -10,4 +10,6 @@ pub mod profiled_documents;
 mod profiled_storage;
 mod profiled_vectors;
 
-pub use orchestrator::{DocumentResult, Pipeline, PipelineConfig, PipelineError, PipelineSummary};
+pub use orchestrator::{
+    DocumentResult, FIGURE_BATCH_GROUP, Pipeline, PipelineConfig, PipelineError, PipelineSummary,
+};

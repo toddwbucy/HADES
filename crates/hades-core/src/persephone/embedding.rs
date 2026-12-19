@@ -40,6 +40,16 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::embedding_profile::{ContractError, ProviderReceipt};
 
+/// PE-API codes that refuse one input and say nothing about the next:
+/// undecodable image bytes, or an input past the token or byte ceiling. Every
+/// other code refuses the request itself (see
+/// [`EmbeddingError::is_input_refusal`]).
+const PER_INPUT_CODES: &[&str] = &[
+    "PE_INVALID_IMAGE",
+    "PE_INPUT_TOO_LARGE",
+    "PE_REQUEST_TOO_LARGE",
+];
+
 /// Default timeout for embedding requests (5 min for large batches).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default connection timeout.
@@ -142,9 +152,39 @@ impl EmbeddingError {
     /// input in the same document may not draw (s16). 408 and 429 are 4xx
     /// but say the service is slow or saturated, not that the input is bad,
     /// so they count as failures like a 5xx or a broken connection.
+    ///
+    /// A 4xx carrying any other PE-API code refused the request, not the
+    /// input: `PE_INVALID_TASK`, `PE_MULTIMODAL_UNSUPPORTED` or
+    /// `PE_RECEIPT_MISMATCH` would refuse every later picture of the document
+    /// the same way, and treating them as a bad picture sent each one and
+    /// stored a document with every figure skipped (PR 278 review). A 4xx with
+    /// no code comes from a backend outside PE-API, where the status is all
+    /// there is, so it keeps the status rule.
     pub fn is_input_refusal(&self) -> bool {
-        matches!(self, Self::Http { status, .. }
-            if (400..500).contains(status) && *status != 408 && *status != 429)
+        let Self::Http { status, .. } = self else {
+            return false;
+        };
+        if !(400..500).contains(status) || *status == 408 || *status == 429 {
+            return false;
+        }
+        self.pe_code()
+            .is_none_or(|code| PER_INPUT_CODES.contains(&code.as_str()))
+    }
+
+    /// The PE-API error code of an HTTP error, from the documented
+    /// `{"error": {"code": ...}}` envelope or the `{"detail": "PE_...: ..."}`
+    /// one older servers answered with.
+    fn pe_code(&self) -> Option<String> {
+        let Self::Http { message, .. } = self else {
+            return None;
+        };
+        let body: serde_json::Value = serde_json::from_str(message).ok()?;
+        if let Some(code) = body["error"]["code"].as_str() {
+            return Some(code.to_string());
+        }
+        let detail = body["detail"].as_str()?;
+        let (code, _) = detail.split_once(':')?;
+        code.starts_with("PE_").then(|| code.to_string())
     }
 
     /// Whether this looks like a transient GPU out-of-memory condition that
@@ -1215,6 +1255,43 @@ mod tests {
         assert!(!EmbeddingError::Timeout(30).is_input_refusal());
         assert!(!EmbeddingError::Connection("reset".into()).is_input_refusal());
         assert!(!EmbeddingError::InvalidResponse("bad".into()).is_input_refusal());
+    }
+
+    /// The PE-API code, not the status, tells a refused picture from a
+    /// refused request: every image request of a document shares its task
+    /// and its provider binding, so `PE_INVALID_TASK` or
+    /// `PE_RECEIPT_MISMATCH` would refuse each remaining picture the same way
+    /// (PR 278 review).
+    #[test]
+    fn a_request_wide_pe_code_is_not_an_input_refusal() {
+        let http = |status, code: &str| EmbeddingError::Http {
+            status,
+            message: serde_json::json!({"error": {"message": "m", "code": code}}).to_string(),
+        };
+        for (status, code) in [
+            (400, "PE_INVALID_IMAGE"),
+            (400, "PE_INPUT_TOO_LARGE"),
+            (413, "PE_REQUEST_TOO_LARGE"),
+        ] {
+            assert!(http(status, code).is_input_refusal(), "{code}");
+        }
+        for (status, code) in [
+            (400, "PE_INVALID_TASK"),
+            (400, "PE_MULTIMODAL_UNSUPPORTED"),
+            (400, "PE_UNSUPPORTED_ENCODING_FORMAT"),
+            (400, "PE_INPUT_IMAGES_LENGTH_MISMATCH"),
+            (400, "PE_INVALID_INPUT"),
+            (409, "PE_RECEIPT_MISMATCH"),
+        ] {
+            assert!(!http(status, code).is_input_refusal(), "{code}");
+        }
+        // FastAPI's own envelope, which older servers answered with.
+        let detail = |text: &str| EmbeddingError::Http {
+            status: 400,
+            message: serde_json::json!({"detail": text}).to_string(),
+        };
+        assert!(detail("PE_INVALID_IMAGE: not an image").is_input_refusal());
+        assert!(!detail("PE_INVALID_TASK: no such task").is_input_refusal());
     }
 
     #[test]

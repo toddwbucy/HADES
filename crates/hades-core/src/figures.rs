@@ -56,6 +56,14 @@ pub struct PreparedImage {
     pub sha256: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`prepare_image`] ran on this thread, so a test can see
+    /// when pictures are prepared relative to the requests that send them
+    /// (PR 278 review). A `#[tokio::test]` runs on one thread, mock included.
+    pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Decode `bytes` upright, scale to a long side of at most
 /// [`EMBED_MAX_SIDE`], and re-encode as PNG.
 ///
@@ -63,6 +71,8 @@ pub struct PreparedImage {
 /// portrait photo is embedded the way it is shown rather than on its side,
 /// under the same allocation limits.
 pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
+    #[cfg(test)]
+    PREPARED.with(|n| n.set(n.get() + 1));
     let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
     let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
     let (width, height) = (decoded.width(), decoded.height());

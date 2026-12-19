@@ -1671,6 +1671,115 @@ async fn a_text_only_embedder_stores_a_pdf_text_and_skips_every_picture() {
     .await;
 }
 
+/// Wraps [`AtPlaceholder`] and records, each time a document reaches phase
+/// two, how many extractions the extractor had answered by then.
+struct CountingChunker {
+    extractions: Arc<Mutex<Vec<bool>>>,
+    seen: Mutex<Vec<usize>>,
+}
+impl ChunkingStrategy for CountingChunker {
+    fn chunk(&self, text: &str) -> Vec<TextChunk> {
+        let done = self.extractions.lock().unwrap().len();
+        self.seen.lock().unwrap().push(done);
+        AtPlaceholder.chunk(text)
+    }
+}
+
+/// `process_batch` on a figure profile extracts in groups, so the crops held
+/// before their pictures are embedded stay bounded however long the batch
+/// is. Extracting every document first held every crop at once (PR 278
+/// review).
+#[tokio::test]
+async fn a_figure_batch_holds_at_most_one_group_of_extractions() {
+    with_temp_db("figures_pdf_batch", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let h = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, image_bytes(image::ImageFormat::Jpeg, 40), 6, "")],
+            &["text", "image"],
+        )
+        .await;
+        let group = hades_core::pipeline::FIGURE_BATCH_GROUP;
+        let count = 2 * group + 1;
+        let paths: Vec<_> = (0..count)
+            .map(|i| write(h.dir.path(), &format!("paper{i}.pdf"), b"%PDF-1.7 stand-in"))
+            .collect();
+        let ids: Vec<String> = (0..count).map(|i| format!("paper{i}")).collect();
+        let documents: Vec<(&Path, &str)> = paths
+            .iter()
+            .zip(&ids)
+            .map(|(p, id)| (p.as_path(), id.as_str()))
+            .collect();
+        let chunker = CountingChunker {
+            extractions: h.asked_for_images.clone(),
+            seen: Mutex::new(Vec::new()),
+        };
+
+        let summary = h.pipeline.process_batch(&documents, &chunker).await;
+        assert_eq!(
+            (summary.total, summary.succeeded),
+            (count, count),
+            "{summary:?}"
+        );
+        assert!(
+            summary.results.iter().all(|r| r.figures == 1),
+            "{summary:?}"
+        );
+        // Document i reaches phase two with at most a group of extractions
+        // done beyond the i already stored.
+        let seen = chunker.seen.into_inner().unwrap();
+        assert_eq!(seen.len(), count);
+        for (i, done) in seen.iter().enumerate() {
+            assert!(
+                done - i <= group,
+                "document {i} saw {done} extractions: {seen:?}"
+            );
+        }
+        for id in &ids {
+            assert_eq!(rows(&pool, "figures", id).await.len(), 1, "{id}");
+        }
+    })
+    .await;
+}
+
+/// A request-wide refusal (here the task) refuses every picture alike, so
+/// the first one stops the document's pictures, as an embedder failure
+/// does, and the text is still stored (PR 278 review).
+#[tokio::test]
+async fn a_request_wide_refusal_stops_the_pictures_and_keeps_the_text() {
+    with_temp_db(
+        "figures_pdf_task_refused",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let mut log = None;
+            let h = harness_with(
+                pool.clone(),
+                PDF_TEXT,
+                three_crops(),
+                &["text", "image"],
+                PipelineConfig::default(),
+                Some(&mut log),
+                &[(0, 400, "PE_INVALID_TASK")],
+            )
+            .await;
+            let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+            let result = h
+                .pipeline
+                .process_document(&path, "paper", &AtPlaceholder)
+                .await;
+            assert!(result.success, "{result:?}");
+            assert_eq!((result.figures, result.figures_skipped), (0, 3));
+            assert_eq!(image_requests(&log), 1, "nothing is sent after the refusal");
+            assert_eq!(rows(&pool, "chunks", "paper").await.len(), 2);
+            assert!(rows(&pool, "figures", "paper").await.is_empty());
+        },
+    )
+    .await;
+}
+
 // ── db.figure for a figure inside a PDF (s16) ───────────────────────────
 
 /// A configuration whose extractor is the harness's mock.

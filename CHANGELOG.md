@@ -45,7 +45,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   never failures: each document row in the ingest results reports `figures`
   and `figures_skipped`. A backend with no image modality skips every picture
   and stores the text as before, and so does an embedder that fails part way
-  through, for every picture it has not yet embedded. A document with figures
+  through, for every picture it has not yet embedded. A refusal whose PE-API
+  code applies to the whole request (`PE_INVALID_TASK`,
+  `PE_MULTIMODAL_UNSUPPORTED`, `PE_RECEIPT_MISMATCH` and the like) is such a
+  failure, not one bad picture, so the remaining pictures are not sent; only
+  `PE_INVALID_IMAGE`, `PE_INPUT_TOO_LARGE` and `PE_REQUEST_TOO_LARGE` skip
+  one picture and go on. A document with figures
   but no text is stored with its figures alone.
   `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
   the stored `page_no` and `bbox` through the extractor, passing the
