@@ -290,7 +290,7 @@
   "modes_agree_on_figures": true
  },
  "findings": [
-  "f06 and f07 rank 2, behind a figure from tapered.tar.gz. The archive holds the same pictures as the paper LaTeX source, so the copy is right, but db_figure cannot render an archive figure (no page or region).",
+  "f06 and f07 rank 2, behind a figure from tapered.tar.gz. The archive holds the same pictures as the paper LaTeX source, but db_figure cannot render an archive figure (no page or region), so the key leaves archive copies out by rule and both questions score rank 2.",
   "The Sonnet session fetched 2 of the 9 figures it named with db_figure (q20, which has no caption, and f06). For the other 7 it matched the caption and said so. All 9 named figures match the key."
  ],
  "agent": {

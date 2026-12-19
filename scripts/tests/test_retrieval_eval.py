@@ -180,6 +180,16 @@ class LoadQuestions(unittest.TestCase):
         self.assertEqual((q20['expected'], q20['expected_figures']), ([], [{'doc': 'photo-lake'}]))
         self.assertEqual(evaluation.DEFAULT_QUESTIONS, S17_QUESTIONS)
 
+    def test_the_s17_key_leaves_out_archive_copies_and_says_so(self):
+        # db_figure cannot render a picture inside an archive, so the key names
+        # only the copies an agent can open, and its rule must say that rather
+        # than claim every copy is listed (CodeRabbit on #280).
+        data = json.loads(S17_QUESTIONS.read_text())
+        docs = {item['doc'] for row in data['questions'] for item in row.get('expected_figures', [])}
+        self.assertNotIn('tapered_tar', docs)
+        self.assertIn('inside an archive', data['key_rule'])
+        self.assertNotIn('stores the same picture twice, both are listed', data['key_rule'])
+
     def test_the_shipped_set_has_twenty_questions_and_nineteen_scored(self):
         rows = evaluation.load_questions(QUESTIONS)
         self.assertEqual(len(rows), 20)

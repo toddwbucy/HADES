@@ -1,6 +1,6 @@
 {
   "corpus": "docs/evidence/extractor-deployment-checks-2026-12-17.json (the 12-file set)",
-  "key_rule": "A question is answered by any stored passage that states the fact it asks for. Each expected entry is one such passage: a document key and a quote that passage contains. The key lists every such passage found in the 12-file set, not only the first. A figure question is answered by a figure in db_query's figures list. Each expected_figures entry is a document key, and a page when the figure sits inside a PDF. A whole image file is matched by its document alone. Where the corpus stores the same picture twice, both are listed.",
+  "key_rule": "A question is answered by any stored passage that states the fact it asks for. Each expected entry is one such passage: a document key and a quote that passage contains. The key lists every such passage found in the 12-file set, not only the first. A figure question is answered by a figure in db_query's figures list. Each expected_figures entry is a document key, and a page when the figure sits inside a PDF. A whole image file is matched by its document alone. Where the corpus stores the same picture twice as files db_figure can show, both are listed. A copy inside an archive is left out, because db_figure cannot render a picture inside an archive, so an agent cannot open it to confirm it. A question whose archive copy ranks first therefore scores the next listed copy.",
   "questions": [
     {
       "id": "q01",
