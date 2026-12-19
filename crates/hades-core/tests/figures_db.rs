@@ -30,7 +30,16 @@ mod embedding_mock;
 /// the client asked for pictures.
 struct Extractor {
     text: &'static str,
-    images: Vec<ImageRef>,
+    /// Shared with the harness so a test can change what the source yields
+    /// after ingest, as an edited DOCX would.
+    images: Arc<Mutex<Vec<ImageRef>>>,
+    /// Every `Extract` request, in order (s28: `db.figure` sends one).
+    extracts: Arc<Mutex<Vec<ExtractRequest>>>,
+    /// Hold each `Extract` this long, as an extractor with every worker busy.
+    extract_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    /// Whether `only_image_sha256` is honoured. An extractor built before s28
+    /// ignores it and sends every crop.
+    honor_filter: Arc<Mutex<bool>>,
     asked_for_images: Arc<Mutex<Vec<bool>>>,
     asked_for_bytes: Arc<Mutex<Vec<bool>>>,
     /// Every `RenderRegion` request, in order, so a test can assert what the
@@ -60,12 +69,31 @@ impl ExtractionService for Extractor {
             .lock()
             .unwrap()
             .push(request.get_ref().include_image_bytes);
+        self.extracts
+            .lock()
+            .unwrap()
+            .push(request.get_ref().clone());
+        let delay = *self.extract_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         // Like the real extractor, report pictures only when asked for them.
-        let images = if request.get_ref().extract_images {
-            self.images.clone()
+        let mut images = if request.get_ref().extract_images {
+            self.images.lock().unwrap().clone()
         } else {
             Vec::new()
         };
+        let only = &request.get_ref().only_image_sha256;
+        if !only.is_empty() && *self.honor_filter.lock().unwrap() {
+            let mut sent = false;
+            for image in &mut images {
+                if sent || sha256(&image.image) != *only {
+                    image.image.clear();
+                } else {
+                    sent = true;
+                }
+            }
+        }
         Ok(Response::new(ExtractResponse {
             full_text: self.text.into(),
             images,
@@ -135,6 +163,10 @@ struct Harness {
     asked_for_bytes: Arc<Mutex<Vec<bool>>>,
     renders: Arc<Mutex<Vec<RenderRegionRequest>>>,
     render_answer: Arc<Mutex<RenderAnswer>>,
+    images: Arc<Mutex<Vec<ImageRef>>>,
+    extracts: Arc<Mutex<Vec<ExtractRequest>>>,
+    extract_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    honor_filter: Arc<Mutex<bool>>,
     dir: tempfile::TempDir,
     _peers: Peers,
 }
@@ -188,9 +220,16 @@ async fn harness_with(
     let asked_for_bytes = Arc::new(Mutex::new(Vec::new()));
     let renders = Arc::new(Mutex::new(Vec::new()));
     let render_answer = Arc::new(Mutex::new(RenderAnswer::Png(1500, 1000)));
+    let images = Arc::new(Mutex::new(images));
+    let extracts = Arc::new(Mutex::new(Vec::new()));
+    let extract_delay = Arc::new(Mutex::new(None));
+    let honor_filter = Arc::new(Mutex::new(true));
     let extractor = Extractor {
         text,
-        images,
+        images: images.clone(),
+        extracts: extracts.clone(),
+        extract_delay: extract_delay.clone(),
+        honor_filter: honor_filter.clone(),
         asked_for_images: asked_for_images.clone(),
         asked_for_bytes: asked_for_bytes.clone(),
         renders: renders.clone(),
@@ -240,6 +279,10 @@ async fn harness_with(
         asked_for_bytes,
         renders,
         render_answer,
+        images,
+        extracts,
+        extract_delay,
+        honor_filter,
         dir,
         _peers: Peers(vec![server, embedder]),
     }
@@ -2291,5 +2334,222 @@ async fn omitted_hybrid_ranks_like_explicit_hybrid() {
             assert_eq!(termless["hybrid_applied"], json!(false), "{termless}");
         },
     )
+    .await;
+}
+
+// ── db.figure for a picture with no page: DOCX, PPTX, HTML (s28) ─────────
+
+/// A picture the way a DOCX reports it: no page, no region.
+fn embedded(index: u32, bytes: Vec<u8>) -> ImageRef {
+    ImageRef {
+        index,
+        page_no: 0,
+        bbox: None,
+        image: bytes,
+        mime_type: "image/jpeg".into(),
+        text_offset: -1,
+        ..Default::default()
+    }
+}
+
+/// The shades of the two pictures inside the stand-in DOCX, far enough
+/// apart that a lossy JPEG still tells them apart.
+const DOCX_SHADES: [u8; 2] = [30, 220];
+
+/// Ingest a stand-in DOCX with two pictures and stamp its source identity.
+/// Returns the harness and the file's path.
+async fn docx_with_figures(pool: &ArangoPool) -> (Harness, std::path::PathBuf) {
+    let bytes = b"PK stand-in for a report".to_vec();
+    let h = harness(
+        pool.clone(),
+        PDF_TEXT,
+        DOCX_SHADES
+            .iter()
+            .enumerate()
+            .map(|(i, &shade)| embedded(i as u32, image_bytes(image::ImageFormat::Jpeg, shade)))
+            .collect(),
+        &["text", "image"],
+    )
+    .await;
+    let path = write(h.dir.path(), "report.docx", &bytes);
+    let result = h
+        .pipeline
+        .process_document(&path, "report", &AtPlaceholder)
+        .await;
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.figures, 2, "{result:?}");
+    crud::update_document(
+        pool,
+        "documents",
+        "report",
+        &json!({
+            "source_path": path.display().to_string(),
+            "source_rel": "corpus/report.docx",
+            "content_hash": sha256(&bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    (h, path)
+}
+
+/// The returned picture, decoded, and the shade of its first pixel.
+fn returned_shade(data: &Value) -> (image::DynamicImage, u8) {
+    use base64::Engine as _;
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(data["data_base64"].as_str().unwrap())
+        .unwrap();
+    let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+    let shade = decoded.to_rgb8().get_pixel(0, 0)[0];
+    (decoded, shade)
+}
+
+fn near(a: u8, b: u8) -> bool {
+    a.abs_diff(b) <= 12
+}
+
+#[tokio::test]
+async fn a_figure_without_a_page_opens_through_extract() {
+    with_temp_db("figures_docx_fetch", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = docx_with_figures(&pool).await;
+        let stored = crud::get_document(&pool, "figures", "report_fig_1")
+            .await
+            .unwrap();
+        assert!(stored.get("page_no").is_none(), "{stored}");
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "report_fig_1").await;
+        assert!(resp.success, "{resp:?}");
+        let data = resp.data.unwrap();
+        assert_eq!(data["kind"], "figure");
+        assert_eq!(data["source_rel"], "corpus/report.docx");
+        assert_eq!(data["mime_type"], "image/jpeg");
+        let (decoded, shade) = returned_shade(&data);
+        assert_eq!((decoded.width(), decoded.height()), (64, 48));
+        assert!(near(shade, DOCX_SHADES[1]), "shade {shade}");
+        let extracts = h.extracts.lock().unwrap();
+        let last = extracts.last().unwrap();
+        assert!(last.extract_images && last.include_image_bytes, "{last:?}");
+        assert_eq!(
+            last.only_image_sha256,
+            stored["image_sha256"].as_str().unwrap()
+        );
+        assert!(
+            h.renders.lock().unwrap().is_empty(),
+            "no region was rendered"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_extractor_that_ignores_the_filter_still_yields_the_right_picture() {
+    with_temp_db(
+        "figures_docx_nofilter",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let (h, _) = docx_with_figures(&pool).await;
+            *h.honor_filter.lock().unwrap() = false;
+            let config = config_for(&pool, &h);
+            for (key, want) in [
+                ("report_fig_0", DOCX_SHADES[0]),
+                ("report_fig_1", DOCX_SHADES[1]),
+            ] {
+                let resp = fetch_pdf(&pool, &config, rooted(&h), key).await;
+                assert!(resp.success, "{key}: {resp:?}");
+                let (_, shade) = returned_shade(&resp.data.unwrap());
+                assert!(near(shade, want), "{key}: shade {shade}, want {want}");
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_picture_the_source_no_longer_yields_is_changed() {
+    with_temp_db("figures_docx_gone", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = docx_with_figures(&pool).await;
+        // Same file hash, other pictures: a converter change, say. Both the
+        // honouring and the ignoring extractor must refuse, never send another.
+        *h.images.lock().unwrap() = vec![
+            embedded(0, image_bytes(image::ImageFormat::Jpeg, 90)),
+            embedded(1, image_bytes(image::ImageFormat::Jpeg, 91)),
+        ];
+        let config = config_for(&pool, &h);
+        for honor in [true, false] {
+            *h.honor_filter.lock().unwrap() = honor;
+            let resp = fetch_pdf(&pool, &config, rooted(&h), "report_fig_1").await;
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("FIGURE_REFUSED"),
+                "{resp:?}"
+            );
+            let message = resp.error.unwrap();
+            assert!(message.starts_with("changed: "), "honor {honor}: {message}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_changed_source_file_is_changed() {
+    with_temp_db("figures_docx_edited", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, path) = docx_with_figures(&pool).await;
+        std::fs::write(&path, b"PK an edited report").unwrap();
+        let before = h.extracts.lock().unwrap().len();
+        let config = config_for(&pool, &h);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "report_fig_0").await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("changed: "), "{message}");
+        assert_eq!(
+            h.extracts.lock().unwrap().len(),
+            before,
+            "no extraction was asked"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_slow_extract_is_unavailable_within_the_wait() {
+    let _serial = SLOTS.lock().await;
+    with_temp_db("figures_docx_slow", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = docx_with_figures(&pool).await;
+        *h.extract_delay.lock().unwrap() = Some(std::time::Duration::from_secs(30));
+        let config = config_for(&pool, &h);
+        let started = std::time::Instant::now();
+        let resp = handle_request(
+            &pool,
+            &config,
+            rooted(&h),
+            &serde_json::to_vec(
+                &json!({"command":"db.figure","params":{"figure_key":"report_fig_0"}}),
+            )
+            .unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(7),
+            "took {elapsed:?}"
+        );
+    })
     .await;
 }

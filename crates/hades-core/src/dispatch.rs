@@ -2034,7 +2034,7 @@ mod handlers {
     ) -> Result<crate::figures::FetchedFigure, crate::figures::FigureRefusal> {
         use crate::figures::{
             FIGURE_BASE64_BUDGET, FigureRefusal, check_attach_scope, connect_extractor,
-            fetch_document_figure,
+            fetch_document_figure, fetch_embedded_figure,
         };
         use crate::persephone::extraction::BoundingBox;
 
@@ -2052,9 +2052,36 @@ mod handlers {
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0);
         let (Some(page_no), Some(b)) = (page_no, found["bbox"].as_object()) else {
-            return Err(FigureRefusal::Unavailable(
-                "the figure records no page or no region to render".into(),
-            ));
+            // A DOCX, PPTX, HTML file or archive has no pages, so its pictures
+            // carry no region. They are found again by their hash in a fresh
+            // conversion (s28). A PDF picture always records one, and an
+            // unpaged one is a damaged row: converting the whole PDF again
+            // for it would be extractor work the caller cannot see the cost of.
+            let is_pdf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf {
+                return Err(FigureRefusal::Unavailable(
+                    "the figure records no page or no region to render".into(),
+                ));
+            }
+            let Some(image_sha256) = found["image_sha256"].as_str().filter(|h| !h.is_empty())
+            else {
+                return Err(FigureRefusal::Unavailable(
+                    "the figure records no image hash".into(),
+                ));
+            };
+            let client = connect_extractor(&config.extraction.service.socket).await?;
+            return fetch_embedded_figure(
+                &client,
+                path,
+                scope,
+                content_hash,
+                image_sha256,
+                FIGURE_BASE64_BUDGET,
+            )
+            .await;
         };
         // Fail closed on the origin: the extractor treats any value other
         // than BOTTOMLEFT as TOPLEFT, which would crop a mirrored region.
