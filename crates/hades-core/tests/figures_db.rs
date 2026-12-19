@@ -1975,33 +1975,73 @@ async fn a_down_extractor_makes_a_pdf_figure_unavailable() {
 /// A render that never comes back in time must answer `unavailable` inside the
 /// request deadline, not hold a fetch slot until the outer timeout turns it
 /// into INTERNAL, and must leave the slots free for the next fetch.
+///
+/// Two renders are left waiting on the extractor, as many as there are fetch
+/// slots, and a `file` figure is fetched while both still wait: had a render
+/// taken a slot for its wait, that fetch would queue behind them until they
+/// timed out (PR 278 review).
 #[tokio::test]
 async fn a_stuck_render_is_unavailable_within_the_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     with_temp_db("figures_pdf_stuck", Fixtures::Empty, |pool| async move {
         create_profile_collections(&pool).await;
         let (h, _) = pdf_with_figure(&pool).await;
-        *h.render_answer.lock().unwrap() = RenderAnswer::Sleep(std::time::Duration::from_secs(30));
-        let config = config_for(&pool, &h);
-        let started = std::time::Instant::now();
-        let resp = handle_request(
+        ingest(
             &pool,
-            &config,
-            rooted(&h),
-            &serde_json::to_vec(
-                &json!({"command":"db.figure","params":{"figure_key":"paper_fig_0"}}),
-            )
-            .unwrap(),
-            std::time::Duration::from_secs(5),
+            &h,
+            "lake.png",
+            "lake",
+            &image_bytes(image::ImageFormat::Png, 10),
         )
         .await;
+        *h.render_answer.lock().unwrap() = RenderAnswer::Sleep(std::time::Duration::from_secs(30));
+        let config = config_for(&pool, &h);
+        let finished = AtomicUsize::new(0);
+        let stuck = || async {
+            let resp = handle_request(
+                &pool,
+                &config,
+                rooted(&h),
+                &serde_json::to_vec(
+                    &json!({"command":"db.figure","params":{"figure_key":"paper_fig_0"}}),
+                )
+                .unwrap(),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            finished.fetch_add(1, Ordering::SeqCst);
+            resp
+        };
+        let probe = async {
+            let waiting = std::time::Instant::now();
+            while h.renders.lock().unwrap().len() < 2 {
+                assert!(
+                    waiting.elapsed() < std::time::Duration::from_secs(4),
+                    "both renders reach the extractor"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let resp = fetch_pdf(&pool, &config, rooted(&h), "lake_fig_0").await;
+            (resp, finished.load(Ordering::SeqCst))
+        };
+        let started = std::time::Instant::now();
+        let (first, second, (probe, finished_before_probe)) = tokio::join!(stuck(), stuck(), probe);
+        assert!(probe.success, "{probe:?}");
+        assert_eq!(probe.data.unwrap()["kind"], "file");
         assert_eq!(
-            resp.error_code.as_deref(),
-            Some("FIGURE_REFUSED"),
-            "{resp:?}"
+            finished_before_probe, 0,
+            "the file figure was served while both renders still waited"
         );
-        let message = resp.error.unwrap();
-        assert!(message.starts_with("unavailable: "), "{message}");
-        assert!(message.contains("busy"), "{message}");
+        for resp in [first, second] {
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("FIGURE_REFUSED"),
+                "{resp:?}"
+            );
+            let message = resp.error.unwrap();
+            assert!(message.starts_with("unavailable: "), "{message}");
+            assert!(message.contains("busy"), "{message}");
+        }
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // Three stuck calls in a row would hold both slots if they kept them.
         *h.render_answer.lock().unwrap() = RenderAnswer::Png(300, 200);

@@ -447,10 +447,11 @@ pub async fn fetch_document_figure(
 ) -> Result<FetchedFigure, FigureRefusal> {
     use crate::persephone::extraction::{ExtractionError, RegionRequest};
 
-    let (resolved, exists) = resolve_in_scope(source_path, scope)?;
+    let (resolved, exists) = resolve_in_scope_off_executor(source_path, scope).await?;
     if !exists {
         return Err(FigureRefusal::Missing);
     }
+    let wait = render_wait()?;
     // No fetch slot is held while waiting on the extractor. The slots bound
     // the daemon's decode memory, and the extractor bounds its own load, but
     // it admits a render and then queues it for a worker, so a busy one holds
@@ -459,7 +460,7 @@ pub async fn fetch_document_figure(
     // up drops the call, and the extractor then frees the queued render's
     // admission, so a render nobody waits for holds no slot there either.
     let rendered = tokio::time::timeout(
-        render_budget(),
+        wait,
         client.render_region(RegionRequest {
             file_path: resolved,
             page_no,
@@ -504,20 +505,32 @@ const RENDER_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 /// Time kept back from the request deadline for the decode, the encode and
 /// the answer.
 const RENDER_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Shortest wait worth starting a render for. Less than this and the render
+/// is extractor work nobody will wait for, so the figure is refused first.
+const MIN_RENDER_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long to wait for the extractor: what is left of the request deadline
-/// less a margin, never more than [`RENDER_CAP`]. The outer request timeout
-/// would otherwise fire first and answer INTERNAL, not a refusal.
-fn render_budget() -> std::time::Duration {
+/// How long to wait for the extractor, or `unavailable` when too little of
+/// the request is left to render in. See [`render_wait_for`].
+fn render_wait() -> Result<std::time::Duration, FigureRefusal> {
     let left = crate::dispatch::REQUEST_DEADLINE
         .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
         .ok();
+    render_wait_for(left).ok_or_else(|| {
+        FigureRefusal::Unavailable("too little of the request's time is left to render it".into())
+    })
+}
+
+/// What is left of the request deadline (`left`) less a margin, never more
+/// than [`RENDER_CAP`], and `None` when that is under [`MIN_RENDER_WAIT`].
+/// The outer request timeout would otherwise fire first and answer INTERNAL,
+/// not a refusal. There is no floor: a 500 ms one outlasted a deadline with
+/// less than that left, which is the INTERNAL it was meant to prevent (PR
+/// 278 review).
+fn render_wait_for(left: Option<std::time::Duration>) -> Option<std::time::Duration> {
     match left {
-        Some(left) => left
-            .saturating_sub(RENDER_MARGIN)
-            .max(std::time::Duration::from_millis(500))
-            .min(RENDER_CAP),
-        None => RENDER_CAP,
+        Some(left) => Some(left.saturating_sub(RENDER_MARGIN).min(RENDER_CAP))
+            .filter(|wait| *wait >= MIN_RENDER_WAIT),
+        None => Some(RENDER_CAP),
     }
 }
 
@@ -528,8 +541,12 @@ pub async fn connect_extractor(
 ) -> Result<crate::persephone::extraction::ExtractionClient, FigureRefusal> {
     let unavailable =
         || FigureRefusal::Unavailable("the extraction service is not reachable".into());
+    // Bounded by the render's own wait too, so a slow connect cannot carry
+    // the call past the request deadline, and with no time left to render
+    // there is no connection at all (PR 278 review).
+    let wait = render_wait()?;
     match tokio::time::timeout(
-        EXTRACTOR_CONNECT_TIMEOUT,
+        EXTRACTOR_CONNECT_TIMEOUT.min(wait),
         crate::persephone::extraction::ExtractionClient::connect_at(socket),
     )
     .await
@@ -543,6 +560,53 @@ pub async fn connect_extractor(
     }
 }
 
+/// The thread each [`resolve_in_scope`] call ran on, by path, so a test can
+/// see that `canonicalize` stays off the async runtime (PR 278 review).
+#[cfg(test)]
+pub(crate) static RESOLVED_ON: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The threads `path` was resolved on, in order.
+#[cfg(test)]
+pub(crate) fn resolved_on(path: &Path) -> Vec<std::thread::ThreadId> {
+    RESOLVED_ON
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, thread)| *thread)
+        .collect()
+}
+
+/// A listener that accepts extractor connections and never answers, standing
+/// in for an extractor whose workers are all busy. Returns the count of
+/// connections it accepted.
+#[cfg(test)]
+pub(crate) fn silent_listener(socket: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    accepted
+}
+
+/// A client of a [`silent_listener`] on `socket`.
+#[cfg(test)]
+pub(crate) async fn silent_extractor(
+    socket: &Path,
+) -> crate::persephone::extraction::ExtractionClient {
+    silent_listener(socket);
+    crate::persephone::extraction::ExtractionClient::connect_unix_at(socket)
+        .await
+        .unwrap()
+}
+
 /// Resolve `source_path`, and refuse it unless it lies inside `scope`.
 /// Returns the symlink-free path and whether it exists.
 fn resolve_in_scope(
@@ -554,6 +618,11 @@ fn resolve_in_scope(
     if !source_path.is_absolute() {
         return Err(FigureRefusal::OutsideAttachRoot);
     }
+    #[cfg(test)]
+    RESOLVED_ON
+        .lock()
+        .unwrap()
+        .push((source_path.to_path_buf(), std::thread::current().id()));
     let (resolved, exists) = resolve(source_path)?;
     if !within_scope(&resolved, scope) {
         return Err(FigureRefusal::OutsideAttachRoot);
@@ -561,11 +630,36 @@ fn resolve_in_scope(
     Ok((resolved, exists))
 }
 
+/// [`resolve_in_scope`] on the blocking pool. Its `canonicalize` can stall
+/// on a mount that stopped answering, and on a runtime worker that stall
+/// holds the worker past any timeout, since nothing can interrupt a blocked
+/// syscall (PR 278 review). The `file` path runs it inside its own blocking
+/// task.
+async fn resolve_in_scope_off_executor(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(PathBuf, bool), FigureRefusal> {
+    let source_path = source_path.to_path_buf();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || resolve_in_scope(&source_path, &scope))
+        .await
+        .unwrap_or_else(|e| {
+            Err(FigureRefusal::Unavailable(format!(
+                "the picture worker failed: {e}"
+            )))
+        })
+}
+
 /// Refuse a path outside `scope` without touching the file. The handler runs
 /// this before connecting to the extractor, so a path outside the roots is
 /// refused as such even while the extractor is down.
-pub fn check_attach_scope(source_path: &Path, scope: &AttachScope) -> Result<(), FigureRefusal> {
-    resolve_in_scope(source_path, scope).map(|_| ())
+pub async fn check_attach_scope(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(), FigureRefusal> {
+    resolve_in_scope_off_executor(source_path, scope)
+        .await
+        .map(|_| ())
 }
 
 /// Scale to at most [`RETURN_MAX_SIDE`], flatten any transparency, encode as
@@ -819,6 +913,84 @@ mod tests {
     fn dims(bytes: &[u8]) -> (u32, u32) {
         let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).unwrap();
         (img.width(), img.height())
+    }
+
+    // ── PDF figure fetch: scope off the runtime, render wait (PR 278 review) ──
+
+    fn region() -> crate::persephone::extraction::BoundingBox {
+        crate::persephone::extraction::BoundingBox {
+            l: 1.0,
+            t: 2.0,
+            r: 30.0,
+            b: 40.0,
+            coord_origin: "TOPLEFT".into(),
+        }
+    }
+
+    /// The attach-scope resolution of a PDF figure runs on the blocking
+    /// pool: `canonicalize` on a mount that stopped answering would otherwise
+    /// hold a runtime worker that no timeout can take back.
+    #[tokio::test]
+    async fn a_pdf_figure_resolves_its_path_off_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = silent_extractor(&dir.path().join("extract.sock")).await;
+        let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+        let source = dir.path().join("gone.pdf");
+        let refusal = fetch_document_figure(&client, &source, &scope, "ab", 1, region(), 1 << 20)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, FigureRefusal::Missing);
+        let threads = resolved_on(&source);
+        assert_eq!(threads.len(), 1);
+        assert_ne!(
+            threads[0],
+            std::thread::current().id(),
+            "resolved on the runtime thread"
+        );
+    }
+
+    /// With less time left than a render can use, the figure is refused as
+    /// `unavailable` at once rather than waiting past the request deadline,
+    /// where the outer timeout would answer INTERNAL in its place.
+    #[tokio::test]
+    async fn too_little_time_left_refuses_before_rendering() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = silent_extractor(&dir.path().join("extract.sock")).await;
+        let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+        let source = dir.path().join("paper.pdf");
+        std::fs::write(&source, b"%PDF-1.7").unwrap();
+        let left = std::time::Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        let refusal = crate::dispatch::REQUEST_DEADLINE
+            .scope(
+                started + left,
+                fetch_document_figure(&client, &source, &scope, "ab", 1, region(), 1 << 20),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < left,
+            "waited {:?} of {left:?}",
+            started.elapsed()
+        );
+        let FigureRefusal::Unavailable(why) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert!(!why.contains("busy"), "the render was started: {why}");
+    }
+
+    #[test]
+    fn the_render_wait_never_outlasts_the_time_left() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(render_wait_for(None), Some(RENDER_CAP));
+        assert_eq!(render_wait_for(Some(ms(60_000))), Some(RENDER_CAP));
+        assert_eq!(render_wait_for(Some(ms(13_000))), Some(ms(11_000)));
+        assert_eq!(render_wait_for(Some(ms(2_250))), Some(ms(250)));
+        // Inside the margin, or with only a sliver past it: refused, where
+        // the old 500 ms floor waited past the deadline.
+        for left in [0, 300, 2_000, 2_249] {
+            assert_eq!(render_wait_for(Some(ms(left))), None, "{left} ms left");
+        }
     }
 
     #[test]

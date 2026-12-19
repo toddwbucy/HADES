@@ -2039,7 +2039,7 @@ mod handlers {
         use crate::persephone::extraction::BoundingBox;
 
         let path = std::path::Path::new(source_path);
-        check_attach_scope(path, scope)?;
+        check_attach_scope(path, scope).await?;
         let Some(content_hash) = found["content_hash"].as_str().filter(|h| !h.is_empty()) else {
             return Err(FigureRefusal::Unavailable(
                 "the document records no content_hash, so the file cannot be checked. \
@@ -7875,6 +7875,92 @@ mod handlers {
             "num_relations": schema.meta.num_relations,
             "feature_dim": schema.meta.feature_dim,
         }))
+    }
+
+    /// `render_pdf_figure`'s checks before the extractor (PR 278 review).
+    #[cfg(test)]
+    mod pdf_figure_tests {
+        use super::*;
+        use crate::figures::{AttachScope, FigureRefusal, resolved_on, silent_listener};
+
+        /// A figure row that passes every check up to the extractor.
+        fn renderable() -> Value {
+            json!({
+                "content_hash": "ab".repeat(32),
+                "page_no": 2,
+                "bbox": {"l": 1.0, "t": 2.0, "r": 30.0, "b": 40.0, "coord_origin": "TOPLEFT"},
+            })
+        }
+
+        /// The scope check ahead of the extractor connection runs on the
+        /// blocking pool, like the `file` figure's.
+        #[tokio::test]
+        async fn the_scope_check_resolves_off_the_runtime_thread() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("paper.pdf");
+            std::fs::write(&source, b"%PDF-1.7").unwrap();
+            let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+            let config = crate::config::HadesConfig::default();
+            // No content_hash, so the handler stops right after the scope check.
+            let refusal = render_pdf_figure(&config, &json!({}), source.to_str().unwrap(), &scope)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refusal, FigureRefusal::Unavailable(_)),
+                "{refusal:?}"
+            );
+            let threads = resolved_on(&source);
+            assert_eq!(threads.len(), 1);
+            assert_ne!(
+                threads[0],
+                std::thread::current().id(),
+                "resolved on the runtime thread"
+            );
+        }
+
+        /// With no time left for a render, the extractor is not even
+        /// connected to, and the scope refusal still comes first.
+        #[tokio::test]
+        async fn no_time_left_refuses_before_connecting() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("extract.sock");
+            let accepted = silent_listener(&socket);
+            let source = dir.path().join("paper.pdf");
+            std::fs::write(&source, b"%PDF-1.7").unwrap();
+            let mut config = crate::config::HadesConfig::default();
+            config.extraction.service.socket = socket.display().to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+            let path = source.to_str().unwrap();
+
+            let outside = AttachScope::Roots(Vec::new());
+            let refusal = crate::dispatch::REQUEST_DEADLINE
+                .scope(
+                    deadline,
+                    render_pdf_figure(&config, &renderable(), path, &outside),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refusal, FigureRefusal::OutsideAttachRoot);
+
+            let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+            let refusal = crate::dispatch::REQUEST_DEADLINE
+                .scope(
+                    deadline,
+                    render_pdf_figure(&config, &renderable(), path, &scope),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refusal, FigureRefusal::Unavailable(_)),
+                "{refusal:?}"
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "connected to the extractor with no time left to render"
+            );
+        }
     }
 
     #[cfg(test)]
