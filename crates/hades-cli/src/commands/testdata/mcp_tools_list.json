@@ -245,7 +245,7 @@
           ]
         },
         "hybrid": {
-          "description": "Blend vector similarity with keyword term-coverage (the fraction of distinct query terms present; not BM25 — no term frequency, IDF, or length normalization)",
+          "description": "Blend vector similarity with keyword term-coverage (the fraction of distinct query terms present; not BM25 — no term frequency, IDF, or length normalization). Omitted: hybrid where the database supports it, plain where it does not. Pass false for plain vector ranking. hybrid_applied in the response says which ran",
           "type": [
             "boolean",
             "null"

@@ -1,0 +1,48 @@
+{
+  "step": "s20",
+  "date": "2026-12-18",
+  "revision": "fce86dc",
+  "host": "VM 180, hades built from this branch, MCP endpoint over an SSH tunnel",
+  "database": "mcp_s15_check (the s14 12-file corpus, ingested in the s15 check)",
+  "questions": "docs/evaluation/s14-questions.json, 19 scored",
+  "modes": {
+    "plain": {
+      "sent_hybrid": false,
+      "summary": {
+        "scored": 19,
+        "hit_at_1": 8,
+        "hit_at_5": 18,
+        "mrr": 0.6268
+      },
+      "hybrid_applied": [
+        false
+      ]
+    },
+    "hybrid": {
+      "sent_hybrid": true,
+      "summary": {
+        "scored": 19,
+        "hit_at_1": 12,
+        "hit_at_5": 18,
+        "mrr": 0.7675
+      },
+      "hybrid_applied": [
+        true
+      ]
+    },
+    "default": {
+      "sent_hybrid": "omitted",
+      "summary": {
+        "scored": 19,
+        "hit_at_1": 12,
+        "hit_at_5": 18,
+        "mrr": 0.7675
+      },
+      "hybrid_applied": [
+        true
+      ]
+    }
+  },
+  "default_ranks_equal_hybrid_ranks": true,
+  "pass": "default matches hybrid: 18 of 19 in the top 5, MRR 0.7675"
+}

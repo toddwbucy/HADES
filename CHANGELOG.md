@@ -439,6 +439,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Binary files now carry `content_hash`, taken over their raw bytes, so
   unchanged PDFs and images are skipped on resync (s16, with figures inside
   PDFs under Added). A document ingested before this re-ingests once.
+- `db.query` (and MCP `db_query`) ranks with the hybrid keyword rerank when a
+  request leaves `hybrid` out, on a database that supports it, and plain on a
+  managed database, which ranks by exact cosine only (s20). Before, an omitted
+  `hybrid` meant plain everywhere. The s14 scored run put hybrid at MRR 0.77
+  against plain's 0.63, with the same 18 of 19 in the top 5. `hybrid: false`
+  still asks for plain, and `hybrid: true` on a managed database is still
+  refused. The response gains `hybrid_applied`, `true` only when keyword
+  scoring ran, so an empty result or a query with no usable terms reports
+  `false`. This applies to raw daemon
+  socket clients that omit `hybrid` too. `hades db query` is unchanged: it stays
+  plain unless `--hybrid` is given. `scripts/check_retrieval_eval.py` scores a
+  third mode, `default`, that sends no `hybrid`.
 - An image file with no text is now stored, as a document with one figure
   (s15). Before, it failed as a document with no content. Ingesting an image
   now needs an image-capable embedder and fails by name on a text-only one, so

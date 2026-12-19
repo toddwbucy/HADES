@@ -229,6 +229,10 @@ async fn service_search_returns_verified_identity_and_matching_source_text() {
         assert_eq!(result["figures"], json!([]));
         assert_eq!(result["figure_count"], 0);
         assert_eq!(result["figures_state"], "unsupported_profile");
+        // s20: an omitted `hybrid` is plain here, because a managed database
+        // supports only exact cosine ranking. An explicit `true` is still
+        // refused (missing_routes_and_unsupported_modes_...).
+        assert_eq!(result["hybrid_applied"], false);
         assert_eq!(
             rows(&pool).await,
             before,

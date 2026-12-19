@@ -24,7 +24,9 @@ import unicodedata
 LIMIT = 10
 TOP = 5
 PASS_AT_FIVE = 15
-MODES = {'plain': False, 'hybrid': True}
+# `default` sends no hybrid at all and scores whatever the server picks when a
+# caller does not say (s20). Each mode records the hybrid_applied it got back.
+MODES = {'plain': False, 'hybrid': True, 'default': None}
 
 _spec = importlib.util.spec_from_file_location('mcp_check', Path(__file__).resolve().parent / 'check_mcp_workflow.py')
 mcp_check = importlib.util.module_from_spec(_spec)
@@ -103,27 +105,31 @@ def load_questions(path):
 
 
 def query(client, database, text, hybrid):
-    """One db_query over the default profile; the hits as a list."""
-    found = client.call('db_query', {'db': database, 'text': text, 'collection': 'default',
-                                     'limit': LIMIT, 'hybrid': hybrid})
+    """One db_query over the default profile: the hits as a list, and hybrid_applied."""
+    params = {'db': database, 'text': text, 'collection': 'default', 'limit': LIMIT}
+    if hybrid is not None:
+        params['hybrid'] = hybrid
+    found = client.call('db_query', params)
     hits = found.get('results', [])
-    return hits if isinstance(hits, list) else []
+    return (hits if isinstance(hits, list) else []), found.get('hybrid_applied')
 
 
 def score(client, database, questions):
     """Ask every question in each mode and score the scored ones."""
     report = {}
     for mode, hybrid in MODES.items():
-        rows = []
+        rows, applied = [], set()
         for row in questions:
             started = time.monotonic()
-            hits = query(client, database, row['text'], hybrid)
+            hits, used = query(client, database, row['text'], hybrid)
+            applied.add(used)
             rank = rank_of(hits, row['expected']) if row['expected'] else None
             rows.append({'id': row['id'], 'scored': row['scored'], 'rank': rank,
                          'seconds': round(time.monotonic() - started, 2),
                          'top': [{'doc': hit.get('parent_key'), 'chunk': hit.get('chunk_index'),
                                   'score': hit.get('score')} for hit in hits[:TOP] if isinstance(hit, dict)]})
-        report[mode] = {'summary': summarize([r['rank'] for r in rows if r['scored']]), 'questions': rows}
+        report[mode] = {'summary': summarize([r['rank'] for r in rows if r['scored']]),
+                        'hybrid_applied': sorted(applied, key=str), 'questions': rows}
     return report
 
 
