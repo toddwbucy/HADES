@@ -83,6 +83,12 @@ impl ExtractionService for Extractor {
         } else {
             Vec::new()
         };
+        // Like the real extractor, send crop bytes only when asked for them.
+        if !request.get_ref().include_image_bytes {
+            for image in &mut images {
+                image.image.clear();
+            }
+        }
         let only = &request.get_ref().only_image_sha256;
         if !only.is_empty() && *self.honor_filter.lock().unwrap() {
             let mut sent = false;
@@ -716,6 +722,8 @@ async fn a_search_returns_figures_beside_passages() {
             "ocr_text",
             "chunk_key",
             "source_rel",
+            "openable",
+            "not_openable",
             "score",
         ]
         .into();
@@ -2551,5 +2559,119 @@ async fn a_slow_extract_is_unavailable_within_the_wait() {
             "took {elapsed:?}"
         );
     })
+    .await;
+}
+
+// ── What the figures list and the ingest result say (s28) ──────────────
+
+fn reasons(pairs: &[(&str, usize)]) -> std::collections::BTreeMap<String, usize> {
+    pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+}
+
+#[tokio::test]
+async fn a_figure_without_a_content_hash_is_listed_as_not_openable() {
+    let _serial = SEARCH.lock().await;
+    with_temp_db(
+        "figures_list_openable",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let (h, _) = docx_with_figures(&pool).await;
+            let lake = image_bytes(image::ImageFormat::Png, 10);
+            ingest(&pool, &h, "lake.png", "lake", &lake).await;
+            // A document ingested before s16 carries no hash of its raw bytes.
+            query::query(
+                &pool,
+                "REPLACE 'report' WITH UNSET(DOCUMENT('documents/report'), \
+             '_id', '_key', '_rev', 'content_hash') IN documents",
+                None,
+                None,
+                false,
+                ExecutionTarget::Writer,
+            )
+            .await
+            .unwrap();
+            let response = search(
+                &pool,
+                &h,
+                json!({"text": query_for(&lake), "limit": 5, "figure_limit": 5}),
+            )
+            .await;
+            assert!(response.success, "{response:?}");
+            let data = response.data.unwrap();
+            let list = figures(&data);
+            let by_key = |key: &str| {
+                list.iter()
+                    .find(|f| f["figure_key"] == key)
+                    .unwrap_or_else(|| panic!("{key} listed: {list:?}"))
+            };
+            let file = by_key("lake_fig_0");
+            assert_eq!(file["openable"], true, "{file}");
+            assert_eq!(file["not_openable"], Value::Null, "{file}");
+            let figure = by_key("report_fig_0");
+            assert_eq!(figure["openable"], false, "{figure}");
+            assert_eq!(figure["not_openable"], "no_content_hash", "{figure}");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn skipped_pictures_are_counted_by_reason() {
+    with_temp_db("figures_skip_reasons", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let h = harness(
+            pool.clone(),
+            PDF_TEXT,
+            vec![
+                crop(0, image_bytes(image::ImageFormat::Jpeg, 40), 6, "logo"),
+                crop(1, Vec::new(), 6, ""),
+                crop(2, b"not a picture".to_vec(), 6, ""),
+                crop(3, image_bytes(image::ImageFormat::Jpeg, 70), 6, ""),
+            ],
+            &["text", "image"],
+        )
+        .await;
+        let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+        let result = h
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (1, 3));
+        assert_eq!(
+            result.figures_skipped_reasons,
+            reasons(&[
+                ("logo_or_signature", 1),
+                ("no_crop", 1),
+                ("not_decodable", 1)
+            ])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_only_embedder_is_not_asked_for_crops() {
+    with_temp_db(
+        "figures_text_only_crops",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let h = harness(pool.clone(), PDF_TEXT, three_crops(), &["text"]).await;
+            let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+            let result = h
+                .pipeline
+                .process_document(&path, "paper", &AtPlaceholder)
+                .await;
+            assert!(result.success, "{result:?}");
+            assert_eq!(*h.asked_for_bytes.lock().unwrap(), [false]);
+            assert_eq!((result.figures, result.figures_skipped), (0, 3));
+            assert_eq!(
+                result.figures_skipped_reasons,
+                reasons(&[("no_image_modality", 3)])
+            );
+        },
+    )
     .await;
 }

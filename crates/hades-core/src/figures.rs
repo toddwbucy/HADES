@@ -58,10 +58,26 @@ pub struct PreparedImage {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`prepare_image`] ran on this thread, so a test can see
+    /// How many times [`prepare_image_off_executor`] was called on this thread, so a test can see
     /// when pictures are prepared relative to the requests that send them
     /// (PR 278 review). A `#[tokio::test]` runs on one thread, mock included.
     pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`prepare_image`] on the blocking pool, where a decode and re-encode
+/// cannot hold a runtime thread (s28). A worker that fails is reported as an
+/// undecodable picture: it is skipped, never a failed document.
+pub async fn prepare_image_off_executor(bytes: Vec<u8>) -> Result<PreparedImage, FigureError> {
+    // Counted here, on the caller's thread, since the work runs on another.
+    #[cfg(test)]
+    PREPARED.with(|n| n.set(n.get() + 1));
+    tokio::task::spawn_blocking(move || prepare_image(&bytes))
+        .await
+        .unwrap_or_else(|e| {
+            Err(FigureError::Undecodable(format!(
+                "the picture worker failed: {e}"
+            )))
+        })
 }
 
 /// Decode `bytes` upright, scale to a long side of at most
@@ -71,8 +87,6 @@ thread_local! {
 /// portrait photo is embedded the way it is shown rather than on its side,
 /// under the same allocation limits.
 pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
-    #[cfg(test)]
-    PREPARED.with(|n| n.set(n.get() + 1));
     let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
     let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
     let (width, height) = (decoded.width(), decoded.height());
@@ -172,7 +186,19 @@ pub const MAX_DOCUMENT_FIGURES: usize = 100;
 /// picture with no crop bytes cannot be embedded: the extractor leaves `image`
 /// empty when a crop failed to decode or the response's byte budget ran out.
 pub fn keep_picture(img: &ImageRef) -> bool {
-    !img.image.is_empty() && !matches!(img.class_name.as_str(), "logo" | "signature")
+    skip_reason(img).is_none()
+}
+
+/// Why [`keep_picture`] leaves a picture out, as `figures_skipped_reasons`
+/// names it: `logo_or_signature` or `no_crop`. `None` for one it keeps (s28).
+pub fn skip_reason(img: &ImageRef) -> Option<&'static str> {
+    if matches!(img.class_name.as_str(), "logo" | "signature") {
+        Some("logo_or_signature")
+    } else if img.image.is_empty() {
+        Some("no_crop")
+    } else {
+        None
+    }
 }
 
 /// The `chunk_index` of the chunk holding byte `offset` of the document text,
@@ -565,6 +591,12 @@ pub async fn fetch_embedded_figure(
     let busy = || FigureRefusal::Unavailable("the extraction service is busy".into());
     // RenderRegion checks the file's hash next to the bytes it reads. Extract
     // has no such check, so the file is hashed here before it is converted.
+    // The extractor opens the path again, so a file swapped in between would
+    // be converted in its place. That cannot show anything new: the only
+    // bytes returned are a crop whose SHA-256 is the stored `image_sha256`,
+    // checked below, so a swap yields the stored picture or `changed`. The
+    // attach roots are operator folders no agent writes to, as for the other
+    // figure kinds (s28 security review).
     let to_hash = resolved.clone();
     let hashed = tokio::time::timeout_at(
         deadline,

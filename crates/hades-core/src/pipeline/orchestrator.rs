@@ -1,5 +1,6 @@
 //! Pipeline orchestrator — the core extract → chunk → embed → store flow.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -105,6 +106,11 @@ pub struct DocumentResult {
     /// Pictures inside the document that were not stored: a logo or signature,
     /// no crop bytes, one that would not decode, or one past the cap.
     pub figures_skipped: usize,
+    /// `figures_skipped` by reason, the counts summing to it (s28):
+    /// `logo_or_signature`, `no_crop`, `over_figure_cap`, `not_decodable`,
+    /// `embedder_refused`, `embedder_failed` (the picture the embedder failed
+    /// on and every one after it) and `no_image_modality`.
+    pub figures_skipped_reasons: BTreeMap<String, usize>,
     /// Wall-clock time for this document.
     pub duration_ms: u64,
     /// Error message if processing failed.
@@ -205,6 +211,7 @@ impl Pipeline {
                     chunk_count: stored.chunk_count,
                     figures: stored.figures,
                     figures_skipped: stored.figures_skipped,
+                    figures_skipped_reasons: stored.figures_skipped_reasons.clone(),
                     duration_ms: duration,
                     error: None,
                 }
@@ -218,6 +225,7 @@ impl Pipeline {
                     chunk_count: 0,
                     figures: 0,
                     figures_skipped: 0,
+                    figures_skipped_reasons: BTreeMap::new(),
                     duration_ms: duration,
                     error: Some(e.to_string()),
                 }
@@ -257,6 +265,7 @@ impl Pipeline {
                         chunk_count: 0,
                         figures: 0,
                         figures_skipped: 0,
+                        figures_skipped_reasons: BTreeMap::new(),
                         duration_ms: 0,
                         error: Some(error.to_string()),
                     })
@@ -322,6 +331,7 @@ impl Pipeline {
                         chunk_count: stored.chunk_count,
                         figures: stored.figures,
                         figures_skipped: stored.figures_skipped,
+                        figures_skipped_reasons: stored.figures_skipped_reasons.clone(),
                         duration_ms: duration,
                         error: None,
                     },
@@ -333,6 +343,7 @@ impl Pipeline {
                             chunk_count: 0,
                             figures: 0,
                             figures_skipped: 0,
+                            figures_skipped_reasons: BTreeMap::new(),
                             duration_ms: duration,
                             error: Some(e.to_string()),
                         }
@@ -343,7 +354,7 @@ impl Pipeline {
             }
             match self
                 .extractor
-                .extract_file(path, self.document_options())
+                .extract_file(path, self.document_options().await)
                 .await
             {
                 Ok(result) => {
@@ -365,6 +376,7 @@ impl Pipeline {
                         chunk_count: 0,
                         figures: 0,
                         figures_skipped: 0,
+                        figures_skipped_reasons: BTreeMap::new(),
                         duration_ms: extraction_ms,
                         error: Some(format!("extraction: {e}")),
                     });
@@ -400,6 +412,7 @@ impl Pipeline {
                         chunk_count: stored.chunk_count,
                         figures: stored.figures,
                         figures_skipped: stored.figures_skipped,
+                        figures_skipped_reasons: stored.figures_skipped_reasons.clone(),
                         duration_ms: duration,
                         error: None,
                     });
@@ -413,6 +426,7 @@ impl Pipeline {
                         chunk_count: 0,
                         figures: 0,
                         figures_skipped: 0,
+                        figures_skipped_reasons: BTreeMap::new(),
                         duration_ms: duration,
                         error: Some(e.to_string()),
                     });
@@ -439,7 +453,7 @@ impl Pipeline {
         // 1. Extract
         let extract_result = self
             .extractor
-            .extract_file(file_path, self.document_options())
+            .extract_file(file_path, self.document_options().await)
             .await?;
 
         // 2-4. Chunk, embed, store
@@ -451,8 +465,7 @@ impl Pipeline {
     /// extension says image and the profile names somewhere to put figures.
     /// A profile without figure collections keeps the plain document path.
     fn stores_figures_for(&self, path: &Path) -> bool {
-        let profile = self.config.profile;
-        is_image_file(path) && profile.figures.is_some() && profile.figure_embeddings.is_some()
+        is_image_file(path) && stores_figures(self.config.profile)
     }
 
     /// An image file: one document, passages only if OCR found text, and
@@ -477,9 +490,10 @@ impl Pipeline {
                     file: file.clone(),
                     source,
                 })?;
-        let prepared = figures::prepare_image(&bytes)
+        // Off the runtime thread, as for a picture inside a document (s28).
+        let prepared = figures::prepare_image_off_executor(bytes)
+            .await
             .map_err(|source| PipelineError::Figure { file, source })?;
-        drop(bytes);
 
         // Pictures are asked for whatever the configured options say: the
         // class and OCR fields of the figure come from them.
@@ -560,12 +574,25 @@ impl Pipeline {
             chunk_count: text.map_or(0, |t| t.chunks.len()),
             figures: 1,
             figures_skipped: 0,
+            figures_skipped_reasons: BTreeMap::new(),
         })
     }
 
-    /// Extraction options for a document, see [`options_for`].
-    fn document_options(&self) -> ExtractOptions {
-        options_for(self.config.extract_options.clone(), self.config.profile)
+    /// Extraction options for a document, see [`options_for`]. Crops are
+    /// withheld only when the backend answers that it has no image modality.
+    /// One it cannot reach is asked for them as before, and `embed_figures`
+    /// records that failure against the document (s28).
+    async fn document_options(&self) -> ExtractOptions {
+        let crops = stores_figures(self.config.profile)
+            && !matches!(
+                self.embedder.require_image_modality().await,
+                Err(EmbeddingError::ImagesUnsupported { .. })
+            );
+        options_for(
+            self.config.extract_options.clone(),
+            self.config.profile,
+            crops,
+        )
     }
 
     /// Chunk extracted text, embed chunks and the pictures inside it, store in
@@ -607,6 +634,11 @@ impl Pipeline {
             chunk_count: chunks.len(),
             figures: pictures.rows.len(),
             figures_skipped: pictures.skipped,
+            figures_skipped_reasons: pictures
+                .reasons
+                .iter()
+                .map(|(reason, n)| (reason.to_string(), *n))
+                .collect(),
         };
 
         // 4. Store
@@ -852,7 +884,7 @@ async fn embed_figures(
 ) -> Result<DocumentFigures, PipelineError> {
     let images = &extract_result.images;
     let mut out = DocumentFigures::default();
-    if profile.figures.is_none() || profile.figure_embeddings.is_none() || images.is_empty() {
+    if !stores_figures(profile) || images.is_empty() {
         return Ok(out);
     }
 
@@ -860,7 +892,22 @@ async fn embed_figures(
     // re-encoding every crop for a text-only backend was work thrown away,
     // and a PNG can be larger than the JPEG it came from (PR 278 review).
     if !images.iter().any(figures::keep_picture) {
-        out.skipped = images.len();
+        // No crop bytes at all may be the backend's doing: a text-only one is
+        // sent no crops (`options_for`), and its pictures are then counted
+        // under that reason rather than as crops that failed (s28).
+        if images.iter().all(|p| p.image.is_empty())
+            && let Err(e @ EmbeddingError::ImagesUnsupported { .. }) =
+                embedder.require_image_modality().await
+        {
+            for _ in images {
+                out.skip("no_image_modality");
+            }
+            out.failure = Some(e);
+            return Ok(out);
+        }
+        for picture in images {
+            out.skip(figures::skip_reason(picture).unwrap_or("no_crop"));
+        }
         return Ok(out);
     }
     if let Err(e) = embedder.require_image_modality().await {
@@ -876,7 +923,13 @@ async fn embed_figures(
                 "embedder unreachable for pictures; storing text only"
             ),
         }
-        out.skipped = images.len();
+        let reason = match &e {
+            EmbeddingError::ImagesUnsupported { .. } => "no_image_modality",
+            _ => "embedder_failed",
+        };
+        for _ in images {
+            out.skip(reason);
+        }
         out.failure = Some(e);
         return Ok(out);
     }
@@ -899,20 +952,28 @@ async fn embed_figures(
     let mut model: Option<String> = None;
     let mut kept = 0;
     for picture in images {
-        if out.failure.is_some()
-            || !figures::keep_picture(picture)
-            || kept >= figures::MAX_DOCUMENT_FIGURES
-        {
+        let reason = if out.failure.is_some() {
+            Some("embedder_failed")
+        } else if let Some(reason) = figures::skip_reason(picture) {
+            Some(reason)
+        } else if kept >= figures::MAX_DOCUMENT_FIGURES {
+            Some("over_figure_cap")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             prepared.push(None);
-            out.skipped += 1;
+            out.skip(reason);
             continue;
         }
-        let mut image = match figures::prepare_image(&picture.image) {
+        // Decoding and re-encoding a crop is CPU work, so it runs on the
+        // blocking pool rather than the runtime thread (s28).
+        let mut image = match figures::prepare_image_off_executor(picture.image.clone()).await {
             Ok(image) => image,
             Err(e) => {
                 tracing::warn!(doc_key, index = picture.index, error = %e, "skipping picture");
                 prepared.push(None);
-                out.skipped += 1;
+                out.skip("not_decodable");
                 continue;
             }
         };
@@ -940,7 +1001,7 @@ async fn embed_figures(
             Err(e) if e.is_input_refusal() => {
                 tracing::warn!(doc_key, index = picture.index, error = %e, "embedder refused picture; skipping it");
                 prepared.push(None);
-                out.skipped += 1;
+                out.skip("embedder_refused");
             }
             Err(e) => {
                 tracing::warn!(
@@ -950,7 +1011,7 @@ async fn embed_figures(
                     "embedder failed on a picture; storing text, skipping the remaining pictures"
                 );
                 prepared.push(None);
-                out.skipped += 1;
+                out.skip("embedder_failed");
                 out.failure = Some(e);
             }
         }
@@ -975,6 +1036,7 @@ struct Stored {
     chunk_count: usize,
     figures: usize,
     figures_skipped: usize,
+    figures_skipped_reasons: BTreeMap<String, usize>,
 }
 
 /// The figure rows of one document and what became of its pictures.
@@ -982,12 +1044,22 @@ struct Stored {
 struct DocumentFigures {
     rows: Vec<(Value, Value)>,
     skipped: usize,
+    /// `skipped` by reason, see [`DocumentResult::figures_skipped_reasons`].
+    reasons: BTreeMap<&'static str, usize>,
     /// Model and dimension of the image embedding, when one ran.
     embedded_with: Option<(String, u32)>,
     /// Why the embedder stopped taking pictures, when it did. Kept rather
     /// than returned, because the text is stored regardless. It becomes the
     /// document's error only when there is no text to store.
     failure: Option<EmbeddingError>,
+}
+
+impl DocumentFigures {
+    /// Count one picture as not stored, and why.
+    fn skip(&mut self, reason: &'static str) {
+        self.skipped += 1;
+        *self.reasons.entry(reason).or_default() += 1;
+    }
 }
 
 /// Embedded text of one document, ready to store.
@@ -1094,21 +1166,27 @@ fn embedding_doc(
     doc
 }
 
+/// Whether `profile` has somewhere to put figures: both collections named.
+fn stores_figures(profile: &CollectionProfile) -> bool {
+    profile.figures.is_some() && profile.figure_embeddings.is_some()
+}
+
 /// Extraction options for a document: the caller's, plus the crop of each
-/// picture when the profile has somewhere to put figures. Crops are up to
-/// about 1 MiB each, so a profile without figure collections never asks for
-/// them.
+/// picture when the profile has somewhere to put figures and `crops` says the
+/// embedder can take them. A crop is a JPEG up to 1024 px on its long side, so
+/// a profile without figure collections, or a text-only backend, never asks
+/// for one. Pictures are still listed then, so each is counted as skipped.
 ///
 /// A profile that stores figures also switches pictures on. The CLI passes
 /// `ExtractOptions::default()`, which has `extract_images` off, and the
 /// extractor reports no pictures then; crops without pictures are meaningless,
 /// so the figure path must not depend on the caller remembering (s16 live
 /// check: 7 PDFs ingested with 0 figures).
-fn options_for(base: ExtractOptions, profile: &CollectionProfile) -> ExtractOptions {
-    let stores_figures = profile.figures.is_some() && profile.figure_embeddings.is_some();
+fn options_for(base: ExtractOptions, profile: &CollectionProfile, crops: bool) -> ExtractOptions {
+    let stores = stores_figures(profile);
     ExtractOptions {
-        extract_images: base.extract_images || stores_figures,
-        include_image_bytes: base.include_image_bytes || stores_figures,
+        extract_images: base.extract_images || stores,
+        include_image_bytes: base.include_image_bytes || (stores && crops),
         ..base
     }
 }
@@ -1162,7 +1240,8 @@ mod tests {
     #[test]
     fn a_figure_profile_turns_pictures_on_over_default_options() {
         let profile = CollectionProfile::get("default").unwrap();
-        let options = options_for(ExtractOptions::default(), profile);
+        assert!(stores_figures(profile));
+        let options = options_for(ExtractOptions::default(), profile, true);
         assert!(options.extract_images);
         assert!(options.include_image_bytes);
     }
@@ -1171,8 +1250,19 @@ mod tests {
     #[test]
     fn a_profile_without_figures_leaves_default_options_alone() {
         let profile = CollectionProfile::get("codebase").unwrap();
-        let options = options_for(ExtractOptions::default(), profile);
+        assert!(!stores_figures(profile));
+        let options = options_for(ExtractOptions::default(), profile, true);
         assert!(!options.extract_images);
+        assert!(!options.include_image_bytes);
+    }
+
+    /// A backend that cannot embed pictures still gets them listed, so each
+    /// is counted as skipped, but is not sent crops it would throw away (s28).
+    #[test]
+    fn a_text_only_backend_gets_pictures_without_crops() {
+        let profile = CollectionProfile::get("default").unwrap();
+        let options = options_for(ExtractOptions::default(), profile, false);
+        assert!(options.extract_images);
         assert!(!options.include_image_bytes);
     }
 

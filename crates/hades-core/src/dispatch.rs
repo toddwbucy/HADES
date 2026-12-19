@@ -6507,6 +6507,8 @@ mod handlers {
                      ocr_text: IS_STRING(fig.ocr_text) ? SUBSTRING(fig.ocr_text, 0, 500) : null, \
                      chunk_key: fig.chunk_key, \
                      source_rel: meta.source_rel, \
+                     openable: fig.kind == 'file' OR (IS_STRING(meta.content_hash) AND meta.content_hash != ''), \
+                     not_openable: (fig.kind == 'file' OR (IS_STRING(meta.content_hash) AND meta.content_hash != '')) ? null : 'no_content_hash', \
                      score: item.score \
                  }";
         let (mut figures, _) = query::query_fold(

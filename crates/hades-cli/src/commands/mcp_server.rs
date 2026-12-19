@@ -861,7 +861,9 @@ struct DbQueryArgs {
     #[schemars(
         description = "Figures (pictures) to list beside the passages in `figures`, ranked \
                        by image vector against the same query (default 3, max 10, 0 turns \
-                       the list off). Each names a `figure_key`; the list carries no image."
+                       the list off). Each names a `figure_key` and whether `db_figure` \
+                       opens it (`openable`, with the reason in `not_openable` when it does \
+                       not); the list carries no image."
     )]
     figure_limit: Option<u32>,
 }
