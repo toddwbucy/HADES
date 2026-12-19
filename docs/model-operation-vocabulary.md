@@ -17,6 +17,47 @@ AI model agents (24-32B Mistral, Qwen, etc.) interact with the HADES knowledge g
 
 The daemon enforces this boundary via `AccessTier` classification on every `DaemonCommand` variant. Commands not in the `Agent` tier are rejected for model sessions.
 
+### The Catalog Voice
+
+HADES is a library, and its MCP endpoint is the library's card catalog. Any agent that connects is a patron, in the same position as a person standing at the catalog. The catalog lets a patron find and retrieve anything the library holds. How the patron researches is the agent's side of RAG, not HADES's (s27).
+
+Every text an agent reads from HADES follows from that: tool descriptions, parameter descriptions, and the server instructions.
+
+- It states what is held, how to retrieve it, what it costs, and what is refused.
+- It never directs the agent. There is no "call this first", "start here", "ask only for what you need" or "rather than retrying". A cost is stated as a fact, such as "each call returns one image", and the agent weighs it.
+- It carries no history of the code. Why a tool exists belongs in code comments and the CHANGELOG.
+
+`every_agent_facing_text_reads_as_a_catalog_not_directions` in `crates/hades-cli/src/commands/mcp_protocol_tests.rs` fails when any of those texts uses directive phrasing. When a new directive slips past it, add the phrase to `DIRECTIVE_PHRASES`.
+
+### Catalog Coverage
+
+Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
+
+`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so no tool lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
+
+| Stored kind | MCP route | Status |
+| --- | --- | --- |
+| `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_lookup`, `db_count`, `orient` | ROUTE |
+| `chunks`, `codebase_chunks` | `db_query` hits, `db_get`, `db_lookup` by parent | ROUTE |
+| `embeddings`, `codebase_embeddings` | `db_get` or `db_lookup` with `fields: ["embedding"]` | ROUTE |
+| `figures` | `db_query` figures list, `db_figure`, `db_get` | ROUTE |
+| `figure_embeddings` | `db_get` or `db_lookup` by key only | PARTIAL |
+| `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
+| `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
+| Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
+| Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
+| `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
+| `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
+| `hades_reading_sources` | `reading_context` lists metadata, content only through `db_get` | PARTIAL |
+| `hades_reading_conversations` | `db_get` by key only | PARTIAL |
+| `persephone_tasks` | `task_list`, `task_show` | ROUTE |
+| `persephone_logs`, `persephone_handoffs`, `persephone_edges` | `db_get` by key only (TaskLog and TaskHandoffShow are agent-tier commands with no MCP tool) | PARTIAL |
+| `smell_specs` | `smell_report` returns the name only | PARTIAL |
+| `compliance_edges` | `smell_report`, at most 100 rows, without `methods`, `summary`, `created_at` | PARTIAL |
+| `hades_workspace`, `hades_setup` | `db_get` by key only | PARTIAL |
+| Batch and ingest checkpoint files | none: files on the host, not database rows | NO ROUTE |
+| graph-embed checkpoints and model files | none: files on the host (GraphEmbedEmbed and GraphEmbedNeighbors have no MCP tool) | NO ROUTE |
+
 ### Naming Alignment
 
 All operation names use vocabulary well-represented in the training distribution of 24-32B parameter models:
