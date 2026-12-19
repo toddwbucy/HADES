@@ -187,11 +187,13 @@ async fn unified_and_remote_degraded_enrichment_is_explicit() {
                         let status = mcp.call_tool("ingest_status", json!({"db":pool.database(),"job_id":job})).await;
                         assert_eq!(status["success"], true, "{status}");
                         let row = status["data"].clone();
-                        if matches!(row["status"].as_str(), Some("completed" | "failed")) { break row; }
+                        // A refused run stored its files and exited non-zero, which s19
+                        // reports as "partial". Waiting for only the old two never ended.
+                        if matches!(row["status"].as_str(), Some("completed" | "failed" | "partial")) { break row; }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
                 }).await.unwrap();
-                assert_eq!(row["status"], if accept {"completed"} else {"failed"}, "{row}");
+                assert_eq!(row["status"], if accept {"completed"} else {"partial"}, "{row}");
                 assert_eq!(row["allow_degraded_enrichment"], accept);
                 assert_degraded_result(&row["result"], accept);
                 if !accept { assert!(row["detail"].as_str().unwrap().contains("allow_degraded_enrichment"), "{row}"); }

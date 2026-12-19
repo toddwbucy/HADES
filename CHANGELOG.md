@@ -622,6 +622,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- The `cli-lifecycle` database contract passes again. Since s19 a refused
+  degraded-enrichment ingest ends as `partial`, but
+  `unified_and_remote_degraded_enrichment_is_explicit` still waited for
+  `completed` or `failed` and ran into its 60 s timeout. It now accepts
+  `partial` and expects it for the refused run.
 - A background ingest with any failed file no longer ends on "state file error:
   Read-only file system". Each job checkpoints to its own file under
   `$STATE_DIRECTORY` (the daemon unit now sets `StateDirectory=hades/jobs`), else
