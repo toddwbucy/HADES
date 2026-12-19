@@ -20,6 +20,14 @@ pub struct Converted {
     pub num_pages: usize,
 }
 
+/// One rendered PDF page.
+#[derive(Debug, Clone)]
+pub struct PageImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(thiserror::Error, Debug)]
 #[error("{0}")]
 pub struct ConvertError(pub String);
@@ -28,6 +36,13 @@ pub struct ConvertError(pub String);
 /// service runs it on a blocking thread.
 pub trait Converter: Send + Sync + 'static {
     fn convert(&self, req: &ConvertRequest) -> Result<Converted, ConvertError>;
+    /// Render one page (1-based) of a PDF at `scale` pixels per point.
+    fn render_page(
+        &self,
+        pdf: &[u8],
+        page_no: usize,
+        scale: f32,
+    ) -> Result<PageImage, ConvertError>;
     /// Release the loaded models. The next `convert` loads them again.
     fn unload(&self);
     fn version(&self) -> &'static str;

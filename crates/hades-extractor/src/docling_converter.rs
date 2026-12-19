@@ -18,7 +18,7 @@ use docling::{
 };
 
 use crate::config::Config;
-use crate::converter::{ConvertError, ConvertRequest, Converted, Converter};
+use crate::converter::{ConvertError, ConvertRequest, Converted, Converter, PageImage};
 use crate::mapping::page_count;
 
 /// The docling.rs release this binary links, reported as
@@ -218,6 +218,29 @@ impl Converter for DoclingConverter {
             markdown,
             document,
             num_pages,
+        })
+    }
+
+    fn render_page(
+        &self,
+        pdf: &[u8],
+        page_no: usize,
+        scale: f32,
+    ) -> Result<PageImage, ConvertError> {
+        let _trim = docling::memory::TrimOnDrop;
+        // pdfium is not thread-safe, and a conversion on this worker drives
+        // it through the same lock, so a render takes that lock too. It does
+        // not load the models, which a render never reads.
+        let _guard = self.lock();
+        let mut pages = docling::render_pdf_pages(pdf, None, Some((page_no, page_no)), scale)
+            .map_err(|e| ConvertError(e.to_string()))?;
+        let page = pages
+            .pop()
+            .ok_or_else(|| ConvertError("the renderer returned no page".into()))?;
+        Ok(PageImage {
+            png: page.png,
+            width: page.width,
+            height: page.height,
         })
     }
 

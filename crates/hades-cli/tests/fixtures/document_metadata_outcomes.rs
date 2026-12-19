@@ -8,6 +8,7 @@ mod document_metadata_outcomes {
         async fn extract(&self, _:tonic::Request<ExtractRequest>) -> Result<tonic::Response<ExtractResponse>,tonic::Status> {
             Ok(tonic::Response::new(ExtractResponse {full_text:"Private document content for metadata outcome verification.".into(),..Default::default()}))
         }
+        async fn render_region(&self, _: tonic::Request<hades_proto::extraction::RenderRegionRequest>) -> std::result::Result<tonic::Response<hades_proto::extraction::RenderRegionResponse>, tonic::Status> { Err(tonic::Status::unimplemented("render_region")) }
         async fn capabilities(&self,_:tonic::Request<CapabilitiesRequest>) -> Result<tonic::Response<ExtractorInfo>,tonic::Status> {
             Ok(tonic::Response::new(ExtractorInfo::default()))
         }

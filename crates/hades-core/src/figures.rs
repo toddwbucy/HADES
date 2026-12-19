@@ -56,6 +56,14 @@ pub struct PreparedImage {
     pub sha256: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`prepare_image`] ran on this thread, so a test can see
+    /// when pictures are prepared relative to the requests that send them
+    /// (PR 278 review). A `#[tokio::test]` runs on one thread, mock included.
+    pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Decode `bytes` upright, scale to a long side of at most
 /// [`EMBED_MAX_SIDE`], and re-encode as PNG.
 ///
@@ -63,6 +71,8 @@ pub struct PreparedImage {
 /// portrait photo is embedded the way it is shown rather than on its side,
 /// under the same allocation limits.
 pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
+    #[cfg(test)]
+    PREPARED.with(|n| n.set(n.get() + 1));
     let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
     let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
     let (width, height) = (decoded.width(), decoded.height());
@@ -149,6 +159,121 @@ pub fn file_figure_rows(
     });
     embedding[profile.foreign_key] = json!(doc_key);
     (figure, embedding)
+}
+
+/// Most figures one document stores. A scanned book can report thousands of
+/// pictures, and each costs an image embedding, so the rest are skipped and
+/// counted rather than failing the document (s16).
+pub const MAX_DOCUMENT_FIGURES: usize = 100;
+
+/// Whether a picture inside a document is worth storing as a figure.
+///
+/// Logos and signatures are decoration, not content a reader searches for. A
+/// picture with no crop bytes cannot be embedded: the extractor leaves `image`
+/// empty when a crop failed to decode or the response's byte budget ran out.
+pub fn keep_picture(img: &ImageRef) -> bool {
+    !img.image.is_empty() && !matches!(img.class_name.as_str(), "logo" | "signature")
+}
+
+/// The `chunk_index` of the chunk holding byte `offset` of the document text,
+/// or `None` when the offset is unknown (negative) or past the text.
+///
+/// Chunks may overlap or leave gaps where the chunker dropped whitespace, so
+/// the first chunk that contains the offset wins, and an offset in a gap goes
+/// to the chunk before it. The end of the text belongs to the last chunk,
+/// because a placeholder that closes the document still sits in a passage.
+/// The returned value is the stored `chunk_index`, which is what
+/// `keys::chunk_key` names, not the position in `chunks`.
+pub fn chunk_for_offset(chunks: &[crate::chunking::TextChunk], offset: i64) -> Option<usize> {
+    let offset = usize::try_from(offset).ok()?;
+    if offset > chunks.iter().map(|c| c.end_char).max()? {
+        return None;
+    }
+    chunks
+        .iter()
+        .find(|c| c.start_char <= offset && offset < c.end_char)
+        .or_else(|| {
+            chunks
+                .iter()
+                .filter(|c| c.start_char <= offset)
+                .max_by_key(|c| c.start_char)
+        })
+        .or_else(|| chunks.iter().min_by_key(|c| c.start_char))
+        .map(|c| c.chunk_index)
+}
+
+/// The `figures` and `figure_embeddings` rows for the pictures inside a
+/// document, in picture order.
+///
+/// `prepared` lines up with `images`, with `None` for a picture that was
+/// skipped. `vectors` has one entry per `Some`, in order. A figure's index
+/// counts stored figures, so a skipped picture leaves no gap in the keys.
+/// Callers add the profile's foreign key to both rows, as `store` does for
+/// chunks, so the overwrite delete finds them.
+///
+/// `image_sha256` is of the crop the extractor sent. `width`, `height` and
+/// `mime_type` describe it after `prepare_image`. `page_no` and `bbox` are what
+/// `db_figure` renders the picture from, so they are left out when the
+/// extractor reported none. `chunk_key` is left out when the picture's offset
+/// is unknown.
+pub fn document_figure_rows(
+    doc_key: &str,
+    images: &[ImageRef],
+    chunks: &[crate::chunking::TextChunk],
+    prepared: &[Option<PreparedImage>],
+    vectors: &[Vec<f32>],
+    model: &str,
+) -> Vec<(Value, Value)> {
+    let mut vectors = vectors.iter();
+    let mut rows = Vec::new();
+    for (picture, image) in images.iter().zip(prepared) {
+        let Some(image) = image else { continue };
+        let Some(vector) = vectors.next() else { break };
+        let index = rows.len();
+        let figure_key = keys::figure_key(doc_key, index);
+        let mut figure = json!({
+            "_key": figure_key,
+            "kind": "figure",
+            "index": index,
+            "image_sha256": image.sha256,
+            "width": image.width,
+            "height": image.height,
+            "mime_type": image.mime_type,
+        });
+        if picture.page_no > 0 {
+            figure["page_no"] = json!(picture.page_no);
+        }
+        if let Some(b) = &picture.bbox {
+            figure["bbox"] = json!({
+                "l": b.l, "t": b.t, "r": b.r, "b": b.b,
+                "coord_origin": b.coord_origin,
+            });
+        }
+        for (field, text) in [
+            ("caption", &picture.caption),
+            ("ocr_text", &picture.ocr_text),
+        ] {
+            if !text.is_empty() {
+                figure[field] = json!(text);
+            }
+        }
+        if !picture.class_name.is_empty() {
+            figure["class_name"] = json!(picture.class_name);
+            figure["class_confidence"] = json!(picture.class_confidence);
+        }
+        if let Some(chunk_index) = chunk_for_offset(chunks, picture.text_offset) {
+            figure["chunk_key"] = json!(keys::chunk_key(doc_key, chunk_index));
+        }
+        let embedding = json!({
+            "_key": keys::figure_embedding_key(&figure_key),
+            "figure_key": figure_key,
+            "embedding": vector,
+            "model": model,
+            "dimension": vector.len(),
+        });
+        rows.push((figure, embedding));
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -269,15 +394,7 @@ pub async fn fetch_file_figure(
     scope: &AttachScope,
     max_base64_bytes: usize,
 ) -> Result<FetchedFigure, FigureRefusal> {
-    // A decode may allocate up to the `image` crate's default 512 MiB limit,
-    // and the MCP endpoint admits 64 calls at once, so unbounded fetches of
-    // one large picture could hold tens of GiB. Two at a time keeps the worst
-    // case near 1 GiB. Later callers wait, inside the request timeout.
-    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let permit = FETCHES
-        .acquire()
-        .await
-        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))?;
+    let permit = fetch_slot().await?;
     let source_path = source_path.to_path_buf();
     let expected = expected_sha256.to_string();
     let scope = scope.clone();
@@ -296,21 +413,320 @@ pub async fn fetch_file_figure(
     })
 }
 
+/// Wait for one of the two process-wide figure slots.
+///
+/// A decode may allocate up to the `image` crate's default 512 MiB limit,
+/// and the MCP endpoint admits 64 calls at once, so unbounded fetches of
+/// one large picture could hold tens of GiB. Two at a time keeps the worst
+/// case near 1 GiB. Later callers wait, inside the request timeout. Both the
+/// `file` and the PDF path take a slot, so the bound holds across them.
+async fn fetch_slot() -> Result<tokio::sync::SemaphorePermit<'static>, FigureRefusal> {
+    FETCHES
+        .acquire()
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))
+}
+
+static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Occupy every fetch slot until the returned permits drop, so a test can
+/// make the next fetch wait for one.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn hold_fetch_slots_for_test() -> tokio::sync::SemaphorePermit<'static> {
+    FETCHES
+        .acquire_many(2)
+        .await
+        .expect("slots are never closed")
+}
+
+/// How long to wait for a connection to the extractor before calling the
+/// figure unavailable. The client's own connect timeout is 10 s, which would
+/// eat most of a 15 s request budget.
+const EXTRACTOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Render a figure inside a PDF through the extractor and return it as a JPEG
+/// at most [`RETURN_MAX_SIDE`] on its long side, whose base64 fits
+/// `max_base64_bytes`.
+///
+/// The scope check runs before anything is sent, so a path outside the roots
+/// never reaches the extractor. `content_hash` goes to the extractor as
+/// `expected_sha256`: it hashes the bytes it reads and refuses a file that no
+/// longer matches, which is what keeps this from drawing a region of a changed
+/// PDF. `client` is built by the caller from `extraction.service.socket`.
+///
+/// Every extractor failure other than a missing file or a changed one is
+/// `unavailable`: the agent can do nothing about a busy or absent service, and
+/// the refusal text never carries the path.
+pub async fn fetch_document_figure(
+    client: &crate::persephone::extraction::ExtractionClient,
+    source_path: &Path,
+    scope: &AttachScope,
+    content_hash: &str,
+    page_no: u32,
+    bbox: crate::persephone::extraction::BoundingBox,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    use crate::persephone::extraction::{ExtractionError, RegionRequest};
+
+    let (resolved, exists) = resolve_in_scope_off_executor(source_path, scope).await?;
+    if !exists {
+        return Err(FigureRefusal::Missing);
+    }
+    let wait = render_wait()?;
+    // One deadline for the render and the wait for a decode slot after it.
+    // `wait` already leaves a margin below the request deadline; a slot wait
+    // outside it let the outer timeout answer INTERNAL when both slots were
+    // busy (PR 278 review).
+    let deadline = tokio::time::Instant::now() + wait;
+    // No fetch slot is held while waiting on the extractor. The slots bound
+    // the daemon's decode memory, and the extractor bounds its own load, but
+    // it admits a render and then queues it for a worker, so a busy one holds
+    // the call for minutes. Two such calls would have starved every fetch,
+    // `file` figures included. The wait has its own deadline instead. Giving
+    // up drops the call, and the extractor then frees the queued render's
+    // admission, so a render nobody waits for holds no slot there either.
+    let rendered = tokio::time::timeout_at(
+        deadline,
+        client.render_region(RegionRequest {
+            file_path: resolved,
+            page_no,
+            bbox,
+            max_side: RETURN_MAX_SIDE,
+            expected_sha256: content_hash.to_string(),
+        }),
+    )
+    .await
+    .map_err(|_| FigureRefusal::Unavailable("the extraction service is busy".into()))?
+    .map_err(|e| match e {
+        ExtractionError::RegionChanged => FigureRefusal::Changed,
+        ExtractionError::RegionMissing => FigureRefusal::Missing,
+        ExtractionError::RegionInvalid(why) => {
+            FigureRefusal::Unavailable(format!("the region cannot be rendered: {why}"))
+        }
+        // The detail of a transport or status error can name the socket
+        // or the path, so only the fact goes to the agent.
+        other => {
+            tracing::warn!(error = %other, "render_region failed");
+            FigureRefusal::Unavailable("the extraction service could not render it".into())
+        }
+    })?;
+    // Decode and re-encode on the blocking pool, holding the slot until done.
+    let permit = tokio::time::timeout_at(deadline, fetch_slot())
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (image, _) = decode_upright(&rendered.png)
+            .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the render: {e}")))?;
+        encode_return_jpeg(image, max_base64_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })
+}
+
+/// Longest wait for a render when the request carries no deadline.
+const RENDER_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time kept back from the request deadline for the decode, the encode and
+/// the answer.
+const RENDER_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Shortest wait worth starting a render for. Less than this and the render
+/// is extractor work nobody will wait for, so the figure is refused first.
+const MIN_RENDER_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long to wait for the extractor, or `unavailable` when too little of
+/// the request is left to render in. See [`render_wait_for`].
+fn render_wait() -> Result<std::time::Duration, FigureRefusal> {
+    let left = crate::dispatch::REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .ok();
+    render_wait_for(left).ok_or_else(|| {
+        FigureRefusal::Unavailable("too little of the request's time is left to render it".into())
+    })
+}
+
+/// What is left of the request deadline (`left`) less a margin, never more
+/// than [`RENDER_CAP`], and `None` when that is under [`MIN_RENDER_WAIT`].
+/// The outer request timeout would otherwise fire first and answer INTERNAL,
+/// not a refusal. There is no floor: a 500 ms one outlasted a deadline with
+/// less than that left, which is the INTERNAL it was meant to prevent (PR
+/// 278 review).
+fn render_wait_for(left: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    match left {
+        Some(left) => Some(left.saturating_sub(RENDER_MARGIN).min(RENDER_CAP))
+            .filter(|wait| *wait >= MIN_RENDER_WAIT),
+        None => Some(RENDER_CAP),
+    }
+}
+
+/// Connect to the extractor at `socket` for [`fetch_document_figure`], bounded
+/// so that an absent service is `unavailable` and never a stall.
+pub async fn connect_extractor(
+    socket: &str,
+) -> Result<crate::persephone::extraction::ExtractionClient, FigureRefusal> {
+    let unavailable =
+        || FigureRefusal::Unavailable("the extraction service is not reachable".into());
+    // Bounded by the render's own wait too, so a slow connect cannot carry
+    // the call past the request deadline, and with no time left to render
+    // there is no connection at all (PR 278 review).
+    let wait = render_wait()?;
+    match tokio::time::timeout(
+        EXTRACTOR_CONNECT_TIMEOUT.min(wait),
+        crate::persephone::extraction::ExtractionClient::connect_at(socket),
+    )
+    .await
+    {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "extraction service connect failed");
+            Err(unavailable())
+        }
+        Err(_) => Err(unavailable()),
+    }
+}
+
+/// The thread each [`resolve_in_scope`] call ran on, by path, so a test can
+/// see that `canonicalize` stays off the async runtime (PR 278 review).
+#[cfg(test)]
+pub(crate) static RESOLVED_ON: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The threads `path` was resolved on, in order.
+#[cfg(test)]
+pub(crate) fn resolved_on(path: &Path) -> Vec<std::thread::ThreadId> {
+    RESOLVED_ON
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, thread)| *thread)
+        .collect()
+}
+
+/// A listener that accepts extractor connections and never answers, standing
+/// in for an extractor whose workers are all busy. Returns the count of
+/// connections it accepted.
+#[cfg(test)]
+pub(crate) fn silent_listener(socket: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    accepted
+}
+
+/// A client of a [`silent_listener`] on `socket`.
+#[cfg(test)]
+pub(crate) async fn silent_extractor(
+    socket: &Path,
+) -> crate::persephone::extraction::ExtractionClient {
+    silent_listener(socket);
+    crate::persephone::extraction::ExtractionClient::connect_unix_at(socket)
+        .await
+        .unwrap()
+}
+
+/// Resolve `source_path`, and refuse it unless it lies inside `scope`.
+/// Returns the symlink-free path and whether it exists.
+fn resolve_in_scope(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(PathBuf, bool), FigureRefusal> {
+    // A relative path would resolve against the daemon's working directory,
+    // which is a guess, not the file that was ingested.
+    if !source_path.is_absolute() {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    #[cfg(test)]
+    RESOLVED_ON
+        .lock()
+        .unwrap()
+        .push((source_path.to_path_buf(), std::thread::current().id()));
+    let (resolved, exists) = resolve(source_path)?;
+    if !within_scope(&resolved, scope) {
+        return Err(FigureRefusal::OutsideAttachRoot);
+    }
+    Ok((resolved, exists))
+}
+
+/// [`resolve_in_scope`] on the blocking pool. Its `canonicalize` can stall
+/// on a mount that stopped answering, and on a runtime worker that stall
+/// holds the worker past any timeout, since nothing can interrupt a blocked
+/// syscall (PR 278 review). The `file` path runs it inside its own blocking
+/// task.
+async fn resolve_in_scope_off_executor(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(PathBuf, bool), FigureRefusal> {
+    let source_path = source_path.to_path_buf();
+    let scope = scope.clone();
+    tokio::task::spawn_blocking(move || resolve_in_scope(&source_path, &scope))
+        .await
+        .unwrap_or_else(|e| {
+            Err(FigureRefusal::Unavailable(format!(
+                "the picture worker failed: {e}"
+            )))
+        })
+}
+
+/// Refuse a path outside `scope` without touching the file. The handler runs
+/// this before connecting to the extractor, so a path outside the roots is
+/// refused as such even while the extractor is down.
+pub async fn check_attach_scope(
+    source_path: &Path,
+    scope: &AttachScope,
+) -> Result<(), FigureRefusal> {
+    resolve_in_scope_off_executor(source_path, scope)
+        .await
+        .map(|_| ())
+}
+
+/// Scale to at most [`RETURN_MAX_SIDE`], flatten any transparency, encode as
+/// JPEG, and check the base64 against `max_base64_bytes`.
+fn encode_return_jpeg(
+    image: DynamicImage,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
+        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
+        // scaled the way the embedded one was.
+        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    let rgb = flatten_on_white(scaled);
+    let (width, height) = rgb.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
+    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
+        return Err(FigureRefusal::TooLarge);
+    }
+    Ok(FetchedFigure {
+        jpeg,
+        width,
+        height,
+    })
+}
+
 fn fetch_file_figure_blocking(
     source_path: &Path,
     expected_sha256: &str,
     scope: &AttachScope,
     max_base64_bytes: usize,
 ) -> Result<FetchedFigure, FigureRefusal> {
-    // A relative path would resolve against the daemon's working directory,
-    // which is a guess, not the file that was ingested.
-    if !source_path.is_absolute() {
-        return Err(FigureRefusal::OutsideAttachRoot);
-    }
-    let (resolved, exists) = resolve(source_path)?;
-    if !within_scope(&resolved, scope) {
-        return Err(FigureRefusal::OutsideAttachRoot);
-    }
+    let (resolved, exists) = resolve_in_scope(source_path, scope)?;
     if !exists {
         return Err(FigureRefusal::Missing);
     }
@@ -367,27 +783,7 @@ fn fetch_file_figure_blocking(
 
     let (image, _) = decode_upright(&bytes)
         .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the picture: {e}")))?;
-    let scaled = if image.width().max(image.height()) > RETURN_MAX_SIDE {
-        // Lanczos3, as `prepare_image` uses, so the picture an agent sees is
-        // scaled the way the embedded one was.
-        image.resize(RETURN_MAX_SIDE, RETURN_MAX_SIDE, FilterType::Lanczos3)
-    } else {
-        image
-    };
-    let rgb = flatten_on_white(scaled);
-    let (width, height) = rgb.dimensions();
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RETURN_JPEG_QUALITY)
-        .encode_image(&rgb)
-        .map_err(|e| FigureRefusal::Unavailable(format!("cannot encode the picture: {e}")))?;
-    if jpeg.len().div_ceil(3) * 4 > max_base64_bytes {
-        return Err(FigureRefusal::TooLarge);
-    }
-    Ok(FetchedFigure {
-        jpeg,
-        width,
-        height,
-    })
+    encode_return_jpeg(image, max_base64_bytes)
 }
 
 /// Open the checked, symlink-free path for reading.
@@ -546,6 +942,84 @@ mod tests {
     fn dims(bytes: &[u8]) -> (u32, u32) {
         let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).unwrap();
         (img.width(), img.height())
+    }
+
+    // ── PDF figure fetch: scope off the runtime, render wait (PR 278 review) ──
+
+    fn region() -> crate::persephone::extraction::BoundingBox {
+        crate::persephone::extraction::BoundingBox {
+            l: 1.0,
+            t: 2.0,
+            r: 30.0,
+            b: 40.0,
+            coord_origin: "TOPLEFT".into(),
+        }
+    }
+
+    /// The attach-scope resolution of a PDF figure runs on the blocking
+    /// pool: `canonicalize` on a mount that stopped answering would otherwise
+    /// hold a runtime worker that no timeout can take back.
+    #[tokio::test]
+    async fn a_pdf_figure_resolves_its_path_off_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = silent_extractor(&dir.path().join("extract.sock")).await;
+        let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+        let source = dir.path().join("gone.pdf");
+        let refusal = fetch_document_figure(&client, &source, &scope, "ab", 1, region(), 1 << 20)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, FigureRefusal::Missing);
+        let threads = resolved_on(&source);
+        assert_eq!(threads.len(), 1);
+        assert_ne!(
+            threads[0],
+            std::thread::current().id(),
+            "resolved on the runtime thread"
+        );
+    }
+
+    /// With less time left than a render can use, the figure is refused as
+    /// `unavailable` at once rather than waiting past the request deadline,
+    /// where the outer timeout would answer INTERNAL in its place.
+    #[tokio::test]
+    async fn too_little_time_left_refuses_before_rendering() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = silent_extractor(&dir.path().join("extract.sock")).await;
+        let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+        let source = dir.path().join("paper.pdf");
+        std::fs::write(&source, b"%PDF-1.7").unwrap();
+        let left = std::time::Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        let refusal = crate::dispatch::REQUEST_DEADLINE
+            .scope(
+                started + left,
+                fetch_document_figure(&client, &source, &scope, "ab", 1, region(), 1 << 20),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < left,
+            "waited {:?} of {left:?}",
+            started.elapsed()
+        );
+        let FigureRefusal::Unavailable(why) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert!(!why.contains("busy"), "the render was started: {why}");
+    }
+
+    #[test]
+    fn the_render_wait_never_outlasts_the_time_left() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(render_wait_for(None), Some(RENDER_CAP));
+        assert_eq!(render_wait_for(Some(ms(60_000))), Some(RENDER_CAP));
+        assert_eq!(render_wait_for(Some(ms(13_000))), Some(ms(11_000)));
+        assert_eq!(render_wait_for(Some(ms(2_250))), Some(ms(250)));
+        // Inside the margin, or with only a sliver past it: refused, where
+        // the old 500 ms floor waited past the deadline.
+        for left in [0, 300, 2_000, 2_249] {
+            assert_eq!(render_wait_for(Some(ms(left))), None, "{left} ms left");
+        }
     }
 
     #[test]
@@ -1027,5 +1501,117 @@ mod tests {
         assert_eq!(FigureRefusal::Missing.as_str(), "missing");
         assert_eq!(FigureRefusal::TooLarge.as_str(), "too_large");
         assert_eq!(AttachScope::default(), AttachScope::Roots(Vec::new()));
+    }
+
+    fn span(index: usize, start: usize, end: usize) -> crate::chunking::TextChunk {
+        crate::chunking::TextChunk {
+            text: String::new(),
+            start_char: start,
+            end_char: end,
+            chunk_index: index,
+            total_chunks: 2,
+        }
+    }
+
+    #[test]
+    fn chunk_for_offset_picks_the_containing_chunk() {
+        let chunks = [span(0, 0, 100), span(1, 100, 200)];
+        assert_eq!(chunk_for_offset(&chunks, 150), Some(1));
+        assert_eq!(chunk_for_offset(&chunks, 0), Some(0));
+        assert_eq!(chunk_for_offset(&chunks, 100), Some(1));
+        assert_eq!(chunk_for_offset(&chunks, 200), Some(1), "end of the text");
+        assert_eq!(chunk_for_offset(&chunks, 201), None);
+        assert_eq!(chunk_for_offset(&chunks, -1), None);
+        assert_eq!(chunk_for_offset(&[], 0), None);
+    }
+
+    #[test]
+    fn chunk_for_offset_returns_the_stored_index_not_the_position() {
+        let chunks = [span(4, 0, 100), span(7, 100, 200)];
+        assert_eq!(chunk_for_offset(&chunks, 150), Some(7));
+    }
+
+    #[test]
+    fn logos_and_signatures_are_not_kept() {
+        let picture = |class: &str, bytes: &[u8]| ImageRef {
+            class_name: class.into(),
+            image: bytes.to_vec(),
+            ..Default::default()
+        };
+        assert!(keep_picture(&picture("bar_chart", b"x")));
+        assert!(keep_picture(&picture("", b"x")));
+        assert!(!keep_picture(&picture("logo", b"x")));
+        assert!(!keep_picture(&picture("signature", b"x")));
+        assert!(!keep_picture(&picture("bar_chart", b"")), "no crop bytes");
+    }
+
+    #[test]
+    fn document_figure_rows_number_stored_figures_and_link_passages() {
+        let chunks = [span(0, 0, 10), span(1, 10, 25)];
+        let picture = |offset: i64| ImageRef {
+            page_no: 3,
+            bbox: Some(hades_proto::extraction::BoundingBox {
+                l: 1.0,
+                t: 2.0,
+                r: 3.0,
+                b: 4.0,
+                coord_origin: "TOPLEFT".into(),
+            }),
+            class_name: "bar_chart".into(),
+            class_confidence: 0.5,
+            caption: "Revenue".into(),
+            text_offset: offset,
+            ..Default::default()
+        };
+        let images = [picture(12), picture(-1), picture(3)];
+        let first = prepare_image(&png(40, 30)).unwrap();
+        let third = prepare_image(&png(20, 10)).unwrap();
+        let prepared = [Some(first.clone()), None, Some(third)];
+        let vectors = [vec![0.5, 0.25], vec![0.1, 0.2]];
+        let rows = document_figure_rows("paper", &images, &chunks, &prepared, &vectors, "m");
+        assert_eq!(rows.len(), 2, "the skipped picture takes no index");
+
+        let (figure, embedding) = &rows[0];
+        assert_eq!(figure["_key"], "paper_fig_0");
+        assert_eq!(figure["kind"], "figure");
+        assert_eq!(figure["index"], 0);
+        assert_eq!(figure["page_no"], 3);
+        assert_eq!(figure["bbox"]["coord_origin"], "TOPLEFT");
+        assert_eq!(figure["bbox"]["r"], 3.0);
+        assert_eq!(figure["class_name"], "bar_chart");
+        assert_eq!(figure["caption"], "Revenue");
+        assert!(figure.get("ocr_text").is_none(), "empty text is left out");
+        assert_eq!(figure["chunk_key"], "paper_chunk_1");
+        assert_eq!(figure["image_sha256"], first.sha256);
+        assert_eq!(figure["width"], 40);
+        assert_eq!(embedding["_key"], "paper_fig_0_emb");
+        assert_eq!(embedding["figure_key"], "paper_fig_0");
+        assert_eq!(embedding["dimension"], 2);
+        assert_eq!(embedding["model"], "m");
+
+        let (figure, _) = &rows[1];
+        assert_eq!(figure["_key"], "paper_fig_1");
+        assert_eq!(figure["index"], 1);
+        assert_eq!(figure["chunk_key"], "paper_chunk_0");
+    }
+
+    #[test]
+    fn a_figure_with_an_unknown_offset_has_no_chunk_key() {
+        let images = [ImageRef {
+            text_offset: -1,
+            ..Default::default()
+        }];
+        let prepared = [Some(prepare_image(&png(8, 8)).unwrap())];
+        let rows = document_figure_rows(
+            "paper",
+            &images,
+            &[span(0, 0, 10)],
+            &prepared,
+            &[vec![1.0]],
+            "m",
+        );
+        assert!(rows[0].0.get("chunk_key").is_none());
+        assert!(rows[0].0.get("page_no").is_none());
+        assert!(rows[0].0.get("bbox").is_none());
     }
 }

@@ -32,6 +32,9 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 libc.workspace = true
+base64.workspace = true
+image.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 # The HADES client is the contract this service serves, so the contract tests
@@ -39,3 +42,5 @@ libc.workspace = true
 # the service itself needs none of hades-core's database or pipeline code.
 hades-core = { path = "../hades-core" }
 zip.workspace = true
+tower.workspace = true
+hyper-util.workspace = true

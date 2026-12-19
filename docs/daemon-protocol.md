@@ -333,8 +333,8 @@ starts with one of these reasons, then `: `, then the figure key and its
 | Reason                | Meaning |
 |-----------------------|---------|
 | `outside_attach_root` | The source path does not resolve inside an attach root. This includes a path that leaves a root through `..` or a symlink |
-| `changed`             | The SHA-256 of the file's bytes differs from the `image_sha256` stored at ingest. Re-ingest the file |
-| `unavailable`         | The picture cannot be produced. A PDF figure (`kind: "figure"`) gives this until s16 |
+| `changed`             | The SHA-256 of the file's bytes differs from the one stored at ingest (`image_sha256` for a `file`, the document's `content_hash` for a `figure`). Re-ingest the file |
+| `unavailable`         | The picture cannot be produced. See the PDF figure causes below |
 | `missing`             | The file, or its document's `source_path`, is gone |
 | `too_large`           | The picture, scaled to 1,024 pixels, would still pass the response cap |
 
@@ -342,6 +342,33 @@ The checks run in that order of reading: resolve the path, check the root,
 check the file exists, read and hash it, then decode, scale and encode. Nothing
 outside the roots is read. A figure key that matches no stored figure, or a
 database without a `figures` collection, gives `NOT_FOUND`.
+
+**A figure inside a PDF** (`kind: "figure"`, s16) is rendered on request. The
+database holds its `page_no` and `bbox`, and the extractor renders that region
+of the page from the PDF again. The response has the same shape as for a `file`,
+with `kind` set to `figure`. The checks run in this order:
+
+1. The attach scope, exactly as for a `file`. A path outside the roots is
+   refused before the extractor is contacted.
+2. The document has a `content_hash`. Without one the reason is `unavailable`
+   and the message says to re-ingest.
+3. The figure has a `page_no` above 0 and a `bbox` whose `coord_origin` is
+   exactly `TOPLEFT` or `BOTTOMLEFT`. Anything else is `unavailable`, because
+   the extractor would otherwise crop a mirrored region.
+4. The extractor renders the region, with the `content_hash` as the hash the
+   file must match and a long side of at most 1,024 pixels.
+5. The render is scaled to at most 1,024 pixels, encoded as JPEG, and checked
+   against the response cap.
+
+The extractor's answers map to reasons. A file that no longer hashes to the
+`content_hash` is `changed`. A missing file is `missing`. A page out of range,
+a file that is not a PDF, an empty or off-page region, an extractor that is
+unreachable or busy, and any other extractor error are `unavailable`. The
+extractor is the one in `extraction.service.socket`. Connecting is bounded to 5
+seconds. The wait for a render ends before the request deadline and gives
+`unavailable` (the service is busy). With too little of the request's time left
+to render in, the figure is `unavailable` before the extractor is contacted. The two fetch slots that `file` figures
+use cover the decode and encode of a render, not the wait for the extractor.
 
 ### `db.get` (Agent)
 

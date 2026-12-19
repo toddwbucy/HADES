@@ -45,8 +45,21 @@ const CODE_EXTENSIONS: &[&str] = &[
 ///
 /// `source_rel` is derived from the tree: the collision check compares it and
 /// network agents are shown it in place of the absolute path (s15), so a
-/// `--metadata` value must not replace it.
-const PROTECTED_KEYS: &[&str] = &["_key", "status", "source", "source_git", "source_rel"];
+/// `--metadata` value must not replace it. `content_hash` is the raw-byte
+/// digest `db.figure` hands the extractor as the hash the PDF must still
+/// have; replaced or nulled, every figure of the document becomes
+/// unfetchable and the next run re-ingests an unchanged file (PR 278 review).
+/// `source_path` is the canonical path `db.figure` opens; a stale one from a
+/// metadata template makes every figure `missing` (PR 278 review).
+const PROTECTED_KEYS: &[&str] = &[
+    "_key",
+    "status",
+    "source",
+    "source_git",
+    "source_rel",
+    "content_hash",
+    "source_path",
+];
 
 /// Parse once at command entry and retain the same values through tree validation and execution.
 struct DocumentOptions {
@@ -798,12 +811,12 @@ async fn ingest_file(
     });
     // The file's own hash, so a re-ingest can tell "unchanged" from "already
     // seen". Code file nodes have carried `content_hash` from the start, which is
-    // what makes the code half incremental; documents carried nothing, so the skip
+    // what makes the code half incremental. Documents carried nothing, so the skip
     // below keyed on the document merely existing and an edited spec was skipped
-    // forever. `--force` was the only way to pick it up, and it redoes the corpus.
-    let content_hash = std::fs::read_to_string(path)
-        .ok()
-        .map(|text| hades_core::code::compute_content_hash(&text));
+    // forever. It is taken over the raw bytes, not the decoded text, because a PDF
+    // or an image is not UTF-8 and used to get null here, which re-ingested it on
+    // every resync. `db_figure` also checks a PDF figure against this value.
+    let content_hash = file_content_hash(path);
 
     if let Some(stored) = existing_source_identity(db, profile.metadata, &doc_key).await? {
         let (stored_rel, stored_path) = (stored.source_rel, stored.source_path);
@@ -868,6 +881,11 @@ async fn ingest_file(
         );
     }
 
+    // Hash again now that extraction is done. The hash taken at the top stays
+    // the resync fast path, but it only describes the bytes extracted if the
+    // file did not change in between (PR 278 review).
+    let (content_hash, changed_during_ingest) = settled_hash(content_hash, file_content_hash(path));
+
     // Update metadata with source info + extra metadata.
     let mut file_meta = json!({
         "source": "local",
@@ -903,8 +921,18 @@ async fn ingest_file(
             profile.metadata
         ))?;
 
+    if changed_during_ingest {
+        // Stored with a null hash above, so the next resync re-ingests it.
+        bail!(
+            "{} changed during ingest; its stored content_hash was left empty, ingest it again",
+            path.display()
+        );
+    }
+
     Ok(json!({
         "num_chunks": result.chunk_count,
+        "figures": result.figures,
+        "figures_skipped": result.figures_skipped,
         "source_git": source_git,
     }))
 }
@@ -1027,8 +1055,87 @@ fn is_code_file(path: &Path) -> bool {
         .is_some_and(|ext| CODE_EXTENSIONS.contains(&ext))
 }
 
+/// Hex SHA-256 of a file's raw bytes, or `None` when it cannot be read.
+///
+/// For a UTF-8 file this equals `compute_content_hash` of its text, so rows
+/// ingested before binary files were hashed keep matching. Reading bytes is what
+/// lets a PDF or image carry a hash at all.
+fn file_content_hash(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// The `content_hash` to stamp after extraction, and whether the file changed
+/// while it was being ingested.
+///
+/// `before` is the digest taken ahead of extraction (it also drives the
+/// unchanged-file skip); `after` is the file hashed again once the pipeline
+/// finished. Stamping `before` over a file that was swapped in between would
+/// label the new bytes' figures with the old digest, and `db.figure` would
+/// refuse them as `changed`. So on a mismatch nothing is stamped: a null hash
+/// makes the next resync re-ingest the file (PR 278 review).
+fn settled_hash(before: Option<String>, after: Option<String>) -> (Option<String>, bool) {
+    if before == after {
+        (before, false)
+    } else {
+        (None, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
+    fn hex_sha256(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn binary_files_get_a_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        let bytes = [0x25, 0x50, 0x44, 0x46, 0xff, 0xfe];
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(super::file_content_hash(&path), Some(hex_sha256(&bytes)));
+    }
+
+    #[test]
+    fn a_utf8_file_keeps_its_old_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "héllo\n").unwrap();
+        assert_eq!(
+            super::file_content_hash(&path),
+            Some(hades_core::code::compute_content_hash("héllo\n"))
+        );
+    }
+
+    #[test]
+    fn a_changed_binary_file_gets_a_different_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, [0x25, 0x50, 0x44, 0x46, 0xff, 0xfe]).unwrap();
+        let before = super::file_content_hash(&path);
+        std::fs::write(&path, [0x25, 0x50, 0x44, 0x46, 0xff, 0xfd]).unwrap();
+        let after = super::file_content_hash(&path);
+        assert!(before.is_some() && after.is_some());
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn an_unreadable_file_has_no_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::file_content_hash(&dir.path().join("missing")), None);
+    }
 
     #[test]
     fn enrichment_summary_merges_counts_without_duplicating_samples() {
@@ -1072,6 +1179,49 @@ mod tests {
         let mut doc = serde_json::json!({"source_rel": null});
         merge_extra_metadata(&mut doc, Some(&extra));
         assert!(doc["source_rel"].is_null(), "{doc}");
+    }
+
+    #[test]
+    fn metadata_cannot_replace_or_null_the_content_hash() {
+        // `db.figure` hands `content_hash` to the extractor as the digest the
+        // PDF must still hash to; a `--metadata` value replacing or nulling it
+        // would make every figure of the document unfetchable (PR 278 review).
+        let digest = "ab".repeat(32);
+        for value in [serde_json::json!(null), serde_json::json!("00")] {
+            let mut doc = serde_json::json!({"content_hash": digest});
+            let extra = serde_json::json!({"content_hash": value, "topic": "lakes"});
+            merge_extra_metadata(&mut doc, Some(&extra));
+            assert_eq!(doc["content_hash"], digest, "{value}");
+            assert_eq!(doc["topic"], "lakes", "ordinary metadata still merges");
+        }
+    }
+
+    #[test]
+    fn metadata_cannot_replace_the_recorded_source_path() {
+        // `db.figure` reads `source_path` to open the PDF; a stale path from a
+        // metadata template would make every figure `missing` (PR 278 review).
+        let mut doc = serde_json::json!({"source_path": "/real/a.pdf"});
+        let extra = serde_json::json!({"source_path": "/old/a.pdf", "topic": "lakes"});
+        merge_extra_metadata(&mut doc, Some(&extra));
+        assert_eq!(doc["source_path"], "/real/a.pdf");
+        assert_eq!(doc["topic"], "lakes");
+    }
+
+    #[test]
+    fn a_file_that_changed_during_ingest_is_not_stamped() {
+        let a = Some("aa".repeat(32));
+        let b = Some("bb".repeat(32));
+        // Same bytes before and after: stamped as today.
+        assert_eq!(
+            super::settled_hash(a.clone(), a.clone()),
+            (a.clone(), false)
+        );
+        // Swapped between hashing and extraction: no hash, and it is reported.
+        assert_eq!(super::settled_hash(a.clone(), b.clone()), (None, true));
+        // Vanished or unreadable afterwards.
+        assert_eq!(super::settled_hash(a, None), (None, true));
+        // Never readable: nothing to stamp, nothing changed.
+        assert_eq!(super::settled_hash(None, None), (None, false));
     }
 
     #[test]

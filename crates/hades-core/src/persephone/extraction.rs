@@ -7,9 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use hades_proto::extraction::BoundingBox;
 use hades_proto::extraction::extraction_service_client::ExtractionServiceClient;
 use hades_proto::extraction::{
-    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, SourceType,
+    CapabilitiesRequest, ExtractRequest, ExtractResponse, ExtractorInfo, RenderRegionRequest,
+    SourceType,
 };
 use hyper_util::rt::TokioIo;
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -139,12 +141,52 @@ pub enum ExtractionError {
     /// Invalid response from the service.
     #[error("invalid response: {0}")]
     InvalidResponse(String),
+
+    /// `render_region` only: the file's bytes no longer hash to
+    /// `expected_sha256` (the extractor's `FAILED_PRECONDITION`). The
+    /// recorded box describes a file that has since changed.
+    #[error("region source changed since ingest")]
+    RegionChanged,
+
+    /// `render_region` only: the file is gone (the extractor's `NOT_FOUND`).
+    #[error("region source file is missing")]
+    RegionMissing,
+
+    /// `render_region` only: the request cannot be satisfied (the
+    /// extractor's `INVALID_ARGUMENT`): not a PDF, page out of range, no
+    /// bbox, an empty or off-page bbox, or a page too large to decode.
+    #[error("region request invalid: {0}")]
+    RegionInvalid(String),
 }
 
 impl From<tonic::Status> for ExtractionError {
     fn from(status: tonic::Status) -> Self {
         Self::Status(Box::new(status))
     }
+}
+
+/// One region of one PDF page to render.
+#[derive(Debug, Clone)]
+pub struct RegionRequest {
+    /// Path on the service's filesystem.
+    pub file_path: PathBuf,
+    /// 1-based page number.
+    pub page_no: u32,
+    /// The region, in page points.
+    pub bbox: BoundingBox,
+    /// Longest side in pixels. 0 means the service default of 1024.
+    pub max_side: u32,
+    /// Lowercase hex SHA-256 of the file as recorded at ingest.
+    pub expected_sha256: String,
+}
+
+/// A rendered region.
+#[derive(Debug, Clone)]
+pub struct RenderedRegion {
+    /// PNG bytes.
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Client for the Persephone extraction service.
@@ -230,6 +272,7 @@ impl ExtractionClient {
             extract_images: options.extract_images,
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
+            include_image_bytes: options.include_image_bytes,
         };
 
         self.do_extract(request).await
@@ -255,9 +298,56 @@ impl ExtractionClient {
             extract_images: options.extract_images,
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
+            include_image_bytes: options.include_image_bytes,
         };
 
         self.do_extract(request).await
+    }
+
+    /// Render one region of one PDF page to PNG.
+    ///
+    /// The three region-specific errors are `RegionMissing` (`NOT_FOUND`),
+    /// `RegionChanged` (`FAILED_PRECONDITION`) and `RegionInvalid`
+    /// (`INVALID_ARGUMENT`). Every other failure keeps the boxed
+    /// `ExtractionError::Status` or `Connection` mapping: `INTERNAL` (a render
+    /// failure, a file over 128 MiB, a directory, FIFO or permission error),
+    /// `UNAVAILABLE` (the service is closing), `RESOURCE_EXHAUSTED` (busy) and
+    /// transport errors. A caller that only needs to tell the operator what to
+    /// do should treat those, and `RegionInvalid`, as "unavailable".
+    ///
+    /// The mapping lives here and not in `From<tonic::Status>` so the other
+    /// RPCs, where `NOT_FOUND` means something else, keep their old behavior.
+    #[instrument(skip(self, req), fields(path = %req.file_path.display(), page = req.page_no))]
+    pub async fn render_region(
+        &self,
+        req: RegionRequest,
+    ) -> Result<RenderedRegion, ExtractionError> {
+        let request = RenderRegionRequest {
+            file_path: req.file_path.to_string_lossy().to_string(),
+            page_no: req.page_no,
+            bbox: Some(req.bbox),
+            max_side: req.max_side,
+            expected_sha256: req.expected_sha256,
+        };
+        let response = self
+            .inner
+            .clone()
+            .render_region(request)
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::NotFound => ExtractionError::RegionMissing,
+                tonic::Code::FailedPrecondition => ExtractionError::RegionChanged,
+                tonic::Code::InvalidArgument => {
+                    ExtractionError::RegionInvalid(status.message().to_string())
+                }
+                _ => ExtractionError::from(status),
+            })?
+            .into_inner();
+        Ok(RenderedRegion {
+            png: response.png,
+            width: response.width,
+            height: response.height,
+        })
     }
 
     /// Query the extractor's capabilities and supported formats.
@@ -342,11 +432,14 @@ impl ExtractionClient {
             "extraction complete"
         );
 
+        let mut images = response.images;
+        offsets_known_only_with_bytes(&mut images);
+
         Ok(ExtractResult {
             full_text: response.full_text,
             tables: response.tables,
             equations: response.equations,
-            images: response.images,
+            images,
             metadata: response.metadata,
             source_type,
             reading_document_json: response.reading_document_json,
@@ -389,6 +482,20 @@ impl ExtractionClient {
     }
 }
 
+/// Mark the placeholder offset of every picture that came with no crop as
+/// unknown (-1).
+///
+/// `text_offset` is proto3, so an extractor older than s16 leaves it at 0 for
+/// every picture, and 0 is a real offset that would tie each picture to the
+/// first passage. Such an extractor also never sends a crop. Reading the
+/// offset only when a crop came with it makes that safe on purpose rather
+/// than because ingest happens to skip a picture with no bytes.
+fn offsets_known_only_with_bytes(images: &mut [hades_proto::extraction::ImageRef]) {
+    for picture in images.iter_mut().filter(|p| p.image.is_empty()) {
+        picture.text_offset = -1;
+    }
+}
+
 /// Options for extraction requests.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractOptions {
@@ -404,6 +511,9 @@ pub struct ExtractOptions {
     pub use_ocr: bool,
     /// Preserve a structured representation for guided reading.
     pub include_reading_document: bool,
+    /// Ask for each picture's JPEG crop in `ImageRef.image`. Off in `all()`
+    /// because a crop is up to about 1 MiB and few callers want one.
+    pub include_image_bytes: bool,
 }
 
 impl ExtractOptions {
@@ -420,6 +530,7 @@ impl ExtractOptions {
             extract_images: true,
             use_ocr: false,
             include_reading_document: false,
+            include_image_bytes: false,
         }
     }
 }
@@ -518,6 +629,36 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("run/extractor.sock"), "{message}");
         assert!(message.contains(ENDPOINT_ENV), "{message}");
+    }
+
+    /// A pre-s16 extractor never sets `text_offset`, so proto3 hands the
+    /// client 0 for every picture, which would tie each one to the first
+    /// passage. Such an extractor also sends no crop, so a picture with no
+    /// bytes is read as having no known offset whatever the field says.
+    #[test]
+    fn a_picture_without_bytes_has_no_known_offset() {
+        use hades_proto::extraction::ImageRef;
+        let mut images = vec![
+            ImageRef {
+                index: 0,
+                text_offset: 0,
+                ..Default::default()
+            },
+            ImageRef {
+                index: 1,
+                text_offset: 42,
+                image: vec![0xff, 0xd8],
+                ..Default::default()
+            },
+            ImageRef {
+                index: 2,
+                text_offset: 17,
+                ..Default::default()
+            },
+        ];
+        offsets_known_only_with_bytes(&mut images);
+        let offsets: Vec<i64> = images.iter().map(|i| i.text_offset).collect();
+        assert_eq!(offsets, [-1, 42, -1]);
     }
 
     #[test]

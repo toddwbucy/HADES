@@ -18,13 +18,15 @@ use common::pdf_fixture::{PageSpec, build_pdf, write_pdf};
 use hades_core::ingest_routing::document_extensions;
 use hades_core::persephone::extraction::{ExtractOptions, ExtractionClient, ExtractionError};
 use hades_extractor::config::{Config, REQUIRED_MODELS};
-use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter};
+use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter, PageImage};
 use hades_extractor::route::{Route, route};
 use hades_extractor::service::{
     ExtractorService, MAX_MESSAGE_BYTES, READING_EXTENSIONS, capabilities, grpc_server,
 };
+use hades_proto::extraction::extraction_service_client::ExtractionServiceClient;
 use hades_proto::extraction::extraction_service_server::ExtractionService;
-use hades_proto::extraction::{ExtractRequest, SourceType};
+use hades_proto::extraction::{BoundingBox, ExtractRequest, RenderRegionRequest, SourceType};
+use sha2::{Digest, Sha256};
 use tonic::Code;
 
 const FIXTURE: &str = include_str!("fixtures/doc-small.json");
@@ -45,6 +47,8 @@ enum Mode {
     Block,
     /// Answer with this many bytes of markdown.
     Large(usize),
+    /// Answer with markdown that has the picture's placeholder in it.
+    Placeholder,
     /// Panic inside `convert`, as a converter bug would.
     Panic,
 }
@@ -102,6 +106,8 @@ struct Shared {
     started: AtomicUsize,
     finished: AtomicUsize,
     converting: AtomicUsize,
+    /// `render_page` calls, so a test can show an abandoned render did no work.
+    renders: AtomicUsize,
     delay_ms: AtomicU64,
     /// Worker id per `unload` call, in order.
     unloads: Mutex<Vec<usize>>,
@@ -126,6 +132,40 @@ impl Shared {
     }
     fn violate(&self, what: &str) {
         self.violations.lock().unwrap().push(what.to_string());
+    }
+}
+
+/// Give the fixture's picture the `data:` URI docling.rs writes for it.
+fn with_picture_image(mut doc: serde_json::Value) -> serde_json::Value {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_pixel(32, 16, image::Rgb([200, 30, 30]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let uri = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    doc["pictures"][0]["image"] = serde_json::json!({"mimetype": "image/png", "uri": uri});
+    doc
+}
+
+/// The page the fake renders: 1224x1584 px (US Letter at scale 2.0), white,
+/// with a red 400x400 square at (144, 144) whose top-left 10x10 corner is blue.
+fn fixture_page() -> PageImage {
+    let mut img = image::RgbImage::from_pixel(1224, 1584, image::Rgb([255, 255, 255]));
+    for y in 144..544 {
+        for x in 144..544 {
+            let corner = x < 154 && y < 154;
+            let c = if corner { [0, 0, 255] } else { [255, 0, 0] };
+            img.put_pixel(x, y, image::Rgb(c));
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    PageImage {
+        png: png.into_inner(),
+        width: 1224,
+        height: 1584,
     }
 }
 
@@ -175,15 +215,26 @@ impl Converter for FakeConverter {
                 }
             }
             Mode::Large(n) => Ok("x".repeat(n)),
+            Mode::Placeholder => Ok(format!("{MARKDOWN}\n<!-- image -->\n")),
             Mode::Panic => unreachable!("handled above"),
         };
         s.converting.fetch_sub(1, Ordering::SeqCst);
         s.finished.fetch_add(1, Ordering::SeqCst);
         result.map(|markdown| Converted {
             markdown,
-            document: serde_json::from_str(FIXTURE).unwrap(),
+            document: with_picture_image(serde_json::from_str(FIXTURE).unwrap()),
             num_pages: 2,
         })
+    }
+
+    fn render_page(
+        &self,
+        _pdf: &[u8],
+        _page_no: usize,
+        _scale: f32,
+    ) -> Result<PageImage, ConvertError> {
+        self.shared.renders.fetch_add(1, Ordering::SeqCst);
+        Ok(fixture_page())
     }
 
     fn unload(&self) {
@@ -283,6 +334,8 @@ impl Service {
 struct Harness {
     svc: Service,
     client: ExtractionClient,
+    /// The generated client, for RPCs `ExtractionClient` does not wrap yet.
+    raw: ExtractionServiceClient<tonic::transport::Channel>,
     server: tokio::task::JoinHandle<()>,
     _sock: tempfile::TempDir,
 }
@@ -318,9 +371,22 @@ async fn harness(extra: &[(&str, &str)]) -> Harness {
             .unwrap();
     });
     let client = ExtractionClient::connect_unix_at(&path).await.unwrap();
+    let raw_path = path.clone();
+    let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let p = raw_path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(p).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap();
     Harness {
         svc,
         client,
+        raw: ExtractionServiceClient::new(channel),
         server,
         _sock: sock,
     }
@@ -483,6 +549,48 @@ async fn extract_maps_every_field_the_client_reads() {
         .await
         .unwrap();
     assert!(r.reading_document_json.is_empty());
+}
+
+#[tokio::test]
+async fn crops_and_offsets_arrive_only_when_asked() {
+    let mut h = harness(&[]).await;
+    h.shared.set_mode(Mode::Placeholder);
+    let path = h.file("paper.md", b"# A Small Paper\n");
+    let asked = ExtractOptions {
+        include_image_bytes: true,
+        ..ExtractOptions::all()
+    };
+    let r = h.client.extract_file(&path, asked).await.unwrap();
+    let picture = &r.images[0];
+    assert_eq!(
+        picture.text_offset,
+        r.full_text.find("<!-- image -->").unwrap() as i64
+    );
+    assert_eq!(picture.mime_type, "image/jpeg");
+    assert!(!picture.image.is_empty());
+
+    let r = h
+        .client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert!(r.images[0].image.is_empty() && r.images[0].mime_type.is_empty());
+    // The extractor still sends the offset without a crop, but the client
+    // reads an offset only beside a crop, because an extractor older than
+    // the field sends 0 for every picture and never a crop.
+    assert_eq!(r.images[0].text_offset, -1);
+    let wire = h
+        .raw
+        .extract(ExtractRequest {
+            file_path: path.to_string_lossy().into_owned(),
+            extract_images: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(wire.images[0].image.is_empty());
+    assert!(wire.images[0].text_offset >= 0);
 }
 
 #[tokio::test]
@@ -1361,6 +1469,7 @@ async fn capabilities_report_the_pinned_lists() {
             "tables",
             "equations",
             "images",
+            "render-region",
             "ocr",
             "latex",
             "docling-fail-closed",
@@ -1749,4 +1858,232 @@ async fn docling_json_behind_another_extension_is_refused() {
         let named = h.client.extract_file(&path, ExtractOptions::all()).await;
         assert_refused(named, &secret, name);
     }
+}
+
+// ---------------------------------------------------------------------------
+// RenderRegion (s16)
+// ---------------------------------------------------------------------------
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A 200x200 pt box at (72, 72) from the top-left of a Letter page.
+fn region(path: &Path, page_no: u32, max_side: u32, sha: &str) -> RenderRegionRequest {
+    RenderRegionRequest {
+        file_path: path.to_string_lossy().into_owned(),
+        page_no,
+        bbox: Some(BoundingBox {
+            l: 72.0,
+            t: 720.0,
+            r: 272.0,
+            b: 520.0,
+            coord_origin: "BOTTOMLEFT".into(),
+        }),
+        max_side,
+        expected_sha256: sha.into(),
+    }
+}
+
+fn two_page_pdf(h: &Harness) -> (PathBuf, String) {
+    let bytes = build_pdf(&[PageSpec::letter(), PageSpec::letter()]);
+    let sha = sha_hex(&bytes);
+    (h.file("two.pdf", &bytes), sha)
+}
+
+#[tokio::test]
+async fn render_returns_the_cropped_region() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    // 200 pt at max_side 400 renders at scale 2.0, the fixture page's scale.
+    let r = h
+        .raw
+        .render_region(region(&path, 2, 400, &sha))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((r.width, r.height), (400, 400));
+    let img = image::load_from_memory(&r.png).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (400, 400));
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 255], "the marked corner");
+    assert_eq!(img.get_pixel(200, 200).0, [255, 0, 0]);
+    assert_eq!(img.get_pixel(399, 399).0, [255, 0, 0]);
+
+    // A smaller max_side scales the crop down, never up.
+    let r = h
+        .raw
+        .render_region(region(&path, 1, 100, &sha))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((r.width, r.height), (100, 100));
+}
+
+#[tokio::test]
+async fn render_refuses_bytes_that_do_not_match_the_expected_hash() {
+    let mut h = harness(&[]).await;
+    let (path, _) = two_page_pdf(&h);
+    let s = h
+        .raw
+        .render_region(region(&path, 1, 400, &sha_hex(b"another file")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn render_refuses_a_page_past_the_last() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    for page in [0, 3] {
+        let s = h
+            .raw
+            .render_region(region(&path, page, 400, &sha))
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), Code::InvalidArgument, "page {page}");
+    }
+}
+
+#[tokio::test]
+async fn render_refuses_a_missing_bbox_a_non_pdf_and_an_off_page_box() {
+    let mut h = harness(&[]).await;
+    let (path, sha) = two_page_pdf(&h);
+    let mut req = region(&path, 1, 400, &sha);
+    req.bbox = None;
+    let s = h.raw.render_region(req).await.unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+
+    let mut req = region(&path, 1, 400, &sha);
+    req.bbox.as_mut().unwrap().l = 5000.0;
+    req.bbox.as_mut().unwrap().r = 5200.0;
+    let s = h.raw.render_region(req).await.unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+
+    let text = h.file("note.txt", b"not a pdf");
+    let s = h
+        .raw
+        .render_region(region(&text, 1, 400, &sha_hex(b"not a pdf")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::InvalidArgument);
+}
+
+/// A render abandoned while it waits for a worker gives back its admission,
+/// so renders nobody will read cannot fill the cap and starve an ingest's
+/// `Extract` (s16 final review). The handler future is dropped directly here,
+/// as a client cancel or a daemon deadline drops it.
+#[tokio::test]
+async fn a_render_dropped_while_queued_frees_its_slot() {
+    let s = Service::new(&[("HADES_EXTRACTOR_WORKERS", "1")]);
+    let cap = s.service.requests_in_flight_cap();
+    s.shared.set_mode(Mode::Block);
+    let bytes = build_pdf(&[PageSpec::letter()]);
+    let path = s.file("one.pdf", &bytes);
+    let sha = sha_hex(&bytes);
+
+    // An ingest holds the only worker.
+    let service = s.service.clone();
+    let ingest = tokio::spawn(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("a.md", b"# a\n"))).await
+    });
+    until("the ingest to take the worker", || {
+        s.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // An agent asks for as many renders as the whole cap and gives up on
+    // each while it waits. However many are admitted, none may keep a slot.
+    for i in 0..cap {
+        let service = s.service.clone();
+        let req = region(&path, 1, 400, &sha);
+        let mut render = Box::pin(async move {
+            ExtractionService::render_region(&*service, tonic::Request::new(req)).await
+        });
+        let before = s.service.in_flight();
+        tokio::select! {
+            biased;
+            answer = &mut render => {
+                let status = answer.expect_err("a render finished with the only worker busy");
+                assert_eq!(status.code(), Code::ResourceExhausted, "render {i}: {status:?}");
+            }
+            _ = until("the render to be admitted", || s.service.in_flight() > before) => {}
+        }
+        drop(render);
+    }
+    until("abandoned renders to give back their slots", || {
+        s.service.in_flight() == 1
+    })
+    .await;
+
+    // The ingest's next file is still admitted, and waits for the worker.
+    let service = s.service.clone();
+    let next = tokio::spawn(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("b.md", b"# b\n"))).await
+    });
+    until("the next file to be admitted", || {
+        s.service.in_flight() == 2 || next.is_finished()
+    })
+    .await;
+    assert!(!next.is_finished(), "{:?}", next.await);
+
+    s.shared.gate.release();
+    ingest.await.unwrap().unwrap();
+    next.await.unwrap().unwrap();
+    until("the work to finish", || s.service.in_flight() == 0).await;
+    assert_eq!(
+        s.shared.renders.load(Ordering::SeqCst),
+        0,
+        "an abandoned render must not render once a worker frees"
+    );
+}
+
+/// The same over the transport: the daemon's deadline drops the call, which
+/// resets the stream, and the queued render's slot comes back.
+#[tokio::test]
+async fn a_render_whose_client_gives_up_while_queued_frees_its_slot() {
+    let mut h = harness(&[("HADES_EXTRACTOR_WORKERS", "1")]).await;
+    h.shared.set_mode(Mode::Block);
+    let (path, sha) = two_page_pdf(&h);
+    let client = h.client.clone();
+    let ingest = tokio::spawn(async move {
+        client
+            .extract_bytes("a.md", b"# a\n".to_vec(), ExtractOptions::all())
+            .await
+    });
+    until("the ingest to take the worker", || {
+        h.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        h.raw.render_region(region(&path, 1, 400, &sha)),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the render answered with the worker busy");
+    until("the abandoned render to give back its slot", || {
+        h.service.in_flight() == 1
+    })
+    .await;
+
+    h.shared.gate.release();
+    ingest.await.unwrap().unwrap();
+    until("the work to finish", || h.service.in_flight() == 0).await;
+    assert_eq!(h.shared.renders.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn render_of_a_missing_file_is_not_found() {
+    let mut h = harness(&[]).await;
+    let gone = h.work.path().join("gone.pdf");
+    let s = h
+        .raw
+        .render_region(region(&gone, 1, 400, &sha_hex(b"x")))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::NotFound);
 }

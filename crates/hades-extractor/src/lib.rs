@@ -6,6 +6,7 @@ pub mod converter;
 pub mod docling_converter;
 pub mod mapping;
 pub mod reading;
+pub mod region;
 pub mod route;
 pub mod scanned;
 pub mod service;

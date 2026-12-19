@@ -15,6 +15,12 @@ service ExtractionService {
 
   // Query extractor capabilities (supported formats, features).
   rpc Capabilities(CapabilitiesRequest) returns (ExtractorInfo);
+
+  // Render one region of one PDF page to a PNG, on request. The caller holds
+  // the document's stored content hash, so a file changed since ingest is
+  // refused (FAILED_PRECONDITION) rather than drawn as if it were the one
+  // the figure was found in.
+  rpc RenderRegion(RenderRegionRequest) returns (RenderRegionResponse);
 }
 
 // Source document type.
@@ -65,6 +71,10 @@ message ExtractRequest {
 
   // Opt-in structured reading surface, separate from embedding text.
   bool include_reading_document = 8;
+
+  // Send each picture's crop in ImageRef.image. Off by default: a crop is up
+  // to about 1 MiB, and only figure ingest from PDFs has a use for it.
+  bool include_image_bytes = 9;
 }
 
 // Extracted content from a document.
@@ -143,6 +153,27 @@ message ImageRef {
 
   // Text docling read from or described for the picture (OCR); may be empty.
   string ocr_text = 8;
+
+  // Byte offset of this picture's "<!-- image -->" placeholder in full_text,
+  // so a figure can be tied to the passage it sits in. -1 when unknown, which
+  // includes a document whose pictures and placeholders do not pair up.
+  // Clients read it only when image is set and treat it as -1 otherwise.
+  // Under proto3 an extractor older than this field reports 0, a real
+  // offset, for every picture. Such an extractor sends no image, so tying
+  // the offset to the image keeps an old extractor from linking every
+  // picture to the first passage.
+  int64 text_offset = 9;
+
+  // The picture's crop, JPEG at quality 85 scaled to at most 1,024 px on the
+  // long side. Empty unless the request set include_image_bytes, when the
+  // picture has no decodable image, or when the response's crop budget (8 MiB
+  // across all pictures, and what the rest of the response leaves under the
+  // 16 MiB message cap) ran out at or before this one. The first picture
+  // that does not fit ends the crops, so every later picture is empty too.
+  bytes image = 10;
+
+  // MIME type of image: "image/jpeg" when image is set, else empty.
+  string mime_type = 11;
 }
 
 // A rectangle on a page, in the units and origin the extractor reports.
@@ -154,6 +185,34 @@ message BoundingBox {
 
   // "TOPLEFT" or "BOTTOMLEFT": which corner the coordinates count from.
   string coord_origin = 5;
+}
+
+// One region of one PDF page to render.
+message RenderRegionRequest {
+  // Path on the service's filesystem, as for Extract.
+  string file_path = 1;
+
+  // 1-based page number.
+  uint32 page_no = 2;
+
+  // The region, in page points. Its coord_origin says where y counts from.
+  BoundingBox bbox = 3;
+
+  // Longest side of the result in pixels. 0 means 1024, and the service
+  // never returns more than 1024.
+  uint32 max_side = 4;
+
+  // Lowercase hex SHA-256 of the file's raw bytes, as recorded at ingest.
+  // The file is refused unless it hashes to this.
+  string expected_sha256 = 5;
+}
+
+// A rendered region.
+message RenderRegionResponse {
+  // PNG bytes.
+  bytes png = 1;
+  uint32 width = 2;
+  uint32 height = 3;
 }
 
 // Empty request for the Capabilities RPC.

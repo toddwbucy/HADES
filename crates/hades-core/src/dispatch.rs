@@ -1334,7 +1334,7 @@ pub async fn dispatch(
         .await
         .map_err(DispatchError::Handler),
         DaemonCommand::DbFigure(params) => {
-            handlers::db_figure(pool, &params.figure_key, &params.scope)
+            handlers::db_figure(pool, config, &params.figure_key, &params.scope)
                 .await
                 .map_err(DispatchError::Handler)
         }
@@ -1866,11 +1866,14 @@ mod handlers {
     /// The database holds a pointer to the picture, never its pixels, so this
     /// looks up the figure and its document's `source_path`, then has
     /// [`crate::figures::fetch_file_figure`] check the path against `scope`
-    /// and the bytes against `image_sha256`. A refusal names its reason, the
+    /// and the bytes against `image_sha256`. A `figure` inside a PDF is
+    /// rendered by the extractor instead, through
+    /// [`crate::figures::fetch_document_figure`]. A refusal names its reason, the
     /// figure key and `source_rel`. The absolute path goes to the server log
     /// only: the response and the refusal reach network agents.
     pub async fn db_figure(
         pool: &ArangoPool,
+        config: &crate::config::HadesConfig,
         figure_key: &str,
         scope: &crate::figures::AttachScope,
     ) -> Result<Value, HandlerError> {
@@ -1897,7 +1900,8 @@ mod handlers {
         let aql = "FOR f IN @@figures FILTER f._key == @key LIMIT 1 \
                    LET d = DOCUMENT(CONCAT(@metadata, '/', f[@fk])) \
                    RETURN { figure_key: f._key, parent_key: f[@fk], kind: f.kind, \
-                            image_sha256: f.image_sha256, \
+                            image_sha256: f.image_sha256, page_no: f.page_no, bbox: f.bbox, \
+                            content_hash: d.content_hash, \
                             source_path: d.source_path, source_rel: d.source_rel }";
         let bind = json!({
             "@figures": figures_col,
@@ -1957,12 +1961,35 @@ mod handlers {
             }
         };
 
-        match text("kind") {
-            Some("file") => {}
+        let fetched = match text("kind") {
+            Some("file") => {
+                let Some(source_path) = text("source_path") else {
+                    // Its document is gone, or predates `source_path` being
+                    // recorded: there is no file to read.
+                    return Err(refuse(FigureRefusal::Missing));
+                };
+                let Some(sha) = text("image_sha256") else {
+                    return Err(refuse(FigureRefusal::Unavailable(
+                        "the figure row records no image_sha256, so the file cannot be checked"
+                            .into(),
+                    )));
+                };
+                fetch_file_figure(
+                    std::path::Path::new(source_path),
+                    sha,
+                    scope,
+                    FIGURE_BASE64_BUDGET,
+                )
+                .await
+                .map_err(|refusal| (source_path, refusal))
+            }
             Some("figure") => {
-                return Err(refuse(FigureRefusal::Unavailable(
-                    "a figure inside a PDF cannot be fetched yet; PDF figures arrive in s16".into(),
-                )));
+                let Some(source_path) = text("source_path") else {
+                    return Err(refuse(FigureRefusal::Missing));
+                };
+                render_pdf_figure(config, &found, source_path, scope)
+                    .await
+                    .map_err(|refusal| (source_path, refusal))
             }
             other => {
                 return Err(refuse(FigureRefusal::Unavailable(format!(
@@ -1970,28 +1997,10 @@ mod handlers {
                     other.map_or("(none)".to_string(), |k| format!("'{k}'"))
                 ))));
             }
-        }
-        let Some(source_path) = text("source_path") else {
-            // Its document is gone, or predates `source_path` being recorded:
-            // there is no file to read.
-            return Err(refuse(FigureRefusal::Missing));
         };
-        let Some(sha) = text("image_sha256") else {
-            return Err(refuse(FigureRefusal::Unavailable(
-                "the figure row records no image_sha256, so the file cannot be checked".into(),
-            )));
-        };
-
-        let fetched = match fetch_file_figure(
-            std::path::Path::new(source_path),
-            sha,
-            scope,
-            FIGURE_BASE64_BUDGET,
-        )
-        .await
-        {
+        let fetched = match fetched {
             Ok(fetched) => fetched,
-            Err(refusal) => {
+            Err((source_path, refusal)) => {
                 // The absolute path is for the operator, not the agent.
                 tracing::info!(
                     figure_key,
@@ -2012,6 +2021,70 @@ mod handlers {
             "height": fetched.height,
             "data_base64": base64::engine::general_purpose::STANDARD.encode(&fetched.jpeg),
         }))
+    }
+
+    /// Render one figure of a PDF, checking in the order the design fixes:
+    /// attach scope, a `content_hash` on the document, a `page_no` and a
+    /// `bbox` with a known origin, then the extractor.
+    async fn render_pdf_figure(
+        config: &crate::config::HadesConfig,
+        found: &Value,
+        source_path: &str,
+        scope: &crate::figures::AttachScope,
+    ) -> Result<crate::figures::FetchedFigure, crate::figures::FigureRefusal> {
+        use crate::figures::{
+            FIGURE_BASE64_BUDGET, FigureRefusal, check_attach_scope, connect_extractor,
+            fetch_document_figure,
+        };
+        use crate::persephone::extraction::BoundingBox;
+
+        let path = std::path::Path::new(source_path);
+        check_attach_scope(path, scope).await?;
+        let Some(content_hash) = found["content_hash"].as_str().filter(|h| !h.is_empty()) else {
+            return Err(FigureRefusal::Unavailable(
+                "the document records no content_hash, so the file cannot be checked. \
+                 Re-ingest it to fetch the picture"
+                    .into(),
+            ));
+        };
+        let page_no = found["page_no"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let (Some(page_no), Some(b)) = (page_no, found["bbox"].as_object()) else {
+            return Err(FigureRefusal::Unavailable(
+                "the figure records no page or no region to render".into(),
+            ));
+        };
+        // Fail closed on the origin: the extractor treats any value other
+        // than BOTTOMLEFT as TOPLEFT, which would crop a mirrored region.
+        let origin = b.get("coord_origin").and_then(Value::as_str);
+        let coord = |name: &str| b.get(name).and_then(Value::as_f64).map(|v| v as f32);
+        let (Some(origin @ ("TOPLEFT" | "BOTTOMLEFT")), Some(l), Some(t), Some(r), Some(bt)) =
+            (origin, coord("l"), coord("t"), coord("r"), coord("b"))
+        else {
+            return Err(FigureRefusal::Unavailable(
+                "the figure's region has an unknown coordinate origin or is incomplete".into(),
+            ));
+        };
+        let bbox = BoundingBox {
+            l,
+            t,
+            r,
+            b: bt,
+            coord_origin: origin.to_string(),
+        };
+        let client = connect_extractor(&config.extraction.service.socket).await?;
+        fetch_document_figure(
+            &client,
+            path,
+            scope,
+            content_hash,
+            page_no,
+            bbox,
+            FIGURE_BASE64_BUDGET,
+        )
+        .await
     }
 
     /// Vertex reads default to metadata: corpus text and vectors can dwarf the
@@ -7802,6 +7875,92 @@ mod handlers {
             "num_relations": schema.meta.num_relations,
             "feature_dim": schema.meta.feature_dim,
         }))
+    }
+
+    /// `render_pdf_figure`'s checks before the extractor (PR 278 review).
+    #[cfg(test)]
+    mod pdf_figure_tests {
+        use super::*;
+        use crate::figures::{AttachScope, FigureRefusal, resolved_on, silent_listener};
+
+        /// A figure row that passes every check up to the extractor.
+        fn renderable() -> Value {
+            json!({
+                "content_hash": "ab".repeat(32),
+                "page_no": 2,
+                "bbox": {"l": 1.0, "t": 2.0, "r": 30.0, "b": 40.0, "coord_origin": "TOPLEFT"},
+            })
+        }
+
+        /// The scope check ahead of the extractor connection runs on the
+        /// blocking pool, like the `file` figure's.
+        #[tokio::test]
+        async fn the_scope_check_resolves_off_the_runtime_thread() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("paper.pdf");
+            std::fs::write(&source, b"%PDF-1.7").unwrap();
+            let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+            let config = crate::config::HadesConfig::default();
+            // No content_hash, so the handler stops right after the scope check.
+            let refusal = render_pdf_figure(&config, &json!({}), source.to_str().unwrap(), &scope)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refusal, FigureRefusal::Unavailable(_)),
+                "{refusal:?}"
+            );
+            let threads = resolved_on(&source);
+            assert_eq!(threads.len(), 1);
+            assert_ne!(
+                threads[0],
+                std::thread::current().id(),
+                "resolved on the runtime thread"
+            );
+        }
+
+        /// With no time left for a render, the extractor is not even
+        /// connected to, and the scope refusal still comes first.
+        #[tokio::test]
+        async fn no_time_left_refuses_before_connecting() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("extract.sock");
+            let accepted = silent_listener(&socket);
+            let source = dir.path().join("paper.pdf");
+            std::fs::write(&source, b"%PDF-1.7").unwrap();
+            let mut config = crate::config::HadesConfig::default();
+            config.extraction.service.socket = socket.display().to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+            let path = source.to_str().unwrap();
+
+            let outside = AttachScope::Roots(Vec::new());
+            let refusal = crate::dispatch::REQUEST_DEADLINE
+                .scope(
+                    deadline,
+                    render_pdf_figure(&config, &renderable(), path, &outside),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refusal, FigureRefusal::OutsideAttachRoot);
+
+            let scope = AttachScope::Roots(vec![dir.path().to_path_buf()]);
+            let refusal = crate::dispatch::REQUEST_DEADLINE
+                .scope(
+                    deadline,
+                    render_pdf_figure(&config, &renderable(), path, &scope),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refusal, FigureRefusal::Unavailable(_)),
+                "{refusal:?}"
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "connected to the extractor with no time left to render"
+            );
+        }
     }
 
     #[cfg(test)]

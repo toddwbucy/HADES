@@ -19,6 +19,49 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Figures inside PDFs (s16). The `content_hash` change that goes with it is
+  under Changed.
+  The extractor now reports each picture's `text_offset` (the byte offset of
+  its `<!-- image -->` placeholder in `full_text`, -1 when unknown) and, when
+  the request sets `include_image_bytes`, a JPEG crop in `image` and
+  `mime_type`. Crops are at most 1,024 px on the long side, and one response
+  carries at most 8 MiB of them. The client reads `text_offset` only beside a
+  crop, because an older extractor sends 0 for every picture and no crop.
+  The extractor also serves `RenderRegion`, which renders one region of one PDF
+  page to a PNG of at most 1,024 px. The caller passes the stored
+  `content_hash` as `expected_sha256`, and a file that no longer hashes to it
+  is refused with `FAILED_PRECONDITION` rather than rendered. Renders have
+  their own admission cap of one per worker, apart from `Extract`'s, and a
+  render whose caller gives up while it waits for a worker gives back its
+  slot before any work starts, so figure requests cannot get an ingest's
+  files refused.
+  Ingest now stores each picture inside a document as a `figure` row with its
+  own image vector, beside the passages, in the same transaction. A figure
+  carries its `page_no`, `bbox`, class, caption and OCR text, the SHA-256 of
+  its crop, and a `chunk_key` naming the passage it sits in when the extractor
+  knew where. Logos, signatures, and pictures with no crop bytes are skipped,
+  as is anything past 100 figures per document, and a picture that does not
+  decode or that the embedder refuses is skipped too. Skips are counted,
+  never failures: each document row in the ingest results reports `figures`
+  and `figures_skipped`. A backend with no image modality skips every picture
+  and stores the text as before, and so does an embedder that fails part way
+  through, for every picture it has not yet embedded. A refusal whose PE-API
+  code applies to the whole request (`PE_INVALID_TASK`,
+  `PE_MULTIMODAL_UNSUPPORTED`, `PE_RECEIPT_MISMATCH` and the like) is such a
+  failure, not one bad picture, so the remaining pictures are not sent; only
+  `PE_INVALID_IMAGE`, `PE_INPUT_TOO_LARGE` and `PE_REQUEST_TOO_LARGE` skip
+  one picture and go on. A document with figures
+  but no text is stored with its figures alone.
+  `--metadata` can no longer replace `source_path`, the path `db.figure` opens.
+  A file that changes while it is ingested is reported failed and stored with no
+  `content_hash`, so the next resync re-ingests it.
+  `db.figure` (MCP `db_figure`) now returns a figure inside a PDF. It renders
+  the stored `page_no` and `bbox` through the extractor, passing the
+  document's `content_hash` so a changed file is refused as `changed` rather
+  than drawn. A figure with no `content_hash` on its document, no page or
+  region, or a `coord_origin` other than `TOPLEFT` or `BOTTOMLEFT` is
+  `unavailable`, as is an extractor that cannot be reached. The extractor is
+  the one named by `extraction.service.socket`.
 - Image figures (s15). A picture is stored as its own row with its own image
   vector, and the database keeps a pointer to its source, never its pixels.
   - The embedder serves images. A `/v1/embeddings` request may carry `images`,
@@ -60,7 +103,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
     agent pays for a picture only when it asks for one. A refusal is
     `FIGURE_REFUSED`, with the reason first: `outside_attach_root`, `changed`,
     `unavailable`, `missing` or `too_large`. Neither the response nor a
-    refusal shows the absolute source path. PDF figures arrive in s16.
+    refusal shows the absolute source path. A figure inside a PDF is fetched
+    too (s16).
   - `hades daemon --mcp-attach-root` (env `HADES_MCP_ATTACH_ROOTS`, repeatable
     or comma-separated) names the folders `db_figure` may read on the MCP
     endpoint. It defaults to the `--mcp-ingest-root` list. With neither, the
@@ -400,6 +444,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- Binary files now carry `content_hash`, taken over their raw bytes, so
+  unchanged PDFs and images are skipped on resync (s16, with figures inside
+  PDFs under Added). A document ingested before this re-ingests once.
+  `--metadata` cannot replace or null it.
 - `db.query` (and MCP `db_query`) ranks with the hybrid keyword rerank when a
   request leaves `hybrid` out, on a database that supports it, and plain on a
   managed database, which ranks by exact cosine only (s20). Before, an omitted

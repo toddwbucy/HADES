@@ -1,0 +1,362 @@
+{
+ "step": "s16",
+ "date": "2026-12-18",
+ "revision": "a02cedf (scratch merge of feat/s16-pdf-figures e45b7ef and feat/s20-hybrid-default 5ddbfb0, not pushed)",
+ "host": "VM 180 (RTX 2000 Ada 16 GiB, gpu2 profile, ArangoDB 3.12.14 behind roproxy and rwproxy)",
+ "binaries_sha256": {
+  "hades": "d7a4a66a632bd078d0eb473a2229dfad86eccf2b88ae1a9165fd91e89574a0ab",
+  "hades-extractor": "215cd1f01a4aece6a70e6919d2f854061c80cb97e733e2106592dbb0a75449e0"
+ },
+ "ingest": {
+  "transport": "MCP ingest_start over an SSH tunnel",
+  "database": "mcp_s16_check2",
+  "folder": "s14 corpus (12 files)",
+  "status": "completed",
+  "seconds": 460,
+  "documents": {
+   "total": 12,
+   "completed": 12,
+   "failed": 0
+  },
+  "per_file": [
+   {
+    "file": "2607.08716v1.pdf",
+    "num_chunks": 24,
+    "figures": 2,
+    "figures_skipped": 0
+   },
+   {
+    "file": "2608.17528v1.pdf",
+    "num_chunks": 36,
+    "figures": 12,
+    "figures_skipped": 1
+   },
+   {
+    "file": "2611.06500v1.pdf",
+    "num_chunks": 36,
+    "figures": 6,
+    "figures_skipped": 1
+   },
+   {
+    "file": "BourdieuTechandTech.pdf",
+    "num_chunks": 35,
+    "figures": 0,
+    "figures_skipped": 1
+   },
+   {
+    "file": "Geometric_Signatures_of_Reasoning_2607.01571v1.pdf",
+    "num_chunks": 29,
+    "figures": 3,
+    "figures_skipped": 0
+   },
+   {
+    "file": "Latour_Mixing.pdf",
+    "num_chunks": 31,
+    "figures": 0,
+    "figures_skipped": 0
+   },
+   {
+    "file": "Tapered_Language_Models_2606.23670v1.pdf",
+    "num_chunks": 30,
+    "figures": 4,
+    "figures_skipped": 1
+   },
+   {
+    "file": "chart-tapered-p9.png",
+    "num_chunks": 1,
+    "figures": 1,
+    "figures_skipped": 0
+   },
+   {
+    "file": "diagram-agent.png",
+    "num_chunks": 1,
+    "figures": 1,
+    "figures_skipped": 0
+   },
+   {
+    "file": "page-render-tapered-p2.png",
+    "num_chunks": 2,
+    "figures": 1,
+    "figures_skipped": 0
+   },
+   {
+    "file": "photo-lake.jpg",
+    "num_chunks": 0,
+    "figures": 1,
+    "figures_skipped": 0
+   },
+   {
+    "file": "tapered.tar.gz",
+    "num_chunks": 19,
+    "figures": 4,
+    "figures_skipped": 0
+   }
+  ]
+ },
+ "first_run_defect": {
+  "database": "mcp_s16_check",
+  "finding": "every PDF stored 0 figures and 0 skipped",
+  "cause": "hades ingest passes default ExtractOptions (extract_images false), and the figure path asked for crops but never for pictures",
+  "fix": "e45b7ef: the pipeline asks for pictures whenever the profile stores figures"
+ },
+ "figures": {
+  "total": 35,
+  "inside_documents": 31,
+  "inside_documents_with_chunk_key": 31,
+  "whole_image_files": 4,
+  "per_document": {
+   "2607_08716": {
+    "kind": "figure",
+    "figures": 2,
+    "with_chunk_key": 2,
+    "classes": {
+     "flow_chart": 2
+    }
+   },
+   "2608_17528": {
+    "kind": "figure",
+    "figures": 12,
+    "with_chunk_key": 12,
+    "classes": {
+     "flow_chart": 5,
+     "engineering_drawing": 1,
+     "bar_chart": 2,
+     "line_chart": 4
+    }
+   },
+   "2611_06500": {
+    "kind": "figure",
+    "figures": 6,
+    "with_chunk_key": 6,
+    "classes": {
+     "icon": 1,
+     "screenshot_from_computer": 1,
+     "flow_chart": 1,
+     "line_chart": 1,
+     "table": 2
+    }
+   },
+   "chart-tapered-p9": {
+    "kind": "file",
+    "figures": 1,
+    "with_chunk_key": 0,
+    "classes": {
+     "line_chart": 1
+    }
+   },
+   "diagram-agent": {
+    "kind": "file",
+    "figures": 1,
+    "with_chunk_key": 0,
+    "classes": {
+     "flow_chart": 1
+    }
+   },
+   "Geometric_Signatures_of_Reasoning_2607_01571": {
+    "kind": "figure",
+    "figures": 3,
+    "with_chunk_key": 3,
+    "classes": {
+     "full_page_image": 1,
+     "line_chart": 2
+    }
+   },
+   "page-render-tapered-p2": {
+    "kind": "file",
+    "figures": 1,
+    "with_chunk_key": 0,
+    "classes": {
+     "flow_chart": 1
+    }
+   },
+   "photo-lake": {
+    "kind": "file",
+    "figures": 1,
+    "with_chunk_key": 0,
+    "classes": {
+     "none": 1
+    }
+   },
+   "Tapered_Language_Models_2606_23670": {
+    "kind": "figure",
+    "figures": 4,
+    "with_chunk_key": 4,
+    "classes": {
+     "line_chart": 3,
+     "flow_chart": 1
+    }
+   },
+   "tapered_tar": {
+    "kind": "figure",
+    "figures": 4,
+    "with_chunk_key": 4,
+    "classes": {
+     "none": 4
+    }
+   }
+  },
+  "skipped_note": "figures_skipped counts logo or signature pictures, pictures without a crop, and embedder refusals together. The 4 skipped here are not broken down by reason."
+ },
+ "text_retrieval": {
+  "plain": {
+   "scored": 19,
+   "hit_at_1": 8,
+   "hit_at_5": 18,
+   "mrr": 0.6268,
+   "hybrid_applied": [
+    false
+   ]
+  },
+  "hybrid": {
+   "scored": 19,
+   "hit_at_1": 12,
+   "hit_at_5": 18,
+   "mrr": 0.7675,
+   "hybrid_applied": [
+    true
+   ]
+  },
+  "default": {
+   "scored": 19,
+   "hit_at_1": 12,
+   "hit_at_5": 18,
+   "mrr": 0.7675,
+   "hybrid_applied": [
+    true
+   ]
+  }
+ },
+ "targets": {
+  "tapered_figure_4": {
+   "figure_key": "Tapered_Language_Models_2606_23670_fig_3",
+   "page_no": 9,
+   "class_name": "line_chart",
+   "chunk_key": "Tapered_Language_Models_2606_23670_chunk_18",
+   "passage_quote": "Figure 4: Layer updates become more aligned with the residual stream at greater depths.",
+   "db_figure": {
+    "is_error": false,
+    "mime_type": "image/jpeg",
+    "jpeg_bytes": 43805,
+    "response_bytes": 58889,
+    "text_has_absolute_path": false
+   }
+  },
+  "agent_diagram_2607_08716": {
+   "figure_key": "2607_08716_fig_0",
+   "page_no": 4,
+   "class_name": "flow_chart",
+   "chunk_key": "2607_08716_chunk_6",
+   "passage_quote": "Figure 1 summarizes the architecture: the left panel shows how the memory agent is integrated with the action agent in the run loop",
+   "db_figure": {
+    "is_error": false,
+    "mime_type": "image/jpeg",
+    "jpeg_bytes": 131537,
+    "response_bytes": 175792,
+    "text_has_absolute_path": false
+   }
+  },
+  "tarball_figure": {
+   "figure_key": "tapered_tar_fig_0",
+   "page_no": null,
+   "class_name": null,
+   "chunk_key": "tapered_tar_chunk_0",
+   "note": "a figure from inside an archive has no page or region, so db_figure refuses it as unavailable",
+   "db_figure": {
+    "is_error": true,
+    "mime_type": null,
+    "jpeg_bytes": null,
+    "response_bytes": null,
+    "text_has_absolute_path": false,
+    "refusal": "unavailable: figure 'tapered_tar_fig_0' (source_rel 'tapered.tar.gz'): the figure records no page or no region to render"
+   }
+  }
+ },
+ "db_figure_visual_check": "Both JPEGs viewed. Tapered Figure 4 shows both panels (Block and MLP) with axes and legends whole. The 2607.08716 diagram shows the full Action Agent, Agent Orchestration and Memory Agent figure. No edge is clipped.",
+ "figure_queries": {
+  "a diagram of an agent loop": [
+   {
+    "figure_key": "2607_08716_fig_0",
+    "kind": "figure",
+    "page_no": 4,
+    "class_name": "flow_chart",
+    "score": 0.6622984082087369
+   },
+   {
+    "figure_key": "diagram-agent_fig_0",
+    "kind": "file",
+    "page_no": null,
+    "class_name": "flow_chart",
+    "score": 0.6154224719663917
+   },
+   {
+    "figure_key": "2607_08716_fig_1",
+    "kind": "figure",
+    "page_no": 4,
+    "class_name": "flow_chart",
+    "score": 0.6100839802747703
+   }
+  ],
+  "a bar chart of accuracy": [
+   {
+    "figure_key": "2611_06500_fig_1",
+    "kind": "figure",
+    "page_no": 2,
+    "class_name": "screenshot_from_computer",
+    "score": 0.5407139392237278
+   },
+   {
+    "figure_key": "Geometric_Signatures_of_Reasoning_2607_01571_fig_2",
+    "kind": "figure",
+    "page_no": 10,
+    "class_name": "line_chart",
+    "score": 0.5210287895549103
+   },
+   {
+    "figure_key": "tapered_tar_fig_0",
+    "kind": "figure",
+    "page_no": null,
+    "class_name": null,
+    "score": 0.4907410943168709
+   }
+  ],
+  "a photograph of a lake": [
+   {
+    "figure_key": "photo-lake_fig_0",
+    "kind": "file",
+    "page_no": null,
+    "class_name": null,
+    "score": 0.6098166280354008
+   },
+   {
+    "figure_key": "2611_06500_fig_5",
+    "kind": "figure",
+    "page_no": 17,
+    "class_name": "table",
+    "score": 0.4336080309678613
+   },
+   {
+    "figure_key": "2607_08716_fig_0",
+    "kind": "figure",
+    "page_no": 4,
+    "class_name": "flow_chart",
+    "score": 0.4106658408136277
+   }
+  ]
+ },
+ "resync": {
+  "transport": "MCP ingest_start into the same database",
+  "status": "completed",
+  "seconds": 2,
+  "documents": {
+   "completed": 12,
+   "failed": 0,
+   "skipped": 12
+  }
+ },
+ "gpu": {
+  "card": "RTX 2000 Ada, 16380 MiB",
+  "peak_mib": 9712,
+  "sampler": "nvidia-smi every 1 s, nvidia-gpu-metrics.timer paused for the run"
+ },
+ "rotated_pages": "not exercised: no page in this corpus was checked for rotation"
+}
