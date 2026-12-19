@@ -146,6 +146,7 @@ async fn harness(
         modalities,
         PipelineConfig::default(),
         None,
+        &[],
     )
     .await
 }
@@ -154,7 +155,8 @@ async fn harness(
 type Requests = Arc<Mutex<Vec<Value>>>;
 
 /// [`harness`] with the pipeline config given, and the embedder recording
-/// every request body into `log` when one is given.
+/// every request body into `log` when one is given. The image requests
+/// `failures` names are answered with their error, and need a `log`.
 async fn harness_with(
     pool: ArangoPool,
     text: &'static str,
@@ -162,7 +164,12 @@ async fn harness_with(
     modalities: &[&str],
     config: PipelineConfig,
     log: Option<&mut Option<Requests>>,
+    failures: &[embedding_mock::ImageFailure],
 ) -> Harness {
+    assert!(
+        failures.is_empty() || log.is_some(),
+        "the failing embedder records, so it needs a log"
+    );
     let dir = tempfile::tempdir().unwrap();
     let extract_path = dir.path().join("extract.sock");
     let embed_path = dir.path().join("embed.sock");
@@ -192,8 +199,13 @@ async fn harness_with(
     });
     let embedder = match log {
         Some(log) => {
-            let (embedder, requests) =
-                embedding_mock::start_embedder_recording(&embed_path, 100, modalities).await;
+            let (embedder, requests) = embedding_mock::start_embedder_failing_images(
+                &embed_path,
+                100,
+                modalities,
+                failures,
+            )
+            .await;
             *log = Some(requests);
             embedder
         }
@@ -1222,6 +1234,7 @@ async fn an_image_embeds_with_the_passage_task_whatever_the_text_task() {
             &["text", "image"],
             config,
             Some(&mut log),
+            &[],
         )
         .await;
         let path = write(
@@ -1303,6 +1316,7 @@ async fn a_pdf_figure_is_stored_and_linked_to_its_passage() {
             &["text", "image"],
             PipelineConfig::default(),
             Some(&mut log),
+            &[],
         )
         .await;
         let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
@@ -1464,6 +1478,155 @@ async fn a_pdf_with_no_kept_figures_stores_as_before_and_one_without_text_keeps_
         assert_eq!(figures.len(), 1);
         assert!(figures[0].get("chunk_key").is_none());
     })
+    .await;
+}
+
+/// Three kept pictures, distinct bytes, on pages 2, 3 and 4.
+fn three_crops() -> Vec<ImageRef> {
+    let jpeg = |shade| image_bytes(image::ImageFormat::Jpeg, shade);
+    vec![
+        crop(0, jpeg(11), 6, ""),
+        crop(1, jpeg(12), 6, ""),
+        crop(2, jpeg(13), 6, ""),
+    ]
+}
+
+/// The image requests the recording embedder saw.
+fn image_requests(log: &Option<Requests>) -> usize {
+    log.as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.get("images").is_some())
+        .count()
+}
+
+/// The embedder refusing one picture costs that picture only: it is skipped
+/// and counted, the others are stored, and so is the text (s16 final review).
+#[tokio::test]
+async fn a_picture_the_embedder_refuses_is_skipped_and_the_rest_are_stored() {
+    with_temp_db("figures_pdf_refused", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let pictures = three_crops();
+        let third = sha256(&pictures[2].image);
+        let mut log = None;
+        let h = harness_with(
+            pool.clone(),
+            PDF_TEXT,
+            pictures,
+            &["text", "image"],
+            PipelineConfig::default(),
+            Some(&mut log),
+            &[(1, 400, "PE_INVALID_IMAGE")],
+        )
+        .await;
+        let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+        let result = h
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (2, 1));
+        assert_eq!(image_requests(&log), 3, "every picture is tried");
+        assert_eq!(rows(&pool, "chunks", "paper").await.len(), 2);
+        let figures = rows(&pool, "figures", "paper").await;
+        let keys: Vec<&Value> = figures.iter().map(|f| &f["_key"]).collect();
+        assert_eq!(keys, ["paper_fig_0", "paper_fig_1"]);
+        assert_eq!(figures[1]["page_no"], 4, "the third picture's page");
+        assert_eq!(figures[1]["image_sha256"], third);
+        assert_eq!(rows(&pool, "figure_embeddings", "paper").await.len(), 2);
+    })
+    .await;
+}
+
+/// An embedder that fails outright part way through is treated as a
+/// text-only one from there: the text and the pictures already embedded are
+/// stored, and every remaining picture is counted as skipped. With no text
+/// to fall back on, the document fails with the embedder's error.
+#[tokio::test]
+async fn an_embedder_failing_mid_document_keeps_the_text_and_skips_the_rest() {
+    with_temp_db(
+        "figures_pdf_embed_fail",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let mut log = None;
+            let h = harness_with(
+                pool.clone(),
+                PDF_TEXT,
+                three_crops(),
+                &["text", "image"],
+                PipelineConfig::default(),
+                Some(&mut log),
+                &[(1, 500, "PE_INTERNAL")],
+            )
+            .await;
+            let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+            let result = h
+                .pipeline
+                .process_document(&path, "paper", &AtPlaceholder)
+                .await;
+            assert!(result.success, "{result:?}");
+            assert_eq!((result.figures, result.figures_skipped), (1, 2));
+            assert_eq!(image_requests(&log), 2, "nothing is sent after the failure");
+            assert_eq!(rows(&pool, "chunks", "paper").await.len(), 2);
+            assert_eq!(rows(&pool, "figures", "paper").await.len(), 1);
+
+            let mut log = None;
+            let h = harness_with(
+                pool.clone(),
+                "",
+                three_crops(),
+                &["text", "image"],
+                PipelineConfig::default(),
+                Some(&mut log),
+                &[(0, 503, "PE_UNAVAILABLE")],
+            )
+            .await;
+            let path = write(h.dir.path(), "scan.pdf", b"%PDF-1.7 stand-in");
+            let result = h
+                .pipeline
+                .process_document(&path, "scan", &AtPlaceholder)
+                .await;
+            assert!(!result.success, "{result:?}");
+            let error = result.error.unwrap();
+            assert!(error.contains("503"), "{error}");
+            assert!(
+                crud::get_document(&pool, "documents", "scan")
+                    .await
+                    .unwrap_err()
+                    .is_not_found()
+            );
+        },
+    )
+    .await;
+}
+
+/// A backend with no image modality stores a PDF's text and counts every
+/// picture as skipped, where an image file would fail by name.
+#[tokio::test]
+async fn a_text_only_embedder_stores_a_pdf_text_and_skips_every_picture() {
+    with_temp_db(
+        "figures_pdf_text_only",
+        Fixtures::Empty,
+        |pool| async move {
+            create_profile_collections(&pool).await;
+            let h = harness(pool.clone(), PDF_TEXT, three_crops(), &["text"]).await;
+            let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+            let result = h
+                .pipeline
+                .process_document(&path, "paper", &AtPlaceholder)
+                .await;
+            assert!(result.success, "{result:?}");
+            assert_eq!((result.figures, result.figures_skipped), (0, 3));
+            assert_eq!(rows(&pool, "chunks", "paper").await.len(), 2);
+            assert!(rows(&pool, "figures", "paper").await.is_empty());
+        },
+    )
     .await;
 }
 

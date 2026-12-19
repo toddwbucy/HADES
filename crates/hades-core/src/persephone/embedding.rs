@@ -137,6 +137,16 @@ pub enum EmbeddingError {
 }
 
 impl EmbeddingError {
+    /// Whether the service refused this one input rather than failed: a 4xx
+    /// such as `PE_INVALID_IMAGE` or `PE_INPUT_TOO_LARGE`, which another
+    /// input in the same document may not draw (s16). 408 and 429 are 4xx
+    /// but say the service is slow or saturated, not that the input is bad,
+    /// so they count as failures like a 5xx or a broken connection.
+    pub fn is_input_refusal(&self) -> bool {
+        matches!(self, Self::Http { status, .. }
+            if (400..500).contains(status) && *status != 408 && *status != 429)
+    }
+
     /// Whether this looks like a transient GPU out-of-memory condition that
     /// might succeed if retried with a smaller batch.
     ///
@@ -728,46 +738,17 @@ impl EmbeddingClient {
         images: &[Vec<u8>],
         task: &str,
     ) -> Result<EmbedResult, EmbeddingError> {
-        use base64::Engine as _;
-        let info = self.info().await?;
-        if !info.modalities.iter().any(|m| m == "image") {
-            return Err(EmbeddingError::ImagesUnsupported {
-                model: info.model_name,
-            });
-        }
+        self.require_image_modality().await?;
         let started = std::time::Instant::now();
         let mut embeddings = Vec::with_capacity(images.len());
         let mut first_model: Option<String> = None;
         for image in images {
-            let mut body = serde_json::json!({
-                "model": self.config.model,
-                "input": [""],
-                "images": [base64::engine::general_purpose::STANDARD.encode(image)],
-                "encoding_format": "float",
-            });
-            if !task.is_empty() {
-                body["task"] = serde_json::json!(task);
-            }
-            let resp = self
-                .request(Method::POST, "/embeddings", Some(&body))
-                .await?;
-            let data = resp["data"]
-                .as_array()
-                .filter(|d| d.len() == 1)
-                .ok_or_else(|| {
-                    EmbeddingError::InvalidResponse(
-                        "expected exactly one embedding for one image".into(),
-                    )
-                })?;
-            embeddings.push(validated_vector(
-                &data[0]["embedding"],
-                self.config.expected_dimension,
-            )?);
+            let (vector, model) = self.embed_image(image, task).await?;
+            embeddings.push(vector);
             // Every response, not only the first: one request per image means
             // the backend can change under the batch, and vectors from two
             // models stored under one label are two vector spaces passed off
             // as one. The late-chunked text path checks the same way.
-            let model = validated_response_model(&resp, &self.config.model)?;
             match &first_model {
                 Some(first) if first != &model => {
                     return Err(EmbeddingError::InvalidResponse(format!(
@@ -784,6 +765,58 @@ impl EmbeddingClient {
             dimension: self.config.expected_dimension,
             duration_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    /// Refuse with `ImagesUnsupported` unless `/v1/models` reports the
+    /// `image` modality, so a text-only model is never handed bytes it would
+    /// embed as noise or reject per request.
+    pub async fn require_image_modality(&self) -> Result<(), EmbeddingError> {
+        let info = self.info().await?;
+        if info.modalities.iter().any(|m| m == "image") {
+            Ok(())
+        } else {
+            Err(EmbeddingError::ImagesUnsupported {
+                model: info.model_name,
+            })
+        }
+    }
+
+    /// Embed one image in one request, with no modality check, and return
+    /// its vector and the model the response named (s16).
+    ///
+    /// For a caller that embeds a document's pictures one at a time, so a
+    /// refusal is known to be about this picture. Call
+    /// [`Self::require_image_modality`] once first, and compare the models
+    /// across calls as [`Self::embed_images`] does.
+    pub async fn embed_image(
+        &self,
+        image: &[u8],
+        task: &str,
+    ) -> Result<(Vec<f32>, String), EmbeddingError> {
+        use base64::Engine as _;
+        let mut body = serde_json::json!({
+            "model": self.config.model,
+            "input": [""],
+            "images": [base64::engine::general_purpose::STANDARD.encode(image)],
+            "encoding_format": "float",
+        });
+        if !task.is_empty() {
+            body["task"] = serde_json::json!(task);
+        }
+        let resp = self
+            .request(Method::POST, "/embeddings", Some(&body))
+            .await?;
+        let data = resp["data"]
+            .as_array()
+            .filter(|d| d.len() == 1)
+            .ok_or_else(|| {
+                EmbeddingError::InvalidResponse(
+                    "expected exactly one embedding for one image".into(),
+                )
+            })?;
+        let vector = validated_vector(&data[0]["embedding"], self.config.expected_dimension)?;
+        let model = validated_response_model(&resp, &self.config.model)?;
+        Ok((vector, model))
     }
 
     /// Embed a single text string.
@@ -1164,6 +1197,25 @@ impl std::fmt::Debug for EmbeddingClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4xx about the input lets ingest skip one picture and go on. A slow
+    /// or saturated service, a 5xx, or a broken connection does not.
+    #[test]
+    fn only_a_4xx_about_the_input_is_an_input_refusal() {
+        let http = |status| EmbeddingError::Http {
+            status,
+            message: String::new(),
+        };
+        for status in [400, 413, 422] {
+            assert!(http(status).is_input_refusal(), "{status}");
+        }
+        for status in [408, 429, 500, 503] {
+            assert!(!http(status).is_input_refusal(), "{status}");
+        }
+        assert!(!EmbeddingError::Timeout(30).is_input_refusal());
+        assert!(!EmbeddingError::Connection("reset".into()).is_input_refusal());
+        assert!(!EmbeddingError::InvalidResponse("bad".into()).is_input_refusal());
+    }
 
     #[test]
     fn parse_endpoint_http() {

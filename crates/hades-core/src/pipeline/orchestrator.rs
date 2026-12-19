@@ -556,12 +556,19 @@ impl Pipeline {
     ) -> Result<Stored, PipelineError> {
         let text = self.embed_text(extract_result, chunker).await?;
         let chunks: &[TextChunk] = text.as_ref().map_or(&[], |t| &t.chunks);
-        let pictures = self.embed_figures(doc_key, extract_result, chunks).await?;
+        let mut pictures = self.embed_figures(doc_key, extract_result, chunks).await?;
 
         let (model, dimension) = match (&text, &pictures.embedded_with) {
             (Some(t), _) => (t.embed_result.model.clone(), t.embed_result.dimension),
             (None, Some((model, dimension))) => (model.clone(), *dimension),
-            (None, None) => return Err(PipelineError::EmptyChunks),
+            // Nothing to store. Say why when the embedder is the reason,
+            // since "no content" would send someone looking at the file.
+            (None, None) => {
+                return Err(match pictures.failure.take() {
+                    Some(e) => e.into(),
+                    None => PipelineError::EmptyChunks,
+                });
+            }
         };
         let stored = Stored {
             chunk_count: chunks.len(),
@@ -590,9 +597,11 @@ impl Pipeline {
     /// [`figures::MAX_DOCUMENT_FIGURES`], and decodes goes to the embedder
     /// with the profile's passage task, like an image file. Everything else is
     /// counted in `skipped` and never fails the document: one bad crop must
-    /// not cost a paper its text. A backend with no image modality skips them
-    /// all for the same reason, where an image file would fail by name,
-    /// because here the pictures are an extra and the text is the document.
+    /// not cost a paper its text. That includes a picture the embedder
+    /// refuses. A backend with no image modality, or one that fails outright,
+    /// skips every picture it has not yet embedded for the same reason, where
+    /// an image file would fail by name, because here the pictures are an
+    /// extra and the text is the document.
     async fn embed_figures(
         &self,
         doc_key: &str,
@@ -630,48 +639,89 @@ impl Pipeline {
             return Ok(out);
         }
 
-        let pngs: Vec<Vec<u8>> = prepared
-            .iter_mut()
-            .flatten()
-            .map(|p| std::mem::take(&mut p.embed_png))
-            .collect();
-        let embedded = match self
-            .embedder
-            .embed_images(&pngs, profile.passage_task)
-            .await
-        {
-            Ok(embedded) => embedded,
-            Err(EmbeddingError::ImagesUnsupported { model }) => {
-                tracing::warn!(
+        if let Err(e) = self.embedder.require_image_modality().await {
+            match &e {
+                EmbeddingError::ImagesUnsupported { model } => tracing::warn!(
                     doc_key,
                     model,
                     "backend has no image modality; storing text only"
-                );
-                out.skipped += kept;
-                return Ok(out);
+                ),
+                other => tracing::warn!(
+                    doc_key,
+                    error = %other,
+                    "embedder unreachable for pictures; storing text only"
+                ),
             }
-            Err(e) => return Err(e.into()),
-        };
-        if embedded.embeddings.len() != kept {
-            return Err(PipelineError::Other(format!(
-                "figure embedding count mismatch: expected {kept}, got {}",
-                embedded.embeddings.len()
-            )));
+            out.skipped += kept;
+            out.failure = Some(e);
+            return Ok(out);
         }
 
-        out.rows = figures::document_figure_rows(
-            doc_key,
-            images,
-            chunks,
-            &prepared,
-            &embedded.embeddings,
-            &embedded.model,
-        );
+        // One picture per request, which is also the embedder's batch for
+        // images, so a refusal is known to be about this picture. A refused
+        // picture is skipped and the next one tried. Any other failure means
+        // the embedder itself is in trouble, so the document is handled as
+        // with a text-only backend from there: the pictures embedded so far
+        // and the text are kept, and nothing more is sent.
+        let mut vectors = Vec::with_capacity(kept);
+        let mut model: Option<String> = None;
+        for (picture, slot) in images.iter().zip(prepared.iter_mut()) {
+            let Some(image) = slot else { continue };
+            if out.failure.is_some() {
+                *slot = None;
+                out.skipped += 1;
+                continue;
+            }
+            let png = std::mem::take(&mut image.embed_png);
+            let embedded = self
+                .embedder
+                .embed_image(&png, profile.passage_task)
+                .await
+                .and_then(|(vector, served)| match &model {
+                    // One request per picture means the backend can change
+                    // under the document, and two models' vectors under one
+                    // label are two vector spaces passed off as one.
+                    Some(first) if *first != served => Err(EmbeddingError::InvalidResponse(
+                        format!("model identity changed across images: '{first}' then '{served}'"),
+                    )),
+                    _ => Ok((vector, served)),
+                });
+            match embedded {
+                Ok((vector, served)) => {
+                    vectors.push(vector);
+                    model.get_or_insert(served);
+                }
+                Err(e) if e.is_input_refusal() => {
+                    tracing::warn!(doc_key, index = picture.index, error = %e, "embedder refused picture; skipping it");
+                    *slot = None;
+                    out.skipped += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        doc_key,
+                        index = picture.index,
+                        error = %e,
+                        "embedder failed on a picture; storing text, skipping the remaining pictures"
+                    );
+                    *slot = None;
+                    out.skipped += 1;
+                    out.failure = Some(e);
+                }
+            }
+        }
+        let (Some(model), Some(first)) = (model, vectors.first()) else {
+            return Ok(out);
+        };
+        let dimension = u32::try_from(first.len())
+            .map_err(|_| PipelineError::Other("figure embedding dimension overflows u32".into()))?;
+
+        out.rows =
+            figures::document_figure_rows(doc_key, images, chunks, &prepared, &vectors, &model);
         for (figure, embedding) in &mut out.rows {
             set_foreign_key(figure, profile, doc_key);
             set_foreign_key(embedding, profile, doc_key);
         }
-        out.embedded_with = Some((embedded.model, embedded.dimension));
+        out.embedded_with = Some((model, dimension));
         Ok(out)
     }
 
@@ -897,6 +947,10 @@ struct DocumentFigures {
     skipped: usize,
     /// Model and dimension of the image embedding, when one ran.
     embedded_with: Option<(String, u32)>,
+    /// Why the embedder stopped taking pictures, when it did. Kept rather
+    /// than returned, because the text is stored regardless. It becomes the
+    /// document's error only when there is no text to store.
+    failure: Option<EmbeddingError>,
 }
 
 /// Embedded text of one document, ready to store.
