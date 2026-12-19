@@ -558,6 +558,10 @@ async fn a_text_document_with_no_content_still_fails() {
 // database state, so they take turns rather than race for admission.
 static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// The two decode slots are process-wide. A test that holds them, or that reads
+// a fetch's timing while others run, takes this so they do not interleave.
+static SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `db.query` through the public service envelope, embedding against the
 /// harness's private mock on the legacy path.
 async fn search(pool: &ArangoPool, h: &Harness, params: Value) -> DaemonResponse {
@@ -2092,6 +2096,7 @@ async fn a_down_extractor_makes_a_pdf_figure_unavailable() {
 #[tokio::test]
 async fn a_stuck_render_is_unavailable_within_the_deadline() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = SLOTS.lock().await;
     with_temp_db("figures_pdf_stuck", Fixtures::Empty, |pool| async move {
         create_profile_collections(&pool).await;
         let (h, _) = pdf_with_figure(&pool).await;
@@ -2156,6 +2161,50 @@ async fn a_stuck_render_is_unavailable_within_the_deadline() {
         *h.render_answer.lock().unwrap() = RenderAnswer::Png(300, 200);
         let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
         assert!(resp.success, "{resp:?}");
+    })
+    .await;
+}
+
+/// The render comes back at once, but both decode slots are held by other
+/// fetches. The wait for a slot shares the render's deadline, so the fetch is
+/// refused as `unavailable` inside it and the outer timeout never answers
+/// INTERNAL (PR 278 review).
+#[tokio::test]
+async fn a_pdf_figure_with_no_free_slot_is_unavailable_within_the_deadline() {
+    let _serial = SLOTS.lock().await;
+    with_temp_db("figures_pdf_slots", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        let (h, _) = pdf_with_figure(&pool).await;
+        *h.render_answer.lock().unwrap() = RenderAnswer::Png(300, 200);
+        let config = config_for(&pool, &h);
+        let held = hades_core::figures::hold_fetch_slots_for_test().await;
+        let started = std::time::Instant::now();
+        // 3 s of request, less the 2 s margin: about 1 s to render and wait.
+        let resp = handle_request(
+            &pool,
+            &config,
+            rooted(&h),
+            &serde_json::to_vec(
+                &json!({"command":"db.figure","params":{"figure_key":"paper_fig_0"}}),
+            )
+            .unwrap(),
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let took = started.elapsed();
+        assert_eq!(h.renders.lock().unwrap().len(), 1, "the render ran");
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("FIGURE_REFUSED"),
+            "{resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(message.starts_with("unavailable: "), "{message}");
+        assert!(message.contains("busy"), "{message}");
+        assert!(took < std::time::Duration::from_millis(2_500), "{took:?}");
+        drop(held);
+        let resp = fetch_pdf(&pool, &config, rooted(&h), "paper_fig_0").await;
+        assert!(resp.success, "slots are free again: {resp:?}");
     })
     .await;
 }

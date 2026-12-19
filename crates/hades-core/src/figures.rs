@@ -421,11 +421,23 @@ pub async fn fetch_file_figure(
 /// case near 1 GiB. Later callers wait, inside the request timeout. Both the
 /// `file` and the PDF path take a slot, so the bound holds across them.
 async fn fetch_slot() -> Result<tokio::sync::SemaphorePermit<'static>, FigureRefusal> {
-    static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     FETCHES
         .acquire()
         .await
         .map_err(|_| FigureRefusal::Unavailable("the picture worker is closed".into()))
+}
+
+static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Occupy every fetch slot until the returned permits drop, so a test can
+/// make the next fetch wait for one.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn hold_fetch_slots_for_test() -> tokio::sync::SemaphorePermit<'static> {
+    FETCHES
+        .acquire_many(2)
+        .await
+        .expect("slots are never closed")
 }
 
 /// How long to wait for a connection to the extractor before calling the
@@ -462,6 +474,11 @@ pub async fn fetch_document_figure(
         return Err(FigureRefusal::Missing);
     }
     let wait = render_wait()?;
+    // One deadline for the render and the wait for a decode slot after it.
+    // `wait` already leaves a margin below the request deadline; a slot wait
+    // outside it let the outer timeout answer INTERNAL when both slots were
+    // busy (PR 278 review).
+    let deadline = tokio::time::Instant::now() + wait;
     // No fetch slot is held while waiting on the extractor. The slots bound
     // the daemon's decode memory, and the extractor bounds its own load, but
     // it admits a render and then queues it for a worker, so a busy one holds
@@ -469,8 +486,8 @@ pub async fn fetch_document_figure(
     // `file` figures included. The wait has its own deadline instead. Giving
     // up drops the call, and the extractor then frees the queued render's
     // admission, so a render nobody waits for holds no slot there either.
-    let rendered = tokio::time::timeout(
-        wait,
+    let rendered = tokio::time::timeout_at(
+        deadline,
         client.render_region(RegionRequest {
             file_path: resolved,
             page_no,
@@ -495,7 +512,9 @@ pub async fn fetch_document_figure(
         }
     })?;
     // Decode and re-encode on the blocking pool, holding the slot until done.
-    let permit = fetch_slot().await?;
+    let permit = tokio::time::timeout_at(deadline, fetch_slot())
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let (image, _) = decode_upright(&rendered.png)
