@@ -881,6 +881,11 @@ async fn ingest_file(
         );
     }
 
+    // Hash again now that extraction is done. The hash taken at the top stays
+    // the resync fast path, but it only describes the bytes extracted if the
+    // file did not change in between (PR 278 review).
+    let (content_hash, changed_during_ingest) = settled_hash(content_hash, file_content_hash(path));
+
     // Update metadata with source info + extra metadata.
     let mut file_meta = json!({
         "source": "local",
@@ -915,6 +920,14 @@ async fn ingest_file(
             "failed to persist source metadata for {}/{doc_key}: {e}; document content, chunks and embeddings have already committed; inspect state before retrying",
             profile.metadata
         ))?;
+
+    if changed_during_ingest {
+        // Stored with a null hash above, so the next resync re-ingests it.
+        bail!(
+            "{} changed during ingest; its stored content_hash was left empty, ingest it again",
+            path.display()
+        );
+    }
 
     Ok(json!({
         "num_chunks": result.chunk_count,
@@ -1058,6 +1071,23 @@ fn file_content_hash(path: &Path) -> Option<String> {
     )
 }
 
+/// The `content_hash` to stamp after extraction, and whether the file changed
+/// while it was being ingested.
+///
+/// `before` is the digest taken ahead of extraction (it also drives the
+/// unchanged-file skip); `after` is the file hashed again once the pipeline
+/// finished. Stamping `before` over a file that was swapped in between would
+/// label the new bytes' figures with the old digest, and `db.figure` would
+/// refuse them as `changed`. So on a mismatch nothing is stamped: a null hash
+/// makes the next resync re-ingest the file (PR 278 review).
+fn settled_hash(before: Option<String>, after: Option<String>) -> (Option<String>, bool) {
+    if before == after {
+        (before, false)
+    } else {
+        (None, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
@@ -1175,6 +1205,23 @@ mod tests {
         merge_extra_metadata(&mut doc, Some(&extra));
         assert_eq!(doc["source_path"], "/real/a.pdf");
         assert_eq!(doc["topic"], "lakes");
+    }
+
+    #[test]
+    fn a_file_that_changed_during_ingest_is_not_stamped() {
+        let a = Some("aa".repeat(32));
+        let b = Some("bb".repeat(32));
+        // Same bytes before and after: stamped as today.
+        assert_eq!(
+            super::settled_hash(a.clone(), a.clone()),
+            (a.clone(), false)
+        );
+        // Swapped between hashing and extraction: no hash, and it is reported.
+        assert_eq!(super::settled_hash(a.clone(), b.clone()), (None, true));
+        // Vanished or unreadable afterwards.
+        assert_eq!(super::settled_hash(a, None), (None, true));
+        // Never readable: nothing to stamp, nothing changed.
+        assert_eq!(super::settled_hash(None, None), (None, false));
     }
 
     #[test]
