@@ -383,6 +383,29 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
     );
 }
 
+#[tokio::test]
+async fn the_instructions_name_the_refusals_that_pass() {
+    // A policy refusal repeats, but a full gate, a shutdown or an unreachable
+    // database reports the endpoint's state at that moment. Saying every
+    // refusal repeats was wrong (CodeRabbit on #281).
+    let router = router(ok_fake());
+    let body = modern_body(42, "server/discover", json!({}), meta("2026-07-28", "t"));
+    let (status, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "server/discover", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let instructions = value["result"]["instructions"].as_str().unwrap_or_default();
+    for code in ["MCP_BUSY", "MCP_SHUTTING_DOWN", "DATABASE_UNAVAILABLE"] {
+        assert!(
+            instructions.contains(code),
+            "{code} missing: {instructions}"
+        );
+    }
+}
+
 #[test]
 fn the_directive_check_catches_a_planted_instruction() {
     let found = directive_phrases("Orient yourself. Call this first in a new session.");

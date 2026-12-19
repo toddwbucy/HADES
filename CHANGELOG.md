@@ -459,6 +459,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `task_show` no longer claims to include the log and relationships, which it
   never returned. The same doc now lists every kind of stored thing against
   its MCP route.
+  The server instructions no longer say every refusal repeats: `MCP_BUSY`,
+  `MCP_SHUTTING_DOWN` and `DATABASE_UNAVAILABLE` describe the endpoint at
+  that moment, not the request (CodeRabbit on #281).
 
 - Binary files now carry `content_hash`, taken over their raw bytes, so
   unchanged PDFs and images are skipped on resync (s16, with figures inside

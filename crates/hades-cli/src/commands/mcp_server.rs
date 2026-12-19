@@ -1789,8 +1789,11 @@ impl ServerHandler for HadesMcpServer {
              the operator's provisioning prefixes, including when `db` is omitted, \
              and `ingest_start` reads only from specific directories. \
              `db_schema_init` seeds only a database with no schema yet; it never \
-             replaces one. A refusal names what would have been permitted, and the \
-             same request is refused again.\n\n\
+             replaces one. A policy refusal names what would have been permitted, and \
+             the same request is refused again. `MCP_BUSY` (every dispatch slot in \
+             use), `MCP_SHUTTING_DOWN` and `DATABASE_UNAVAILABLE` report the \
+             endpoint's state at that moment, and the same request can succeed \
+             once it changes.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
