@@ -529,17 +529,9 @@ impl Pipeline {
         })
     }
 
-    /// Extraction options for a document: the configured ones, plus the
-    /// crop of each picture when the profile has somewhere to put figures.
-    /// Crops are up to about 1 MiB each, so a profile without figure
-    /// collections never asks for them.
+    /// Extraction options for a document, see [`options_for`].
     fn document_options(&self) -> ExtractOptions {
-        let profile = self.config.profile;
-        ExtractOptions {
-            include_image_bytes: self.config.extract_options.include_image_bytes
-                || (profile.figures.is_some() && profile.figure_embeddings.is_some()),
-            ..self.config.extract_options.clone()
-        }
+        options_for(self.config.extract_options.clone(), self.config.profile)
     }
 
     /// Chunk extracted text, embed chunks and the pictures inside it, store in
@@ -1057,6 +1049,25 @@ fn embedding_doc(
     doc
 }
 
+/// Extraction options for a document: the caller's, plus the crop of each
+/// picture when the profile has somewhere to put figures. Crops are up to
+/// about 1 MiB each, so a profile without figure collections never asks for
+/// them.
+///
+/// A profile that stores figures also switches pictures on. The CLI passes
+/// `ExtractOptions::default()`, which has `extract_images` off, and the
+/// extractor reports no pictures then; crops without pictures are meaningless,
+/// so the figure path must not depend on the caller remembering (s16 live
+/// check: 7 PDFs ingested with 0 figures).
+fn options_for(base: ExtractOptions, profile: &CollectionProfile) -> ExtractOptions {
+    let stores_figures = profile.figures.is_some() && profile.figure_embeddings.is_some();
+    ExtractOptions {
+        extract_images: base.extract_images || stores_figures,
+        include_image_bytes: base.include_image_bytes || stores_figures,
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,6 +1108,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The CLI hands the pipeline `ExtractOptions::default()`, which asks for
+    /// no pictures. A profile that stores figures must still get them, and
+    /// crops without pictures would be meaningless (s16 live check: 7 PDFs,
+    /// 0 figures).
+    #[test]
+    fn a_figure_profile_turns_pictures_on_over_default_options() {
+        let profile = CollectionProfile::get("default").unwrap();
+        let options = options_for(ExtractOptions::default(), profile);
+        assert!(options.extract_images);
+        assert!(options.include_image_bytes);
+    }
+
+    /// A profile with nowhere to put figures leaves the caller's options alone.
+    #[test]
+    fn a_profile_without_figures_leaves_default_options_alone() {
+        let profile = CollectionProfile::get("codebase").unwrap();
+        let options = options_for(ExtractOptions::default(), profile);
+        assert!(!options.extract_images);
+        assert!(!options.include_image_bytes);
     }
 
     /// Stored document rows must satisfy the actual search reader, not just

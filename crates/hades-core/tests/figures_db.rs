@@ -60,9 +60,15 @@ impl ExtractionService for Extractor {
             .lock()
             .unwrap()
             .push(request.get_ref().include_image_bytes);
+        // Like the real extractor, report pictures only when asked for them.
+        let images = if request.get_ref().extract_images {
+            self.images.clone()
+        } else {
+            Vec::new()
+        };
         Ok(Response::new(ExtractResponse {
             full_text: self.text.into(),
-            images: self.images.clone(),
+            images,
             metadata: [("extractor".into(), "docling".into())].into(),
             ..Default::default()
         }))
@@ -511,8 +517,10 @@ async fn reingesting_a_text_document_clears_its_stale_figures() {
         let result = h.pipeline.process_document(&path, "paper", &OneChunk).await;
         assert!(result.success, "{result:?}");
         assert_eq!(result.chunk_count, 1);
-        // Pictures were not requested for a text file.
-        assert_eq!(*h.asked_for_images.lock().unwrap(), [false]);
+        // Under a figure profile every document asks for pictures, since the
+        // pipeline cannot tell from the extension which ones hold any; the
+        // extractor finds none in a text file.
+        assert_eq!(*h.asked_for_images.lock().unwrap(), [true]);
         assert!(rows(&pool, "figures", "paper").await.is_empty());
         assert!(rows(&pool, "figure_embeddings", "paper").await.is_empty());
         assert_eq!(rows(&pool, "figures", "other").await.len(), 1);
@@ -1358,6 +1366,39 @@ async fn a_pdf_figure_is_stored_and_linked_to_its_passage() {
             .collect();
         assert_eq!(images.len(), 1, "{requests:?}");
         assert_eq!(images[0]["task"], "retrieval.passage");
+    })
+    .await;
+}
+
+/// The CLI builds its pipeline with `ExtractOptions::default()`, which asks
+/// for no pictures; the harness does the same. A PDF must still get its
+/// figures, so the pipeline has to ask the extractor for them itself.
+#[tokio::test]
+async fn a_pdf_stores_its_figures_when_the_caller_passes_default_options() {
+    with_temp_db("figures_pdf_cli", Fixtures::Empty, |pool| async move {
+        create_profile_collections(&pool).await;
+        // `harness_with` sets `extract_options: Default::default()` itself.
+        let h = harness_with(
+            pool.clone(),
+            PDF_TEXT,
+            vec![crop(0, image_bytes(image::ImageFormat::Jpeg, 30), 6, "")],
+            &["text", "image"],
+            PipelineConfig::default(),
+            None,
+            &[],
+        )
+        .await;
+        let path = write(h.dir.path(), "paper.pdf", b"%PDF-1.7 stand-in");
+
+        let result = h
+            .pipeline
+            .process_document(&path, "paper", &AtPlaceholder)
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!((result.figures, result.figures_skipped), (1, 0));
+        assert_eq!(*h.asked_for_images.lock().unwrap(), [true]);
+        assert_eq!(*h.asked_for_bytes.lock().unwrap(), [true]);
+        assert_eq!(rows(&pool, "figures", "paper").await.len(), 1);
     })
     .await;
 }
