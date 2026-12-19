@@ -9,7 +9,14 @@ answer, so a second model judging answers would measure that model too.
 
 Runs from any machine that can reach the endpoint. The MCP client is the
 deployment check's, so the same rules hold: HTTPS, or plain HTTP to loopback
-only (an SSH tunnel to the server). Never drops data. With --ingest it creates
+only (an SSH tunnel to the server). Never drops data.
+
+A question may also name figures (s17). It is then scored on the `figures`
+list of the same db_query call, within its top FIGURE_TOP. A figure is named by
+its document, plus its page when it sits inside a PDF: the figure index in
+`figure_key` follows the extractor's picture order, which an extractor update
+could shift, while the document and page cannot move. One figure question
+outside the top FIGURE_TOP fails the run. With --ingest it creates
 the database, seeds it, and ingests a folder the server may read.
 """
 import argparse
@@ -24,6 +31,8 @@ import unicodedata
 LIMIT = 10
 TOP = 5
 PASS_AT_FIVE = 15
+# Figures listed per search, and the rank a figure question must reach (s17).
+FIGURE_TOP = 3
 # `default` sends no hybrid at all and scores whatever the server picks when a
 # caller does not say (s20). Each mode records the hybrid_applied it got back.
 MODES = {'plain': False, 'hybrid': True, 'default': None}
@@ -57,6 +66,17 @@ def rank_of(hits, expected):
     return None
 
 
+def rank_of_figure(figures, expected):
+    """1-based rank of the first figure matching an expected document, and page when one is named."""
+    for rank, figure in enumerate(figures, 1):
+        if not isinstance(figure, dict) or not isinstance(figure.get('parent_key'), str):
+            continue
+        for item in expected:
+            if figure['parent_key'] == item['doc'] and ('page_no' not in item or figure.get('page_no') == item['page_no']):
+                return rank
+    return None
+
+
 def summarize(ranks):
     """Hits at 1 and at TOP, and mean reciprocal rank over LIMIT, for the scored questions."""
     count = len(ranks)
@@ -66,9 +86,21 @@ def summarize(ranks):
             'mrr': round(sum(1 / rank for rank in ranks if rank) / count, 4) if count else 0.0}
 
 
-def passes(summary, bar=PASS_AT_FIVE):
-    """s14's bar: enough scored questions answered within the top five."""
-    return summary['hit_at_5'] >= bar
+def summarize_figures(ranks):
+    """Hits at 1 and at FIGURE_TOP, and mean reciprocal rank, for the scored figure questions."""
+    count = len(ranks)
+    return {'scored': count,
+            'hit_at_1': sum(1 for rank in ranks if rank == 1),
+            'hit_at_3': sum(1 for rank in ranks if rank is not None and rank <= FIGURE_TOP),
+            'mrr': round(sum(1 / rank for rank in ranks if rank) / count, 4) if count else 0.0}
+
+
+def passes(report, bar=PASS_AT_FIVE):
+    """s14's text bar in plain mode, and every scored figure question within the top FIGURE_TOP (s17)."""
+    plain = report['plain']
+    figures_found = all(row['figure_rank'] is not None and row['figure_rank'] <= FIGURE_TOP
+                        for row in plain['questions'] if row.get('figure_scored'))
+    return plain['summary']['hit_at_5'] >= bar and figures_found
 
 
 def load_questions(path):
@@ -94,8 +126,18 @@ def load_questions(path):
         if not isinstance(row.get('scored'), bool):
             raise ValueError(qid + ': scored must be true or false')
         expected = row.get('expected')
-        if not isinstance(expected, list) or (row['scored'] and not expected):
-            raise ValueError(qid + ': a scored question needs at least one expected passage')
+        figures = row.get('expected_figures', [])
+        if not isinstance(expected, list) or not isinstance(figures, list):
+            raise ValueError(qid + ': expected and expected_figures must be lists')
+        if row['scored'] and not expected and not figures:
+            raise ValueError(qid + ': a scored question needs an expected passage or an expected figure')
+        for item in figures:
+            if not isinstance(item, dict) or not isinstance(item.get('doc'), str) or not item['doc']:
+                raise ValueError(qid + ': each expected figure names its document')
+            page = item.get('page_no')
+            # bool is an int in Python, and `true` is no page number.
+            if 'page_no' in item and (isinstance(page, bool) or not isinstance(page, int) or page < 1):
+                raise ValueError(qid + ': an expected figure page must be a whole number from 1')
         for item in expected:
             if not isinstance(item, dict) or not isinstance(item.get('doc'), str) or not item['doc']:
                 raise ValueError(qid + ': each expected passage names its document')
@@ -105,13 +147,17 @@ def load_questions(path):
 
 
 def query(client, database, text, hybrid):
-    """One db_query over the default profile: the hits as a list, and hybrid_applied."""
-    params = {'db': database, 'text': text, 'collection': 'default', 'limit': LIMIT}
+    """One db_query over the default profile: the hits, hybrid_applied, and the figures list."""
+    params = {'db': database, 'text': text, 'collection': 'default', 'limit': LIMIT, 'figure_limit': FIGURE_TOP}
     if hybrid is not None:
         params['hybrid'] = hybrid
     found = client.call('db_query', params)
     hits = found.get('results', [])
-    return (hits if isinstance(hits, list) else []), found.get('hybrid_applied')
+    # No list at all (an older server, or a managed database's unsupported
+    # profile) leaves every figure question a miss, never a skipped one.
+    figures = found.get('figures', [])
+    return (hits if isinstance(hits, list) else []), found.get('hybrid_applied'), \
+        (figures if isinstance(figures, list) else [])
 
 
 def score(client, database, questions):
@@ -121,14 +167,23 @@ def score(client, database, questions):
         rows, applied = [], set()
         for row in questions:
             started = time.monotonic()
-            hits, used = query(client, database, row['text'], hybrid)
+            hits, used, figures = query(client, database, row['text'], hybrid)
             applied.add(used)
+            expected_figures = row.get('expected_figures', [])
             rank = rank_of(hits, row['expected']) if row['expected'] else None
+            figure_rank = rank_of_figure(figures, expected_figures) if expected_figures else None
             rows.append({'id': row['id'], 'scored': row['scored'], 'rank': rank,
+                         'text_scored': row['scored'] and bool(row['expected']),
+                         'figure_scored': row['scored'] and bool(expected_figures),
+                         'figure_rank': figure_rank,
                          'seconds': round(time.monotonic() - started, 2),
                          'top': [{'doc': hit.get('parent_key'), 'chunk': hit.get('chunk_index'),
-                                  'score': hit.get('score')} for hit in hits[:TOP] if isinstance(hit, dict)]})
-        report[mode] = {'summary': summarize([r['rank'] for r in rows if r['scored']]),
+                                  'score': hit.get('score')} for hit in hits[:TOP] if isinstance(hit, dict)],
+                         'top_figures': [{'figure_key': figure.get('figure_key'), 'doc': figure.get('parent_key'),
+                                          'page_no': figure.get('page_no'), 'score': figure.get('score')}
+                                         for figure in figures if isinstance(figure, dict)]})
+        report[mode] = {'summary': summarize([r['rank'] for r in rows if r['text_scored']]),
+                        'figure_summary': summarize_figures([r['figure_rank'] for r in rows if r['figure_scored']]),
                         'hybrid_applied': sorted(applied, key=str), 'questions': rows}
     return report
 
@@ -183,7 +238,8 @@ def main():
             ingest(client, args.database, args.ingest, args.timeout, report)
         report.update(score(client, args.database, questions))
         report['pass_bar'] = {'mode': 'plain', 'hit_at_5': PASS_AT_FIVE}
-        report['success'] = passes(report['plain']['summary'])
+        report['pass_bar']['figures'] = 'every scored figure question within the top %d figures' % FIGURE_TOP
+        report['success'] = passes(report)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         report['error'] = str(error)
     encoded = json.dumps(report, indent=2) + '\n'
