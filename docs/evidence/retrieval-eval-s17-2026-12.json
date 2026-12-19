@@ -1,0 +1,412 @@
+{
+ "schema": "hades-retrieval-eval/1",
+ "step": "s17",
+ "date_utc": "2026-12-19",
+ "machine": "VM 180 (RTX 2000 Ada 16 GiB, gpu2 profile, ArangoDB 3.12.14 behind roproxy and rwproxy), main at ba41e82",
+ "client": "the laptop, over the MCP endpoint on port 10443 (bearer token), through an SSH tunnel",
+ "questions": "docs/evaluation/s17-questions.json (28 questions: the 19 s14 text questions, q20 scored on figures, f01 to f08)",
+ "pass_rule": "15 of 19 text questions find an accepted passage in the top 5, plain mode (s14 bar). s17 acceptance: 18 of 19.",
+ "figure_pass_rule": "every scored figure question finds an accepted figure in the top 3 of the figures list, plain mode",
+ "ingest": {
+  "tool": "MCP ingest_start",
+  "database": "mcp_s17_check",
+  "files": 12,
+  "stored": 12,
+  "failed": 0,
+  "job_status": "completed",
+  "seconds": 435
+ },
+ "scripted": {
+  "success": true,
+  "plain": {
+   "summary": {
+    "scored": 19,
+    "hit_at_1": 8,
+    "hit_at_5": 18,
+    "mrr": 0.6268
+   },
+   "figure_summary": {
+    "scored": 9,
+    "hit_at_1": 7,
+    "hit_at_3": 9,
+    "mrr": 0.8889
+   },
+   "hybrid_applied": [
+    false
+   ]
+  },
+  "hybrid": {
+   "summary": {
+    "scored": 19,
+    "hit_at_1": 12,
+    "hit_at_5": 18,
+    "mrr": 0.7675
+   },
+   "figure_summary": {
+    "scored": 9,
+    "hit_at_1": 7,
+    "hit_at_3": 9,
+    "mrr": 0.8889
+   },
+   "hybrid_applied": [
+    true
+   ]
+  },
+  "default": {
+   "summary": {
+    "scored": 19,
+    "hit_at_1": 12,
+    "hit_at_5": 18,
+    "mrr": 0.7675
+   },
+   "figure_summary": {
+    "scored": 9,
+    "hit_at_1": 7,
+    "hit_at_3": 9,
+    "mrr": 0.8889
+   },
+   "hybrid_applied": [
+    true
+   ]
+  },
+  "figure_questions_plain": [
+   {
+    "id": "q20",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "photo-lake_fig_0",
+      "doc": "photo-lake",
+      "page_no": null,
+      "score": 0.507122592980036
+     },
+     {
+      "figure_key": "2611_06500_fig_1",
+      "doc": "2611_06500",
+      "page_no": 2,
+      "score": 0.3695159119536824
+     },
+     {
+      "figure_key": "2611_06500_fig_5",
+      "doc": "2611_06500",
+      "page_no": 17,
+      "score": 0.3651418457937339
+     }
+    ]
+   },
+   {
+    "id": "f01",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "2608_17528_fig_5",
+      "doc": "2608_17528",
+      "page_no": 10,
+      "score": 0.6852926473416641
+     },
+     {
+      "figure_key": "2608_17528_fig_11",
+      "doc": "2608_17528",
+      "page_no": 20,
+      "score": 0.5707212715921615
+     },
+     {
+      "figure_key": "2608_17528_fig_10",
+      "doc": "2608_17528",
+      "page_no": 19,
+      "score": 0.5324594333315126
+     }
+    ]
+   },
+   {
+    "id": "f02",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "2608_17528_fig_0",
+      "doc": "2608_17528",
+      "page_no": 1,
+      "score": 0.8098562277541711
+     },
+     {
+      "figure_key": "2608_17528_fig_11",
+      "doc": "2608_17528",
+      "page_no": 20,
+      "score": 0.6447527566615275
+     },
+     {
+      "figure_key": "2608_17528_fig_1",
+      "doc": "2608_17528",
+      "page_no": 3,
+      "score": 0.6399668229741854
+     }
+    ]
+   },
+   {
+    "id": "f03",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "2611_06500_fig_3",
+      "doc": "2611_06500",
+      "page_no": 10,
+      "score": 0.7696215017966985
+     },
+     {
+      "figure_key": "tapered_tar_fig_0",
+      "doc": "tapered_tar",
+      "page_no": null,
+      "score": 0.4840734231434712
+     },
+     {
+      "figure_key": "Tapered_Language_Models_2606_23670_fig_0",
+      "doc": "Tapered_Language_Models_2606_23670",
+      "page_no": 1,
+      "score": 0.4674300897406737
+     }
+    ]
+   },
+   {
+    "id": "f04",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "2611_06500_fig_2",
+      "doc": "2611_06500",
+      "page_no": 5,
+      "score": 0.7445667445228757
+     },
+     {
+      "figure_key": "2608_17528_fig_1",
+      "doc": "2608_17528",
+      "page_no": 3,
+      "score": 0.5466791410315454
+     },
+     {
+      "figure_key": "diagram-agent_fig_0",
+      "doc": "diagram-agent",
+      "page_no": null,
+      "score": 0.5350007795441795
+     }
+    ]
+   },
+   {
+    "id": "f05",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "Geometric_Signatures_of_Reasoning_2607_01571_fig_0",
+      "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+      "page_no": 2,
+      "score": 0.7352050023006136
+     },
+     {
+      "figure_key": "Geometric_Signatures_of_Reasoning_2607_01571_fig_2",
+      "doc": "Geometric_Signatures_of_Reasoning_2607_01571",
+      "page_no": 10,
+      "score": 0.65904953209175
+     },
+     {
+      "figure_key": "Tapered_Language_Models_2606_23670_fig_1",
+      "doc": "Tapered_Language_Models_2606_23670",
+      "page_no": 2,
+      "score": 0.5132010069966105
+     }
+    ]
+   },
+   {
+    "id": "f06",
+    "figure_rank": 2,
+    "top_figures": [
+     {
+      "figure_key": "tapered_tar_fig_1",
+      "doc": "tapered_tar",
+      "page_no": null,
+      "score": 0.6784621879076663
+     },
+     {
+      "figure_key": "page-render-tapered-p2_fig_0",
+      "doc": "page-render-tapered-p2",
+      "page_no": null,
+      "score": 0.6639924801258612
+     },
+     {
+      "figure_key": "Tapered_Language_Models_2606_23670_fig_1",
+      "doc": "Tapered_Language_Models_2606_23670",
+      "page_no": 2,
+      "score": 0.6535500743929507
+     }
+    ]
+   },
+   {
+    "id": "f07",
+    "figure_rank": 2,
+    "top_figures": [
+     {
+      "figure_key": "tapered_tar_fig_3",
+      "doc": "tapered_tar",
+      "page_no": null,
+      "score": 0.8100261717827303
+     },
+     {
+      "figure_key": "Tapered_Language_Models_2606_23670_fig_3",
+      "doc": "Tapered_Language_Models_2606_23670",
+      "page_no": 9,
+      "score": 0.7910269251824302
+     },
+     {
+      "figure_key": "chart-tapered-p9_fig_0",
+      "doc": "chart-tapered-p9",
+      "page_no": null,
+      "score": 0.7699767744774163
+     }
+    ]
+   },
+   {
+    "id": "f08",
+    "figure_rank": 1,
+    "top_figures": [
+     {
+      "figure_key": "diagram-agent_fig_0",
+      "doc": "diagram-agent",
+      "page_no": null,
+      "score": 0.7511114819833401
+     },
+     {
+      "figure_key": "2607_08716_fig_0",
+      "doc": "2607_08716",
+      "page_no": 4,
+      "score": 0.7223190058865859
+     },
+     {
+      "figure_key": "2607_08716_fig_1",
+      "doc": "2607_08716",
+      "page_no": 4,
+      "score": 0.6195479541728333
+     }
+    ]
+   }
+  ],
+  "modes_agree_on_figures": true
+ },
+ "findings": [
+  "f06 and f07 rank 2, behind a figure from tapered.tar.gz. The archive holds the same pictures as the paper LaTeX source, but db_figure cannot render an archive figure (no page or region), so the key leaves archive copies out by rule and both questions score rank 2.",
+  "The Sonnet session fetched 2 of the 9 figures it named with db_figure (q20, which has no caption, and f06). For the other 7 it matched the caption and said so. All 9 named figures match the key."
+ ],
+ "agent": {
+  "note": "A separate Claude Code session on Sonnet with no built-in tools, no user settings, hooks or memory, given only the database name and the 9 figure question texts, and the read-only HADES MCP tools plus db_figure. Answers were checked against the key afterwards.",
+  "model": "sonnet",
+  "allowed_tools": [
+   "db_collections",
+   "db_count",
+   "db_get",
+   "db_list",
+   "db_lookup",
+   "db_query",
+   "db_figure",
+   "graph_list",
+   "graph_neighbors",
+   "graph_traverse",
+   "orient",
+   "reading_context"
+  ],
+  "tool_calls": {
+   "db_query": 9,
+   "db_figure": 2
+  },
+  "seconds": 18.2,
+  "cost_usd": 0.26,
+  "scored_correct": 9,
+  "scored": 9,
+  "invented_figure_keys": 0,
+  "fetched": 2,
+  "answers": [
+   {
+    "id": "q20",
+    "figure_key": "photo-lake_fig_0",
+    "parent_key": "photo-lake",
+    "page_no": null,
+    "matches_key": true,
+    "fetched_with_db_figure": true,
+    "description": "A photograph of a blue mountain lake with snow-capped peaks in the distance, with red leafy branches in sharp focus in the foreground."
+   },
+   {
+    "id": "f01",
+    "figure_key": "2608_17528_fig_5",
+    "parent_key": "2608_17528",
+    "page_no": 10,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "GPU timelines for Sync, Async and Collocated Async RL, showing full rollouts, partial rollouts and updates scheduled across GPUs (matched from the caption and text, not viewed)."
+   },
+   {
+    "id": "f02",
+    "figure_key": "2608_17528_fig_0",
+    "parent_key": "2608_17528",
+    "page_no": 1,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "The Agent Lightning v1.0 framework diagram: harnesses such as OpenHands, SWE-agent and mini connect through the API Gateway, Rollout Controller and Customized Trainer to the Inference Engine and Training Engine (matched from the caption and OCR text, not viewed)."
+   },
+   {
+    "id": "f03",
+    "figure_key": "2611_06500_fig_3",
+    "parent_key": "2611_06500",
+    "page_no": 10,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "Line chart of F1 and compression rate against the number of latent tokens (8 to 128) on NQ; F1 rises from 26.34 to 31.45 (matched from the caption and OCR text, not viewed)."
+   },
+   {
+    "id": "f04",
+    "figure_key": "2611_06500_fig_2",
+    "parent_key": "2611_06500",
+    "page_no": 5,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "Three-part overview of Coca-Cola: a context-aware encoder with a latent adapter, action-preserving training against a frozen target agent, and inference that replaces raw tool observations with latent tokens (matched from the caption and OCR text, not viewed)."
+   },
+   {
+    "id": "f05",
+    "figure_key": "Geometric_Signatures_of_Reasoning_2607_01571_fig_0",
+    "parent_key": "Geometric_Signatures_of_Reasoning_2607_01571",
+    "page_no": 2,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "Overview figure of chain-of-thought trajectories in hidden-state space for easy and hard questions, with a histogram of effective dimension separating the easy and hard groups (matched from the caption and OCR text, not viewed)."
+   },
+   {
+    "id": "f06",
+    "figure_key": "page-render-tapered-p2_fig_0",
+    "parent_key": "page-render-tapered-p2",
+    "page_no": null,
+    "matches_key": true,
+    "fetched_with_db_figure": true,
+    "description": "Diagrams of three stacked MLP blocks in Uniform (16.28), A: Wider-early (15.96), B: Wider-late (17.29) and C: Wider-middle (16.61) layouts, with the perplexity shown above each."
+   },
+   {
+    "id": "f07",
+    "figure_key": "Tapered_Language_Models_2606_23670_fig_3",
+    "parent_key": "Tapered_Language_Models_2606_23670",
+    "page_no": 9,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "Two-panel line chart (Block and MLP) of cosine similarity against relative layer depth for GPT-2 models from 124M to 1.5B parameters (matched from the caption and OCR text, not viewed). The same chart also appears as chart-tapered-p9_fig_0 and tapered_tar_fig_3."
+   },
+   {
+    "id": "f08",
+    "figure_key": "2607_08716_fig_0",
+    "parent_key": "2607_08716",
+    "page_no": 4,
+    "matches_key": true,
+    "fetched_with_db_figure": false,
+    "description": "System diagram in which an action agent and a memory agent run in one orchestration loop inside a tmux and docker container environment (matched from the caption and OCR text, not viewed). A standalone copy of the same diagram exists as diagram-agent_fig_0."
+   }
+  ]
+ },
+ "gpu": {
+  "card": "RTX 2000 Ada, 16380 MiB",
+  "peak_mib": 9712,
+  "sampler": "nvidia-smi every 1 s, nvidia-gpu-metrics.timer paused for the run"
+ }
+}

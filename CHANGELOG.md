@@ -19,6 +19,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `scripts/check_retrieval_eval.py` scores figure questions on `db_query`'s
+  `figures` list (s17). A figure is named by its document, plus its page when it
+  sits inside a PDF, and one figure question outside the top 3 fails the run.
+  `docs/evaluation/s17-questions.json` is the new default set: the 19 s14 text
+  questions, q20 scored on figures, and eight figure questions. On VM 180 all 9
+  figure questions land in the top 3 and the text questions stay at 18 of 19.
 - Figures inside PDFs (s16). The `content_hash` change that goes with it is
   under Changed.
   The extractor now reports each picture's `text_offset` (the byte offset of
