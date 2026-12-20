@@ -75,6 +75,14 @@ message ExtractRequest {
   // Send each picture's crop in ImageRef.image. Off by default: a crop is up
   // to about 1 MiB, and only figure ingest from PDFs has a use for it.
   bool include_image_bytes = 9;
+
+  // With include_image_bytes, send only the crop whose SHA-256 (lowercase hex,
+  // over the JPEG bytes sent) is this value, and the first one when two
+  // pictures are identical. Every picture is still listed, the others with an
+  // empty image. Empty sends every crop. A stored figure from a DOCX or PPTX
+  // records no page or region to render, so db_figure reopens it this way
+  // (s28). An older extractor ignores the field and the client still matches.
+  string only_image_sha256 = 10;
 }
 
 // Extracted content from a document.

@@ -273,6 +273,7 @@ impl ExtractionClient {
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
             include_image_bytes: options.include_image_bytes,
+            only_image_sha256: options.only_image_sha256.clone().unwrap_or_default(),
         };
 
         self.do_extract(request).await
@@ -299,6 +300,7 @@ impl ExtractionClient {
             use_ocr: options.use_ocr,
             include_reading_document: options.include_reading_document,
             include_image_bytes: options.include_image_bytes,
+            only_image_sha256: options.only_image_sha256.clone().unwrap_or_default(),
         };
 
         self.do_extract(request).await
@@ -514,6 +516,10 @@ pub struct ExtractOptions {
     /// Ask for each picture's JPEG crop in `ImageRef.image`. Off in `all()`
     /// because a crop is up to about 1 MiB and few callers want one.
     pub include_image_bytes: bool,
+    /// With `include_image_bytes`, ask for only the crop whose SHA-256 is this
+    /// lowercase hex value (s28). An extractor built before s28 ignores it and
+    /// sends every crop, so a caller still checks the hash of what comes back.
+    pub only_image_sha256: Option<String>,
 }
 
 impl ExtractOptions {
@@ -531,6 +537,7 @@ impl ExtractOptions {
             use_ocr: false,
             include_reading_document: false,
             include_image_bytes: false,
+            only_image_sha256: None,
         }
     }
 }

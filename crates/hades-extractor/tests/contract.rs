@@ -2076,6 +2076,90 @@ async fn a_render_whose_client_gives_up_while_queued_frees_its_slot() {
     assert_eq!(h.shared.renders.load(Ordering::SeqCst), 0);
 }
 
+/// An `Extract` naming one picture by hash is `db_figure`'s, not an
+/// ingest's (s28). It is admitted against the render cap, so a second one is
+/// refused at once rather than queued, and it waits for a worker in the
+/// caller's future, so one abandoned while queued gives back its slot and
+/// never converts. Detached like an ingest file, abandoned figure opens of a
+/// large deck would hold `Extract` slots until each whole conversion ended
+/// and get the ingest's next files refused (s28 final review).
+#[tokio::test]
+async fn a_figure_extract_takes_a_render_slot_and_frees_it_when_dropped() {
+    let s = Service::new(&[("HADES_EXTRACTOR_WORKERS", "1")]);
+    let cap = s.service.requests_in_flight_cap();
+    s.shared.set_mode(Mode::Block);
+    let deck = s.file("deck.md", b"# deck\n");
+    let figure = || ExtractRequest {
+        file_path: deck.to_string_lossy().into_owned(),
+        extract_images: true,
+        include_image_bytes: true,
+        only_image_sha256: "ab".repeat(32),
+        ..Default::default()
+    };
+
+    // An ingest holds the only worker.
+    let service = s.service.clone();
+    let ingest = tokio::spawn(async move {
+        ExtractionService::extract(&*service, tonic::Request::new(upload("a.md", b"# a\n"))).await
+    });
+    until("the ingest to take the worker", || {
+        s.shared.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // One figure open is admitted and queues for the worker.
+    let service = s.service.clone();
+    let req = figure();
+    let mut queued =
+        Box::pin(
+            async move { ExtractionService::extract(&*service, tonic::Request::new(req)).await },
+        );
+    tokio::select! {
+        biased;
+        answer = &mut queued => panic!("a figure open finished with the only worker busy: {answer:?}"),
+        _ = until("the figure open to be admitted", || s.service.in_flight() == 2) => {}
+    }
+    // A second is past the render cap of one per worker.
+    let refused = ExtractionService::extract(&*s.service, tonic::Request::new(figure()))
+        .await
+        .expect_err("a second figure open was admitted past the render cap");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+
+    // Ingest files are still admitted up to their own cap beside it.
+    let mut files = Vec::new();
+    for i in 1..cap {
+        let service = s.service.clone();
+        let name = format!("f{i}.md");
+        files.push(tokio::spawn(async move {
+            ExtractionService::extract(&*service, tonic::Request::new(upload(&name, b"# f\n")))
+                .await
+        }));
+    }
+    until("every ingest file to be admitted", || {
+        s.service.in_flight() == cap + 1
+    })
+    .await;
+
+    // The agent gives up: the queued figure open frees its slot at once.
+    drop(queued);
+    until("the abandoned figure open to give back its slot", || {
+        s.service.in_flight() == cap
+    })
+    .await;
+
+    s.shared.gate.release();
+    ingest.await.unwrap().unwrap();
+    for file in files {
+        file.await.unwrap().unwrap();
+    }
+    until("the work to finish", || s.service.in_flight() == 0).await;
+    assert_eq!(
+        s.shared.started.load(Ordering::SeqCst),
+        cap,
+        "the abandoned figure open must not convert once a worker frees"
+    );
+}
+
 #[tokio::test]
 async fn render_of_a_missing_file_is_not_found() {
     let mut h = harness(&[]).await;

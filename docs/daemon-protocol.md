@@ -278,7 +278,7 @@ change `results` only.
 
 | Field           | Type     | Description |
 |-----------------|----------|-------------|
-| `figures`       | `array`  | Up to `figure_limit` entries. Each has `figure_key`, `parent_key`, `kind`, `page_no`, `class_name`, `caption`, `ocr_text` (cut to 500 characters), `chunk_key`, `source_rel` and `score`. No entry carries an image or the absolute `source_path`. Fetch a picture with `db.figure` |
+| `figures`       | `array`  | Up to `figure_limit` entries. Each has `figure_key`, `parent_key`, `kind`, `page_no`, `class_name`, `caption`, `ocr_text` (cut to 500 characters), `chunk_key`, `source_rel`, `openable`, `not_openable` and `score`. No entry carries an image or the absolute `source_path`. Fetch a picture with `db.figure` |
 | `figure_count`  | `int`    | Length of `figures` |
 | `figures_state` | `string` | Why `figures` holds what it holds. See below |
 | `figures_error` | `string` | Present only when `figures_state` is `failed`. Names the cause |
@@ -295,6 +295,14 @@ change `results` only.
   request's time limit so the finished passages are still returned.
 - `unsupported_profile`: the database has a stored embedding profile (a managed
   database). Figures are not stored there yet.
+
+`openable` (s28) says whether the stored rows carry what `db.figure` needs to
+check the picture against its source. It is `true` for a `file` figure, and for
+a `figure` whose document has a `content_hash`. When it is `false`,
+`not_openable` names the cause, `no_content_hash` (a document ingested before
+s16). Otherwise `not_openable` is `null`. `openable` reads only the stored
+rows. The source file can still be gone, changed or outside this endpoint's
+attach roots when `db.figure` runs.
 
 ### `db.figure` (Agent)
 
@@ -333,8 +341,8 @@ starts with one of these reasons, then `: `, then the figure key and its
 | Reason                | Meaning |
 |-----------------------|---------|
 | `outside_attach_root` | The source path does not resolve inside an attach root. This includes a path that leaves a root through `..` or a symlink |
-| `changed`             | The SHA-256 of the file's bytes differs from the one stored at ingest (`image_sha256` for a `file`, the document's `content_hash` for a `figure`). Re-ingest the file |
-| `unavailable`         | The picture cannot be produced. See the PDF figure causes below |
+| `changed`             | The SHA-256 of the file's bytes differs from the one stored at ingest (`image_sha256` for a `file`, the document's `content_hash` for a `figure`). Re-ingest the file. For a `figure` from a source that is not a PDF, also: the file is unchanged but converting it again no longer yields a crop with the stored `image_sha256`, as after an extractor upgrade. A resync skips that file, and an ingest with `force` stores its figures again |
+| `unavailable`         | The picture cannot be produced. See the PDF and other-document causes below |
 | `missing`             | The file, or its document's `source_path`, is gone |
 | `too_large`           | The picture, scaled to 1,024 pixels, would still pass the response cap |
 
@@ -369,6 +377,38 @@ seconds. The wait for a render ends before the request deadline and gives
 `unavailable` (the service is busy). With too little of the request's time left
 to render in, the figure is `unavailable` before the extractor is contacted. The two fetch slots that `file` figures
 use cover the decode and encode of a render, not the wait for the extractor.
+
+**A figure inside any other document** (`kind: "figure"` from a DOCX, PPTX,
+HTML file or archive, s28) is found again in a fresh conversion of its source.
+Only a PDF can be rendered by region. A PPTX picture records its slide as
+`page_no` and a box on the slide, and those are not used. The checks run in
+this order:
+
+1. The attach scope, exactly as for a `file`.
+2. The document has a `content_hash`, as for a PDF figure.
+3. The figure has an `image_sha256`. Without one the reason is `unavailable`.
+4. The source file is read and hashed, holding one of the two fetch slots. A
+   hash that differs from the `content_hash` is `changed`, and the extractor
+   is not contacted, so an edited file is `changed` even while the extractor
+   is down. A read still running at the deadline stops and is `unavailable`
+   (reading the source took too long).
+5. The extractor converts the file again, with `only_image_sha256` set to the
+   figure's `image_sha256`, so it sends only the crop with that hash.
+6. HADES hashes each crop it receives and keeps the first that matches. An
+   extractor built before s28 ignores the filter and sends every crop, and the
+   match still picks the stored picture. No match is `changed`, with the detail
+   above. No other picture is ever returned.
+7. The crop is scaled to at most 1,024 pixels, encoded as JPEG, and checked
+   against the response cap.
+
+The conversion is the whole document's. It shares the render's wait, so a large
+document or a busy extractor is `unavailable` (the service is busy) before the
+request deadline. The extractor admits a conversion that names one picture
+against the render cap, not the `Extract` cap that ingest uses, so figure
+requests cannot get an ingest's files refused. A conversion abandoned while it
+waits for a worker frees its slot. One that has started runs to its end. An
+extractor that cannot read the file is `unavailable` (the service could not
+read it).
 
 ### `db.get` (Agent)
 

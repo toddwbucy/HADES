@@ -933,6 +933,7 @@ async fn ingest_file(
         "num_chunks": result.chunk_count,
         "figures": result.figures,
         "figures_skipped": result.figures_skipped,
+        "figures_skipped_reasons": result.figures_skipped_reasons,
         "source_git": source_git,
     }))
 }

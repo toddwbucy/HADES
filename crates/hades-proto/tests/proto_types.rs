@@ -73,6 +73,7 @@ fn test_extraction_types() {
         use_ocr: false,
         include_reading_document: false,
         include_image_bytes: false,
+        only_image_sha256: String::new(),
     };
     assert_eq!(req.source_type, SourceType::Pdf as i32);
     assert!(req.extract_tables);

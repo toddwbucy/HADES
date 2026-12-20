@@ -1948,6 +1948,13 @@ mod handlers {
                     "{place}: the file changed since it was ingested; re-ingest it to \
                      fetch the picture"
                 ),
+                // The file hash still matches, so a resync skips the file; only
+                // an ingest with `force` stores its figures again (s28 review).
+                FigureRefusal::PictureNotYielded => format!(
+                    "{place}: the file is unchanged since it was ingested but no longer \
+                     yields this picture, as after an extractor upgrade; an ingest with \
+                     force stores its figures again"
+                ),
                 FigureRefusal::Missing => format!("{place}: the source file is gone"),
                 FigureRefusal::TooLarge => format!(
                     "{place}: even scaled to {} px the picture passes the response cap",
@@ -2023,9 +2030,11 @@ mod handlers {
         }))
     }
 
-    /// Render one figure of a PDF, checking in the order the design fixes:
-    /// attach scope, a `content_hash` on the document, a `page_no` and a
-    /// `bbox` with a known origin, then the extractor.
+    /// Open one figure stored from inside a document, checking in the order
+    /// the design fixes: attach scope, a `content_hash` on the document, then
+    /// for a PDF a `page_no` and a `bbox` with a known origin and a region
+    /// render, and for any other source the picture's hash in a fresh
+    /// conversion (s28).
     async fn render_pdf_figure(
         config: &crate::config::HadesConfig,
         found: &Value,
@@ -2034,7 +2043,7 @@ mod handlers {
     ) -> Result<crate::figures::FetchedFigure, crate::figures::FigureRefusal> {
         use crate::figures::{
             FIGURE_BASE64_BUDGET, FigureRefusal, check_attach_scope, connect_extractor,
-            fetch_document_figure,
+            fetch_document_figure, fetch_embedded_figure,
         };
         use crate::persephone::extraction::BoundingBox;
 
@@ -2047,10 +2056,40 @@ mod handlers {
                     .into(),
             ));
         };
+        // Only a PDF can be rendered by region. Every other source is found
+        // again by its picture's hash in a fresh conversion (s28): a DOCX,
+        // HTML file or archive records no page, and a PPTX records its slide
+        // and a box that RenderRegion cannot draw (s28 VM check).
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            let Some(image_sha256) = found["image_sha256"].as_str().filter(|h| !h.is_empty())
+            else {
+                return Err(FigureRefusal::Unavailable(
+                    "the figure records no image hash".into(),
+                ));
+            };
+            // The source is hashed before the extractor is contacted, so the
+            // connect happens inside (PR 283 review).
+            return fetch_embedded_figure(
+                &config.extraction.service.socket,
+                path,
+                scope,
+                content_hash,
+                image_sha256,
+                FIGURE_BASE64_BUDGET,
+            )
+            .await;
+        }
         let page_no = found["page_no"]
             .as_u64()
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0);
+        // A PDF picture always records its page and region, so one without
+        // is a damaged row. Converting the whole PDF again for it would be
+        // extractor work the caller cannot see the cost of.
         let (Some(page_no), Some(b)) = (page_no, found["bbox"].as_object()) else {
             return Err(FigureRefusal::Unavailable(
                 "the figure records no page or no region to render".into(),
@@ -6480,6 +6519,8 @@ mod handlers {
                      ocr_text: IS_STRING(fig.ocr_text) ? SUBSTRING(fig.ocr_text, 0, 500) : null, \
                      chunk_key: fig.chunk_key, \
                      source_rel: meta.source_rel, \
+                     openable: fig.kind == 'file' OR (IS_STRING(meta.content_hash) AND meta.content_hash != ''), \
+                     not_openable: (fig.kind == 'file' OR (IS_STRING(meta.content_hash) AND meta.content_hash != '')) ? null : 'no_content_hash', \
                      score: item.score \
                  }";
         let (mut figures, _) = query::query_fold(

@@ -104,7 +104,7 @@ Every daemon command is classified into exactly one tier:
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
 | `db.get` | `collection`, `key`, `fields?` | Single document | Fetch by known key |
-| `db.figure` | `figure_key` | One picture as a JPEG, after a text block naming the figure | Look at a figure that `db.query` listed. The agent pays for a picture only when it asks for one. Works for a picture file and for a figure inside a PDF, which is rendered from its page and region. The transport decides which folders it may read |
+| `db.figure` | `figure_key` | One picture as a JPEG, after a text block naming the figure | Look at a figure that `db.query` listed. The agent pays for a picture only when it asks for one. Works for a picture file, for a figure inside a PDF, which is rendered from its page and region, and for a figure inside a DOCX, PPTX, HTML file or archive, which is found again by its hash in a fresh conversion of the source. That conversion is the whole document's, so it can take up to the render wait. The transport decides which folders it may read |
 | `db.lookup` | `collection`, `field`, `value`, `limit?`, `fields?` | Bounded document array | Equality lookup using a persistent leading-field index; never scans |
 | `db.list` | `collection?`, `limit?`, `paper?`, `fields?` | Document array | Browse with pagination |
 | `db.count` | `collection` | Integer count | Collection size |

@@ -58,10 +58,26 @@ pub struct PreparedImage {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`prepare_image`] ran on this thread, so a test can see
+    /// How many times [`prepare_image_off_executor`] was called on this thread, so a test can see
     /// when pictures are prepared relative to the requests that send them
     /// (PR 278 review). A `#[tokio::test]` runs on one thread, mock included.
     pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`prepare_image`] on the blocking pool, where a decode and re-encode
+/// cannot hold a runtime thread (s28). A worker that fails is reported as an
+/// undecodable picture: it is skipped, never a failed document.
+pub async fn prepare_image_off_executor(bytes: Vec<u8>) -> Result<PreparedImage, FigureError> {
+    // Counted here, on the caller's thread, since the work runs on another.
+    #[cfg(test)]
+    PREPARED.with(|n| n.set(n.get() + 1));
+    tokio::task::spawn_blocking(move || prepare_image(&bytes))
+        .await
+        .unwrap_or_else(|e| {
+            Err(FigureError::Undecodable(format!(
+                "the picture worker failed: {e}"
+            )))
+        })
 }
 
 /// Decode `bytes` upright, scale to a long side of at most
@@ -71,8 +87,6 @@ thread_local! {
 /// portrait photo is embedded the way it is shown rather than on its side,
 /// under the same allocation limits.
 pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, FigureError> {
-    #[cfg(test)]
-    PREPARED.with(|n| n.set(n.get() + 1));
     let undecodable = |e: &dyn std::fmt::Display| FigureError::Undecodable(e.to_string());
     let (decoded, format) = decode_upright(bytes).map_err(FigureError::Undecodable)?;
     let (width, height) = (decoded.width(), decoded.height());
@@ -172,7 +186,19 @@ pub const MAX_DOCUMENT_FIGURES: usize = 100;
 /// picture with no crop bytes cannot be embedded: the extractor leaves `image`
 /// empty when a crop failed to decode or the response's byte budget ran out.
 pub fn keep_picture(img: &ImageRef) -> bool {
-    !img.image.is_empty() && !matches!(img.class_name.as_str(), "logo" | "signature")
+    skip_reason(img).is_none()
+}
+
+/// Why [`keep_picture`] leaves a picture out, as `figures_skipped_reasons`
+/// names it: `logo_or_signature` or `no_crop`. `None` for one it keeps (s28).
+pub fn skip_reason(img: &ImageRef) -> Option<&'static str> {
+    if matches!(img.class_name.as_str(), "logo" | "signature") {
+        Some("logo_or_signature")
+    } else if img.image.is_empty() {
+        Some("no_crop")
+    } else {
+        None
+    }
 }
 
 /// The `chunk_index` of the chunk holding byte `offset` of the document text,
@@ -354,6 +380,12 @@ pub enum FigureRefusal {
     /// The file's bytes no longer hash to the stored `image_sha256`.
     #[error("the file changed since it was ingested")]
     Changed,
+    /// The file is unchanged, but converting it again no longer yields a
+    /// crop with the stored `image_sha256`: the extractor's decode or encode
+    /// changed since ingest. Reported as `changed`, since the stored figure
+    /// no longer matches its source either way (s28).
+    #[error("the file no longer yields this picture")]
+    PictureNotYielded,
     /// The picture cannot be produced; the detail says why.
     #[error("{0}")]
     Unavailable(String),
@@ -371,7 +403,7 @@ impl FigureRefusal {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OutsideAttachRoot => "outside_attach_root",
-            Self::Changed => "changed",
+            Self::Changed | Self::PictureNotYielded => "changed",
             Self::Unavailable(_) => "unavailable",
             Self::Missing => "missing",
             Self::TooLarge => "too_large",
@@ -442,7 +474,8 @@ pub async fn hold_fetch_slots_for_test() -> tokio::sync::SemaphorePermit<'static
 
 /// How long to wait for a connection to the extractor before calling the
 /// figure unavailable. The client's own connect timeout is 10 s, which would
-/// eat most of a 15 s request budget.
+/// eat a third of the render wait ([`render_wait`], at most 30 s) before any
+/// render started.
 const EXTRACTOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Render a figure inside a PDF through the extractor and return it as a JPEG
@@ -501,9 +534,12 @@ pub async fn fetch_document_figure(
     .map_err(|e| match e {
         ExtractionError::RegionChanged => FigureRefusal::Changed,
         ExtractionError::RegionMissing => FigureRefusal::Missing,
-        ExtractionError::RegionInvalid(why) => {
-            FigureRefusal::Unavailable(format!("the region cannot be rendered: {why}"))
-        }
+        // The extractor's text says which part of the request it refused. It
+        // reaches the agent, so it is cut to a line (s28).
+        ExtractionError::RegionInvalid(why) => FigureRefusal::Unavailable(format!(
+            "the region cannot be rendered: {}",
+            bounded_reason(&why)
+        )),
         // The detail of a transport or status error can name the socket
         // or the path, so only the fact goes to the agent.
         other => {
@@ -528,6 +564,171 @@ pub async fn fetch_document_figure(
         )))
     })
 }
+
+/// Open a picture stored from inside a document that records no page or
+/// region to render: a DOCX, PPTX, HTML file or archive (s28).
+///
+/// The source file is checked against `content_hash` first, then converted
+/// again, asking the extractor for only the crop whose SHA-256 is
+/// `image_sha256`. The match is checked here as well, because an extractor
+/// built before s28 ignores the request and sends every crop. A source whose
+/// picture no longer hashes the same is `changed`, never a different picture.
+///
+/// The conversion is the whole document's, so it shares the render's wait:
+/// a large deck or a busy extractor is `unavailable` inside the request
+/// deadline. The extractor admits it as figure work, against the render cap
+/// rather than an ingest's, and frees it if the call is dropped while queued.
+/// A conversion that has started runs to its end.
+pub async fn fetch_embedded_figure(
+    extractor_socket: &str,
+    source_path: &Path,
+    scope: &AttachScope,
+    content_hash: &str,
+    image_sha256: &str,
+    max_base64_bytes: usize,
+) -> Result<FetchedFigure, FigureRefusal> {
+    use crate::persephone::extraction::ExtractOptions;
+
+    let (resolved, exists) = resolve_in_scope_off_executor(source_path, scope).await?;
+    if !exists {
+        return Err(FigureRefusal::Missing);
+    }
+    let wait = render_wait()?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let busy = || FigureRefusal::Unavailable("the extraction service is busy".into());
+    // The hash takes a fetch slot, held on the blocking thread until the read
+    // ends, so concurrent opens of a large document stream it two at a time
+    // at most, and it stops reading at the deadline (PR 283 review).
+    let permit = tokio::time::timeout_at(deadline, fetch_slot())
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
+    // RenderRegion checks the file's hash next to the bytes it reads. Extract
+    // has no such check, so the file is hashed here before it is converted.
+    // The extractor opens the path again, so a file swapped in between would
+    // be converted in its place. That cannot show anything new: the only
+    // bytes returned are a crop whose SHA-256 is the stored `image_sha256`,
+    // checked below, so a swap yields the stored picture or `changed`. The
+    // attach roots are operator folders no agent writes to, as for the other
+    // figure kinds (s28 security review).
+    let to_hash = resolved.clone();
+    let read_until = deadline.into_std();
+    let hashed = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_source(&to_hash, read_until)
+        }),
+    )
+    .await
+    .map_err(|_| FigureRefusal::Unavailable("reading the source took too long".into()))?
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })?;
+    if !hashed.eq_ignore_ascii_case(content_hash) {
+        return Err(FigureRefusal::Changed);
+    }
+    // Only now is the extractor contacted, so an edited file is `changed`
+    // even while the extractor is down (PR 283 review).
+    let client = connect_extractor(extractor_socket).await?;
+    // No fetch slot is held while the extractor works, as for a render: the
+    // extractor bounds this work with its render cap (s28 final review).
+    let extracted = tokio::time::timeout_at(
+        deadline,
+        client.extract_file(
+            &resolved,
+            ExtractOptions {
+                extract_images: true,
+                include_image_bytes: true,
+                only_image_sha256: Some(image_sha256.to_ascii_lowercase()),
+                ..ExtractOptions::default()
+            },
+        ),
+    )
+    .await
+    .map_err(|_| busy())?
+    .map_err(|e| {
+        // The detail of a transport or status error can name the socket or
+        // the path, so only the fact goes to the agent.
+        tracing::warn!(error = %e, "extract for db.figure failed");
+        FigureRefusal::Unavailable("the extraction service could not read it".into())
+    })?;
+    let crop = extracted
+        .images
+        .into_iter()
+        .map(|picture| picture.image)
+        .find(|bytes| {
+            !bytes.is_empty()
+                && keys::hex_digest(&Sha256::digest(bytes)).eq_ignore_ascii_case(image_sha256)
+        })
+        .ok_or(FigureRefusal::PictureNotYielded)?;
+    let permit = tokio::time::timeout_at(deadline, fetch_slot())
+        .await
+        .map_err(|_| FigureRefusal::Unavailable("the picture workers are busy".into()))??;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (image, _) = decode_upright(&crop)
+            .map_err(|e| FigureRefusal::Unavailable(format!("cannot decode the picture: {e}")))?;
+        encode_return_jpeg(image, max_base64_bytes)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(FigureRefusal::Unavailable(format!(
+            "the picture worker failed: {e}"
+        )))
+    })
+}
+
+/// Hex SHA-256 of the regular file at `resolved`, read as a stream: a
+/// document can be far larger than a picture, and only its hash is needed.
+/// Anything other than a regular file is `missing`, as in
+/// [`fetch_file_figure_blocking`].
+///
+/// Reading stops at `deadline`: a caller that timed out no longer waits, and
+/// the rest of a large file is not worth a blocking thread (PR 283 review).
+fn hash_source(resolved: &Path, deadline: std::time::Instant) -> Result<String, FigureRefusal> {
+    let mut file = open_checked(resolved)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| FigureRefusal::Unavailable(format!("cannot stat the source: {}", e.kind())))?;
+    if !meta.is_file() {
+        return Err(FigureRefusal::Missing);
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(FigureRefusal::Unavailable(
+                "reading the source took too long".into(),
+            ));
+        }
+        let n = file.read(&mut buf).map_err(|e| {
+            FigureRefusal::Unavailable(format!("cannot read the source: {}", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(keys::hex_digest(&hasher.finalize()))
+}
+
+/// Text from another service, cut to one short line before it reaches an
+/// agent: control characters dropped, at most [`REASON_MAX_CHARS`]
+/// characters, and `...` when cut (s28).
+fn bounded_reason(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= REASON_MAX_CHARS {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(REASON_MAX_CHARS).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// The longest refusal text taken from another service.
+const REASON_MAX_CHARS: usize = 200;
 
 /// Longest wait for a render when the request carries no deadline.
 const RENDER_CAP: std::time::Duration = std::time::Duration::from_secs(30);
@@ -937,6 +1138,36 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    /// A hash still running at the request deadline stops reading rather
+    /// than stream the rest of a large file nobody waits for (PR 283 review).
+    #[test]
+    fn a_source_hash_stops_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deck.pptx");
+        std::fs::write(&path, vec![7u8; 256 * 1024]).unwrap();
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let err = hash_source(&path, past).unwrap_err();
+        assert!(
+            matches!(&err, FigureRefusal::Unavailable(why) if why.contains("too long")),
+            "{err:?}"
+        );
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(hash_source(&path, later).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn region_refusal_text_is_bounded() {
+        let long = format!("{}\u{7}{}", "a".repeat(600), "b".repeat(399));
+        let bounded = bounded_reason(&long);
+        assert_eq!(bounded.chars().count(), 203);
+        assert!(bounded.ends_with("..."));
+        assert!(!bounded.chars().any(char::is_control), "{bounded}");
+        assert_eq!(
+            bounded_reason("page 3 has no such box"),
+            "page 3 has no such box"
+        );
     }
 
     fn dims(bytes: &[u8]) -> (u32, u32) {
@@ -1494,6 +1725,7 @@ mod tests {
             "outside_attach_root"
         );
         assert_eq!(FigureRefusal::Changed.as_str(), "changed");
+        assert_eq!(FigureRefusal::PictureNotYielded.as_str(), "changed");
         assert_eq!(
             FigureRefusal::Unavailable("x".into()).as_str(),
             "unavailable"
