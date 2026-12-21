@@ -153,7 +153,7 @@ grants nothing.
 
 ```yaml
 clients:
-  - name: thinkpad
+  - name: laptop
     tier: provision
     token_sha256: <64 lowercase hex>
   - name: reader

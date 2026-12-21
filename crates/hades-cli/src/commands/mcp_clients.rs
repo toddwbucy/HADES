@@ -5,7 +5,7 @@
 //!
 //! ```yaml
 //! clients:
-//!   - name: thinkpad
+//!   - name: laptop
 //!     tier: provision   # or: read
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
 //! ```
@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn a_clients_file_loads_names_and_tiers() {
         let (_dir, path) = write(&format!(
-            "clients:\n  - name: thinkpad\n    tier: provision\n    token_sha256: {ALPHA}\n  \
+            "clients:\n  - name: laptop\n    tier: provision\n    token_sha256: {ALPHA}\n  \
              - name: reader-1\n    tier: read\n    token_sha256: {BETA}\n"
         ));
         let set = ClientSet::load(&path).unwrap();
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("thinkpad", ClientTier::Provision),
+                ("laptop", ClientTier::Provision),
                 ("reader-1", ClientTier::Read)
             ]
         );

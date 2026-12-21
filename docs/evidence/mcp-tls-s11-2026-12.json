@@ -2,10 +2,11 @@
   "step": "s11",
   "date": "2026-12-21",
   "host": "dev VM (RTX 2000 Ada), hades-daemon system unit",
+  "note_names": "client names are relabeled: laptop is the provision client",
   "revision": "3e807e9",
   "client_tls": "OpenSSL 4.1.1 (openssl s_client, curl), Python ssl on OpenSSL 3.5.10",
   "path": "ssh tunnel to the endpoint, certificate trusted by its own file (SAN 127.0.0.1)",
-  "clients_loaded": ["thinkpad", "s11-check"],
+  "clients_loaded": ["laptop", "s11-check"],
   "checks": {
     "1_plain_http_healthz": {"status": 400, "body": "this endpoint serves only https", "pass": true},
     "2_https_healthz_with_cacert": {"status": 200, "pass": true},
@@ -28,8 +29,8 @@
     },
     "8_journal_callers": {
       "mcp_tool_call_lines": [
-        {"caller": "thinkpad", "tool": "ingest_status", "ok": false, "count": 2},
-        {"caller": "thinkpad", "tool": "create_database", "ok": false, "count": 1},
+        {"caller": "laptop", "tool": "ingest_status", "ok": false, "count": 2},
+        {"caller": "laptop", "tool": "create_database", "ok": false, "count": 1},
         {"caller": "s11-check", "tool": "ingest_status", "ok": false, "count": 2},
         {"caller": "s11-check", "tool": "create_database", "ok": false, "count": 1},
         {"caller": "s11-check", "tool": "db_list", "ok": true, "count": 3}
@@ -38,6 +39,6 @@
     }
   },
   "plan_correction": "The plan probed the tiers with ingest_status, which is Agent tier by design (any client may poll a job), so both clients reached the job lookup. create_database, a Provisioning-tier tool, is the probe that tells the tiers apart.",
-  "retired": {"client": "s11-check", "token_after_removal": 401, "clients_loaded": ["thinkpad"]},
+  "retired": {"client": "s11-check", "token_after_removal": 401, "clients_loaded": ["laptop"]},
   "rollback": "the previous binary and daemon config are kept beside the live ones with a .pre-s11 suffix"
 }
