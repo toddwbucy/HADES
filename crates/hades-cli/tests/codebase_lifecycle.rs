@@ -306,6 +306,70 @@ async fn daemon_request(socket: &Path, request: Value) -> Value {
     .expect("private daemon request timed out")
 }
 
+/// The files `mcp_endpoint_file` writes beside a fixture's token file.
+enum McpFile {
+    Clients,
+    Cert,
+    Key,
+}
+
+/// One throwaway certificate for the whole test process, naming loopback.
+fn fixture_tls() -> &'static rcgen::CertifiedKey<rcgen::KeyPair> {
+    static TLS: std::sync::OnceLock<rcgen::CertifiedKey<rcgen::KeyPair>> =
+        std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap()
+    })
+}
+
+/// Since s11 the endpoint serves only HTTPS and reads a clients file, so a
+/// fixture daemon gets both, written beside its token file: one `provision`
+/// client holding that token's hash (every fixture daemon grants
+/// provisioning), and the process's certificate with its key at 0600.
+/// Returns the path of the file asked for.
+fn mcp_endpoint_file(token: &std::path::Path, which: McpFile) -> String {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = token.parent().unwrap();
+    let secret = std::fs::read_to_string(token).unwrap();
+    let hash: String = sha2::Sha256::digest(secret.trim().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let clients = dir.join("mcp-clients.yaml");
+    std::fs::write(
+        &clients,
+        format!("clients:\n  - name: fixture\n    tier: provision\n    token_sha256: {hash}\n"),
+    )
+    .unwrap();
+    let cert = dir.join("mcp-tls.crt");
+    std::fs::write(&cert, fixture_tls().cert.pem()).unwrap();
+    let key = dir.join("mcp-tls.key");
+    std::fs::write(&key, fixture_tls().signing_key.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = match which {
+        McpFile::Clients => clients,
+        McpFile::Cert => cert,
+        McpFile::Key => key,
+    };
+    path.to_str().unwrap().to_string()
+}
+
+/// A rustls client on aws-lc-rs that trusts only the fixture certificate. Its
+/// default key exchange offers X25519MLKEM768 first, which the endpoint needs.
+fn fixture_tls_client() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(fixture_tls().cert.der().clone()).unwrap();
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
 struct PrivateMcp {
     client: reqwest::Client,
     url: String,
@@ -316,6 +380,7 @@ impl PrivateMcp {
     async fn connect(address: std::net::SocketAddr) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .use_preconfigured_tls(fixture_tls_client())
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
@@ -325,7 +390,7 @@ impl PrivateMcp {
         // no Mcp-Session-Id and the client sends none.
         let mcp = Self {
             client,
-            url: format!("http://{address}/mcp"),
+            url: format!("https://{address}/mcp"),
             next_id: std::sync::atomic::AtomicU64::new(2),
         };
         let response = mcp
@@ -402,7 +467,7 @@ impl PrivateMcp {
     }
 }
 
-/// Round-trip authored graph writes through a private HTTP MCP endpoint.
+/// Round-trip authored graph writes through a private HTTPS MCP endpoint.
 #[tokio::test]
 async fn mcp_authored_graph_tool_roundtrip() {
     with_temp_db("mcp_authored", Fixtures::Empty, |pool| async move {
@@ -420,8 +485,12 @@ async fn mcp_authored_graph_tool_roundtrip() {
             .args([
                 "--mcp-bind",
                 &address.to_string(),
-                "--mcp-token-file",
-                token.to_str().unwrap(),
+                "--mcp-clients-file",
+                mcp_endpoint_file(&token, McpFile::Clients).as_str(),
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&token, McpFile::Key).as_str(),
                 "--mcp-db-prefix",
                 pool.database(),
                 "--mcp-ingest-root",
@@ -541,8 +610,12 @@ async fn mcp_ingestion_limit_and_tree_ownership_span_databases() {
                     socket.to_str().unwrap(),
                     "--mcp-bind",
                     &address.to_string(),
-                    "--mcp-token-file",
-                    token.to_str().unwrap(),
+                    "--mcp-clients-file",
+                    mcp_endpoint_file(&token, McpFile::Clients).as_str(),
+                    "--mcp-tls-cert",
+                    mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+                    "--mcp-tls-key",
+                    mcp_endpoint_file(&token, McpFile::Key).as_str(),
                     "--mcp-dbs",
                     b.database(),
                     "--mcp-db-prefix",

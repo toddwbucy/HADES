@@ -39,6 +39,9 @@ futures.workspace = true
 http-body-util.workspace = true
 
 [dev-dependencies]
+# The fixture MCP client speaks rustls, never native-tls, to the HTTPS-only
+# endpoint (s11). Test builds only.
+reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
 rcgen.workspace = true
 # TLS 1.2 only in tests, to prove a TLS 1.2 client is refused.
 rustls = { workspace = true, features = ["tls12"] }

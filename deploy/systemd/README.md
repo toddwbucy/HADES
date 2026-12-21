@@ -195,13 +195,13 @@ there unless you need remote access.
 
 If you do enable it, two things are true and neither is obvious.
 
-**The endpoint is plain HTTP, not TLS**, whatever port you choose. The bearer
-token crosses the network in the clear. On anything but a trusted network,
-keep the bind on loopback and reach it through an SSH tunnel:
-
-```bash
-ssh -N -L 10443:127.0.0.1:10443 <host>
-```
+**The endpoint serves only HTTPS, and it needs three more files.** A bind
+also requires `HADES_MCP_CLIENTS_FILE` (each client's name, tier and token
+hash) and the TLS pair `HADES_MCP_TLS_CERT` and `HADES_MCP_TLS_KEY`, and the
+daemon refuses to start without them. The endpoint speaks TLS 1.3 with
+post-quantum key exchange only, so clients need OpenSSL 3.5 or later. Making
+the certificate and the hashes is in
+[MCP deployment](../../docs/mcp-deployment.md#clients-and-credentials).
 
 **Binding is not reaching.** If the host runs a firewall, a bind to a
 non-loopback address still needs that port opened, and testing from the server
