@@ -54,6 +54,8 @@ use hades_core::dispatch::{
 };
 use hades_core::service::{self, ConnectionPolicy};
 
+use super::mcp_clients::ct_eq;
+
 /// Per-request execution timeout — matches the Unix daemon transport.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
@@ -145,19 +147,6 @@ impl TokenSet {
         }
         found
     }
-}
-
-/// Constant-time byte-slice equality. Length differences return early —
-/// token lengths are not secret, their contents are.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Axum middleware: require a valid `Authorization: Bearer <token>` header,
