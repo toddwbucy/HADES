@@ -29,6 +29,7 @@ pub mod graphable;
 pub mod ingest;
 pub mod mcp_clients;
 pub mod mcp_server;
+pub mod mcp_tls;
 pub mod output;
 pub mod reading;
 pub mod schema;
