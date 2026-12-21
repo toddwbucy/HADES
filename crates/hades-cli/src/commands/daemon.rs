@@ -254,8 +254,10 @@ async fn run_inner(
                 .parse()
                 .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
             mcp_server::ensure_private_bind(&addr)?;
-            let tokens = mcp_server::TokenSet::load(&opts.token_file)?;
-            // Validated before any listener opens, like the bind and tokens.
+            // Until Task 4 of s11 renames the flag, the path it names is read
+            // as a clients file.
+            let clients = super::mcp_clients::ClientSet::load(&opts.token_file)?;
+            // Validated before any listener opens, like the bind and clients.
             let allowed_origins = resolve_allowed_origins(
                 &opts.allowed_origins,
                 std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
@@ -271,6 +273,9 @@ async fn run_inner(
             }
 
             let policy = mcp_policy(&opts)?;
+            // Every client's tier is checked against the endpoint here, before
+            // the listener opens.
+            let clients = mcp_server::ClientPolicies::new(clients, &policy)?;
             // Build the full app before spawning: router/pool-cache
             // failures stop daemon startup here instead of dying silently
             // in a background task.
@@ -281,10 +286,9 @@ async fn run_inner(
             let app = mcp_server::build_app(
                 &addr,
                 (*config).clone(),
-                tokens,
+                clients,
                 allowed_origins,
                 &opts.extra_dbs,
-                policy,
                 gate,
                 shutdown.rmcp_token(),
             )?;
@@ -554,7 +558,12 @@ mod tests {
     async fn unix_startup_failure_still_stops_the_mcp_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("tokens");
-        std::fs::write(&token_file, "tok\n").unwrap();
+        std::fs::write(
+            &token_file,
+            "clients:\n  - name: test\n    tier: read\n    token_sha256: \
+             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
         let not_a_socket = dir.path().join("hades.sock");
         std::fs::write(&not_a_socket, "x").unwrap();
         let port = {

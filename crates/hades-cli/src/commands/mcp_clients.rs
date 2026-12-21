@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use hades_core::service::ConnectionPolicy;
 use sha2::{Digest, Sha256};
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
@@ -162,6 +163,36 @@ impl ClientSet {
     pub fn clients(&self) -> &[Client] {
         &self.clients
     }
+}
+
+/// The policy `client` runs under on an endpoint whose flags gave `endpoint`.
+///
+/// The endpoint policy is the ceiling: a client never gets more than it, and
+/// the endpoint-wide settings (guided reading, attach roots) apply to every
+/// client. A `provision` client on an endpoint without provisioning is an
+/// error rather than a quiet `read`, so a misconfigured file stops startup
+/// instead of surprising the client at its first ingest.
+pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<ConnectionPolicy> {
+    let mut policy = match client.tier {
+        ClientTier::Read => {
+            let mut policy = ConnectionPolicy::agent_only();
+            policy.guided_reading = endpoint.guided_reading;
+            policy.attach_roots = endpoint.attach_roots.clone();
+            policy
+        }
+        ClientTier::Provision => {
+            anyhow::ensure!(
+                endpoint.allow_provisioning,
+                "MCP client '{}' has tier provision, but this endpoint has provisioning off: \
+                 give both --mcp-db-prefix and --mcp-ingest-root, or set the client to \
+                 tier: read",
+                client.name
+            );
+            endpoint.clone()
+        }
+    };
+    policy.caller = Some(client.name.clone());
+    Ok(policy)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -360,5 +391,61 @@ mod tests {
             set.authenticate("token-5").map(|c| c.name.as_str()),
             Some("c5")
         );
+    }
+
+    fn endpoint_with_provisioning() -> ConnectionPolicy {
+        let mut policy =
+            ConnectionPolicy::agent_with_provisioning(hades_core::service::ProvisioningLimits {
+                database_prefixes: vec!["agent_".into()],
+                ingest_roots: vec!["/srv/hades-ingest".into()],
+            });
+        policy.guided_reading = true;
+        policy.attach_roots = vec!["/srv/hades-ingest".into()];
+        policy
+    }
+
+    fn client(name: &str, tier: ClientTier) -> Client {
+        Client {
+            name: name.into(),
+            tier,
+        }
+    }
+
+    #[test]
+    fn a_read_client_gets_the_agent_ceiling() {
+        let endpoint = endpoint_with_provisioning();
+        let got = policy_for(&endpoint, &client("alpha", ClientTier::Read)).unwrap();
+        let mut want = ConnectionPolicy::agent_only();
+        want.guided_reading = true;
+        want.attach_roots = endpoint.attach_roots.clone();
+        want.caller = Some("alpha".into());
+        assert_eq!(got, want);
+        assert!(!got.allow_provisioning);
+    }
+
+    #[test]
+    fn a_provision_client_gets_the_endpoint_limits() {
+        let endpoint = endpoint_with_provisioning();
+        let got = policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap();
+        let mut want = endpoint.clone();
+        want.caller = Some("beta".into());
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_provision_client_on_an_endpoint_without_provisioning_stops_startup() {
+        let endpoint = ConnectionPolicy::agent_only();
+        let m = format!(
+            "{:#}",
+            policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap_err()
+        );
+        for needle in [
+            "'beta'",
+            "--mcp-db-prefix",
+            "--mcp-ingest-root",
+            "tier: read",
+        ] {
+            assert!(m.contains(needle), "{needle}: {m}");
+        }
     }
 }
