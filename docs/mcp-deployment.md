@@ -75,18 +75,20 @@ name under a configured provisioning prefix and an allowed local source director
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
-  --url 'https://<mcp-tls-host>/mcp' \
-  --token-file '<token-file>' \
+  --url 'https://<mcp-host>:10443/mcp' \
+  --token-file '<this-client-token-file>' \
+  --ca-file '<endpoint-certificate>' \
   --database example_mcp_check_001 \
   --fixture-root '<allowed-source-root>' \
   --output /tmp/hades-mcp-check.json
 ```
 
-Use an HTTPS reverse proxy with a trusted certificate. The daemon itself serves
-plain HTTP. The checker also accepts loopback HTTP for a local connection or an
-authenticated SSH tunnel, such as `http://127.0.0.1:11443/mcp` after forwarding
-that port to the daemon's actual bind address. It rejects non-loopback HTTP and
-does not use environment proxies for loopback HTTP.
+The daemon serves HTTPS itself (s11), so the checker accepts only `https://`
+URLs. `--ca-file` names the endpoint's certificate when it is self-signed. Over
+an SSH tunnel, use `https://127.0.0.1:11443/mcp` after forwarding that port to
+the daemon's bind address: the certificate names `127.0.0.1` for this. The
+checker does not use environment proxies for a loopback URL. It needs Python
+built on OpenSSL 3.5 or later, for the post-quantum key exchange.
 
 The checker account needs write and search (execute) permission on the fixture
 root to create fixtures. The daemon account (`hades` in the shipped system
@@ -124,23 +126,96 @@ hades daemon \
   --database WeaverTools_v3 \
   --socket   ~/.local/share/hades/run/hades.sock \
   --mcp-bind <lan-ip>:10443 \
-  --mcp-token-file ~/.config/hades/mcp-token \
+  --mcp-clients-file ~/.config/hades/mcp-clients.yaml \
+  --mcp-tls-cert ~/.config/hades/mcp-tls.crt \
+  --mcp-tls-key  ~/.config/hades/mcp-tls.key \
   --mcp-dbs WeaverTools_v3,hades_memories
 ```
 
-- `--mcp-bind` accepts loopback or RFC1918 only, and startup fails closed
-  when the token file is missing or empty.
+- `--mcp-bind` accepts loopback or RFC1918 only. It requires the clients file
+  and both TLS files, and startup fails closed when any of them is missing,
+  empty or invalid, before the listener opens.
 - `--mcp-dbs` scopes what the endpoint serves. Anything not listed is
   refused, except that with provisioning on, every existing database whose
   name matches `--mcp-db-prefix` is served as well (below). Writes stay
   ACL-gated on the ArangoDB user regardless.
-- The endpoint is **plain HTTP, not TLS**, whatever port it runs on. The
-  bearer token crosses the network in the clear, which is acceptable on a
-  trusted LAN and is the reason to prefer an SSH tunnel otherwise:
-  `ssh -N -L 10443:127.0.0.1:10443 <host>`.
+- The endpoint serves **HTTPS only**, with TLS 1.3 and post-quantum key
+  exchange (below). A plain HTTP request gets
+  `400 this endpoint serves only https`.
+- `--mcp-token-file` was retired in s11. Giving it, or `HADES_MCP_TOKEN_FILE`,
+  stops startup with a message naming `--mcp-clients-file`.
 
-Generate the token with `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`,
-mode 0600.
+### Clients and credentials
+
+Each client has its own entry in the clients file: a name, a tier and the
+SHA-256 of its bearer token. The file never holds a token, so a copy of it
+grants nothing.
+
+```yaml
+clients:
+  - name: thinkpad
+    tier: provision
+    token_sha256: <64 lowercase hex>
+  - name: reader
+    tier: read
+    token_sha256: <64 lowercase hex>
+```
+
+- `read` is the agent tier: search, read, `db_figure`, the task tools.
+- `provision` is the agent tier plus this endpoint's provisioning limits
+  (`--mcp-db-prefix`, `--mcp-ingest-root`). On an endpoint without both flags,
+  a `provision` client stops startup rather than being lowered to `read`.
+- No client gets the admin tier over the network.
+- The endpoint-wide flags (`--mcp-dbs`, the prefixes and roots,
+  `--mcp-guided-reading`, the Origin allowlist) apply to every client.
+- A name is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, starting with a
+  letter or digit. Names and hashes are unique. An unknown field is an error.
+- Each tool call logs one `mcp tool call` line with `caller=<name>`, and every
+  log line of the request carries the name in its `request` span.
+
+Make a token and its hash. The hash is of the exact token, with no newline:
+
+```bash
+t=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+printf %s "$t" | sha256sum      # the token_sha256 for the clients file
+printf '%s\n' "$t" > ~/.config/hades/<client>-token && chmod 600 ~/.config/hades/<client>-token
+```
+
+Give the client its token and keep only the hash on the server. The file is
+read at startup: restart the daemon to add a client, and delete an entry to
+revoke one.
+
+### TLS: TLS 1.3 and post-quantum key exchange only
+
+The endpoint speaks TLS 1.3 and offers only the hybrid ML-KEM key exchange
+groups: `X25519MLKEM768`, then `SECP256R1MLKEM768` and `SECP384R1MLKEM1024`. A
+recorded session cannot be decrypted later by a quantum computer, and the hybrid
+is no weaker than classical TLS if ML-KEM is ever broken. A client that offers
+only classical groups, or only TLS 1.2, fails the handshake. There is no
+fallback. Clients need OpenSSL 3.5 or later, which offers `X25519MLKEM768`
+first by default: Node 24 or later (Claude Code), Python built on 3.5, and
+curl built on 3.5.
+
+The certificate's signature is classical ECDSA P-256. Make a self-signed one
+per host, naming the LAN address, `127.0.0.1` (for SSH tunnels) and `localhost`:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 825 -subj "/CN=hades-mcp" \
+  -addext "subjectAltName=IP:<lan-ip>,IP:127.0.0.1,DNS:localhost" \
+  -keyout ~/.config/hades/mcp-tls.key -out ~/.config/hades/mcp-tls.crt
+chmod 600 ~/.config/hades/mcp-tls.key
+```
+
+Startup refuses a key readable by other users. Group read (0640) is allowed
+for a key owned by a service group. Copy the certificate, never the key, to
+each client. Check the key exchange from a client:
+
+```bash
+openssl s_client -connect <lan-ip>:10443 -tls1_3 -groups X25519MLKEM768 \
+  -CAfile mcp-tls.crt </dev/null 2>&1 | grep -i 'negotiated group'
+# -groups X25519 and -tls1_2 both fail the handshake.
+```
 
 **Firewall.** Binding is not reaching. A LAN bind still needs the port
 opened, and testing from the server itself will not catch this because
@@ -152,11 +227,14 @@ sudo ufw allow from <your-subnet> to any port 10443 proto tcp comment 'hades mcp
 
 Verify from the machine that will actually connect, never from the host.
 
-**Client registration:**
+**Client registration.** Claude Code trusts a self-signed certificate through
+`NODE_EXTRA_CA_CERTS`, read when it starts, so set it in the environment that
+launches Claude Code (for example your shell profile):
+`export NODE_EXTRA_CA_CERTS=~/.config/hades/<host>-mcp.crt`.
 
 ```bash
-claude mcp add --transport http hades http://<lan-ip>:10443/mcp \
-  --header "Authorization: Bearer <token>"
+claude mcp add --transport http hades https://<lan-ip>:10443/mcp \
+  --header "Authorization: Bearer <this-client-token>"
 ```
 
 ## Protocol, Origin and shutdown behavior
@@ -177,6 +255,8 @@ body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
 
 | Condition | Status |
 |---|---|
+| Plain HTTP (no TLS handshake) | 400, plain text `this endpoint serves only https`, then the connection closes |
+| TLS 1.2 only, or no post-quantum key exchange group offered | the TLS handshake fails, no HTTP response |
 | No or wrong bearer token | 401, `WWW-Authenticate: Bearer` |
 | HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read |
 | `Host` not localhost or the bind address | 403 |
@@ -296,7 +376,8 @@ shell access to the host.
 ```
 hades daemon \
   --mcp-bind <private-lan-ip>:10443 \
-  --mcp-token-file ~/.config/hades/mcp-token \
+  --mcp-clients-file ~/.config/hades/mcp-clients.yaml \
+  --mcp-tls-cert ~/.config/hades/mcp-tls.crt --mcp-tls-key ~/.config/hades/mcp-tls.key \
   --mcp-db-prefix example_ \
   --mcp-ingest-root <allowed-source-root>
 ```
@@ -338,8 +419,8 @@ Replacing one is an operator decision, made on the host with
 `hades db schema init --seed empty --force`.
 
 `--mcp-ingest-root` bounds what may be read. Ingest hands the daemon a path on
-its *own* filesystem, so without this a bearer token could have it read
-`~/.ssh`, `/etc`, or the token file itself, embed the contents, and query them
+its *own* filesystem, so without this a client could have it read
+`~/.ssh`, `/etc`, or the TLS key itself, embed the contents, and query them
 back out through `db_query`. That is exfiltration wearing a retrieval interface.
 Paths are canonicalized before the check, so `..` and symlinks cannot escape a
 listed root, and a path that does not exist is refused rather than guessed at.
@@ -370,7 +451,8 @@ in `db_query`. `db_figure` refuses them until that folder is named here. On VM
 ```
 hades daemon \
   --mcp-bind <private-lan-ip>:10443 \
-  --mcp-token-file ~/.config/hades/mcp-token \
+  --mcp-clients-file ~/.config/hades/mcp-clients.yaml \
+  --mcp-tls-cert ~/.config/hades/mcp-tls.crt --mcp-tls-key ~/.config/hades/mcp-tls.key \
   --mcp-ingest-root /srv/hades-ingest \
   --mcp-attach-root /srv/hades-ingest,/srv/photos
 ```
@@ -540,7 +622,8 @@ HADES_EMBEDDER_DEVICE=cuda:0     # relative to the above
 | daemon unit | `~/.config/systemd/user/hades-daemon.service` |
 | daemon env | `~/.config/hades/daemon.env` |
 | embedder config | `~/.config/hades/embedder.conf` |
-| MCP token | `~/.config/hades/mcp-token`, 0600 |
+| MCP clients | `~/.config/hades/mcp-clients.yaml` (token hashes only) |
+| MCP TLS | `~/.config/hades/mcp-tls.crt`, and `mcp-tls.key` at 0600 |
 | ArangoDB | built from source in your checkout of ArangoDB, instance at `~/.local/share/arangodb3` |
 
 `loginctl enable-linger "$USER"` if the daemon should survive logout, otherwise

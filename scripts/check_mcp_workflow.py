@@ -9,11 +9,12 @@ import json
 import math
 from pathlib import Path
 import re
+import ssl
 import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_TOOL_PAGES = 32
@@ -34,25 +35,28 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class McpClient:
-    def __init__(self, url, token, timeout=30, legacy=False):
-        """Accept HTTPS or local HTTP, with a bounded socket wait per request.
+    def __init__(self, url, token, timeout=30, legacy=False, cafile=None):
+        """Accept HTTPS only, with a bounded socket wait per request.
+
+        The endpoint serves only HTTPS (s11), with TLS 1.3 and post-quantum key
+        exchange, so this needs Python built on OpenSSL 3.5 or later. `cafile`
+        names the certificate to trust, for a self-signed endpoint.
 
         The endpoint is stateless in both eras: no Mcp-Session-Id is ever stored
         or sent. Modern (default) carries per-request metadata; legacy handshakes.
         """
         parsed = urlsplit(url)
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError('MCP URL must be HTTP(S), with no embedded credentials')
-        if parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
-            raise ValueError('plain HTTP is allowed only for loopback endpoints; use HTTPS or an SSH tunnel')
+        if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError('the MCP endpoint serves only https: give an https:// URL with no embedded credentials')
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('request timeout must be positive and finite')
         self.url, self.token, self.timeout = url, token, timeout
         self.sequence, self.legacy = 0, legacy
         self.protocol = None if legacy else MODERN
-        # Local HTTP must not send its credential through an environment proxy.
-        handlers = [NoRedirect()]
-        if parsed.scheme == 'http':
+        # A loopback endpoint (an SSH tunnel) must not send its credential
+        # through an environment proxy.
+        handlers = [NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=cafile))]
+        if parsed.hostname in ('localhost', '127.0.0.1', '::1'):
             handlers.append(ProxyHandler({}))
         self.opener = build_opener(*handlers)
 
@@ -299,7 +303,8 @@ def main():
     """Run the explicit deployment check and emit a JSON success or failure report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', required=True)
-    parser.add_argument('--token-file', required=True, type=Path)
+    parser.add_argument('--token-file', required=True, type=Path, help="this client's bearer token")
+    parser.add_argument('--ca-file', type=Path, help='certificate to trust, for a self-signed endpoint')
     parser.add_argument('--database', required=True, help='NEW database in the configured provisioning namespace')
     parser.add_argument('--fixture-root', required=True, type=Path, help='existing local directory permitted for server ingestion')
     parser.add_argument('--legacy', action='store_true', help='speak protocol 2025-11-25 with an initialize handshake, for older servers')
@@ -312,7 +317,7 @@ def main():
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
             raise ValueError('token file contains no tokens')
-        exercise(McpClient(args.url, tokens[0], legacy=args.legacy), args.database, args.fixture_root.resolve(), args.timeout, report)
+        exercise(McpClient(args.url, tokens[0], legacy=args.legacy, cafile=args.ca_file), args.database, args.fixture_root.resolve(), args.timeout, report)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         report['error'] = str(error)
     encoded = json.dumps(report, indent=2) + '\n'

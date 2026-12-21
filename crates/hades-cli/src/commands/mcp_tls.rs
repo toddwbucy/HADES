@@ -103,6 +103,12 @@ pub fn load_tls(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
+/// A connection whose handshake finished, with its peer address.
+type Handshaked<L> = (
+    TlsStream<Replay<<L as axum::serve::Listener>::Io>>,
+    <L as axum::serve::Listener>::Addr,
+);
+
 /// A listener that hands axum only connections that completed a TLS handshake.
 ///
 /// A background task accepts from `inner` and runs each handshake as its own
@@ -110,7 +116,7 @@ pub fn load_tls(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>> {
 /// another. In production `inner` is the admitted listener, so its connection
 /// permit is held through the handshake and the cap covers handshakes too.
 pub struct TlsListener<L: axum::serve::Listener> {
-    ready: mpsc::Receiver<(TlsStream<Replay<L::Io>>, L::Addr)>,
+    ready: mpsc::Receiver<Handshaked<L>>,
     local_addr: Result<L::Addr, (io::ErrorKind, String)>,
     accepting: tokio::task::JoinHandle<()>,
 }

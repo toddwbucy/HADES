@@ -233,7 +233,7 @@ class Opener:
 class Framing(unittest.TestCase):
     def request(self, data, content_type='text/event-stream'):
         """Parse one supplied HTTP body as a tools/list response."""
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('https://localhost/mcp', 'test-token')
         client.opener = Opener(Response(data, content_type))
         return client.request('tools/list', {})
 
@@ -262,7 +262,7 @@ class Framing(unittest.TestCase):
     def test_redirects_are_never_followed_with_credentials(self):
         """A redirect must fail before any second request can carry the token."""
         class Request:
-            full_url = 'http://localhost/mcp'
+            full_url = 'https://localhost/mcp'
         with self.assertRaises(HTTPError) as caught:
             check.NoRedirect().redirect_request(Request(), None, 307, 'redirect', {}, 'https://elsewhere/mcp')
         caught.exception.close()
@@ -273,7 +273,7 @@ class Framing(unittest.TestCase):
             def open(self, request, timeout):
                 raise HTTPError(request.full_url, 403, 'Forbidden', Message(),
                                 io.BytesIO(b'origin not allowed ' + b'x' * 2000))
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('https://localhost/mcp', 'test-token')
         client.opener = Refusing()
         with self.assertRaises(RuntimeError) as caught:
             client.request('tools/list', {})
@@ -293,7 +293,7 @@ class Framing(unittest.TestCase):
                     token = Path(root) / 'token'
                     token.write_text('test-token')
                     output = Path(root) / 'report.json'
-                    argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp',
+                    argv = ['check_mcp_workflow.py', '--url', 'https://localhost/mcp',
                             '--token-file', str(token), '--database', 'example_smoke',
                             '--fixture-root', root, '--output', str(output)]
                     opener = Opener(Response(data, content_type))
@@ -320,7 +320,7 @@ class Discovery(unittest.TestCase):
                 token = Path(root) / 'token'
                 token.write_text('test-token')
                 output = Path(root) / 'report.json'
-                argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--legacy',
+                argv = ['check_mcp_workflow.py', '--url', 'https://localhost/mcp', '--legacy',
                         '--token-file', str(token), '--database', 'example_smoke',
                         '--fixture-root', root, '--output', str(output)]
                 responses = [{'protocolVersion': '2025-03-26'}, None, page]
@@ -338,7 +338,7 @@ class Discovery(unittest.TestCase):
 
     def test_valid_paginated_tools_are_collected(self):
         """Valid pages preserve tool discovery and send the server's cursor back."""
-        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
+        client = check.McpClient('https://localhost/mcp', 'test-token', legacy=True)
         responses = [{'protocolVersion': '2025-03-26'}, None,
                      {'tools': [{'name': 'kg_create'}], 'nextCursor': 'page-2'},
                      {'tools': [{'name': 'db_query'}]}]
@@ -354,7 +354,7 @@ class BoundaryFailures(unittest.TestCase):
             token = Path(root) / 'token'
             token.write_text('test-token')
             output = Path(root) / 'report.json'
-            argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--legacy',
+            argv = ['check_mcp_workflow.py', '--url', 'https://localhost/mcp', '--legacy',
                     '--token-file', str(token), '--database', 'example_smoke',
                     '--fixture-root', root, '--output', str(output)]
             stdout = io.StringIO()
@@ -419,7 +419,7 @@ class BoundaryFailures(unittest.TestCase):
         responses = [{'protocolVersion': '2025-03-26'}, None]
         responses.extend({'tools': [], 'nextCursor': str(page)} for page in range(check.MAX_TOOL_PAGES - 1))
         responses.append({'tools': [{'name': 'kg_create'}]})
-        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
+        client = check.McpClient('https://localhost/mcp', 'test-token', legacy=True)
         with patch.object(client, 'request', side_effect=responses) as request:
             self.assertEqual(client.connect(), {'kg_create'})
         self.assertEqual(request.call_count, len(responses))
@@ -437,20 +437,34 @@ class Transport(unittest.TestCase):
                     check.McpClient(url, 'test-token')
                 opener.assert_not_called()
 
-    def test_https_and_local_http_are_accepted(self):
-        """Permit encrypted endpoints and local or tunneled HTTP endpoints."""
-        for url in ['https://mcp.example/mcp', 'http://localhost/mcp',
-                    'http://127.0.0.1:11443/mcp', 'http://[::1]/mcp']:
+    def test_https_urls_are_accepted(self):
+        """Permit encrypted endpoints, remote or tunneled to loopback."""
+        for url in ['https://mcp.example/mcp', 'https://localhost/mcp',
+                    'https://127.0.0.1:11443/mcp', 'https://[::1]/mcp']:
             with self.subTest(url=url):
                 self.assertEqual(check.McpClient(url, 'test-token').url, url)
 
-    def test_local_http_disables_environment_proxies(self):
-        """A proxy must not move a local cleartext credential onto the network."""
+    def test_plain_http_is_refused_by_name(self):
+        """The endpoint serves only https (s11), so an http URL is a mistake to name."""
+        for url in ['http://localhost/mcp', 'http://127.0.0.1:11443/mcp', 'http://mcp.example/mcp']:
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ValueError, 'serves only https'):
+                    check.McpClient(url, 'test-token')
+
+    def test_loopback_https_disables_environment_proxies(self):
+        """A proxy must not carry a tunneled credential onto the network."""
         with patch.object(check, 'build_opener') as opener:
-            check.McpClient('http://localhost/mcp', 'test-token')
+            check.McpClient('https://localhost/mcp', 'test-token')
         handlers = opener.call_args.args
         proxies = [handler.proxies for handler in handlers if isinstance(handler, check.ProxyHandler)]
         self.assertEqual(proxies, [{}])
+
+    def test_a_ca_file_is_the_trusted_certificate(self):
+        """A self-signed endpoint is trusted through the named certificate only."""
+        with patch.object(check.ssl, 'create_default_context') as context, \
+                patch.object(check, 'build_opener'):
+            check.McpClient('https://localhost/mcp', 'test-token', cafile='/etc/hades/vm.crt')
+        context.assert_called_once_with(cafile='/etc/hades/vm.crt')
 
 
 class Recorder:
@@ -487,7 +501,7 @@ class ProtocolEras(unittest.TestCase):
 
     def test_modern_client_discovers_and_sends_headers(self):
         """Default mode opens with server/discover and carries the 2026-07-28 shape."""
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('https://localhost/mcp', 'test-token')
         client.opener = Recorder([DISCOVER, {'tools': [{'name': 'db_get'}]}, {'content': []}])
         self.assertEqual(client.connect(), {'db_get'})
         client.request('tools/call', {'name': 'db_get', 'arguments': {}})
@@ -506,14 +520,14 @@ class ProtocolEras(unittest.TestCase):
 
     def test_modern_discovery_must_offer_the_version(self):
         """A server that does not list 2026-07-28 fails with a pointer to --legacy."""
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('https://localhost/mcp', 'test-token')
         client.opener = Recorder([{'supportedVersions': ['2025-11-25']}])
         with self.assertRaisesRegex(RuntimeError, '--legacy'):
             client.connect()
 
     def test_legacy_client_initializes_without_session(self):
         """Legacy mode handshakes at 2025-11-25 with no _meta and no session id."""
-        client = check.McpClient('http://localhost/mcp', 'test-token', legacy=True)
+        client = check.McpClient('https://localhost/mcp', 'test-token', legacy=True)
         client.opener = Recorder([{'protocolVersion': '2025-11-25'}, {'tools': [{'name': 'db_get'}]}])
         self.assertEqual(client.connect(), {'db_get'})
         sent = client.opener.requests
@@ -531,7 +545,7 @@ class ProtocolEras(unittest.TestCase):
         """Even a server that returns Mcp-Session-Id is never echoed it, in either era."""
         for legacy, first in [(False, DISCOVER), (True, {'protocolVersion': '2025-11-25'})]:
             with self.subTest(legacy=legacy):
-                client = check.McpClient('http://localhost/mcp', 'test-token', legacy=legacy)
+                client = check.McpClient('https://localhost/mcp', 'test-token', legacy=legacy)
                 client.opener = Recorder([first, {'tools': []}], session_header='abc')
                 client.connect()
                 self.assertFalse(hasattr(client, 'session'))
@@ -540,7 +554,7 @@ class ProtocolEras(unittest.TestCase):
 
     def test_405_on_get_is_not_used(self):
         """The client only ever POSTs; GET and DELETE would draw a 405."""
-        client = check.McpClient('http://localhost/mcp', 'test-token')
+        client = check.McpClient('https://localhost/mcp', 'test-token')
         client.opener = Recorder([DISCOVER, {'tools': []}])
         client.connect()
         self.assertEqual({request.get_method() for request, _ in client.opener.requests}, {'POST'})
@@ -551,7 +565,7 @@ class ProtocolEras(unittest.TestCase):
             token = Path(root) / 'token'
             token.write_text('test-token')
             for flag, legacy in [([], False), (['--legacy'], True)]:
-                argv = ['check_mcp_workflow.py', '--url', 'http://localhost/mcp', '--token-file', str(token),
+                argv = ['check_mcp_workflow.py', '--url', 'https://localhost/mcp', '--token-file', str(token),
                         '--database', 'example_smoke', '--fixture-root', root] + flag
                 with patch('sys.argv', argv), patch('sys.stdout', io.StringIO()), \
                         patch.object(check, 'McpClient', side_effect=RuntimeError('stop')) as made:

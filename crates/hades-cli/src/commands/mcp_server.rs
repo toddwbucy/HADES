@@ -153,6 +153,15 @@ impl ClientPolicies {
         self.policies.get(&client.name).cloned()
     }
 
+    /// The client names, in file order, for the startup log.
+    pub fn names(&self) -> Vec<&str> {
+        self.clients
+            .clients()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
     /// The endpoint policy the clients were resolved against, which also
     /// scopes the databases the endpoint serves.
     pub fn endpoint(&self) -> &ConnectionPolicy {
@@ -2117,16 +2126,24 @@ pub fn build_app(
     )
 }
 
-/// Serve a pre-built application until `shutdown` fires, then finish the
-/// requests already in flight. Pass [`EndpointShutdown::listener_token`], never
-/// the rmcp token (ruling R7).
+/// Serve a pre-built application over TLS until `shutdown` fires, then finish
+/// the requests already in flight. Pass [`EndpointShutdown::listener_token`],
+/// never the rmcp token (ruling R7).
+///
+/// The connection cap admits a connection before its handshake, so the 64
+/// slots bound handshakes too (s11).
 pub async fn serve_app(
     listener: tokio::net::TcpListener,
+    tls: Arc<rustls::ServerConfig>,
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<()> {
     serve_on(
-        super::transport_limits::AdmittedListener(listener),
+        super::mcp_tls::TlsListener::new(
+            super::transport_limits::AdmittedListener(listener),
+            tls,
+            super::mcp_tls::HANDSHAKE_TIMEOUT,
+        ),
         app,
         shutdown,
     )

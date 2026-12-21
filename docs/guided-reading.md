@@ -20,12 +20,20 @@ settings:
 cargo build -p hades-cli -p hades-frontend
 hades --db reading_trial db create-database reading_trial
 hades --db reading_trial daemon --socket /private/run/reading.sock \
-  --mcp-bind 127.0.0.1:10444 --mcp-token-file /private/reading-token \
+  --mcp-bind 127.0.0.1:10444 --mcp-clients-file /private/mcp-clients.yaml \
+  --mcp-tls-cert /private/mcp-tls.crt --mcp-tls-key /private/mcp-tls.key \
   --mcp-dbs reading_trial --mcp-db-prefix reading_trial --mcp-guided-reading
 hades-viewer serve --db reading_trial --reading-db reading_trial \
   --reading-socket /private/run/reading.sock --password-file /private/viewer-password \
   --bind 127.0.0.1:8089
 ```
+
+> **Since s11 the MCP endpoint serves only HTTPS**, loopback included, with one
+> credential per client (`--mcp-clients-file`, see
+> [MCP deployment](mcp-deployment.md#clients-and-credentials)). The reading chat
+> still accepts only an `http://` loopback `mcp_url`, so Codex cannot connect to
+> an s11 endpoint until the chat is given an `https://` URL and the endpoint's
+> certificate. The rest of the reading desk is unaffected.
 
 Run the daemon and viewer in separate terminals or user services. Set `HADES_CONFIG`
 explicitly and supply existing database credentials through `ARANGO_PASSWORD`.

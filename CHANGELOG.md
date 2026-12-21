@@ -19,6 +19,23 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The MCP endpoint serves HTTPS itself (s11): TLS 1.3 only, with post-quantum
+  hybrid key exchange only (`X25519MLKEM768`, `SECP256R1MLKEM768`,
+  `SECP384R1MLKEM1024`), through rustls on aws-lc-rs. `--mcp-tls-cert` and
+  `--mcp-tls-key` (`HADES_MCP_TLS_CERT`, `HADES_MCP_TLS_KEY`) name the PEM pair.
+  A classical-only or TLS 1.2 client fails the handshake, and a plain HTTP
+  request gets `400 this endpoint serves only https`. Handshakes run
+  concurrently under a 10 second timeout, so a silent connection holds up no
+  one. Startup refuses a key readable by other users and a mismatched pair.
+- One credential per MCP client (s11). `--mcp-clients-file`
+  (`HADES_MCP_CLIENTS_FILE`) lists each client's name, tier (`read` or
+  `provision`) and the SHA-256 of its token, so the file holds no token. Each
+  token dispatches under its own client's tier, compared in constant time, and
+  every log line of a request carries `caller=<name>`, with one
+  `mcp tool call` line per call. A `provision` client on an endpoint without
+  provisioning stops startup. `scripts/check_mcp_workflow.py` and
+  `scripts/check_retrieval_eval.py` take `--ca-file` for a self-signed endpoint.
+
 - `scripts/check_retrieval_eval.py` scores figure questions on `db_query`'s
   `figures` list (s17). A figure is named by its document, plus its page when it
   sits inside a PDF, and one figure question outside the top 3 fails the run.
@@ -449,6 +466,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   filesystem, and partial-write limitations for the full audit (#12).
 
 ### Changed
+
+- **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
+  `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
+  replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
+  scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
+  24+, Python built on 3.5). The guided-reading chat still accepts only an
+  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
+  `scripts/test_reading_chat.cjs` stops with that reason.
 
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and

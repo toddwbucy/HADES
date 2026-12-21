@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real extraction/daemon/browser test. Invoke only through the isolated DB runner."""
+import hashlib
 import argparse
 import json
 import os
@@ -91,7 +92,18 @@ def main():
     pdf_fixture(root/'fixture.pdf')
     docx_fixture(root/'fixture.docx')
     mcp_port, viewer_port = port(), port()
-    (root/'mcp-token').write_text('isolated-reading-fixture-token')
+    # The endpoint serves only HTTPS with one credential per client (s11): a
+    # throwaway certificate, and a clients file holding the token's hash.
+    token = 'isolated-reading-fixture-token'
+    (root/'mcp-clients.yaml').write_text(
+        'clients:\n  - name: reading-e2e\n    tier: provision\n'
+        f'    token_sha256: {hashlib.sha256(token.encode()).hexdigest()}\n')
+    subprocess.run(['openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+                    '-nodes','-days','1','-subj','/CN=localhost',
+                    '-addext','subjectAltName=IP:127.0.0.1,DNS:localhost',
+                    '-keyout',str(root/'mcp-tls.key'),'-out',str(root/'mcp-tls.crt')],
+                   check=True,capture_output=True)
+    (root/'mcp-tls.key').chmod(0o600)
     processes = []
     logs = []
     def spawn(name, command, cwd=repo):
@@ -109,7 +121,8 @@ def main():
             if time.monotonic()>deadline: raise RuntimeError('extractor did not bind')
             time.sleep(.1)
         daemon_args=[str(hades),'daemon','--database','reading_e2e','--socket',str(root/'hades.sock'),
-                     '--mcp-bind',f'127.0.0.1:{mcp_port}','--mcp-token-file',str(root/'mcp-token'),
+                     '--mcp-bind',f'127.0.0.1:{mcp_port}','--mcp-clients-file',str(root/'mcp-clients.yaml'),
+                     '--mcp-tls-cert',str(root/'mcp-tls.crt'),'--mcp-tls-key',str(root/'mcp-tls.key'),
                      '--mcp-guided-reading','--mcp-dbs','reading_e2e','--mcp-db-prefix','reading_','--mcp-ingest-root',str(root)]
         spawn('daemon',daemon_args)
         deadline=time.monotonic()+30
@@ -129,9 +142,12 @@ def main():
             except Exception:
                 if time.monotonic()>deadline: raise
                 time.sleep(.1)
-        browser_env=dict(env,PLAYWRIGHT_MODULE=str(a.playwright),CHROMIUM_PATH=str(a.chromium))
+        # Node trusts the throwaway certificate through NODE_EXTRA_CA_CERTS. It
+        # needs OpenSSL 3.5 or later (Node 24+) for the post-quantum key exchange.
+        browser_env=dict(env,PLAYWRIGHT_MODULE=str(a.playwright),CHROMIUM_PATH=str(a.chromium),
+                         NODE_EXTRA_CA_CERTS=str(root/'mcp-tls.crt'))
         subprocess.run([str(a.node),str(repo/'scripts/test_guided_reading.cjs'),str(root),url,
-                        f'http://127.0.0.1:{mcp_port}/mcp'],env=browser_env,check=True,timeout=600)
+                        f'https://127.0.0.1:{mcp_port}/mcp'],env=browser_env,check=True,timeout=600)
         # Saved sessions must remain usable with the real extractor stopped.
         extractor.terminate()
         extractor.wait(timeout=20)

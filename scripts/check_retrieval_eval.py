@@ -218,7 +218,8 @@ def ingest(client, database, path, timeout, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--url', required=True)
-    parser.add_argument('--token-file', required=True, type=Path)
+    parser.add_argument('--token-file', required=True, type=Path, help="this client's bearer token")
+    parser.add_argument('--ca-file', type=Path, help='certificate to trust, for a self-signed endpoint')
     parser.add_argument('--database', required=True)
     parser.add_argument('--questions', type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument('--ingest', metavar='SERVER_PATH', help='create the database and ingest this server-side folder first')
@@ -234,7 +235,7 @@ def main():
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
             raise ValueError('token file contains no tokens')
-        client = mcp_check.McpClient(args.url, tokens[0], timeout=300)
+        client = mcp_check.McpClient(args.url, tokens[0], timeout=300, cafile=args.ca_file)
         client.connect()
         if args.ingest:
             ingest(client, args.database, args.ingest, args.timeout, report)

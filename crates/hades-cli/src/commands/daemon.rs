@@ -37,9 +37,13 @@ pub struct McpOptions {
     /// Explicit bind address, e.g. `192.168.0.10:8088`. Must be loopback,
     /// RFC1918, or IPv6 unique-local — validated before any socket opens.
     pub bind: String,
-    /// Bearer-token file (one token per line). Required; the endpoint
-    /// never serves unauthenticated.
-    pub token_file: std::path::PathBuf,
+    /// The clients file (s11): each client's name, tier and token hash.
+    /// Required; the endpoint never serves unauthenticated.
+    pub clients_file: std::path::PathBuf,
+    /// PEM certificate chain the endpoint serves. Required: HTTPS only.
+    pub tls_cert: std::path::PathBuf,
+    /// PEM private key for `tls_cert`, not readable by other users.
+    pub tls_key: std::path::PathBuf,
     /// Databases served in addition to the configured default. The
     /// endpoint refuses any database not on this list or under a provisioning
     /// prefix, and never provisions one that matches no prefix (#193).
@@ -233,6 +237,106 @@ async fn warn_unhealthy_routes(pool: &ArangoPool) -> usize {
     warned
 }
 
+/// Whether the MCP endpoint is on, from its flags, or why they cannot start it.
+///
+/// Pure over its inputs so the startup refusals are testable without parsing a
+/// command line. `retired_token_file` is the hidden `--mcp-token-file`: it is
+/// refused even with MCP off, since an environment file still naming it was
+/// written for the shared-token endpoint s11 replaced.
+pub fn check_mcp_flags(
+    bind: Option<&str>,
+    clients_file: Option<&Path>,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+    retired_token_file: Option<&Path>,
+) -> Result<bool> {
+    anyhow::ensure!(
+        retired_token_file.is_none(),
+        "--mcp-token-file (HADES_MCP_TOKEN_FILE) was replaced by --mcp-clients-file \
+         (HADES_MCP_CLIENTS_FILE) in s11: each client now has its own entry with a tier \
+         and a token hash. See \"Clients and credentials\" in docs/mcp-deployment.md."
+    );
+    let Some(_) = bind else {
+        anyhow::ensure!(
+            clients_file.is_none() && tls_cert.is_none() && tls_key.is_none(),
+            "--mcp-clients-file, --mcp-tls-cert and --mcp-tls-key require --mcp-bind \
+             (or HADES_MCP_BIND)"
+        );
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        clients_file.is_some(),
+        "--mcp-bind requires --mcp-clients-file (or HADES_MCP_CLIENTS_FILE): the MCP \
+         endpoint never serves unauthenticated"
+    );
+    anyhow::ensure!(
+        tls_cert.is_some() && tls_key.is_some(),
+        "the MCP endpoint serves only https: --mcp-bind requires --mcp-tls-cert and \
+         --mcp-tls-key (or HADES_MCP_TLS_CERT and HADES_MCP_TLS_KEY)"
+    );
+    Ok(true)
+}
+
+/// Everything the MCP endpoint needs before its listener opens.
+struct PreparedMcp {
+    addr: std::net::SocketAddr,
+    app: axum::Router,
+    tls: Arc<rustls::ServerConfig>,
+    shutdown: mcp_server::EndpointShutdown,
+}
+
+/// Check and build the MCP endpoint without opening a socket: the bind
+/// policy, clients file, Origin allowlist, endpoint policy, each client's tier
+/// and the TLS pair, then the app. Any failure stops daemon startup here, so a
+/// misconfigured endpoint never listens.
+fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
+    let addr: std::net::SocketAddr = opts
+        .bind
+        .parse()
+        .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
+    mcp_server::ensure_private_bind(&addr)?;
+    let clients = super::mcp_clients::ClientSet::load(&opts.clients_file)?;
+    let allowed_origins = resolve_allowed_origins(
+        &opts.allowed_origins,
+        std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
+        &config.mcp.allowed_origins,
+    )?;
+    if allowed_origins.is_empty() {
+        tracing::info!(
+            "MCP allowed origins: none; every request carrying a browser \
+             Origin header is refused (requests without one are unaffected)"
+        );
+    } else {
+        tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
+    }
+    let policy = mcp_policy(&opts)?;
+    let clients = mcp_server::ClientPolicies::new(clients, &policy)?;
+    tracing::info!(
+        clients = ?clients.names(),
+        "MCP clients loaded"
+    );
+    let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key)?;
+    // One gate for the process: every request's server shares its permits,
+    // and shutdown drains the dispatches it tracks.
+    let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
+    let shutdown = mcp_server::EndpointShutdown::new(gate.clone());
+    let app = mcp_server::build_app(
+        &addr,
+        config.clone(),
+        clients,
+        allowed_origins,
+        &opts.extra_dbs,
+        gate,
+        shutdown.rmcp_token(),
+    )?;
+    Ok(PreparedMcp {
+        addr,
+        app,
+        tls,
+        shutdown,
+    })
+}
+
 async fn run_inner(
     config: &HadesConfig,
     socket_path: Option<&str>,
@@ -244,59 +348,23 @@ async fn run_inner(
 
     warn_unhealthy_routes(&pool).await;
 
-    // Fail-closed MCP startup: bind policy and tokens are validated
+    // Fail-closed MCP startup: bind policy, clients and TLS are validated
     // before either listener opens, so a misconfigured network endpoint
     // stops the daemon rather than silently serving without it.
     let mcp_task = match mcp {
         Some(opts) => {
-            let addr: std::net::SocketAddr = opts
-                .bind
-                .parse()
-                .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
-            mcp_server::ensure_private_bind(&addr)?;
-            // Until Task 4 of s11 renames the flag, the path it names is read
-            // as a clients file.
-            let clients = super::mcp_clients::ClientSet::load(&opts.token_file)?;
-            // Validated before any listener opens, like the bind and clients.
-            let allowed_origins = resolve_allowed_origins(
-                &opts.allowed_origins,
-                std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
-                &config.mcp.allowed_origins,
-            )?;
-            if allowed_origins.is_empty() {
-                tracing::info!(
-                    "MCP allowed origins: none; every request carrying a browser \
-                     Origin header is refused (requests without one are unaffected)"
-                );
-            } else {
-                tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
-            }
-
-            let policy = mcp_policy(&opts)?;
-            // Every client's tier is checked against the endpoint here, before
-            // the listener opens.
-            let clients = mcp_server::ClientPolicies::new(clients, &policy)?;
-            // Build the full app before spawning: router/pool-cache
-            // failures stop daemon startup here instead of dying silently
-            // in a background task.
-            // One gate for the process: every request's server shares its
-            // permits, and shutdown drains the dispatches it tracks.
-            let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
-            let shutdown = mcp_server::EndpointShutdown::new(gate.clone());
-            let app = mcp_server::build_app(
-                &addr,
-                (*config).clone(),
-                clients,
-                allowed_origins,
-                &opts.extra_dbs,
-                gate,
-                shutdown.rmcp_token(),
-            )?;
+            let PreparedMcp {
+                addr,
+                app,
+                tls,
+                shutdown,
+            } = prepare_mcp(&config, opts)?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
             let task = tokio::spawn(mcp_server::serve_app(
                 listener,
+                tls,
                 app,
                 shutdown.listener_token(),
             ));
@@ -557,13 +625,7 @@ mod tests {
     #[tokio::test]
     async fn unix_startup_failure_still_stops_the_mcp_endpoint() {
         let dir = tempfile::tempdir().unwrap();
-        let token_file = dir.path().join("tokens");
-        std::fs::write(
-            &token_file,
-            "clients:\n  - name: test\n    tier: read\n    token_sha256: \
-             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        )
-        .unwrap();
+        let (clients_file, tls_cert, tls_key) = endpoint_files(dir.path());
         let not_a_socket = dir.path().join("hades.sock");
         std::fs::write(&not_a_socket, "x").unwrap();
         let port = {
@@ -575,7 +637,9 @@ mod tests {
         let opts = McpOptions {
             guided_reading: false,
             bind: format!("127.0.0.1:{port}"),
-            token_file,
+            clients_file,
+            tls_cert,
+            tls_key,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
@@ -592,6 +656,119 @@ mod tests {
                 .is_err(),
             "the MCP endpoint was left serving after startup failed"
         );
+    }
+
+    // --- s11: flags and startup order --------------------------------------
+
+    fn p(path: &str) -> Option<&Path> {
+        Some(Path::new(path))
+    }
+
+    #[test]
+    fn mcp_bind_without_tls_is_refused() {
+        for (cert, key) in [(None, None), (p("/c"), None), (None, p("/k"))] {
+            let m = format!(
+                "{:#}",
+                check_mcp_flags(Some("127.0.0.1:1"), p("/clients"), cert, key, None).unwrap_err()
+            );
+            for needle in ["serves only https", "--mcp-tls-cert", "--mcp-tls-key"] {
+                assert!(m.contains(needle), "{needle}: {m}");
+            }
+        }
+        assert!(
+            check_mcp_flags(Some("127.0.0.1:1"), p("/clients"), p("/c"), p("/k"), None).unwrap()
+        );
+        assert!(!check_mcp_flags(None, None, None, None, None).unwrap());
+    }
+
+    #[test]
+    fn mcp_bind_without_a_clients_file_is_refused() {
+        let m = format!(
+            "{:#}",
+            check_mcp_flags(Some("127.0.0.1:1"), None, p("/c"), p("/k"), None).unwrap_err()
+        );
+        assert!(
+            m.contains("--mcp-clients-file") && m.contains("never serves unauthenticated"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn the_retired_token_file_names_its_replacement() {
+        for bind in [Some("127.0.0.1:1"), None] {
+            let m = format!(
+                "{:#}",
+                check_mcp_flags(bind, p("/clients"), p("/c"), p("/k"), p("/old-token"))
+                    .unwrap_err()
+            );
+            assert!(
+                m.contains("--mcp-clients-file") && m.contains("docs/mcp-deployment.md"),
+                "{m}"
+            );
+        }
+    }
+
+    /// A clients file and a TLS pair under `dir`; the key is mode 0600.
+    fn endpoint_files(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let clients = dir.join("mcp-clients.yaml");
+        std::fs::write(
+            &clients,
+            "clients:\n  - name: test\n    tier: read\n    token_sha256: \
+             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert = dir.join("mcp.crt");
+        let key = dir.join("mcp.key");
+        std::fs::write(&cert, made.cert.pem()).unwrap();
+        std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (clients, cert, key)
+    }
+
+    fn free_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn startup_loads_clients_and_tls_before_binding() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let with = |clients: &Path, port: u16| McpOptions {
+            bind: format!("127.0.0.1:{port}"),
+            clients_file: clients.to_path_buf(),
+            tls_cert: cert.clone(),
+            tls_key: key.clone(),
+            guided_reading: false,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            attach_roots: vec![],
+            allowed_origins: vec![],
+        };
+
+        let bad_clients = dir.path().join("empty.yaml");
+        std::fs::write(&bad_clients, "clients: []\n").unwrap();
+        let port = free_port();
+        assert!(prepare_mcp(&config, with(&bad_clients, port)).is_err());
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let port = free_port();
+        let m = format!(
+            "{:#}",
+            prepare_mcp(&config, with(&clients, port)).err().unwrap()
+        );
+        assert!(m.contains("readable by other users"), "{m}");
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(prepare_mcp(&config, with(&clients, free_port())).is_ok());
     }
 
     #[tokio::test]
@@ -737,7 +914,9 @@ mod mcp_policy_tests {
         McpOptions {
             guided_reading: false,
             bind: "127.0.0.1:0".into(),
-            token_file: PathBuf::from("/dev/null"),
+            clients_file: PathBuf::from("/dev/null"),
+            tls_cert: PathBuf::from("/dev/null"),
+            tls_key: PathBuf::from("/dev/null"),
             extra_dbs: vec![],
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),

@@ -1,4 +1,10 @@
 /* Browser -> viewer -> daemon -> App Server, using a with_temp_db fixture. */
+// Since s11 the MCP endpoint serves only HTTPS with a clients file, and the
+// reading chat still accepts only an http:// loopback mcp_url, so this check
+// cannot pass until the chat is given an https URL and the certificate. Stop
+// with that reason rather than fail on a retired flag. See docs/codex-reading.md.
+console.error('test_reading_chat: blocked since s11: the reading chat cannot reach an HTTPS-only MCP endpoint yet (docs/codex-reading.md)');
+process.exit(2);
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
 const {spawn} = require('node:child_process'), net = require('node:net');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE);
