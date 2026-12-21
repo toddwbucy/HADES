@@ -154,12 +154,17 @@ grants nothing.
 ```yaml
 clients:
   - name: laptop
-    tier: provision
+    tier: read
     token_sha256: <64 lowercase hex>
   - name: reader
     tier: read
     token_sha256: <64 lowercase hex>
 ```
+
+That file suits the command above, which grants no provisioning. A client that
+builds its own graph gets `tier: provision`, and the daemon must then also be
+given `--mcp-db-prefix` and `--mcp-ingest-root` (see
+[Provisioning](#provisioning-letting-a-client-build-its-own-graph)).
 
 - `read` is the agent tier: search, read, `db_figure`, the task tools.
 - `provision` is the agent tier plus this endpoint's provisioning limits
@@ -193,7 +198,8 @@ recorded session cannot be decrypted later by a quantum computer, and the hybrid
 is no weaker than classical TLS if ML-KEM is ever broken. A client that offers
 only classical groups, or only TLS 1.2, fails the handshake. There is no
 fallback. Clients need OpenSSL 3.5 or later, which offers `X25519MLKEM768`
-first by default: Node 24 or later (Claude Code), Python built on 3.5, and
+first by default: Node 24.5.0 or later (Claude Code), the first 24.x release on
+OpenSSL 3.5 (a custom Node build must link OpenSSL 3.5 or later), Python built on 3.5, and
 curl built on 3.5.
 
 The certificate's signature is classical ECDSA P-256. Make a self-signed one

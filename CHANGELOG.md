@@ -471,7 +471,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24+, Python built on 3.5). The guided-reading chat still accepts only an
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
   `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
   `scripts/test_reading_chat.cjs` stops with that reason.
 

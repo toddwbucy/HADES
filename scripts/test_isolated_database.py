@@ -152,6 +152,12 @@ def main():
         if path and not path.is_file():
             parser.error("graphable input must name an existing file")
 
+    # The reading chat accepts only an http:// loopback MCP URL, and since s11
+    # the endpoint serves only HTTPS, so the browser contract cannot pass.
+    # Refuse it before any server starts rather than report a generic failure.
+    if args.reading_chat_browser:
+        parser.error("reading chat browser is blocked since s11: the chat accepts only an http "
+                     "loopback MCP URL and the endpoint serves only https (docs/codex-reading.md)")
     if args.reading_chat_browser and not (args.reading_playwright and args.reading_chromium):
         parser.error("reading chat browser requires --reading-playwright and --reading-chromium")
     if args.reading_chat_auth and not args.reading_chat_browser:

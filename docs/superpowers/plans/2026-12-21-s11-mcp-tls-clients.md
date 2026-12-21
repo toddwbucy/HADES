@@ -288,8 +288,10 @@ These steps change VM 180's live endpoint. Back up first, and keep the old binar
 - [ ] **Step 5: Run the check through the ssh tunnel to 127.0.0.1:11443.** Read the tokens into file descriptors with `sudo cat`, never echoed.
   1. A plain `http://` request to `/healthz` gets the 400 with `this endpoint serves only https`.
   2. `https://` with `--cacert` gets 200 on `/healthz`.
-  3. `thinkpad` calls `ingest_status` with job id `s11-no-such-job`. The refusal is not `ACCESS_DENIED`, because the provisioning tier passed.
+  3. `thinkpad` calls `create_database` with a name outside the permitted prefixes. The refusal is the prefix limit, not the tier, because the provisioning tier passed, and no database is created.
   4. `s11-check` makes the same call and gets the tier refusal.
+
+  (Corrected during execution: the plan first used `ingest_status`, which is Agent tier by design, so both clients reached the job lookup.)
   5. `s11-check` calls `db_list`, which passes at the agent tier.
   6. An unknown token gets 401 with `WWW-Authenticate: Bearer`.
   7. `openssl s_client -connect 127.0.0.1:11443 -groups X25519MLKEM768 -tls1_3` completes and reports that group, while `-groups X25519` and `-tls1_2` each fail the handshake.

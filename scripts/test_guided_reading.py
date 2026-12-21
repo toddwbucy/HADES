@@ -143,7 +143,7 @@ def main():
                 if time.monotonic()>deadline: raise
                 time.sleep(.1)
         # Node trusts the throwaway certificate through NODE_EXTRA_CA_CERTS. It
-        # needs OpenSSL 3.5 or later (Node 24+) for the post-quantum key exchange.
+        # needs OpenSSL 3.5 or later (Node 24.5.0+) for the post-quantum key exchange.
         browser_env=dict(env,PLAYWRIGHT_MODULE=str(a.playwright),CHROMIUM_PATH=str(a.chromium),
                          NODE_EXTRA_CA_CERTS=str(root/'mcp-tls.crt'))
         subprocess.run([str(a.node),str(repo/'scripts/test_guided_reading.cjs'),str(root),url,
