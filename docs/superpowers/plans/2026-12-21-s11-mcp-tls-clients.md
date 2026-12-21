@@ -6,7 +6,7 @@
 
 **Architecture:** A clients file replaces the token file. Each entry names a client, its tier (`read` or `provision`) and the SHA-256 of its bearer token. `require_bearer` matches the presented token and attaches a per-client `ConnectionPolicy` with `caller` set, at or below the endpoint's policy from its flags. A `TlsListener` wraps the existing admitted listener with tokio-rustls, completes handshakes concurrently under a timeout, and answers a plaintext request with a fixed 400 that names https.
 
-**Tech Stack:** Rust 2024, axum 0.8, rmcp 3.x, tokio-rustls 0.26 on rustls 0.23 with the aws-lc-rs provider (already in the build through docling), rustls-pki-types PEM parsing, serde_yaml, sha2. Tests: rcgen (new dev-dependency) and reqwest.
+**Tech Stack:** Rust 2024, axum 0.8, rmcp 3.x, tokio-rustls 0.26 on rustls 0.23 with the aws-lc-rs provider and its ML-KEM hybrid groups (already in the build through docling), rustls-pki-types PEM parsing, serde_yaml, sha2. Tests: rcgen (new dev-dependency) and reqwest.
 
 **Spec:** hub step s11, approved as q-mxuv8a3r:
 
@@ -24,16 +24,18 @@ There is no separate design doc. The design decisions below are the plan's, and 
 6. **TLS is required whenever MCP is on.** `--mcp-bind` requires `--mcp-clients-file`, `--mcp-tls-cert` and `--mcp-tls-key`. There is no plaintext mode, loopback included. Tests and the guided-reading e2e make their own self-signed certificate. The private-bind rule stays: TLS does not make a public bind acceptable, since no public exposure is in scope.
 7. **Plaintext gets a clear refusal, not a reset.** A connection whose first bytes are not a TLS ClientHello gets `HTTP/1.1 400 Bad Request` with the body `this endpoint serves only https\n`, then the connection closes. `LazyConfigAcceptor::take_io` gives the stream back for this.
 8. **Handshakes cannot block one another.** A background task accepts from the admitted listener and runs each handshake as its own task under a 10 s timeout, then hands finished streams to `accept()` through a channel of 64. The admission permit is taken before the handshake, so the 64-connection cap covers handshakes too.
-9. **ALPN advertises `http/1.1` only.** The endpoint already answers h2c with 505. HTTP/2 over TLS stays unsupported until a client needs it.
-10. **Key file permissions.** Startup refuses a TLS key readable by other users (`mode & 0o007 != 0`). Group read is allowed, because VM 180 keeps service secrets as `root:hades 0640`.
-11. **No reload.** The clients file and certificate are read at startup. A change means restarting the daemon, which costs only in-flight calls because the endpoint is stateless.
-12. **The certificate** is self-signed per host, with subject alternative names for the LAN address, `127.0.0.1` and `localhost`, so an ssh tunnel to 127.0.0.1 also verifies. Clients trust it explicitly: Claude Code through `NODE_EXTRA_CA_CERTS`, the Python check scripts through a new `--ca-file`.
+9. **Post-quantum key exchange is required.** The endpoint speaks TLS 1.3 only and offers only hybrid ML-KEM groups, in this order: `X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1MLKEM1024`. A client that offers only classical groups such as X25519, or only TLS 1.2, fails the handshake rather than falling back. A recorded session therefore cannot be decrypted later by a quantum computer. The hybrid keeps X25519 or ECDH inside the exchange, so it is no weaker than classical TLS if ML-KEM is ever broken. Clients need OpenSSL 3.5 or later, which puts X25519MLKEM768 first by default. That covers Node 24 and later (Claude Code), the Python on the laptop, and curl on VM 180, all checked on 2026-12-21. The certificate signature stays ECDSA P-256 (decision 13). That protects authentication, which a quantum attacker could break only in real time, not after the fact. An ML-DSA certificate is possible with this rustls and can come later.
+10. **ALPN advertises `http/1.1` only.** The endpoint already answers h2c with 505. HTTP/2 over TLS stays unsupported until a client needs it.
+11. **Key file permissions.** Startup refuses a TLS key readable by other users (`mode & 0o007 != 0`). Group read is allowed, because VM 180 keeps service secrets as `root:hades 0640`.
+12. **No reload.** The clients file and certificate are read at startup. A change means restarting the daemon, which costs only in-flight calls because the endpoint is stateless.
+13. **The certificate** is an ECDSA P-256 key, self-signed per host, with subject alternative names for the LAN address, `127.0.0.1` and `localhost`, so an ssh tunnel to 127.0.0.1 also verifies. Clients trust it explicitly: Claude Code through `NODE_EXTRA_CA_CERTS`, the Python check scripts through a new `--ca-file`.
 
 ## Global Constraints
 
 - Every dependency version lives in the root `Cargo.toml` `[workspace.dependencies]`, and crates use `dep.workspace = true`.
-- `tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }`, `rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }` and `rustls-pki-types = { version = "1", features = ["std"] }`. Use these, not ring or OpenSSL. Dev-dependency `rcgen = "0.14"`.
-- Build the server config with `rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))`, never through the process-default provider.
+- `tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging"] }`, `rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }` and `rustls-pki-types = { version = "1", features = ["std"] }`. TLS 1.2 is not compiled into the release build (only the tests enable it, to prove a TLS 1.2 client is refused). Use these, not ring or OpenSSL. Dev-dependency `rcgen = "0.14"`.
+- Build the server config from `rustls::crypto::aws_lc_rs::default_provider()` with `kx_groups` replaced by exactly `[X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024]` from `rustls::crypto::aws_lc_rs::kx_group`. Then call `ServerConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(&[&rustls::version::TLS13])`. Never use the process-default provider, whose defaults include classical groups.
+- The tests' TLS client is tokio-rustls, never reqwest. reqwest uses the system OpenSSL, and CI's is older than 3.5, which has no ML-KEM.
 - Authority comes from the transport, never from request bytes. `caller` is written only by `require_bearer`.
 - The 401 response stays `401`, `WWW-Authenticate: Bearer`, body `missing or invalid bearer token\n`.
 - A client name matches `^[a-z0-9][a-z0-9_-]{0,31}$`. Names are unique, and so are token hashes.
@@ -45,11 +47,14 @@ There is no separate design doc. The design decisions below are the plan's, and 
 
 ## Review Focus
 
+Six lines, not five, because post-quantum key exchange was added after the plan was first written.
+
 1. A bearer scheme in another case (`bearer abc`). RFC 9110 makes the scheme case-insensitive, so the client must be authenticated. Tested in Task 2.
 2. A token with a trailing newline or spaces, as pasted into a config. Clients send it as given, so the hash is of the exact header value and a padded token is a 401. Tested in Task 2, and `docs/mcp-deployment.md` says how to hash without a newline.
 3. A client that opens TCP and never sends a ClientHello. It must not delay another client's handshake, and it is dropped at 10 s. Tested in Task 3.
 4. A clients file with a duplicate name, a duplicate hash, an uppercase hash or an unknown field. Each stops startup with a message naming the line's client. Tested in Task 1.
-5. A certificate and key that do not match. Startup fails before the listener opens and names both paths. Tested in Task 3.
+5. A client that offers only classical key exchange (X25519, P-256) or only TLS 1.2. It must fail the handshake, never fall back to a group a quantum computer could break later. Tested in Task 3.
+6. A certificate and key that do not match. Startup fails before the listener opens and names both paths. Tested in Task 3.
 
 ---
 
@@ -158,16 +163,19 @@ git commit -m "Give each MCP credential its own tier and caller name (s11)"
 
 **Interfaces:**
 - Produces:
-  - `pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<Arc<rustls::ServerConfig>>`. It reads a PEM chain with `CertificateDer::pem_file_iter` and a key with `PrivateKeyDer::from_pem_file`, and refuses a key whose mode has any `0o007` bit. It sets ALPN to `[b"http/1.1"]`. Errors name the path: missing, unreadable, no certificate, no key, or a key that does not match the certificate.
+  - `pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<Arc<rustls::ServerConfig>>`. It reads a PEM chain with `CertificateDer::pem_file_iter` and a key with `PrivateKeyDer::from_pem_file`, and refuses a key whose mode has any `0o007` bit. It sets ALPN to `[b"http/1.1"]` and uses the provider and versions from Global Constraints. Errors name the path: missing, unreadable, no certificate, no key, or a key that does not match the certificate.
   - `pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10)`
   - `pub(crate) const PLAINTEXT_REFUSAL: &[u8]`, the exact bytes `HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 32\r\n\r\nthis endpoint serves only https\n`. The test asserts the body length matches the header.
   - `pub struct TlsListener<L>`, with `pub fn new(inner: L, config: Arc<rustls::ServerConfig>, handshake_timeout: Duration) -> Self`, implementing `axum::serve::Listener` with `Io = tokio_rustls::server::TlsStream<L::Io>`. It is generic so tests can use a plain `TcpListener` and stay off the process-wide connection cap. The background accept task is aborted when the listener drops.
   - `serve_app(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: Router, shutdown: CancellationToken)` serves `TlsListener::new(AdmittedListener(listener), tls, HANDSHAKE_TIMEOUT)`.
 
 - [ ] **Step 1: Write the failing tests** in `mcp_tls.rs`. Each makes a certificate with `rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])` in a `tempfile` dir and serves a two-route router (`/healthz` returns 200 `ok`) through `TlsListener` on `127.0.0.1:0`:
-  - `https_with_the_certificate_trusted_is_served`: reqwest with `add_root_certificate` gets 200 `ok` from `https://127.0.0.1:<port>/healthz`.
+  - A test helper `tls_get(addr, roots, kx_groups, versions) -> Result<(u16, String, NamedGroup)>`: a tokio-rustls client that sends `GET /healthz HTTP/1.1` and returns the status, the body and `negotiated_key_exchange_group()`.
+  - `https_with_the_certificate_trusted_is_served`: with the default aws-lc-rs client groups, gets 200 `ok`, and the negotiated group is `NamedGroup::X25519MLKEM768`.
+  - `a_classical_only_client_is_refused`: a client limited to `[X25519, SECP256R1]` fails the handshake, and the next default client is served.
+  - `a_tls12_only_client_is_refused`: a client with protocol versions `[TLS12]` fails the handshake. The client's crate enables `tls12` only as a dev-dependency feature.
   - `plain_http_gets_the_https_refusal`: a raw `TcpStream` writes `GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n` and reads to EOF, and the bytes equal `PLAINTEXT_REFUSAL`.
-  - `an_untrusted_client_is_refused`: reqwest without the root certificate fails with a certificate error, and the server keeps serving the next trusted request.
+  - `an_untrusted_client_is_refused`: a client with an empty root store fails with a certificate error, and the server keeps serving the next trusted request.
   - `a_silent_connection_does_not_block_a_handshake`: with a 1 s handshake timeout, open a TCP connection that sends nothing, then a trusted https request still returns 200 within 2 s. After 1.5 s, the silent socket reads EOF.
   - `load_tls_refuses_a_world_readable_key`: mode `0o644` errors with the key path. `0o640` and `0o600` load.
   - `load_tls_refuses_a_mismatched_pair`: a certificate from one rcgen call and a key from another error, naming both paths.
@@ -229,6 +237,7 @@ Expected: FAIL or compile error.
     - "Running it" gets the new flags.
     - The "plain HTTP" bullet is replaced by TLS.
     - A new section, "Clients and credentials", covers the format, tiers and startup refusals. It shows how to make a token and its hash without a newline: `t=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))"); printf %s "$t" | sha256sum`. It covers restart-to-apply and revoking by deleting the entry.
+    - A section says the endpoint speaks TLS 1.3 with post-quantum hybrid key exchange only. It names the groups and the OpenSSL 3.5 floor for clients, and gives the `openssl s_client` check from Task 5.
     - A certificate section gives the `openssl` command with SANs for the LAN address, `127.0.0.1` and `localhost`, and the key at mode 0640 or 0600.
     - Client registration uses `https://` and `NODE_EXTRA_CA_CERTS`.
     - The status table gains the plaintext 400 row.
@@ -236,7 +245,7 @@ Expected: FAIL or compile error.
   - The env example and the unit comments name the new variables.
   - CHANGELOG, under `[Unreleased]`:
     - `### Changed`: the endpoint is HTTPS only, and `--mcp-token-file` is replaced by `--mcp-clients-file`, as a breaking change with the migration in one line.
-    - `### Added`: tiers per client, and a caller name in every log line.
+    - `### Added`: tiers per client, a caller name in every log line, and TLS 1.3 with post-quantum hybrid key exchange (ML-KEM) required.
 
 - [ ] **Step 6: Run the whole suite**
 
@@ -283,13 +292,14 @@ These steps change VM 180's live endpoint. Back up first, and keep the old binar
   4. `s11-check` makes the same call and gets the tier refusal.
   5. `s11-check` calls `db_list`, which passes at the agent tier.
   6. An unknown token gets 401 with `WWW-Authenticate: Bearer`.
-  7. The journal since the restart has `mcp tool call` lines with `caller=thinkpad` and `caller=s11-check`.
+  7. `openssl s_client -connect 127.0.0.1:11443 -groups X25519MLKEM768 -tls1_3` completes and reports that group, while `-groups X25519` and `-tls1_2` each fail the handshake.
+  8. The journal since the restart has `mcp tool call` lines with `caller=thinkpad` and `caller=s11-check`.
   
-  Expected: all seven match.
+  Expected: all eight match.
 
 - [ ] **Step 6: Retire the check credential.** Remove the `s11-check` entry and its token file, restart, and confirm that token now gets 401. Close the tunnel by its process id.
 
-- [ ] **Step 7: Write the evidence and commit.** Record the seven results and the two caller names, with no addresses, paths or tokens.
+- [ ] **Step 7: Write the evidence and commit.** Record the eight results and the two caller names, with no addresses, paths or tokens.
 
 ```bash
 git add docs/evidence/mcp-tls-s11-2026-12.json
