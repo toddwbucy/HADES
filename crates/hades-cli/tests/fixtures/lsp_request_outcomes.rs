@@ -149,7 +149,7 @@ async fn unified_and_remote_degraded_enrichment_is_explicit() {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let child = cli_command(&pool, &embedder, &["daemon", "--socket", socket.to_str().unwrap(),
-            "--mcp-bind", &address.to_string(), "--mcp-token-file", token.to_str().unwrap(),
+            "--mcp-bind", &address.to_string(), "--mcp-clients-file", mcp_endpoint_file(&token, McpFile::Clients).as_str(), "--mcp-tls-cert", mcp_endpoint_file(&token, McpFile::Cert).as_str(), "--mcp-tls-key", mcp_endpoint_file(&token, McpFile::Key).as_str(),
             "--mcp-db-prefix", pool.database(), "--mcp-ingest-root", root.to_str().unwrap()])
             .env("HADES_RUST_ANALYZER_PATH", &peer).env("HADES_USE_GPU", "false")
             .env("CUDA_VISIBLE_DEVICES", "").env("TOKIO_WORKER_THREADS", "2")
@@ -247,7 +247,7 @@ async fn mcp_accepts_ten_thousand_failures_with_bounded_result() {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let child = cli_command(&pool, &embedder, &["daemon", "--socket", socket.to_str().unwrap(),
-            "--mcp-bind", &address.to_string(), "--mcp-token-file", token.to_str().unwrap(),
+            "--mcp-bind", &address.to_string(), "--mcp-clients-file", mcp_endpoint_file(&token, McpFile::Clients).as_str(), "--mcp-tls-cert", mcp_endpoint_file(&token, McpFile::Cert).as_str(), "--mcp-tls-key", mcp_endpoint_file(&token, McpFile::Key).as_str(),
             "--mcp-db-prefix", pool.database(), "--mcp-ingest-root", root.to_str().unwrap()])
             // Embedding is optional for code. This regression needs no vectors.
             .env("HADES_EMBEDDER_SOCKET", tree.path().join("absent-embedder.sock"))

@@ -18,7 +18,8 @@ After=network-online.target
 [Service]
 Type=simple
 
-# HADES_MCP_BIND, HADES_MCP_TOKEN_FILE and HADES_MCP_DBS are read from here.
+# HADES_MCP_BIND, HADES_MCP_CLIENTS_FILE, HADES_MCP_TLS_CERT, HADES_MCP_TLS_KEY
+# and HADES_MCP_DBS are read from here.
 # Leaving HADES_MCP_BIND unset runs the Unix socket only, with no network
 # listener at all, which is the safe default.
 EnvironmentFile=%h/.config/hades/daemon.env

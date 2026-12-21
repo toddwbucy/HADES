@@ -1,0 +1,451 @@
+//! The MCP endpoint's clients: one credential per client (s11).
+//!
+//! The clients file names each client, its tier and the SHA-256 of its bearer
+//! token, never the token itself, so a copy of the file grants nothing:
+//!
+//! ```yaml
+//! clients:
+//!   - name: laptop
+//!     tier: provision   # or: read
+//!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
+//! ```
+//!
+//! The file is read once at startup and every rule here is checked then, so a
+//! bad entry stops the daemon before the listener opens rather than refusing
+//! one client later. A change takes effect on restart; revoking a client is
+//! deleting its entry.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use hades_core::service::ConnectionPolicy;
+use sha2::{Digest, Sha256};
+
+/// What a client may do. Neither reaches `Admin`: a network transport keeps
+/// the agent ceiling (CLAUDE.md), so the most a credential grants is the
+/// endpoint's own provisioning limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientTier {
+    /// The agent tier: read, search and fetch, no provisioning.
+    Read,
+    /// The agent tier plus the endpoint's provisioning limits.
+    Provision,
+}
+
+/// One client the endpoint accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    pub name: String,
+    pub tier: ClientTier,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntry {
+    name: String,
+    tier: ClientTier,
+    token_sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientsFile {
+    clients: Vec<serde_yaml::Value>,
+}
+
+/// The clients the endpoint accepts, each with the hash of its token.
+#[derive(Debug, Clone)]
+pub struct ClientSet {
+    clients: Vec<Client>,
+    hashes: Vec<[u8; 32]>,
+}
+
+const UNAUTHENTICATED: &str = "the MCP endpoint never serves unauthenticated";
+
+impl ClientSet {
+    /// Load and check the clients file. Fails closed on a missing, unreadable
+    /// or empty file, and on any entry that breaks a rule, naming that entry's
+    /// client.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "failed to read MCP clients file {}: {UNAUTHENTICATED}",
+                path.display()
+            )
+        })?;
+        let file: ClientsFile = serde_yaml::from_str(&raw)
+            .with_context(|| format!("MCP clients file {} is not valid", path.display()))?;
+        anyhow::ensure!(
+            !file.clients.is_empty(),
+            "MCP clients file {} names no client: {UNAUTHENTICATED}",
+            path.display()
+        );
+        let mut clients = Vec::new();
+        let mut hashes = Vec::new();
+        let mut names = HashSet::new();
+        let mut seen = HashSet::new();
+        for value in file.clients {
+            // Parse each entry alone so an error names the client it is about.
+            let label = value
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("<no name>")
+                .to_string();
+            let entry: FileEntry = serde_yaml::from_value(value)
+                .map_err(|e| anyhow::anyhow!("MCP client '{label}' in {}: {e}", path.display()))?;
+            anyhow::ensure!(
+                valid_name(&entry.name),
+                "MCP client '{}' in {}: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
+                 starting with a letter or digit",
+                entry.name,
+                path.display()
+            );
+            anyhow::ensure!(
+                names.insert(entry.name.clone()),
+                "MCP client '{}' in {}: that name is already used by another entry",
+                entry.name,
+                path.display()
+            );
+            let hash = parse_hash(&entry.token_sha256).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCP client '{}' in {}: token_sha256 must be 64 lowercase hex characters, \
+                     the SHA-256 of the exact token",
+                    entry.name,
+                    path.display()
+                )
+            })?;
+            anyhow::ensure!(
+                seen.insert(hash),
+                "MCP client '{}' in {}: its token_sha256 is already used by another entry, \
+                 so the two could not be told apart",
+                entry.name,
+                path.display()
+            );
+            clients.push(Client {
+                name: entry.name,
+                tier: entry.tier,
+            });
+            hashes.push(hash);
+        }
+        Ok(Self { clients, hashes })
+    }
+
+    /// Clients built from (name, tier, token), hashing each token. Test-only:
+    /// production reads hashes from the file and never sees a token at rest.
+    #[cfg(test)]
+    pub(crate) fn from_entries(entries: Vec<(String, ClientTier, String)>) -> Self {
+        let (clients, hashes) = entries
+            .into_iter()
+            .map(|(name, tier, token)| (Client { name, tier }, sha256(token.as_bytes())))
+            .unzip();
+        Self { clients, hashes }
+    }
+
+    /// The client whose token is exactly `presented`, if any.
+    ///
+    /// Every stored hash is compared in constant time and the loop never
+    /// stops early, so which entry matched, or whether one did, is not
+    /// observable through timing.
+    pub fn authenticate(&self, presented: &str) -> Option<&Client> {
+        let candidate = sha256(presented.as_bytes());
+        let mut found = None;
+        for (i, hash) in self.hashes.iter().enumerate() {
+            if ct_eq(hash, &candidate) {
+                found = Some(i);
+            }
+        }
+        found.map(|i| &self.clients[i])
+    }
+
+    /// The clients, in file order.
+    pub fn clients(&self) -> &[Client] {
+        &self.clients
+    }
+}
+
+/// The policy `client` runs under on an endpoint whose flags gave `endpoint`.
+///
+/// The endpoint policy is the ceiling: a client never gets more than it, and
+/// the endpoint-wide settings (guided reading, attach roots) apply to every
+/// client. A `provision` client on an endpoint without provisioning is an
+/// error rather than a quiet `read`, so a misconfigured file stops startup
+/// instead of surprising the client at its first ingest.
+pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<ConnectionPolicy> {
+    let mut policy = match client.tier {
+        ClientTier::Read => {
+            let mut policy = ConnectionPolicy::agent_only();
+            policy.guided_reading = endpoint.guided_reading;
+            policy.attach_roots = endpoint.attach_roots.clone();
+            policy
+        }
+        ClientTier::Provision => {
+            anyhow::ensure!(
+                endpoint.allow_provisioning,
+                "MCP client '{}' has tier provision, but this endpoint has provisioning off: \
+                 give both --mcp-db-prefix and --mcp-ingest-root, or set the client to \
+                 tier: read",
+                client.name
+            );
+            endpoint.clone()
+        }
+    };
+    policy.caller = Some(client.name.clone());
+    Ok(policy)
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Constant-time byte-slice equality. Length differences return early:
+/// lengths are not secret, contents are.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn write(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-clients.yaml");
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
+
+    fn load_err(body: &str) -> String {
+        let (_dir, path) = write(body);
+        format!("{:#}", ClientSet::load(&path).unwrap_err())
+    }
+
+    #[test]
+    fn a_clients_file_loads_names_and_tiers() {
+        let (_dir, path) = write(&format!(
+            "clients:\n  - name: laptop\n    tier: provision\n    token_sha256: {ALPHA}\n  \
+             - name: reader-1\n    tier: read\n    token_sha256: {BETA}\n"
+        ));
+        let set = ClientSet::load(&path).unwrap();
+        let got: Vec<_> = set
+            .clients()
+            .iter()
+            .map(|c| (c.name.as_str(), c.tier))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("laptop", ClientTier::Provision),
+                ("reader-1", ClientTier::Read)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_or_missing_clients_file_fails_closed() {
+        let message = load_err("clients: []\n");
+        assert!(
+            message.contains("never serves unauthenticated"),
+            "{message}"
+        );
+        let missing = std::path::Path::new("/nonexistent/hades/mcp-clients.yaml");
+        let message = format!("{:#}", ClientSet::load(missing).unwrap_err());
+        assert!(
+            message.contains("never serves unauthenticated"),
+            "{message}"
+        );
+        assert!(message.contains("mcp-clients.yaml"), "{message}");
+    }
+
+    fn entry(name: &str, tier: &str, hash: &str) -> String {
+        format!("  - name: {name}\n    tier: {tier}\n    token_sha256: {hash}\n")
+    }
+
+    #[test]
+    fn a_duplicate_name_names_its_client() {
+        let m = load_err(&format!(
+            "clients:\n{}{}",
+            entry("dup", "read", ALPHA),
+            entry("dup", "read", BETA)
+        ));
+        assert!(m.contains("'dup'") && m.contains("name"), "{m}");
+    }
+
+    #[test]
+    fn a_duplicate_hash_names_its_client() {
+        let m = load_err(&format!(
+            "clients:\n{}{}",
+            entry("one", "read", ALPHA),
+            entry("two", "read", ALPHA)
+        ));
+        assert!(m.contains("'two'") && m.contains("token_sha256"), "{m}");
+    }
+
+    #[test]
+    fn a_hash_that_is_not_lowercase_hex_names_its_client() {
+        for bad in [
+            ALPHA.to_uppercase(),
+            "abc".to_string(),
+            format!("{}g", &ALPHA[..63]),
+        ] {
+            let m = load_err(&format!("clients:\n{}", entry("hashy", "read", &bad)));
+            assert!(
+                m.contains("'hashy'") && m.contains("64 lowercase hex"),
+                "{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_outside_the_pattern_names_its_client() {
+        for bad in ["Upper", "-lead", "has space", &"x".repeat(33)] {
+            let m = load_err(&format!(
+                "clients:\n{}",
+                entry(&format!("'{bad}'"), "read", ALPHA)
+            ));
+            assert!(m.contains(bad), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_field_names_its_client() {
+        let m = load_err(&format!(
+            "clients:\n  - name: extra\n    tier: read\n    token_sha256: {ALPHA}\n    admin: true\n"
+        ));
+        assert!(m.contains("'extra'") && m.contains("admin"), "{m}");
+    }
+
+    #[test]
+    fn an_unknown_tier_names_its_client() {
+        let m = load_err(&format!("clients:\n{}", entry("tiered", "admin", ALPHA)));
+        assert!(m.contains("'tiered'") && m.contains("admin"), "{m}");
+    }
+
+    #[test]
+    fn authenticate_matches_the_exact_token() {
+        let set = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "alpha-token".into()),
+            ("beta".into(), ClientTier::Provision, "beta-token".into()),
+        ]);
+        assert_eq!(
+            set.authenticate("alpha-token").map(|c| c.name.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            set.authenticate("beta-token").map(|c| c.name.as_str()),
+            Some("beta")
+        );
+        for wrong in ["alpha-token\n", " alpha-token", "", "gamma-token"] {
+            assert!(set.authenticate(wrong).is_none(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_entry_matches_as_well_as_the_first() {
+        let set = ClientSet::from_entries(
+            (1..=5)
+                .map(|i| (format!("c{i}"), ClientTier::Read, format!("token-{i}")))
+                .collect(),
+        );
+        assert_eq!(
+            set.authenticate("token-1").map(|c| c.name.as_str()),
+            Some("c1")
+        );
+        assert_eq!(
+            set.authenticate("token-5").map(|c| c.name.as_str()),
+            Some("c5")
+        );
+    }
+
+    fn endpoint_with_provisioning() -> ConnectionPolicy {
+        let mut policy =
+            ConnectionPolicy::agent_with_provisioning(hades_core::service::ProvisioningLimits {
+                database_prefixes: vec!["agent_".into()],
+                ingest_roots: vec!["/srv/hades-ingest".into()],
+            });
+        policy.guided_reading = true;
+        policy.attach_roots = vec!["/srv/hades-ingest".into()];
+        policy
+    }
+
+    fn client(name: &str, tier: ClientTier) -> Client {
+        Client {
+            name: name.into(),
+            tier,
+        }
+    }
+
+    #[test]
+    fn a_read_client_gets_the_agent_ceiling() {
+        let endpoint = endpoint_with_provisioning();
+        let got = policy_for(&endpoint, &client("alpha", ClientTier::Read)).unwrap();
+        let mut want = ConnectionPolicy::agent_only();
+        want.guided_reading = true;
+        want.attach_roots = endpoint.attach_roots.clone();
+        want.caller = Some("alpha".into());
+        assert_eq!(got, want);
+        assert!(!got.allow_provisioning);
+    }
+
+    #[test]
+    fn a_provision_client_gets_the_endpoint_limits() {
+        let endpoint = endpoint_with_provisioning();
+        let got = policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap();
+        let mut want = endpoint.clone();
+        want.caller = Some("beta".into());
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_provision_client_on_an_endpoint_without_provisioning_stops_startup() {
+        let endpoint = ConnectionPolicy::agent_only();
+        let m = format!(
+            "{:#}",
+            policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap_err()
+        );
+        for needle in [
+            "'beta'",
+            "--mcp-db-prefix",
+            "--mcp-ingest-root",
+            "tier: read",
+        ] {
+            assert!(m.contains(needle), "{needle}: {m}");
+        }
+    }
+}

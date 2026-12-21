@@ -214,13 +214,29 @@ enum Commands {
         #[arg(long)]
         socket: Option<String>,
 
-        /// Serve the MCP endpoint on this address (loopback or RFC1918
-        /// only, e.g. 192.168.0.10:8088). Requires --mcp-token-file.
+        /// Serve the MCP endpoint over HTTPS on this address (loopback or
+        /// RFC1918 only, e.g. 192.168.0.10:8088). Requires --mcp-clients-file,
+        /// --mcp-tls-cert and --mcp-tls-key.
         #[arg(long, env = "HADES_MCP_BIND")]
         mcp_bind: Option<String>,
 
-        /// Bearer-token file for the MCP endpoint (one token per line).
-        #[arg(long, env = "HADES_MCP_TOKEN_FILE")]
+        /// The MCP clients file: each client's name, tier (read or provision)
+        /// and the SHA-256 of its bearer token. See docs/mcp-deployment.md.
+        #[arg(long, env = "HADES_MCP_CLIENTS_FILE")]
+        mcp_clients_file: Option<std::path::PathBuf>,
+
+        /// PEM certificate chain the MCP endpoint serves. The endpoint speaks
+        /// TLS 1.3 with post-quantum hybrid key exchange only.
+        #[arg(long, env = "HADES_MCP_TLS_CERT")]
+        mcp_tls_cert: Option<std::path::PathBuf>,
+
+        /// PEM private key for --mcp-tls-cert, not readable by other users.
+        #[arg(long, env = "HADES_MCP_TLS_KEY")]
+        mcp_tls_key: Option<std::path::PathBuf>,
+
+        /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
+        /// stops startup with a message naming the replacement.
+        #[arg(long, env = "HADES_MCP_TOKEN_FILE", hide = true)]
         mcp_token_file: Option<std::path::PathBuf>,
 
         /// Databases the MCP endpoint serves in addition to the
@@ -237,8 +253,7 @@ enum Commands {
         /// the only databases it may create, seed or ingest into (#193).
         ///
         /// Provisioning is off unless this and `--mcp-ingest-root` are both
-        /// given. Granting it lets a bearer token create databases, which is
-        /// deliberately not the default for a plaintext LAN endpoint.
+        /// given, and then only clients whose tier is `provision` get it.
         #[arg(
             long = "mcp-db-prefix",
             env = "HADES_MCP_DB_PREFIXES",
@@ -772,6 +787,9 @@ fn run() -> anyhow::Result<()> {
         Commands::Daemon {
             socket,
             mcp_bind,
+            mcp_clients_file,
+            mcp_tls_cert,
+            mcp_tls_key,
             mcp_token_file,
             mcp_dbs,
             mcp_db_prefixes,
@@ -781,25 +799,30 @@ fn run() -> anyhow::Result<()> {
             mcp_allowed_origins,
         } => {
             init_tracing();
-            let mcp = match (mcp_bind, mcp_token_file) {
-                (Some(bind), Some(token_file)) => Some(commands::daemon::McpOptions {
-                    guided_reading: mcp_guided_reading,
-                    bind,
-                    token_file,
-                    extra_dbs: mcp_dbs,
-                    provision_db_prefixes: mcp_db_prefixes,
-                    provision_ingest_roots: mcp_ingest_roots,
-                    attach_roots: mcp_attach_roots,
-                    allowed_origins: mcp_allowed_origins,
-                }),
-                (Some(_), None) => anyhow::bail!(
-                    "--mcp-bind requires --mcp-token-file (or HADES_MCP_TOKEN_FILE): \
-                     the MCP endpoint never serves unauthenticated"
-                ),
-                (None, Some(_)) => {
-                    anyhow::bail!("--mcp-token-file requires --mcp-bind (or HADES_MCP_BIND)")
+            let on = commands::daemon::check_mcp_flags(
+                mcp_bind.as_deref(),
+                mcp_clients_file.as_deref(),
+                mcp_tls_cert.as_deref(),
+                mcp_tls_key.as_deref(),
+                mcp_token_file.as_deref(),
+            )?;
+            let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
+                (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
+                    Some(commands::daemon::McpOptions {
+                        guided_reading: mcp_guided_reading,
+                        bind,
+                        clients_file,
+                        tls_cert,
+                        tls_key,
+                        extra_dbs: mcp_dbs,
+                        provision_db_prefixes: mcp_db_prefixes,
+                        provision_ingest_roots: mcp_ingest_roots,
+                        attach_roots: mcp_attach_roots,
+                        allowed_origins: mcp_allowed_origins,
+                    })
                 }
-                (None, None) => None,
+                // check_mcp_flags returned false, or refused every other mix.
+                _ => None,
             };
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::daemon::run(&config, socket.as_deref(), mcp))
@@ -1462,6 +1485,24 @@ fn run() -> anyhow::Result<()> {
 mod format_contract_tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// The s11 flags parse under their documented names.
+    #[test]
+    fn the_mcp_tls_and_clients_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/etc/hades/mcp-clients.yaml",
+            "--mcp-tls-cert",
+            "/etc/hades/mcp-tls.crt",
+            "--mcp-tls-key",
+            "/etc/hades/mcp-tls.key",
+        ]);
+        assert!(cli.is_ok(), "{:?}", cli.err());
+    }
 
     #[test]
     fn export_help_states_its_jsonl_default() {

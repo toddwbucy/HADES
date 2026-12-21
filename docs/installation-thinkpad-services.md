@@ -1,5 +1,11 @@
 # ThinkPad service configuration snapshot
 
+> **Retired 2026-12-21.** The ThinkPad no longer runs the HADES backend: the
+> daemon, extractor, ArangoDB and embedder units described here were stopped and
+> removed, and the backend runs on the dev VM only. This page is kept as a record.
+> Its `--mcp-token-file` flag was also retired in s11 (see
+> [MCP deployment](mcp-deployment.md#clients-and-credentials)).
+
 Recorded 2026-10-18 after CPU/database/browser/GPU verification. See
 [the installation record](installation-thinkpad.md) for prerequisites, source
 patches and validation results. These are the actual local

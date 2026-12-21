@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tracing::Instrument;
 
 use serde_json::Value;
 use tokio::time::timeout;
@@ -69,6 +70,13 @@ pub struct ConnectionPolicy {
     /// without being able to ingest. The MCP endpoint defaults it to the
     /// ingest roots. See [`Self::attach_scope`] for what empty means.
     pub attach_roots: Vec<PathBuf>,
+    /// The name of the client this connection authenticated as (s11).
+    ///
+    /// Set only by a transport that tells its clients apart, never from
+    /// request bytes. The MCP endpoint sets it from the credential the request
+    /// presented. `None` on the Unix socket, whose peer is the local operator.
+    /// Every request runs inside a `tracing` span carrying it.
+    pub caller: Option<String>,
 }
 
 /// Bounds on what a provisioned connection may create and read.
@@ -106,6 +114,7 @@ impl ConnectionPolicy {
             allow_provisioning: true,
             provisioning: ProvisioningLimits::default(),
             attach_roots: Vec::new(),
+            caller: None,
         }
     }
 
@@ -118,6 +127,7 @@ impl ConnectionPolicy {
             allow_provisioning: false,
             provisioning: ProvisioningLimits::default(),
             attach_roots: Vec::new(),
+            caller: None,
         }
     }
 
@@ -133,6 +143,7 @@ impl ConnectionPolicy {
             allow_provisioning: true,
             provisioning: limits,
             attach_roots: Vec::new(),
+            caller: None,
         }
     }
 
@@ -323,6 +334,25 @@ fn describe_roots(roots: &[PathBuf]) -> String {
 /// Always returns a [`DaemonResponse`]; transport-level concerns (framing,
 /// payload size limits, idle timeouts) belong to the caller.
 pub async fn handle_request(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    policy: ConnectionPolicy,
+    payload: &[u8],
+    request_timeout: Duration,
+) -> DaemonResponse {
+    // Every log line of the request carries who made it (s11). The span is
+    // entered for the whole request, dispatch included, so a handler's own
+    // logs need no caller argument.
+    let span = tracing::info_span!(
+        "request",
+        caller = policy.caller.as_deref().unwrap_or("local")
+    );
+    handle_request_in_span(pool, config, policy, payload, request_timeout)
+        .instrument(span)
+        .await
+}
+
+async fn handle_request_in_span(
     pool: &ArangoPool,
     config: &HadesConfig,
     policy: ConnectionPolicy,

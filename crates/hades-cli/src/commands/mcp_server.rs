@@ -9,14 +9,17 @@
 //! ceiling. No tool here can reach an Admin-tier command even if one
 //! were mounted by mistake.
 //!
-//! Security boundary (per #155): bearer-token auth on `/mcp`, explicit
-//! bind to a loopback or RFC1918 address only, fail-closed startup when
-//! the token file is missing or empty. ArangoDB ACLs on the `hades` user
-//! remain the authoritative per-database write gate.
+//! Security boundary (per #155, s11): HTTPS only, explicit bind to a
+//! loopback or RFC1918 address only, and one credential per client from the
+//! clients file ([`super::mcp_clients`]). The credential a request presents
+//! decides its tier, at or below the endpoint's flags, and its caller name,
+//! which every log line of the request carries. Startup fails closed when the
+//! clients file is missing, empty or names a tier the endpoint cannot grant.
+//! ArangoDB ACLs on the `hades` user remain the authoritative per-database
+//! write gate.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +56,10 @@ use hades_core::dispatch::{
     TaskUpdateParams,
 };
 use hades_core::service::{self, ConnectionPolicy};
+
+#[cfg(test)]
+use super::mcp_clients::ClientTier;
+use super::mcp_clients::{ClientSet, policy_for};
 
 /// Per-request execution timeout — matches the Unix daemon transport.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -101,96 +108,98 @@ fn bound_response(result: CallToolResult) -> Result<CallToolResult, McpError> {
 }
 
 // ---------------------------------------------------------------------------
-// Bearer tokens
+// Credentials
 // ---------------------------------------------------------------------------
 
-/// The set of bearer tokens accepted on the MCP endpoint.
-#[derive(Debug, Clone)]
-pub struct TokenSet {
-    tokens: Vec<String>,
+/// Each accepted client with the policy its requests run under, resolved once
+/// at startup so every tier error is raised before the listener opens (s11).
+pub struct ClientPolicies {
+    clients: ClientSet,
+    policies: HashMap<String, ConnectionPolicy>,
+    endpoint: ConnectionPolicy,
 }
 
-impl TokenSet {
-    /// Load tokens from a file: one token per line, blank lines and
-    /// `#`-comments ignored. Fails closed on a missing or empty file —
-    /// the endpoint must never start unauthenticated.
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read MCP token file {}", path.display()))?;
-        let tokens: Vec<String> = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
-            .collect();
-        anyhow::ensure!(
-            !tokens.is_empty(),
-            "MCP token file {} contains no tokens — refusing to serve unauthenticated",
-            path.display()
-        );
-        Ok(Self { tokens })
+impl ClientPolicies {
+    /// Resolve every client in `clients` against the endpoint's policy.
+    pub fn new(clients: ClientSet, endpoint: &ConnectionPolicy) -> Result<Self> {
+        let policies = clients
+            .clients()
+            .iter()
+            .map(|client| Ok((client.name.clone(), policy_for(endpoint, client)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            clients,
+            policies,
+            endpoint: endpoint.clone(),
+        })
     }
 
+    /// One client named `test`, token `token`, dispatching `policy` with its
+    /// caller set. For tests that need any authenticated request.
     #[cfg(test)]
-    fn from_tokens(tokens: Vec<String>) -> Self {
-        Self { tokens }
-    }
-
-    /// Check a candidate token, comparing each stored token in constant
-    /// time so a match position is not observable through timing.
-    pub fn contains(&self, candidate: &str) -> bool {
-        let mut found = false;
-        for token in &self.tokens {
-            found |= ct_eq(token.as_bytes(), candidate.as_bytes());
+    pub(crate) fn single(token: &str, policy: ConnectionPolicy) -> Self {
+        let mut policy = policy;
+        policy.caller = Some("test".into());
+        Self {
+            clients: ClientSet::from_entries(vec![("test".into(), ClientTier::Read, token.into())]),
+            policies: HashMap::from([("test".to_string(), policy.clone())]),
+            endpoint: policy,
         }
-        found
+    }
+
+    /// The policy for the client whose token is `presented`, if any.
+    pub fn authorize(&self, presented: &str) -> Option<ConnectionPolicy> {
+        let client = self.clients.authenticate(presented)?;
+        self.policies.get(&client.name).cloned()
+    }
+
+    /// The client names, in file order, for the startup log.
+    pub fn names(&self) -> Vec<&str> {
+        self.clients
+            .clients()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// The endpoint policy the clients were resolved against, which also
+    /// scopes the databases the endpoint serves.
+    pub fn endpoint(&self) -> &ConnectionPolicy {
+        &self.endpoint
     }
 }
 
-/// Constant-time byte-slice equality. Length differences return early —
-/// token lengths are not secret, their contents are.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Axum middleware: require a valid `Authorization: Bearer <token>` header,
-/// then attach the [`Authority`] the request runs under.
+/// Axum middleware: require `Authorization: Bearer <token>` naming a known
+/// client, then attach the [`Authority`] that client's requests run under.
 ///
 /// This is the only writer of that extension. Extensions are server-side
 /// request state, not headers, so no byte a client sends can supply or widen
-/// one. In s10 every accepted token gets the startup policy; s11 will select a
-/// policy per credential here, at or below that ceiling, without touching the
-/// tools.
+/// one. The scheme is matched without regard to case (RFC 9110 section 11.1),
+/// and the token after it is compared exactly as sent.
 async fn require_bearer(
-    State((tokens, policy)): State<(Arc<TokenSet>, ConnectionPolicy)>,
+    State(clients): State<Arc<ClientPolicies>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let authorized = request
+    let policy = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| tokens.contains(t))
-        .unwrap_or(false);
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .and_then(|(_, token)| clients.authorize(token));
 
-    if authorized {
-        request.extensions_mut().insert(Authority { policy });
-        next.run(request).await
-    } else {
-        (
+    match policy {
+        Some(policy) => {
+            request.extensions_mut().insert(Authority { policy });
+            next.run(request).await
+        }
+        None => (
             StatusCode::UNAUTHORIZED,
             [("www-authenticate", "Bearer")],
             "missing or invalid bearer token\n",
         )
-            .into_response()
+            .into_response(),
     }
 }
 
@@ -1136,13 +1145,25 @@ impl HadesMcpServer {
         let payload =
             serde_json::to_vec(&cmd).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let entry = self.gate.register(tool);
+        let caller = policy.caller.clone().unwrap_or_default();
         let dispatch = self.dispatcher.dispatch(db, policy, payload);
         let handle = self.gate.tracker.spawn(async move {
             // Both are released when the dispatch ends, not when the client
             // stops waiting for it.
             let _permit = permit;
             let _entry = entry;
-            dispatch.await
+            let started = std::time::Instant::now();
+            let outcome = dispatch.await;
+            // One line per call naming its client, logged when the dispatch
+            // ends so a call whose client hung up is still accounted for (s11).
+            tracing::info!(
+                caller = %caller,
+                tool,
+                ok = matches!(&outcome, Ok(resp) if resp.success),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "mcp tool call"
+            );
+            outcome
         });
         let outcome = handle.await.map_err(|e| {
             tracing::error!(tool, error = %e, "MCP dispatch task failed");
@@ -1977,45 +1998,40 @@ fn validate_origin_entry(entry: &str) -> std::result::Result<String, &'static st
 /// DNS-rebinding protection). The SDK default only allows localhost
 /// forms, which would 400 every LAN client — the bind address must be
 /// included explicitly.
-// Each argument is an independent startup input; a bundling struct would only
-// rename the same eight values for two call sites.
-#[allow(clippy::too_many_arguments)]
 fn build_router(
     config: HadesConfig,
     gate: DispatchGate,
-    tokens: Arc<TokenSet>,
+    clients: Arc<ClientPolicies>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     extra_dbs: &[String],
-    policy: ConnectionPolicy,
     rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
     let pools = Arc::new(PoolCache::new(
         config,
         extra_dbs,
-        policy.provisioning.database_prefixes.clone(),
+        clients.endpoint().provisioning.database_prefixes.clone(),
     )?);
     Ok(build_router_with(
         Arc::new(ArangoDispatcher { pools }),
         gate,
-        tokens,
+        clients,
         allowed_hosts,
         allowed_origins,
-        policy,
         rmcp_shutdown,
     ))
 }
 
 /// [`build_router`] over any [`Dispatcher`], so protocol tests can drive the
-/// real router and middleware without ArangoDB. `policy` reaches the tools only
-/// through [`require_bearer`], which attaches it to each accepted request.
+/// real router and middleware without ArangoDB. A client's policy reaches the
+/// tools only through [`require_bearer`], which attaches it to each accepted
+/// request.
 fn build_router_with(
     dispatcher: Arc<dyn Dispatcher>,
     gate: DispatchGate,
-    tokens: Arc<TokenSet>,
+    clients: Arc<ClientPolicies>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
-    policy: ConnectionPolicy,
     rmcp_shutdown: CancellationToken,
 ) -> Router {
     // Layers run outermost last: version, then bearer, then body collection.
@@ -2031,10 +2047,7 @@ fn build_router_with(
             ),
         )
         .layer(middleware::from_fn(enforce_body_limit))
-        .layer(middleware::from_fn_with_state(
-            (tokens, policy),
-            require_bearer,
-        ))
+        .layer(middleware::from_fn_with_state(clients, require_bearer))
         .layer(middleware::from_fn(require_http1));
 
     Router::new()
@@ -2085,14 +2098,12 @@ fn mcp_service(
 /// the bind address, bearer gate, pool cache. Fallible — call this
 /// BEFORE spawning the serve task so a bad configuration stops daemon
 /// startup instead of dying silently in a background task.
-#[allow(clippy::too_many_arguments)] // see `build_router`
 pub fn build_app(
     addr: &SocketAddr,
     config: HadesConfig,
-    tokens: TokenSet,
+    clients: ClientPolicies,
     allowed_origins: Vec<String>,
     extra_dbs: &[String],
-    policy: ConnectionPolicy,
     gate: DispatchGate,
     rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
@@ -2107,25 +2118,32 @@ pub fn build_app(
     build_router(
         config,
         gate,
-        Arc::new(tokens),
+        Arc::new(clients),
         allowed_hosts,
         allowed_origins,
         extra_dbs,
-        policy,
         rmcp_shutdown,
     )
 }
 
-/// Serve a pre-built application until `shutdown` fires, then finish the
-/// requests already in flight. Pass [`EndpointShutdown::listener_token`], never
-/// the rmcp token (ruling R7).
+/// Serve a pre-built application over TLS until `shutdown` fires, then finish
+/// the requests already in flight. Pass [`EndpointShutdown::listener_token`],
+/// never the rmcp token (ruling R7).
+///
+/// The connection cap admits a connection before its handshake, so the 64
+/// slots bound handshakes too (s11).
 pub async fn serve_app(
     listener: tokio::net::TcpListener,
+    tls: Arc<rustls::ServerConfig>,
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<()> {
     serve_on(
-        super::transport_limits::AdmittedListener(listener),
+        super::mcp_tls::TlsListener::new(
+            super::transport_limits::AdmittedListener(listener),
+            tls,
+            super::mcp_tls::HANDSHAKE_TIMEOUT,
+        ),
         app,
         shutdown,
     )
@@ -2195,11 +2213,13 @@ mod tests {
         build_router(
             test_config(),
             DispatchGate::new(DISPATCH_PERMITS),
-            Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+            Arc::new(ClientPolicies::single(
+                "tok",
+                ConnectionPolicy::agent_only(),
+            )),
             vec!["127.0.0.1".to_string(), "localhost".to_string()],
             Vec::new(),
             &[],
-            ConnectionPolicy::agent_only(),
             CancellationToken::new(),
         )
         .unwrap()
@@ -2429,31 +2449,8 @@ mod tests {
     // --- tokens ------------------------------------------------------------
 
     #[test]
-    fn token_file_parses_and_ignores_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokens");
-        std::fs::write(&path, "# comment\n\nalpha-token\n  beta-token  \n").unwrap();
-        let set = TokenSet::load(&path).unwrap();
-        assert!(set.contains("alpha-token"));
-        assert!(set.contains("beta-token"));
-        assert!(!set.contains("gamma-token"));
-    }
-
-    #[test]
-    fn empty_token_file_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokens");
-        std::fs::write(&path, "# only comments\n\n").unwrap();
-        assert!(TokenSet::load(&path).is_err());
-    }
-
-    #[test]
-    fn missing_token_file_fails_closed() {
-        assert!(TokenSet::load(Path::new("/nonexistent/hades-tokens")).is_err());
-    }
-
-    #[test]
     fn ct_eq_basics() {
+        use super::super::mcp_clients::ct_eq;
         assert!(ct_eq(b"secret", b"secret"));
         assert!(!ct_eq(b"secret", b"secreT"));
         assert!(!ct_eq(b"secret", b"secre"));
@@ -2871,11 +2868,13 @@ mod tests {
         let app = build_router(
             test_config(),
             DispatchGate::new(DISPATCH_PERMITS),
-            Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+            Arc::new(ClientPolicies::single(
+                "tok",
+                ConnectionPolicy::agent_only(),
+            )),
             vec!["192.168.0.10".to_string()],
             Vec::new(),
             &[],
-            ConnectionPolicy::agent_only(),
             CancellationToken::new(),
         )
         .unwrap();

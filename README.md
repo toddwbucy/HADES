@@ -295,8 +295,9 @@ operational measurements in those documents describe a particular workstation;
 keep your own addresses, tokens, models, and GPU configuration local.
 
 The viewer and MCP server bind to loopback or private LAN addresses. Use `--password-file` for LAN viewer
-authentication; guided reading requires file-based passwords. MCP uses a separate token. These listeners serve
-plain HTTP, not TLS. Use the documented tunnel or proxy setup when needed.
+authentication; guided reading requires file-based passwords. The viewer serves plain HTTP, not TLS. The MCP
+endpoint serves only HTTPS (TLS 1.3 with post-quantum key exchange) and gives each client its own credential and
+tier from a clients file; see [MCP deployment](docs/mcp-deployment.md#clients-and-credentials).
 A merged change does not update a running service: install the intended binaries,
 restart the relevant services, and verify their advertised operations.
 

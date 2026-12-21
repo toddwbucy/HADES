@@ -536,7 +536,7 @@ async fn review_regressions(pool: &ArangoPool, cfg: &ChatConfig, reference: Valu
 
 /// Browser dependencies and optional real inference are explicit opt-ins.
 #[tokio::test]
-#[ignore = "use scripts/test_isolated_database.py --reading-chat-browser"]
+#[ignore = "blocked since s11: the reading chat accepts only an http MCP URL, and the endpoint serves only https"]
 async fn reading_chat_browser() {
     with_temp_db("chat_browser", Fixtures::Empty, |pool| async move {
         let source = reading::upload(&pool, SourceRequest {
@@ -548,6 +548,8 @@ async fn reading_chat_browser() {
         reading::open(&pool, OpenRequest {id:"browser_fixture".into(), title:"Discussing a source passage".into(), source_hash:hash.into(), actor:"human".into()}).await.unwrap();
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_reading_chat.cjs");
         let result = tokio::process::Command::new("node").arg(script).arg(pool.database()).status().await.unwrap();
+        // The script exits 2 while the chat cannot reach an HTTPS-only endpoint (s11).
+        assert_ne!(result.code(), Some(2), "blocked since s11: the reading chat cannot reach an HTTPS-only MCP endpoint yet (docs/codex-reading.md)");
         assert!(result.success(), "browser conversation contract failed");
     }).await;
 }

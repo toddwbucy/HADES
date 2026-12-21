@@ -100,7 +100,7 @@ mod document_metadata_outcomes {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap(); drop(listener);
             let child = cli_command(&pool, &embedder, &["daemon", "--socket", socket.to_str().unwrap(),
-                "--mcp-bind", &address.to_string(), "--mcp-token-file", token.to_str().unwrap(),
+                "--mcp-bind", &address.to_string(), "--mcp-clients-file", mcp_endpoint_file(&token, McpFile::Clients).as_str(), "--mcp-tls-cert", mcp_endpoint_file(&token, McpFile::Cert).as_str(), "--mcp-tls-key", mcp_endpoint_file(&token, McpFile::Key).as_str(),
                 "--mcp-db-prefix", pool.database(), "--mcp-ingest-root", tree.path().to_str().unwrap()])
                 .env("HADES_EXTRACTOR_SOCKET", &extractor_socket).env("HADES_USE_GPU", "false").env("CUDA_VISIBLE_DEVICES", "")
                 .env("PATH", &path).env("HADES_TEST_REAL_GIT", &real_git).env("HADES_GIT_STATUS_LOG", &count)
@@ -207,7 +207,7 @@ mod document_metadata_outcomes {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap(); drop(listener);
             let child = cli_command(&pool, &embedder, &["daemon", "--socket", socket.to_str().unwrap(),
-                "--mcp-bind", &address.to_string(), "--mcp-token-file", token.to_str().unwrap(),
+                "--mcp-bind", &address.to_string(), "--mcp-clients-file", mcp_endpoint_file(&token, McpFile::Clients).as_str(), "--mcp-tls-cert", mcp_endpoint_file(&token, McpFile::Cert).as_str(), "--mcp-tls-key", mcp_endpoint_file(&token, McpFile::Key).as_str(),
                 "--mcp-db-prefix", pool.database(), "--mcp-ingest-root", root.to_str().unwrap()])
                 .env("HADES_EXTRACTOR_SOCKET", &extractor_socket).env("HADES_USE_GPU", "false")
                 .env("CUDA_VISIBLE_DEVICES", "").env("TOKIO_WORKER_THREADS", "2")

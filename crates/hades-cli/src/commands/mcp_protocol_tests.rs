@@ -5,6 +5,7 @@
 //! that records what it was handed. No ArangoDB, embedder or network.
 
 use super::*;
+use crate::commands::mcp_clients::{ClientSet, ClientTier};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request as HttpRequest, Version};
 use hades_core::dispatch::DaemonResponse;
@@ -112,12 +113,17 @@ fn router_with(fake: Arc<FakeDispatcher>, gate: DispatchGate, policy: Connection
     build_router_with(
         fake,
         gate,
-        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        Arc::new(ClientPolicies::single("tok", policy)),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
-        policy,
         CancellationToken::new(),
     )
+}
+
+/// `policy` as the one client `ClientPolicies::single` names dispatches it.
+fn as_test_client(mut policy: ConnectionPolicy) -> ConnectionPolicy {
+    policy.caller = Some("test".into());
+    policy
 }
 
 /// A startup policy unlike the default in every field a transport sets, so a
@@ -167,10 +173,20 @@ async fn post(
     body: &Value,
     extra_headers: &[(String, String)],
 ) -> (StatusCode, HeaderMap, Value) {
+    post_as(router, "Bearer tok", body, extra_headers).await
+}
+
+/// [`post`] with the given `Authorization` header value.
+async fn post_as(
+    router: &Router,
+    authorization: &str,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Value) {
     let mut request = HttpRequest::builder()
         .method("POST")
         .uri("/mcp")
-        .header("authorization", "Bearer tok")
+        .header("authorization", authorization)
         .header("host", "127.0.0.1")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream");
@@ -199,14 +215,26 @@ async fn post(
 
 /// A modern `tools/call` with every header and `_meta` field in agreement.
 async fn call_tool(router: &Router, id: u64, name: &str, arguments: Value) -> Value {
+    call_tool_as(router, "Bearer tok", id, name, arguments).await
+}
+
+/// [`call_tool`] with the given `Authorization` header value.
+async fn call_tool_as(
+    router: &Router,
+    authorization: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
     let body = modern_body(
         id,
         "tools/call",
         json!({"name": name, "arguments": arguments}),
         meta("2026-07-28", "t"),
     );
-    let (status, headers, value) = post(
+    let (status, headers, value) = post_as(
         router,
+        authorization,
         &body,
         &modern_headers("2026-07-28", "tools/call", Some(name)),
     )
@@ -462,7 +490,7 @@ async fn modern_orient_reaches_dispatcher_once_with_startup_policy() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (db, policy, frame) = &calls[0];
     assert_eq!(db, &None);
-    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    assert_eq!(policy, &as_test_client(ConnectionPolicy::agent_only()));
     let expected = serde_json::to_value(DaemonCommand::Orient(OrientParams {
         collection: Some("documents".into()),
     }))
@@ -527,7 +555,7 @@ async fn request_bytes_cannot_raise_authority() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (_, policy, frame) = &calls[0];
-    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    assert_eq!(policy, &as_test_client(ConnectionPolicy::agent_only()));
     assert!(frame.get("session").is_none(), "{frame}");
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
@@ -590,7 +618,7 @@ async fn reading_session_id_is_not_authority() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (_, policy, frame) = &calls[0];
-    assert_eq!(policy, &ConnectionPolicy::agent_only());
+    assert_eq!(policy, &as_test_client(ConnectionPolicy::agent_only()));
     assert!(frame.get("session").is_none(), "{frame}");
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
@@ -701,8 +729,8 @@ async fn modern_call_carries_the_configured_startup_policy() {
     assert_ne!(value["result"]["isError"], json!(true), "{value}");
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].1, provisioned_policy());
-    assert_ne!(calls[0].1, ConnectionPolicy::agent_only());
+    assert_eq!(calls[0].1, as_test_client(provisioned_policy()));
+    assert_ne!(calls[0].1, as_test_client(ConnectionPolicy::agent_only()));
 }
 
 #[tokio::test]
@@ -734,7 +762,7 @@ async fn legacy_tools_call_carries_the_startup_policy() {
     assert_ne!(value["result"]["isError"], json!(true), "{value}");
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].1, provisioned_policy());
+    assert_eq!(calls[0].1, as_test_client(provisioned_policy()));
 }
 
 // --- dispatch budget, hang-up and shutdown drain ---------------------------
@@ -1001,10 +1029,12 @@ fn router_with_origins(fake: Arc<FakeDispatcher>, origins: &[&str]) -> Router {
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        Arc::new(ClientPolicies::single(
+            "tok",
+            ConnectionPolicy::agent_only(),
+        )),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         origins.iter().map(|o| o.to_string()).collect(),
-        ConnectionPolicy::agent_only(),
         CancellationToken::new(),
     )
 }
@@ -1121,10 +1151,12 @@ async fn serve_loopback(
     let app = build_router_with(
         fake,
         gate,
-        Arc::new(TokenSet::from_tokens(vec!["tok".into()])),
+        Arc::new(ClientPolicies::single(
+            "tok",
+            ConnectionPolicy::agent_only(),
+        )),
         vec!["127.0.0.1".to_string()],
         Vec::new(),
-        ConnectionPolicy::agent_only(),
         shutdown.rmcp_token(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1280,4 +1312,84 @@ async fn admission_stops_when_shutdown_is_requested() {
     // The later stop_admitting in the stop sequence is harmless.
     gate.stop_admitting();
     assert!(!gate.admitting());
+}
+
+// ---------------------------------------------------------------------------
+// One credential per client (s11)
+// ---------------------------------------------------------------------------
+
+/// An endpoint with provisioning and two clients: `alpha` reads, `beta`
+/// provisions.
+fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
+    let set = ClientSet::from_entries(vec![
+        ("alpha".into(), ClientTier::Read, "alpha-token".into()),
+        ("beta".into(), ClientTier::Provision, "beta-token".into()),
+    ]);
+    build_router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(ClientPolicies::new(set, &provisioned_policy()).unwrap()),
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        Vec::new(),
+        CancellationToken::new(),
+    )
+}
+
+#[tokio::test]
+async fn each_credential_dispatches_under_its_own_policy() {
+    let fake = ok_fake();
+    let router = two_client_router(fake.clone());
+    call_tool_as(&router, "Bearer alpha-token", 90, "orient", json!({})).await;
+    call_tool_as(&router, "Bearer beta-token", 91, "orient", json!({})).await;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let alpha = &calls[0].1;
+    assert!(!alpha.allow_provisioning, "{alpha:?}");
+    assert_eq!(alpha.caller.as_deref(), Some("alpha"));
+    let mut beta_want = provisioned_policy();
+    beta_want.caller = Some("beta".into());
+    assert_eq!(calls[1].1, beta_want);
+}
+
+#[tokio::test]
+async fn an_unknown_credential_is_401_and_never_dispatched() {
+    let fake = ok_fake();
+    let router = two_client_router(fake.clone());
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer gamma-token")
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get("www-authenticate").unwrap(),
+        "Bearer"
+    );
+    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(&bytes[..], b"missing or invalid bearer token\n");
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_bearer_scheme_is_case_insensitive() {
+    let fake = ok_fake();
+    let router = two_client_router(fake.clone());
+    call_tool_as(&router, "bearer alpha-token", 92, "orient", json!({})).await;
+    call_tool_as(&router, "BEARER alpha-token", 93, "orient", json!({})).await;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|c| c.1.caller.as_deref() == Some("alpha")));
 }

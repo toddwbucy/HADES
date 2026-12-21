@@ -8,6 +8,13 @@ ownership and recovery decisions behind this implementation.
 
 ## Configure the daemon
 
+> **Since s11 the MCP endpoint serves only HTTPS**, loopback included, with one
+> credential per client (`--mcp-clients-file`, see
+> [MCP deployment](mcp-deployment.md#clients-and-credentials)). The reading chat
+> still accepts only an `http://` loopback `mcp_url`, so Codex cannot connect to
+> an s11 endpoint until the chat is given an `https://` URL and the endpoint's
+> certificate. The rest of the reading desk is unaffected.
+
 This integration is opt-in and currently requires **codex-cli 0.163.0**. Other
 versions are rejected until their ownership, history, and tool behavior have been
 verified. Install/authenticate Codex separately. Authentication and model selection
@@ -40,7 +47,8 @@ covering the reading database, and an `--mcp-dbs` allowlist. For example:
 
 ```bash
 hades daemon --database reading_workspace --socket /run/user/$UID/hades-reading.sock \
-  --mcp-bind 127.0.0.1:10444 --mcp-token-file /private/path/reading-token \
+  --mcp-bind 127.0.0.1:10444 --mcp-clients-file /private/path/mcp-clients.yaml \
+  --mcp-tls-cert /private/path/mcp-tls.crt --mcp-tls-key /private/path/mcp-tls.key \
   --mcp-guided-reading --mcp-db-prefix reading_ --mcp-dbs reading_workspace \
   --mcp-ingest-root /home/your-user/reading-workspace
 hades-viewer serve --db reading_workspace --hades-bin /path/to/hades \
