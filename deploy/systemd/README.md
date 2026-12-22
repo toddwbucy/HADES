@@ -456,26 +456,26 @@ install -m 0755 target/release/hades-viewer /usr/local/bin/
 printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
 chown root:hades /etc/hades/viewer.conf
 chmod 0640 /etc/hades/viewer.conf
-# The HTTP Basic password (any username), generated straight into a file
-# mktemp creates (new, 0600), so it never reaches shell history and no older
-# file's mode applies to it. It replaces the old password only if every step
-# succeeds and the file is not empty. Read it back with:
-# sudo cat /etc/hades/viewer-password
-pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
-  python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
-  [ -s "$pw" ] &&
-  chown root:hades "$pw" && chmod 0640 "$pw" &&
-  mv -f "$pw" /etc/hades/viewer-password ||
-  { rm -f -- "$pw"; echo 'viewer password NOT replaced' >&2; }
-# One chain, so a failed install or enable stops setup before the restart
-# could report success. restart, not start: the viewer reads its password
-# once, at startup, so a rerun of this setup must restart a running viewer
-# for the new one to apply.
+# Unit and boot links first, then the HTTP Basic password (any username), then
+# the restart, as one chain: a failure stops setup, and once the password file
+# is replaced the next step is the restart, so a running viewer is never left
+# on the old one. (It reads the password once, at startup, so a rerun of this
+# setup must restart it.) The password goes straight into a file mktemp
+# creates (new, 0600), so it never reaches shell history and no older file's
+# mode applies to it, and it replaces the old one only if it is not empty.
+# Read it back with: sudo cat /etc/hades/viewer-password
+pw=
 install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
   systemctl enable arango-roproxy arango-rwproxy &&
   systemctl daemon-reload &&
   systemctl enable hades-viewer &&
-  systemctl restart hades-viewer
+  pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
+  python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
+  [ -s "$pw" ] &&
+  chown root:hades "$pw" && chmod 0640 "$pw" &&
+  mv -f "$pw" /etc/hades/viewer-password &&
+  systemctl restart hades-viewer ||
+  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above' >&2; }
 ```
 
 If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
