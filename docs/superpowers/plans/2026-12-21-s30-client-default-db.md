@@ -19,7 +19,7 @@ Todd asked for operator-set per-client defaults on 2026-12-21. A user changing t
 1. **Resolution order.** The database a call names, then the client's `default_db`, then the endpoint's `HADES_DATABASE`.
 2. **What a client may read.** The endpoint's set (`HADES_DATABASE`, `--mcp-dbs`, and on a provisioned endpoint any name matching a prefix), plus its own `default_db`. A default adds a database for its own client. It removes nothing, so `HADES_DATABASE` stays readable by every client.
 3. **A refusal names only what this client can read.** The "served:" list in the not-served message includes the client's own default and never another client's, because one client's default is not another client's business.
-4. **Checked at startup:** the name rule, `[A-Za-z0-9_-]`, 1 to 64 characters (the existing `is_valid_db_name`). A bad entry stops startup with a message naming the client. Whether the database exists is not checked, which matches `HADES_DATABASE`: the first call against a missing database gets ArangoDB's own error naming it.
+4. **Checked at startup:** the name rule, `[A-Za-z0-9_-]`, 1 to 64 characters (the existing `is_valid_db_name`). A bad entry stops startup with a message naming the client. Whether the database exists is not checked, which matches `HADES_DATABASE`. Observed in check 6: `orient` succeeds naming the resolved database with zero counts, the journal names it when the pool opens, and reads return ArangoDB's `database not found (error 1228)`, which does not name it.
 5. **No reload.** It is read with the rest of the clients file at startup, as in s11.
 6. **The per-tool `db` description** changes from "default: the endpoint's configured database" to "default: the database the operator set for this credential, else the endpoint's configured database".
 
@@ -38,7 +38,7 @@ Todd asked for operator-set per-client defaults on 2026-12-21. A user changing t
 2. **A refusal must not leak other clients' defaults.** Pinned by `a_client_default_is_served_to_that_client_only` (Task 2), which asserts what the served list holds and what it lacks.
 3. **A client that names its own default explicitly** (`db: alpha_kg`) is served the same as when it names none. Pinned in Task 2.
 4. **A default equal to `HADES_DATABASE`** is served once and listed once. Pinned by `a_default_equal_to_the_endpoint_database_is_listed_once` (Task 2).
-5. **A `default_db` naming a database that does not exist** starts fine and fails at the first call with ArangoDB's error naming the database. This is not unit-testable without ArangoDB. It is stated in the docs (Task 3) and checked live in Task 4, check 6.
+5. **A `default_db` naming a database that does not exist** starts fine. `orient` and the journal name the resolved database, and reads return ArangoDB's unnamed error 1228 (observed in check 6). This is not unit-testable without ArangoDB. It is stated in the docs (Task 3) and checked live in Task 4, check 6.
 
 ---
 
@@ -217,7 +217,7 @@ Expected: all pass, including `every_agent_facing_text_reads_as_a_catalog_not_di
 - [ ] **Step 1: Docs.**
   - Add `default_db: research_kg` to the `laptop` entry of the example.
   - Add bullets with the resolution order, what a client may read (design decision 2), and that a refusal lists only that client's databases.
-  - Add a bullet saying existence is not checked at startup, so a misspelled name shows up at the first call as ArangoDB's error naming it.
+  - Add a bullet saying existence is not checked at startup, and what a misspelled name looks like: `orient` and the journal name the resolved database, and reads return the unnamed error 1228.
   - Add a bullet saying the `hades` ArangoDB user needs a grant on the database, as for `--mcp-dbs`.
 - [ ] **Step 2: Changelog.** Add one entry under Added naming `default_db`, the resolution order, and that the default is readable by its own client only.
 - [ ] **Step 3: Gates**
@@ -227,9 +227,9 @@ Expected: every command exits 0. The last one builds every integration target, w
 
 - [ ] **Step 4: Commit** `Document per-client default databases (s30)`.
 
-### Task 4: Deploy on VM 180 and run the check
+### Task 4: Deploy on the backend host and run the check
 
-Run on VM 180 over ssh, with the build pushed to the VM clone as in s11. Tokens are read through `sudo` into a variable and never printed. Root on ArangoDB is used only for the probe database, which Todd authorized for step-check databases.
+Run on the backend host over ssh, with the build pushed to the VM clone as in s11. Tokens are read through `sudo` into a variable and never printed. Root on ArangoDB is used only for the probe database, which Todd authorized for step-check databases.
 
 - [ ] **Step 1: Run the database suites.** `--mcp-authored` and `--cli-lifecycle` through `scripts/test_isolated_database.py` (after `cargo fetch --locked`). Expected: both pass. They exercise the clients file through the fixture daemons.
 - [ ] **Step 2: Build and install.** Release build on the VM. Keep the running binary as `/usr/local/bin/hades.pre-s30` and `/etc/hades/mcp-clients.yaml.pre-s30`, then install.
@@ -238,12 +238,12 @@ Run on VM 180 over ssh, with the build pushed to the VM clone as in s11. Tokens 
   - Add a temporary client `s30-check`, tier `read`, `default_db: zz_s30_probe`, with a fresh token.
   - The existing client keeps no default, so it gets `HADES_DATABASE=Conveyance_KG`.
   - Restart the daemon. Expected: the journal shows "MCP clients loaded" with both names.
-- [ ] **Step 4: Checks over the tunnel** (`-L 127.0.0.1:11443:192.168.10.180:10443`, CA file `~/.config/hades/vm180-mcp.crt`):
-  1. Existing client, `orient` with no `db`: Conveyance_KG's collections (`hades_reading_sessions` among them).
-  2. `s30-check`, `orient` with no `db`: `s30_marker`.
+- [ ] **Step 4: Checks against the endpoint** (its address or an ssh tunnel to it, with the endpoint's CA file). `orient` reports the database it ran against as `data.database`:
+  1. Existing client, `orient` with no `db`: `Conveyance_KG`.
+  2. `s30-check`, `orient` with no `db`: `zz_s30_probe`.
   3. Existing client, `db: zz_s30_probe`: refused "not served", and the served list lacks `zz_s30_probe`.
   4. `s30-check`, `db: Conveyance_KG`: served, because the endpoint's default is served to both.
   5. The journal has `mcp tool call` lines for both callers.
-  6. With `s30-check`'s `default_db` set to `zz_s30_missing`: the daemon starts, and the first call gets ArangoDB's error naming `zz_s30_missing`.
-- [ ] **Step 5: Clean up.** Remove `s30-check` from the clients file, drop `zz_s30_probe` as root, restart, and confirm check 1 still passes and the retired token gets 401. Close the tunnel. Confirm that the viewer on VM 180 still opens a reading session.
-- [ ] **Step 6: Evidence.** Write `docs/evidence/mcp-client-default-db-s30-2026-12.json` with the checks and their results, scrubbed (client names `laptop` and `s30-check`, no addresses or paths). Commit it as `Record the s30 default-database check on VM 180 (s30)`.
+  6. With `s30-check`'s `default_db` set to `zz_s30_missing`: the daemon starts, `orient` reports `zz_s30_missing` with zero counts, the journal names it, and a read (`db_collections`) returns the unnamed error 1228.
+- [ ] **Step 5: Clean up.** Remove `s30-check` from the clients file, drop `zz_s30_probe` as root, restart, and confirm check 1 still passes and the retired token gets 401. Close any tunnel. Confirm that the viewer on the backend host still opens a reading session.
+- [ ] **Step 6: Evidence.** Write `docs/evidence/mcp-client-default-db-s30-2026-12.json` with the checks and their results, scrubbed (client names `laptop` and `s30-check`, no addresses or paths). Commit it as `Record the s30 default-database check on the backend host (s30)`.

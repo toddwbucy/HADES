@@ -187,7 +187,8 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   provisioned endpoint any name under a prefix) plus its own `default_db`. A
   default adds a database for its own client and removes nothing, so
   `HADES_DATABASE` stays readable by every client. Another client asking for
-  that default is refused unless the endpoint serves it to every client.
+  that default is refused unless the endpoint serves it to every client or
+  that client names the same `default_db`.
 - A refusal lists only the databases this client can read, never another
   client's default.
 - The name follows the database-name rule, `[A-Za-z0-9_-]`, 1 to 64
