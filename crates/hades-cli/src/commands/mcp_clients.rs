@@ -8,6 +8,7 @@
 //!   - name: laptop
 //!     tier: provision   # or: read
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
+//!     # default_db: research_kg   # optional (s30): used when a call names no database
 //! ```
 //!
 //! The file is read once at startup and every rule here is checked then, so a
@@ -39,6 +40,10 @@ pub enum ClientTier {
 pub struct Client {
     pub name: String,
     pub tier: ClientTier,
+    /// The database a call from this client runs against when it names none
+    /// (s30). Readable by this client only; `None` falls back to the
+    /// endpoint's own database.
+    pub default_db: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -47,6 +52,8 @@ struct FileEntry {
     name: String,
     tier: ClientTier,
     token_sha256: String,
+    #[serde(default)]
+    default_db: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -123,9 +130,23 @@ impl ClientSet {
                 entry.name,
                 path.display()
             );
+            // The same name rule a call's `db` argument meets, checked here so a
+            // bad entry stops startup naming its client rather than failing
+            // every call that client makes (s30). Existence is not checked,
+            // as for HADES_DATABASE: the first call gets ArangoDB's error.
+            if let Some(db) = &entry.default_db {
+                anyhow::ensure!(
+                    super::mcp_server::is_valid_db_name(db),
+                    "MCP client '{}' in {}: default_db '{db}' is not a database name: \
+                     expected [A-Za-z0-9_-], 1 to 64 characters",
+                    entry.name,
+                    path.display()
+                );
+            }
             clients.push(Client {
                 name: entry.name,
                 tier: entry.tier,
+                default_db: entry.default_db,
             });
             hashes.push(hash);
         }
@@ -138,9 +159,28 @@ impl ClientSet {
     pub(crate) fn from_entries(entries: Vec<(String, ClientTier, String)>) -> Self {
         let (clients, hashes) = entries
             .into_iter()
-            .map(|(name, tier, token)| (Client { name, tier }, sha256(token.as_bytes())))
+            .map(|(name, tier, token)| {
+                let client = Client {
+                    name,
+                    tier,
+                    default_db: None,
+                };
+                (client, sha256(token.as_bytes()))
+            })
             .unzip();
         Self { clients, hashes }
+    }
+
+    /// The same set with `client`'s default database set to `db`. Test-only,
+    /// so `from_entries` keeps its shape for the s11 tests.
+    #[cfg(test)]
+    pub(crate) fn with_default_db(mut self, client: &str, db: &str) -> Self {
+        for c in &mut self.clients {
+            if c.name == client {
+                c.default_db = Some(db.to_string());
+            }
+        }
+        self
     }
 
     /// The client whose token is exactly `presented`, if any.
@@ -298,6 +338,34 @@ mod tests {
     }
 
     #[test]
+    fn a_client_may_name_its_default_database() {
+        let body = format!(
+            "clients:\n  - name: alpha\n    tier: read\n    token_sha256: {}\n    default_db: alpha_kg\n{}",
+            "a".repeat(64),
+            entry("beta", "read", &"b".repeat(64)),
+        );
+        let (_dir, path) = write(&body);
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[0].default_db.as_deref(), Some("alpha_kg"));
+        assert_eq!(set.clients()[1].default_db, None);
+    }
+
+    #[test]
+    fn a_default_db_that_is_not_a_database_name_names_its_client() {
+        for bad in ["\"\"", "\"has space\"", "\"dots.not.allowed\"", &"x".repeat(65)] {
+            let body = format!(
+                "clients:\n  - name: alpha\n    tier: read\n    token_sha256: {}\n    default_db: {bad}\n",
+                "a".repeat(64)
+            );
+            let err = load_err(&body);
+            assert!(
+                err.contains("'alpha'") && err.contains("default_db"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn a_duplicate_name_names_its_client() {
         let m = load_err(&format!(
             "clients:\n{}{}",
@@ -408,6 +476,7 @@ mod tests {
         Client {
             name: name.into(),
             tier,
+            default_db: None,
         }
     }
 

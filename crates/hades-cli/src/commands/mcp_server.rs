@@ -664,7 +664,7 @@ fn gate_refusal(code: &str, message: String) -> Result<CallToolResult, McpError>
     Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
-fn is_valid_db_name(name: &str) -> bool {
+pub(crate) fn is_valid_db_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
