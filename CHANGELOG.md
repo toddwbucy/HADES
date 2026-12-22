@@ -19,6 +19,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `deploy/systemd/hades-viewer.service` (s29): the graph viewer as a system
+  unit on the backend host, as user `hades` with the proxy groups, bound to
+  `127.0.0.1:8088` and reached from a workstation by ssh tunnel. An interim
+  layout until the viewer speaks MCP (g9). Setup is in `deploy/systemd/README.md`.
 - The MCP endpoint serves HTTPS itself (s11): TLS 1.3 only, with post-quantum
   hybrid key exchange only (`X25519MLKEM768`, `SECP256R1MLKEM768`,
   `SECP384R1MLKEM1024`), through rustls on aws-lc-rs. `--mcp-tls-cert` and

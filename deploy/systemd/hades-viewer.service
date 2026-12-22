@@ -1,0 +1,62 @@
+# hades-viewer: the WebGL graph viewer, as a system unit beside hades-daemon.
+#
+# Interim (s29): until the viewer speaks MCP (g9), it runs on the backend host,
+# because it shells out to `hades`, which reads ArangoDB directly, and its
+# guided reading goes through the daemon's Unix socket. Neither crosses the
+# network. It binds loopback only and is reached from a workstation by ssh:
+#
+#   ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
+#
+# then http://127.0.0.1:8088/ in the browser. The Unix socket gives a local
+# peer the admin ceiling, so the viewer is never bound to a LAN address here,
+# and the password file guards it from other local users on the host.
+#
+# /etc/hades/viewer.conf sets HADES_VIEWER_DB (the database served) and
+# HADES_VIEWER_READING_DB (the guided-reading database). /etc/hades/viewer-password
+# holds the HTTP Basic password. Both root:hades 0640, like daemon.conf.
+#
+#   install -m 0644 hades-viewer.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now hades-viewer
+
+[Unit]
+Description=HADES graph viewer (loopback, reached by ssh tunnel)
+Documentation=https://github.com/toddwbucy/HADES
+After=hades-daemon.service arango-roproxy.service arango-rwproxy.service
+Wants=hades-daemon.service
+
+[Service]
+Type=simple
+User=hades
+Group=hades
+# The `hades` child process reads ArangoDB through the proxy sockets, so it
+# needs the same groups as the daemon.
+SupplementaryGroups=arango-ro arango-rw
+
+# daemon.conf carries the ArangoDB user, password and socket settings the
+# `hades` child process needs. viewer.conf carries the two database names.
+EnvironmentFile=/etc/hades/daemon.conf
+EnvironmentFile=/etc/hades/viewer.conf
+
+ExecStart=/usr/local/bin/hades-viewer serve \
+    --db ${HADES_VIEWER_DB} \
+    --reading-db ${HADES_VIEWER_READING_DB} \
+    --reading-socket /run/hades/hades.sock \
+    --hades-bin /usr/local/bin/hades \
+    --bind 127.0.0.1:8088 \
+    --password-file /etc/hades/viewer-password
+
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-viewer
+
+[Install]
+WantedBy=multi-user.target

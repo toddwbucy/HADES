@@ -423,6 +423,38 @@ non-zero without an `error_code` line. So a proxy that dies partway through a
 run leaves the job record failed but without `DATABASE_UNAVAILABLE`. Read
 the per-file errors in the run's output for the cause.
 
+## The viewer on the backend host (interim)
+
+`hades-viewer.service` runs the graph viewer as a system unit next to the
+daemon, as user `hades` with the proxy groups. This is a stopgap until the
+viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB
+directly, and its guided reading uses the daemon's Unix socket, and neither
+of those crosses the network. So the viewer lives where the backend lives.
+
+It binds `127.0.0.1:8088` only. A Unix-socket peer gets the admin ceiling,
+so this unit is never pointed at a LAN address. Reach it from a workstation
+through ssh:
+
+```bash
+ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
+# then open http://127.0.0.1:8088/
+```
+
+Setup, as root on the backend host:
+
+```bash
+install -m 0755 target/release/hades-viewer /usr/local/bin/
+printf 'HADES_VIEWER_DB=<database>\nHADES_VIEWER_READING_DB=<database>\n' > /etc/hades/viewer.conf
+# /etc/hades/viewer-password: one line, the HTTP Basic password (any username)
+chown root:hades /etc/hades/viewer.conf /etc/hades/viewer-password
+chmod 0640 /etc/hades/viewer.conf /etc/hades/viewer-password
+install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now hades-viewer
+```
+
+Do not also run a user-level viewer on the workstation: it has no backend to
+read, and both would want port 8088 on the tunnel's local end.
+
 ## Not covered here
 
 Building ArangoDB. If your distribution packages a recent enough version, use
