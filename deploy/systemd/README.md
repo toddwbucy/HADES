@@ -456,26 +456,30 @@ install -m 0755 target/release/hades-viewer /usr/local/bin/
 printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
 chown root:hades /etc/hades/viewer.conf
 chmod 0640 /etc/hades/viewer.conf
-# Unit and boot links first, then the HTTP Basic password (any username), then
-# the restart, as one chain: a failure stops setup, and once the password file
-# is replaced the next step is the restart, so a running viewer is never left
-# on the old one. (It reads the password once, at startup, so a rerun of this
-# setup must restart it.) The password goes straight into a file mktemp
-# creates (new, 0600), so it never reaches shell history and no older file's
-# mode applies to it, and it replaces the old one only if it is not empty.
+# One chain, so a failure stops setup and the shell reports it (status 1).
+# Order: unit and boot links, then stop the viewer and confirm it is down,
+# then the HTTP Basic password (any username), then start. The viewer reads
+# its password once, at startup, so it is stopped before the file changes: a
+# failure at any point leaves either the old password with the old viewer, or
+# a stopped viewer, never a running one on a password the file no longer
+# holds. The password goes straight into a file mktemp creates (new, 0600),
+# so it never reaches shell history and no older file's mode applies to it,
+# and it replaces the old one only if it is not empty.
 # Read it back with: sudo cat /etc/hades/viewer-password
 pw=
 install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
   systemctl enable arango-roproxy arango-rwproxy &&
   systemctl daemon-reload &&
   systemctl enable hades-viewer &&
+  systemctl stop hades-viewer &&
+  ! systemctl is-active --quiet hades-viewer &&
   pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
   python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
   [ -s "$pw" ] &&
   chown root:hades "$pw" && chmod 0640 "$pw" &&
   mv -f "$pw" /etc/hades/viewer-password &&
-  systemctl restart hades-viewer ||
-  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above' >&2; }
+  systemctl start hades-viewer ||
+  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above' >&2; false; }
 ```
 
 If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
