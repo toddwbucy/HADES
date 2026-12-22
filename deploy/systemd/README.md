@@ -329,7 +329,13 @@ refusing database drop and every user or grant change, not the grant itself.
    gpasswd -d hades arangodb
    systemctl daemon-reload
    systemctl restart hades-daemon
+   systemctl try-restart hades-viewer
    ```
+
+   The viewer runs as `hades` too (see "The viewer on the backend host"), and a
+   running process keeps the groups it started with, so a viewer started before
+   the group removal could still open the server socket. `try-restart` does
+   nothing where the viewer is not running.
 
    The extractor and trainer units carry no ArangoDB group in any install,
    because neither has an ArangoDB client. On a host that ran the older units,
@@ -450,7 +456,7 @@ install -m 0755 target/release/hades-viewer /usr/local/bin/
 printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
 # The HTTP Basic password (any username), generated into the file so it never
 # reaches shell history. Read it back with: sudo cat /etc/hades/viewer-password
-python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > /etc/hades/viewer-password
+(umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > /etc/hades/viewer-password)
 chown root:hades /etc/hades/viewer.conf /etc/hades/viewer-password
 chmod 0640 /etc/hades/viewer.conf /etc/hades/viewer-password
 install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/
