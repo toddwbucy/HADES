@@ -192,8 +192,11 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   client's default.
 - The name follows the database-name rule, `[A-Za-z0-9_-]`, 1 to 64
   characters, checked at startup. Whether the database exists is not checked,
-  as for `HADES_DATABASE`: a misspelled name shows up at the first call, as
-  ArangoDB's error naming that database.
+  as for `HADES_DATABASE`, so a misspelled name starts cleanly. Then `orient`
+  reports the name it resolved (`data.database`) with every count at zero, the
+  journal names it when the pool opens (`ArangoDB client pinned ... db=<name>`),
+  and reads fail with ArangoDB's `database not found (error 1228)`, which does
+  not name it.
 - The `hades` ArangoDB user needs a grant on it, as for any `--mcp-dbs` entry.
 
 Make a token and its hash. The hash is of the exact token, with no newline:

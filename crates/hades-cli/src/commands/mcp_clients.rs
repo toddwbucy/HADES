@@ -133,7 +133,8 @@ impl ClientSet {
             // The same name rule a call's `db` argument meets, checked here so a
             // bad entry stops startup naming its client rather than failing
             // every call that client makes (s30). Existence is not checked,
-            // as for HADES_DATABASE: the first call gets ArangoDB's error.
+            // as for HADES_DATABASE: a missing one shows as orient's resolved
+            // name with zero counts, and reads get ArangoDB's 1228.
             if let Some(db) = &entry.default_db {
                 anyhow::ensure!(
                     super::mcp_server::is_valid_db_name(db),
