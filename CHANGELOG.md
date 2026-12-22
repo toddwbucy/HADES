@@ -26,9 +26,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   The unit and the daemon's `proxy-only.conf` drop-in now `Wants=` both proxies,
   so a disabled proxy no longer leaves them answering `DATABASE_UNAVAILABLE`.
   The proxy-only migration restarts a running viewer after taking `hades` out
-  of `arangodb`. The setup writes the viewer password to a `mktemp` file, renames
-  it into place only when generation succeeded, and restarts the viewer so a
-  rerun's new password applies.
+  of `arangodb`. Setup is one chain that exits 1 at the first failed step. It
+  stops the viewer before writing a new password to a `mktemp` file, renames it
+  into place only when generation succeeded, then restarts the viewer and waits
+  up to 30 seconds for it to answer on its port.
 - The MCP endpoint serves HTTPS itself (s11): TLS 1.3 only, with post-quantum
   hybrid key exchange only (`X25519MLKEM768`, `SECP256R1MLKEM768`,
   `SECP384R1MLKEM1024`), through rustls on aws-lc-rs. `--mcp-tls-cert` and

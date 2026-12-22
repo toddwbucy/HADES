@@ -449,25 +449,28 @@ ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
 Setup, as root on the backend host:
 
 ```bash
-install -m 0755 target/release/hades-viewer /usr/local/bin/
 # <served-db>: the database the viewer shows. <reading-db>: must equal
 # HADES_DATABASE in /etc/hades/daemon.conf, since guided reading runs against
 # the daemon's own database. The two may differ.
-printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
-chown root:hades /etc/hades/viewer.conf
-chmod 0640 /etc/hades/viewer.conf
-# One chain, so a failure stops setup and the shell reports it (status 1).
-# Order: unit and boot links, then stop the viewer and confirm it is down,
-# then the HTTP Basic password (any username), then start. The viewer reads
-# its password once, at startup, so it is stopped before the file changes: a
+# One chain, so a failure at any step stops setup and the shell reports it
+# (status 1). Order: binary, config, unit and boot links, then stop the viewer
+# and confirm it is down, then the HTTP Basic password (any username), then
+# restart it and wait up to 30 seconds for it to answer. The viewer reads its
+# password once, at startup, so it is stopped before the file changes: a
 # failure at any point leaves either the old password with the old viewer, or
 # a stopped viewer, never a running one on a password the file no longer
-# holds. The password goes straight into a file mktemp creates (new, 0600),
-# so it never reaches shell history and no older file's mode applies to it,
-# and it replaces the old one only if it is not empty.
+# holds. Restart, not start, so a second setup run that overlaps this one
+# still ends with the viewer on the last password written. The viewer checks
+# its reading database before it binds the port, so an answer on 8088 means
+# that check passed. The password goes straight into a file mktemp creates
+# (new, 0600), so it never reaches shell history and no older file's mode
+# applies to it, and it replaces the old one only if it is not empty.
 # Read it back with: sudo cat /etc/hades/viewer-password
 pw=
-install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
+install -m 0755 target/release/hades-viewer /usr/local/bin/ &&
+  printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf &&
+  chown root:hades /etc/hades/viewer.conf && chmod 0640 /etc/hades/viewer.conf &&
+  install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
   systemctl enable arango-roproxy arango-rwproxy &&
   systemctl daemon-reload &&
   systemctl enable hades-viewer &&
@@ -477,14 +480,15 @@ install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
   python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
   [ -s "$pw" ] &&
   chown root:hades "$pw" && chmod 0640 "$pw" &&
-  mv -f "$pw" /etc/hades/viewer-password &&
-  systemctl start hades-viewer ||
-  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above' >&2; false; }
+  mv -f "$pw" /etc/hades/viewer-password && pw= &&
+  systemctl restart hades-viewer &&
+  timeout 30 sh -c 'until curl -s -o /dev/null http://127.0.0.1:8088/; do sleep 1; done' ||
+  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above (see journalctl -u hades-viewer)' >&2; false; }
 ```
 
 If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
 viewer exits at startup with `reading daemon database does not match viewer
-configuration`.
+configuration`, and setup stops when the 30-second wait runs out.
 
 Do not also run a user-level viewer on the workstation: it has no backend to
 read, and both would want port 8088 on the tunnel's local end.
