@@ -1,0 +1,115 @@
+{
+  "step": "s30",
+  "goal": "g4",
+  "date": "2026-12-22",
+  "what": "A default database per MCP client: default_db in the clients file, resolved after the call's own db and before HADES_DATABASE, readable by its own client only.",
+  "build": {
+    "branch": "feat/s30-client-default-db",
+    "commit": "d89312e",
+    "host": "the backend VM (proxy-only ArangoDB 3.12.14, TLS 1.3 post-quantum endpoint)"
+  },
+  "pre_deploy": {
+    "isolated_database_suites": {
+      "mcp-authored": "PASS",
+      "cli-lifecycle": "PASS",
+      "server": "private ArangoDB 3.12.14, no TCP listener"
+    },
+    "gates": "cargo fmt --check, clippy -D warnings, test --workspace --lib --bins (1143 passed, 0 failed), test --workspace --no-run: all exit 0"
+  },
+  "setup": {
+    "probe_database": "zz_s30_probe with one collection, hades granted ro, created as ArangoDB root (step-check databases only)",
+    "clients": [
+      {
+        "name": "laptop",
+        "tier": "provision",
+        "default_db": null
+      },
+      {
+        "name": "s30-check",
+        "tier": "read",
+        "default_db": "zz_s30_probe"
+      }
+    ],
+    "endpoint_database": "Conveyance_KG (HADES_DATABASE)",
+    "journal": "MCP clients loaded clients=[laptop, s30-check]"
+  },
+  "checks": [
+    {
+      "id": 1,
+      "what": "laptop, orient with no db",
+      "expected": "the endpoint database",
+      "got": {
+        "isError": false,
+        "database": "Conveyance_KG"
+      },
+      "result": "pass"
+    },
+    {
+      "id": 2,
+      "what": "s30-check, orient with no db",
+      "expected": "its own default",
+      "got": {
+        "isError": false,
+        "database": "zz_s30_probe"
+      },
+      "result": "pass"
+    },
+    {
+      "id": 3,
+      "what": "laptop, orient with db zz_s30_probe",
+      "expected": "refused, served list lacks zz_s30_probe",
+      "got": {
+        "isError": true,
+        "not_served": true,
+        "served_list": "Conveyance_KG"
+      },
+      "result": "pass"
+    },
+    {
+      "id": 4,
+      "what": "s30-check, orient with db Conveyance_KG",
+      "expected": "served: the endpoint database is served to every client",
+      "got": {
+        "isError": false,
+        "database": "Conveyance_KG"
+      },
+      "result": "pass"
+    },
+    {
+      "id": 5,
+      "what": "journal names each caller",
+      "expected": "mcp tool call lines for both",
+      "got": "caller=laptop and caller=s30-check lines, ok=false on check 3 only",
+      "result": "pass"
+    },
+    {
+      "id": 6,
+      "what": "s30-check default_db set to zz_s30_missing (no such database)",
+      "expected": "daemon starts; the first call shows the missing name",
+      "got": {
+        "startup": "active, both clients loaded",
+        "orient": "success, database zz_s30_missing, every count zero",
+        "db_collections": "isError, 'failed to list collections: ArangoDB 404: database not found (error 1228)' (no name in ArangoDB's text)",
+        "journal": "ArangoDB client pinned to proxy socket ... db=zz_s30_missing"
+      },
+      "result": "pass, with a finding: ArangoDB's 1228 text does not name the database. The deployment doc now says what an operator sees (orient's resolved name, the journal line, the unnamed 1228)."
+    }
+  ],
+  "cleanup": {
+    "clients_file": "restored from the pre-s30 copy, journal: clients=[laptop]",
+    "probe_database": "dropped, no zz_s30 database remains",
+    "after": {
+      "check_1": {
+        "database": "Conveyance_KG",
+        "result": "pass"
+      },
+      "retired_s30_check_token": {
+        "http": 401
+      },
+      "viewer_reading_session": {
+        "http": 200
+      }
+    }
+  },
+  "rollback": "previous binary and clients file kept beside the live ones with a .pre-s30 suffix"
+}

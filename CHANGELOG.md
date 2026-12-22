@@ -30,6 +30,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   stops the viewer before writing a new password to a `mktemp` file, renames it
   into place only when generation succeeded, then restarts the viewer and waits
   up to 30 seconds for it to answer on its port.
+- A default database per MCP client (s30): an optional `default_db` on a
+  clients-file entry. A call runs against the database it names, else its
+  client's `default_db`, else `HADES_DATABASE`. A default is readable only by
+  the clients that name it, unless the endpoint serves it to all. A refusal
+  lists only what that client can read, and the name is checked at startup
+  with the database-name rule.
 - The MCP endpoint serves HTTPS itself (s11): TLS 1.3 only, with post-quantum
   hybrid key exchange only (`X25519MLKEM768`, `SECP256R1MLKEM768`,
   `SECP384R1MLKEM1024`), through rustls on aws-lc-rs. `--mcp-tls-cert` and
