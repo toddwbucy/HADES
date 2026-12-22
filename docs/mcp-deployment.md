@@ -189,8 +189,9 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   `HADES_DATABASE` stays readable by every client. Another client asking for
   that default is refused unless the endpoint serves it to every client or
   that client names the same `default_db`.
-- A refusal lists only the databases this client can read, never another
-  client's default.
+- A refusal lists only the databases this client can read. Another client's
+  default appears there only when this client can read it too: the endpoint
+  serves it to every client, or both clients name it.
 - The name follows the database-name rule, `[A-Za-z0-9_-]`, 1 to 64
   characters, checked at startup. Whether the database exists is not checked,
   as for `HADES_DATABASE`, so a misspelled name starts cleanly. Then `orient`

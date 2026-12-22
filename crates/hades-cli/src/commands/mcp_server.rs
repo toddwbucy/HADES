@@ -326,7 +326,9 @@ impl PoolCache {
             .any(|prefix| name.starts_with(prefix));
         if !self.allowed.contains(name) && own != Some(name) && !provisionable {
             // What this client can read: the endpoint's set plus its own
-            // default, never another client's (s30).
+            // default. Another client's default is listed only when it is one
+            // of those, so a refusal never reveals one this client cannot
+            // read (s30).
             let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
             served.extend(own);
             served.sort_unstable();

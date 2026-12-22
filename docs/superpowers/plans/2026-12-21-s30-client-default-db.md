@@ -18,7 +18,7 @@ Todd asked for operator-set per-client defaults on 2026-12-21. A user changing t
 
 1. **Resolution order.** The database a call names, then the client's `default_db`, then the endpoint's `HADES_DATABASE`.
 2. **What a client may read.** The endpoint's set (`HADES_DATABASE`, `--mcp-dbs`, and on a provisioned endpoint any name matching a prefix), plus its own `default_db`. A default adds a database for its own client. It removes nothing, so `HADES_DATABASE` stays readable by every client.
-3. **A refusal names only what this client can read.** The "served:" list in the not-served message includes the client's own default and never another client's, because one client's default is not another client's business.
+3. **A refusal names only what this client can read.** The "served:" list in the not-served message includes the client's own default. Another client's default appears there only when this client can read it too (the endpoint serves it to all, or both clients name it), because one client's default is not another client's business.
 4. **Checked at startup:** the name rule, `[A-Za-z0-9_-]`, 1 to 64 characters (the existing `is_valid_db_name`). A bad entry stops startup with a message naming the client. Whether the database exists is not checked, which matches `HADES_DATABASE`. Observed in check 6: `orient` succeeds naming the resolved database with zero counts, the journal names it when the pool opens, and reads return ArangoDB's `database not found (error 1228)`, which does not name it.
 5. **No reload.** It is read with the rest of the clients file at startup, as in s11.
 6. **The per-tool `db` description** changes from "default: the endpoint's configured database" to "default: the database the operator set for this credential, else the endpoint's configured database".
@@ -219,7 +219,7 @@ Expected: all pass, including `every_agent_facing_text_reads_as_a_catalog_not_di
   - Add bullets with the resolution order, what a client may read (design decision 2), and that a refusal lists only that client's databases.
   - Add a bullet saying existence is not checked at startup, and what a misspelled name looks like: `orient` and the journal name the resolved database, and reads return the unnamed error 1228.
   - Add a bullet saying the `hades` ArangoDB user needs a grant on the database, as for `--mcp-dbs`.
-- [ ] **Step 2: Changelog.** Add one entry under Added naming `default_db`, the resolution order, and that the default is readable by its own client only.
+- [ ] **Step 2: Changelog.** Add one entry under Added naming `default_db`, the resolution order, and that a default is readable only by the clients that name it, unless the endpoint serves it to all.
 - [ ] **Step 3: Gates**
 
 Run: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --lib --bins && cargo test --workspace --no-run`
