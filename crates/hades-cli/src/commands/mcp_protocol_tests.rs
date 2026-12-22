@@ -18,9 +18,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
-/// One recorded dispatch: target database, the policy `run` passed, and the
+/// One recorded dispatch: the database target, the policy `run` passed, and the
 /// daemon frame decoded from the payload bytes.
-type Call = (Option<String>, ConnectionPolicy, Value);
+type Call = (DbTarget, ConnectionPolicy, Value);
 
 /// Records every dispatch and answers with a reply fixed per test.
 struct FakeDispatcher {
@@ -75,12 +75,12 @@ impl FakeDispatcher {
 impl Dispatcher for FakeDispatcher {
     fn dispatch(
         &self,
-        db: Option<String>,
+        target: DbTarget,
         policy: ConnectionPolicy,
         payload: Vec<u8>,
     ) -> futures::future::BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
         let frame: Value = serde_json::from_slice(&payload).expect("payload is a JSON frame");
-        self.calls.lock().unwrap().push((db, policy, frame));
+        self.calls.lock().unwrap().push((target, policy, frame));
         let reply = self.reply.clone().map_err(DispatchError::Refused);
         let hold = self.hold.clone();
         let completed = self.completed.clone();
@@ -489,7 +489,7 @@ async fn modern_orient_reaches_dispatcher_once_with_startup_policy() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (db, policy, frame) = &calls[0];
-    assert_eq!(db, &None);
+    assert_eq!(db, &DbTarget::default());
     assert_eq!(policy, &as_test_client(ConnectionPolicy::agent_only()));
     let expected = serde_json::to_value(DaemonCommand::Orient(OrientParams {
         collection: Some("documents".into()),
@@ -529,7 +529,7 @@ async fn dispatcher_refusal_is_a_tool_error_with_envelope() {
     .await;
     assert_eq!(value["result"]["isError"], json!(true), "{value}");
     assert_eq!(value["result"]["content"][0]["text"], json!(message));
-    assert_eq!(fake.calls()[0].0.as_deref(), Some("NestedLearning"));
+    assert_eq!(fake.calls()[0].0.named.as_deref(), Some("NestedLearning"));
 }
 
 #[tokio::test]
@@ -863,6 +863,7 @@ async fn dropped_run_future_does_not_cancel_dispatch() {
     let (mut parts, ()) = HttpRequest::new(()).into_parts();
     parts.extensions.insert(Authority {
         policy: ConnectionPolicy::agent_only(),
+        default_db: None,
     });
     let call = tokio::spawn(async move {
         server
@@ -1324,7 +1325,9 @@ fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
     let set = ClientSet::from_entries(vec![
         ("alpha".into(), ClientTier::Read, "alpha-token".into()),
         ("beta".into(), ClientTier::Provision, "beta-token".into()),
-    ]);
+    ])
+    .with_default_db("alpha", "alpha_kg")
+    .with_default_db("beta", "beta_kg");
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
@@ -1349,6 +1352,52 @@ async fn each_credential_dispatches_under_its_own_policy() {
     let mut beta_want = provisioned_policy();
     beta_want.caller = Some("beta".into());
     assert_eq!(calls[1].1, beta_want);
+}
+
+#[tokio::test]
+async fn each_credential_carries_its_own_default_database() {
+    let fake = ok_fake();
+    let router = two_client_router(fake.clone());
+    call_tool_as(&router, "Bearer alpha-token", 92, "orient", json!({})).await;
+    call_tool_as(&router, "Bearer beta-token", 93, "orient", json!({})).await;
+    call_tool_as(
+        &router,
+        "Bearer alpha-token",
+        94,
+        "orient",
+        json!({"db": "other_kg"}),
+    )
+    .await;
+    let calls = fake.calls();
+    assert_eq!(
+        calls[0].0,
+        DbTarget {
+            named: None,
+            client_default: Some("alpha_kg".into())
+        }
+    );
+    assert_eq!(
+        calls[1].0,
+        DbTarget {
+            named: None,
+            client_default: Some("beta_kg".into())
+        }
+    );
+    assert_eq!(
+        calls[2].0,
+        DbTarget {
+            named: Some("other_kg".into()),
+            client_default: Some("alpha_kg".into())
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_credential_without_a_default_names_none() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    call_tool(&router, 95, "orient", json!({})).await;
+    assert_eq!(fake.calls()[0].0, DbTarget::default());
 }
 
 #[tokio::test]

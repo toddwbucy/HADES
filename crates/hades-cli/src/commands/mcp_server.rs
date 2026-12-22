@@ -115,21 +115,28 @@ fn bound_response(result: CallToolResult) -> Result<CallToolResult, McpError> {
 /// at startup so every tier error is raised before the listener opens (s11).
 pub struct ClientPolicies {
     clients: ClientSet,
-    policies: HashMap<String, ConnectionPolicy>,
+    /// Each client's policy and default database, keyed by client name.
+    authorities: HashMap<String, Authority>,
     endpoint: ConnectionPolicy,
 }
 
 impl ClientPolicies {
     /// Resolve every client in `clients` against the endpoint's policy.
     pub fn new(clients: ClientSet, endpoint: &ConnectionPolicy) -> Result<Self> {
-        let policies = clients
+        let authorities = clients
             .clients()
             .iter()
-            .map(|client| Ok((client.name.clone(), policy_for(endpoint, client)?)))
+            .map(|client| {
+                let authority = Authority {
+                    policy: policy_for(endpoint, client)?,
+                    default_db: client.default_db.clone(),
+                };
+                Ok((client.name.clone(), authority))
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             clients,
-            policies,
+            authorities,
             endpoint: endpoint.clone(),
         })
     }
@@ -142,15 +149,22 @@ impl ClientPolicies {
         policy.caller = Some("test".into());
         Self {
             clients: ClientSet::from_entries(vec![("test".into(), ClientTier::Read, token.into())]),
-            policies: HashMap::from([("test".to_string(), policy.clone())]),
+            authorities: HashMap::from([(
+                "test".to_string(),
+                Authority {
+                    policy: policy.clone(),
+                    default_db: None,
+                },
+            )]),
             endpoint: policy,
         }
     }
 
-    /// The policy for the client whose token is `presented`, if any.
-    pub fn authorize(&self, presented: &str) -> Option<ConnectionPolicy> {
+    /// The authority (policy and default database) of the client whose token
+    /// is `presented`, if any.
+    pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
         let client = self.clients.authenticate(presented)?;
-        self.policies.get(&client.name).cloned()
+        self.authorities.get(&client.name).cloned()
     }
 
     /// The client names, in file order, for the startup log.
@@ -181,7 +195,7 @@ async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let policy = request
+    let authority = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -189,9 +203,9 @@ async fn require_bearer(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .and_then(|(_, token)| clients.authorize(token));
 
-    match policy {
-        Some(policy) => {
-            request.extensions_mut().insert(Authority { policy });
+    match authority {
+        Some(authority) => {
+            request.extensions_mut().insert(authority);
             next.run(request).await
         }
         None => (
@@ -293,8 +307,18 @@ impl PoolCache {
         })
     }
 
-    async fn entry_for(&self, db: Option<&str>) -> Result<DbEntry, String> {
-        let name = db.unwrap_or(&self.default_db);
+    /// The pool for `target`. The name is the database the call named, else
+    /// the calling client's default, else the endpoint's own (s30). A client's
+    /// default is served to that client only, so this check runs on every call
+    /// before the pool cache is read: a pool built for one client's default
+    /// must not open that database to another.
+    async fn entry_for(&self, target: &DbTarget) -> Result<DbEntry, String> {
+        let own = target.client_default.as_deref();
+        let name = target
+            .named
+            .as_deref()
+            .or(own)
+            .unwrap_or(&self.default_db);
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -304,9 +328,13 @@ impl PoolCache {
             .provision_prefixes
             .iter()
             .any(|prefix| name.starts_with(prefix));
-        if !self.allowed.contains(name) && !provisionable {
+        if !self.allowed.contains(name) && own != Some(name) && !provisionable {
+            // What this client can read: the endpoint's set plus its own
+            // default, never another client's (s30).
             let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
+            served.extend(own);
             served.sort_unstable();
+            served.dedup();
             let mut message = format!(
                 "database '{name}' is not served by this endpoint (served: {}); \
                  add it to --mcp-dbs on the daemon to expose it",
@@ -351,6 +379,18 @@ impl PoolCache {
 #[derive(Clone)]
 pub(crate) struct Authority {
     pub policy: ConnectionPolicy,
+    /// The client's own default database from the clients file (s30), read
+    /// only from there, so no request byte can choose or widen it.
+    pub default_db: Option<String>,
+}
+
+/// The database one call targets: the one it named, and the calling client's
+/// default, which serves when it names none and is readable by that client
+/// only (s30). Resolved by `PoolCache::entry_for`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct DbTarget {
+    pub named: Option<String>,
+    pub client_default: Option<String>,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -369,7 +409,7 @@ pub(crate) enum DispatchError {
 pub(crate) trait Dispatcher: Send + Sync + 'static {
     fn dispatch(
         &self,
-        db: Option<String>,
+        target: DbTarget,
         policy: ConnectionPolicy,
         payload: Vec<u8>,
     ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>>;
@@ -385,14 +425,14 @@ struct ArangoDispatcher {
 impl Dispatcher for ArangoDispatcher {
     fn dispatch(
         &self,
-        db: Option<String>,
+        target: DbTarget,
         policy: ConnectionPolicy,
         payload: Vec<u8>,
     ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
         let pools = self.pools.clone();
         async move {
             let (config, pool) = pools
-                .entry_for(db.as_deref())
+                .entry_for(&target)
                 .await
                 .map_err(DispatchError::Refused)?;
             Ok(service::handle_request(&pool, &config, policy, &payload, REQUEST_TIMEOUT).await)
@@ -683,7 +723,8 @@ pub(crate) fn is_valid_db_name(name: &str) -> bool {
 /// Shared doc text for the optional `db` field.
 macro_rules! db_field_doc {
     () => {
-        "Database to run against (default: the endpoint's configured database)"
+        "Database to run against (default: the database the operator set for this credential, \
+         else the endpoint's configured database)"
     };
 }
 
@@ -1116,7 +1157,8 @@ impl HadesMcpServer {
     ) -> Result<Result<DaemonResponse, CallToolResult>, McpError> {
         // Fail closed: a `/mcp` mounted without the authentication middleware
         // has no authority to act under, so it must not fall back to one.
-        let Some(Authority { policy }) = parts.extensions.get::<Authority>().cloned() else {
+        let Some(Authority { policy, default_db }) = parts.extensions.get::<Authority>().cloned()
+        else {
             tracing::error!("MCP tool call reached run without transport authority");
             return Err(McpError::internal_error(
                 "MCP_NO_AUTHORITY: the request carries no transport authority",
@@ -1146,7 +1188,11 @@ impl HadesMcpServer {
             serde_json::to_vec(&cmd).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let entry = self.gate.register(tool);
         let caller = policy.caller.clone().unwrap_or_default();
-        let dispatch = self.dispatcher.dispatch(db, policy, payload);
+        let target = DbTarget {
+            named: db,
+            client_default: default_db,
+        };
+        let dispatch = self.dispatcher.dispatch(target, policy, payload);
         let handle = self.gate.tracker.spawn(async move {
             // Both are released when the dispatch ends, not when the client
             // stops waiting for it.
@@ -2231,6 +2277,7 @@ mod tests {
         let (mut parts, ()) = HttpRequest::new(()).into_parts();
         parts.extensions.insert(Authority {
             policy: ConnectionPolicy::agent_only(),
+            default_db: None,
         });
         parts
     }
@@ -2284,7 +2331,7 @@ mod tests {
     impl Dispatcher for CannedDispatcher {
         fn dispatch(
             &self,
-            _db: Option<String>,
+            _target: DbTarget,
             _policy: ConnectionPolicy,
             payload: Vec<u8>,
         ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
@@ -2494,15 +2541,34 @@ mod tests {
 
     // --- database allowlist ------------------------------------------------
 
+    /// A pool lookup target: the database a call named, and the calling
+    /// client's own default (s30).
+    fn t(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            named: named.map(str::to_string),
+            client_default: own.map(str::to_string),
+        }
+    }
+
+    /// The text of a refusal's "(served: ...)" list.
+    fn served(err: &str) -> &str {
+        let start = err.find("(served: ").expect("refusal lists what is served") + 9;
+        let end = start + err[start..].find(')').expect("served list is closed");
+        &err[start..end]
+    }
+
     #[tokio::test]
     async fn db_allowlist_defaults_to_configured_database_only() {
         let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
         // Default database resolves.
-        assert!(cache.entry_for(None).await.is_ok());
-        assert!(cache.entry_for(Some("bident_burn")).await.is_ok());
+        assert!(cache.entry_for(&t(None, None)).await.is_ok());
+        assert!(cache.entry_for(&t(Some("bident_burn"), None)).await.is_ok());
         // Anything else — including a production database name — is
         // refused before any pool is built.
-        let err = cache.entry_for(Some("NestedLearning")).await.unwrap_err();
+        let err = cache
+            .entry_for(&t(Some("NestedLearning"), None))
+            .await
+            .unwrap_err();
         assert!(err.contains("not served"), "unexpected error: {err}");
     }
 
@@ -2510,9 +2576,69 @@ mod tests {
     async fn db_allowlist_widens_only_via_explicit_list() {
         let cache =
             PoolCache::new(test_config(), &["weavertools_v2".to_string()], Vec::new()).unwrap();
-        assert!(cache.entry_for(Some("weavertools_v2")).await.is_ok());
-        assert!(cache.entry_for(Some("bident_burn")).await.is_ok());
-        assert!(cache.entry_for(Some("NestedLearning")).await.is_err());
+        assert!(cache.entry_for(&t(Some("weavertools_v2"), None)).await.is_ok());
+        assert!(cache.entry_for(&t(Some("bident_burn"), None)).await.is_ok());
+        assert!(cache.entry_for(&t(Some("NestedLearning"), None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_default_is_used_when_a_call_names_no_database() {
+        let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let (config, _) = cache.entry_for(&t(None, Some("alpha_kg"))).await.unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+        let (config, _) = cache
+            .entry_for(&t(Some("alpha_kg"), Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_default_gets_the_endpoint_database() {
+        let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let (config, _) = cache.entry_for(&t(None, None)).await.unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn a_client_default_is_served_to_that_client_only() {
+        let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = cache
+            .entry_for(&t(Some("alpha_kg"), Some("beta_kg")))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not served"), "{err}");
+        assert_eq!(served(&err), "beta_kg, bident_burn", "{err}");
+        // The endpoint's own database stays readable by a client with a default.
+        assert!(
+            cache
+                .entry_for(&t(Some("bident_burn"), Some("beta_kg")))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_pool_does_not_serve_another_clients_default() {
+        let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        cache.entry_for(&t(None, Some("alpha_kg"))).await.unwrap();
+        assert!(cache.entry_for(&t(Some("alpha_kg"), None)).await.is_err());
+        assert!(
+            cache
+                .entry_for(&t(Some("alpha_kg"), Some("beta_kg")))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_default_equal_to_the_endpoint_database_is_listed_once() {
+        let cache = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = cache
+            .entry_for(&t(Some("other"), Some("bident_burn")))
+            .await
+            .unwrap_err();
+        assert_eq!(served(&err), "bident_burn", "{err}");
     }
 
     // --- database names ----------------------------------------------------
