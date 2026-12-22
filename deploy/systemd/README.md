@@ -467,12 +467,15 @@ pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
   chown root:hades "$pw" && chmod 0640 "$pw" &&
   mv -f "$pw" /etc/hades/viewer-password ||
   { rm -f -- "$pw"; echo 'viewer password NOT replaced' >&2; }
-install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/
-systemctl enable arango-roproxy arango-rwproxy
-systemctl daemon-reload && systemctl enable hades-viewer
-# restart, not start: the viewer reads its password once, at startup, so a
-# rerun of this setup must restart a running viewer for the new one to apply.
-systemctl restart hades-viewer
+# One chain, so a failed install or enable stops setup before the restart
+# could report success. restart, not start: the viewer reads its password
+# once, at startup, so a rerun of this setup must restart a running viewer
+# for the new one to apply.
+install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
+  systemctl enable arango-roproxy arango-rwproxy &&
+  systemctl daemon-reload &&
+  systemctl enable hades-viewer &&
+  systemctl restart hades-viewer
 ```
 
 If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
