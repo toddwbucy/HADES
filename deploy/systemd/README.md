@@ -329,7 +329,13 @@ refusing database drop and every user or grant change, not the grant itself.
    gpasswd -d hades arangodb
    systemctl daemon-reload
    systemctl restart hades-daemon
+   systemctl try-restart hades-viewer
    ```
+
+   The viewer runs as `hades` too (see "The viewer on the backend host"), and a
+   running process keeps the groups it started with, so a viewer started before
+   the group removal could still open the server socket. `try-restart` does
+   nothing where the viewer is not running.
 
    The extractor and trainer units carry no ArangoDB group in any install,
    because neither has an ArangoDB client. On a host that ran the older units,
@@ -386,7 +392,7 @@ authoritative):
 
 **Order.** ArangoDB is up with nothing on TCP, and `server.authentication` and
 `server.authentication-unix-sockets` are on so grants apply on the socket.
-Create the groups. Install and start both proxies, then check the socket modes
+Create the groups. Install, enable and start both proxies, then check the socket modes
 and groups against step 2. Install the HADES build, set the configuration, and
 restart the daemon.
 
@@ -422,6 +428,70 @@ fail one by one finishes, reports the failures in its envelope, and exits
 non-zero without an `error_code` line. So a proxy that dies partway through a
 run leaves the job record failed but without `DATABASE_UNAVAILABLE`. Read
 the per-file errors in the run's output for the cause.
+
+## The viewer on the backend host (interim)
+
+`hades-viewer.service` runs the graph viewer as a system unit next to the
+daemon, as user `hades` with the proxy groups. This is a stopgap until the
+viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB
+directly, and its guided reading uses the daemon's Unix socket, and neither
+of those crosses the network. So the viewer lives where the backend lives.
+
+It binds `127.0.0.1:8088` only. A Unix-socket peer gets the admin ceiling,
+so this unit is never pointed at a LAN address. Reach it from a workstation
+through ssh:
+
+```bash
+ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
+# then open http://127.0.0.1:8088/
+```
+
+Setup, as root on the backend host:
+
+```bash
+# <served-db>: the database the viewer shows. <reading-db>: must equal
+# HADES_DATABASE in /etc/hades/daemon.conf, since guided reading runs against
+# the daemon's own database. The two may differ.
+# One chain, so a failure at any step stops setup and the shell reports it
+# (status 1). Order: binary, config, unit and boot links, then stop the viewer
+# and confirm it is down, then the HTTP Basic password (any username), then
+# restart it and wait up to 30 seconds for it to answer. The viewer reads its
+# password once, at startup, so it is stopped before the file changes: a
+# failure at any point leaves either the old password with the old viewer, or
+# a stopped viewer, never a running one on a password the file no longer
+# holds. Restart, not start, so a second setup run that overlaps this one
+# still ends with the viewer on the last password written. The viewer checks
+# its reading database before it binds the port, so an answer on 8088 means
+# that check passed. The password goes straight into a file mktemp creates
+# (new, 0600), so it never reaches shell history and no older file's mode
+# applies to it, and it replaces the old one only if it is not empty.
+# Read it back with: sudo cat /etc/hades/viewer-password
+pw=
+install -m 0755 target/release/hades-viewer /usr/local/bin/ &&
+  printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf &&
+  chown root:hades /etc/hades/viewer.conf && chmod 0640 /etc/hades/viewer.conf &&
+  install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
+  systemctl enable arango-roproxy arango-rwproxy &&
+  systemctl daemon-reload &&
+  systemctl enable hades-viewer &&
+  systemctl stop hades-viewer &&
+  ! systemctl is-active --quiet hades-viewer &&
+  pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
+  python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
+  [ -s "$pw" ] &&
+  chown root:hades "$pw" && chmod 0640 "$pw" &&
+  mv -f "$pw" /etc/hades/viewer-password && pw= &&
+  systemctl restart hades-viewer &&
+  timeout 30 sh -c 'until curl -s -o /dev/null http://127.0.0.1:8088/; do sleep 1; done' ||
+  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above (see journalctl -u hades-viewer)' >&2; false; }
+```
+
+If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
+viewer exits at startup with `reading daemon database does not match viewer
+configuration`, and setup stops when the 30-second wait runs out.
+
+Do not also run a user-level viewer on the workstation: it has no backend to
+read, and both would want port 8088 on the tunnel's local end.
 
 ## Not covered here
 

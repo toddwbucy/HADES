@@ -19,6 +19,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `deploy/systemd/hades-viewer.service` (s29): the graph viewer as a system
+  unit on the backend host, as user `hades` with the proxy groups, bound to
+  `127.0.0.1:8088` and reached from a workstation by ssh tunnel. An interim
+  layout until the viewer speaks MCP (g9). Setup is in `deploy/systemd/README.md`.
+  The unit and the daemon's `proxy-only.conf` drop-in now `Wants=` both proxies,
+  so a disabled proxy no longer leaves them answering `DATABASE_UNAVAILABLE`.
+  The proxy-only migration restarts a running viewer after taking `hades` out
+  of `arangodb`. Setup is one chain that exits 1 at the first failed step. It
+  stops the viewer before writing a new password to a `mktemp` file, renames it
+  into place only when generation succeeded, then restarts the viewer and waits
+  up to 30 seconds for it to answer on its port.
 - A default database per MCP client (s30): an optional `default_db` on a
   clients-file entry. A call runs against the database it names, else its
   client's `default_db`, else `HADES_DATABASE`. A default is readable only by
