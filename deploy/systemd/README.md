@@ -386,7 +386,7 @@ authoritative):
 
 **Order.** ArangoDB is up with nothing on TCP, and `server.authentication` and
 `server.authentication-unix-sockets` are on so grants apply on the socket.
-Create the groups. Install and start both proxies, then check the socket modes
+Create the groups. Install, enable and start both proxies, then check the socket modes
 and groups against step 2. Install the HADES build, set the configuration, and
 restart the daemon.
 
@@ -444,13 +444,23 @@ Setup, as root on the backend host:
 
 ```bash
 install -m 0755 target/release/hades-viewer /usr/local/bin/
-printf 'HADES_VIEWER_DB=<database>\nHADES_VIEWER_READING_DB=<database>\n' > /etc/hades/viewer.conf
-# /etc/hades/viewer-password: one line, the HTTP Basic password (any username)
+# <served-db>: the database the viewer shows. <reading-db>: must equal
+# HADES_DATABASE in /etc/hades/daemon.conf, since guided reading runs against
+# the daemon's own database. The two may differ.
+printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
+# The HTTP Basic password (any username), generated into the file so it never
+# reaches shell history. Read it back with: sudo cat /etc/hades/viewer-password
+python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > /etc/hades/viewer-password
 chown root:hades /etc/hades/viewer.conf /etc/hades/viewer-password
 chmod 0640 /etc/hades/viewer.conf /etc/hades/viewer-password
 install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/
+systemctl enable arango-roproxy arango-rwproxy
 systemctl daemon-reload && systemctl enable --now hades-viewer
 ```
+
+If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
+viewer exits at startup with `reading daemon database does not match viewer
+configuration`.
 
 Do not also run a user-level viewer on the workstation: it has no backend to
 read, and both would want port 8088 on the tunnel's local end.

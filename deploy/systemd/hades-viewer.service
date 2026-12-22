@@ -12,7 +12,9 @@
 # and the password file guards it from other local users on the host.
 #
 # /etc/hades/viewer.conf sets HADES_VIEWER_DB (the database served) and
-# HADES_VIEWER_READING_DB (the guided-reading database). /etc/hades/viewer-password
+# HADES_VIEWER_READING_DB (the guided-reading database). Guided reading runs
+# against the daemon's own HADES_DATABASE, so HADES_VIEWER_READING_DB must equal
+# it or the viewer refuses to start. /etc/hades/viewer-password
 # holds the HTTP Basic password. Both root:hades 0640, like daemon.conf.
 #
 #   install -m 0644 hades-viewer.service /etc/systemd/system/
@@ -21,8 +23,10 @@
 [Unit]
 Description=HADES graph viewer (loopback, reached by ssh tunnel)
 Documentation=https://github.com/toddwbucy/HADES
+# Wants= starts what the viewer reads through, not only orders after it: a
+# proxy left disabled would leave every database call DATABASE_UNAVAILABLE.
 After=hades-daemon.service arango-roproxy.service arango-rwproxy.service
-Wants=hades-daemon.service
+Wants=hades-daemon.service arango-roproxy.service arango-rwproxy.service
 
 [Service]
 Type=simple
