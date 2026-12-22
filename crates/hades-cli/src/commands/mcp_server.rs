@@ -314,11 +314,7 @@ impl PoolCache {
     /// must not open that database to another.
     async fn entry_for(&self, target: &DbTarget) -> Result<DbEntry, String> {
         let own = target.client_default.as_deref();
-        let name = target
-            .named
-            .as_deref()
-            .or(own)
-            .unwrap_or(&self.default_db);
+        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -2576,9 +2572,19 @@ mod tests {
     async fn db_allowlist_widens_only_via_explicit_list() {
         let cache =
             PoolCache::new(test_config(), &["weavertools_v2".to_string()], Vec::new()).unwrap();
-        assert!(cache.entry_for(&t(Some("weavertools_v2"), None)).await.is_ok());
+        assert!(
+            cache
+                .entry_for(&t(Some("weavertools_v2"), None))
+                .await
+                .is_ok()
+        );
         assert!(cache.entry_for(&t(Some("bident_burn"), None)).await.is_ok());
-        assert!(cache.entry_for(&t(Some("NestedLearning"), None)).await.is_err());
+        assert!(
+            cache
+                .entry_for(&t(Some("NestedLearning"), None))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

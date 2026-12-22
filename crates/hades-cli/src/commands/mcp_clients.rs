@@ -352,7 +352,12 @@ mod tests {
 
     #[test]
     fn a_default_db_that_is_not_a_database_name_names_its_client() {
-        for bad in ["\"\"", "\"has space\"", "\"dots.not.allowed\"", &"x".repeat(65)] {
+        for bad in [
+            "\"\"",
+            "\"has space\"",
+            "\"dots.not.allowed\"",
+            &"x".repeat(65),
+        ] {
             let body = format!(
                 "clients:\n  - name: alpha\n    tier: read\n    token_sha256: {}\n    default_db: {bad}\n",
                 "a".repeat(64)
