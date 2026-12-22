@@ -156,6 +156,7 @@ clients:
   - name: laptop
     tier: read
     token_sha256: <64 lowercase hex>
+    default_db: research_kg   # optional
   - name: reader
     tier: read
     token_sha256: <64 lowercase hex>
@@ -177,6 +178,28 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   letter or digit. Names and hashes are unique. An unknown field is an error.
 - Each tool call logs one `mcp tool call` line with `caller=<name>`, and every
   log line of the request carries the name in its `request` span.
+
+`default_db` is optional and gives a client its own default database:
+
+- A call runs against the database it names, else its client's `default_db`,
+  else the endpoint's `HADES_DATABASE`.
+- A client may read the endpoint's set (`HADES_DATABASE`, `--mcp-dbs`, and on a
+  provisioned endpoint any name under a prefix) plus its own `default_db`. A
+  default adds a database for its own client and removes nothing, so
+  `HADES_DATABASE` stays readable by every client. Another client asking for
+  that default is refused unless the endpoint serves it to every client or
+  that client names the same `default_db`.
+- A refusal lists only the databases this client can read. Another client's
+  default appears there only when this client can read it too: the endpoint
+  serves it to every client, or both clients name it.
+- The name follows the database-name rule, `[A-Za-z0-9_-]`, 1 to 64
+  characters, checked at startup. Whether the database exists is not checked,
+  as for `HADES_DATABASE`, so a misspelled name starts cleanly. Then `orient`
+  reports the name it resolved (`data.database`) with every count at zero, the
+  journal names it when the pool opens (`ArangoDB client pinned ... db=<name>`),
+  and reads fail with ArangoDB's `database not found (error 1228)`, which does
+  not name it.
+- The `hades` ArangoDB user needs a grant on it, as for any `--mcp-dbs` entry.
 
 Make a token and its hash. The hash is of the exact token, with no newline:
 
