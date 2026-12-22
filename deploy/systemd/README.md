@@ -454,14 +454,15 @@ install -m 0755 target/release/hades-viewer /usr/local/bin/
 # HADES_DATABASE in /etc/hades/daemon.conf, since guided reading runs against
 # the daemon's own database. The two may differ.
 printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf
-# The HTTP Basic password (any username), generated straight into a new private
-# file so it never reaches shell history, then renamed over any older file so
-# that file's mode never applies to it. Read it back with:
+# The HTTP Basic password (any username), generated straight into a file
+# mktemp creates (new, 0600), so it never reaches shell history and no older
+# file's mode applies to it, then renamed into place. Read it back with:
 # sudo cat /etc/hades/viewer-password
-(umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > /etc/hades/viewer-password.new)
-chown root:hades /etc/hades/viewer.conf /etc/hades/viewer-password.new
-chmod 0640 /etc/hades/viewer.conf /etc/hades/viewer-password.new
-mv -f /etc/hades/viewer-password.new /etc/hades/viewer-password
+pw=$(mktemp /etc/hades/viewer-password.XXXXXX)
+python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw"
+chown root:hades /etc/hades/viewer.conf "$pw"
+chmod 0640 /etc/hades/viewer.conf "$pw"
+mv -f "$pw" /etc/hades/viewer-password
 install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/
 systemctl enable arango-roproxy arango-rwproxy
 systemctl daemon-reload && systemctl enable --now hades-viewer
