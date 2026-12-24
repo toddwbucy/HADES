@@ -202,6 +202,10 @@ daemon refuses to start without them. The endpoint speaks TLS 1.3 with
 post-quantum key exchange only, so clients need OpenSSL 3.5 or later. Making
 the certificate and the hashes is in
 [MCP deployment](../../docs/mcp-deployment.md#clients-and-credentials).
+To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
+folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
+client; set neither without `HADES_MCP_BIND`, and see
+[Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
 
 **Binding is not reaching.** If the host runs a firewall, a bind to a
 non-loopback address still needs that port opened, and testing from the server

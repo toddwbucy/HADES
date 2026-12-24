@@ -36,12 +36,23 @@ pub struct AccountSet {
 impl AccountSet {
     /// Read the password of every client that has an account. Fails closed on
     /// the first one that cannot be used, naming its client. With
-    /// `require_accounts`, a client without an account fails too.
+    /// `require_accounts`, a client without an account fails too. A relative
+    /// `users_dir` fails before any password file is read.
     pub fn load(
         clients: &ClientSet,
         users_dir: Option<&Path>,
         require_accounts: bool,
     ) -> Result<Self> {
+        // A relative folder resolves from the process working directory, so the
+        // same setting would name different password files from different
+        // directories (s34). The socket settings refuse one for that reason.
+        if let Some(dir) = users_dir {
+            anyhow::ensure!(
+                dir.is_absolute(),
+                "--mcp-users-dir (HADES_MCP_USERS_DIR) must name an absolute path; got '{}'",
+                dir.display()
+            );
+        }
         let mut accounts = HashMap::new();
         for client in clients.clients() {
             let name = &client.name;
@@ -215,6 +226,22 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("HADES_MCP_USERS_DIR"), "{m}");
+    }
+
+    #[test]
+    fn a_relative_users_folder_stops_the_load() {
+        let plain = ClientSet::from_entries(vec![("beta".into(), ClientTier::Read, "t".into())]);
+        // Refused as a setting, so also where no client needs the folder yet.
+        for clients in [one_account("alpha"), plain] {
+            for dir in ["users", "./users", "../users", ""] {
+                let m = load_err(&clients, Some(Path::new(dir)), false);
+                assert!(m.contains("must name an absolute path"), "{dir:?}: {m}");
+                assert!(
+                    m.contains("--mcp-users-dir") && m.contains("HADES_MCP_USERS_DIR"),
+                    "{m}"
+                );
+            }
+        }
     }
 
     #[test]

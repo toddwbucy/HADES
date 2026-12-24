@@ -72,7 +72,8 @@ pub struct ConnectionPolicy {
     /// than alone.
     pub allow_provisioning: bool,
     /// What a provisioned connection may name. Ignored when
-    /// `allow_provisioning` is false.
+    /// `allow_provisioning` is false. Under [`DatabaseScope::Own`] its
+    /// `database_prefixes` are ignored and its `ingest_roots` still apply (s34).
     pub provisioning: ProvisioningLimits,
     /// Which databases those writes may land in. Every constructor starts at
     /// [`DatabaseScope::Transport`]; only the transport narrows it, for a
@@ -177,10 +178,11 @@ impl ConnectionPolicy {
     /// Whether `name` is a database this connection may create or provision.
     ///
     /// Never without `allow_provisioning`. Under [`DatabaseScope::Own`] only
-    /// the client's own database, and `reserved_databases` is not consulted.
-    /// Under [`DatabaseScope::Transport`] a name in `reserved_databases` is
-    /// refused; any other is judged by the provisioning prefixes, or permitted
-    /// outright to an admin ceiling that names none.
+    /// the client's own database, to write into and not to create: the service
+    /// gate refuses `db.create_database` there first. `reserved_databases` is
+    /// not consulted. Under [`DatabaseScope::Transport`] a name in
+    /// `reserved_databases` is refused; any other is judged by the provisioning
+    /// prefixes, or permitted outright to an admin ceiling that names none.
     pub fn permits_database(&self, name: &str) -> bool {
         if !self.allow_provisioning {
             return false;
@@ -466,11 +468,12 @@ async fn handle_request_in_span(
     // policy that granted it, not beside the operation that obeys it.
     //
     // A provisioning write may only land in a database this connection could
-    // have created. Checking only the name `db.create_database` is given left
-    // `ingest.start` and `db.schema.init` free to write into any database the
-    // transport served, including the MCP default that is exposed only for
-    // reading: one `db_schema_init` with no `db` wiped a production schema
-    // (#193). `ingest.start` writes into the config's database and
+    // have created, or for a client with its own account in that client's own
+    // database, which it never creates (s34). Checking only the name
+    // `db.create_database` is given left `ingest.start` and `db.schema.init`
+    // free to write into any database the transport served, including the MCP
+    // default that is exposed only for reading: one `db_schema_init` with no
+    // `db` wiped a production schema (#193). `ingest.start` writes into the config's database and
     // `db.schema.init` through the pool, so both names are checked.
     if matches!(
         cmd,

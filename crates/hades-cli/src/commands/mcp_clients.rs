@@ -153,6 +153,18 @@ impl ClientSet {
                 );
             }
             if let Some(account) = &entry.arango_user {
+                // The operator gives the account `rw` on this database, and on
+                // `_system` that grant reaches every database without an
+                // explicit one (s34).
+                if let Some(db) = entry.default_db.as_deref().filter(|db| db.starts_with('_')) {
+                    anyhow::bail!(
+                        "MCP client '{}' in {}: default_db '{db}' cannot be the database of a \
+                         client with an arango_user, because names that start with '_' are \
+                         ArangoDB's system databases",
+                        entry.name,
+                        path.display()
+                    );
+                }
                 // The value is not echoed (s34): a password or token pasted
                 // into the wrong field would reach the daemon's log.
                 anyhow::ensure!(
@@ -679,6 +691,45 @@ mod tests {
             );
             assert!(m.contains("alpha_kb"), "{m}");
         }
+    }
+
+    /// s34: a unique `arango_user` on each entry does not make the database
+    /// they share any less shared.
+    #[test]
+    fn two_accounts_cannot_share_a_database() {
+        let with = |name: &str, hash: &str| {
+            format!(
+                "{}    arango_user: {name}\n    default_db: alpha_kb\n",
+                entry(name, "read", hash)
+            )
+        };
+        let (alpha, beta) = (with("alpha", ALPHA), with("beta", BETA));
+        for body in [format!("{alpha}{beta}"), format!("{beta}{alpha}")] {
+            let m = load_err(&format!("clients:\n{body}"));
+            assert!(m.contains("'alpha'") && m.contains("'beta'"), "{m}");
+            assert!(m.contains("alpha_kb"), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_account_cannot_hold_a_system_database() {
+        let account = ACCOUNT
+            .replace("{A}", ALPHA)
+            .replace("default_db: alpha_kb", "default_db: _system");
+        let m = load_err(&account);
+        assert!(
+            m.contains("'alpha'") && m.contains("default_db '_system'"),
+            "{m}"
+        );
+        assert!(m.contains("system databases"), "{m}");
+        // An entry without an account keeps the rule it had.
+        let (_dir, path) = write(&account.replace("    arango_user: alpha\n", ""));
+        assert_eq!(
+            ClientSet::load(&path).unwrap().clients()[0]
+                .default_db
+                .as_deref(),
+            Some("_system")
+        );
     }
 
     #[test]
