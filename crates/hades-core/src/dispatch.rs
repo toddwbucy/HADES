@@ -1041,6 +1041,14 @@ pub enum DaemonCommand {
     #[serde(rename = "ingest.status")]
     IngestStatus(IngestStatusParams),
 
+    // ── Home map (g13 step 1) ───────────────────────────────────────
+    /// One page of the home folder map. Agent tier.
+    #[serde(rename = "home.list")]
+    HomeList(crate::home::model::ListParams),
+    /// Apply one batch of changes to the home folder map. Provisioning tier.
+    #[serde(rename = "home.apply")]
+    HomeApply(crate::home::model::ApplyParams),
+
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
     CodebaseStats(CodebaseStatsParams),
@@ -1184,6 +1192,13 @@ impl DaemonCommand {
             // session can poll one it was given without being provisioned.
             Self::IngestStatus(_) => AccessTier::Agent,
 
+            // ── Home map (g13 step 1) ─────────────────────────────
+            // A bounded read, and the caller writes no query. Whose map it
+            // may read is checked in the service, not by the tier.
+            Self::HomeList(_) => AccessTier::Agent,
+            // It writes, and only the mapper of the database's owner sends it.
+            Self::HomeApply(_) => AccessTier::Provisioning,
+
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
 
@@ -1287,6 +1302,10 @@ pub async fn dispatch(
         DaemonCommand::ReadingPropose(p) => crate::reading::mutate(pool, p, true)
             .await
             .map_err(Into::into),
+
+        // ── Home map (g13 step 1) ──────────────────────────────────────
+        DaemonCommand::HomeList(p) => crate::home::list(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -8459,6 +8478,26 @@ mod tests {
             let back = serde_json::to_value(&cmd).expect("serializes");
             assert_eq!(back["command"], expect);
         }
+    }
+
+    /// Reading the home map is a bounded read; writing it is provisioning (g13 step 1).
+    #[test]
+    fn home_commands_use_their_wire_names_and_tiers() {
+        let list: DaemonCommand =
+            serde_json::from_str(r#"{"command":"home.list","params":{}}"#).unwrap();
+        assert!(matches!(list, DaemonCommand::HomeList(_)));
+        assert_eq!(list.access_tier(), AccessTier::Agent);
+        assert_eq!(serde_json::to_value(&list).unwrap()["command"], "home.list");
+
+        let apply: DaemonCommand =
+            serde_json::from_str(r#"{"command":"home.apply","params":{"revision":0,"ops":[]}}"#)
+                .unwrap();
+        assert!(matches!(apply, DaemonCommand::HomeApply(_)));
+        assert_eq!(apply.access_tier(), AccessTier::Provisioning);
+        assert_eq!(
+            serde_json::to_value(&apply).unwrap()["command"],
+            "home.apply"
+        );
     }
 
     #[test]
