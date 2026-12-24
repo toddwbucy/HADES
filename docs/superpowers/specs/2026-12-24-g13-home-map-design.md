@@ -100,8 +100,8 @@ The mapper is the first part of the front end that speaks MCP. It needs a small 
 | Field | On | Meaning |
 | --- | --- | --- |
 | `_key` | both | A random id in hex, made by the mapper. It holds no path. The home folder itself has the key `root`. |
-| `parent`, `name` | both | The folder that holds it, and its name there. |
-| `path` | both | Path below the home folder. The backend builds it from `parent` and `name`. The mapper never sends it. |
+| `parent`, `name` | both | The key of the folder that holds it, and its name there. The two are the row's place. No row holds a full path. |
+| `entry` | both | The parent's key, a slash and the name, as one text. The backend writes it on a present row, so one indexed read finds a row by its folder and name. The mapper never sends it. |
 | `dev`, `ino`, `btime` | both | Device, inode and birth time. They prove a move on one machine. |
 | `first_seen`, `gone_at`, `present` | both | When the mapper first saw it, and when it found it missing. |
 | `closed` | folder | Why the mapper did not look inside. Absent for an open folder. |
@@ -110,7 +110,7 @@ The mapper is the first part of the front end that speaks MCP. It needs a small 
 | `route` | file | `code`, `document` or `unrouted`. The backend stamps it from `ext` with its own `route_for`, so the map says what this backend can read. |
 | `content_hash`, `hashed_size`, `hashed_mtime` | file | SHA-256 of the bytes, and the size and time when it was taken. Absent until the file is hashed. |
 
-**Keys.** A key is 32 lowercase hex characters, from 16 random bytes that the mapper draws. The home folder itself has the key `root`. A key is not made from the name or the path, and it is not a hash of either. So it is a legal ArangoDB key for every name. A space, an `&`, a letter outside ASCII or a name of three dots changes nothing. No rule reads the spelling, so no two spellings can meet in one key. The backend refuses an `add` whose key is already in the map under another parent or name. It also refuses a second node at one parent and name. A key is stable because the database keeps it. Each run reads the stored map and matches it to the walk, and a matched node keeps its key. The name and the path are stored whole, as values.
+**Keys.** A key is 32 lowercase hex characters, from 16 random bytes that the mapper draws. The home folder itself has the key `root`. A key is not made from the name or the path, and it is not a hash of either. So it is a legal ArangoDB key for every name. A space, an `&`, a letter outside ASCII or a name of three dots changes nothing. No rule reads the spelling, so no two spellings can meet in one key. The backend refuses an `add` whose key is already in the map under another parent or name. It also refuses a second present node at one parent and name. A key is stable because the database keeps it. Each run reads the stored map and matches it to the walk, and a matched node keeps its key. The name is stored whole, as a value.
 
 **What it skips by default.** The same things the ingest walker skips: hidden names, the folder names in `SKIP_DIRS`, and anything an ignore file matches. It also stops at another file system mounted inside the home. A skipped folder becomes one closed node with its name and the reason. Nothing inside it is read or sent. A skipped file is not recorded. A link is recorded as a link and never followed.
 
@@ -118,14 +118,14 @@ The mapper is the first part of the front end that speaks MCP. It needs a small 
 
 **When it runs.** On request, and once when the front end starts. A timer is the environment's choice. The runbook gives one example line.
 
-**How it finds what changed.** It is stateless. Each run walks the home, pages the stored map down from the backend, and compares the two.
+**How it finds what changed.** It is stateless. Each run walks the home, pages the stored map down from the backend, and compares the two. A row's place is its folder and its name. So the comparison goes from the home folder down, one folder at a time, and builds no path.
 
-1. Same path in both: the same node. A different size or time is a `change`.
-2. A path that vanished and a path that appeared, with the same device, inode and birth time: a `move`. Where the file system gives no birth time, a file must also match in size and time, and a folder is never matched. A doubtful match is treated as a delete and an add, because a wrong match would carry a choice or a reading to an unrelated file.
-3. A new path with the same size as a missing file that has a reading: the mapper hashes the new file. An equal hash makes it the same node, so the reading reattaches. This is what a new machine relies on when a path changed.
+1. Same folder, name and kind in both: the same node. A different size or time is a `change`.
+2. A place that emptied and a place that filled, with the same device, inode and birth time: a `move`. Where the file system gives no birth time, a file must also match in size and time, and a folder is never matched. A doubtful match is treated as a delete and an add, because a wrong match would carry a choice or a reading to an unrelated file.
+3. A new place with the same size as a missing file that has a reading: the mapper hashes the new file. An equal hash makes it the same node, so the reading reattaches. This is what a new machine relies on when a file's place changed.
 4. Anything left on disk is an `add`. Anything left in the stored map is `gone`.
 
-The mapper sends the result as batches of operations. One `move` of a folder covers everything below it. Each batch names the map revision the run read, and the backend refuses a batch made against an older one. So two runs cannot interleave.
+The mapper sends the result as batches of operations. A `move` of a folder is one operation, and it covers everything below it. Each batch names the map revision the run read, and the backend refuses a batch made against an older one. So two runs cannot interleave.
 
 **When a file is hashed.** Never during a plain map pass. A file is hashed when it is uploaded, and again only when its size or time no longer match the stored stamp. Step 3 above is the one other case.
 
@@ -139,10 +139,10 @@ A new schema file, `config/schemas/home.yaml`. It carries the code and document 
 collections:
   - name: home_folders
     type: document
-    lookup_fields: [path, parent]
+    lookup_fields: [entry, parent]
   - name: home_files
     type: document
-    lookup_fields: [path, parent, content_hash, state]
+    lookup_fields: [entry, parent, content_hash, state]
   - name: home_choices
     type: document
     lookup_fields: [node]
@@ -167,20 +167,33 @@ named_graphs:
     description: "The home folder, its files, and what was read from them."
 ```
 
-`relation_order` holds the four code relations in the places `codebase.yaml` gives them, then `home_contains_edges` and `home_reading_edges`. The graph loader scans only the relations in that list (`graph/loader.rs:98`), so this is what puts the map in a loaded graph. A map node has no vector and loads with zero features. Each one costs 8 KiB of feature memory in a training load (2,048 floats).
+`relation_order` stays as in `codebase.yaml`. The map edges are not trained. They are edge definitions in the named graph `home_map`, and that is what makes the map a graph. `graph_traverse` and `graph_neighbors` run one function, `db_graph_traverse` (`dispatch.rs:3441`). It walks the named graph a call gives it (`dispatch.rs:3476`) and never reads `relation_order`. The graph loader scans only the relations in that list (`graph/loader.rs:98`), so a training load holds no map node. Whether training learns from the folder tree is the owner's choice (see "Decision for the owner").
 
 Ownership follows the rule in `docs/codebase-graph-ontology.md` section 8. The mapper owns `home_folders`, `home_files` and `home_contains_edges`: the home folder is the truth and each run brings them in step. The user owns `home_choices`: the database is the truth. Ingest owns `home_reading_edges`.
 
-One handler writes a node and its containing edge from the same record, so `parent`, `path` and the edge cannot disagree. It refuses a name that is empty, is `.` or `..`, or holds a slash or a null byte.
+One handler writes a node and its containing edge from the same record, so `parent`, `entry` and the edge cannot disagree. It refuses a name that is empty, is `.` or `..`, or holds a slash or a null byte. A gone row keeps its `parent` and `name` as its last place and holds no `entry`. So its place is free, and a new file or folder of that name is never refused because of it.
+
+**No row holds a full path.** A row holds its folder's key and its own name, the way a directory entry does. The table says who needs a path and how each one gets it.
+
+| Who | How | Cost |
+| --- | --- | --- |
+| The mapper's comparison | It needs none. It matches by folder and name, from the home folder down. | Nothing on the backend. It asks for pages without paths. |
+| A row in a `home_list` page | The backend makes the path as it reads the page. One query walks up the containing edges from each folder that holds a row of the page. | One walk for a page from one folder. A page of 2,000 rows from 2,000 folders, each ten deep, is 20,000 edge steps in one query. |
+| `home_list` by a path | One indexed read on `entry` for each part of the path, from the home folder down. | Ten reads for a path ten deep, whatever the page holds. |
+| `home_list` below a folder | A traversal outward from the folder over `home_contains_edges`. | Each page walks the rows below that folder. The cost follows the size of the subtree. |
+| g10's viewer, to open a file from its key | The same walk up, for one file. | One walk. |
+| `db_figure` and a search hit, for a document read from a mapped file (build step 3) | The document's key is the file's key. The backend makes the path from the map when it needs one. It does not use a path kept on the document row, which says only where the file was when it was read. | One walk for each figure or hit. |
+| The stored copies on the backend (build step 2) | They sit under their home path on disk. | A folder move is one rename of one directory. |
+| g11 and g12 | They read `parent` and `name`. Neither asks for a stored path. | Nothing. |
 
 Two operations carry the map. Both exist only for a client that holds its own database (g7).
 
-- `home_list` pages the stored map, whole or below one folder. It can filter by part of a name, by extension, by state and by a date range. Agent tier, read only.
+- `home_list` pages the stored map, whole or below one folder. It takes a folder by key or by path. Each row comes with its path below the home folder, made when the page is read. It can filter by part of a name, by extension, by state and by a date range. Agent tier, read only.
 - `home_apply` takes a batch of `add`, `move`, `change`, `gone` and `back`. Provisioning tier, own database only.
 
 A map write runs as the person's own ArangoDB account. An agent's entry holds the read tier, so HADES refuses it `home_apply`. The agent account holds read-only rights on the map collections, so ArangoDB refuses the same write (g8). An agent's entry can call `home_list`.
 
-An agent also reads the map with tools it has today: `db_lookup` on `home_files` by `path` or `parent`, `db_get`, and `graph_neighbors` or `graph_traverse` on `home_map`. `db_lookup` returns at most 1,000 rows, so `home_list` is the route for a large folder.
+An agent also reads the map with tools it has today: `db_lookup` on `home_files` by `parent` or `entry`, `db_get`, and `graph_neighbors` or `graph_traverse` on `home_map`. Those return stored rows, and a stored row holds no path. `home_list` is the call that gives a path and takes one. `db_lookup` returns at most 1,000 rows, so `home_list` is also the route for a large folder.
 
 ### 3. One file, one identity
 
@@ -206,13 +219,15 @@ Keys with no path in them also end the overwrite between two trees described und
 
 | Event | The map | The reading |
 | --- | --- | --- |
-| File renamed or moved | Same key. `parent`, `name`, `path` and the edge change. | A document is untouched and nothing is embedded. A code file moved inside its project is read again at its new place, as today, because its imports changed. |
-| Folder renamed or moved | Same key. Paths below it are rewritten. | Untouched, for documents and for a whole project. |
+| File renamed or moved | Same key. `parent`, `name`, `entry` and the edge change. | A document is untouched and nothing is embedded. A code file moved inside its project is read again at its new place, as today, because its imports changed. |
+| Folder renamed or moved | Same key. Its own row and its own edge change. No row below it is written. | Untouched, for documents and for a whole project. |
 | File edited | `size` and `mtime` change. | Kept, stamped with the old hash. The state is `drifted`. The next read replaces it in place. No old version is kept. |
 | File deleted, never read | Node removed. | None. |
 | File deleted, with a reading | Node kept, `present` false, state `gone`. | Kept until the user removes it (section 6). |
 | File copied | A new node. | None. A copy is a new file. |
-| Reset or new machine | The walk is matched to the stored map by path, then by hash. | Reattached. Nothing is embedded for a file whose bytes are the same. |
+| Reset or new machine | The walk is matched to the stored map by place, then by hash. | Reattached. Nothing is embedded for a file whose bytes are the same. |
+
+**The move rule.** A move or a rename writes one row and one edge, whatever is below, so a folder of any size moves in one operation and no size is refused. Every row below keeps its key, and its path follows from its folder the next time it is read, so no row is left with an old place. A run that is cut short leaves whole batches behind it, and the next run reads the stored map and sends the rest.
 
 `codebase drift` reads `ingest_root` as a path (`codebase_ingest.rs:1155`). For rows made through the map that field holds a folder key, so drift does not apply to them. The map does that job.
 
@@ -233,7 +248,7 @@ The daemon gets one new setting, `--mcp-user-files-dir`. Each user with an accou
 - The file appears in the folder only when the whole of it hashes to the named value. The backend then stamps `content_hash` on the node.
 - The operator sets a size limit for one file and for one user's folder. An upload past either is refused by name.
 
-A `move` in `home_apply` renames the stored copy in the same handler. If that fails, the copy is only missing, and the next plan asks for it again.
+A `move` in `home_apply` renames the stored copy in the same handler. For a folder that is one rename of one directory. If that fails, the copy is only missing, and the next plan asks for it again.
 
 The wall between two users' folders is the daemon's check, as the wall between ingest folders is today. One daemon account can read every user's folder. g7 accepted the same limit for passwords (g7 design, approach A).
 
@@ -258,7 +273,7 @@ Only files with a route are uploaded. Inside a `repo` folder, small unrouted fil
 
 - With `dry_run`, it returns the plan and starts nothing: how many files are chosen, how many are current, which need bytes, and the unrouted files by extension.
 - The job reads each chosen, present file that has no reading, or whose stored copy has a different hash from its reading. Documents go through the document pipeline under the file's key. Each code root goes through the code pipeline with its folder key as namespace.
-- It writes the reading edges and the states. For a reading whose file moved and did not change, it refreshes the stored path and nothing else.
+- It writes the reading edges and the states. A file that moved and did not change needs nothing from the job. The place of a mapped file is read from the map, by the file's key, each time `db_figure` or a search hit needs it (section 2). Today `db_figure` opens the path kept on the document row (`dispatch.rs:1905`). Build step 3 changes that for a document read from a mapped file.
 - A partial result names the failed files, as it does today.
 
 The front end's `hades-viewer map ingest` runs the loop: plan, upload what the plan lists, start the job, report status.
@@ -292,6 +307,24 @@ The viewer on the backend host cannot open a user's database (g7 design, section
 - What appeared, changed or went since a date, from `first_seen`, `mtime` and `gone_at`.
 - The choices, and what each one covers.
 
+## Decision for the owner
+
+**The folder tree in graph training.** The map is a graph either way: it can be walked, and a screen can draw it. The question is only whether a trained model also learns from which folder a file sits in. The answer can go from the first option to the second at any time, and it cannot go back once a model is trained on a database.
+
+```decision g13-map-in-training
+question: Should graph training learn from the folder tree?
+options:
+- not-yet: The map can be reached and viewed as a graph, and training ignores it. It can be added at any time.
+- train-on-it: Files in one folder pull together in a trained model. It costs 8 KiB of memory for each mapped folder and file in a training load. It cannot be taken out of a database once a model is trained on it.
+recommend: not-yet
+about: s31
+```
+
+What changes with each answer:
+
+- `not-yet`: the design as written. `home.yaml` lists the two map relations under `relation_order` as two comment lines.
+- `train-on-it`: those two lines lose their comment marks, and nothing else in the file changes. A training load then holds every map node. For the laptop's 41,600 files that is about 325 MiB of feature memory, before its folders are counted. The check that a training load holds no map node turns into its opposite.
+
 ## Decided
 
 The owner picked both on 2026-12-24.
@@ -310,7 +343,7 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 3. **The mapper is a mode of `hades-viewer`,** not its own binary and not part of `hades`.
 4. **The mapper keeps no state on the user's machine.** The database is the truth, so a reset loses nothing. The price is one paged read of the map on each run.
 5. **File and folder keys are random and made by the mapper.** A key made from the first path would name an old path forever.
-6. **`path` is stored on each node as well as on the edges.** Lookup by path and by parent then needs no traversal. The price is a rewrite of paths below a renamed folder.
+6. **No row holds a full path.** A row holds its folder's key and its own name. A move then writes one row, whatever is below it. The price is that a path is made on read, by a walk up the containing edges (section 2).
 7. **A document from the map is keyed by the file's key.** A code file keeps its key shape with a folder key as namespace.
 8. **The code root is the nearest `repo` folder above the file,** and otherwise the chosen folder. It is fixed at the first read.
 9. **A deleted file's reading is kept.** The database is the truth for authored work, and files are sources. Removal is `home_forget`, on request.
@@ -319,7 +352,7 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 12. **`ingest_start` by path is refused for a client with an account.** The scored search runs can map a fixture folder with `hades-viewer map --root <dir>`.
 13. **The home operations exist only for a client with an account.** Its backend folder is named for its database, so the two stay together.
 14. **No interim login for the viewer on the backend host.** It would put a user's secret in a second service for a short time.
-15. **The map relations are in `relation_order`.** The loader scans only that list, so the map loads with the graph and `graph-embed` trains over it. The price is 8 KiB of feature memory for each map node in a training load. The list is append-only once a model is trained (`docs/declarative-schema.md:253`), so this cannot be taken back for a database that has a model.
+15. **The map edges are not trained.** `relation_order` is append-only (`docs/declarative-schema.md:253`), so they can be added later and never removed. The owner's choice `g13-map-in-training` settles it.
 16. **No watcher.** A full walk is fast enough at this size.
 17. **The stored copies are not backed up.** They can be rebuilt from the user's machine. g14 backs up databases.
 18. **Only files with a route are uploaded,** plus small unrouted files inside a `repo` folder. A large file that nothing can read stays on the user's machine.
@@ -330,18 +363,20 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 - **Isolated ArangoDB tests,** each in a database made for the test:
   - `home_apply` with the same batch twice changes nothing the second time.
   - Files named with a space, an `&`, a letter outside ASCII and three dots are all stored, each under its own hex key, with the name whole. So are two names that differ only in a dot and an underscore.
-  - A folder `move` keeps every key below it and rewrites the paths.
-  - A small map written by `home_apply` loads through `graph::load` with its folders, files and containing edges.
+  - A folder is moved with far more rows below it than one transaction holds. The call writes one row and one edge. No row below is written, every key below is kept, and a row below then lists at its new path.
+  - A traversal over the named graph `home_map` returns a small map's folders, files and containing edges. It goes through `db_graph_traverse`, the function behind `graph_traverse`.
+  - `graph::load` on that same database returns the code relations only, with no map node.
   - Two files with the same name in two folders are both stored after a read. This is the overwrite case.
   - A document is moved, mapped and read again. The embedder is called zero times.
   - An edited file shows `drifted`, and `current` after the next read. A deleted file shows `gone` and its reading is still there. `home_forget` removes it.
 - **With logins on,** using g7's test server: user A cannot upload into, ingest from or open a figure from user B's folder. `ingest_start` by path is refused for both.
-- **On the backend host,** with a check user dropped afterwards: a generated tree of 50,000 files is mapped. The run prints its time and bytes. A second run reports no change.
+- **On the backend host,** with a check user dropped afterwards: a generated tree of 50,000 files is mapped. The run prints its time and bytes. A second run reports no change. The tree's top folder is then renamed, and the next run sends one `move`.
 - **On the laptop:**
   - `hades-viewer map` prints the count it walked and the count stored, and they match. It prints bytes of file content sent: zero.
-  - `db_lookup` on `home_files` by a path returns that file.
+  - `home_list` with a file's path returns that file's row.
   - After a choice and a read, `db_query` returns a passage from the chosen folder and `db_figure` opens a figure from a PDF in it.
   - A read file is moved. The next map and read report one move and zero files embedded.
+  - A folder that holds a read PDF is renamed. After the next map, and with no read in between, `db_figure` opens a figure from that PDF.
 - **The owner's check** comes with build step 1. The laptop maps its home. Claude Code then answers what a folder holds, and finds a file by name, type or date, from the map alone.
 
 ## Proposed build steps
@@ -356,7 +391,7 @@ Each step's code builds on s34. Each step's live check waits on s36. Step 1 is t
    Check: with logins on, user A uploads a chosen file and it lands with the right hash. A is refused B's folder for upload, ingest and figures. An upload of a file that is not chosen is refused.
 3. **Read the chosen set under map keys.**
    Touches `crates/hades-core/src/home/`, `crates/hades-cli/src/commands/ingest.rs`, `codebase_ingest.rs`, `ingest_jobs/`, `dispatch.rs`, `mcp_server.rs`, `crates/hades-frontend/src/`, `docs/codebase-graph-ontology.md` section 8, `CHANGELOG.md`.
-   Check: the last three database tests pass. A mixed tree of code and documents is chosen and read, and both halves carry reading edges. This step also builds the match by hash (section 1, rule 3), because no file has a reading before it.
+   Check: the last three database tests pass. A mixed tree of code and documents is chosen and read, and both halves carry reading edges. `db_figure` and a search hit take a mapped file's place from the map, so a renamed folder breaks neither. This step also builds the match by hash (section 1, rule 3), because no file has a reading before it.
 4. **Deploy, and build the laptop's database from the folders the owner chooses.**
    Touches the backend host's daemon settings and `deploy/systemd/README.md`. Scripts and documents only.
    Check: the laptop checks above pass on the real home. The owner chooses his folders, the read ends, and a search from Claude Code returns a passage from them.
@@ -377,7 +412,8 @@ Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 
 | Need | Who asks | Where it lands |
 | --- | --- | --- |
 | A map revision that other code can read | g11 | Step 1 here. It is one number on the root folder's row. |
-| Field names that stay as section 1 gives them: `parent`, `name`, `path`, `state`, `route`, `size`, `closed` | g11, g10, g12 | Step 1 here. A test pins them. |
+| Field names that stay as section 1 gives them: `parent`, `name`, `state`, `route`, `size`, `closed` | g11, g12 | Step 1 here. A test pins them. |
+| A file's path below the home folder, from its key | g10 | Step 1 here builds the function that makes it, and `home_list` gives it on every row. The g10 draft reads `path` as a stored field. It is made on read instead (section 2). |
 | The collection names `home_folders` and `home_files`, as ends of other goals' edges and as group ids | g11, g12 | Step 1 here. |
 | The home folder the mapper walks, known to the viewer process | g10 | Step 1 here. One function in the front end resolves it. |
 | One call in each map handler that marks g11's summary as old | g11 | g11's first step adds it. Step 1 keeps every map write in one function, so the call has one place. |
@@ -396,6 +432,8 @@ Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 
 - The overwrite between two ingest roots is read from `ingest.rs:827`, not reproduced.
 - For build step 1 I read the s34 code on its branch at `5ba05c2` (`service.rs`, `mcp_clients.rs`, `mcp_server.rs`). The per-user folder rule in section 5 is not fitted to it yet.
 - The feature memory of map nodes in a training load is arithmetic from the feature width. No training run over a map was made.
+- The cost of making paths on read, and of a page below a large folder. The numbers in section 2 count steps. No query was timed.
+- That `db_figure` and search can take a mapped file's place from the map (section 7). I read where `db_figure` takes its path today. The change is build step 3's to design.
 - The g10, g11 and g12 designs are drafts and can change. The table of their needs is what they say at the commits named there.
 - The walk and hash rates were measured on the system folder with a warm cache, not on the home folder. I did not walk the home. Its cold-cache walk time, its folder count and its total bytes are unknown. Step 1's check measures them.
 - The wire sizes are arithmetic from one example record. The size of the map inside ArangoDB is not estimated.
