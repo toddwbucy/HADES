@@ -26,7 +26,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   collection can be searched above 100,000 vectors. The index picks the candidates
   and HADES scores them as the scan does. The exact scan stays the fallback, and
   managed databases always use it. During a rebuild a search scans until the new
-  index is ready, and then uses the index also while the old one is still there. The rule and its known gaps are in
+  index is ready, and then uses the index also while the old one is still there. A
+  search whose index list cannot be read scans too (`index_failed`). The rule and its known gaps are in
   `deploy/systemd/README.md`, the choice of path in `docs/bounded-retrieval.md`.
 - `ranking` on `db.query` and MCP `db_query`: `auto` (the default) or `exact`, and
   `hades db query --exact` (s32). The response gains `ranking`, `ranking_reason`

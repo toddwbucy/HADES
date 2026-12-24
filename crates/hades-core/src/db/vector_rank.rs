@@ -197,6 +197,9 @@ pub async fn rank<G: Clone + Send + 'static>(
     request: RankRequest<'_>,
     guard: G,
 ) -> Result<Ranked, RankError> {
+    // Why the index list could not be read. The scan does not need it, so that
+    // alone does not fail a search (s32).
+    let mut unreadable = None;
     let indexes = match request.ranking {
         Ranking::Exact => Vec::new(),
         Ranking::Auto => match index::list_indexes_via(pool.writer(), source.collection).await {
@@ -207,11 +210,25 @@ pub async fn rank<G: Clone + Send + 'static>(
                 error_num: 1203,
                 ..
             }) => Vec::new(),
-            listed => listed?,
+            // The scan takes the same route, so it could not answer either.
+            Err(error @ (ArangoError::Transport(_) | ArangoError::EndpointUnavailable { .. })) => {
+                return Err(error.into());
+            }
+            Err(error) => {
+                unreadable = Some(error.to_string());
+                Vec::new()
+            }
+            Ok(indexes) => indexes,
         },
     };
-    let (reason, detail) = match choose_path(request.ranking, &indexes, request.query.len()) {
-        RankPath::Scan { reason } => (reason, None),
+    let path = match unreadable {
+        Some(_) => RankPath::Scan {
+            reason: "index_failed",
+        },
+        None => choose_path(request.ranking, &indexes, request.query.len()),
+    };
+    let (reason, detail) = match path {
+        RankPath::Scan { reason } => (reason, unreadable),
         RankPath::Index { n_lists, trained } => {
             let wanted = candidates(request.limit);
             let probes = n_probe(n_lists, trained, wanted, cfg.probe_percent);
@@ -1007,16 +1024,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_collection_is_no_index_and_a_failed_list_is_an_error() {
+    async fn a_missing_collection_is_no_index() {
         // The scan then reports the missing collection, as it always has.
         let replies = vec![refused(404, 1203), refused(404, 1203)];
         let (answer, seen) = scripted(replies, Ranking::Auto).await;
         assert!(answer.unwrap_err().is_not_found());
         assert_eq!(requests(&seen), [LIST, CURSOR]);
+    }
 
-        let (answer, seen) = scripted(vec![refused(403, 11)], Ranking::Auto).await;
-        assert!(answer.is_err());
-        assert_eq!(requests(&seen), [LIST]);
+    /// The scan needs no index list, so it answers when the list cannot be
+    /// read (s32).
+    #[tokio::test]
+    async fn an_unreadable_index_list_falls_back_to_one_scan() {
+        let unreadable = [
+            refused(403, 11),
+            refused(500, 4),
+            Reply::page(json!({"error": false})),
+            Reply::page(json!({"indexes": [{"type": "vector"}]})),
+        ];
+        for list in unreadable {
+            let what = list.body.to_string();
+            let replies = vec![list, page(vec![row("b", [1.0, 1.0]), row("a", [1.0, 0.0])])];
+            let (answer, seen) = scripted(replies, Ranking::Auto).await;
+            let answer = answer.unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!((answer.ranking, answer.reason), ("exact", "index_failed"));
+            assert_eq!(keys(&answer), ["a", "b"], "{what}");
+            assert_eq!(requests(&seen), [LIST, CURSOR], "{what}");
+        }
+
+        // The scan would take the same route, so a server that is not there
+        // fails the search at once.
+        let mut mock = Mock::new(Vec::new()).await;
+        let absent = mock._dir.path().join("absent.sock");
+        let gone = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
+        mock.pool = ArangoPool::new(gone.clone(), gone);
+        let (answer, _) = asked(mock, Ranking::Auto).await;
+        let error = answer.unwrap_err();
+        assert!(matches!(error, ArangoError::Transport(_)), "{error:?}");
+    }
+
+    /// `verify` is the one caller that asks for the index by name. A scan in
+    /// its place would prove nothing, so it fails (s32).
+    #[tokio::test]
+    async fn verify_fails_when_the_index_list_cannot_be_read() {
+        let replies = vec![count(2), probe("m", [1.0, 0.0]), refused(403, 11)];
+        let (report, seen) = verified(replies, 1, 1).await;
+        assert!(matches!(report, Err(VerifyError::Db(_))), "{report:?}");
+        assert_eq!(requests(&seen), [COUNT, CURSOR, LIST]);
     }
 
     // `verify` against scripted replies: which rows it probes, what it asks the

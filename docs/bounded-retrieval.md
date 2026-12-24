@@ -20,7 +20,7 @@ The first row that applies decides:
 | No vector index on the field `embedding` | scan | `no_index` |
 | A vector index on that field that HADES did not name, or whose metric is not cosine, whose dimension is not the query's, or whose listing has no list count. One such index is enough, also beside a good one | scan | `index_mismatch` |
 | The server lists a vector index on that field in a state other than `ready`, or refuses the index query with error 1555 (not trained) | scan | `index_not_ready` |
-| The server answers the index query with any other error | scan | `index_failed` |
+| The index list cannot be read, or the server answers the index query with any other error | scan | `index_failed` |
 | The index returns fewer rows than the limit, or than the rows it was trained on when that is less | scan | `index_short` |
 | None of the above | index | `index_ready` |
 
@@ -31,8 +31,9 @@ them separately and reports `figures_ranking` and `figures_ranking_reason`.
 
 A fallback scan starts afresh: nothing the index returned is carried over. A search
 that found a vector index and did not use it is logged at `warn`, unless the request
-asked for `exact`. Only an error answer from the server falls back. A lost connection,
-or a returned row that fails its check, fails the search (for the figures,
+asked for `exact`. An index list that cannot be read is logged the same way. An index
+query falls back only on an error answer from the server. A lost connection, an index
+query that times out, or a returned row that fails its check, fails the search (for the figures,
 `figures_state` is `failed` and the passages stay). When the fallback scan itself fails,
 the error text names why the index was not used, for example
 `; the vector index was not used (index_mismatch)`.
