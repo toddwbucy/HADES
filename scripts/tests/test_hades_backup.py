@@ -2549,7 +2549,7 @@ class RootCommandTest(BackupTest):
         return [(r["method"], r["path"]) for r in self.fx.requests() if r["method"] in self.WRITES]
 
     def loads(self):
-        return [c for c in self.fx.calls() if c["tool"] == "arangorestore"]
+        return [c for c in self.fx.calls() if c["tool"] == "arangorestore" and "--version" not in c["argv"]]
 
     def assert_untouched(self, done, text, command="restore"):
         """Refused, and before any write: no tool ran and the server was not asked to change."""
@@ -2762,9 +2762,22 @@ class RestoreTest(RootCommandTest):
 
     def test_a_missing_tool_is_refused_before_the_copy_is_made(self):
         tool = load_tool()
-        with mock.patch.object(tool.shutil, "which", return_value=None) as which:
-            self.assert_untouched(self.restore(tool=tool), "arangorestore")
-        self.assertEqual(which.call_args.args, ("arangorestore",))
+        # Not by taking the fake away: a real one could then be found on PATH.
+        with mock.patch.object(tool, "run_child", side_effect=FileNotFoundError("a fake fault")) as child:
+            self.assert_untouched(self.restore(tool=tool), "arangorestore cannot be started")
+        self.assertEqual(child.call_args.args[0], ["arangorestore", "--version"])
+
+    def test_a_load_tool_of_another_version_is_refused_before_any_write(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.fx.set_tool_version("arangorestore 3.11.8\n\nboost-version: 1.78.0\n")
+        self.assert_untouched(self.restore(), "arangorestore is version 3.11.8 and the server is version 3.12.14")
+        self.fx.set_tool_version("no number")
+        self.assert_untouched(self.restore(), "arangorestore --version gave no version")
+        self.fx.set_tool_version("3.12.9")
+        self.fx.server_version = "unknown"
+        self.assert_untouched(self.restore(), "ArangoDB gave no version")
+        self.fx.server_version = "3.12.14"
+        self.assertEqual(self.restore().returncode, 0)
 
     def test_the_shared_account_is_never_left_open_as_the_backup_account(self):
         self.assertEqual(self.fx.run("run").returncode, 0)
@@ -2907,6 +2920,8 @@ class RestoreTest(RootCommandTest):
         limits = []
 
         def soon(argv, env, timeout_s, *given):
+            if "--version" in argv:
+                return real(argv, env, timeout_s, *given)
             limits.append(timeout_s)
             return real(argv, env, 1, *given)
 
@@ -2978,7 +2993,9 @@ class RestoreTest(RootCommandTest):
         self.fx.forced[("PUT", "/_api/user/hades/database/copy9")] = (500, {})
         self.restore(as_name="copy9")
         self.fx.forced[("PUT", "/_api/user/hades_backup/database/_system")] = (500, {})
+        self.fx.extras["hades_backup"] = {"made_by": "hades-backup"}
         self.fx.run("init-account", env={"ARANGO_ROOT_PASSWORD": self.fx.root_password})
+        self.assertIn(("PATCH", "/_api/user/hades_backup"), self.writes())
         self.assertEqual(sorted(self.fx.databases()),
                          ["alpha_kb", "beta_kb", "copy0", "copy1", "copy2", "copy3", "copy9"])
         self.assertLessEqual({r["method"] for r in self.fx.requests()}, {"GET", "POST", "PUT", "PATCH"})
@@ -2989,6 +3006,12 @@ class InitAccountTest(RootCommandTest):
     RESET = ("PATCH", "/_api/user/hades_backup")
     SYSTEM = ("PUT", "/_api/user/hades_backup/database/_system")
     ALL = ("PUT", "/_api/user/hades_backup/database/%2A")
+    MARK = {"made_by": "hades-backup"}
+
+    def setUp(self):
+        super().setUp()
+        # The account that is there was made by an earlier init-account.
+        self.fx.extras["hades_backup"] = self.MARK
 
     def init(self, *extra, tool=None):
         args = ["init-account", "--root-password-file", str(self.fx.root_password_file), *extra]
@@ -2996,7 +3019,7 @@ class InitAccountTest(RootCommandTest):
 
     def new_server(self):
         """As before the first init-account: no account and no password file."""
-        del self.fx.users["hades_backup"]
+        del self.fx.users["hades_backup"], self.fx.extras["hades_backup"]
         self.fx.password_file.unlink()
 
     def files(self):
@@ -3009,7 +3032,8 @@ class InitAccountTest(RootCommandTest):
         self.assertEqual(self.writes(), [self.MAKE, self.SYSTEM, self.ALL])
         bodies = [r["body"] for r in self.fx.requests() if r["method"] in self.WRITES]
         password = self.fx.password_file.read_text().strip()
-        self.assertTrue(bodies[0] == {"user": "hades_backup", "passwd": password, "active": True},
+        self.assertTrue(bodies[0] == {"user": "hades_backup", "passwd": password, "active": True,
+                                      "extra": {"made_by": "hades-backup"}},
                         "the account was not made with the password in the file")
         self.assertEqual(bodies[1:], [{"grant": "ro"}, {"grant": "ro"}])
         self.assertEqual(self.fx.grants(), {("hades_backup", "_system"): "ro", ("hades_backup", "*"): "ro"})
@@ -3021,7 +3045,49 @@ class InitAccountTest(RootCommandTest):
                                               "password_file": str(self.fx.password_file)})
         self.assertEqual(self.fx.run("run").returncode, 0)
 
+    def assert_not_reset(self, account, text):
+        """Refused after the 409, which wrote nothing: no reset, no grant, and the old file."""
+        old, users = self.fx.password_file.read_text(), dict(self.fx.users)
+        self.fx.request_log.clear()
+        self.fx.env["HADES_BACKUP_USER"] = account
+        done = self.init()
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        refused = self.fx.data(done)["refused"]
+        self.assertIn(text, refused)
+        self.assertNotIn("new password", refused)
+        self.assertEqual((self.writes(), self.fx.grants()), ([self.MAKE], {}))
+        self.assertTrue(self.fx.users == users, "a password on the server was changed")
+        self.assertTrue(self.fx.password_file.read_text() == old, "the password file was changed")
+        self.assertEqual(self.files(), ["backup-password", "root-password"])
+        return refused
+
+    def test_an_account_that_init_account_did_not_make_is_refused(self):
+        self.fx.users["laptop"] = "fake-laptop-password"
+        text = self.assert_not_reset("laptop", "the account laptop exists and was not made by init-account")
+        self.assertIn("HADES_BACKUP_USER", text)
+        self.assertIn("remove that one by hand", text)
+
+    def test_an_account_with_another_mark_is_refused(self):
+        for extra in ({"made_by": "somebody"}, {"made_by": None}, {"name": "hades-backup"}, "hades-backup",
+                      ["made_by"], [["made_by", "hades-backup"]], None):
+            with self.subTest(extra=extra):
+                self.fx.extras["laptop"] = extra
+                self.assert_not_reset("laptop", "was not made by init-account")
+
+    def test_an_account_that_cannot_be_looked_at_is_refused(self):
+        path = ("GET", "/_api/user/hades_backup")
+        for code in (404, 500):
+            with self.subTest(code=code):
+                self.fx.forced[path] = (code, {"extra": self.MARK})
+                self.assert_not_reset("hades_backup", f"ArangoDB answered {code} to GET /_api/user/hades_backup")
+        self.fx.forced[path] = (200, {})
+        self.assert_not_reset("hades_backup", "was not made by init-account")
+        self.fx.forced.clear()
+        self.fx.unanswered.add(path)
+        self.assert_not_reset("hades_backup", "ArangoDB did not answer")
+
     def test_init_account_resets_an_account_that_exists(self):
+        self.new_server()
         self.assertEqual(self.init().returncode, 0)
         first = self.fx.password_file.read_text()
         self.fx.request_log.clear()
@@ -3032,7 +3098,8 @@ class InitAccountTest(RootCommandTest):
         password = self.fx.password_file.read_text()
         self.assertFalse(password == first, "the password is still the old one")
         [reset] = [r["body"] for r in self.fx.requests() if r["method"] == "PATCH"]
-        self.assertTrue(reset == {"passwd": password.strip()}, "the file does not hold the new password")
+        self.assertTrue(reset == {"passwd": password.strip(), "active": True},
+                        "the account was not reset with the password in the file")
         self.assertEqual(self.fx.grants(), {("hades_backup", "_system"): "ro", ("hades_backup", "*"): "ro"})
         self.assertFalse(self.fx.data(done)["created"])
         self.assertEqual(self.fx.run("run").returncode, 0)

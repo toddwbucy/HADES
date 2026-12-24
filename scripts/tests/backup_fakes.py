@@ -295,10 +295,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 if body["user"] in fx.users:
                     return 409, {"errorMessage": "duplicate user"}
                 fx.users[body["user"]] = body.get("passwd", "")
+                fx.extras[body["user"]] = body.get("extra", {})
                 return 201, {"user": body["user"], "active": True}
         if parts[:2] == ["_api", "user"] and len(parts) >= 3:
             if parts[2] not in fx.users:
                 return 404, {"errorMessage": "user not found"}
+            if len(parts) == 3 and method == "GET":
+                return 200, {"user": parts[2], "active": True, "extra": fx.extras.get(parts[2], {})}
             if len(parts) == 3 and method == "PATCH":
                 if "passwd" in body:
                     fx.users[parts[2]] = body["passwd"]
@@ -353,6 +356,8 @@ class Fixture:
                       "hades": None, "laptop": None}
         self.grant_map: dict[tuple[str, str], str] = {}
         self.request_log: list[dict] = []
+        # The `extra` of an account, for those that have one.
+        self.extras: dict[str, object] = {}
         # What the server says to one method and path in place of its real answer,
         # as (status, body), and the calls it carries out but never answers.
         self.forced: dict[tuple[str, str], tuple[int, dict]] = {}
