@@ -12,9 +12,9 @@
 //! tool contract and nothing about the tools.
 
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +40,11 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(70);
 
 /// Far above any token, and far below what would hurt to read.
 const MAX_TOKEN_BYTES: u64 = 8 * 1024;
+
+/// The file holds one certificate, or two while one is changed, of about 2 KiB
+/// each. This leaves room for many more, and a file that grows without end is
+/// not read into memory.
+const MAX_PINS_BYTES: u64 = 64 * 1024;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -88,25 +93,103 @@ pub struct ClientIdentity {
 /// Read the identity folder `dir`. An error names the file and never what is
 /// in it.
 pub fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
+    let user = effective_user();
+    check_folder(dir, user)?;
     Ok(Identity {
         token: read_token(&dir.join("client.token"))?,
-        endpoint_certs: read_pins(&dir.join("endpoint.crt"))?,
+        endpoint_certs: read_pins(&dir.join("endpoint.crt"), user)?,
         client: client_identity(dir)?,
     })
 }
 
 /// THE SEAM for client certificates (g9 step 1). It opens neither `client.crt`
 /// nor `client.key`, and the client presents no certificate.
+///
+/// Whoever fills it (s43, g9 step 1, its Task 8) reads both files through
+/// [`read_checked`], the key with [`check_private`] as the token is. That is
+/// the coordinator's ruling on the pin file (g13 step 1): a file that decides
+/// who is trusted, or who the client is, is never read by its path alone.
 fn client_identity(_dir: &Path) -> anyhow::Result<Option<ClientIdentity>> {
     Ok(None)
 }
 
-/// The token in `path`.
+fn effective_user() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Refuse an identity folder that another user owns or can write: whoever
+/// writes it can put another `endpoint.crt` there, and so choose the server
+/// that receives the token. The g9 design makes the folder mode 0700 (5.3).
 ///
-/// The path is looked up once. The type, the mode and the content all come from
-/// that one handle, as for the backend's password files (s34): a check on the
-/// path says nothing about the file a later open finds.
-fn read_token(path: &Path) -> anyhow::Result<Token> {
+/// The limit of this check: the folder may be reached through a link, the
+/// folders above it are not looked at, and the files are then opened by path.
+/// A link at the folder's own path, like a rename of the folder, can be changed
+/// only by someone who can write the folder above.
+fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
+    let at = dir.display();
+    let folder = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+    {
+        Ok(folder) => folder,
+        Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!("{at} is missing"),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            anyhow::bail!("{at} is not a folder")
+        }
+        Err(e) => return Err(e).with_context(|| format!("{at} cannot be read")),
+    };
+    let meta = folder
+        .metadata()
+        .with_context(|| format!("{at} cannot be read"))?;
+    check_owner(dir, meta.uid(), user)?;
+    check_not_writable(dir, &meta, 0o700)
+}
+
+/// `owner` is who `path` belongs to, and `user` whom this process runs as.
+fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        owner == user || owner == 0,
+        "{} belongs to another user (uid {owner}), and the owner it needs is uid {user} or root",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Only the owner may write. `needed` is the mode the refusal names.
+fn check_not_writable(path: &Path, meta: &Metadata, needed: u32) -> anyhow::Result<()> {
+    let mode = meta.permissions().mode() & 0o777;
+    anyhow::ensure!(
+        mode & 0o022 == 0,
+        "{} is writable by other users (mode {mode:04o}), and the mode it needs is {needed:04o}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The mode rule for a secret: no permission at all for group or others.
+fn check_private(path: &Path, meta: &Metadata) -> anyhow::Result<()> {
+    let mode = meta.permissions().mode() & 0o777;
+    anyhow::ensure!(
+        mode & 0o077 == 0,
+        "{} is readable by other users (mode {mode:04o}), and the mode it needs is 0600",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The content of an identity file, if it is a regular file that passes `check`
+/// and holds no more than `cap` bytes.
+///
+/// The path is looked up once. The type, the owner, the mode and the content
+/// all come from that one handle, as for the backend's password files (s34): a
+/// check on the path says nothing about the file a later open finds.
+fn read_checked(
+    path: &Path,
+    cap: u64,
+    check: impl FnOnce(&Metadata) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<u8>> {
     let at = path.display();
     let opened = OpenOptions::new()
         .read(true)
@@ -128,20 +211,22 @@ fn read_token(path: &Path) -> anyhow::Result<Token> {
         .metadata()
         .with_context(|| format!("{at} cannot be read"))?;
     anyhow::ensure!(meta.is_file(), "{at} is not a regular file");
-    let mode = meta.permissions().mode() & 0o777;
-    anyhow::ensure!(
-        mode & 0o077 == 0,
-        "{at} is readable by other users (mode {mode:04o}), and the mode it needs is 0600"
-    );
-
+    check(&meta)?;
     let mut bytes = Vec::new();
-    file.take(MAX_TOKEN_BYTES + 1)
+    file.take(cap + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("{at} cannot be read"))?;
     anyhow::ensure!(
-        bytes.len() as u64 <= MAX_TOKEN_BYTES,
-        "{at} is longer than any token ({MAX_TOKEN_BYTES} bytes)"
+        bytes.len() as u64 <= cap,
+        "{at} is longer than {cap} bytes, the most that is read"
     );
+    Ok(bytes)
+}
+
+/// The token in `path`.
+fn read_token(path: &Path) -> anyhow::Result<Token> {
+    let at = path.display();
+    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| check_private(path, meta))?;
     // One line break, the one an editor adds.
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -164,11 +249,20 @@ fn read_token(path: &Path) -> anyhow::Result<Token> {
 
 /// Every certificate in `path`. An old and a new endpoint certificate sit there
 /// together while one is changed.
-fn read_pins(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+///
+/// Anyone may read the file, because a certificate is public. Only its owner
+/// may write it, because it decides which server receives the token.
+fn read_pins(path: &Path, user: u32) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let at = path.display();
-    let pins = CertificateDer::pem_file_iter(path)
-        .with_context(|| format!("{at} cannot be read"))?
+    let bytes = read_checked(path, MAX_PINS_BYTES, |meta| {
+        check_owner(path, meta.uid(), user)?;
+        check_not_writable(path, meta, 0o644)
+    })?;
+    // The PEM reader's own error is left out: it prints the line it refused,
+    // which could be a secret that was put in the wrong file.
+    let pins = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
+        .ok()
         .with_context(|| format!("{at} is not valid PEM"))?;
     anyhow::ensure!(!pins.is_empty(), "{at} holds no certificate");
     Ok(pins)
@@ -579,8 +673,18 @@ mod tests {
         std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
         set_mode(&token, 0o600);
         let pems: String = pins.iter().map(|pin| pin.pem()).collect();
-        std::fs::write(dir.path().join("endpoint.crt"), pems).unwrap();
+        let endpoint = dir.path().join("endpoint.crt");
+        std::fs::write(&endpoint, pems).unwrap();
+        // Set, not left to the umask: the client looks at both.
+        set_mode(&endpoint, 0o644);
+        set_mode(dir.path(), 0o700);
         dir
+    }
+
+    fn make_pipe(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path in the test's own folder.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     }
 
     fn identity(pins: &[&rcgen::Certificate]) -> Identity {
@@ -876,9 +980,7 @@ mod tests {
 
         // A pipe with no writer: the open must not wait for one.
         std::fs::remove_file(&token).unwrap();
-        let name = std::ffi::CString::new(token.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `name` is a NUL-terminated path in this test's own folder.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        make_pipe(&token);
         assert!(load_err(dir.path()).contains("is not a regular file"));
 
         std::fs::remove_file(&token).unwrap();
@@ -936,6 +1038,149 @@ mod tests {
         let file: PathBuf = dir.path().join("endpoint.crt");
         std::fs::remove_file(&file).unwrap();
         assert!(load_err(dir.path()).contains(&file.display().to_string()));
+    }
+
+    #[test]
+    fn an_endpoint_file_that_is_a_link_is_refused() {
+        let dir = identity_dir(&[&made().cert]);
+        let endpoint = dir.path().join("endpoint.crt");
+        // The file behind the link is good, so only the link is wrong.
+        let real = dir.path().join("elsewhere");
+        std::fs::rename(&endpoint, &real).unwrap();
+        symlink(&real, &endpoint).unwrap();
+        let expected = format!("{} is not a regular file", endpoint.display());
+        assert!(load_err(dir.path()).contains(&expected));
+    }
+
+    #[test]
+    fn an_endpoint_file_that_is_a_pipe_is_refused_at_once() {
+        let dir = identity_dir(&[&made().cert]);
+        let endpoint = dir.path().join("endpoint.crt");
+        std::fs::remove_file(&endpoint).unwrap();
+        make_pipe(&endpoint);
+        // On a thread of its own: an open that waits for a writer would hang
+        // the whole test run instead of failing.
+        let (done, result) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(load_identity(&path).err().map(|e| shown(&e)));
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read waits on the pipe")
+            .expect("a pipe must be refused");
+        assert!(error.contains("is not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn an_endpoint_file_others_can_write_is_refused() {
+        let dir = identity_dir(&[&made().cert]);
+        let endpoint = dir.path().join("endpoint.crt");
+        for mode in [0o664, 0o646] {
+            set_mode(&endpoint, mode);
+            let expected = format!(
+                "{} is writable by other users (mode {mode:04o}), and the mode it needs is 0644",
+                endpoint.display()
+            );
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_file_over_the_cap_is_refused() {
+        let dir = identity_dir(&[&made().cert]);
+        let endpoint = dir.path().join("endpoint.crt");
+        // A good certificate, and then line breaks that PEM ignores.
+        let mut content = std::fs::read(&endpoint).unwrap();
+        content.resize(64 * 1024, b'\n');
+        std::fs::write(&endpoint, &content).unwrap();
+        assert_eq!(load_identity(dir.path()).unwrap().endpoint_certs.len(), 1);
+        content.push(b'\n');
+        std::fs::write(&endpoint, &content).unwrap();
+        let error = load_err(dir.path());
+        assert!(error.contains("is longer than 65536 bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_broken_endpoint_file_is_refused_without_its_content() {
+        let dir = identity_dir(&[]);
+        let endpoint = dir.path().join("endpoint.crt");
+        std::fs::write(&endpoint, "-----BEGIN pasted\n").unwrap();
+        let error = load_err(dir.path());
+        assert!(error.contains("is not valid PEM"), "{error}");
+        // The PEM reader's own error prints the line as a list of bytes.
+        assert!(!error.contains("[45, 45"), "{error}");
+    }
+
+    #[test]
+    fn an_identity_folder_others_can_write_is_refused() {
+        let dir = identity_dir(&[&made().cert]);
+        // Neither file can load, so the folder is what is refused first.
+        std::fs::remove_file(dir.path().join("client.token")).unwrap();
+        for mode in [0o770, 0o707] {
+            set_mode(dir.path(), mode);
+            let expected = format!(
+                "{} is writable by other users (mode {mode:04o}), and the mode it needs is 0700",
+                dir.path().display()
+            );
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+        set_mode(dir.path(), 0o700);
+        assert!(load_err(dir.path()).contains("client.token is missing"));
+
+        let file = dir.path().join("endpoint.crt");
+        assert!(load_err(&file).contains("is not a folder"));
+        assert!(load_err(&dir.path().join("absent")).contains("absent is missing"));
+    }
+
+    #[test]
+    fn a_file_or_folder_of_another_user_is_refused() {
+        let at = Path::new("endpoint.crt");
+        check_owner(at, 1000, 1000).unwrap();
+        check_owner(at, 0, 1000).unwrap();
+        for (owner, user) in [(1001, 1000), (1000, 0)] {
+            let error = shown(&check_owner(at, owner, user).unwrap_err());
+            let expected = format!(
+                "endpoint.crt belongs to another user (uid {owner}), \
+                 and the owner it needs is uid {user} or root"
+            );
+            assert!(error.contains(&expected), "{error}");
+        }
+
+        // The file and the folder both pass through that check: they belong to
+        // this test's user, and are read here as if for another one. As root
+        // there is no such pair, because root as owner is accepted.
+        let user = effective_user();
+        if user == 0 {
+            return;
+        }
+        let dir = identity_dir(&[&made().cert]);
+        for refused in [
+            read_pins(&dir.path().join("endpoint.crt"), user + 1).err(),
+            check_folder(dir.path(), user + 1).err(),
+        ] {
+            assert!(shown(&refused.unwrap()).contains("belongs to another user"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_endpoint_file_in_a_private_folder_connects() {
+        let pair = made();
+        let dir = identity_dir(&[&pair.cert]);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join("endpoint.crt")), 0o644);
+        assert_eq!(mode(dir.path()), 0o700);
+        // The folder may be reached through a link.
+        let beside = tempfile::tempdir().unwrap();
+        let link = beside.path().join("identity");
+        symlink(dir.path(), &link).unwrap();
+        for folder in [dir.path(), &link] {
+            let listener = serve(tls13_server(&pair), healthy).await;
+            let identity = load_identity(folder).unwrap();
+            McpClient::connect(&listener.url, identity).await.unwrap();
+        }
     }
 
     // --- which server gets the token: tests ---
