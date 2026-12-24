@@ -32,6 +32,8 @@ OUTCOMES = {
     "ok", "fail", "leak",                       # both tools
     "truncate", "nodata", "hang", "envelope",   # arangodump
     "short", "novector",                        # arangorestore
+    "shortnotes", "extra", "nocollection", "nographs",   # arangorestore: other things a load can get wrong
+    "noindex", "otherfields", "othertype",      # arangorestore: the first persistent index of each collection
 }
 
 ALPHA = {
@@ -189,6 +191,22 @@ def restore():
             }
     if outcome == "short":
         next(c for c in loaded["collections"].values() if c["docs"])["docs"].pop()
+    if outcome == "shortnotes":
+        loaded["collections"]["notes"]["docs"].pop()
+    if outcome == "extra":
+        loaded["collections"]["notes"]["docs"].append({"_key": "stranger"})
+    if outcome == "nocollection":
+        del loaded["collections"]["notes"]
+    if outcome == "nographs":
+        loaded["graphs"] = []
+    for collection in loaded["collections"].values():
+        for index in [i for i in collection["indexes"] if i["type"] == "persistent"][:1]:
+            if outcome == "noindex":
+                collection["indexes"].remove(index)
+            if outcome == "otherfields":
+                index["fields"] = ["another"]
+            if outcome == "othertype":
+                index["type"] = "ttl"
     databases[database] = loaded
     fresh = root / "databases.json.tool"
     fresh.write_text(json.dumps(databases))
@@ -239,9 +257,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             known = fx.users.get(user)
             if scheme != "Basic" or known is None or known != password:
                 return self.answer(401, {"errorMessage": "not authorized to execute this request"})
+            forced = fx.forced.get((self.command, self.path))
+            if forced is not None:
+                return self.answer(*forced)
             url = urlsplit(self.path)
             parts = [unquote(part) for part in url.path.split("/")[1:]]
             code, answer = self.route(fx, user, parts, parse_qs(url.query), body or {})
+            if (self.command, self.path) in fx.unanswered:
+                # The work is done and nobody hears of it.
+                self.close_connection = True
+                return
         self.answer(code, answer)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
@@ -328,6 +353,10 @@ class Fixture:
                       "hades": None, "laptop": None}
         self.grant_map: dict[tuple[str, str], str] = {}
         self.request_log: list[dict] = []
+        # What the server says to one method and path in place of its real answer,
+        # as (status, body), and the calls it carries out but never answers.
+        self.forced: dict[tuple[str, str], tuple[int, dict]] = {}
+        self.unanswered: set[tuple[str, str]] = set()
         self.lock = threading.RLock()
 
         self.bin.mkdir(mode=0o700)

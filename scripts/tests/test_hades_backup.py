@@ -21,7 +21,7 @@ from unittest import mock
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backup_fakes import BETA, Fixture, load_tool  # noqa: E402
+from backup_fakes import ALPHA, BETA, Fixture, load_tool  # noqa: E402
 
 
 class BackupTest(unittest.TestCase):
@@ -1485,11 +1485,17 @@ class TrustTest(BackupTest):
         folder, path = self.opened(self.fx.backup_dir), self.fx.backup_dir / "secret"
         with tool.private_file(folder, "secret", b"one"):
             pass
-        with self.assertRaisesRegex(OSError, "secret is still the old file.*a fake fault"), \
+        with self.assertRaisesRegex(OSError, "secret was not changed.*a fake fault"), \
                 mock.patch.object(tool.os, "replace", side_effect=OSError("a fake fault")), \
                 tool.private_file(folder, "secret", b"two"):
             pass
         self.assertEqual((path.read_bytes(), self.written()), (b"one", ["secret"]))
+        # The first init-account: there is no old file to speak of.
+        with self.assertRaisesRegex(OSError, "first was not changed.*a fake fault"), \
+                mock.patch.object(tool.os, "replace", side_effect=OSError("a fake fault")), \
+                tool.private_file(folder, "first", b"one"):
+            pass
+        self.assertEqual(self.written(), ["secret"])
 
         real = os.fsync
 
@@ -2532,6 +2538,648 @@ class AlertTest(BackupTest):
         for unit in ("hades-backup-alert@x.service", "a\\x2db:c_d", "a" * 256):
             self.alert(unit)
             self.assertIn(f" {unit} failed. ", self.sent.read_text())
+
+
+class RootCommandTest(BackupTest):
+    """What init-account and restore share: a person, and the root password."""
+
+    WRITES = ("POST", "PUT", "PATCH", "DELETE")
+
+    def writes(self):
+        return [(r["method"], r["path"]) for r in self.fx.requests() if r["method"] in self.WRITES]
+
+    def loads(self):
+        return [c for c in self.fx.calls() if c["tool"] == "arangorestore"]
+
+    def assert_untouched(self, done, text, command="restore"):
+        """Refused, and before any write: no tool ran and the server was not asked to change."""
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        envelope = json.loads(done.stdout)
+        self.assertEqual((envelope["success"], envelope["command"]), (False, command))
+        self.assertIn(text, envelope["data"]["refused"])
+        self.assertEqual((self.writes(), self.loads()), ([], []))
+
+    def error(self, done):
+        """The text of a command that began and failed."""
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        envelope = json.loads(done.stdout)
+        self.assertFalse(envelope["success"])
+        self.assertIn(envelope["data"]["error"], done.stderr)
+        return envelope["data"]["error"]
+
+
+class RestoreTest(RootCommandTest):
+    CREATE = ("POST", "/_api/database")
+
+    def restore(self, *extra, as_name="alpha_check", database="alpha_kb", tool=None):
+        """One restore, after one good run. With a tool it runs in this process."""
+        if not (self.fx.backup_dir / "runs").exists():
+            self.assertEqual(self.fx.run("run").returncode, 0)
+        args = ["restore", "--database", database, "--as", as_name,
+                "--root-password-file", str(self.fx.root_password_file), *extra]
+        return self.run_here(tool, *args) if tool else self.fx.run(*args)
+
+    def assert_copy_is_left(self, text, closed=True):
+        """The copy is there, the text names it and says who removes it, and nothing was dropped."""
+        self.assertIn("alpha_check", self.fx.databases())
+        self.assertIn("'alpha_check'", text)
+        self.assertIn("a person removes it by hand", text)
+        self.assertEqual("is closed to every account but root" in text, closed, text)
+        self.assertEqual("was not closed to every account" in text, not closed, text)
+        if closed:
+            for account in ("hades", "laptop"):
+                self.assertEqual(self.fx.grants()[(account, "alpha_check")], "none")
+        self.assertEqual([r for r in self.fx.requests() if r["method"] == "DELETE"], [])
+
+    def test_restore_under_a_new_name_matches_every_count(self):
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        data = self.fx.data(done)
+        self.assertEqual(data["collections"]["notes"], {"expected": 2, "found": 2})
+        self.assertEqual(data["differences"], [])
+        call = [c for c in self.fx.calls() if c["tool"] == "arangorestore"][-1]
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--server.database") + 1], "alpha_check")
+        self.assertEqual(argv[argv.index("--create-database") + 1], "false")
+        self.assertEqual(argv[argv.index("--include-system-collections") + 1], "true")
+        self.assertNotIn(self.fx.root_password, " ".join(argv))
+
+    def test_a_restore_says_what_it_did(self):
+        done = self.restore()
+        data = self.fx.data(done)
+        run = self.status()["run"]
+        self.assertEqual(data, {
+            "database": "alpha_kb", "restored_as": "alpha_check", "run": run,
+            "collections": {"links": {"expected": 1, "found": 1}, "notes": {"expected": 2, "found": 2}},
+            "differences": [], "warnings": [], "closed_to": ["hades", "laptop"]})
+        self.assertEqual(done.stderr.splitlines(), [
+            f"'alpha_kb' from run {run} is restored as 'alpha_check'.",
+            "Only root can open it, and hades_backup can read it.",
+            'Give its owner access by hand, or with "hades user transfer" once that command is '
+            "installed (it arrives with s35)."])
+        self.assertEqual(self.fx.databases()["alpha_check"]["graphs"][0]["_key"], "notes_graph")
+
+    def test_the_load_is_one_call_that_cannot_make_drop_or_overwrite(self):
+        self.restore()
+        [call] = self.loads()
+        self.assertEqual(call["argv"], [
+            "--configuration", "none", "--server.endpoint", f"unix://{self.fx.socket}",
+            "--server.username", "root", "--server.password", "@HADES_BACKUP_TOOL_PASSWORD@",
+            "--server.database", "alpha_check", "--threads", "2",
+            "--create-database", "false", "--include-system-collections", "true",
+            "--input-directory", str(self.fx.latest("alpha_kb") / "dump")])
+        self.assertEqual(call["env"], {"HADES_BACKUP_TOOL_PASSWORD": self.fx.root_password,
+                                       "LANG": "C", "PATH": self.fx.env["PATH"]})
+        self.assertEqual({r["user"] for r in self.fx.requests() if r["method"] in self.WRITES}, {"root"})
+
+    def test_a_restored_database_is_closed_before_any_data_is_loaded(self):
+        done = self.restore()
+        grants = self.fx.grants()
+        self.assertEqual(grants[("hades", "alpha_check")], "none")
+        self.assertEqual(grants[("laptop", "alpha_check")], "none")
+        self.assertNotIn(("root", "alpha_check"), grants)
+        self.assertNotIn(("hades_backup", "alpha_check"), grants)
+        self.assertEqual(sorted(self.fx.data(done)["closed_to"]), ["hades", "laptop"])
+        load = [c for c in self.fx.calls() if c["tool"] == "arangorestore"][-1]["time"]
+        closing = [r["time"] for r in self.fx.requests() if r["method"] == "PUT" and "alpha_check" in r["path"]]
+        self.assertTrue(closing and max(closing) < load)
+
+    def test_an_account_with_an_odd_name_is_closed_out_too(self):
+        self.fx.users["a/b c%"] = None
+        self.assertEqual(self.restore().returncode, 0)
+        self.assertEqual(self.fx.grants()[("a/b c%", "alpha_check")], "none")
+        self.assertIn(("PUT", "/_api/user/a%2Fb%20c%25/database/alpha_check"), self.writes())
+
+    def test_restore_onto_a_name_that_exists_changes_nothing(self):
+        done = self.restore(as_name="beta_kb")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("exists", self.fx.data(done)["refused"])
+        self.assertEqual([c for c in self.fx.calls() if c["tool"] == "arangorestore"], [])
+        self.assertEqual([r for r in self.fx.requests() if r["method"] in ("POST", "PUT")], [])
+
+    def test_a_name_taken_between_the_check_and_the_create_is_refused(self):
+        self.fx.forced[self.CREATE] = (409, {"errorMessage": "duplicate database name"})
+        done = self.restore()
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("'alpha_check' exists", self.fx.data(done)["refused"])
+        self.assertEqual((self.writes(), self.loads()), ([self.CREATE], []))
+
+    def test_only_a_database_this_call_made_is_loaded_into(self):
+        # 200 is no "created" either. And an answer that never came may hide a
+        # database, so the person is told to look.
+        self.fx.forced[self.CREATE] = (400, {"errorMessage": "illegal name"})
+        refused = self.fx.data(self.restore())["refused"]
+        self.assertIn("ArangoDB answered 400 to the creation of 'alpha_check', so nothing was made", refused)
+        for code in (200, 500):
+            self.fx.forced[self.CREATE] = (code, {})
+            with self.subTest(code=code):
+                text = self.error(self.restore())
+                self.assertIn(f"ArangoDB answered {code}", text)
+                self.assertIn("'alpha_check' may be there, empty and closed to nobody", text)
+        self.fx.forced.clear()
+        self.fx.unanswered.add(self.CREATE)
+        text = self.error(self.restore())
+        self.assertIn("'alpha_check' may be there, empty and closed to nobody", text)
+        self.assertIn("a person removes it by hand", text)
+        self.assertEqual((set(self.writes()), self.loads()), ({self.CREATE}, []))
+
+    def test_a_stop_during_the_create_names_the_copy(self):
+        tool = load_tool()
+        real = tool.Arango.request
+
+        def stopped(arango, method, path, body=None):
+            if (method, path) == self.CREATE:
+                real(arango, method, path, body)
+                raise KeyboardInterrupt
+            return real(arango, method, path, body)
+
+        with mock.patch.object(tool.Arango, "request", stopped):
+            text = self.error(self.restore(tool=tool))
+        self.assertIn("'alpha_check' may be there", text)
+        self.assertEqual(self.loads(), [])
+
+    def test_a_changed_backup_file_is_refused_before_any_write(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        path = next(self.fx.latest("alpha_kb").glob("dump/notes_*.data.json.gz"))
+        whole = path.read_bytes()
+        path.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))
+        self.assert_untouched(self.restore(), path.name)
+        path.unlink()
+        self.assert_untouched(self.restore(), path.name)
+        path.write_bytes(whole)
+        extra = path.with_name("extra.structure.json")
+        extra.write_text("{}")
+        self.assert_untouched(self.restore(), extra.name)
+        extra.unlink()
+        self.assertEqual(self.restore().returncode, 0)
+
+    def test_a_manifest_without_its_facts_is_refused_before_any_write(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        path = self.fx.latest("alpha_kb") / "manifest.json"
+        whole = path.read_text()
+        good = {"documents": 1, "indexes": []}
+        for change in ({"files": None}, {"files": {}}, {"files": []},
+                       {"collections": None}, {"collections": {}}, {"collections": ["notes"]},
+                       {"collections": {"notes": None}}, {"collections": {"notes": {"indexes": []}}},
+                       {"collections": {"notes": {**good, "documents": "2"}}},
+                       {"collections": {"notes": {"documents": 1}}},
+                       {"collections": {"notes": {**good, "indexes": [{"type": "persistent"}]}}},
+                       {"graphs": None}, {"graphs": "notes_graph"}, {"graphs": [1]}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**json.loads(whole), **change}))
+                self.assert_untouched(self.restore(), "manifest")
+
+    def test_system_and_bad_names_are_refused(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        for name in ("_system", "bad name", "a" * 65, "", "a/b", "a@b", "name\n", "n\u00e4me"):
+            with self.subTest(name=name):
+                self.assert_untouched(self.restore(as_name=name), "--as")
+        self.assert_untouched(self.restore(database="_system"), "_system is never backed up")
+        self.assertEqual(self.restore(as_name="Az09_-" + "a" * 58).returncode, 0)
+
+    def test_a_backup_that_is_not_there_is_refused(self):
+        self.assert_untouched(self.restore(database="absent_kb"), "no good backup")
+        self.assert_untouched(self.restore("--run", "20200101T000000Z"), "no good backup")
+        self.assert_untouched(self.fx.run(
+            "restore", "--database", "alpha_kb", "--as", "alpha_check",
+            env={"HADES_BACKUP_REQUIRE_MOUNT": "1", "ARANGO_ROOT_PASSWORD": self.fx.root_password}),
+            "is not a mount point")
+
+    def test_a_named_run_is_the_one_restored(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        # A night earlier: of two on one date, pruning keeps the newer.
+        yesterday = datetime.now(timezone.utc) - timedelta(days=1)
+        first = yesterday.strftime("%Y%m%dT%H%M%SZ")
+        self.date(self.fx.latest("alpha_kb"), yesterday)
+        folder = self.fx.backup_dir / "runs" / self.status()["run"]
+        folder.rename(folder.with_name(first))
+        self.fx.add_database("alpha_kb", BETA)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        newest = self.fx.data(self.restore())
+        self.assertEqual((newest["run"], sorted(newest["collections"])), (self.status()["run"], ["pages"]))
+        named = self.fx.data(self.restore("--run", first, as_name="alpha_old"))
+        self.assertEqual((named["run"], sorted(named["collections"])), (first, ["links", "notes"]))
+
+    def test_a_missing_tool_is_refused_before_the_copy_is_made(self):
+        tool = load_tool()
+        with mock.patch.object(tool.shutil, "which", return_value=None) as which:
+            self.assert_untouched(self.restore(tool=tool), "arangorestore")
+        self.assertEqual(which.call_args.args, ("arangorestore",))
+
+    def test_the_shared_account_is_never_left_open_as_the_backup_account(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.fx.env["HADES_BACKUP_USER"] = "hades"
+        self.assert_untouched(self.restore(), "HADES_BACKUP_USER")
+
+    def test_a_failed_grant_stops_the_restore_before_any_data(self):
+        self.fx.forced[("PUT", "/_api/user/hades/database/alpha_check")] = (500, {})
+        text = self.error(self.restore())
+        self.assertIn("could not be closed to 'hades'", text)
+        self.assertNotIn("'laptop'", text)
+        self.assertEqual(self.fx.grants(), {("laptop", "alpha_check"): "none"})     # the rest was tried
+        self.assert_copy_is_left(text, closed=False)
+        self.assertEqual(self.loads(), [])
+
+    def test_a_grant_without_an_answer_stops_the_restore(self):
+        self.fx.unanswered.add(("PUT", "/_api/user/laptop/database/alpha_check"))
+        text = self.error(self.restore())
+        self.assertIn("could not be closed to 'laptop'", text)
+        self.assert_copy_is_left(text, closed=False)
+        self.assertEqual(self.loads(), [])
+
+    def test_a_list_of_accounts_that_cannot_be_used_stops_the_restore(self):
+        for number, answer in enumerate(((500, {}), (200, {}), (200, {"result": []}),
+                                         (200, {"result": [{"user": "root"}, {"name": "laptop"}]}),
+                                         (200, {"result": [{"user": "hades"}, {"user": "laptop"}]}))):
+            with self.subTest(answer=answer):
+                self.fx.forced[("GET", "/_api/user")] = answer
+                text = self.error(self.restore(as_name=f"alpha_check{number}"))
+                self.assertIn(f"'alpha_check{number}'", text)
+                self.assertIn("was not closed to every account", text)
+                self.assertEqual(self.loads(), [])
+
+    def test_a_count_that_differs_fails_and_leaves_the_copy_closed(self):
+        self.fx.plan("alpha_check", "shortnotes")
+        done = self.restore()
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.fx.data(done)["differences"],
+                         [{"collection": "notes", "expected": 2, "found": 1}])
+        self.assertEqual(self.fx.grants()[("hades", "alpha_check")], "none")
+
+    def differences(self, outcome, warnings=()):
+        self.fx.plan("alpha_check", outcome)
+        done = self.restore()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertFalse(json.loads(done.stdout)["success"])
+        self.assertEqual(self.fx.data(done)["warnings"], list(warnings))
+        self.assertIn("differs from the backup", done.stderr)
+        self.assertNotIn("Give its owner access", done.stderr)
+        self.assert_copy_is_left(done.stderr)
+        return self.fx.data(done)["differences"]
+
+    def test_more_documents_than_the_backup_holds_is_a_difference(self):
+        self.assertEqual(self.differences("extra"), [{"collection": "notes", "expected": 2, "found": 3}])
+
+    def test_a_missing_collection_fails(self):
+        self.assertEqual(self.differences("nocollection"),
+                         [{"collection": "notes", "expected": 2, "found": None}])
+
+    def test_a_missing_persistent_index_fails(self):
+        self.assertEqual(self.differences("noindex"), [
+            {"collection": "notes", "missing_index": {"name": "by_text", "type": "persistent", "fields": ["text"]}}])
+
+    def test_an_index_of_another_kind_or_field_is_not_the_same(self):
+        for outcome in ("otherfields", "othertype"):
+            with self.subTest(outcome=outcome):
+                self.fx = self.fixture()
+                self.assertEqual([d["missing_index"]["name"] for d in self.differences(outcome)], ["by_text"])
+
+    def test_one_of_two_indexes_on_the_same_field_is_missed(self):
+        index = ALPHA["collections"]["notes"]["indexes"][0]
+        self.fx = self.fixture({"alpha_kb": self.with_index({**index, "id": "102", "name": "unique_text",
+                                                             "unique": True})})
+        self.assertEqual(len(self.differences("noindex")), 1)
+
+    def with_index(self, index):
+        """ALPHA with one more index on its notes."""
+        notes = ALPHA["collections"]["notes"]
+        return {**ALPHA, "collections": {**ALPHA["collections"],
+                                         "notes": {**notes, "indexes": [*notes["indexes"], index]}}}
+
+    def test_a_missing_named_graph_fails(self):
+        self.assertEqual(self.differences("nographs"), [{"missing_graph": "notes_graph"}])
+
+    def test_a_missing_vector_index_is_a_warning(self):
+        vector = {"id": "103", "type": "vector", "name": "by_embedding", "fields": ["embedding"],
+                  "params": {"dimension": 64, "metric": "cosine", "nLists": 1}}
+        self.fx = self.fixture({"alpha_kb": self.with_index(vector)})
+        self.fx.plan("alpha_check", "novector")
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        data = self.fx.data(done)
+        self.assertEqual(data["differences"], [])
+        self.assertEqual(data["warnings"], [
+            {"collection": "notes",
+             "missing_index": {"name": "by_embedding", "type": "vector", "fields": ["embedding"]}}])
+        self.assertEqual(self.fx.data(self.restore(as_name="alpha_full"))["warnings"], [])
+
+    def test_an_odd_collection_name_is_compared(self):
+        odd = "a b&c#d%\u00e4"
+        self.fx = self.fixture({"alpha_kb": {"collections": {odd: ALPHA["collections"]["notes"]}, "graphs": []}})
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.fx.data(done)["collections"], {odd: {"expected": 2, "found": 2}})
+
+    def test_a_comparison_that_cannot_be_made_is_a_failure(self):
+        for number, path in enumerate(("_api/collection/notes/count", "_api/index?collection=notes",
+                                       "_api/gharial")):
+            name = f"alpha_check{number}"
+            self.fx.forced[("GET", f"/_db/{name}/{path}")] = (500, {})
+            with self.subTest(path=path):
+                text = self.error(self.restore(as_name=name))
+                self.assertIn(f"ArangoDB answered 500 to GET /_db/{name}/{path}", text)
+                self.assertIn(f"The copy '{name}' is left", text)
+                self.assertIn("is closed to every account but root", text)
+
+    def test_a_failed_load_leaves_the_copy_and_says_so(self):
+        self.fx.plan("alpha_check", "fail")
+        text = self.error(self.restore())
+        self.assertIn("arangorestore exited 1: ERROR the restore was cut short", text)
+        self.assert_copy_is_left(text)
+
+    def test_a_load_that_takes_too_long_is_stopped_and_says_so(self):
+        tool = load_tool()
+        real = tool.run_child
+        self.fx.plan("alpha_check", "hang")
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        limits = []
+
+        def soon(argv, env, timeout_s, *given):
+            limits.append(timeout_s)
+            return real(argv, env, 1, *given)
+
+        with mock.patch.object(tool, "run_child", soon):
+            text = self.error(self.restore(tool=tool))
+        self.assertEqual(limits, [120 * 60])
+        self.assertIn("arangorestore timed out", text)
+        self.assert_copy_is_left(text)
+        self.assertEqual(self.fx.running(), [])
+
+    def test_a_stopped_restore_names_the_copy(self):
+        self.fx.plan("alpha_check", "hang")
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        process = self.fx.start("restore", "--database", "alpha_kb", "--as", "alpha_check",
+                                "--root-password-file", str(self.fx.root_password_file))
+        with process:
+            deadline = time.monotonic() + 30
+            while len(self.fx.running()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=30)
+        text = self.error(subprocess.CompletedProcess([], process.returncode, stdout, stderr))
+        self.assertIn("stopped before it finished", text)
+        self.assert_copy_is_left(text)
+        self.assertEqual(self.fx.running(), [])
+
+    def test_restore_needs_the_root_password(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        args = ("restore", "--database", "alpha_kb", "--as", "alpha_check")
+        text = "no root password: set ARANGO_ROOT_PASSWORD or name --root-password-file"
+        self.assert_untouched(self.fx.run(*args), text)
+        self.assert_untouched(self.fx.run(*args, env={"ARANGO_ROOT_PASSWORD": ""}), text)
+        self.assert_untouched(self.fx.run(*args, env={"ARANGO_ROOT_PASSWORD": "fake-wrong-password"}),
+                              "refused the login for root")
+        # The variable comes before the file.
+        self.fx.root_password_file.write_text("fake-wrong-password\n")
+        done = self.fx.run(*args, "--root-password-file", str(self.fx.root_password_file),
+                           env={"ARANGO_ROOT_PASSWORD": self.fx.root_password})
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_a_root_password_the_tools_would_misread_is_refused(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        args = ("restore", "--database", "alpha_kb", "--as", "alpha_check")
+        for bad in ("fake@root", "fake root", "fake\troot", "fake\udcffroot"):
+            with self.subTest(bad=bad):
+                done = self.fx.run(*args, env={"ARANGO_ROOT_PASSWORD": bad})
+                self.assert_untouched(done, "ARANGO_ROOT_PASSWORD")
+                self.assertFalse(bad in done.stdout + done.stderr or "udcff" in done.stdout + done.stderr,
+                                 "a root password was printed")
+        self.fx.root_password_file.write_text("fake@root\n")
+        self.assert_untouched(self.restore(), "placeholder")
+        self.fx.root_password_file.write_text(self.fx.root_password)
+        self.fx.root_password_file.chmod(0o644)
+        self.assert_untouched(self.restore(), "0600")
+
+    def test_no_flag_takes_the_password_itself(self):
+        # argparse would read this as short for --root-password-file, take the
+        # password for a file name and print it in the refusal.
+        for args in (["init-account"], ["restore", "--database", "alpha_kb", "--as", "alpha_check"]):
+            done = self.fx.run(*args, "--root-password", "x")
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
+            self.assertIn("unrecognized arguments", done.stderr)
+        self.assertEqual(self.fx.requests(), [])
+
+    def test_no_root_command_drops_anything(self):
+        for number, outcome in enumerate(("ok", "fail", "short", "nographs")):
+            self.fx.plan(f"copy{number}", outcome)
+            self.restore(as_name=f"copy{number}")
+        self.fx.forced[("PUT", "/_api/user/hades/database/copy9")] = (500, {})
+        self.restore(as_name="copy9")
+        self.fx.forced[("PUT", "/_api/user/hades_backup/database/_system")] = (500, {})
+        self.fx.run("init-account", env={"ARANGO_ROOT_PASSWORD": self.fx.root_password})
+        self.assertEqual(sorted(self.fx.databases()),
+                         ["alpha_kb", "beta_kb", "copy0", "copy1", "copy2", "copy3", "copy9"])
+        self.assertLessEqual({r["method"] for r in self.fx.requests()}, {"GET", "POST", "PUT", "PATCH"})
+
+
+class InitAccountTest(RootCommandTest):
+    MAKE = ("POST", "/_api/user")
+    RESET = ("PATCH", "/_api/user/hades_backup")
+    SYSTEM = ("PUT", "/_api/user/hades_backup/database/_system")
+    ALL = ("PUT", "/_api/user/hades_backup/database/%2A")
+
+    def init(self, *extra, tool=None):
+        args = ["init-account", "--root-password-file", str(self.fx.root_password_file), *extra]
+        return self.run_here(tool, *args) if tool else self.fx.run(*args)
+
+    def new_server(self):
+        """As before the first init-account: no account and no password file."""
+        del self.fx.users["hades_backup"]
+        self.fx.password_file.unlink()
+
+    def files(self):
+        return sorted(p.name for p in self.fx.root.iterdir() if "password" in p.name)
+
+    def test_init_account_makes_a_read_only_account_and_a_private_file(self):
+        self.new_server()
+        done = self.init()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.writes(), [self.MAKE, self.SYSTEM, self.ALL])
+        bodies = [r["body"] for r in self.fx.requests() if r["method"] in self.WRITES]
+        password = self.fx.password_file.read_text().strip()
+        self.assertTrue(bodies[0] == {"user": "hades_backup", "passwd": password, "active": True},
+                        "the account was not made with the password in the file")
+        self.assertEqual(bodies[1:], [{"grant": "ro"}, {"grant": "ro"}])
+        self.assertEqual(self.fx.grants(), {("hades_backup", "_system"): "ro", ("hades_backup", "*"): "ro"})
+        self.assertGreaterEqual(len(password), 43)
+        self.assertEqual(stat.S_IMODE(self.fx.password_file.lstat().st_mode), 0o600)
+        self.assertEqual(self.files(), ["backup-password", "root-password"])
+        self.assertEqual(self.fx.data(done), {"user": "hades_backup", "created": True,
+                                              "grants": {"_system": "ro", "*": "ro"},
+                                              "password_file": str(self.fx.password_file)})
+        self.assertEqual(self.fx.run("run").returncode, 0)
+
+    def test_init_account_resets_an_account_that_exists(self):
+        self.assertEqual(self.init().returncode, 0)
+        first = self.fx.password_file.read_text()
+        self.fx.request_log.clear()
+        self.fx.grant_map.clear()
+        done = self.init()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.writes(), [self.MAKE, self.RESET, self.SYSTEM, self.ALL])
+        password = self.fx.password_file.read_text()
+        self.assertFalse(password == first, "the password is still the old one")
+        [reset] = [r["body"] for r in self.fx.requests() if r["method"] == "PATCH"]
+        self.assertTrue(reset == {"passwd": password.strip()}, "the file does not hold the new password")
+        self.assertEqual(self.fx.grants(), {("hades_backup", "_system"): "ro", ("hades_backup", "*"): "ro"})
+        self.assertFalse(self.fx.data(done)["created"])
+        self.assertEqual(self.fx.run("run").returncode, 0)
+
+    def test_init_account_refuses_root_and_hades(self):
+        for user in ("root", "hades"):
+            with self.subTest(user=user):
+                self.fx.env["HADES_BACKUP_USER"] = user
+                self.assert_untouched(self.init(), user, "init-account")
+        self.assertEqual(self.fx.requests(), [])
+
+    def test_init_account_refuses_before_any_write(self):
+        old = self.fx.password_file.read_text()
+        text = "no root password: set ARANGO_ROOT_PASSWORD or name --root-password-file"
+        self.assert_untouched(self.fx.run("init-account"), text, "init-account")
+        self.assert_untouched(self.fx.run("init-account", env={"ARANGO_ROOT_PASSWORD": "fake-wrong-password"}),
+                              "refused the login for root", "init-account")
+        self.assertEqual(self.fx.password_file.read_text(), old)
+        for place, text in (("absent/password", "absent"), ("bin", "bin is not a file")):
+            self.fx.env["HADES_BACKUP_PASSWORD_FILE"] = str(self.fx.root / place)
+            with self.subTest(place=place):
+                self.assert_untouched(self.init(), text, "init-account")
+        (self.fx.root / "open").mkdir()
+        (self.fx.root / "open").chmod(0o777)
+        self.fx.env["HADES_BACKUP_PASSWORD_FILE"] = str(self.fx.root / "open" / "password")
+        self.assert_untouched(self.init(), "can be written by others", "init-account")
+        self.assertEqual(self.files(), ["backup-password", "root-password"])
+
+    def test_init_account_does_not_replace_the_root_password_file(self):
+        for place in (self.fx.root_password_file, self.fx.root / "linked"):
+            self.fx.env["HADES_BACKUP_PASSWORD_FILE"] = str(place)
+            with self.subTest(place=place.name):
+                self.assert_untouched(self.init(), "holds the root password", "init-account")
+            (self.fx.root / "linked").unlink(missing_ok=True)
+            (self.fx.root / "linked").symlink_to(self.fx.root_password_file)
+        self.assertEqual(self.fx.root_password_file.read_text().strip(), self.fx.root_password)
+
+    def test_a_full_disk_leaves_the_account_alone(self):
+        tool = load_tool()
+        old = self.fx.password_file.read_text()
+        with mock.patch.object(tool.os, "fsync", side_effect=OSError(errno.ENOSPC, "a fake full disk")):
+            text = self.error(self.init(tool=tool))
+        self.assertIn("a fake full disk", text)
+        self.assertNotIn("init-account again", text)
+        self.assertNotIn("new password", text)
+        self.assertEqual((self.writes(), self.fx.password_file.read_text()), ([], old))
+
+    def assert_told_to_run_again(self, done):
+        """The server has, or may have, a password that is in no file."""
+        text = self.error(done)
+        self.assertIn("not in the password file", text)
+        self.assertIn("Run init-account again", text)
+        self.assertEqual(self.files(), ["backup-password", "root-password"])
+        for secret in (self.fx.root_password, self.fx.password, self.fx.users["hades_backup"]):
+            self.assertFalse(secret in done.stdout + done.stderr, "a password was printed")
+        return text
+
+    def test_a_failure_after_the_password_was_set_says_run_it_again(self):
+        old = self.fx.password_file.read_text()
+        for call in (self.SYSTEM, self.ALL):
+            for forced in (True, False):
+                with self.subTest(call=call, forced=forced):
+                    self.fx.forced = {call: (500, {})} if forced else {}
+                    self.fx.unanswered = set() if forced else {call}
+                    text = self.assert_told_to_run_again(self.init())
+                    self.assertIn("the account hades_backup has a new password", text)
+                    self.assertEqual(self.fx.password_file.read_text(), old)
+        self.fx.forced, self.fx.unanswered = {}, set()
+        self.assertEqual(self.init().returncode, 0)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+
+    def test_a_password_that_may_have_been_set_says_run_it_again(self):
+        self.fx.unanswered.add(self.RESET)
+        self.assertIn("may have a new password", self.assert_told_to_run_again(self.init()))
+        self.fx.unanswered.clear()
+        self.fx.forced[self.RESET] = (500, {})
+        self.assertIn("may have a new password", self.assert_told_to_run_again(self.init()))
+        self.fx.forced = {self.MAKE: (500, {})}
+        text = self.assert_told_to_run_again(self.init())
+        self.assertIn("may have a new password", text)
+        self.assertIn("ArangoDB answered 500 to POST /_api/user", text)
+
+    def test_a_file_that_cannot_be_moved_in_says_run_it_again(self):
+        tool = load_tool()
+        with mock.patch.object(tool.os, "replace", side_effect=OSError("a fake fault")):
+            text = self.assert_told_to_run_again(self.init(tool=tool))
+        self.assertIn("backup-password was not changed", text)
+        self.assertIn("a fake fault", text)
+
+    def test_a_file_that_is_in_place_but_not_synced_is_not_called_lost(self):
+        tool = load_tool()
+        real = os.fsync
+
+        def no_folder(handle):
+            if stat.S_ISDIR(os.fstat(handle).st_mode):
+                raise OSError("a fake fault")
+            real(handle)
+
+        with mock.patch.object(tool.os, "fsync", no_folder):
+            text = self.error(self.init(tool=tool))
+        self.assertIn("backup-password is the new file", text)
+        self.assertNotIn("not in the password file", text)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+
+    def test_a_stop_after_the_password_was_set_says_run_it_again(self):
+        tool = load_tool()
+        real = tool.Arango.request
+
+        def stopped(arango, method, path, body=None):
+            if (method, path) == self.SYSTEM:
+                raise KeyboardInterrupt
+            return real(arango, method, path, body)
+
+        with mock.patch.object(tool.Arango, "request", stopped):
+            text = self.assert_told_to_run_again(self.init(tool=tool))
+        self.assertIn("stopped before it finished", text)
+
+    def test_a_link_in_the_place_of_the_password_file_is_replaced(self):
+        victim = self.fx.root / "victim"
+        victim.write_text("keep me")
+        self.fx.password_file.unlink()
+        self.fx.password_file.symlink_to(victim)
+        self.assertEqual(self.init().returncode, 0)
+        self.assertFalse(self.fx.password_file.is_symlink())
+        self.assertEqual(victim.read_text(), "keep me")
+
+    def test_an_error_that_quotes_a_password_is_masked(self):
+        # Neither password has been near a tool here, so run_tool() has not named it.
+        tool = load_tool()
+
+        def quoting(arango, method, path, body=None):
+            if method == "POST":
+                raise OSError(f"a fake fault: {self.fx.root_password} {body['passwd']}")
+            return 200, {"result": [{"user": "root"}]}
+
+        self.fx.env["ARANGO_ROOT_PASSWORD"] = self.fx.root_password
+        out, err = io.StringIO(), io.StringIO()
+        with self.fx.in_process(), mock.patch.object(tool.Arango, "request", quoting), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(tool.main(["init-account"]), 1)
+        for text in (out.getvalue(), err.getvalue()):
+            self.assertTrue("a fake fault: *** ***." in text, "a password was printed")
+
+    def test_no_root_command_prints_a_password(self):
+        seen = [self.init()]
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        seen.append(self.init())
+        new = self.fx.password_file.read_text().strip()
+        for name, outcome in (("copy_ok", "ok"), ("copy_leak", "leak"), ("copy_short", "short")):
+            self.fx.plan(name, outcome)
+            seen.append(self.fx.run("restore", "--database", "alpha_kb", "--as", name,
+                                    env={"ARANGO_ROOT_PASSWORD": self.fx.root_password}))
+        self.assertEqual([done.returncode for done in seen], [0, 0, 0, 1, 1])
+        self.assertIn("could not log in with password ***", self.fx.data(seen[3])["error"])
+        text = "".join(done.stdout + done.stderr for done in seen)
+        lines = json.dumps([call["argv"] for call in self.fx.calls()])
+        for secret in (self.fx.root_password, self.fx.password, new):
+            self.assertFalse(secret in text, "a password was printed")
+            self.assertFalse(secret in lines, "a password was on a command line")
 
 
 class FakesTest(BackupTest):

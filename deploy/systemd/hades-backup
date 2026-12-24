@@ -3,7 +3,9 @@
 JSON Lines export from each backup, delete old backups, and tell when one is
 missing (s33).
 
-A systemd timer runs this as root, so these rules hold everywhere below:
+A systemd timer runs `run`, `check` and `alert`. A person runs the rest, and two
+of them, `init-account` and `restore`, with the password of ArangoDB's root user.
+All of it runs as root, so these rules hold everywhere below:
 
 - The password lives in memory and in the environment of the one tool that needs
   it. It is never an argument, and redact() stands in front of every value that
@@ -15,7 +17,10 @@ A systemd timer runs this as root, so these rules hold everywhere below:
 - The folder that was checked is the folder that is changed. open_checked()
   looks at every folder from / down, and each create, rename and removal then
   goes through the open descriptor, never by a path and never through a link.
-- Nothing here writes to a database, and nothing sends an HTTP DELETE (#118).
+- Only init-account and restore change anything on the server. init-account sets
+  one account's password and grants. restore writes into a database that it made
+  in the same call, and into no other.
+- Nothing here drops a database, and nothing sends an HTTP DELETE (#118).
 
 stdout carries one JSON envelope, stderr the log.
 Exit codes: 0 done, 1 the work failed, 2 refused to start.
@@ -35,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -96,6 +102,10 @@ class ExportError(Exception):
     """One database's plain export failed. Its backup still stands."""
 
 
+class ChangeError(Exception):
+    """A change on the server failed. The text says what is left there (s33)."""
+
+
 class FolderError(Exception):
     """A folder is not one to work in. The text starts with its bare name."""
 
@@ -131,7 +141,7 @@ def log(text: str) -> None:
 
 def describe(error: BaseException) -> str:
     """An error as one safe line. Never a traceback: it could show a value."""
-    if isinstance(error, (Refused, DumpError, ExportError, FolderError)):
+    if isinstance(error, (Refused, DumpError, ExportError, ChangeError, FolderError)):
         return redact(str(error))
     if isinstance(error, KeyboardInterrupt):
         return "stopped before it finished"
@@ -339,6 +349,28 @@ def read_password(path: Path, shortest: int = 0) -> str:
     return password
 
 
+def root_password(args: argparse.Namespace, environ: Mapping[str, str]) -> str:
+    """ArangoDB's root password, from the environment or else from a private file.
+
+    There is no flag for the password itself: every user of the host can read a
+    command line (s33). It has no length rule, because it is not ours to make.
+    """
+    name = "ARANGO_ROOT_PASSWORD"
+    password = environ.get(name)
+    if not password:
+        if args.root_password_file is None:
+            raise Refused(f"no root password: set {name} or name --root-password-file")
+        return read_password(Path(args.root_password_file))
+    check_password(password, name)
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        # As in read_password(): the error's own message quotes a part of it.
+        raise Refused(f"the password in {name} is not UTF-8 text") from None
+    _passwords.add(password)
+    return password
+
+
 # --- ArangoDB ---------------------------------------------------------------
 
 class _UnixConnection(http.client.HTTPConnection):
@@ -396,6 +428,34 @@ def list_databases(arango: Arango) -> list[str]:
     return sorted(name for name in names if name != "_system")
 
 
+def list_accounts(root: Arango) -> list[str]:
+    """Every account on the server. Only the root user may ask."""
+    found = ask(root, "/_api/user").get("result")
+    try:
+        names = [entry["user"] for entry in found]
+    except (TypeError, KeyError):
+        names = []
+    # The one that asks is always there. A list without it is no list, and a
+    # restore would take an empty one for "closed to everybody" (s33).
+    if root.user not in names:
+        raise Refused("ArangoDB sent no list of accounts")
+    return sorted(names)
+
+
+def change(root: Arango, method: str, path: str, body: dict, expected: tuple[int, ...]) -> int:
+    """One write on the server. Any status that is not expected is a ChangeError."""
+    status, _ = root.request(method, path, body)
+    if status not in expected:
+        raise ChangeError(f"ArangoDB answered {status} to {method} {path}")
+    return status
+
+
+def set_grant(root: Arango, account: str, database: str, grant: str) -> None:
+    """`database` may be *, the wildcard. In the path it has to be %2A."""
+    change(root, "PUT", f"/_api/user/{quote(account, safe='')}/database/{quote(database, safe='')}",
+           {"grant": grant}, (200,))
+
+
 # --- tools ------------------------------------------------------------------
 
 def run_child(argv: list[str], env: dict[str, str], timeout_s: int,
@@ -439,6 +499,17 @@ def run_tool(tool: str, args: list[str], cfg: Config, user: str, password: str, 
             "--server.database", database,
             "--threads", "2", *args]
     return run_child(argv, {**tool_env(), PASSWORD_VARIABLE: password}, timeout_s)
+
+
+def run_to_end(tool: str, args: list[str], cfg: Config, user: str, password: str, database: str) -> None:
+    """run_tool() for a dump or a load: a DumpError unless the tool ends well and in time."""
+    try:
+        done = run_tool(tool, args, cfg, user, password, database, timeout_s=cfg.dump_timeout_min * 60)
+    except subprocess.TimeoutExpired as error:
+        raise DumpError(f"{tool} timed out after {error.timeout:g} seconds") from None
+    if done.returncode != 0:
+        said = " ".join((done.stderr.strip() or done.stdout.strip()).split())[-500:]
+        raise DumpError(f"{tool} exited {done.returncode}: {said}")
 
 
 def find_version(text: str) -> str | None:
@@ -648,13 +719,15 @@ def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
     never followed. What a failure leaves:
 
     - Before or in the body: NAME as it was, and no .tmp.
-    - After the body, in the move: the same, and the OSError says that NAME is
-      still the old file.
+    - After the body, in the move: the same, and the OSError says that NAME was
+      not changed.
     - After the move, when the folder is synced: NAME is the new file, and the
       OSError says so. Only a power loss could still bring the old one back.
 
     A stop (KeyboardInterrupt) that lands in the move does not undo the body's
-    work: NAME becomes the new file, and then the stop goes on.
+    work: NAME becomes the new file, and then the stop goes on. One that lands
+    between the body and the move does: NAME is as it was, and .NAME.tmp may stay
+    until the next call clears it. A caller that must know has to look at NAME.
     """
     temp = f".{one_name(name)}.tmp"
     try:
@@ -677,7 +750,7 @@ def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
     except OSError as error:
         with contextlib.suppress(OSError):
             os.unlink(temp, dir_fd=folder)
-        raise OSError(f"{name} is still the old file, the new one could not be moved in: {error}") from None
+        raise OSError(f"{name} was not changed, the new file could not be moved in: {error}") from None
     try:
         os.fsync(folder)
     except OSError as error:
@@ -1383,16 +1456,9 @@ def make_run_folder(cfg: Config) -> tuple[Path, datetime]:
 
 
 def dump_database(cfg: Config, password: str, database: str, folder: Path) -> None:
-    limit = cfg.dump_timeout_min * 60
     args = ["--include-system-collections", "true", "--compress-output", "true",
             "--output-directory", str(folder / "dump")]
-    try:
-        done = run_tool("arangodump", args, cfg, cfg.user, password, database, timeout_s=limit)
-    except subprocess.TimeoutExpired as error:
-        raise DumpError(f"arangodump timed out after {error.timeout:g} seconds") from None
-    if done.returncode != 0:
-        said = " ".join((done.stderr.strip() or done.stdout.strip()).split())[-500:]
-        raise DumpError(f"arangodump exited {done.returncode}: {said}")
+    run_to_end("arangodump", args, cfg, cfg.user, password, database)
 
 
 def describe_dump(folder: Path) -> dict:
@@ -1627,6 +1693,260 @@ def command_check(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
                 "last_run_ok": (last is not None and last.get("ok") is True) if runs else None, "max_age_hours": hours}
 
 
+# --- init-account -----------------------------------------------------------
+
+def check_password_place(cfg: Config, args: argparse.Namespace) -> None:
+    """Refuse what would stop the new password file, before the account is touched."""
+    path = cfg.password_file
+    try:
+        if args.root_password_file is not None:
+            with contextlib.suppress(FileNotFoundError):
+                # It would be replaced, and may be the only copy (s33).
+                if os.path.samefile(args.root_password_file, path):
+                    raise Refused(f"HADES_BACKUP_PASSWORD_FILE names {path}, which holds the root password")
+        with open_checked(path.parent, f"the password file {path}") as (_, folder):
+            if exists(folder, path.name) and stat.S_ISDIR(
+                    os.stat(path.name, dir_fd=folder, follow_symlinks=False).st_mode):
+                raise Refused(f"the password file {path} is not a file")
+    except OSError as error:
+        raise Refused(f"the password file {path} cannot be written: {error.strerror}") from None
+
+
+def set_password(root: Arango, account: str, password: str) -> bool:
+    """Make the account, or give the one that exists this password. True if it was made."""
+    if change(root, "POST", "/_api/user", {"user": account, "passwd": password, "active": True},
+              (201, 409)) == 201:
+        return True
+    change(root, "PATCH", f"/_api/user/{quote(account, safe='')}", {"passwd": password}, (200,))
+    return False
+
+
+def file_holds(path: Path, password: str) -> bool:
+    try:
+        return read_password(path) == password
+    except Refused:
+        return False
+
+
+def command_init_account(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Make the read-only backup account, or give it a new password, and write its file."""
+    if cfg.user in ("root", "hades"):
+        # Theirs are the passwords that the server and the daemon are used with (s33).
+        raise Refused(f"HADES_BACKUP_USER is {cfg.user}; the backup account must be one of its own")
+    root = Arango(cfg.socket, "root", root_password(args, os.environ))
+    check_password_place(cfg, args)
+    # A server that is not there, or a wrong login, shows here and changes nothing.
+    list_accounts(root)
+    password = secrets.token_urlsafe(32)
+    _passwords.add(password)
+    grants = {"_system": "ro", "*": "ro"}
+    state = None
+    try:
+        # The file first: a full disk must show before the account's password changes.
+        with open_checked(cfg.password_file.parent) as (_, folder), \
+                private_file(folder, cfg.password_file.name, (password + "\n").encode()):
+            state = "may have"
+            created = set_password(root, cfg.user, password)
+            state = "has"
+            for database, grant in grants.items():
+                set_grant(root, cfg.user, database, grant)
+    except BaseException as error:
+        # A stop too. The file itself is asked, because a failure can also come
+        # after the move, and then nothing is lost.
+        if state is None or file_holds(cfg.password_file, password):
+            raise
+        raise ChangeError(f"{describe(error)}. On the server the account {cfg.user} {state} a new password, "
+                          f"and it is not in the password file {cfg.password_file}. "
+                          "Run init-account again, or backups cannot log in.") from None
+    return True, {"user": cfg.user, "created": created, "grants": grants,
+                  "password_file": str(cfg.password_file)}
+
+
+# --- restore ----------------------------------------------------------------
+
+def check_names(cfg: Config, database: str, new: str) -> None:
+    if database == "_system":
+        # Its accounts and grants would take the place of the server's own.
+        raise Refused("_system is never backed up, so it cannot be restored")
+    # The rule of is_valid_db_name() in the MCP server, so that a copy can be
+    # served later. _system passes that rule and is refused by name.
+    if new == "_system" or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", new):
+        raise Refused(f"--as {new!r} is not a name for a copy: it takes 1 to 64 letters, digits, _ and -, "
+                      "and never _system")
+    if cfg.user == "hades":
+        # The backup account keeps its access to a copy. The daemon's must not:
+        # a copy may be a user's private database (s33).
+        raise Refused("HADES_BACKUP_USER is hades, and a restore would leave the copy open to it")
+
+
+def has_facts(manifest) -> bool:
+    """Whether a manifest says all that compare_copy() compares with."""
+    try:
+        collections, graphs = manifest["collections"], manifest["graphs"]
+        return (len(collections) > 0 and isinstance(graphs, list) and all(isinstance(g, str) for g in graphs)
+                and all(type(c["documents"]) is int and isinstance(c["indexes"], list)
+                        and all(isinstance(i["type"], str) and isinstance(i["fields"], list) for i in c["indexes"])
+                        for c in collections.values()))
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def check_backup(backup: Backup) -> dict:
+    """The manifest of a backup that can be restored and compared. Else Refused (s33)."""
+    try:
+        manifest = json.loads((backup.path / "manifest.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        manifest = None
+    if not has_facts(manifest):
+        raise Refused(f"the manifest in {backup.path} does not say what a restore must bring back")
+    try:
+        found = check_files(backup.path)
+    except DumpError as error:
+        raise Refused(describe(error)) from None
+    wrong = [f"{name} is {kind}" for kind in ("changed", "missing", "extra") for name in found[kind]]
+    if wrong:
+        more = f", and {len(wrong) - 1} more" if len(wrong) > 1 else ""
+        raise Refused(f"the backup in {backup.path} is not as its manifest says: {wrong[0]}{more}; "
+                      "see hades-backup verify")
+    return manifest
+
+
+def create_copy(root: Arango, new: str) -> None:
+    """Make the empty target. Returns only when the server says that this call made it."""
+    try:
+        status, _ = root.request("POST", "/_api/database", {"name": new})
+        if status == 409:
+            # Somebody made it after the list was read.
+            raise Refused(f"the database {new!r} exists, and a restore goes only into a new one")
+        if 400 <= status < 500:
+            raise Refused(f"ArangoDB answered {status} to the creation of {new!r}, so nothing was made")
+        if status != 201:
+            raise ChangeError(f"ArangoDB answered {status} to POST /_api/database")
+    except (OSError, http.client.HTTPException, ChangeError, KeyboardInterrupt) as error:
+        raise ChangeError(f"{describe(error)}. The copy {new!r} may be there, empty and closed to nobody. "
+                          "Nothing was loaded. If it is there, a person removes it by hand.") from None
+
+
+def close_copy(cfg: Config, root: Arango, new: str) -> list[str]:
+    """Shut every account out of the copy, but root and the backup account. Returns their names.
+
+    An explicit `none`, because the shared account has rw on _system, and that
+    opens every database without a grant of its own (s33).
+    """
+    accounts = [name for name in list_accounts(root) if name not in ("root", cfg.user)]
+    failed, last = [], ""
+    for account in accounts:
+        try:
+            set_grant(root, account, new, "none")
+        except (OSError, http.client.HTTPException, ChangeError) as error:
+            # The others are still tried: a copy open to one is better than to all.
+            failed.append(account)
+            last = describe(error)
+    if failed:
+        raise ChangeError(f"{new!r} could not be closed to {', '.join(map(repr, failed))}: {last}")
+    return accounts
+
+
+def load_dump(cfg: Config, password: str, backup: Backup, new: str) -> None:
+    # --create-database false: the target is the one create_copy() made, or none.
+    run_to_end("arangorestore", ["--create-database", "false", "--include-system-collections", "true",
+                                 "--input-directory", str(backup.path / "dump")],
+               cfg, "root", password, new)
+
+
+def look(root: Arango, path: str) -> dict | None:
+    """A GET in the copy. None when it says that there is no such thing."""
+    status, answer = root.request("GET", path)
+    if status not in (200, 404):
+        raise DumpError(f"ArangoDB answered {status} to GET {path}")
+    return answer if status == 200 else None
+
+
+def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
+    """What the copy lacks of what the manifest lists, as the data of the result.
+
+    System collections are left out: a new database fills some by itself, so
+    their counts prove nothing. The named graphs are in one of them, and are
+    compared by name.
+    """
+    collections, differences, warnings = {}, [], []
+    for name, facts in sorted(manifest["collections"].items()):
+        if name.startswith("_"):
+            continue
+        quoted = quote(name, safe="")
+        counted = look(root, f"/_db/{new}/_api/collection/{quoted}/count")
+        counts = {"expected": facts["documents"], "found": counted and counted.get("count")}
+        collections[name] = counts
+        if counts["found"] != counts["expected"]:
+            differences.append({"collection": name, **counts})
+        if counted is None:
+            continue        # its indexes are gone with it
+        indexes = look(root, f"/_db/{new}/_api/index?collection={quoted}") or {}
+        have = [(index["type"], index["fields"]) for index in indexes.get("indexes", [])]
+        for index in facts["indexes"]:
+            same = (index["type"], index["fields"])
+            if same in have:
+                # Used up: two on the same fields (one unique, one not) need two.
+                have.remove(same)
+                continue
+            missing = {"name": index.get("name"), "type": index["type"], "fields": index["fields"]}
+            # A vector index can be built again from the vectors, so it is no lost data.
+            (warnings if index["type"] == "vector" else differences).append(
+                {"collection": name, "missing_index": missing})
+    listed = look(root, f"/_db/{new}/_api/gharial") or {}
+    graphs = {graph["name"] for graph in listed.get("graphs", [])}
+    differences += [{"missing_graph": name} for name in manifest["graphs"] if name not in graphs]
+    return {"collections": collections, "differences": differences, "warnings": warnings}
+
+
+def what_is_left(cfg: Config, new: str, closed_to: list[str] | None) -> str:
+    """For a restore that failed after it made the copy. It stays: nothing here drops (#118)."""
+    allowed = " and ".join(dict.fromkeys(("root", cfg.user)))
+    state = ("is empty and was not closed to every account" if closed_to is None
+             else f"is closed to every account but {allowed}")
+    return f"The copy {new!r} is left as it is. It {state}; a person removes it by hand."
+
+
+def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Load a backup into a new database, closed to everyone, and compare it.
+
+    Every refusal comes before the first write. From create_copy() on, whatever
+    fails leaves the copy, and the text names it.
+    """
+    new = args.as_name
+    check_names(cfg, args.database, new)
+    password = root_password(args, os.environ)
+    cfg = check_folder(cfg)
+    if shutil.which("arangorestore", path=tool_env()["PATH"]) is None:
+        # Found out later, it would cost the person an empty copy to remove.
+        raise Refused("arangorestore cannot be started; is it installed?")
+    backup = find_backup(cfg, args.database, args.run)
+    manifest = check_backup(backup)
+    root = Arango(cfg.socket, "root", password)
+    if new in list_databases(root):
+        raise Refused(f"the database {new!r} exists, and a restore goes only into a new one")
+    create_copy(root, new)
+    closed_to = None
+    try:
+        closed_to = close_copy(cfg, root, new)
+        load_dump(cfg, password, backup, new)
+        found = compare_copy(root, new, manifest)
+    except BaseException as error:
+        # A stop too, and a refused question: by now this is a failure.
+        raise ChangeError(f"{describe(error)}. {what_is_left(cfg, new, closed_to)}") from None
+    data = {"database": args.database, "restored_as": new, "run": backup.run, **found, "closed_to": closed_to}
+    if found["differences"]:
+        # The tool ended well and the copy is still not the backup (s33).
+        log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. "
+            + what_is_left(cfg, new, closed_to))
+        return False, data
+    log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
+    log("Only root can open it" + ("." if cfg.user == "root" else f", and {cfg.user} can read it."))
+    log('Give its owner access by hand, or with "hades user transfer" once that command is installed '
+        "(it arrives with s35).")
+    return True, data
+
+
 # --- alert ------------------------------------------------------------------
 
 def last_run_sentence(cfg: Config) -> str:
@@ -1712,7 +2032,8 @@ def command_alert(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
 
 
 COMMANDS = {"run": command_run, "export": command_export, "list": command_list,
-            "verify": command_verify, "check": command_check, "alert": command_alert}
+            "verify": command_verify, "check": command_check, "alert": command_alert,
+            "init-account": command_init_account, "restore": command_restore}
 
 
 def whole_number(text: str) -> int:
@@ -1740,6 +2061,18 @@ def main(argv: list[str]) -> int:
                        help="when a backup is stale; HADES_BACKUP_MAX_AGE_HOURS by default")
     alert = commands.add_parser("alert", help="send one line about a failed unit")
     alert.add_argument("unit", help="the systemd unit that failed")
+    # allow_abbrev=False: --root-password would pass for --root-password-file, and
+    # the password after it would be printed as a file that cannot be read (s33).
+    init = commands.add_parser("init-account", allow_abbrev=False,
+                               help="make the read-only backup account and its password file")
+    restore = commands.add_parser("restore", allow_abbrev=False,
+                                  help="load a backup into a new database, closed to everyone, and check it")
+    restore.add_argument("--database", required=True, help="the database whose backup to load")
+    restore.add_argument("--as", dest="as_name", required=True, metavar="NEW", help="the name of the copy")
+    restore.add_argument("--run", help="the run to load; the newest good backup by default")
+    for command in (init, restore):
+        command.add_argument("--root-password-file", metavar="FILE",
+                             help="a private file with ArangoDB's root password; ARANGO_ROOT_PASSWORD by default")
     args = parser.parse_args(argv)
     try:
         cfg = load_config(os.environ, lenient=args.command == "alert")
