@@ -40,6 +40,17 @@ pub enum SessionKind {
     Agent,
 }
 
+/// Which databases a connection's provisioning writes may land in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DatabaseScope {
+    /// The transport's own rule: the provisioning prefixes.
+    #[default]
+    Transport,
+    /// A client with its own ArangoDB account (g7): exactly this database,
+    /// or none while the user holds no database.
+    Own(Option<String>),
+}
+
 /// The authority ceiling a transport grants its connections.
 ///
 /// Constructed by the transport, never from request bytes. A request may
@@ -63,6 +74,10 @@ pub struct ConnectionPolicy {
     /// What a provisioned connection may name. Ignored when
     /// `allow_provisioning` is false.
     pub provisioning: ProvisioningLimits,
+    /// Which databases those writes may land in. Every constructor starts at
+    /// [`DatabaseScope::Transport`]; only the transport narrows it, for a
+    /// client with its own database account (g7, s34).
+    pub database_scope: DatabaseScope,
     /// Folders `db.figure` may read a picture's source file from (s15/g6).
     ///
     /// Separate from `provisioning.ingest_roots` because reading a picture
@@ -113,6 +128,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Admin,
             allow_provisioning: true,
             provisioning: ProvisioningLimits::default(),
+            database_scope: DatabaseScope::Transport,
             attach_roots: Vec::new(),
             caller: None,
         }
@@ -126,6 +142,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Agent,
             allow_provisioning: false,
             provisioning: ProvisioningLimits::default(),
+            database_scope: DatabaseScope::Transport,
             attach_roots: Vec::new(),
             caller: None,
         }
@@ -142,6 +159,7 @@ impl ConnectionPolicy {
             max_tier: SessionKind::Agent,
             allow_provisioning: true,
             provisioning: limits,
+            database_scope: DatabaseScope::Transport,
             attach_roots: Vec::new(),
             caller: None,
         }
@@ -151,6 +169,12 @@ impl ConnectionPolicy {
     pub fn permits_database(&self, name: &str) -> bool {
         if !self.allow_provisioning {
             return false;
+        }
+        // A client with its own account is held to that one name (g7, s34).
+        // Every `Own` returns here, so holding no database can never reach
+        // the prefix rule below.
+        if let DatabaseScope::Own(own) = &self.database_scope {
+            return own.as_deref() == Some(name);
         }
         if self.max_tier == SessionKind::Admin && self.provisioning.database_prefixes.is_empty() {
             return true;
@@ -439,15 +463,24 @@ async fn handle_request_in_span(
             .flatten()
             .find(|name| !policy.permits_database(name))
         {
-            return DaemonResponse::err(
-                "ACCESS_DENIED",
-                format!(
+            // The refusal states what this connection holds (s34). An account
+            // client is never told about prefixes, which do not apply to it.
+            let message = match &policy.database_scope {
+                DatabaseScope::Own(Some(own)) => format!(
+                    "provisioning writes land only in this client's own database '{own}'; \
+                     '{name}' is not it"
+                ),
+                DatabaseScope::Own(None) => format!(
+                    "this client holds no database, so no provisioning write can land; \
+                     '{name}' was refused"
+                ),
+                DatabaseScope::Transport => format!(
                     "provisioning writes may target only a database this endpoint may \
                      create; '{name}' matches no provisioning prefix. Permitted prefixes: {}",
                     describe_prefixes(&policy.provisioning.database_prefixes),
                 ),
-            )
-            .with_request_id(request_id);
+            };
+            return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
         }
     }
     match &cmd {
@@ -460,6 +493,21 @@ async fn handle_request_in_span(
                 "db.schema.init does not accept force over the daemon protocol; \
                  replace a populated schema with `hades db schema init --force` \
                  on the database host",
+            )
+            .with_request_id(request_id);
+        }
+        // An account client's user has no access to `_system`, so it creates
+        // no database, its own name included (g7, s34).
+        DaemonCommand::DbCreateDatabase(p)
+            if matches!(policy.database_scope, DatabaseScope::Own(_)) =>
+        {
+            return DaemonResponse::err(
+                "ACCESS_DENIED",
+                format!(
+                    "a client with its own database account holds one database and creates \
+                     none; '{}' was not created",
+                    p.name,
+                ),
             )
             .with_request_id(request_id);
         }
@@ -1012,6 +1060,59 @@ mod provisioning_target_tests {
     fn ingest_start() -> Value {
         json!({"command":"ingest.start",
             "params":{"path": std::env::temp_dir().display().to_string()}})
+    }
+
+    /// A client with its own database account (g7, s34).
+    fn own(database: Option<&str>) -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            // A prefix that matches the mock's database, to prove it is ignored.
+            database_prefixes: vec!["fix".to_string()],
+            ingest_roots: vec![std::env::temp_dir()],
+        });
+        policy.database_scope = DatabaseScope::Own(database.map(str::to_string));
+        policy
+    }
+
+    #[test]
+    fn an_own_scope_permits_exactly_its_database() {
+        assert!(own(Some("alpha_kb")).permits_database("alpha_kb"));
+        for other in ["alpha_kb2", "alpha", "fixture", "_system", ""] {
+            assert!(!own(Some("alpha_kb")).permits_database(other), "{other}");
+        }
+        // Review Focus 2: no database means nothing, never the prefix rule.
+        assert!(!own(None).permits_database("fixture"));
+    }
+
+    #[tokio::test]
+    async fn an_account_client_writes_only_into_its_own_database() {
+        for request in [schema_init(false), ingest_start()] {
+            let error = refused(own(Some("alpha_kb")), Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                "provisioning writes land only in this client's own database 'alpha_kb'; \
+                 'fixture' is not it"
+            );
+        }
+        let error = refused(own(None), Some("fixture"), schema_init(false)).await;
+        assert!(
+            error.starts_with("this client holds no database"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_client_creates_no_database() {
+        let create = json!({"command":"db.create_database","params":{"name":"alpha_kb"}});
+        // Even its own name: the account has no access to _system.
+        let error = refused(own(Some("alpha_kb")), Some("alpha_kb"), create).await;
+        assert!(error.contains("creates none"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_account_client_cannot_force_a_reseed_of_its_own_database() {
+        // The own-database rule lets the call through, and the #193 rule stops it.
+        let error = refused(own(Some("fixture")), Some("fixture"), schema_init(true)).await;
+        assert!(error.contains("hades db schema init --force"), "{error}");
     }
 
     #[tokio::test]
