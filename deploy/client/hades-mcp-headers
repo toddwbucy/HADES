@@ -1,0 +1,60 @@
+#!/bin/sh
+# Usage: hades-mcp-headers TOKEN_FILE
+#
+# Claude Code runs this as its headersHelper at each connection (s36).
+# It prints one JSON object that holds the Authorization header.
+# The token stays in one private file. It is on no command line, and it is
+# not in Claude Code's settings file.
+#
+# It needs only sh, find and cat. A refusal prints one reason on standard
+# error, prints nothing on standard output, and exits 1. A reason never repeats
+# the argument, because someone may paste the token there by mistake.
+
+# In the C locale A-Z means the ASCII letters, and a length counts bytes.
+LC_ALL=C
+export LC_ALL
+newline='
+'
+
+refuse() {
+    echo "hades-mcp-headers: $1" >&2
+    exit 1
+}
+
+[ "$#" -eq 1 ] || refuse 'Give one argument, the path of the token file.'
+# find would read a name such as -x or ! as part of its own command.
+case $1 in
+    /*) file=$1 ;;
+    *) file=./$1 ;;
+esac
+[ -e "$file" ] || refuse 'There is no token file at that path.'
+[ -f "$file" ] || refuse 'That path is not a regular file.'
+
+# find must name the file as private. So a find that fails is a refusal.
+# -H follows a link, because the mode that matters is on the file we read.
+# Each bit has its own test, because "any of these bits" has no portable form.
+private=$(find -H "$file" -prune -type f ! \( -perm -040 -o -perm -020 -o -perm -010 \
+    -o -perm -004 -o -perm -002 -o -perm -001 \) 2>/dev/null) && [ -n "$private" ] ||
+    refuse 'Could not confirm that the token file is private. Set its mode to 0600.'
+
+# The shell drops every newline at the end of a command's output. The x keeps
+# them, so a blank second line is seen. Then one newline is taken off.
+# The braces also hide the warning that bash prints about a NUL byte.
+{ content=$(cat "$file" && echo x); } 2>/dev/null || refuse 'Could not read the token file.'
+content=${content%x}
+token=${content%"$newline"}
+
+case $token in
+    '') refuse 'The token file is empty.' ;;
+    *"$newline"*) refuse 'The token file has more than one line.' ;;
+    *[!A-Za-z0-9._~+/=-]*) refuse 'The token has a character that is not allowed.' ;;
+esac
+
+# Some shells drop NUL bytes without a word. Then the file is longer than what
+# the shell holds, and find sees the true size.
+whole=$(find -H "$file" -prune -size "${#content}c" 2>/dev/null) && [ -n "$whole" ] ||
+    refuse 'The token file holds a NUL byte, or it changed during the read.'
+
+# echo is a built-in in every sh. printf is not, and an outside printf would put
+# the token on a command line. The token has no backslash, so echo is safe.
+echo "{\"Authorization\": \"Bearer $token\"}"
