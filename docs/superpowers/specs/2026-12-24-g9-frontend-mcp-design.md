@@ -104,9 +104,9 @@ A is the only one that keeps the credential out of the page and gives the hooks 
 
 | Where | What | What it holds | What it talks to |
 | --- | --- | --- | --- |
-| User's machine | `hades-viewer serve` | The person's certificate, key and token. A copy of the endpoint's certificate. The current view. The list of Claude Code sessions. | The page, on loopback HTTP. Hooks, on a Unix socket. The MCP endpoint, on HTTPS. |
+| User's machine | `hades-viewer serve` | The person's identity folder: certificate, key, token and a copy of the endpoint's certificate. The current view. The list of Claude Code sessions. | The page, on loopback HTTP. Hooks, on a Unix socket. The MCP endpoint, on HTTPS. |
 | User's machine | The browser page | Nothing secret | The viewer process only |
-| User's machine | Claude Code | An agent's certificate, key and token. A copy of the endpoint's certificate. | The MCP endpoint, on HTTPS |
+| User's machine | Claude Code | An agent's identity folder, with the same four files | The MCP endpoint, on HTTPS |
 | User's machine | `hades-viewer hook`, started by Claude Code | Nothing | The viewer's Unix socket |
 | Backend host | `hades daemon` with the MCP endpoint | Its own certificate and key. The clients file, which lists each client's token hash and certificate fingerprint. | ArangoDB |
 
@@ -116,15 +116,53 @@ The backend never learns about pairing. It sees two clients of one user.
 
 **The process and the page.**
 
-- The viewer process is the only MCP client on the front end side. It loads its certificate, key and token from files that only the user can read. It refuses a key or token file that others can read, as `mcp_tls.rs:65-78` does for the server key.
+- The viewer process is the only MCP client on the front end side. It holds the credential, which it reads from its identity folder (below).
 - The page keeps calling same-origin `/api/...` routes. Each route makes one kind of tool call with checked arguments. No route passes an arbitrary tool call through.
 - No route returns a credential. An endpoint error reaches the page as a code and a short message.
 - The Host check, the same-origin write gate and the stale-tab database check stay.
 - The viewer binds loopback only. Other local users can open a loopback port, so the page must hold a cookie that the viewer sets from a one-time link it prints at start. Without the cookie every route answers 401.
 
-**TLS on the viewer's side.** TLS 1.3 only. The same three hybrid groups as `mcp_tls.rs:49-57`. It presents the person's certificate. It trusts one file, a copy of the endpoint's own certificate, and no system root. It uses the standard rustls check with that one certificate as the only root.
+**The front end's one MCP client.** One module in `hades-frontend` reaches the endpoint, for every mode of `hades-viewer`. The first build step of g13 writes it for the mapper, as `mcp_client.rs`. g9 owns its rules, which are these, and builds no second client. Step 2 here puts the viewer's routes on it.
 
-That check refuses a server certificate that is marked as an authority. The command in `docs/mcp-deployment.md:232` makes such a certificate (5.3, "Checked against the libraries"). So step 2 adds `basicConstraints=critical,CA:FALSE` to that command, and step 4 makes the deployed certificate again. Claude Code is pointed at the new file the way it is pointed at the old one.
+It takes two settings, the same for `serve` and for `map`:
+
+| Flag | Also read from | What it is |
+| --- | --- | --- |
+| `--mcp-endpoint <URL>` | `HADES_MCP_ENDPOINT` | The endpoint's address. It must start with `https://`. |
+| `--identity-dir <DIR>` | `HADES_IDENTITY_DIR` | The identity folder of this install. |
+
+No flag and no variable takes a token or a key.
+
+The identity folder holds what one client entry needs. `hades user` writes it on the backend host (5.3), and the operator carries it over.
+
+| File | What it is |
+| --- | --- |
+| `client.token` | The bearer token, on one line. |
+| `client.crt`, `client.key` | The client's certificate and its key, in PEM. |
+| `endpoint.crt` | The endpoint's own certificate, in PEM. Every certificate in this file is a pin. |
+
+- `client.token` and `client.key` are refused when group or others can read them, as `mcp_tls.rs:65-78` refuses the server key.
+- `client.crt` and `client.key` come together. With both, the client presents the certificate. With neither it presents none, and that works only while its entry lists none. One without the other stops the start.
+- The g13 step leaves the reading of `client.crt` and `client.key` as a seam named `client_identity`, which returns nothing. Step 1 here fills it. Step 2 adds nothing there.
+
+**How the front end checks the endpoint.** TLS 1.3 only, and the same three hybrid groups as `mcp_tls.rs:49-57`. The front end pins the endpoint's certificate with a check of its own. It is the mirror of the endpoint's check in 5.3.
+
+1. The certificate the server sent must equal, byte for byte, a certificate in `endpoint.crt`. Any other ends the handshake.
+2. rustls then hands the check the server's handshake signature. The check passes it to the rustls function the standard verifier uses, with the key in that certificate. A server that presents the pinned certificate without its key fails here.
+3. Nothing else is read: no name, no date, no flag and no system root.
+
+The second part must never be left out. The endpoint's certificate is public, so a check of the bytes alone accepts anyone who has a copy. The scratch program showed it: with the signature check taken out, a server without the key was served. So the client's tests hold that case by name: a server that presents the pinned certificate without its key is refused.
+
+**Why a pin, and not the standard check.** The endpoint's certificate is marked as an authority, because the command in `docs/mcp-deployment.md:232` makes it so. The standard rustls check refuses such a certificate when a server presents it. There were two ways out.
+
+- **A pin, as above. Chosen.** It works with the certificate as it stands, so nothing changes for Claude Code or for the check scripts that trust the present file. It is one rule in both directions: the listed bytes, and proof of the key. That is the owner's pick. The front end may dial any address the endpoint answers on. The cost is a second small check of our own, in the front end.
+- **Make the endpoint's certificate again without the mark.** The standard check then accepts it as its own root. It costs a new file on every client at one moment. It ties the front end to the names and the end date inside the certificate. Node accepts such a certificate. Claude Code itself was not tried with one.
+
+**What replaces the end date.** The front end enforces none, as the endpoint enforces none for a client. A change of the endpoint's certificate is a change of the pin.
+
+- During the change, `endpoint.crt` holds the old certificate and the new one. The front end accepts either. Then the endpoint restarts with the new pair, and the old certificate is taken out of the file.
+- Claude Code reads the same file through `NODE_EXTRA_CA_CERTS`. It is a standard client, so it still checks the name and the end date of the endpoint's certificate by itself. That certificate keeps the right names, and it is replaced before its end date, as today.
+- For a standard client the old and the new certificate need different subject names. With one subject for both, Node trusts only the first in the file. The documented command writes the fixed subject `hades-mcp`, so the runbook for a change gives the new certificate another.
 
 **One database.** The viewer has no database picker. At start it calls `orient`, which names the caller's database (`dispatch.rs:4742`). It sends that name as `db` on every call. A user with no database yet sees the endpoint's own refusal.
 
@@ -207,7 +245,7 @@ clients:
 - `hades user` writes that end date into the certificate, and the same day into `cert_not_after`.
 - `hades user list` shows the days left for each entry.
 - The daemon logs a warning at startup for each entry with 30 days or fewer left, and for each one past its date.
-- The viewer shows the same warning, from its own certificate file.
+- The front end reads no date. The stated date is the backend's, and its operator sees the warning.
 - A certificate past its date keeps working until it is rotated or removed.
 
 The reason it is not enforced: the library that parses certificates for rustls does not hand out the dates. It checks them only inside a full chain check, which a self-signed certificate on a list does not go through. Enforcing the date from the clients file would be a second end date that can disagree with the certificate. A hard end date can be added later as one comparison beside the lookup.
@@ -249,7 +287,7 @@ The reason it is not enforced: the library that parses certificates for rustls d
 
 **No session resumption.** The endpoint keeps no TLS session to resume. Every connection makes a full handshake, so every connection goes through the check and proves its key. The cost is one full handshake for each new connection.
 
-**Rotation.** `hades user rotate <name> --client-dir <new folder>` makes a new key, a new certificate and a new token. It replaces both hashes and the date in the entry in one write of the clients file. An entry holds one fingerprint at a time.
+**Rotation.** `hades user rotate <name> --identity-dir <new folder>` makes a new key, a new certificate and a new token. It replaces both hashes and the date in the entry in one write of the clients file. An entry holds one fingerprint at a time.
 
 - Until the daemon restarts, it accepts the old pair and refuses the new one.
 - From the restart on, it accepts the new pair and refuses the old one.
@@ -260,24 +298,25 @@ The order for the operator: rotate, carry the folder to the user's machine, rest
 
 **Revocation.** Remove the entry or rotate it, then restart the daemon. Deleting only the `cert_sha256` line does not revoke anything. It turns the entry into a token-only entry, and with `--mcp-require-client-certs` it stops startup.
 
-**How `hades user` issues one.** s35 builds `hades user add` and `rotate` with `--token-file`. g9 adds `--client-dir <DIR>` beside it, and one of the two is given. With `--client-dir` the command runs the steps in the g7 design. Then it makes a key and a self-signed certificate for the entry and writes the fingerprint and the date into the entry. It makes the folder, mode 0700, with three files of mode 0600. Nothing in them is printed.
+**How `hades user` issues one.** s35 builds `hades user add` and `rotate` with `--token-file`. g9 adds `--identity-dir <DIR>` beside it, and one of the two is given. With `--identity-dir` the command runs the steps in the g7 design. Then it makes a key and a self-signed certificate for the entry and writes the fingerprint and the date into the entry. It makes the identity folder of 5.2, mode 0700. The three secret files are mode 0600. Nothing in them is printed.
 
 ```
 laptop/
   client.crt
   client.key
   client.token
+  endpoint.crt
 ```
 
 - The certificate's subject is the entry's name and nothing else. Claude Code offers its certificate to any server that asks, so the certificate names no person, host or project.
-- The endpoint's own certificate is public. The operator copies it to the user's machine as today (`docs/mcp-deployment.md`, "TLS").
+- `endpoint.crt` is a copy of the certificate the daemon serves. `hades user` is told where that is by `--endpoint-cert` or `HADES_MCP_TLS_CERT`. It is public.
 - The command that adds an agent entry in the g8 design writes the same folder for that entry.
 - Until `hades user` can do this, an operator makes a certificate with `openssl req -x509` and puts its fingerprint in the clients file by hand.
 
 **On the user's machine.**
 
-- The viewer is started with the endpoint's address, the endpoint's certificate and the person's folder.
-- Claude Code reads its certificate and key from `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`, and trusts the endpoint's certificate through `NODE_EXTRA_CA_CERTS`. They point into the agent's folder.
+- The viewer is started with `--mcp-endpoint` and `--identity-dir` (5.2).
+- Claude Code reads its certificate and key from `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`, and trusts the endpoint's certificate through `NODE_EXTRA_CA_CERTS`. All three name files in the agent's identity folder.
 - Claude Code 2.1.358 was tried on 2026-12-24. With those two variables set it presented the certificate on every request to an HTTPS MCP server that asked for one. Without them it presented none. Its documentation promises this only for sign-in requests.
 - The variables hold one certificate for the whole Claude Code process. So one Claude Code process can be one entry of this endpoint and no more. It also offers that certificate to every other server that asks for one.
 - A Claude Code that already carries a certificate for another purpose lists that certificate's fingerprint in its agent entry.
@@ -291,9 +330,10 @@ laptop/
 - A listed certificate whose own end date is past is served.
 - With resumption turned off, a second connection from the same client makes a full handshake.
 - axum hands the connection's certificate to a request as a request extension.
-- A rustls client refuses a server certificate marked as an authority when that certificate is its only root.
+- A rustls client with the standard check refuses a server certificate marked as an authority when that certificate is its only root.
+- The front end's check in 5.2 accepts a pinned certificate that is marked as an authority, one that is past its own end date, and one that names another host. It refuses another certificate. It refuses the pinned one from a server without the key. With two pins it accepts both servers.
 
-Two more things were tried with stock tools on scratch files. The command in `docs/mcp-deployment.md:232` marks its certificate as an authority (OpenSSL 4.1.1). Node 26.14 accepts a self-signed server certificate that is not marked as an authority, when that file is its only root.
+These were tried with stock tools on scratch files. The command in `docs/mcp-deployment.md:232` marks its certificate as an authority (OpenSSL 4.1.1). Through `NODE_EXTRA_CA_CERTS`, Node 26.14 accepts a self-signed server certificate with the mark and one without it. With two certificates in that file it accepts both when their subject names differ, and only the first when they are the same.
 
 ### 5.4 Which credential each process holds
 
@@ -479,19 +519,22 @@ Each can be overruled before the plan is written.
 14. **A rotation changes the certificate and the token together.** The user's machine then swaps one whole folder and never mixes old and new.
 15. **No TLS session resumption on the endpoint.** Every connection then goes through the check. It costs one full handshake for each connection.
 16. **The certificate check is optional until `--mcp-require-client-certs`.** It is the same pattern as `--mcp-require-accounts`, and no working client is locked out.
-17. **The viewer checks the endpoint with the standard rustls check.** The endpoint's certificate is its only root. The other way is a fingerprint check in the viewer too, which is a second certificate check of our own. The cost of this way: the endpoint's certificate must not be marked as an authority, so it is made again (5.2).
-18. **`hades user` makes the keys on the backend host.** The other way is to make the key on the user's machine and send only the certificate. That keeps the key at home and costs two trips.
-19. **`hades user` makes certificates with `rcgen`.** It is in the build today for tests only, and it uses the same crypto library as the endpoint. It becomes part of the `hades` binary. The other way is to run the `openssl` program, which is one more thing the backend host must have.
-20. **Command hooks and a Unix socket.** A file permission is the lock, and it works on every event. An HTTP hook needs a secret and cannot run on `SessionStart`. A state file cannot carry the refresh signal back.
-21. **The packet is sent only when the view changed.** A view that did not change costs no tokens.
-22. **The packet carries ids and one own name for each thing, and never a path.** The table in 5.5 gives the reasons.
-23. **The selected text rides in the packet.** It comes from a document, so it can say anything. It is capped and quoted. The other choice is ids only, which costs the agent one call and loses a selection that was never saved.
-24. **HADES keeps no record of what a hook sent.** Claude Code's transcript holds it. The exchange journal goes with Codex.
-25. **`reading_exchange_context` is removed, and g9 owns that.** Nothing writes an exchange any more, and a tool must earn its place in every agent's context.
-26. **The "Waiting for review" list is g9's.** It is where a proposal shows up, which this goal was asked to design. It is one list and two buttons on g8's operations.
-27. **`claude-setup` prints and does not write.** Claude Code's settings files belong to the person.
-28. **The tray's copy packet loses one sentence.** It says "Resolve IDs for full content and check source versions" (`web/workspace-model.js:64`). That is a direction to an agent.
-29. **The whole Codex chat goes in the step that moves the viewer.** The viewer's chat route needs `hades-core`, which that step drops.
+17. **The front end pins the endpoint's certificate with a check of its own.** The reasons, and the way not taken, are in 5.2.
+18. **`endpoint.crt` may hold more than one pin.** A change of the endpoint's certificate then cuts off no client.
+19. **The front end has one MCP client, and g13's first step writes it.** g9 owns its flags, its folder and its checks, so two goals do not each build one.
+20. **One folder holds everything an install needs but the address.** `hades user` writes it, and the viewer and Claude Code read it.
+21. **`hades user` makes the keys on the backend host.** The other way is to make the key on the user's machine and send only the certificate. That keeps the key at home and costs two trips. The plan for step 1 puts this to the owner as `g9s1-key-origin`.
+22. **`hades user` makes certificates with `rcgen`.** It is in the build today for tests only, and it uses the same crypto library as the endpoint. It becomes part of the `hades` binary. The other way is to run the `openssl` program, which is one more thing the backend host must have.
+23. **Command hooks and a Unix socket.** A file permission is the lock, and it works on every event. An HTTP hook needs a secret and cannot run on `SessionStart`. A state file cannot carry the refresh signal back.
+24. **The packet is sent only when the view changed.** A view that did not change costs no tokens.
+25. **The packet carries ids and one own name for each thing, and never a path.** The table in 5.5 gives the reasons.
+26. **The selected text rides in the packet.** It comes from a document, so it can say anything. It is capped and quoted. The other choice is ids only, which costs the agent one call and loses a selection that was never saved.
+27. **HADES keeps no record of what a hook sent.** Claude Code's transcript holds it. The exchange journal goes with Codex.
+28. **`reading_exchange_context` is removed, and g9 owns that.** Nothing writes an exchange any more, and a tool must earn its place in every agent's context.
+29. **The "Waiting for review" list is g9's.** It is where a proposal shows up, which this goal was asked to design. It is one list and two buttons on g8's operations.
+30. **`claude-setup` prints and does not write.** Claude Code's settings files belong to the person.
+31. **The tray's copy packet loses one sentence.** It says "Resolve IDs for full content and check source versions" (`web/workspace-model.js:64`). That is a direction to an agent.
+32. **The whole Codex chat goes in the step that moves the viewer.** The viewer's chat route needs `hades-core`, which that step drops.
 
 ## 8. Checks
 
@@ -512,6 +555,7 @@ Each can be overruled before the plan is written.
 - The browser's network panel shows requests to loopback only.
 - A test holds a known token and key. It asserts that no route's response, no log line and no error carries either.
 - A request without the cookie gets 401. A bind to any address but loopback stops startup.
+- The front end refuses an endpoint that presents another certificate. It refuses one that presents the pinned certificate without its key.
 - The daemon's log shows `db` on every call from the viewer.
 - After the operator changes the user's database and restarts, the open viewer gets a refusal, not rows from the new database.
 - A reading call with no `db`, from a client with no database of its own, is refused and lists what it may name.
@@ -536,13 +580,13 @@ Each can be overruled before the plan is written.
 
 ## 9. Proposed build steps
 
-1. **Client certificates on the MCP endpoint, issued by `hades user`.**
-   Touches `crates/hades-cli/src/commands/mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs`, the `hades user` command from s35, `docs/mcp-deployment.md`, `deploy/systemd/README.md`.
-   The endpoint half comes first and needs only s34. The `hades user` half needs s35.
+1. **Client certificates on the MCP endpoint, issued by `hades user`, presented by the front end.**
+   Touches `crates/hades-cli/src/commands/mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs`, the `hades user` command from s35, the `client_identity` seam in `crates/hades-frontend/src/mcp_client.rs`, `docs/mcp-deployment.md`, `deploy/systemd/README.md`.
+   The endpoint half comes first and needs only s34. The `hades user` half needs s35. The front end half needs the MCP client from g13's first step.
    Check: on a test endpoint, the certificate checks in section 8 pass. The last one is run by hand with Claude Code against an endpoint that requires a certificate.
 
-2. **`hades-viewer` speaks MCP and runs on the user's machine, and the Codex chat is removed.**
-   Touches `crates/hades-frontend/` (source, `web/`, `Cargo.toml`), the reading tools in `mcp_server.rs`, every file in the table in 5.6, `docs/frontend-workspace.md`, `docs/viewer-limits.md`, `docs/guided-reading.md`, the certificate command in `docs/mcp-deployment.md`.
+2. **`hades-viewer serve` speaks MCP through that client and runs on the user's machine, and the Codex chat is removed.**
+   Touches `crates/hades-frontend/` (source, `web/`, `Cargo.toml`), the reading tools in `mcp_server.rs`, every file in the table in 5.6, `docs/frontend-workspace.md`, `docs/viewer-limits.md`, `docs/guided-reading.md`.
    Check: the viewer checks and the Codex checks in section 8 pass on a machine with no `hades` binary.
 
 3. **Pair the front end with Claude Code by hooks.**
@@ -550,10 +594,10 @@ Each can be overruled before the plan is written.
    Check: the pairing checks in section 8 pass.
 
 4. **Deploy g9, and retire the tunnel viewer.**
-   Touches `deploy/systemd/hades-viewer.service` (removed), `deploy/systemd/README.md` (the interim section goes, a front end install section comes), `docs/installation.md`.
-   Check: the backend runs with `--mcp-require-client-certs` and an endpoint certificate that is not marked as an authority. The laptop's front end and Claude Code each connect with their own entry and their own certificate. The backend host runs no viewer unit and nothing listens on its port 8088. The laptop holds no ssh forward.
+   Touches `deploy/systemd/hades-viewer.service` (removed), `deploy/systemd/README.md` (the interim section goes, a front end install section comes), `docs/installation.md`, and the two check scripts `scripts/check_mcp_workflow.py` and `scripts/check_retrieval_eval.py`. Those reach the endpoint with a token and the endpoint's certificate file (`check_mcp_workflow.py:58`). They present no certificate today, and they need one before the flag is set.
+   Check: the backend runs with `--mcp-require-client-certs`. The laptop's front end and Claude Code each connect with their own entry and their own certificate. The backend host runs no viewer unit and nothing listens on its port 8088. The laptop holds no ssh forward.
 
-Step 1 does not need g8. It adds a certificate to every kind of entry that exists when it is built. Step 2 needs step 1, so the viewer is written once against the final credential. Its checks use the person's entry alone. Step 3 needs step 2. Its review list needs g8's second step, and the rest of step 3 does not. Step 4 needs g8's first step, because that step brings the agent entry that Claude Code moves to.
+Step 1 does not need g8. It adds a certificate to every kind of entry that exists when it is built. Its endpoint half and g13's first step touch different crates, so they can be built in either order with no rework. Its last task fills the seam in g13's client, so it comes after both. One rule holds for every deploy: a person's entry lists a certificate only once the front end on that machine can present it. Step 2 needs step 1 and g13's client, so the viewer is written once against the final credential. Its checks use the person's entry alone. Step 3 needs step 2. Its review list needs g8's second step, and the rest of step 3 does not. Step 4 needs g8's first step, because that step brings the agent entry that Claude Code moves to.
 
 ## Assumes from other goals
 
@@ -561,15 +605,17 @@ Step 1 does not need g8. It adds a certificate to every kind of entry that exist
 - **g8.** Its person and agent entries (`agent_of`), and the command that adds an agent entry. What an agent may do is decided by HADES through the agent's own entry. Its commit tier, which only the person's entry holds. Its `propose`, `proposals`, `commit` and `decline` operations. The workspace id and name that the packet shows. That one user holds one database, so the viewer needs no picker. Its deploy step moves Claude Code to the agent entry.
 - **g10.** It decides what becomes of the reading desk, and until then the front end has none. It reads a document's text in parts through its own tool, and the original never crosses the network. It owns the packet's lines for an open document. Its last step removes the reading page files g9 leaves, and the `reading_context` and `reading_propose` tools.
 - **g11.** It replaces the graph page g9 builds, and brings back the whole-graph view with a server-side overview. It owns the packet's graph lines, under the rule in 5.5.
-- **g13.** Its mapper is a mode of `hades-viewer` and shares the viewer's MCP client and the person's credential, certificate and token both. Its `home.yaml` keeps the lookup fields of `codebase.yaml`, which two rows in 5.2 need. If g13's first step is built before step 2 here, it writes that MCP client and step 2 takes it over. Every name the front end can show comes from the user's database, and a private folder is never recorded there.
+- **g13.** Its first build step writes the front end's one MCP client, with the flags, the folder and the pin of 5.2. Where that step names one of them otherwise, it changes to match. Its mapper is a mode of `hades-viewer` and holds the person's entry: the token, and the certificate once step 1 here fills the seam. Its `home.yaml` keeps the lookup fields of `codebase.yaml`, which two rows in 5.2 need. Every name the front end can show comes from the user's database, and a private folder is never recorded there.
 - **g14.** It owns the backup scripts that name Codex transcript paths.
 
 ## 10. Not verified
 
 - **Claude Code and its certificate, beyond one trial.** The trial is in 5.3: version 2.1.358, an HTTPS MCP server that asked for a certificate and did not require one. The server answered 404, so no tool call was seen. Not tried: a server that requires the certificate, a whole session with tool calls, a key with a passphrase, a second server in the same process, other versions. The behavior is not in Claude Code's documentation, so an update can change it. Step 1 tries it against the real endpoint with a required certificate.
-- **The endpoint certificate that is deployed today.** It was not read. The documented command marks a certificate as an authority, and a rustls client refuses that (5.2). Node accepts a self-signed certificate that is not marked as an authority (5.3). Claude Code itself was not tried with one. Step 1 tries it.
+- **The endpoint certificate that is deployed today.** I did not read it. The author of the g13 plan read a client's copy and found it marked as an authority. The pin in 5.2 works for both kinds.
+- **The front end's check of the endpoint.** It was tried in the scratch program, not in `hades-frontend`. The g13 plan that builds the client was read at `da89497`, and it is being revised.
+- **Claude Code and the endpoint's certificate.** Claude Code was tried only with an endpoint certificate that is marked as an authority, in one file with one certificate. A file with two certificates was tried with Node, not with Claude Code.
 - **The hook facts.** They come from Claude Code's public hooks page as read on 2026-12-24: the event names, that a `UserPromptSubmit` hook's output is added to context, the cap of 10,000 characters, command hooks on `SessionStart`, the `mcp__<server>__.*` matcher, and `async` for command hooks. The last part of that page was not read. No hook was run.
 - **The s34 branch.** Its endpoint files were read at commit 5ba05c2: `mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs` and `main.rs`. It is in review and may change.
-- **s35.** `hades user` is not built. Its plan was read. The `--client-dir` flag here is written against that plan.
+- **s35.** `hades user` is not built. Two of its files are, at `869827d`. The `--identity-dir` flag here is written against its plan.
 - **The other designs.** g8 was read at e050cfe, for the shape of its entries only. It is being revised. g10 was read at 139b32b and g11 at 95741ff, for their packet lines and what they assume from g9. g13 was read at b82de82, for what leaves the machine. None is approved.
-- **What was run.** No build and no test of the repository. One scratch program outside it, and `openssl` and Node on scratch files (5.3). Every other claim about the code comes from reading files at commit 60b5c6a. `db_lookup` returning a file's chunks in a user database is read from the schema file, not tried.
+- **What was run.** No build and no test of the repository. One scratch program outside it, and `openssl` and Node on scratch files (5.2 and 5.3). Every other claim about the code comes from reading files at commit 60b5c6a. `db_lookup` returning a file's chunks in a user database is read from the schema file, not tried.
