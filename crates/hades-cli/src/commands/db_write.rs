@@ -299,6 +299,27 @@ pub async fn run_create_index(
         }),
     )
     .await?;
-    output::print_output("db.create-index", result, &OutputFormat::Json);
+    let failed: Vec<String> = result["indexes"]
+        .as_array()
+        .context("db.create_index returned no 'indexes' array")?
+        .iter()
+        .filter(|report| report["outcome"] == "failed")
+        .map(|report| {
+            format!(
+                "{}: {}",
+                report["collection"].as_str().unwrap_or_default(),
+                report["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    output::print_output_with_success(
+        "db.create-index",
+        result,
+        &OutputFormat::Json,
+        failed.is_empty(),
+    );
+    if !failed.is_empty() {
+        anyhow::bail!("vector index not built: {}", failed.join("; "));
+    }
     Ok(())
 }

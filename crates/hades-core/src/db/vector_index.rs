@@ -1,18 +1,24 @@
-//! Vector index rules (s32).
+//! Vector index rules, and the build that follows them (s32).
 //!
 //! The bar, the list count, the probe count, the index name and the choice to
 //! build, keep, rebuild or drop, as pure functions. Search, the ingest and the
 //! check command all have to agree on these, so they are decided here once and
-//! can be tested without a database.
+//! can be tested without a database. [`ensure`] applies them to one collection
+//! and [`status`] reports on one.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tracing::{info, warn};
 
 use super::collections::CollectionProfile;
+use super::crud;
 use super::error::ArangoError;
+use super::index::{self, IndexInfo, VectorIndexSpec, VectorMetric};
 use super::pool::ArangoPool;
+use super::query::{self, ExecutionTarget};
 use crate::config::VectorIndexConfig;
+use crate::embedding_profile::admission;
 
 /// Start of the name of every vector index HADES builds.
 pub const INDEX_NAME_PREFIX: &str = "hades_vec_";
@@ -188,14 +194,81 @@ pub struct IndexReport {
     pub duration_ms: u64,
 }
 
-/// Read what is on a collection. Changes nothing.
-pub async fn status(
-    _pool: &ArangoPool,
-    _cfg: &VectorIndexConfig,
+/// How long [`wait_until_settled`] sleeps between two looks at the index list.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The largest dimension HADES stores, and so the largest it indexes.
+const MAX_DIMENSION: u64 = 8192;
+
+/// Where the server is with an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Ready,
+    /// Not finished: searches cannot use it yet.
+    Building,
+    Unusable,
+}
+
+fn state(index: &IndexInfo) -> State {
+    match index.training_state.as_deref() {
+        // Before 3.12.9 the server reports no state. `vector_indexes` has
+        // marked the ones it is still building.
+        None | Some("ready") => State::Ready,
+        Some("unusable") => State::Unusable,
+        // `training` and `ingesting`, and the mark of `vector_indexes`.
+        Some(_) => State::Building,
+    }
+}
+
+/// Every vector index on the field HADES searches, those still being built in
+/// the background included.
+async fn vector_indexes(
+    pool: &ArangoPool,
     collection: &str,
-) -> Result<IndexStatus, ArangoError> {
-    // s32 stub
-    Ok(IndexStatus {
+) -> Result<Vec<IndexInfo>, ArangoError> {
+    let mut found = index::list_indexes_with_building(pool, collection).await?;
+    found.retain(|i| i.index_type == "vector" && i.fields == [VECTOR_FIELD]);
+    // Before 3.12.9 an index carries no training state, and what tells a build
+    // in flight from a finished one is that the plain list leaves it out. It is
+    // read second, so an index that finishes in between counts as finished.
+    if found.iter().any(|i| i.training_state.is_none()) {
+        let finished = index::list_indexes(pool, collection).await?;
+        for index in found.iter_mut().filter(|i| i.training_state.is_none()) {
+            if !finished.iter().any(|f| f.id == index.id) {
+                index.training_state = Some("building".to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Of the indexes HADES built, the one the rule is applied to.
+///
+/// Normally there is one. Two are left when a rebuild outlived its create call,
+/// and then the one the rule would keep is the finished rebuild. The largest
+/// trained count alone would pick the index being replaced whenever the
+/// collection had shrunk, and build a second time.
+fn current(indexes: &[IndexInfo], rows: u64, min_vectors: u64) -> Option<&IndexInfo> {
+    indexes
+        .iter()
+        .filter_map(|index| Some((index, trained_count(&index.name)?)))
+        .max_by_key(|(index, trained)| {
+            (
+                state(index) != State::Unusable,
+                plan(rows, min_vectors, Some(*trained)) == Action::Keep,
+                *trained,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
+/// The status, and the vector indexes on the field that it was read from.
+async fn inspect(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    collection: &str,
+) -> Result<(IndexStatus, Vec<IndexInfo>), ArangoError> {
+    let mut status = IndexStatus {
         collection: collection.to_string(),
         present: false,
         vectors: 0,
@@ -206,7 +279,64 @@ pub async fn status(
         training_state: None,
         other_vector_indexes: Vec::new(),
         action: Action::Leave,
-    })
+    };
+    status.vectors = match crud::count_collection(pool, collection).await {
+        Ok(rows) => rows,
+        // 1203 is "no such collection". Any other 404, a missing database for
+        // one, is a failure and not an answer (as in `is_managed`).
+        Err(ArangoError::Api {
+            status: 404,
+            error_num: 1203,
+            ..
+        }) => return Ok((status, Vec::new())),
+        Err(error) => return Err(error),
+    };
+    status.present = true;
+
+    let indexes = vector_indexes(pool, collection).await?;
+
+    let ours = current(&indexes, status.vectors, cfg.min_vectors);
+    if let Some(ours) = ours {
+        let param = |name: &str| ours.params.as_ref()?.get(name)?.as_u64();
+        status.index = Some(ours.name.clone());
+        status.trained = trained_count(&ours.name);
+        status.n_lists = param("nLists").and_then(|n| u32::try_from(n).ok());
+        status.dimension = param("dimension");
+        status.training_state = ours.training_state.clone();
+    }
+    status.other_vector_indexes = indexes
+        .iter()
+        .filter(|index| ours.is_none_or(|ours| ours.id != index.id))
+        .map(|index| index.id.clone())
+        .collect();
+    // An unusable index counts as none, because `ensure` drops it first.
+    let trained = ours
+        .filter(|ours| state(ours) != State::Unusable)
+        .and(status.trained);
+    status.action = plan(status.vectors, cfg.min_vectors, trained);
+    Ok((status, indexes))
+}
+
+/// Read what is on a collection. Changes nothing.
+pub async fn status(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    collection: &str,
+) -> Result<IndexStatus, ArangoError> {
+    Ok(inspect(pool, cfg, collection).await?.0)
+}
+
+/// Refuse a collection no profile names, with the ones they do.
+pub fn check_collection(collection: &str) -> Result<(), String> {
+    let sources = vector_sources();
+    if sources.iter().any(|s| s.collection == collection) {
+        return Ok(());
+    }
+    let held: Vec<_> = sources.iter().map(|s| s.collection).collect();
+    Err(format!(
+        "'{collection}' is not a vector collection. The vector collections are: {}",
+        held.join(", ")
+    ))
 }
 
 /// Build, rebuild, drop or keep one collection's vector index by the rule.
@@ -238,21 +368,373 @@ pub async fn ensure_all(
 /// [`ensure`] with its build budget as a parameter, so a test of the timeout
 /// does not take 110 seconds.
 async fn ensure_within(
-    _pool: &ArangoPool,
-    _cfg: &VectorIndexConfig,
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
     collection: &str,
-    _force: bool,
-    _budget: Duration,
+    force: bool,
+    budget: Duration,
 ) -> IndexReport {
-    // s32 stub
-    IndexReport {
+    let started = Instant::now();
+    let mut report = IndexReport {
         collection: collection.to_string(),
         vectors: 0,
-        outcome: "stub",
+        outcome: "failed",
         reason: None,
         index: None,
         n_lists: None,
         duration_ms: 0,
+    };
+    let outcome = apply_rule(pool, cfg, collection, force, budget, &mut report)
+        .await
+        .unwrap_or_else(|error| Outcome::Failed(error.to_string()));
+    (report.outcome, report.reason) = outcome.told();
+    report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if report.outcome == "failed" {
+        warn!(?report, "vector index not built");
+    } else {
+        info!(?report, "vector index checked");
+    }
+    report
+}
+
+/// How one [`ensure`] ended.
+enum Outcome {
+    Managed,
+    Absent,
+    BelowThreshold,
+    Built,
+    Rebuilt,
+    Kept,
+    Dropped,
+    TimedOut,
+    Failed(String),
+}
+
+impl Outcome {
+    /// The `outcome` and `reason` of the report.
+    fn told(self) -> (&'static str, Option<String>) {
+        let (outcome, reason) = match self {
+            Self::Managed => ("skipped", "managed_database"),
+            Self::Absent => ("skipped", "absent"),
+            Self::BelowThreshold => ("none", "below_threshold"),
+            Self::Built => return ("built", None),
+            Self::Rebuilt => return ("rebuilt", None),
+            Self::Kept => return ("kept", None),
+            Self::Dropped => ("dropped", "below_threshold"),
+            Self::TimedOut => ("pending", "build_timed_out"),
+            Self::Failed(reason) => return ("failed", Some(reason)),
+        };
+        (outcome, Some(reason.to_string()))
+    }
+}
+
+async fn apply_rule(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    collection: &str,
+    force: bool,
+    budget: Duration,
+    report: &mut IndexReport,
+) -> Result<Outcome, ArangoError> {
+    if admission::is_managed(pool).await? {
+        return Ok(Outcome::Managed);
+    }
+    let (mut status, mut indexes) = inspect(pool, cfg, collection).await?;
+    if !status.present {
+        return Ok(Outcome::Absent);
+    }
+    report.vectors = status.vectors;
+
+    // A build an earlier call gave up waiting for. It is waited for here, also
+    // under `force`: a second one next to it would do the same work twice.
+    let deadline = Instant::now() + budget;
+    while let Some(building) = indexes
+        .iter()
+        .find(|i| trained_count(&i.name).is_some() && state(i) == State::Building)
+    {
+        if let Settled::Pending =
+            wait_until_settled(pool, collection, &building.id, deadline).await?
+        {
+            report.index = Some(building.name.clone());
+            return Ok(Outcome::TimedOut);
+        }
+        (status, indexes) = inspect(pool, cfg, collection).await?;
+    }
+
+    let unusable: Vec<&IndexInfo> = indexes
+        .iter()
+        .filter(|i| trained_count(&i.name).is_some() && state(i) == State::Unusable)
+        .collect();
+    if !unusable.is_empty() {
+        for index in unusable {
+            drop_vector_index(pool, &index.id).await?;
+        }
+        (status, indexes) = inspect(pool, cfg, collection).await?;
+    }
+    report.vectors = status.vectors;
+
+    let action = match status.action {
+        // No rows, no shape to read and nothing to train on, whatever the bar
+        // or `force` says.
+        Action::Build | Action::Rebuild if status.vectors == 0 => Action::Leave,
+        Action::Leave if force && status.vectors > 0 => Action::Build,
+        Action::Keep if force => Action::Rebuild,
+        action => action,
+    };
+    match action {
+        Action::Leave => Ok(Outcome::BelowThreshold),
+        Action::Keep => {
+            report.index = status.index;
+            report.n_lists = status.n_lists;
+            for id in &status.other_vector_indexes {
+                drop_vector_index(pool, id).await?;
+            }
+            Ok(Outcome::Kept)
+        }
+        Action::Drop => {
+            // Every index of ours: a leftover would be picked up as the current
+            // one by the next call.
+            for index in indexes.iter().filter(|i| trained_count(&i.name).is_some()) {
+                drop_vector_index(pool, &index.id).await?;
+            }
+            Ok(Outcome::Dropped)
+        }
+        Action::Build | Action::Rebuild => {
+            let done = if action == Action::Build {
+                Outcome::Built
+            } else {
+                Outcome::Rebuilt
+            };
+            build(pool, cfg, &indexes, budget, report, done).await
+        }
+    }
+}
+
+/// Build the index `report.vectors` calls for, then drop every other one.
+///
+/// `standing` is what is on the field now. It stays until the new index is
+/// ready, unless the server will not make the new one beside it.
+async fn build(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    standing: &[IndexInfo],
+    budget: Duration,
+    report: &mut IndexReport,
+    done: Outcome,
+) -> Result<Outcome, ArangoError> {
+    let collection = report.collection.clone();
+    let rows = report.vectors;
+    let Some(dimension) = stored_dimension(pool, &collection).await? else {
+        return Ok(Outcome::Failed("mixed_rows".to_string()));
+    };
+
+    let name = index_name(rows);
+    let lists = n_lists(rows);
+    let deadline = Instant::now() + budget;
+    let create = async || {
+        let spec = VectorIndexSpec {
+            name: Some(&name),
+            field: VECTOR_FIELD,
+            dimension,
+            n_lists: lists,
+            default_n_probe: n_probe(lists, rows, candidates(10), cfg.probe_percent),
+            metric: VectorMetric::Cosine,
+            in_background: true,
+            request_timeout: Some(deadline.saturating_duration_since(Instant::now())),
+        };
+        index::create_vector_index(pool, &collection, &spec).await
+    };
+    // An index of the wanted name that was not there before counts as new even
+    // if the server says it is not: another caller made it a moment ago.
+    let is_new = |index: &IndexInfo| {
+        !standing.iter().any(|old| old.id == index.id)
+            && (index.is_newly_created != Some(false) || index.name == name)
+    };
+
+    let mut result = create().await;
+    let mut in_the_way: Vec<String> = standing.iter().map(|index| index.id.clone()).collect();
+    let retry = match &result {
+        Ok(index) if is_new(index) => false,
+        Ok(index) => {
+            if !in_the_way.contains(&index.id) {
+                in_the_way.push(index.id.clone());
+            }
+            true
+        }
+        Err(error) if error.is_request_timeout() => false,
+        Err(error) => {
+            // An index left behind means the server did make one beside the old
+            // one and then failed to train it, so the old one is not in the way.
+            // Neither is it after an error that is no refusal of this request:
+            // dropping it then would lose a good index for nothing.
+            let left_behind = match drop_remains(pool, &collection, &name, standing).await {
+                Ok(left_behind) => left_behind,
+                Err(cleanup) => return Ok(Outcome::Failed(format!("{error}; then {cleanup}"))),
+            };
+            !left_behind
+                && !in_the_way.is_empty()
+                && matches!(
+                    error,
+                    ArangoError::Api {
+                        status: 400 | 409,
+                        ..
+                    }
+                )
+        }
+    };
+    if retry {
+        let refusal = result.as_ref().err().map(ToString::to_string);
+        warn!(
+            collection,
+            name, refusal, "server kept the old vector index in place of a new one; dropping it"
+        );
+        for id in &in_the_way {
+            drop_vector_index(pool, id).await?;
+        }
+        result = create().await;
+    }
+
+    let new = match result {
+        Ok(index) if is_new(&index) => index,
+        Ok(index) => {
+            return Ok(Outcome::Failed(format!(
+                "the server returned the existing index '{}' in place of a new one",
+                index.name
+            )));
+        }
+        Err(error) if error.is_request_timeout() => {
+            report.index = Some(name);
+            report.n_lists = Some(lists);
+            return Ok(Outcome::TimedOut);
+        }
+        Err(error) if retry => {
+            let cleanup = match drop_remains(pool, &collection, &name, standing).await {
+                Ok(_) => String::new(),
+                Err(cleanup) => format!("; then {cleanup}"),
+            };
+            return Ok(Outcome::Failed(format!(
+                "{error} (the index it was to replace had to be dropped first){cleanup}"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+
+    match wait_until_settled(pool, &collection, &new.id, deadline).await? {
+        Settled::Ready(indexes) => {
+            report.index = Some(name);
+            report.n_lists = Some(lists);
+            for other in indexes.iter().filter(|index| index.id != new.id) {
+                drop_vector_index(pool, &other.id).await?;
+            }
+            Ok(done)
+        }
+        Settled::Pending => {
+            report.index = Some(name);
+            report.n_lists = Some(lists);
+            Ok(Outcome::TimedOut)
+        }
+        Settled::Unusable(reason) => {
+            drop_vector_index(pool, &new.id).await?;
+            Ok(Outcome::Failed(reason))
+        }
+        Settled::Gone => Ok(Outcome::Failed(format!(
+            "index '{name}' was gone before it was ready"
+        ))),
+    }
+}
+
+/// Drop what a failed create call left under `name`. True when there was
+/// something.
+///
+/// Up to 3.12.9 the server answers an index it could not train with an error
+/// and keeps the index. Its name says it was trained, so the next call would
+/// keep it, and it can answer no search.
+async fn drop_remains(
+    pool: &ArangoPool,
+    collection: &str,
+    name: &str,
+    standing: &[IndexInfo],
+) -> Result<bool, ArangoError> {
+    let mut found = false;
+    for index in vector_indexes(pool, collection).await? {
+        if index.name == name && !standing.iter().any(|old| old.id == index.id) {
+            drop_vector_index(pool, &index.id).await?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// The dimension of the stored vectors, or `None` when the rows do not all name
+/// one model and one usable dimension.
+async fn stored_dimension(pool: &ArangoPool, collection: &str) -> Result<Option<u32>, ArangoError> {
+    // Two groups are enough to know there is more than one.
+    let aql = "RETURN (FOR e IN @@col \
+               COLLECT model = e.model, dimension = e.dimension WITH COUNT INTO rows \
+               LIMIT 2 RETURN { model, dimension, rows })";
+    let bind = serde_json::json!({ "@col": collection });
+    let groups = query::query_single(pool, aql, Some(&bind), ExecutionTarget::Reader).await?;
+    let Some([group]) = groups
+        .as_ref()
+        .and_then(|g| g.as_array())
+        .map(Vec::as_slice)
+    else {
+        return Ok(None);
+    };
+    Ok(group["dimension"]
+        .as_u64()
+        .filter(|d| (1..=MAX_DIMENSION).contains(d) && group["model"].is_string())
+        .and_then(|d| u32::try_from(d).ok()))
+}
+
+/// What became of an index that was still building.
+enum Settled {
+    /// With every vector index on the field, the new one included.
+    Ready(Vec<IndexInfo>),
+    Unusable(String),
+    /// No longer listed: dropped by someone, or its build failed.
+    Gone,
+    Pending,
+}
+
+/// Read the index list until `id` is ready or unusable, or `deadline` passes.
+async fn wait_until_settled(
+    pool: &ArangoPool,
+    collection: &str,
+    id: &str,
+    deadline: Instant,
+) -> Result<Settled, ArangoError> {
+    loop {
+        let listing = vector_indexes(pool, collection);
+        let Ok(indexes) = tokio::time::timeout_at(deadline.into(), listing).await else {
+            return Ok(Settled::Pending);
+        };
+        let indexes = indexes?;
+        let Some(index) = indexes.iter().find(|index| index.id == id) else {
+            return Ok(Settled::Gone);
+        };
+        match state(index) {
+            State::Ready => return Ok(Settled::Ready(indexes)),
+            State::Unusable => {
+                return Ok(Settled::Unusable(
+                    index.error_message.clone().unwrap_or_else(|| {
+                        "the server reports the new index as unusable".to_string()
+                    }),
+                ));
+            }
+            State::Building => {}
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Drop an index. One that is already gone is what was asked for.
+async fn drop_vector_index(pool: &ArangoPool, id: &str) -> Result<(), ArangoError> {
+    match index::drop_index(pool, id).await {
+        Err(error) if !error.is_not_found() => Err(ArangoError::Request(format!(
+            "could not drop vector index {id}: {error}"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -260,7 +742,6 @@ async fn ensure_within(
 mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
-    use crate::db::index::IndexInfo;
     use serde_json::{Value, json};
 
     #[test]
@@ -407,6 +888,8 @@ mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(20);
+    /// The list with indexes still being built, and the one without.
+    const PLAIN: &str = "GET index?collection=embeddings";
     const COUNT: &str = "GET collection/embeddings/count";
     const LIST: &str = "GET index?collection=embeddings&withHidden=true";
     const CREATE: &str = "POST index?collection=embeddings";
@@ -433,7 +916,7 @@ mod tests {
     fn vector(id: u32, name: &str, extra: Value) -> Value {
         let mut index = json!({
             "id": format!("embeddings/{id}"), "name": name, "type": "vector",
-            "fields": ["embedding"],
+            "fields": ["embedding"], "trainingState": "ready",
             "params": {"metric": "cosine", "dimension": 16, "nLists": 8},
         });
         let extra = extra.as_object().unwrap().clone();
@@ -579,11 +1062,7 @@ mod tests {
     #[tokio::test]
     async fn an_index_still_building_is_waited_for_and_not_built_twice() {
         let old = vector(1, "hades_vec_64", json!({}));
-        let building = vector(
-            2,
-            "hades_vec_128",
-            json!({"isBuilding": true, "progress": 40}),
-        );
+        let building = vector(2, "hades_vec_128", json!({"trainingState": "ingesting"}));
         let done = vector(2, "hades_vec_128", json!({}));
 
         // Still building when the budget ends, and `force` starts no second one.
@@ -653,39 +1132,149 @@ mod tests {
     #[tokio::test]
     async fn an_old_index_in_the_way_is_dropped_and_the_build_runs_once_more() {
         let old = vector(1, "hades_vec_64", json!({}));
-        for in_the_way in [
-            created(1, "hades_vec_64", false),
-            refused(409, 1207, "duplicate name"),
-        ] {
-            let (report, seen) = scripted(
-                vec![
-                    count(64),
-                    listed(std::slice::from_ref(&old)),
-                    one_shape(64),
-                    in_the_way,
-                    dropped(),
-                    created(2, "hades_vec_64", true),
-                    listed(&[vector(2, "hades_vec_64", json!({}))]),
-                ],
-                64,
-                true,
-                LONG,
-            )
-            .await;
-            assert_eq!(report.outcome, "rebuilt", "{report:?}");
-            assert_eq!(
-                seen,
-                [
-                    COUNT,
-                    LIST,
-                    SHAPE,
-                    CREATE,
-                    "DELETE index/embeddings/1",
-                    CREATE,
-                    LIST
-                ]
-            );
+        let ready = || listed(&[vector(2, "hades_vec_64", json!({}))]);
+
+        // Handed back in place of a new one.
+        let (report, seen) = scripted(
+            vec![
+                count(64),
+                listed(std::slice::from_ref(&old)),
+                one_shape(64),
+                created(1, "hades_vec_64", false),
+                dropped(),
+                created(2, "hades_vec_64", true),
+                ready(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "rebuilt", "{report:?}");
+        let drop_old = "DELETE index/embeddings/1";
+        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, drop_old, CREATE, LIST]);
+
+        // Or refused, with nothing of the new one left behind.
+        let (report, seen) = scripted(
+            vec![
+                count(64),
+                listed(std::slice::from_ref(&old)),
+                one_shape(64),
+                refused(409, 1207, "duplicate name"),
+                listed(std::slice::from_ref(&old)),
+                dropped(),
+                created(2, "hades_vec_64", true),
+                ready(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "rebuilt", "{report:?}");
+        assert_eq!(
+            seen,
+            [COUNT, LIST, SHAPE, CREATE, LIST, drop_old, CREATE, LIST]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_create_leaves_behind_is_dropped() {
+        // Up to 3.12.9 the server answers an error and keeps the untrained
+        // index, with no training state to tell it by.
+        let old = vector(1, "hades_vec_64", json!({"trainingState": null}));
+        let remains = vector(2, "hades_vec_128", json!({"trainingState": null}));
+        let both = [old.clone(), remains];
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                refused(400, 10, "too few training points"),
+                listed(&both),
+                listed(&both),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "failed");
+        assert!(
+            report
+                .reason
+                .is_some_and(|r| r.contains("too few training points"))
+        );
+        // The old index stays: it was not what the server refused.
+        assert_eq!(
+            seen,
+            [
+                COUNT,
+                LIST,
+                PLAIN,
+                SHAPE,
+                CREATE,
+                LIST,
+                PLAIN,
+                "DELETE index/embeddings/2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_training_state_the_plain_list_tells_a_build_in_flight() {
+        let old = vector(1, "hades_vec_64", json!({"trainingState": null}));
+        let new = vector(2, "hades_vec_128", json!({"trainingState": null}));
+        let both = [old.clone(), new];
+        let mut mock = Mock::new(vec![
+            count(130),
+            listed(&both),
+            listed(std::slice::from_ref(&old)),
+        ])
+        .await;
+        let status = status(&mock.pool, &cfg(64), "embeddings").await.unwrap();
+        assert_eq!(status.index.as_deref(), Some("hades_vec_128"));
+        assert_eq!(status.training_state.as_deref(), Some("building"));
+        assert_eq!(status.other_vector_indexes, ["embeddings/1"]);
+        for expected in [COUNT, LIST, PLAIN] {
+            mock.event(expected).await;
         }
+
+        // In flight, then finished: the old one goes only then.
+        let (report, seen) = scripted(
+            vec![
+                count(130),
+                listed(&both),
+                listed(std::slice::from_ref(&old)),
+                listed(&both),
+                listed(&both),
+                count(130),
+                listed(&both),
+                listed(&both),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "kept", "{report:?}");
+        assert_eq!(
+            seen,
+            [
+                COUNT,
+                LIST,
+                PLAIN,
+                LIST,
+                PLAIN,
+                COUNT,
+                LIST,
+                PLAIN,
+                "DELETE index/embeddings/1"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -702,6 +1291,7 @@ mod tests {
                     listed(&[vector(1, "hades_vec_64", json!({}))]),
                     one_shape(128),
                     failure,
+                    listed(&[vector(1, "hades_vec_64", json!({}))]),
                 ],
                 64,
                 false,
@@ -714,7 +1304,7 @@ mod tests {
                     .reason
                     .is_some_and(|r| r.contains(&status.to_string()))
             );
-            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE], "{status}");
+            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST], "{status}");
         }
     }
 

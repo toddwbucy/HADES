@@ -2941,6 +2941,12 @@ mod handlers {
         let cfg = &config.vector_index;
         let reports = match collection {
             Some(collection) => {
+                vector_index::check_collection(collection).map_err(|reason| {
+                    HandlerError::InvalidParameter {
+                        name: "collection".into(),
+                        reason,
+                    }
+                })?;
                 vec![vector_index::ensure(pool, cfg, collection, force).await]
             }
             None => vector_index::ensure_all(pool, cfg, force).await,

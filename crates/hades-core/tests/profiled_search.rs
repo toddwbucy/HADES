@@ -479,6 +479,23 @@ async fn nonvector_reads_work_without_a_provider_and_legacy_vector_helpers_are_b
             let error = format!("{:#}", anyhow::Error::new(dispatch(&pool, &config, command).await.unwrap_err()));
             assert!(error.contains("model-bound or initializing"), "{error}");
         }
+        // The index command reports a managed database instead of failing, so an
+        // ingest that ends with it does not fail either (s32).
+        for params in [json!({"collection":"embeddings"}), json!({"force":true})] {
+            let command: DaemonCommand = serde_json::from_value(
+                json!({"command":"db.create_index","params":params})).unwrap();
+            let data = dispatch(&pool, &config, command).await.unwrap();
+            let reports = data["indexes"].as_array().unwrap();
+            assert!(!reports.is_empty());
+            for report in reports {
+                assert_eq!(report["outcome"], "skipped", "{report}");
+                assert_eq!(report["reason"], "managed_database", "{report}");
+            }
+        }
+        assert!(hades_core::db::index::list_indexes(&pool, "embeddings").await.unwrap()
+            .iter().all(|index| index.index_type != "vector"));
+        assert!(serde_json::from_value::<DaemonCommand>(json!({"command":"db.create_index",
+            "params":{"collection":"embeddings","dimension":2,"metric":"cosine"}})).is_err());
     }).await;
 }
 

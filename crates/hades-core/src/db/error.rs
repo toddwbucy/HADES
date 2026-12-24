@@ -96,7 +96,9 @@ impl ArangoError {
     /// The request may still be running there, which is why it is told apart
     /// from a refusal (s32).
     pub fn is_request_timeout(&self) -> bool {
-        false // s32 stub
+        // The transport's own text, from `ArangoClient::request_raw`. A response
+        // body that stalls has another text: the server had answered by then.
+        matches!(self, Self::Request(message) if message.starts_with("request timed out"))
     }
 }
 

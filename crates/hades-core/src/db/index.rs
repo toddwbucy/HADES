@@ -83,8 +83,23 @@ pub async fn list_indexes(
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
     let encoded = encode_query_value(collection);
-    let path = format!("index?collection={encoded}");
-    let resp = pool.reader().get(&path).await?;
+    read_indexes(pool, &format!("index?collection={encoded}")).await
+}
+
+/// [`list_indexes`], with the indexes the server is still building.
+///
+/// The plain list leaves those out, so a build that outlived its create call
+/// would look like no index at all and be started a second time (s32).
+pub async fn list_indexes_with_building(
+    pool: &ArangoPool,
+    collection: &str,
+) -> Result<Vec<IndexInfo>, ArangoError> {
+    let encoded = encode_query_value(collection);
+    read_indexes(pool, &format!("index?collection={encoded}&withHidden=true")).await
+}
+
+async fn read_indexes(pool: &ArangoPool, path: &str) -> Result<Vec<IndexInfo>, ArangoError> {
+    let resp = pool.reader().get(path).await?;
 
     let indexes = resp
         .get("indexes")
@@ -99,7 +114,7 @@ pub async fn list_indexes(
         result.push(info);
     }
 
-    debug!(collection, count = result.len(), "listed indexes");
+    debug!(path, count = result.len(), "listed indexes");
     Ok(result)
 }
 
