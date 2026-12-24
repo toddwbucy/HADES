@@ -1,0 +1,153 @@
+//! The wire types of the map's two calls (g13 step 1).
+//!
+//! Every type refuses a field it does not list. A map row says where something
+//! is and what it looks like from outside, and a field for anything else, such
+//! as file content, must fail rather than be dropped or stored.
+//!
+//! An optional value of a [`Node`] is left out when there is none, never
+//! written as `null`, so that what is read is what is written.
+
+use serde::{Deserialize, Serialize};
+
+/// What the mapper saw of one folder or file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Node {
+    Folder {
+        dev: String,
+        ino: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        btime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closed: Option<String>,
+        repo: bool,
+    },
+    File {
+        dev: String,
+        ino: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        btime: Option<String>,
+        size: u64,
+        mtime: String,
+        link: bool,
+    },
+}
+
+/// One change to the map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Op {
+    Add {
+        key: String,
+        parent: String,
+        name: String,
+        node: Node,
+    },
+    Move {
+        key: String,
+        parent: String,
+        name: String,
+    },
+    Change {
+        key: String,
+        node: Node,
+    },
+    Gone {
+        key: String,
+    },
+    Back {
+        key: String,
+        node: Node,
+    },
+}
+
+/// The arguments of one `home_apply` call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyParams {
+    pub revision: u64,
+    pub ops: Vec<serde_json::Value>,
+    /// Set by the service from the transport, never read from a request (g13).
+    #[serde(skip)]
+    pub caller: Option<String>,
+}
+
+/// The arguments of one `home_list` call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    /// A folder's key.
+    pub folder: Option<String>,
+    /// A path below the home folder, `""` for the home folder itself.
+    pub path: Option<String>,
+    /// With a folder: everything below it, not only what is in it.
+    pub below: Option<bool>,
+    /// `folder` or `file`.
+    pub kind: Option<String>,
+    /// Part of a name, letter case ignored.
+    pub name: Option<String>,
+    pub ext: Option<String>,
+    pub state: Option<String>,
+    /// `first_seen`, `mtime` or `gone_at`.
+    pub date_field: Option<String>,
+    /// A time or the start of one, included.
+    pub from: Option<String>,
+    /// A time or the start of one, not included.
+    pub to: Option<String>,
+    /// `false` leaves `path` out of every row.
+    pub paths: Option<bool>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const APPLY_CALL: &str = include_str!("../../testdata/home/apply_call.json");
+
+    #[test]
+    fn the_call_fixture_parses_as_ops() {
+        let call: Value = serde_json::from_str(APPLY_CALL).unwrap();
+        let ops = call["ops"].as_array().unwrap();
+
+        let mut kinds = Vec::new();
+        for raw in ops {
+            let op: Op = serde_json::from_value(raw.clone()).unwrap();
+            // The fixture is the wire contract: what is read is what is
+            // written, so an absent value stays absent and never turns null.
+            assert_eq!(&serde_json::to_value(&op).unwrap(), raw);
+            kinds.push(match op {
+                Op::Add { .. } => "add",
+                Op::Move { .. } => "move",
+                Op::Change { .. } => "change",
+                Op::Gone { .. } => "gone",
+                Op::Back { .. } => "back",
+            });
+        }
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["add", "back", "change", "gone", "move"]);
+
+        let add = ops.iter().find(|op| op["op"] == "add").unwrap();
+        let mut extra = add.clone();
+        extra["content"] = json!("x");
+        assert!(serde_json::from_value::<Op>(extra).is_err());
+
+        // A node holds nothing but what is listed, either: no file text can
+        // ride along one level down.
+        let mut extra_in_node = add.clone();
+        extra_in_node["node"]["content"] = json!("x");
+        assert!(serde_json::from_value::<Op>(extra_in_node).is_err());
+
+        let mut unknown = add.clone();
+        unknown["op"] = json!("erase");
+        assert!(serde_json::from_value::<Op>(unknown).is_err());
+    }
+
+    #[test]
+    fn apply_params_refuse_a_caller_on_the_wire() {
+        let wire = r#"{"revision":0,"ops":[],"caller":"x"}"#;
+        assert!(serde_json::from_str::<ApplyParams>(wire).is_err());
+    }
+}
