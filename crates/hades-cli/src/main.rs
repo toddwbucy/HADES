@@ -1779,6 +1779,48 @@ mod user_parse_tests {
         assert!(!format!("{:?}", cli.command).contains("typed-s3cret"));
     }
 
+    /// `user` with `args`, and the paths that every subcommand needs.
+    fn parse_user(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["hades", "user"][..], args, &PATHS[..]].concat())
+    }
+
+    #[test]
+    fn user_transfer_needs_the_token_file_of_a_new_user_and_only_then() {
+        let transfer = ["transfer", "--db", "laptop_kb", "--to", "desk"];
+        let with = |more: &[&str]| parse_user(&[&transfer[..], more].concat());
+        for more in [
+            &["--new"][..],
+            &["--token-file", "/t"],
+            &["--tier", "provision"],
+        ] {
+            let e = with(more).err().expect("a usage error");
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{e}"
+            );
+        }
+        let cli = with(&["--new", "--token-file", "/t"]).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Transfer(args)) = cli.command else {
+            panic!("expected user transfer");
+        };
+        assert!(args.new && args.to == "desk");
+        assert_eq!(args.tier, commands::mcp_clients::ClientTier::Read);
+        with(&[]).unwrap();
+    }
+
+    #[test]
+    fn user_remove_takes_force_as_a_short_flag() {
+        for (flags, forced) in [(&["-y"][..], true), (&["--force"], true), (&[], false)] {
+            let cli = parse_user(&[&["remove", "laptop"][..], flags].concat()).unwrap();
+            let Commands::User(UserCmd::Remove(args)) = cli.command else {
+                panic!("expected user remove");
+            };
+            assert_eq!((args.name.as_str(), args.force), ("laptop", forced));
+        }
+    }
+
     /// Read off the clap definition, because setting a variable here would race
     /// other tests.
     #[test]

@@ -381,8 +381,6 @@ impl ClientsDoc {
     }
 
     /// The entry with an `arango_user` whose `default_db` is `database`.
-    // Not called yet: it waits for `hades user transfer` (s35 Task 5).
-    #[allow(dead_code)]
     pub fn owner_of(&self, database: &str) -> Option<&FileEntry> {
         self.entries
             .iter()
@@ -406,8 +404,6 @@ impl ClientsDoc {
         Ok(self.entries.remove(at))
     }
 
-    // Not called yet: it waits for `hades user transfer` (s35 Task 5).
-    #[allow(dead_code)]
     pub fn set_default_db(&mut self, name: &str, database: Option<&str>) -> Result<()> {
         let at = self.position(name)?;
         self.entries[at].default_db = database.map(str::to_string);
