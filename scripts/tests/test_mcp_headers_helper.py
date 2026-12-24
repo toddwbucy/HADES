@@ -70,8 +70,8 @@ class EdgeCases(unittest.TestCase):
         path.chmod(mode)
         return path
 
-    def run_helper(self, *args, **options):
-        return subprocess.run([shutil.which('sh'), str(HELPER), *map(str, args)],
+    def run_helper(self, *args, flags=(), **options):
+        return subprocess.run([shutil.which('sh'), *flags, str(HELPER), *map(str, args)],
                               cwd=self.dir, capture_output=True, text=True, **options)
 
     def assert_accepted(self, done, token=TOKEN):
@@ -82,7 +82,7 @@ class EdgeCases(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertEqual(done.stdout, '')
         self.assertRegex(done.stderr, r'\Ahades-mcp-headers: [^\n]*\n\Z')
-        self.assertIn(reason, done.stderr)
+        self.assertRegex(done.stderr, reason)
         self.assertNotIn(TOKEN, done.stderr)
 
     def test_each_group_or_other_bit_alone_is_refused(self):
@@ -109,20 +109,29 @@ class EdgeCases(unittest.TestCase):
                 self.assert_refused(self.run_helper(self.write(content=content)), 'one line')
 
     def test_a_byte_outside_the_alphabet_is_refused(self):
+        # dash uses the bytes 0x81 to 0x88 inside its own parser, so both ends are here.
         token = TOKEN.encode()
-        for bad in (b'\r', b'\t', b' ', b'"', b'\\', b'$', b'%', b'*', b'\x7f', b'\xc3\xa9', b'\xff'):
+        for bad in (b'\r', b'\t', b' ', b'"', b'\\', b'$', b'%', b'*', b'\x7f', b'\x81', b'\x88',
+                    b'\xc3\xa9', b'\xff'):
             for content in (bad + token, token + bad + token, token + bad + b'\n'):
                 with self.subTest(content):
                     self.assert_refused(self.run_helper(self.write(content=content)), 'character')
 
     def test_a_nul_byte_is_refused(self):
         # Some shells drop NUL bytes when they read a file into a variable.
+        # A shell that keeps them refuses the character instead.
         token = TOKEN.encode()
         for content in (b'\0' + token, token + b'\0' + token, token + b'\0', token + b'\0\n',
                         token + b'\n\0'):
             with self.subTest(content):
                 done = self.run_helper(self.write(content=content))
-                self.assert_refused(done, '')
+                self.assert_refused(done, 'NUL|character')
+
+    def test_a_file_over_4096_bytes_is_refused(self):
+        self.assert_accepted(self.run_helper(self.write(content=b'a' * 4095 + b'\n')), 'a' * 4095)
+        for content in (b'a' * 4097, b'a' * 4096 + b'\n'):
+            with self.subTest(content[-1:]):
+                self.assert_refused(self.run_helper(self.write(content=content)), '4096')
 
     def test_a_link_is_judged_by_the_file_it_leads_to(self):
         link = self.dir / 'link'
@@ -165,7 +174,7 @@ class EdgeCases(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, 'root can read every file')
     def test_a_file_the_user_cannot_read_is_refused(self):
-        self.assert_refused(self.run_helper(self.write(mode=0o200)), 'read')
+        self.assert_refused(self.run_helper(self.write(mode=0o200)), 'Could not read')
 
     def tools(self, *names):
         folder = self.dir / 'bin'
@@ -189,6 +198,54 @@ class EdgeCases(unittest.TestCase):
                 fake.write_text('#!/bin/sh\n' + body)
                 fake.chmod(0o755)
                 self.assert_refused(self.run_helper(path, env=env), 'private')
+
+    def test_a_second_find_that_names_the_file_and_fails_is_a_refusal(self):
+        folder = self.tools('cat')
+        fake = folder / 'find'
+        fake.write_text('#!/bin/sh\ncase "$*" in *-size*) echo match; exit 1 ;; esac\n'
+                        f'exec "{shutil.which("find")}" "$@"\n')
+        fake.chmod(0o755)
+        self.assert_refused(self.run_helper(self.write(), env={'PATH': str(folder)}), 'changed')
+
+    def assert_no_tool_sees_the_token(self, flags=(), **caller):
+        """Run with a find and a cat that log their environment, then do the real work."""
+        folder = self.dir / 'bin'
+        folder.mkdir(exist_ok=True)
+        log = self.dir / 'log'
+        log.write_text('')
+        for name in ('find', 'cat'):
+            tool = folder / name
+            tool.write_text(f'#!/bin/sh\n"{shutil.which("env")}" >> "{log}"\n'
+                            f'exec "{shutil.which(name)}" "$@"\n')
+            tool.chmod(0o755)
+        env = {'PATH': str(folder), 'LOGGED': 'yes', **caller}
+        done = self.run_helper(self.write(), flags=flags, env=env)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(json.loads(done.stdout), {'Authorization': 'Bearer ' + TOKEN})
+        self.assertNotIn(TOKEN, done.stderr)
+        # Three entries show that the log works: find, cat, and find again.
+        self.assertEqual(log.read_text().count('LOGGED=yes'), 3)
+        self.assertNotIn(TOKEN, log.read_text())
+
+    def test_a_variable_the_caller_exports_does_not_carry_the_token(self):
+        # A shell keeps the export mark on a variable that it inherits.
+        for name in ('token', 'content'):
+            with self.subTest(name):
+                self.assert_no_tool_sees_the_token(**{name: 'old'})
+
+    def test_shell_options_do_not_reveal_the_token(self):
+        # -a exports every variable, and -x prints every command.
+        for flag in ('-a', '-x'):
+            with self.subTest(flag):
+                self.assert_no_tool_sees_the_token(flags=(flag,))
+
+    def test_exported_bash_options_do_not_reveal_the_token(self):
+        version = subprocess.run(['sh', '-c', 'echo "$BASH_VERSION"'], capture_output=True, text=True)
+        if not version.stdout.strip():
+            self.skipTest('sh is not bash here, and only bash reads SHELLOPTS')
+        for option in ('allexport', 'xtrace'):
+            with self.subTest(option):
+                self.assert_no_tool_sees_the_token(SHELLOPTS=option)
 
     def test_git_records_the_helper_as_executable(self):
         # Git's own record is read, so the way a checkout sets modes does not matter.

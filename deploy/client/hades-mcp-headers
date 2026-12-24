@@ -10,6 +10,10 @@
 # error, prints nothing on standard output, and exits 1. A reason never repeats
 # the argument, because someone may paste the token there by mistake.
 
+# A caller can pass on shell options. -a would put the token in the environment
+# of find, and -x would print it. So both go off first.
+set +a +x
+
 # In the C locale A-Z means the ASCII letters, and a length counts bytes.
 LC_ALL=C
 export LC_ALL
@@ -37,10 +41,17 @@ private=$(find -H "$file" -prune -type f ! \( -perm -040 -o -perm -020 -o -perm 
     -o -perm -004 -o -perm -002 -o -perm -001 \) 2>/dev/null) && [ -n "$private" ] ||
     refuse 'Could not confirm that the token file is private. Set its mode to 0600.'
 
+# An inherited variable stays exported when it gets a new value. Without this
+# line, a caller's own "token" would hand the secret to find.
+unset content token
+
 # The shell drops every newline at the end of a command's output. The x keeps
 # them, so a blank second line is seen. Then one newline is taken off.
 # The braces also hide the warning that bash prints about a NUL byte.
 { content=$(cat "$file" && echo x); } 2>/dev/null || refuse 'Could not read the token file.'
+# A long value makes the steps below very slow, and no token is this long.
+# The limit is 4096 bytes and the x.
+[ "${#content}" -le 4097 ] || refuse 'The token file is larger than 4096 bytes.'
 content=${content%x}
 token=${content%"$newline"}
 
