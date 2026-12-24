@@ -314,6 +314,11 @@ impl ClientSet {
     pub fn clients(&self) -> &[Client] {
         &self.clients
     }
+
+    /// The entry that lists this certificate, if any. At most one does (g9).
+    pub fn by_cert(&self, cert: &CertFingerprint) -> Option<&Client> {
+        self.clients.iter().find(|c| c.cert.as_ref() == Some(cert))
+    }
 }
 
 /// The policy `client` runs under on an endpoint whose flags gave `endpoint`.
@@ -966,6 +971,8 @@ mod tests {
         let mut accepted = Vec::new();
         for bad in [
             "2029-3-8",
+            // The one value here that only the length check stops.
+            "2029-03-2",
             " 2029-03-28",
             "28-03-29",
             "2029-03-28T00:00:00",

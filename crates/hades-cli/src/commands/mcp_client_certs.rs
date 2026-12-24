@@ -53,6 +53,10 @@ impl fmt::Debug for CertFingerprint {
     }
 }
 
+/// The certificate a connection proved in its handshake, if any (g9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCertificate(pub Option<CertFingerprint>);
+
 /// A client certificate with 30 days or fewer of its stated lifetime left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifetimeWarning {

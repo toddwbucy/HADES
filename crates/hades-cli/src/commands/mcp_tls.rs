@@ -25,6 +25,8 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::extract::connect_info::Connected;
+use axum::serve::IncomingStream;
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls_pki_types::pem::PemObject;
@@ -34,7 +36,9 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use super::mcp_client_certs::{CertFingerprint, ClientCertPolicy, ListedClientCerts};
+use super::mcp_client_certs::{
+    CertFingerprint, ClientCertPolicy, ListedClientCerts, PeerCertificate,
+};
 
 /// How long a connection has to complete its TLS handshake.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,8 +132,8 @@ pub fn load_tls(cert: &Path, key: &Path, clients: &ClientCertPolicy) -> Result<A
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     // Keep no session and offer none (g9). rustls resumes sessions by default,
     // and a resumed one restores the certificate of its first handshake without
-    // running the check again. With none to resume, every connection proves its
-    // key. The cost is one full handshake for each new connection.
+    // running the check again. With none to resume, every connection goes
+    // through the check. The cost is one full handshake for each new connection.
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
@@ -220,6 +224,28 @@ where
         self.local_addr
             .clone()
             .map_err(|(kind, message)| io::Error::new(kind, message))
+    }
+}
+
+/// What the token check learns of a connection (g9), read from its own TLS
+/// session once, when axum takes the connection. rustls records a certificate
+/// there only after the client signed the handshake with its key.
+///
+/// The first certificate is the one that was checked and signed for. A client
+/// can append copies of other certificates after it, and they are not read.
+impl<L> Connected<IncomingStream<'_, TlsListener<L>>> for PeerCertificate
+where
+    L: axum::serve::Listener,
+    L::Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    L::Addr: Clone + Send + Sync + std::fmt::Debug + 'static,
+{
+    fn connect_info(stream: IncomingStream<'_, TlsListener<L>>) -> Self {
+        let chain = stream.io().get_ref().1.peer_certificates();
+        Self(
+            chain
+                .and_then(|chain| chain.first())
+                .map(|cert| CertFingerprint::of_der(cert)),
+        )
     }
 }
 
@@ -388,6 +414,9 @@ pub(crate) mod testing {
             der: Vec<u8>,
             key: &'a ClientCert,
         },
+        /// The first certificate with its key, and the second sent after it.
+        /// The second needs no key: a certificate is public.
+        CertThen(&'a ClientCert, &'a ClientCert),
     }
 
     /// Presents one chain whatever the server asks. rustls's own builder
@@ -435,6 +464,9 @@ pub(crate) mod testing {
                 let forged = CertifiedKey::new(vec![CertificateDer::from(der)], signer);
                 builder.with_client_cert_resolver(Arc::new(Presents(Arc::new(forged))))
             }
+            Holds::CertThen(own, extra) => builder
+                .with_client_auth_cert(vec![own.der.clone(), extra.der.clone()], own.private_key())
+                .unwrap(),
         })
     }
 
@@ -495,6 +527,77 @@ pub(crate) mod testing {
             group: session.negotiated_key_exchange_group().unwrap().name(),
             kind: session.handshake_kind().unwrap(),
         }
+    }
+
+    /// A client's end of one connection, for a test that sends more than one
+    /// request on it.
+    pub(crate) type Connection = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    /// One reply, read by its `content-length` so the connection stays usable.
+    #[derive(Debug)]
+    pub(crate) struct Reply {
+        pub status: u16,
+        /// Names in lower case, in the order they came.
+        headers: Vec<(String, String)>,
+        pub body: String,
+    }
+
+    impl Reply {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// Open one TLS connection. The only connect call [`send_on`] relies on.
+    pub(crate) async fn tls_connect(
+        addr: SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+    ) -> Connection {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        tokio_rustls::TlsConnector::from(config)
+            .connect(name, tcp)
+            .await
+            .unwrap()
+    }
+
+    /// Send one request on an open connection and read its whole reply. Fails
+    /// the test if the server closed the connection instead of answering.
+    pub(crate) async fn send_on(connection: &mut Connection, request: &[u8]) -> Reply {
+        let exchange = async {
+            connection.write_all(request).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(connection.read_u8().await.expect("a reply, not a close"));
+            }
+            let head = String::from_utf8(head).unwrap();
+            let headers: Vec<(String, String)> = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.to_lowercase(), value.trim().to_string()))
+                .collect();
+            let mut reply = Reply {
+                status: head[9..12].parse().unwrap(),
+                headers,
+                body: String::new(),
+            };
+            let length = reply
+                .header("content-length")
+                .expect("the endpoint states each reply's length")
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; length];
+            connection.read_exact(&mut body).await.unwrap();
+            reply.body = String::from_utf8(body).unwrap();
+            reply
+        };
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("the endpoint answered")
     }
 }
 
