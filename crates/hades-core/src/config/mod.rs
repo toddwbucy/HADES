@@ -13,7 +13,7 @@ mod setup;
 pub mod snapshot;
 mod types;
 
-pub use password::Password;
+pub use password::{Password, open_password_file};
 pub use providers::{RegisteredProviderConfig, RegisteredProvidersConfig};
 pub use setup::SetupConfig;
 pub use types::*;
