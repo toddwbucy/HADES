@@ -477,7 +477,9 @@ Todd has not ruled on these. Each can be changed before the plan is written. Cal
 - **Browser test,** on fixtures: the Save control saves the open workspace and then shows `saved`. The Placements filter lists two jobs. One click accepts a group, and its rows leave the list. A dropped file shows as an item before its read ends.
 - **The real user,** last: after a read of a folder the owner chose, the Placements filter shows the groups. He accepts one group into a workspace and saves it with the Save control. `graph_neighbors` on that workspace's node returns the new members, and a search for the workspace's purpose lists it.
 
-## Proposed build steps
+## Build steps
+
+The owner approved this design on the hub on 2026-12-24 at 5:26 PM. The hub holds the four steps as s59 to s62, and each step below carries its id.
 
 Each "Needs" names the hub step it waits on. s39 to s42 are g8's steps, s43 to s46 are g9's, s47 to s50 are g13's, s32 is the vector index, and s52 is g10's panel step.
 
