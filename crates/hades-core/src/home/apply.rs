@@ -585,7 +585,7 @@ fn check_node(node: &Node) -> Result<(), String> {
 
 /// Run a query that returns one value. Each read below puts all it found in that
 /// one value, so no read leaves a cursor open inside the transaction.
-pub(super) async fn one(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
+async fn one(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
     query::query_single(db, aql, Some(&bind), ExecutionTarget::Writer)
         .await?
         .ok_or_else(|| ArangoError::Request("a home map read returned no value".into()))

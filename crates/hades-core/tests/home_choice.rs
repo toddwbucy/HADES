@@ -482,7 +482,7 @@ async fn a_choice_whose_row_left_the_map_is_dropped() {
 async fn the_501st_choice_is_refused() {
     with_home("choice_501", |pool| async move {
         let max = MAX_CHOICES as u32;
-        let ops = (1..=max + 1)
+        let ops = (1..=max + 110)
             .map(|n| add(n, "root", &format!("{n}.md"), file(n)))
             .collect();
         applied(&pool, 0, ops).await;
@@ -510,6 +510,18 @@ async fn the_501st_choice_is_refused() {
         let error = home::choices(&pool).await.unwrap_err();
         assert_eq!(error.to_string(), damaged);
         assert_eq!(listed(&pool).await.unwrap_err().to_string(), damaged);
+
+        // Past what one full call on a full map could make, the rows are not
+        // counted one by one.
+        let more: Vec<Value> = (max + 2..=max + 110)
+            .map(|n| stored_choice(&key(n), "include", json!([])))
+            .collect();
+        insert(&pool, CHOICES, &more).await;
+        let text = refusal(&pool, vec![], vec![unchoose(&key(1), None)]).await;
+        assert_eq!(
+            text,
+            refusal_text("one map holds at most 500 choices and this one would hold more than 600")
+        );
     })
     .await;
 }

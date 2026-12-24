@@ -10,7 +10,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
-use super::apply::one;
 use super::choice::{Choice, Choices, Rule, pattern_refusal};
 use super::list::{paths, take_page};
 use super::model::{ChooseParams, Unchoose};
@@ -19,7 +18,7 @@ use super::{
     CHOICES, FILES, FOLDERS, LIST_PAGE_BYTES, MAX_CHOICE_EDITS, MAX_CHOICES, MAX_NAME_BYTES,
     MAX_PATTERN_BYTES, MAX_PATTERNS, ROOT_KEY, Stop, database_error, in_transaction,
 };
-use crate::db::query::{self, ExecutionTarget};
+use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::HandlerError;
 
@@ -28,12 +27,39 @@ use crate::dispatch::HandlerError;
 /// rules and can never pass for a whole one.
 const CUT: usize = MAX_PATTERN_BYTES + 1;
 
+/// The most rows a call can leave when the map was not over its limit before.
+/// More were put there by hand, and nothing here goes through all of those.
+const MOST_AFTER_A_CALL: usize = MAX_CHOICES + MAX_CHOICE_EDITS;
+
+/// The working memory of one query on the server. A row put there by hand can be
+/// of any size, and the server loads a row before it cuts it. A query that needs
+/// more fails, and the call with it. The good rows of a full map are under 1 MiB.
+const SERVER_BYTES: usize = 32 * 1024 * 1024;
+
+/// The largest answer to one statement in the transaction. The largest that is
+/// asked for is three lists of 100 keys, about 11 KiB.
+const STATEMENT_BYTES: usize = 64 * 1024;
+
+/// The largest answer to [`read`]. JSON writes a character in at most six bytes,
+/// so a row is at most 6 * 65 for each of 16 patterns and for `node`, `rule`,
+/// `set_at` and `parent` (7,800), 6 * 255 for `name`, 254 for the key and about
+/// 300 of field names: under 10,000 bytes. 501 of those are 5,010,000 bytes.
+const READ_BYTES: usize = 5 * 1024 * 1024;
+
 /// Set and remove choices, all of them or none, and list the choices held.
 ///
 /// The largest call is [`MAX_CHOICE_EDITS`] rows. A row holds at most 1 KiB of
 /// pattern text ([`MAX_PATTERNS`] of [`MAX_PATTERN_BYTES`]) and is about 1.5 KiB,
 /// so the largest body sent to the database is about 150 KiB, or twice that
 /// when every character of a pattern needs a JSON escape.
+///
+/// What one call holds at most, its queries running one after the other:
+/// - The server: [`SERVER_BYTES`] for a query, and 32 MiB for the transaction
+///   (`db::transaction`), so 64 MiB.
+/// - This process: the answer of [`read`] as text and parsed ([`READ_BYTES`]
+///   twice, and about 2 MiB for the parsed structure), 500 paths of 4 KiB from
+///   `home::paths` (2 MiB), and a page of [`LIST_PAGE_BYTES`] built once and
+///   copied into the reply (2 MiB): 16 MiB.
 pub async fn choose(pool: &ArangoPool, params: ChooseParams) -> Result<Value, HandlerError> {
     check(&params)?;
     if !params.set.is_empty() || !params.remove.is_empty() {
@@ -131,7 +157,8 @@ fn choice_key(node: &str, rule: Rule) -> String {
 /// a row can leave it while this runs. Its choice then covers nothing, and the
 /// next call drops it.
 ///
-/// Each read gives one small value, whatever is stored.
+/// Each read gives one small value, whatever is stored, and every query goes
+/// through [`statement`], which bounds its memory.
 async fn edit(
     db: &ArangoPool,
     set: &[Choice],
@@ -152,7 +179,7 @@ async fn edit(
             })
             .collect();
         let aql = format!("FOR c IN {CHOICES} FILTER c._key IN @keys REMOVE c._key IN {CHOICES}");
-        write(db, &aql, json!({"keys": keys})).await?;
+        statement(db, &aql, json!({"keys": keys})).await?;
     }
     if !set.is_empty() {
         let now = now_stamp();
@@ -172,28 +199,38 @@ async fn edit(
         let aql = format!(
             "FOR d IN @docs INSERT d INTO {CHOICES} OPTIONS {{ overwriteMode: \"replace\" }}"
         );
-        write(db, &aql, json!({"docs": docs})).await?;
+        statement(db, &aql, json!({"docs": docs})).await?;
     }
 
     // Keys are random and never used again, so a choice whose row left the map
     // can cover nothing. Only a node that is a key is looked for: `root` needs no
     // row, and a damaged row stays to stop its readers, because dropping it could
     // be dropping an exclude.
+    //
+    // The scan stops one row past `MOST_AFTER_A_CALL`, and so does the count.
+    // With that many rows the call is refused below, whatever this dropped.
+    let limit = MOST_AFTER_A_CALL + 1;
     let aql = format!(
-        "FOR c IN {CHOICES} \
-           FILTER REGEX_TEST(c.node, \"^[0-9a-f]{{32}}$\") \
-           FILTER LENGTH(FOR d IN {FOLDERS} FILTER d._key == c.node LIMIT 1 RETURN 1) == 0 \
-           FILTER LENGTH(FOR d IN {FILES} FILTER d._key == c.node LIMIT 1 RETURN 1) == 0 \
+        "FOR c IN {CHOICES} LIMIT {limit} \
+           LET node = LEFT(c.node, {CUT}) \
+           FILTER REGEX_TEST(node, \"^[0-9a-f]{{32}}$\") \
+           FILTER LENGTH(FOR d IN {FOLDERS} FILTER d._key == node LIMIT 1 RETURN 1) == 0 \
+           FILTER LENGTH(FOR d IN {FILES} FILTER d._key == node LIMIT 1 RETURN 1) == 0 \
            REMOVE c._key IN {CHOICES}"
     );
-    write(db, &aql, json!({})).await?;
+    statement(db, &aql, json!({})).await?;
 
-    let aql = format!("FOR c IN {CHOICES} COLLECT WITH COUNT INTO held RETURN held");
-    let held = one(db, &aql, json!({})).await?;
-    let held = held
+    let aql = format!("RETURN LENGTH(FOR c IN {CHOICES} LIMIT {limit} RETURN 1)");
+    let held = statement(db, &aql, json!({}))
+        .await?
         .as_u64()
         .ok_or_else(|| ArangoError::Request("a home map read returned no count".into()))?;
     if held > MAX_CHOICES as u64 {
+        let held = if held > MOST_AFTER_A_CALL as u64 {
+            format!("more than {MOST_AFTER_A_CALL}")
+        } else {
+            held.to_string()
+        };
         return Err(Stop::Refused(refused(
             "set",
             format!("one map holds at most {MAX_CHOICES} choices and this one would hold {held}"),
@@ -202,9 +239,28 @@ async fn edit(
     Ok(())
 }
 
-async fn write(db: &ArangoPool, aql: &str, bind: Value) -> Result<(), ArangoError> {
-    query::query(db, aql, Some(&bind), None, false, ExecutionTarget::Writer).await?;
-    Ok(())
+/// Run one statement of the transaction, and give the one value it returns,
+/// `null` when it returns none.
+///
+/// Sent straight to the cursor endpoint, because `query::query` sets no memory
+/// limit. One value is one batch, so no cursor stays open on the server.
+async fn statement(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
+    let mut answer = db
+        .writer()
+        .clone()
+        .with_response_limit(STATEMENT_BYTES)?
+        .post(
+            "cursor",
+            &json!({
+                "query": aql, "bindVars": bind, "batchSize": 1, "memoryLimit": SERVER_BYTES,
+                "options": {"maxRuntime": 60},
+            }),
+        )
+        .await?;
+    let rows = answer["result"]
+        .as_array_mut()
+        .ok_or_else(|| ArangoError::Request("a home map statement returned no list".into()))?;
+    Ok(rows.pop().unwrap_or_default())
 }
 
 /// Refuse a choice on a row that is not there to be chosen.
@@ -220,7 +276,7 @@ async fn check_nodes(db: &ArangoPool, set: &[Choice]) -> Result<(), Stop> {
            FILTER d._key IN @nodes AND d.present == true RETURN d._key) \
          RETURN {{ folders, closed, files }}"
     );
-    let found = one(db, &aql, json!({"nodes": nodes})).await?;
+    let found = statement(db, &aql, json!({"nodes": nodes})).await?;
     let holds = |field: &str, node: &str| {
         found[field]
             .as_array()
@@ -256,9 +312,9 @@ async fn check_nodes(db: &ArangoPool, set: &[Choice]) -> Result<(), Stop> {
 ///
 /// The query bounds the answer before it is sent, whatever is stored: at most
 /// one row more than a map holds, `null` for a list of too many patterns, and
-/// every text cut. The worst damaged row, all of it characters that JSON writes
-/// in six bytes, is under 10 KiB with the fields that the reply adds, so the
-/// answer is under 5 MiB. A good row is about 1.5 KiB.
+/// every text cut. See [`READ_BYTES`] for the sum and [`SERVER_BYTES`] for what
+/// the server may use. The rows come in key order from the primary index, so
+/// the server sorts nothing.
 async fn read(pool: &ArangoPool, more: &str) -> Result<Vec<(Choice, Value)>, HandlerError> {
     // The patterns are cut in an inline expression and not in a subquery: the
     // server runs a subquery whichever side of the `?` it stands on, and a `FOR`
@@ -272,10 +328,19 @@ async fn read(pool: &ArangoPool, more: &str) -> Result<Vec<(Choice, Value)>, Han
                : null{more} }}",
         limit = MAX_CHOICES + 1,
     );
-    let rows = query::query(pool, &aql, None, None, false, ExecutionTarget::Reader)
+    let limits = FoldLimits {
+        batch_size: MAX_CHOICES as u32 + 1,
+        response_bytes: READ_BYTES,
+        max_rows: MAX_CHOICES as u64 + 1,
+        server_memory_bytes: SERVER_BYTES as u64,
+    };
+    let keep = |rows: &mut Vec<Value>, row| {
+        rows.push(row);
+        Ok(())
+    };
+    let rows = query::query_fold(pool, &aql, json!({}), limits, Vec::new(), keep, ())
         .await
-        .map_err(|source| database_error(source, "reading the choices of the home map"))?
-        .results;
+        .map_err(|source| database_error(source, "reading the choices of the home map"))?;
     checked(rows)
 }
 
@@ -325,8 +390,8 @@ async fn reply(pool: &ArangoPool) -> Result<Value, HandlerError> {
     );
     let rows = read(pool, &place).await?;
 
-    // One path for each choice at most. The mapper reads a folder by its full
-    // path, which Linux holds to 4 KiB, so this answer is 2 MiB at most.
+    // One path for each choice at most, and `paths` answers none that is too long
+    // or too deep. A choice there is shown without its path, see `entry`.
     let folders: BTreeSet<String> = rows
         .iter()
         // A node without a row is not asked for: `paths` would log it as damage.
@@ -339,20 +404,33 @@ async fn reply(pool: &ArangoPool) -> Result<Value, HandlerError> {
     let folders: Vec<String> = folders.into_iter().collect();
     let paths = paths(pool, &folders).await?;
 
-    let entries = rows
-        .iter()
-        .filter_map(|(choice, row)| entry(choice, row, &paths))
-        .collect();
-    let (choices, more) = take_page(entries, MAX_CHOICES, LIST_PAGE_BYTES);
+    let (choices, more) = take_page(entries(&rows, &paths), MAX_CHOICES, LIST_PAGE_BYTES);
     Ok(json!({"choices": choices, "more": more}))
+}
+
+/// The entries of the reply, up to the first one that passes the page's bytes.
+///
+/// 500 long paths are more than a page. The one entry too many is what tells
+/// `take_page` that the list was cut.
+fn entries(rows: &[(Choice, Value)], paths: &HashMap<String, String>) -> Vec<Value> {
+    let mut used = 0;
+    rows.iter()
+        .filter_map(|(choice, row)| entry(choice, row, paths))
+        .take_while(|entry| {
+            let open = used <= LIST_PAGE_BYTES;
+            used += entry.to_string().len();
+            open
+        })
+        .collect()
 }
 
 /// One entry of the reply.
 ///
 /// `None` when the choice's row has left the map: the choice covers nothing, has
 /// no kind and no path to show, and the next call that changes something drops
-/// it. A row with no way up to the home folder is shown without `path`, as in
-/// `home_list`, so that a choice that is held is not hidden.
+/// it. A row for which `home::paths` has no answer, because its way up is broken,
+/// too deep or too long, is shown without `path`, as in `home_list`. It fails no
+/// call, and a choice that is held is not hidden.
 fn entry(choice: &Choice, row: &Value, paths: &HashMap<String, String>) -> Option<Value> {
     let (kind, present, path) = if choice.node == ROOT_KEY {
         // Present before the first batch makes its row, too.
@@ -387,6 +465,7 @@ fn entry(choice: &Choice, row: &Value, paths: &HashMap<String, String>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor_mock::{Mock, Reply};
 
     const NODE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -503,6 +582,96 @@ mod tests {
             row[field] = value;
             stops(vec![answered(0), row.clone()], &row["key"]);
         }
+    }
+
+    /// The answers of a call that sets one folder's choice and finds `held` rows
+    /// after it: begin, the nodes, the write, the rows that left, the count.
+    fn up_to_the_count(held: usize) -> Vec<Reply> {
+        let cursor = |result: Value| Reply::page(json!({"result": result, "hasMore": false}));
+        vec![
+            Reply::page(json!({"result": {"id": "1", "status": "running"}})),
+            cursor(json!([{"folders": [NODE], "closed": [], "files": []}])),
+            cursor(json!([])),
+            cursor(json!([])),
+            cursor(json!([held])),
+        ]
+    }
+
+    fn set_one() -> ChooseParams {
+        ChooseParams {
+            set: vec![include(NODE, &[])],
+            ..ChooseParams::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn every_query_of_a_call_has_a_memory_limit() {
+        let mut replies = up_to_the_count(1);
+        replies.push(Reply::page(
+            json!({"result": {"id": "1", "status": "committed"}}),
+        ));
+        // No row of the map any more, so no path is asked for.
+        let row = json!({
+            "key": format!("{NODE}-include"), "node": NODE, "rule": "include", "patterns": [],
+            "set_at": "", "folder": null, "file": null,
+        });
+        replies.push(Reply::page(json!({"result": [row], "hasMore": false})));
+        let mut mock = Mock::new(replies).await;
+
+        let reply = choose(&mock.pool, set_one()).await.unwrap();
+        assert_eq!(reply, json!({"choices": [], "more": false}));
+
+        mock.event("POST transaction/begin").await;
+        for _ in 0..4 {
+            let query = mock.event("POST cursor").await;
+            assert_eq!(query["memoryLimit"], SERVER_BYTES, "{query}");
+        }
+        mock.event("PUT transaction/1").await;
+        let query = mock.event("POST cursor").await;
+        assert_eq!(query["memoryLimit"], SERVER_BYTES, "{query}");
+    }
+
+    #[tokio::test]
+    async fn too_many_rows_drop_the_transaction() {
+        for (held, text) in [(501, "501"), (600, "600"), (601, "more than 600")] {
+            let mut replies = up_to_the_count(held);
+            replies.push(Reply::page(
+                json!({"result": {"id": "1", "status": "aborted"}}),
+            ));
+            let mut mock = Mock::new(replies).await;
+            let error = choose(&mock.pool, set_one()).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid parameter 'set': one map holds at most 500 choices and this one \
+                     would hold {text}. Nothing was changed"
+                )
+            );
+            mock.event("POST transaction/begin").await;
+            for _ in 0..4 {
+                mock.event("POST cursor").await;
+            }
+            mock.event("DELETE transaction/1").await;
+        }
+    }
+
+    #[test]
+    fn a_reply_is_not_built_past_its_page() {
+        let paths = HashMap::from([(NODE.to_string(), "p".repeat(4_000))]);
+        let row = json!({"file": {"present": true, "parent": NODE, "name": "a.md"}});
+        let rows = vec![(include(&"a".repeat(32), &[]), row); MAX_CHOICES];
+        let built = entries(&rows, &paths);
+        let size: usize = built.iter().map(|entry| entry.to_string().len()).sum();
+        assert!(
+            size > LIST_PAGE_BYTES && size < LIST_PAGE_BYTES + 8 * 1024,
+            "{size}"
+        );
+        // One was built that the page does not hold, so the cut is reported.
+        let (page, more) = take_page(built.clone(), MAX_CHOICES, LIST_PAGE_BYTES);
+        assert_eq!((page.len(), more), (built.len() - 1, true));
+
+        let few = entries(&rows[..3], &paths);
+        assert_eq!(few.len(), 3);
     }
 
     #[test]
