@@ -44,6 +44,9 @@ pub struct SetupRecord {
     pub database: Option<String>,
     pub tier: ClientTier,
     pub schema_sha256: Option<String>,
+    /// The shared account that this setup shuts out of the database. A second
+    /// run under another one would leave the database open to that one.
+    pub service_account: String,
     /// `random_hex(16)`, also written into the mark.
     pub setup_id: String,
     /// The first step that is not acknowledged.
@@ -526,6 +529,7 @@ mod tests {
             database: Some("laptop_kb".into()),
             tier: ClientTier::Read,
             schema_sha256: None,
+            service_account: "hades".into(),
             setup_id: "00ff".into(),
             next: AddStep::PasswordFile,
             in_flight: true,
@@ -721,12 +725,14 @@ mod tests {
                 "name",
                 "next",
                 "schema_sha256",
+                "service_account",
                 "setup_id",
                 "tier",
                 "token_sha256"
             ]
         );
         assert_eq!(json["next"], "password_file");
+        assert_eq!(json["service_account"], "hades");
 
         // The password file beside it is not a record.
         users
@@ -745,6 +751,17 @@ mod tests {
                 "{m}"
             );
         }
+
+        // Without the shared account the record is unusable: a default would
+        // be a guess about which account the database is closed to.
+        let mut without = json.clone();
+        without.as_object_mut().unwrap().remove("service_account");
+        std::fs::write(&path, without.to_string()).unwrap();
+        let m = format!("{:#}", users.record("laptop").unwrap_err());
+        assert!(
+            m.contains("laptop.setup.json") && m.contains("service_account"),
+            "{m}"
+        );
 
         assert!(users.remove_record("laptop").unwrap());
         assert!(!users.remove_record("laptop").unwrap());

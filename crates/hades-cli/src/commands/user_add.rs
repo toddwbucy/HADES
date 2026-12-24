@@ -166,6 +166,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 database: request.database.clone(),
                 tier: request.tier,
                 schema_sha256: request.schema_sha256.clone(),
+                service_account: admin.service_account.clone(),
                 setup_id: random_hex(16)?,
                 next: AddStep::Account,
                 in_flight: false,
@@ -236,6 +237,8 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             "its tier"
         } else if record.schema_sha256 != request.schema_sha256 {
             "its schema"
+        } else if record.service_account != self.admin.service_account {
+            "its shared account"
         } else {
             return Ok(());
         };
@@ -245,10 +248,12 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         };
         let tier = clap::ValueEnum::to_possible_value(&record.tier);
         Err(refusal(format!(
-            "a setup of user '{}' is unfinished. It was started with {database} and tier {}, and \
-             this run differs in {other}. Run it as it was started, or clear it with `{}`",
+            "a setup of user '{}' is unfinished. It was started with {database} and tier {}, with \
+             the shared account '{}', and this run differs in {other}. Run it as it was started, \
+             or clear it with `{}`",
             record.name,
             tier.as_ref().map_or("unknown", |t| t.get_name()),
+            record.service_account,
             self.remove_command()
         )))
     }
@@ -310,20 +315,21 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         let why = match (exists, self.record.next > step) {
             (true, true) | (false, false) => return Ok(()),
             (true, false) if self.record.next == step && self.record.in_flight => {
+                // Only what is known: the run may have died before the grant.
                 let wall = if step == AddStep::Database {
                     format!(
-                        ". The earlier run first gave the shared account '{}' `none` on it. If the \
-                         database is not this setup's: {}",
-                        self.admin.service_account,
+                        "If the earlier run got as far as its first request, the shared account \
+                         '{}' holds `none` on it. {}. ",
+                        self.record.service_account,
                         self.clear_hint(made)
                     )
                 } else {
                     String::new()
                 };
                 format!(
-                    "the earlier run stopped while ArangoDB was making {what} '{made}'. It exists \
-                     now, and this command cannot tell who made it. Clear the setup with \
-                     `{remove}`{wall}"
+                    "the earlier run stopped while {what} '{made}' was being made. It exists now, \
+                     and this command cannot tell who made it. {wall}Clear the setup with \
+                     `{remove}`"
                 )
             }
             (true, false) => {
@@ -660,6 +666,7 @@ mod tests {
                 database: Some("laptop_kb".into()),
                 tier: ClientTier::Read,
                 schema_sha256,
+                service_account: "hades".into(),
                 setup_id: fx.arango.mark("laptop_kb").unwrap().setup_id,
                 next: AddStep::Client,
                 in_flight: false,
@@ -933,6 +940,34 @@ mod tests {
         }
     }
 
+    /// The database is closed to the account that the setup started with. Under
+    /// another one it would be open to that one until `Grants`.
+    #[tokio::test]
+    async fn a_second_run_with_another_shared_account_is_refused() {
+        // `hades2` exists, so only the record stands in the way.
+        let fx = Fx::with(FakeArango::new().with_account("hades2"));
+        fx.arango.lose_ack("apply_schema");
+        failure(&fx, "laptop_kb").await;
+        assert_eq!(record(&fx).service_account, "hades");
+        let before = fx.arango.writes();
+        let mut admin = fx.admin();
+        admin.service_account = "hades2".into();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let m = format!("{:#}", add(&admin, &request).await.unwrap_err());
+        assert_eq!(fx.arango.writes(), before, "{m}");
+        for part in [
+            "the shared account 'hades'",
+            "its shared account",
+            "hades user remove laptop --force",
+        ] {
+            assert!(m.contains(part), "{part}: {m}");
+        }
+        assert!(m.ends_with("Nothing was changed."), "{m}");
+        drop(admin);
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
     // ── nothing is adopted ─────────────────────────────────────────
 
     #[tokio::test]
@@ -983,7 +1018,9 @@ mod tests {
             let first = failure(&fx, "laptop_kb").await;
             let m = refusal(&fx, "laptop_kb").await;
             assert!(
-                m.contains("the earlier run stopped while ArangoDB was making"),
+                m.contains(&format!(
+                    "the earlier run stopped while {what} was being made"
+                )),
                 "{m}"
             );
             assert!(
@@ -995,8 +1032,10 @@ mod tests {
                 assert!(first.contains("it is not known whether"), "{first}");
                 assert!(!first.contains("made by something else"), "{first}");
                 assert!(
-                    m.contains("gave the shared account 'hades' `none` on it")
-                        && m.contains("DELETE /_api/user/hades/database/laptop_kb"),
+                    m.contains(
+                        "If the earlier run got as far as its first request, \
+                         the shared account 'hades' holds `none` on it"
+                    ) && m.contains("DELETE /_api/user/hades/database/laptop_kb"),
                     "{m}"
                 );
             }
