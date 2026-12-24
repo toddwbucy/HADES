@@ -71,6 +71,8 @@ RUN_FILES = {"run.json", ".run.json.tmp"}
 SHORTEST_PASSWORD = 16
 # The mark on the account that init-account makes. Only one with it is reset (s33).
 MADE_BY = "hades-backup"
+# How a refusal speaks of that file. What was typed there is never shown (s33).
+ROOT_PASSWORD_FILE = "the file named with --root-password-file"
 NOTIFY_SECONDS = 60
 # The files of a plain export besides its .jsonl files. The last is what
 # private_file() leaves behind when it is killed.
@@ -319,9 +321,13 @@ def check_password(password: str, source: str) -> None:
         raise Refused(f"the password in {source} holds a space or a control character")
 
 
-def read_password(path: Path, shortest: int = 0) -> str:
-    """The password in a private file. `shortest` is for the backup account's (s33)."""
-    source = f"the password file {path}"
+def read_password(path: Path, shortest: int = 0, about: str | None = None) -> str:
+    """The password in a private file. `shortest` is for the backup account's (s33).
+
+    A refusal names the path, or says `about` in its place. Of an error of the
+    system only its strerror is passed on: its text holds the path.
+    """
+    source = about or f"the password file {path}"
     try:
         # Owner and mode are read from the open file, so it cannot be swapped
         # between the check and the read. O_NONBLOCK: a FIFO must not hang a run.
@@ -362,7 +368,8 @@ def root_password(args: argparse.Namespace, environ: Mapping[str, str]) -> str:
     if not password:
         if args.root_password_file is None:
             raise Refused(f"no root password: set {name} or name --root-password-file")
-        return read_password(Path(args.root_password_file))
+        # A person may type the password itself where the name belongs (s33).
+        return read_password(Path(args.root_password_file), about=ROOT_PASSWORD_FILE)
     check_password(password, name)
     try:
         password.encode("utf-8")
@@ -1709,7 +1716,8 @@ def check_password_place(cfg: Config, args: argparse.Namespace) -> None:
             with contextlib.suppress(FileNotFoundError):
                 # It would be replaced, and may be the only copy (s33).
                 if os.path.samefile(args.root_password_file, path):
-                    raise Refused(f"HADES_BACKUP_PASSWORD_FILE names {path}, which holds the root password")
+                    raise Refused(f"HADES_BACKUP_PASSWORD_FILE leads to {ROOT_PASSWORD_FILE}, "
+                                  "which holds the root password")
         with open_checked(path.parent, f"the password file {path}") as (_, folder):
             if exists(folder, path.name) and stat.S_ISDIR(
                     os.stat(path.name, dir_fd=folder, follow_symlinks=False).st_mode):

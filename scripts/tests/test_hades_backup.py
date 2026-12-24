@@ -2207,6 +2207,55 @@ class ArgumentTest(BackupTest):
             with self.subTest(command=args[0], count=len(args)):
                 self.assert_not_shown("hades-backup " + args[0], *args)
 
+    def assert_file_not_shown(self, typed, text, commands=("init-account", "restore")):
+        """Refused for the file named with --root-password-file, whose name is not shown."""
+        rest = {"init-account": [], "restore": ["--database", "alpha_kb", "--as", "alpha_check"]}
+        for command in commands:
+            with self.subTest(command=command, text=text):
+                done = self.fx.run(command, *rest[command], "--root-password-file", str(typed))
+                self.assertEqual(done.returncode, 2)
+                self.assertFalse(self.TYPED in done.stdout + done.stderr, "what was typed is shown")
+                refused = self.fx.data(done)["refused"]
+                self.assertIn("the file named with --root-password-file", refused)
+                self.assertIn(text, refused)
+                self.assertEqual((self.fx.requests(), self.fx.calls()), ([], []))
+
+    def test_a_password_in_the_place_of_its_file_is_not_shown(self):
+        self.assert_file_not_shown(self.TYPED, "cannot be read: No such file or directory")
+        self.assert_file_not_shown(f"{self.TYPED}/{self.TYPED}", "cannot be read: No such file or directory")
+        self.assert_file_not_shown(self.TYPED * 20, "cannot be read: File name too long")
+
+    def test_a_root_password_file_is_refused_without_its_name(self):
+        path = self.fx.root / self.TYPED
+        path.touch(mode=0o600)
+        for raw, text in ((b"fake@root\n", "holds an @"), (b"fake root\n", "a space or a control character"),
+                          (b"\n", "is empty"), (b"fake\xffroot\n", "is not UTF-8 text")):
+            path.write_bytes(raw)
+            self.assert_file_not_shown(path, text)
+        path.write_text("fake-root\n")
+        path.chmod(0o644)
+        self.assert_file_not_shown(path, "its mode must be 0600")
+        self.assert_file_not_shown(path / "x", "cannot be read: Not a directory")
+        path.unlink()
+        path.mkdir()
+        self.assert_file_not_shown(path, "cannot be read: Is a directory")
+        path.rmdir()
+        path.symlink_to(path)
+        self.assert_file_not_shown(path, "cannot be read: Too many levels of symbolic links")
+
+    def test_the_root_password_file_as_the_new_password_file_is_not_shown(self):
+        path = self.fx.root / self.TYPED
+        path.touch(mode=0o600)
+        path.write_text(self.fx.root_password)
+        self.fx.env["HADES_BACKUP_PASSWORD_FILE"] = str(path)
+        self.assert_file_not_shown(path, "HADES_BACKUP_PASSWORD_FILE", ["init-account"])
+
+    def test_the_backup_password_file_is_still_named(self):
+        # Its path comes from the settings.
+        self.fx.password_file.chmod(0o644)
+        self.assertIn(f"the password file {self.fx.password_file} is open to others",
+                      self.fx.data(self.fx.run("run"))["refused"])
+
     def test_a_subcommand_that_does_not_exist_is_not_shown(self):
         for args in ([self.TYPED], ["--root-password", self.TYPED, "init-account"], []):
             with self.subTest(count=len(args)):
