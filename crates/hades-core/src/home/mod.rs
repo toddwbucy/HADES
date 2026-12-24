@@ -2,13 +2,16 @@
 //! in that user's own database (g13 step 1).
 //!
 //! This module holds what every side of the map has to agree on: the names and
-//! limits below, the pure [`rules`], and the wire types in [`model`]. Nothing
-//! here touches a database. The collections come from
+//! limits below, the pure [`rules`], and the wire types in [`model`]. [`apply()`]
+//! is the only writer of the map. The collections come from
 //! `config/schemas/home.yaml`, and the JSON in `testdata/home/` is the wire
 //! contract that the writer, the reader and the front end test against.
 
+mod apply;
 pub mod model;
 pub mod rules;
+
+pub use apply::apply;
 
 /// One row per folder.
 pub const FOLDERS: &str = "home_folders";
