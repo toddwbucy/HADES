@@ -395,9 +395,16 @@ fn check_certificate(
     }
     let mut not_after = None;
     if let Some(date) = &entry.cert_not_after {
-        // The parse error is dropped: the message says what the form is.
-        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .ok()
+        // The form is checked first because chrono alone reads `28-03-29` as
+        // the year 28. Its parse error is dropped: the message says the form.
+        let well_formed = date.len() == 10
+            && date.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        let date = well_formed
+            .then(|| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+            .flatten()
             .with_context(|| {
                 format!(
                     "{}: cert_not_after must be a date written as YYYY-MM-DD",
@@ -949,6 +956,36 @@ mod tests {
             );
             assert!(bad.is_empty() || !m.contains(bad), "{bad:?}: {m}");
         }
+    }
+
+    /// g9: chrono alone takes one-digit months, leading spaces and a year of
+    /// two digits. Every value is tried, so a failure lists all that got in.
+    #[test]
+    fn an_end_date_is_held_to_its_ten_character_form() {
+        let alpha = entry("alpha", "read", ALPHA);
+        let mut accepted = Vec::new();
+        for bad in [
+            "2029-3-8",
+            " 2029-03-28",
+            "28-03-29",
+            "2029-03-28T00:00:00",
+            "2029-02-30",
+        ] {
+            let (_dir, path) = write(&format!(
+                "clients:\n{alpha}    cert_sha256: {CERT_B}\n    cert_not_after: \"{bad}\"\n"
+            ));
+            let Err(e) = ClientSet::load(&path) else {
+                accepted.push(bad);
+                continue;
+            };
+            let m = format!("{e:#}");
+            assert!(
+                m.contains("'alpha'") && m.contains("YYYY-MM-DD"),
+                "{bad:?}: {m}"
+            );
+            assert!(!m.contains(bad), "{bad:?}: {m}");
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
     }
 
     #[test]
