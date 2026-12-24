@@ -340,7 +340,8 @@ there.
 
 **Known gap: the rule sees the row count, not the vectors.** After a change to another
 model of the same vector length and a forced re-ingest, the rule answers `kept`, and
-`hades db create-index --force` retrains the index on the new vectors.
+`hades db create-index --force` retrains the index on the new vectors. Until then a
+search through the index may miss more rows, and the answer does not say so.
 
 **Known gap: an index fixes the vector length.** On ArangoDB 3.12.11 a collection with
 a vector index refuses a row whose vector has another length. So after a change to an
