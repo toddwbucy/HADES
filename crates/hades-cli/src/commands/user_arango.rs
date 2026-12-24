@@ -1729,7 +1729,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_agent_check_names_every_side_door() {
-        // Review Focus 2.
+        // Each of these would let an agent change more than the workspace, or
+        // stop it from writing there, while the other grants look right. The
+        // check must not call such an account clean (g8).
         let differs = |arango: FakeArango| async move {
             agent_grant_differences(&arango, "laptop_agent", Some("laptop_kb"))
                 .await
@@ -1824,8 +1826,9 @@ mod tests {
                 "'laptop_agent' holds ro on _system, expected none",
                 "'laptop_agent' holds rw on 'other_kb', expected no grant",
                 "'laptop_agent' holds ro on every database by default, expected none",
-                // ArangoDB answers with what the account gets, so the line
-                // above brings this one along.
+                // No grant on collection `*` of database `*` was set. The fake
+                // answers with the highest grant that decides there, and `ro`
+                // on `_system` and `ro` on `*` each bring this line along.
                 "'laptop_agent' holds ro on every collection by default, expected none",
                 "'laptop_agent' holds ro on 'laptop_kb/hades_ws_entries', expected rw",
                 "collection 'hades_ws_proposals' does not exist in 'laptop_kb'",
@@ -2210,7 +2213,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(arango.collection_grants(agent, database).await.is_err());
+        arango.collection_grants(agent, database).await.unwrap_err();
 
         // A new one has no collection grant, and none by default.
         arango.create_account(agent, &password).await.unwrap();
@@ -2220,7 +2223,8 @@ mod tests {
             arango.default_collection_grant(agent).await.unwrap(),
             Grant::None
         );
-        assert!(arango.collection_grants(agent, gone).await.is_err());
+        // `unwrap_err` shows the grants when there is no error.
+        arango.collection_grants(agent, gone).await.unwrap_err();
 
         // Before the store exists. So the collections come first.
         assert!(!fresh.contains_key(workspace::ENTRIES), "{fresh:?}");
@@ -2257,9 +2261,9 @@ mod tests {
             );
         }
         let held = arango.collection_grants(agent, database).await.unwrap();
-        assert_eq!(held["*"], Grant::Ro);
+        assert_eq!(held.get("*"), Some(&Grant::Ro), "{held:?}");
         for name in workspace::COLLECTIONS {
-            assert_eq!(held[name], Grant::Rw, "{name}");
+            assert_eq!(held.get(name), Some(&Grant::Rw), "{name}: {held:?}");
         }
         assert!(
             arango
@@ -2280,14 +2284,40 @@ mod tests {
         let again = arango.collection_grants(agent, database).await.unwrap();
         assert!(all_unset(&again), "{again:?}");
 
-        // The side door that no listing shows. It is shut again, because the
-        // server test goes on with this account.
-        for grant in [Grant::Rw, Grant::None] {
+        // A revoked account keeps an explicit `none` and nothing else.
+        set_agent_grants(arango, agent, Some(database))
+            .await
+            .unwrap();
+        revoke_agent_grants(arango, agent, database).await.unwrap();
+        let revoked = arango.explicit_grants(agent).await.unwrap();
+        assert_eq!(revoked.get(database), Some(&Grant::None), "{revoked:?}");
+        let left = arango.collection_grants(agent, database).await.unwrap();
+        assert!(all_unset(&left), "{left:?}");
+        assert_eq!(
+            agent_grant_differences(arango, agent, None).await.unwrap(),
+            [""; 0]
+        );
+
+        // The side door that no listing shows, on an account that holds what
+        // an agent account holds: `none` on database `*` must not hide it. It
+        // is shut again, because the server test goes on with this account.
+        set_agent_grants(arango, agent, Some(database))
+            .await
+            .unwrap();
+        let open = format!("'{agent}' holds rw on every collection by default, expected none");
+        for (grant, want) in [(Grant::Rw, vec![open]), (Grant::None, vec![])] {
             arango
                 .set_collection_grant(agent, "*", "*", grant)
                 .await
                 .unwrap();
             assert_eq!(arango.default_collection_grant(agent).await.unwrap(), grant);
+            assert_eq!(
+                agent_grant_differences(arango, agent, Some(database))
+                    .await
+                    .unwrap(),
+                want,
+                "with {grant} on collection '*' of database '*'"
+            );
         }
     }
 
@@ -2506,14 +2536,17 @@ mod tests {
                 .await
                 .unwrap();
             let granted = arango.collection_grants(agent, database).await.unwrap();
-            assert_eq!(granted[workspace::ENTRIES], Grant::Rw);
+            let entries = granted.get(workspace::ENTRIES);
+            assert_eq!(entries, Some(&Grant::Rw), "{granted:?}");
             root.delete(&format!("collection/{}", workspace::ENTRIES))
                 .await
                 .unwrap();
             arango.make_workspace_store(database).await.unwrap();
             let remade = arango.collection_grants(agent, database).await.unwrap();
-            assert_eq!(remade[workspace::ENTRIES], Grant::Unset);
-            assert_eq!(remade[workspace::EVENTS], Grant::Rw, "the others stay");
+            let entries = remade.get(workspace::ENTRIES);
+            assert_eq!(entries, Some(&Grant::Unset), "{remade:?}");
+            let events = remade.get(workspace::EVENTS);
+            assert_eq!(events, Some(&Grant::Rw), "the others stay: {remade:?}");
             let meta = root.get("document/hades_schema/meta").await.unwrap();
             assert!(
                 !meta["relation_order"].as_array().unwrap().is_empty(),

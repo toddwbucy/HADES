@@ -562,8 +562,9 @@ mod tests {
 
     #[test]
     fn every_workspace_collection_has_one_agent_grant() {
-        // Review Focus 1. A collection without a row would be read-only for
-        // agents without a word.
+        // Whoever adds a workspace collection must also decide what agents may
+        // do in it. Without a row it would be read-only for them, and nothing
+        // would say so (g8).
         let mut granted: Vec<&str> = AGENT_GRANTS.iter().map(|(name, _)| *name).collect();
         let mut held = COLLECTIONS.to_vec();
         granted.sort_unstable();
