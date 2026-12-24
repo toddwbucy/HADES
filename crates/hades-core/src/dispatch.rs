@@ -1997,7 +1997,10 @@ mod handlers {
                 batch_size: 1,
                 response_bytes: super::TEXT_REPLY_BYTES,
                 max_rows: 1,
-                // The hex form alone is twice the text.
+                // Not a bound on the server's memory for one call. ArangoDB
+                // counts a value when it is stored in a block's register, and
+                // not the temporary strings of `TO_HEX`, `SUBSTRING_BYTES` and
+                // the attribute reads.
                 server_memory_bytes: 256 * 1024 * 1024,
             },
             None::<TextRow>,

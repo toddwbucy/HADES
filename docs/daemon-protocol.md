@@ -439,7 +439,7 @@ The response has exactly these fields:
 | Field          | Meaning |
 |----------------|---------|
 | `document_id`  | The id of the request |
-| `content_hash` | The hash of the file the document was read from, as stored when it was read. Null for a document that was not read from a file, and for one whose file changed while it was read. A new extraction of an unchanged file changes the text and not this hash |
+| `content_hash` | The hash of the file the document was read from, as stored when it was read. Null when the row holds no such hash, for example for a document that was not read from a file. A new extraction of an unchanged file can change the text and does not change this hash |
 | `total_bytes`  | Length of the whole stored text |
 | `offset`       | Where this part starts |
 | `next`         | Where the next part starts, or null when this part reaches the end |
@@ -452,10 +452,12 @@ The parts from 0, joined, are the stored text byte for byte. An `offset` equal
 to `total_bytes` gives an empty `text` and a null `next`.
 
 The database server cuts the part. The daemon reads at most 2 MiB of its reply,
-and the query may use 256 MiB on the server. A text longer than one part is not
-refused: its first part comes back with the total and `next`. A text that the
-server cannot cut within its memory limit is refused with `TEXT_TOO_LARGE`. The
-server reads the whole text for each part, whatever the `size`.
+and the query runs with a memory limit of 256 MiB. That limit does not count
+every temporary string the server builds, so one call can use more memory than
+that. When the limit stops the query, the call is refused with `TEXT_TOO_LARGE`.
+The server reads the whole text for each part, whatever the `size`. A text
+longer than one part is not refused for that: its first part comes back with the
+total and `next`.
 
 | Refused | Code |
 |---------|------|
