@@ -16,6 +16,7 @@ use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
 use crate::db::query::{self, FoldLimits};
+use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
 use crate::dispatch::{HandlerError, db_graph_list, kg_create};
 use crate::reading::record_hash;
@@ -279,6 +280,25 @@ fn no_document(error: &ArangoError) -> bool {
         )
 }
 
+/// Whether ArangoDB refused a change because its transaction is full (g8).
+/// Error 32 alone does not say so: a query that needs too much memory gets the
+/// same number, and only the text tells them apart.
+fn too_large(error: &HandlerError) -> bool {
+    matches!(
+        error,
+        HandlerError::Query {
+            source: ArangoError::Api { error_num: 32, message, .. },
+            ..
+        } if names_transaction_size(message)
+    )
+}
+
+fn names_transaction_size(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("transaction size limit")
+}
+
 pub(super) fn missing(collection: &str, key: &str) -> HandlerError {
     HandlerError::DocumentNotFound {
         collection: collection.into(),
@@ -435,7 +455,8 @@ pub async fn write(pool: &ArangoPool, request: WriteRequest) -> Result<Value, Ha
         }
         _ => {}
     }
-    transact(pool, call, Operation::Write(request.operation), prepared).await
+    let operation = Operation::Write(request.operation);
+    transact(pool, call, operation, prepared, MAX_TRANSACTION_BYTES).await
 }
 
 /// The first result of a request whose id already has an event.
@@ -454,6 +475,28 @@ async fn replayed(pool: &ArangoPool, call: &Call) -> Result<Option<Value>, Handl
 /// Run one decision, which the service layer holds for the credential that owns
 /// the database.
 pub async fn decide(pool: &ArangoPool, request: DecideRequest) -> Result<Value, HandlerError> {
+    decide_in(pool, request, MAX_TRANSACTION_BYTES).await
+}
+
+/// As `decide`, in a transaction that holds at most `transaction_bytes` of
+/// changes. For tests only (g8 step 1): a `delete` passes the real limit only
+/// with some 100,000 rows, which is more than a test database can be given. It
+/// goes away with the one-transaction `delete`, which s40 replaces with a
+/// staged one.
+#[cfg(feature = "test-support")]
+pub async fn decide_within(
+    pool: &ArangoPool,
+    request: DecideRequest,
+    transaction_bytes: u64,
+) -> Result<Value, HandlerError> {
+    decide_in(pool, request, transaction_bytes).await
+}
+
+async fn decide_in(
+    pool: &ArangoPool,
+    request: DecideRequest,
+    transaction_bytes: u64,
+) -> Result<Value, HandlerError> {
     request.check()?;
     let call = Call::new(
         &request,
@@ -463,7 +506,14 @@ pub async fn decide(pool: &ArangoPool, request: DecideRequest) -> Result<Value, 
         request.caller.as_ref(),
     )?;
     let operation = Operation::Decide(request.operation);
-    transact(pool, call, operation, Prepared::default()).await
+    transact(
+        pool,
+        call,
+        operation,
+        Prepared::default(),
+        transaction_bytes,
+    )
+    .await
 }
 
 /// Refuse the first pointer whose row this database does not hold.
@@ -525,6 +575,7 @@ async fn transact(
     call: Call,
     operation: Operation,
     prepared: Prepared,
+    transaction_bytes: u64,
 ) -> Result<Value, HandlerError> {
     // With collections of a graph declared too, a missing one does not say that
     // the workspace is missing.
@@ -532,7 +583,7 @@ async fn transact(
         .workspace()
         .filter(|_| prepared.writes.is_empty() && prepared.reads.is_empty())
         .map(str::to_owned);
-    // `transaction::run` carries only an `ArangoError` out of its closure. The
+    // `run_within` carries only an `ArangoError` out of its closure. The
     // typed refusal goes through this slot, and the error beside it makes the
     // transaction abort.
     let refusal = Arc::new(Mutex::new(None));
@@ -542,20 +593,22 @@ async fn transact(
         writes.push(PROPOSALS.into());
     }
     writes.extend(prepared.writes);
-    let result = transaction::run_with_reads(pool, writes, prepared.reads, |client| async move {
+    let run = move |client: ArangoClient| async move {
         let tx = Tx {
             client: client.with_response_limit(READ_REPLY_BYTES)?,
             call,
             // Taken under the lock, so the times of a workspace's events never
             // run against their sequence. A fixed width keeps them sortable.
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            transaction_bytes,
         };
         tx.apply(operation).await.map_err(|error| {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
             ArangoError::Request("workspace call refused".into())
         })
-    })
-    .await;
+    };
+    let result =
+        transaction::run_within(pool, writes, prepared.reads, transaction_bytes, (), run).await;
     result.map_err(|source| {
         let refused = refusal
             .lock()
@@ -576,6 +629,8 @@ pub(super) struct Tx {
     pub(super) client: ArangoClient,
     pub(super) call: Call,
     pub(super) at: String,
+    /// The size limit this transaction began with.
+    transaction_bytes: u64,
 }
 
 impl Tx {
@@ -816,12 +871,33 @@ impl Tx {
     /// this request is answered from. The request ids of the erased events are
     /// forgotten with them.
     async fn delete(&self, id: &str) -> Result<Value, HandlerError> {
-        let mut workspace = self.workspace(id).await?;
+        let workspace = self.workspace(id).await?;
         if !workspace.discarded {
             return Err(HandlerError::Conflict(format!(
                 "workspace '{id}' is not discarded, and delete erases only a discarded workspace"
             )));
         }
+        // Both are exact row counts: neither ever skips a number, and only a
+        // whole `delete` erases a row.
+        let (entries, events) = (workspace.entry_seq, workspace.event_seq);
+        // Removed entries and events have no cap, so a workspace can outgrow
+        // one transaction, and then every delete of it fails here. ArangoDB's
+        // own refusal is read and no count is checked first: what a row is
+        // charged varies, so a safe count would refuse workspaces that fit.
+        // A stopgap: s40 makes `delete` staged (g8).
+        self.erase_all(workspace).await.map_err(|error| {
+            if !too_large(&error) {
+                return error;
+            }
+            HandlerError::Conflict(format!(
+                "workspace '{id}' holds {entries} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most {} bytes of changes. This delete passed that size, was refused, and erased nothing",
+                self.transaction_bytes
+            ))
+        })
+    }
+
+    async fn erase_all(&self, mut workspace: Workspace) -> Result<Value, HandlerError> {
+        let id = &workspace.key;
         let entries = self.erase(ENTRIES, "workspace", id).await?;
         let events = self.erase(EVENTS, "workspace", id).await?;
         self.erase(WORKSPACES, "_key", id).await?;
@@ -906,6 +982,23 @@ impl Tx {
             .post(&format!("document/{collection}"), &json!(rows))
             .await
             .map_err(db_error)?;
+        // A row refused for the transaction's size keeps its number and text,
+        // which `delete` reads. The status is what ArangoDB answers with when
+        // error 32 refuses a whole statement: a row's own error carries none.
+        let oversized = reply.as_array().and_then(|acks| {
+            acks.iter().find_map(|ack| {
+                let message = ack["errorMessage"].as_str()?;
+                (ack["errorNum"] == 32 && names_transaction_size(message)).then_some((ack, message))
+            })
+        });
+        if let Some((ack, message)) = oversized {
+            return Err(db_error(ArangoError::Api {
+                status: 500,
+                error_num: 32,
+                message: message.into(),
+                body: ack.clone(),
+            }));
+        }
         let stored = reply.as_array().is_some_and(|acks| {
             acks.len() == rows.len()
                 && acks
@@ -1808,6 +1901,115 @@ mod tests {
         let rows = mock.event(&format!("POST document/{ENTRIES}")).await;
         assert_eq!(rows.as_array().unwrap().len(), 2);
         mock.event("DELETE transaction/123").await;
+    }
+
+    const SIZE: &str = "Maximal transaction size limit of 33554432 bytes is reached";
+
+    /// Send a `delete` of a discarded workspace with 7 entries and 9 events,
+    /// whose transaction answers with `answers` after the workspace row.
+    /// Returns the error and the requests from the first erase on.
+    async fn refused_delete(
+        answers: Vec<Reply>,
+        transaction_bytes: u64,
+    ) -> (HandlerError, Vec<String>) {
+        let mut held = workspace();
+        (held.discarded, held.entry_seq, held.live_entries) = (true, 7, 2);
+        held.event_seq = 9;
+        let mut replies = vec![
+            begun(),
+            cursor(json!([])),
+            cursor(json!([to_row(&held).unwrap()])),
+        ];
+        replies.extend(answers);
+        replies.push(Reply::page(
+            json!({"result": {"id": "123", "status": "aborted"}}),
+        ));
+        let mut mock = Mock::new(replies).await;
+        let mut request: DecideRequest = serde_json::from_value(
+            json!({"request_id": "r1", "operation": {"op": "delete", "workspace": WS}}),
+        )
+        .unwrap();
+        request.caller = Some(caller());
+        // The public door when the limit is the real one, so its constant is
+        // under test too.
+        let result = if transaction_bytes == MAX_TRANSACTION_BYTES {
+            decide(&mock.pool, request).await
+        } else {
+            decide_in(&mock.pool, request, transaction_bytes).await
+        };
+        let begin = mock.event("POST transaction/begin").await;
+        assert_eq!(begin["maxTransactionSize"], transaction_bytes);
+        mock.event("POST cursor").await;
+        mock.event("POST cursor").await;
+        let mut sent = Vec::new();
+        while let Ok((request, _)) = mock.events.try_recv() {
+            sent.push(request);
+        }
+        (result.unwrap_err(), sent)
+    }
+
+    fn error_32(message: &str) -> Reply {
+        Reply {
+            status: 500,
+            body: json!({"error": true, "code": 500, "errorNum": 32, "errorMessage": message}),
+            gate: None,
+        }
+    }
+
+    #[track_caller]
+    fn assert_too_large(error: &HandlerError, limit: &str) {
+        match error {
+            HandlerError::Conflict(message) => assert_eq!(
+                message,
+                &format!(
+                    "workspace '{WS}' holds 7 entries, removed ones included, and 9 events. A delete erases them in one transaction, and one transaction holds at most {limit} bytes of changes. This delete passed that size, was refused, and erased nothing"
+                )
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_past_the_transaction_size_says_so_and_aborts() {
+        let abort = "DELETE transaction/123";
+        // The refusal can come at any of the three erases.
+        for done in 0..3 {
+            let mut answers: Vec<Reply> = (0..done).map(|_| cursor(json!([1]))).collect();
+            answers.push(error_32(SIZE));
+            let (error, sent) = refused_delete(answers, MAX_TRANSACTION_BYTES).await;
+            assert_too_large(&error, "33554432");
+            let mut expected = vec!["POST cursor"; done + 1];
+            expected.push(abort);
+            assert_eq!(sent, expected);
+        }
+        // Any case, and the limit in force, not the constant.
+        let (error, _) = refused_delete(vec![error_32(&SIZE.to_uppercase())], 4_096).await;
+        assert_too_large(&error, "4096");
+        // The event insert reports it inside a successful reply.
+        let mut answers: Vec<Reply> = (0..3).map(|_| cursor(json!([1]))).collect();
+        answers.push(Reply::page(
+            json!([{"error": true, "errorNum": 32, "errorMessage": SIZE}]),
+        ));
+        let (error, sent) = refused_delete(answers, MAX_TRANSACTION_BYTES).await;
+        assert_too_large(&error, "33554432");
+        let insert = format!("POST document/{EVENTS}");
+        assert_eq!(
+            sent,
+            ["POST cursor", "POST cursor", "POST cursor", &insert, abort]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_refused_for_query_memory_keeps_the_database_error() {
+        let memory = "query would use more memory than allowed";
+        let (error, sent) = refused_delete(vec![error_32(memory)], MAX_TRANSACTION_BYTES).await;
+        assert_eq!(
+            crate::service::handler_error_code(&error),
+            "QUERY_FAILED",
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(memory), "{error}");
+        assert_eq!(sent, ["POST cursor", "DELETE transaction/123"]);
     }
 
     #[tokio::test]

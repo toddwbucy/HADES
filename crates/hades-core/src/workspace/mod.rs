@@ -14,6 +14,8 @@ mod store;
 
 pub use draft::*;
 pub use model::*;
+#[cfg(feature = "test-support")]
+pub use store::decide_within;
 pub use store::{
     decide, ensure_collections, ensure_notes_graph, ensure_store, event_hash, read, write,
 };

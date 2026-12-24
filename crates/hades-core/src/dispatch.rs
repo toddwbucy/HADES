@@ -1117,6 +1117,21 @@ pub enum AccessTier {
     Commit,
 }
 
+/// Where a command's writes land (g8). It holds an agent's credential to the
+/// workspace collections, whatever tier a command was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteScope {
+    /// Changes nothing in any database. A read that calls the embedder or the
+    /// extractor counts as this.
+    None,
+    /// Writes only the `hades_ws_` collections.
+    Workspace,
+    /// Anything else: the graph, the task board, a schema, a collection, a database.
+    /// Also work on the host, such as a scan of its files, by a command that
+    /// writes no database.
+    Other,
+}
+
 impl DaemonCommand {
     /// Classify this command's access tier.
     ///
@@ -1151,6 +1166,11 @@ impl DaemonCommand {
     ///
     /// **Internal** — system diagnostics, no model relevance:
     /// - `status`, `db.health`, `db.stats`, `db.collections`, `db.graph.list`
+    // A catch-all arm would give a new command a tier that nobody chose (g8).
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
     pub fn access_tier(&self) -> AccessTier {
         match self {
             Self::ReadingRead(_)
@@ -1268,6 +1288,125 @@ impl DaemonCommand {
             Self::DbSchemaShow(_) => AccessTier::Internal,
             Self::DbSchemaVersion {} => AccessTier::Internal,
         }
+    }
+
+    /// Where this command's writes land (g8).
+    ///
+    /// `None` is claimed only for a handler read down to the calls it makes.
+    /// When in doubt the answer is `Other`, which costs an agent's credential
+    /// the command and no other caller anything.
+    // A catch-all arm would let a new command through unread, as for the tier.
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
+    pub fn write_scope(&self) -> WriteScope {
+        match self {
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+
+            // ── Reading desk ──────────────────────────────────────
+            Self::ReadingChat(_)
+            | Self::ReadingOpen(_)
+            | Self::ReadingOpenOrResume(_)
+            | Self::ReadingUpload(_)
+            | Self::ReadingExtract { .. }
+            | Self::ReadingMutate(_)
+            | Self::ReadingPropose(_) => WriteScope::Other,
+
+            // ── Database ──────────────────────────────────────────
+            // `db.aql` refuses mutating keywords by scanning the text. That is
+            // a filter and not a guarantee, so it does not count as a read.
+            Self::DbAql(_)
+            | Self::DbInsert(_)
+            | Self::DbUpdate(_)
+            | Self::DbDelete(_)
+            | Self::DbPurge(_)
+            | Self::DbCreateCollection(_)
+            | Self::DbCreateIndex(_)
+            | Self::DbCreateDatabase(_)
+            | Self::DbSchemaInit(_)
+            | Self::DbGraphCreate(_)
+            | Self::DbGraphDrop(_)
+            | Self::DbGraphMaterialize(_) => WriteScope::Other,
+
+            // ── Authored graph and ingest ─────────────────────────
+            Self::KgCreate(_) | Self::KgAddNode(_) | Self::KgAddEdge(_) | Self::IngestStart(_) => {
+                WriteScope::Other
+            }
+
+            // ── Task board ────────────────────────────────────────
+            // `task.dep` only shows blockers when it names neither `add` nor
+            // `remove`. The scope is the command's and not the call's.
+            Self::TaskCreate(_)
+            | Self::TaskUpdate(_)
+            | Self::TaskClose(_)
+            | Self::TaskStart(_)
+            | Self::TaskReview(_)
+            | Self::TaskApprove(_)
+            | Self::TaskBlock(_)
+            | Self::TaskUnblock(_)
+            | Self::TaskHandoff(_)
+            | Self::TaskDep(_) => WriteScope::Other,
+
+            // ── Smells ────────────────────────────────────────────
+            // The three scans write no database. They run work on the host,
+            // which is no agent's either.
+            Self::LinkCodeSmell(_)
+            | Self::SmellCheck(_)
+            | Self::SmellVerify(_)
+            | Self::SmellReport(_) => WriteScope::Other,
+
+            // ── Reads ─────────────────────────────────────────────
+            Self::ReadingExchangeContext { .. }
+            | Self::ReadingRead(_)
+            | Self::ReadingCapabilities {}
+            | Self::WorkspaceRead(_)
+            | Self::Orient(_)
+            | Self::Status(_)
+            | Self::DbQuery { .. }
+            | Self::DbGet(_)
+            | Self::DbFigure(_)
+            | Self::DbLookup(_)
+            | Self::DbList(_)
+            | Self::DbCount(_)
+            | Self::DbCollections {}
+            | Self::DbStats {}
+            | Self::DbHealth(_)
+            | Self::DbCheck(_)
+            | Self::DbRecent(_)
+            | Self::DbGraphTraverse(_)
+            | Self::DbGraphShortestPath(_)
+            | Self::DbGraphNeighbors(_)
+            | Self::DbGraphList {}
+            | Self::DbSchemaList {}
+            | Self::DbSchemaShow(_)
+            | Self::DbSchemaVersion {}
+            | Self::EmbedText { .. }
+            | Self::GraphEmbedEmbed(_)
+            | Self::GraphEmbedNeighbors(_)
+            | Self::TaskList(_)
+            | Self::TaskShow(_)
+            | Self::TaskContext(_)
+            | Self::TaskHandoffShow(_)
+            | Self::TaskLog(_)
+            | Self::TaskSessions(_)
+            | Self::TaskUsage(_)
+            | Self::TaskGraphIntegration(_)
+            | Self::SmellStoredReport(_)
+            | Self::IngestStatus(_)
+            | Self::CodebaseStats(_) => WriteScope::None,
+        }
+    }
+
+    /// The name this command has on the wire, such as `db.query`.
+    ///
+    /// Read back from serde, so it cannot differ from the name a request used.
+    pub fn wire_name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|sent| sent["command"].as_str().map(str::to_owned))
+            .unwrap_or_default()
     }
 
     /// Whether this command is safe for model/AI agent invocation.

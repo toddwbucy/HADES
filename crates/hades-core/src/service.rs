@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use crate::config::HadesConfig;
 use crate::db::ArangoPool;
 use crate::dispatch::{
-    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
+    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError, WriteScope,
 };
 use crate::figures::AttachScope;
 use crate::workspace::{Caller, CallerRole};
@@ -515,9 +515,9 @@ async fn handle_request_in_span(
     // Enforce access tier. Agent-tier commands are always available; Admin and
     // Internal need an admin session; Provisioning needs an admin session or a
     // transport that explicitly granted it; Workspace and Commit need the
-    // transport's grant whatever the session (g8). The grant comes from the
-    // policy the transport constructed, so a request still cannot raise its own
-    // authority.
+    // transport's grant, even for an admin session, and a session that did not
+    // restrict itself (g8). The grant comes from the policy the transport
+    // constructed, so a request still cannot raise its own authority.
     let permitted = match cmd.access_tier() {
         AccessTier::Agent => true,
         // Provisioning requires the transport to have granted it AND the session
@@ -544,12 +544,30 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
+    // An agent's credential writes nothing but the workspace collections,
+    // whatever tier a command was given (g8). The task board's writes are agent
+    // tier, so the check above lets them through, and until agents hold
+    // database accounts of their own ArangoDB would take them as the user's.
+    // It reads the role and nothing else: every other caller keeps what its
+    // tier gives it.
+    if policy.role == CallerRole::Agent && cmd.write_scope() == WriteScope::Other {
+        let message = format!(
+            "an agent credential writes only the workspace collections of database '{}'. \
+             '{}' writes outside them.",
+            pool.database(),
+            cmd.wire_name(),
+        );
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+    }
+
     // A workspace write lands only in the caller's own database (g8). The scope
     // is read here and not through `permits_database`, which answers for
-    // provisioning and is false for every policy without it.
+    // provisioning and is false for every policy without it. It covers the two
+    // tiers and not the commands by name, so a later command of either tier
+    // cannot miss it.
     if matches!(
-        cmd,
-        DaemonCommand::WorkspaceWrite(_) | DaemonCommand::WorkspaceDecide(_)
+        cmd.access_tier(),
+        AccessTier::Workspace | AccessTier::Commit
     ) && let DatabaseScope::Own(own) = &policy.database_scope
         && own.as_deref() != Some(pool.database())
     {
@@ -2401,7 +2419,15 @@ pub(crate) mod workspace_gate_tests {
     /// The mock answers that request with a failure. It must have an answer:
     /// with none it panics before it reports the event, and "nothing reached
     /// the database" would hold whatever happened.
+    ///
+    /// The config names the caller's own database while the pool stays on
+    /// `fixture`, so a gate that read the config and not the pool would let a
+    /// stray call through, and a test would see it.
     async fn send(policy: ConnectionPolicy, request: Value) -> (DaemonResponse, Option<String>) {
+        let configured = match &policy.database_scope {
+            DatabaseScope::Own(Some(own)) => own.clone(),
+            _ => "fixture".into(),
+        };
         let mut mock = cursor_mock::Mock::new(vec![cursor_mock::Reply {
             status: 500,
             body: json!({"error": true, "code": 500, "errorNum": 4, "errorMessage": "injected"}),
@@ -2410,7 +2436,7 @@ pub(crate) mod workspace_gate_tests {
         .await;
         let response = handle_request(
             &mock.pool,
-            &HadesConfig::with_database("fixture"),
+            &HadesConfig::with_database(&configured),
             policy,
             &serde_json::to_vec(&request).unwrap(),
             Duration::from_secs(5),
@@ -2463,16 +2489,166 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
     }
 
+    /// A provisioning client without an account, as the MCP endpoint builds it
+    /// from its flags and its clients file: a prefix that matches the mock's
+    /// database, a root that is also the attach root, and the names that
+    /// account clients own. `permits_database` holds for it on `fixture`, so a
+    /// tier arm that asked that helper would let it through.
+    fn provisioner() -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            database_prefixes: vec!["fix".into()],
+            ingest_roots: vec![std::env::temp_dir()],
+        });
+        policy.attach_roots = policy.provisioning.ingest_roots.clone();
+        policy.reserved_databases = vec!["laptop_kb".into()];
+        policy.caller = Some("desk".into());
+        policy
+    }
+
+    /// The same endpoint's provisioning client with an account, which owns the
+    /// mock's database. The reserved names are for clients without one.
+    fn account_provisioner() -> ConnectionPolicy {
+        let mut policy = provisioner();
+        policy.reserved_databases = Vec::new();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        policy
+    }
+
+    /// `client` on a guided reading endpoint, which provisions with a prefix
+    /// and no ingest root. The attach roots default to the ingest roots, so
+    /// they are empty too.
+    fn guided(mut client: ConnectionPolicy) -> ConnectionPolicy {
+        client.guided_reading = true;
+        client.provisioning.ingest_roots = Vec::new();
+        client.attach_roots = Vec::new();
+        client
+    }
+
+    /// The read tier clients as the MCP endpoint builds them: without an
+    /// account and with one, each on a plain and on a guided endpoint.
+    fn readers() -> [ConnectionPolicy; 4] {
+        let mut shared = ConnectionPolicy::agent_only();
+        shared.caller = Some("desk".into());
+        shared.reserved_databases = vec!["laptop_kb".into()];
+        let mut account = ConnectionPolicy::agent_only();
+        account.caller = Some("laptop".into());
+        account.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        [
+            shared.clone(),
+            guided(shared),
+            account.clone(),
+            guided(account),
+        ]
+    }
+
     #[tokio::test]
     async fn a_client_without_an_account_writes_no_workspace() {
         // Review Focus 5.
-        for request in [create(), delete()] {
-            assert_eq!(
-                refused(ConnectionPolicy::agent_only(), request).await,
-                "workspace writes are held for a credential with its own database account. \
-                 This credential has none."
-            );
+        for policy in [
+            ConnectionPolicy::agent_only(),
+            // Provisioning is a grant of its own and opens neither tier.
+            ConnectionPolicy::agent_with_provisioning(ProvisioningLimits::default()),
+            provisioner(),
+        ] {
+            for request in [create(), delete()] {
+                assert_eq!(
+                    refused(policy.clone(), request).await,
+                    "workspace writes are held for a credential with its own database account. \
+                     This credential has none."
+                );
+            }
         }
+    }
+
+    /// `base`, and `base` with one field changed at a time. None of these fields
+    /// may stand in for the grant, the session or the scope.
+    ///
+    /// It covers every field but the three that the gates do read: `workspace`,
+    /// `max_tier` and `database_scope` stay as `base` has them, and the calling
+    /// test varies them. It never changes two fields together, so a client that
+    /// really holds several, as a provisioning one does, is a case of its own.
+    pub(crate) fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
+        let changes: [fn(&mut ConnectionPolicy); 15] = [
+            |_| {},
+            |p| p.allow_provisioning = true,
+            |p| p.provisioning.database_prefixes = vec!["fix".into()],
+            |p| p.provisioning.ingest_roots = vec![std::env::temp_dir()],
+            |p| p.guided_reading = true,
+            |p| p.attach_roots = vec![std::env::temp_dir()],
+            |p| p.reserved_databases = vec!["other".into()],
+            |p| p.caller = Some("desk".into()),
+            |p| p.caller = None,
+            |p| p.acts_for = Some("desk".into()),
+            |p| p.acts_for = None,
+            |p| p.role = CallerRole::Person,
+            |p| p.role = CallerRole::Agent,
+            |p| p.role = CallerRole::Operator,
+            |p| p.role = CallerRole::Shared,
+        ];
+        changes
+            .into_iter()
+            .map(|change| {
+                let mut policy = base.clone();
+                change(&mut policy);
+                policy
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_grant_opens_a_workspace_tier() {
+        for (grant, request) in [
+            (WorkspaceGrant::Read, create()),
+            (WorkspaceGrant::Read, delete()),
+            (WorkspaceGrant::Write, delete()),
+        ] {
+            let mut base = ConnectionPolicy::agent_only();
+            base.workspace = grant;
+            let mut policies = with_each_other_field(base.clone());
+            let mut owner = base.clone();
+            owner.database_scope = DatabaseScope::Own(Some("fixture".into()));
+            policies.push(owner);
+            for mut client in [
+                provisioner(),
+                account_provisioner(),
+                guided(provisioner()),
+                guided(account_provisioner()),
+            ] {
+                assert!(client.permits_database("fixture"));
+                client.workspace = grant;
+                policies.push(client);
+            }
+            for mut client in readers() {
+                client.workspace = grant;
+                policies.push(client);
+            }
+            // An admin session is not a grant either.
+            base.max_tier = SessionKind::Admin;
+            policies.push(base);
+            for policy in policies {
+                refused(policy, request.clone()).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_other_field_makes_up_for_a_restricted_session() {
+        for policy in with_each_other_field(ConnectionPolicy::local_admin()) {
+            for mut request in [create(), delete()] {
+                request["session"] = json!("agent");
+                refused(policy.clone(), request).await;
+            }
+        }
+
+        // Holding exactly the grant the tier asks for does not help either.
+        let mut writer = ConnectionPolicy::local_admin();
+        writer.workspace = WorkspaceGrant::Write;
+        let mut request = create();
+        request["session"] = json!("agent");
+        assert_eq!(
+            refused(writer, request).await,
+            "Agent session cannot invoke Workspace-tier command on this endpoint"
+        );
     }
 
     #[tokio::test]
@@ -2516,6 +2692,33 @@ pub(crate) mod workspace_gate_tests {
                 "this credential holds no database, so no workspace write can land. \
                  'fixture' was refused."
             );
+        }
+
+        let mut stray = agent();
+        stray.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        assert_eq!(
+            refused(stray, create()).await,
+            "workspace writes land only in this credential's own database 'laptop_kb'. \
+             'fixture' is not it."
+        );
+
+        // The names are compared whole and exactly.
+        for near in ["fix", "fixture2", "Fixture", ""] {
+            refused(scoped(Some(near)), create()).await;
+        }
+        // Neither an admin ceiling nor any other field lifts the scope.
+        let mut admin = ConnectionPolicy::local_admin();
+        admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        for base in [scoped(Some("laptop_kb")), admin] {
+            for policy in with_each_other_field(base) {
+                for request in [create(), delete()] {
+                    assert_eq!(
+                        refused(policy.clone(), request).await,
+                        "workspace writes land only in this credential's own database 'laptop_kb'. \
+                         'fixture' is not it."
+                    );
+                }
+            }
         }
     }
 
