@@ -274,19 +274,23 @@ Each refusal names the client, and each one about a file names its path. None of
 them shows the content. The daemon checks nothing else about the file: its owner
 and group, its group permissions and the folder's mode are yours to get right.
 
-Startup does not log in to ArangoDB, so a wrong password or a missing grant
-shows on the client's first call, not at startup. Restart the daemon after
-changing a password.
+Startup does not log in to ArangoDB. A wrong password, or a missing `rw` on the
+account's own database, shows on the client's first call, not at startup.
+Nothing in HADES checks the `none` grants or looks for extra grants
+([below](#what-the-account-needs-in-arangodb)), so a call that succeeds does not
+show that they are right. Restart the daemon after changing a password.
 
 With `--mcp-require-accounts`, an entry without an `arango_user` stops startup.
-`HADES_MCP_REQUIRE_ACCOUNTS` sets it from the environment: `true`, `1`, `yes` or
-`on`, and `false`, `0`, `no` or `off`. Any other value stops startup.
+`HADES_MCP_REQUIRE_ACCOUNTS` sets it from the environment. `y`, `yes`, `t`,
+`true`, `on` and `1` turn it on. `n`, `no`, `f`, `false`, `off` and `0` turn it
+off. Case does not matter. Any other value stops startup.
 
 Both flags need `--mcp-bind`, and a value from the environment counts as the
 flag being given. With `HADES_MCP_BIND` unset, setting `HADES_MCP_USERS_DIR` or
-`HADES_MCP_REQUIRE_ACCOUNTS` (even to `false`) stops the daemon at startup with
-`the following required arguments were not provided: --mcp-bind`. Leave both out
-of the environment file of a daemon that serves no MCP endpoint.
+`HADES_MCP_REQUIRE_ACCOUNTS` (even to `false`) stops the daemon at startup. The
+error says `the following required arguments were not provided` and names
+`--mcp-bind`. Leave both out of the environment file of a daemon that serves no
+MCP endpoint.
 
 #### What an account client can reach
 
