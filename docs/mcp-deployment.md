@@ -82,7 +82,10 @@ It creates that database, so `--token-file` must hold the token of a
 account creates none and cannot pass it: use the
 [account client check](#check-an-account-client) for that one. With
 `--mcp-require-accounts` every client has an account, so this check cannot run at
-all, and steps 1 and 2 of the account client check are what remains.
+all, and steps 1 and 2 of the account client check are what remains. The check
+presents no client certificate, so that client's entry must list none and
+`--mcp-require-client-certs` must be off (see
+[Client certificates](#client-certificates)).
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
@@ -512,6 +515,340 @@ grants. [Check the grants](#check-the-grants) covers those.
 (`--mcp-attach-root`) are set for the whole endpoint in the same way. An account
 keeps one user's database from another, not the files under either.
 
+### Client certificates
+
+An entry may also list one client certificate. That client then needs its
+certificate and its token on every request, and both must belong to the same
+entry. A token is sent in every request, so whoever sees one request can use it.
+A private key is never sent.
+
+```yaml
+clients:
+  - name: laptop
+    tier: provision
+    token_sha256: <64 lowercase hex>
+    cert_sha256: <64 lowercase hex>   # the fingerprint of its certificate
+    cert_not_after: 2029-03-28        # optional: the last day of its stated lifetime
+  - name: reader
+    tier: read
+    token_sha256: <64 lowercase hex>
+```
+
+`cert_sha256` is the SHA-256 of the whole certificate in DER form, as 64
+lowercase hex characters with no colons. These rules are checked at startup. An
+error names the client and the file, and does not repeat the value, in case a
+token was pasted into the field:
+
+- `cert_sha256` has exactly that form. Upper case, colons or another length stop
+  startup.
+- No two entries list the same `cert_sha256`. The error names both clients.
+- `cert_not_after` is a real date written as `YYYY-MM-DD`, ten characters.
+  `2029-3-8` stops startup.
+- `cert_not_after` stands only beside a `cert_sha256`.
+
+A key that is written with no value (`cert_sha256:` or `~`), or with a value that
+is not text, stops startup with the same message as a wrong form. It is never
+read as "lists none". To list no certificate, leave the key out.
+
+#### Make a client certificate
+
+Each certificate signs itself. There is no certificate authority. These commands
+make one for the entry `laptop` and print its fingerprint (they were run with
+OpenSSL 4.1.1):
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 825 -subj "/CN=laptop" \
+  -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth" \
+  -keyout client.key -out client.crt
+chmod 600 client.key
+openssl x509 -in client.crt -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr A-F a-f
+```
+
+The last line it prints is the `cert_sha256`. Set `cert_not_after` to the day the
+certificate ends, 825 days after you made it.
+
+Give the subject the entry's name and nothing else. Expect Claude Code to offer
+its certificate to any server that asks for one. That was not tried with a server
+that names no authority in its request, and this endpoint names none. Treat
+whatever the subject holds as readable by every server that asks.
+
+Keep one folder for each client, its identity folder:
+
+| File | What it is |
+|---|---|
+| `client.crt` | the client's certificate |
+| `client.key` | its private key |
+| `client.token` | its bearer token |
+| `endpoint.crt` | a copy of the endpoint's certificate |
+
+These are the names the front end is designed to read. It does not read them
+yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
+`endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
+it cannot check these modes.
+
+#### What the endpoint checks
+
+In the handshake it checks two things: that an entry lists the fingerprint of the
+certificate, and that the client holds the certificate's key. A copy of a listed
+certificate without its key is refused.
+
+It does not check the names, the dates, the usage flags or an issuer. The
+certificate is accepted because it is listed. If a client sends more than one
+certificate, the first one is its identity and the others are not read.
+
+The TLS library must still be able to parse the certificate to reach its public
+key. So a listed certificate must be well-formed X.509 version 3, and every
+extension marked critical must be one the library knows: basic constraints, key
+usage, extended key usage, subject alternative name, name constraints, CRL
+distribution points or signed certificate timestamps. Startup sees only the
+fingerprint and cannot warn about a certificate that breaks this. Its client is
+refused in the handshake with `certificate_unknown`, or with `bad_certificate`
+when its DER encoding is broken or the bytes are not a certificate at all.
+
+Its key must also be one the TLS library can verify: ECDSA on P-256, P-384 or
+P-521, Ed25519, RSA of 2048 to 8192 bits (but not a key of the separate
+RSASSA-PSS type), or ML-DSA. The command above makes a P-256 key. Check this
+before you list a certificate that was made for another purpose. A client that
+signs with a key outside this list fails the handshake, with `decrypt_error` or
+`illegal_parameter`. A client may also send no certificate at all. While
+certificates are optional, that client still passes the `curl` check of
+`/healthz`, so a pass there does not prove that the certificate was sent.
+
+**Lifetime.** Nothing enforces an end date. `cert_not_after` is what you state,
+and the endpoint does not compare it with the date inside the certificate. From
+30 days before that date, and after it, each start of the daemon logs a warning
+with the client's name, the fingerprint and the days left. The endpoint keeps
+accepting a certificate past its date until you rotate it. An entry with no
+`cert_not_after` gets no warning. A daemon that keeps running logs nothing when
+the date passes. To revoke a certificate, remove its entry from the clients file,
+or list a new certificate in its place, and restart the daemon.
+
+#### The three modes
+
+The clients file and one flag decide what the handshake asks for:
+
+| Mode | The handshake | A client with no certificate |
+|---|---|---|
+| No entry lists a certificate, flag off | asks for none | works by its token alone |
+| At least one entry lists one, flag off | asks every client for one and accepts a client that has none | gets `/healthz`. Its token works only if its entry lists no certificate. If the entry lists one, the request gets the 401 |
+| `--mcp-require-client-certs` | refuses a client that has none | gets the TLS alert `certificate_required` on every path, `/healthz` and `/mcp` alike, and no HTTP reply |
+
+The startup line `MCP clients loaded` shows the mode in `client_certificates`:
+`not asked for`, `optional, N listed` or `required, N listed`.
+
+In the second mode, a client that presents a certificate on no entry is refused
+in the handshake, even when its own entry lists none. The certificate need not
+have been made for HADES: a Claude Code that already carries one can offer it here
+too. List that certificate on the client's entry, or stop the client presenting it.
+
+With `--mcp-require-client-certs`, an entry without a `cert_sha256` stops startup,
+and the error names the client. `HADES_MCP_REQUIRE_CLIENT_CERTS` sets the flag
+from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
+`y`, `yes`, `t`, `true`, `on` and `1` turn it on, `n`, `no`, `f`, `false`, `off`
+and `0` turn it off, case does not matter, and any other value stops startup. It
+also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
+(even to `false`) stops the daemon at startup.
+
+`scripts/check_mcp_workflow.py` and `scripts/check_retrieval_eval.py` present no
+certificate. The entry whose token they use must list no `cert_sha256`, and the
+flag must stay off, until the scripts can present one.
+
+#### What a refused client sees
+
+| Case | Where it stops | What the client sees |
+|---|---|---|
+| A certificate on no entry, once any entry lists one | handshake | alert `access_denied` |
+| No certificate, with `--mcp-require-client-certs` | handshake | alert `certificate_required` |
+| A listed certificate without its key | handshake | alert `decrypt_error` |
+| A listed certificate that the TLS library cannot parse | handshake | alert `certificate_unknown` or `bad_certificate` |
+| TLS 1.2 only | handshake | alert `protocol_version` |
+| Classical-only key exchange | handshake | alert `handshake_failure` |
+| A listed certificate with another entry's token, or with a token that is no client's | HTTP | the 401 |
+| No certificate, with the token of an entry that lists one (flag off) | HTTP | the 401 |
+| A listed certificate, with the token of an entry that lists none (flag off) | HTTP | the 401 |
+
+A client refused in the handshake gets no HTTP reply. In TLS 1.3 a client
+finishes its side of the handshake before the server judges its certificate. So
+in the first four cases its connect call can succeed, and the alert arrives at
+its first read.
+
+The 401 is the one a wrong token gets, with the same header and body. It does not
+say which half was wrong. The log does.
+
+#### Turn it on without a lockout
+
+An entry that lists a certificate refuses its client without it, even with the
+flag off. Nobody has yet seen Claude Code present its certificate to this
+endpoint ([Claude Code](#claude-code)). So prove each kind of client on a spare
+entry first. Then move one working entry for each restart.
+
+Two rules hold until the last part:
+
+- Keep `--mcp-require-client-certs` off. With it on, an entry without a
+  certificate stops startup.
+- Do not let a working client present a certificate before its own entry lists
+  it. Once any entry lists one, the endpoint asks every client, and it refuses a
+  client whose certificate is not on that client's entry.
+
+After every restart, read the startup line `MCP clients loaded`. If the daemon
+does not start, no client can connect. The error names the entry or the file that
+is wrong. Undo your last change and restart.
+
+**First, prove each kind of client on a spare entry.** Here `reader` is the spare
+entry and `laptop` is a working one. A kind is one client program, such as Claude
+Code.
+
+1. Add the entry `reader` with `tier: read`, its own token and its own
+   certificate. Nothing may depend on it. With `--mcp-require-accounts` on, it
+   also needs an [account](#client-accounts-one-database-for-each-client).
+2. Restart the daemon. The startup line reads `optional, 1 listed`.
+3. Make one tool call, such as `orient`, from each working client. Each call logs
+   a `mcp tool call` line with that client's name. A client that fails here may
+   carry a certificate from somewhere else. Stop it presenting that certificate.
+4. Set up one client of each kind with the token and the certificate of `reader`.
+   Try one kind at a time, and make one tool call with each. For Claude Code, set
+   the certificate variables for that one launch, not in the shell profile, or a
+   working Claude Code on that machine presents this certificate too and is
+   refused.
+5. Look for a `mcp tool call` line with `caller=reader` for each kind. It must be
+   a new line, logged after this restart and by that kind's own call. It proves
+   that this kind of client presented the certificate. It proves that even when
+   the line says `ok=false`.
+
+If a kind of client gets the 401, read the warn line
+`MCP request refused at the token check`. When it says that the token
+`came with no certificate`, the client did not present one. List no certificate
+on any entry which that kind of client uses. If the client fails in the handshake,
+only the [debug log](#what-the-log-holds) shows why. A mistyped `cert_sha256`
+looks the same as a certificate on no entry.
+
+The way back: remove the entry `reader` and restart. The startup line reads
+`not asked for`, and every working entry is as it was.
+
+When you no longer need the entry `reader`, remove it and restart the daemon,
+because its token and certificate work until that restart.
+
+**Then, move one working entry for each restart.** Use only kinds of client that
+passed on the spare entry. For the entry `laptop`:
+
+1. Make its certificate and carry the identity folder to the client. Do not set
+   the client up to present it yet.
+2. List its `cert_sha256` on its entry and restart the daemon. The startup line
+   reads `optional, N listed`, and N is one higher than before. From this restart
+   the client is refused until it presents the certificate.
+3. Set the client up to present its certificate, start it again, and make one
+   tool call.
+4. Look for a `mcp tool call` line with `caller=laptop`. It must be a new line,
+   logged after this restart. Its entry lists a certificate, so the line proves
+   that the client presented it. Only then start on the next entry.
+
+The way back for that client: remove both `cert_sha256` and `cert_not_after` from
+its entry, and restart. Stop the client presenting the certificate, because it is
+now on no entry. The client is then on its token alone. The other entries still
+need the certificates they list.
+
+**Last, require certificates.** Do this only when every entry lists a certificate
+and you have seen the line for every client.
+
+1. Set `--mcp-require-client-certs` and restart. The startup line reads
+   `required, N listed`, and N is the number of entries.
+2. Make one tool call from each client again, and look for its line. It must be a
+   new line, logged after this restart. A client that presents no certificate now
+   fails in the handshake. It gets the alert `certificate_required` and no 401,
+   and only the debug log shows it.
+
+The way back: turn the flag off and restart. A caller with no certificate can then
+finish the handshake again. Every entry still needs the certificate it lists. To
+put one client back on its token alone, keep the flag off and follow the way back
+of the part before.
+
+**Before you roll back to an older `hades`.** A `hades` from before client
+certificates does not start while any entry holds `cert_sha256` or
+`cert_not_after`, so remove both from every entry first. Also take
+`--mcp-require-client-certs` off the command line first, because an older `hades`
+does not know the flag and does not start with it. It ignores the environment
+form, `HADES_MCP_REQUIRE_CLIENT_CERTS`.
+
+#### Rotate or revoke
+
+To rotate by hand:
+
+1. Make a new certificate and a new token, in a new identity folder.
+2. Replace `token_sha256`, `cert_sha256` and `cert_not_after` in the entry.
+3. Carry the new folder to the client.
+4. Restart the daemon and point the client at the new folder.
+
+Before the restart only the old pair works. After it only the new pair works. An
+old half with a new half never works. If the daemon restarts by itself after
+step 2, the new pair is live from then.
+
+To revoke a client, remove its entry and restart. Until the restart the client
+still works. Deleting only `cert_sha256` does not revoke anything: it turns the
+entry into a token-only entry. Delete `cert_not_after` with it, or startup stops.
+With `--mcp-require-client-certs`, an entry without a certificate stops startup
+in any case.
+
+#### What the log holds
+
+The log holds fingerprints and client names, never a token or a key.
+
+- A request refused at the token check because of a certificate logs
+  `MCP request refused at the token check` at warn. Its `reason` names the
+  client, and the fingerprint when a certificate came with that client's token.
+- A token that is no client's, on a connection that proved a listed certificate,
+  logs the same line. Its `reason` names the client that certificate belongs to.
+- A wrong token from a connection with no certificate is not logged. Neither is a
+  request with no bearer token.
+- A certificate on no entry logs
+  `MCP client certificate is on no clients file entry` with its fingerprint, at
+  debug. Every refusal in the handshake logs `MCP TLS handshake failed` with the
+  error, also at debug. So a port scan does not fill the journal.
+
+The daemon logs at info by default, so those debug lines are off. To see them
+while you look for the cause of a failed handshake, set this in its environment
+and restart it:
+
+```
+RUST_LOG=info,hades::commands::mcp_tls=debug,hades::commands::mcp_client_certs=debug
+```
+
+The daemon writes the warn line before it sends the 401, so a request with a real
+token and a wrong or missing certificate can take the time of one log write
+longer than a request with a wrong token. Someone who already holds the token of
+an entry that lists a certificate, and can measure that, can learn that the token
+is still valid. That gives them nothing they can use without the key, and each
+such try names the client in the log.
+
+#### Claude Code
+
+Claude Code reads its certificate and key from two variables. Set them beside
+`NODE_EXTRA_CA_CERTS` in the environment that launches it, each naming a file in
+the identity folder:
+
+```bash
+export NODE_EXTRA_CA_CERTS=<identity-folder>/endpoint.crt
+export CLAUDE_CODE_CLIENT_CERT=<identity-folder>/client.crt
+export CLAUDE_CODE_CLIENT_KEY=<identity-folder>/client.key
+```
+
+They hold one certificate for the whole process, not one for each server, so
+expect any server that asks to be offered it. So one Claude Code process can be
+one entry of this endpoint that lists a certificate, and no more.
+
+Claude Code's documentation promises these variables only for sign-in requests.
+What is known beyond that is one trial, of Claude Code 2.1.358 on 2026-12-24.
+With the variables set, it presented its certificate to an HTTPS MCP server that
+asked for one and did not require it. Without them it presented none.
+
+Not tried: a server that requires a certificate, a whole session with tool calls,
+and a server that names no authority in its certificate request. This endpoint
+names none in any mode, so the trial does not show that Claude Code presents its
+certificate to this endpoint, even with the flag off. An entry needs its
+certificate from the restart after it lists one. So check Claude Code on the spare
+entry of [the roll-in](#turn-it-on-without-a-lockout), before any working entry
+lists a certificate, and again after an update of Claude Code.
+
 ### TLS: TLS 1.3 and post-quantum key exchange only
 
 The endpoint speaks TLS 1.3 and offers only the hybrid ML-KEM key exchange
@@ -523,6 +860,10 @@ fallback. Clients need OpenSSL 3.5 or later, which offers `X25519MLKEM768`
 first by default: Node 24.5.0 or later (Claude Code), the first 24.x release on
 OpenSSL 3.5 (a custom Node build must link OpenSSL 3.5 or later), Python built on 3.5, and
 curl built on 3.5.
+
+The endpoint resumes no TLS session. Every connection makes a full handshake, so
+every connection goes through the [client certificate](#client-certificates)
+check when there is one.
 
 The certificate's signature is classical ECDSA P-256. Make a self-signed one
 per host, naming the LAN address, `127.0.0.1` (for SSH tunnels) and `localhost`:
@@ -545,6 +886,34 @@ openssl s_client -connect <lan-ip>:10443 -tls1_3 -groups X25519MLKEM768 \
 # -groups X25519 and -tls1_2 both fail the handshake.
 ```
 
+Check the [client certificate](#client-certificates) from the client's identity
+folder, once with it and once without:
+
+```bash
+curl --cacert endpoint.crt --cert client.crt --key client.key https://<lan-ip>:10443/healthz
+curl --cacert endpoint.crt https://<lan-ip>:10443/healthz
+```
+
+The first prints `{"status":"ok"}`. Read the startup line before you trust that.
+While `client_certificates` reads `not asked for`, the endpoint asks for no
+certificate, and the first command passes with any. Once it reads `optional` or
+`required`, a certificate on no entry fails here.
+
+While it reads `optional`, a pass does not prove that the certificate was sent. A
+client that sends none gets the same reply. A `mcp tool call` line with
+`caller=<name>` proves it, when the entry of that name lists a certificate. While
+it reads `required`, a pass does prove it, because a client that sends none gets
+no reply.
+
+With `--mcp-require-client-certs` the second fails with a TLS error and gets no
+HTTP reply. With the flag off it prints the same as the first. `/healthz` is
+outside the token check, so this says nothing about the token.
+
+The endpoint's own certificate does not change when clients get certificates. For
+the day you replace it: a client can trust the old and the new one from one file,
+but the two need different subject names. With one subject for both, Node trusts
+only the first in the file (tried with Node 26.14).
+
 **Firewall.** Binding is not reaching. A LAN bind still needs the port
 opened, and testing from the server itself will not catch this because
 loopback traffic bypasses the filter:
@@ -564,6 +933,9 @@ launches Claude Code (for example your shell profile):
 claude mcp add --transport http hades https://<lan-ip>:10443/mcp \
   --header "Authorization: Bearer <this-client-token>"
 ```
+
+Caution: the token on this command line ends up in your shell history and in
+Claude Code's own config file.
 
 ## Protocol, Origin and shutdown behavior
 
@@ -585,7 +957,8 @@ body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
 |---|---|
 | Plain HTTP (no TLS handshake) | 400, plain text `this endpoint serves only https`, then the connection closes |
 | TLS 1.2 only, or no post-quantum key exchange group offered | the TLS handshake fails, no HTTP response |
-| No or wrong bearer token | 401, `WWW-Authenticate: Bearer` |
+| Client certificate refused, or missing with `--mcp-require-client-certs` | the TLS handshake fails, no HTTP response ([the alerts](#what-a-refused-client-sees)) |
+| No or wrong bearer token, a token whose entry lists a certificate the connection did not prove, or a token whose entry lists none on a connection that proved one | 401, `WWW-Authenticate: Bearer` |
 | HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read |
 | `Host` not localhost or the bind address | 403 |
 | `Origin` present but not on the allowlist, malformed, or not UTF-8 | 403, plain-text body |
