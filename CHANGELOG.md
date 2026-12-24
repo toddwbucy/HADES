@@ -19,6 +19,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Three palettes under `config/palettes/` (s52): `graph-relation`, `reading-v1`
+  and `content-kind`. A palette is a named list of two to seven highlight kinds,
+  each with a label, a color, a meaning and one of four commit effects.
+  `hades_core::palette` checks a palette file and refuses a broken one whole,
+  with the reason.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password

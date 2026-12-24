@@ -1,0 +1,33 @@
+# How a marked passage relates to the graph. Apply it with
+# `hades --db <database> schema palette config/palettes/graph-relation.yaml`.
+# The kinds of a version never change. A change is a new version.
+palette: graph-relation
+version: 1
+kinds:
+  - label: mark
+    shown_as: Mark
+    color: yellow
+    meaning: Worth coming back to. It says nothing about the graph.
+    effect: nothing
+  - label: question
+    shown_as: Question
+    color: purple
+    meaning: Something to ask or to check.
+    effect: nothing
+  - label: new
+    shown_as: New
+    color: blue
+    meaning: An idea the graph does not hold yet.
+    effect: note
+  - label: matches
+    shown_as: Matches
+    color: green
+    meaning: The passage is about a node the graph holds.
+    effect: edge
+    relation: matches
+  - label: conflicts
+    shown_as: Conflicts
+    color: red
+    meaning: The passage disagrees with a node the graph holds.
+    effect: edge
+    relation: conflicts_with
