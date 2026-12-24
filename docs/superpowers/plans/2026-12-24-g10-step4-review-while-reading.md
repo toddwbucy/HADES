@@ -542,7 +542,7 @@ A reviewer can accept this alone: the real viewer and the real hook program pass
 
 In `hook_pairing.rs`:
 
-- `a_paired_session_is_told_the_open_document`: post `document.json` with the title `/srv/people/alice/Lost in the Middle`. Pick `s1` and prompt. The output ends with `document.txt`. Nothing in it holds `alice` or `people`. `s2`, not picked, prints nothing. A second prompt of `s1` prints nothing.
+- `a_paired_session_is_told_the_open_document`: post `document.json` with the title `/data/people/alice/Lost in the Middle`. Pick `s1` and prompt. The output ends with `document.txt`. Nothing in it holds `alice` or `people`. `s2`, not picked, prints nothing. A second prompt of `s1` prints nothing.
 - `an_agents_marks_are_read_after_the_hook`: `agent_marks` with three, then the hook with `PostToolUse` of `mcp__hades__workspace_add` from `s1`. `refresh` in `/api/pairing` went up by one, `event_seq` in `/api/workspace/head` moved, and `/api/workspace/highlights` holds the three with `reader` and `laptop`.
 
 In `viewer_without_hades.rs`: extend `no_secret_leaves_the_process` with the new files. The page key is in no log line.
