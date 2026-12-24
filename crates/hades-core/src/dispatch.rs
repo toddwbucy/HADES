@@ -821,6 +821,14 @@ pub enum DaemonCommand {
     #[serde(rename = "reading.propose")]
     ReadingPropose(crate::reading::Mutation),
 
+    // ── Workspaces (g8) ─────────────────────────────────────────────
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead(crate::workspace::ReadRequest),
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite(crate::workspace::WriteRequest),
+    #[serde(rename = "workspace.decide")]
+    WorkspaceDecide(crate::workspace::DecideRequest),
+
     // ── System ──────────────────────────────────────────────────────
     #[serde(rename = "orient")]
     Orient(OrientParams),
@@ -1056,7 +1064,7 @@ pub enum DaemonCommand {
 
 /// Access tier for daemon commands.
 ///
-/// Partitions the command vocabulary into three tiers:
+/// Partitions the command vocabulary into these tiers:
 ///
 /// - **Agent**: Safe for model/AI agent use. Bounded operations with
 ///   predictable cost and no raw query injection. This is the closed
@@ -1066,6 +1074,8 @@ pub enum DaemonCommand {
 ///   destructive operations. Never exposed to model agents.
 /// - **Internal**: System bookkeeping (health, stats). Safe for any
 ///   caller but not part of the model-facing vocabulary.
+/// - **Provisioning**, **Workspace**, **Commit**: each a tier of its own, so
+///   that a transport can grant exactly it and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessTier {
@@ -1088,6 +1098,19 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
+    /// Writes that land only in the four workspace collections (g8).
+    ///
+    /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
+    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// graph.
+    Workspace,
+    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
+    /// holds only the second.
+    ///
+    /// Separated from [`AccessTier::Workspace`] because the two go to different
+    /// credentials: an agent writes a workspace, and only the credential that
+    /// owns the database decides.
+    Commit,
 }
 
 impl DaemonCommand {
@@ -1107,6 +1130,13 @@ impl DaemonCommand {
     /// - `task.*` (all task management)
     /// - `smell.stored_report`, `link_code_smell`
     /// - `orient`, `codebase.stats`
+    /// - `workspace.read`
+    ///
+    /// **Workspace** — writes that land only in the four workspace collections:
+    /// - `workspace.write`
+    ///
+    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
     /// - `smell.check`, `smell.verify`, `smell.report` (local filesystem access)
@@ -1129,6 +1159,11 @@ impl DaemonCommand {
             | Self::ReadingUpload(_)
             | Self::ReadingExtract { .. }
             | Self::ReadingMutate(_) => AccessTier::Admin,
+
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceRead(_) => AccessTier::Agent,
+            Self::WorkspaceWrite(_) => AccessTier::Workspace,
+            Self::WorkspaceDecide(_) => AccessTier::Commit,
 
             // ── Agent: bounded reads ──────────────────────────────
             Self::Orient(_) => AccessTier::Agent,
@@ -1272,6 +1307,17 @@ pub async fn dispatch(
     cmd: DaemonCommand,
 ) -> Result<Value, DispatchError> {
     match cmd {
+        // ── Workspaces (g8) ──────────────────────────────────────────
+        DaemonCommand::WorkspaceRead(p) => {
+            crate::workspace::read(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceWrite(p) => {
+            crate::workspace::write(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceDecide(p) => {
+            crate::workspace::decide(pool, p).await.map_err(Into::into)
+        }
+
         DaemonCommand::ReadingChat(p) => {
             crate::reading::chat::handle(pool, &config.reading_chat, p)
                 .await

@@ -1,13 +1,17 @@
 //! The workspace store against a disposable database (g8).
+use hades_core::config::HadesConfig;
 use hades_core::db::{ArangoError, ArangoPool, crud, index, query};
 use hades_core::dispatch::HandlerError;
-use hades_core::service::handler_error_code;
+use hades_core::service::{
+    ConnectionPolicy, DatabaseScope, WorkspaceGrant, handle_request, handler_error_code,
+};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use hades_core::workspace::{
     self, COLLECTIONS, Caller, CallerRole, DecideRequest, ENTRIES, EVENTS, MAX_REPLY_BYTES,
     ReadRequest, WORKSPACES, WriteRequest,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn person() -> Caller {
     Caller {
@@ -1017,6 +1021,74 @@ async fn a_collection_of_another_type_is_refused() {
                 .map(|()| Value::Null),
             &format!("collection '{EVENTS}' is not a document collection, and the workspace store writes only document collections"),
         );
+    })
+    .await;
+}
+
+/// Send one frame as a transport would, under the policy it would build for
+/// `caller`, and return the receipt.
+async fn send(pool: &ArangoPool, caller: Caller, grant: WorkspaceGrant, frame: Value) -> Value {
+    let mut policy = ConnectionPolicy::agent_only();
+    policy.caller = Some(caller.name);
+    policy.role = caller.role;
+    policy.acts_for = caller.user;
+    policy.workspace = grant;
+    policy.database_scope = DatabaseScope::Own(Some(pool.database().into()));
+    let response = handle_request(
+        pool,
+        &HadesConfig::with_database(pool.database()),
+        policy,
+        &serde_json::to_vec(&frame).unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(response.success, "{response:?}");
+    response.data.unwrap()
+}
+
+#[tokio::test]
+async fn the_stamp_reaches_history_through_the_request_path() {
+    with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
+        let created = send(
+            &pool,
+            person(),
+            WorkspaceGrant::Decide,
+            json!({"command": "workspace.write", "params": {
+                "request_id": "r1", "operation": {"op": "create", "name": "n"},
+            }}),
+        )
+        .await;
+        let id = created["workspace"].as_str().unwrap();
+        // The same request id as the person's: were the two callers one, the
+        // second call would be refused as a changed repeat of the first.
+        let added = send(
+            &pool,
+            agent(),
+            WorkspaceGrant::Write,
+            json!({"command": "workspace.write", "params": {
+                "request_id": "r1", "label": "laptop",
+                "operation": {"op": "add", "workspace": id, "entries": notes(1, "t")},
+            }}),
+        )
+        .await;
+        assert_eq!(added["sequence"], 2);
+
+        let laptop = json!({"name": "laptop", "role": "person", "user": "laptop"});
+        let reader = json!({"name": "reader", "role": "agent", "user": "laptop"});
+        let history = read_history(&pool, id).await;
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["operation"], "create");
+        assert_eq!(events[0]["caller"], laptop);
+        assert_eq!(events[0]["label"], Value::Null);
+        assert_eq!(events[1]["operation"], "add");
+        assert_eq!(events[1]["caller"], reader);
+        assert_eq!(events[1]["label"], "laptop");
+
+        let state = read_state(&pool, id).await;
+        assert_eq!(state["workspace"]["created_by"], laptop);
+        assert_eq!(state["entries"][0]["added_by"], reader);
+        assert_eq!(state["entries"][0]["label"], "laptop");
     })
     .await;
 }

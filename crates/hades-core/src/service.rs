@@ -26,6 +26,7 @@ use crate::dispatch::{
     self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
 };
 use crate::figures::AttachScope;
+use crate::workspace::{Caller, CallerRole};
 
 // ---------------------------------------------------------------------------
 // Session policy
@@ -49,6 +50,18 @@ pub enum DatabaseScope {
     /// A client with its own ArangoDB account (g7): exactly this database,
     /// or none while the user holds no database.
     Own(Option<String>),
+}
+
+/// What a connection may do to a workspace (g8). Ordered: each level holds the
+/// ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum WorkspaceGrant {
+    #[default]
+    Read,
+    /// [`AccessTier::Workspace`] commands.
+    Write,
+    /// [`AccessTier::Commit`] commands too.
+    Decide,
 }
 
 /// The authority ceiling a transport grants its connections.
@@ -99,6 +112,15 @@ pub struct ConnectionPolicy {
     /// presented. `None` on the Unix socket, whose peer is the local operator.
     /// Every request runs inside a `tracing` span carrying it.
     pub caller: Option<String>,
+    /// What kind of caller the transport authenticated (g8). Like the two
+    /// fields below, set only by the transport and never from request bytes.
+    pub role: CallerRole,
+    /// The entry of the user this connection acts for (g8): its own for a
+    /// person, the entry that owns the agent for an agent.
+    pub acts_for: Option<String>,
+    /// What this connection may do to a workspace (g8). It grants nothing
+    /// outside the workspace collections.
+    pub workspace: WorkspaceGrant,
 }
 
 /// Bounds on what a provisioned connection may create and read.
@@ -139,6 +161,9 @@ impl ConnectionPolicy {
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
+            role: CallerRole::Operator,
+            acts_for: None,
+            workspace: WorkspaceGrant::Decide,
         }
     }
 
@@ -154,6 +179,9 @@ impl ConnectionPolicy {
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
+            role: CallerRole::Shared,
+            acts_for: None,
+            workspace: WorkspaceGrant::Read,
         }
     }
 
@@ -172,6 +200,9 @@ impl ConnectionPolicy {
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
+            role: CallerRole::Shared,
+            acts_for: None,
+            workspace: WorkspaceGrant::Read,
         }
     }
 
@@ -256,17 +287,31 @@ impl ConnectionPolicy {
             AttachScope::Roots(self.attach_roots.clone())
         }
     }
+
+    /// The caller this connection's workspace commands are recorded as (g8).
+    /// The name is `caller`, or `local` when the transport named none.
+    pub fn caller_stamp(&self) -> Caller {
+        Caller {
+            name: self.caller.clone().unwrap_or_else(|| "local".into()),
+            role: self.role,
+            user: self.acts_for.clone(),
+        }
+    }
 }
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope. Its params skip the field on the
+/// Today that is `db.figure`'s attach scope, and the caller that a workspace
+/// write or decision is recorded as (g8). Their params skip the field on the
 /// wire, so a request cannot name one, and this overwrites whatever the
 /// command held, so a command built in-process cannot carry one past here
 /// either.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
-    if let DaemonCommand::DbFigure(params) = cmd {
-        params.scope = policy.attach_scope();
+    match cmd {
+        DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
+        DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
+        DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
+        _ => {}
     }
 }
 
@@ -349,6 +394,39 @@ pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
         requested_session,
         command,
     })
+}
+
+/// Why the tier check refused `cmd`.
+///
+/// The two workspace texts state what the credential holds (g8). A session that
+/// restricted itself is told about its session instead, because its credential
+/// may well hold the tier.
+fn tier_refusal(
+    cmd: &DaemonCommand,
+    policy: &ConnectionPolicy,
+    session: SessionKind,
+    database: &str,
+) -> String {
+    let tier = cmd.access_tier();
+    if let DaemonCommand::WorkspaceDecide(request) = cmd
+        && policy.role == CallerRole::Agent
+        && let Some(user) = &policy.acts_for
+    {
+        return format!(
+            "workspace {} is held for the credential that owns database '{database}'. \
+             This credential is an agent of '{user}'.",
+            request.operation.name(),
+        );
+    }
+    if matches!(tier, AccessTier::Workspace | AccessTier::Commit)
+        && policy.workspace == WorkspaceGrant::Read
+        && session == policy.max_tier
+    {
+        return "workspace writes are held for a credential with its own database account. \
+                This credential has none."
+            .into();
+    }
+    format!("{session:?} session cannot invoke {tier:?}-tier command on this endpoint")
 }
 
 /// Render a prefix list for an error message, saying so when it is empty.
@@ -436,8 +514,10 @@ async fn handle_request_in_span(
 
     // Enforce access tier. Agent-tier commands are always available; Admin and
     // Internal need an admin session; Provisioning needs an admin session or a
-    // transport that explicitly granted it. The grant comes from the policy the
-    // transport constructed, so a request still cannot raise its own authority.
+    // transport that explicitly granted it; Workspace and Commit need the
+    // transport's grant whatever the session (g8). The grant comes from the
+    // policy the transport constructed, so a request still cannot raise its own
+    // authority.
     let permitted = match cmd.access_tier() {
         AccessTier::Agent => true,
         // Provisioning requires the transport to have granted it AND the session
@@ -448,18 +528,43 @@ async fn handle_request_in_span(
         // transport flag alone. The documented guarantee is that a request may
         // restrict itself below the ceiling, and it has to hold for this tier.
         AccessTier::Provisioning => policy.allow_provisioning && session == policy.max_tier,
+        // As for provisioning: granted by the transport, and lost by a session
+        // that restricted itself (g8). Until agents hold database accounts of
+        // their own, this is the only wall between an agent and a decision.
+        AccessTier::Workspace => {
+            policy.workspace >= WorkspaceGrant::Write && session == policy.max_tier
+        }
+        AccessTier::Commit => {
+            policy.workspace == WorkspaceGrant::Decide && session == policy.max_tier
+        }
         AccessTier::Admin | AccessTier::Internal => session == SessionKind::Admin,
     };
     if !permitted {
-        return DaemonResponse::err(
-            "ACCESS_DENIED",
-            format!(
-                "{:?} session cannot invoke {:?}-tier command on this endpoint",
-                session,
-                cmd.access_tier(),
+        let message = tier_refusal(&cmd, &policy, session, pool.database());
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+    }
+
+    // A workspace write lands only in the caller's own database (g8). The scope
+    // is read here and not through `permits_database`, which answers for
+    // provisioning and is false for every policy without it.
+    if matches!(
+        cmd,
+        DaemonCommand::WorkspaceWrite(_) | DaemonCommand::WorkspaceDecide(_)
+    ) && let DatabaseScope::Own(own) = &policy.database_scope
+        && own.as_deref() != Some(pool.database())
+    {
+        let name = pool.database();
+        let message = match own {
+            Some(own) => format!(
+                "workspace writes land only in this credential's own database '{own}'. \
+                 '{name}' is not it."
             ),
-        )
-        .with_request_id(request_id);
+            None => format!(
+                "this credential holds no database, so no workspace write can land. \
+                 '{name}' was refused."
+            ),
+        };
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
     // Provisioning limits. The tier check above says the connection may
@@ -2248,5 +2353,243 @@ mod db_figure_tests {
         )
         .await;
         assert_eq!(resp.error_code.as_deref(), Some("NOT_FOUND"), "{resp:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod workspace_gate_tests {
+    //! Who may write a workspace, who may decide, and as whom each is recorded
+    //! (g8). Until agents hold database accounts of their own, the tier check is
+    //! the only wall between an agent's credential and a decision, so every
+    //! refusal here is asserted word for word and happens before the database
+    //! is touched.
+    use super::*;
+    use crate::cursor_mock;
+    use crate::workspace;
+    use serde_json::json;
+
+    pub(crate) fn person() -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.caller = Some("laptop".into());
+        policy.role = CallerRole::Person;
+        policy.acts_for = Some("laptop".into());
+        policy.workspace = WorkspaceGrant::Decide;
+        policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        policy
+    }
+
+    pub(crate) fn agent() -> ConnectionPolicy {
+        let mut policy = person();
+        policy.caller = Some("reader".into());
+        policy.role = CallerRole::Agent;
+        policy.workspace = WorkspaceGrant::Write;
+        policy
+    }
+
+    pub(crate) fn create() -> Value {
+        json!({"command": "workspace.write",
+            "params": {"request_id": "r1", "operation": {"op": "create", "name": "n"}}})
+    }
+
+    pub(crate) fn delete() -> Value {
+        json!({"command": "workspace.decide", "params": {"request_id": "r2",
+            "operation": {"op": "delete", "workspace": "00000000000000aa"}}})
+    }
+
+    /// The answer, and the first request that reached the database, if any.
+    ///
+    /// The mock answers that request with a failure. It must have an answer:
+    /// with none it panics before it reports the event, and "nothing reached
+    /// the database" would hold whatever happened.
+    async fn send(policy: ConnectionPolicy, request: Value) -> (DaemonResponse, Option<String>) {
+        let mut mock = cursor_mock::Mock::new(vec![cursor_mock::Reply {
+            status: 500,
+            body: json!({"error": true, "code": 500, "errorNum": 4, "errorMessage": "injected"}),
+            gate: None,
+        }])
+        .await;
+        let response = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        let reached = mock.events.try_recv().ok().map(|(line, _)| line);
+        (response, reached)
+    }
+
+    /// The text of a refusal that touched no database.
+    pub(crate) async fn refused(policy: ConnectionPolicy, request: Value) -> String {
+        let (response, reached) = send(policy, request).await;
+        assert!(!response.success, "{response:?}");
+        assert_eq!(
+            response.error_code.as_deref(),
+            Some("ACCESS_DENIED"),
+            "{response:?}"
+        );
+        assert_eq!(reached, None, "a refused call reached the database");
+        response.error.unwrap_or_default()
+    }
+
+    /// The error code, and the first request that reached the database. "Not
+    /// ACCESS_DENIED" alone also holds for a frame that never parsed.
+    pub(crate) async fn code(policy: ConnectionPolicy, request: Value) -> (String, Option<String>) {
+        let (response, reached) = send(policy, request).await;
+        (response.error_code.unwrap_or_default(), reached)
+    }
+
+    /// What `code` returns for a call that passed every gate and whose handler
+    /// then met the mock's failure on `first`.
+    pub(crate) fn passed(first: &str) -> (String, Option<String>) {
+        ("QUERY_FAILED".into(), Some(first.into()))
+    }
+
+    /// The first request each handler makes.
+    pub(crate) const CREATE_BEGINS: &str = "GET collection/hades_ws_workspaces/properties";
+    pub(crate) const DELETE_BEGINS: &str = "POST transaction/begin";
+
+    #[tokio::test]
+    async fn an_agent_writes_a_workspace_and_decides_nothing() {
+        // Review Focus 4.
+        assert_eq!(
+            refused(agent(), delete()).await,
+            "workspace delete is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'."
+        );
+        assert_eq!(code(agent(), create()).await, passed(CREATE_BEGINS));
+        assert_eq!(code(person(), create()).await, passed(CREATE_BEGINS));
+        assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
+    }
+
+    #[tokio::test]
+    async fn a_client_without_an_account_writes_no_workspace() {
+        // Review Focus 5.
+        for request in [create(), delete()] {
+            assert_eq!(
+                refused(ConnectionPolicy::agent_only(), request).await,
+                "workspace writes are held for a credential with its own database account. \
+                 This credential has none."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_restricted_session_loses_the_workspace_tiers() {
+        // Review Focus 5.
+        for (mut request, tier) in [(create(), "Workspace"), (delete(), "Commit")] {
+            request["session"] = json!("agent");
+            assert_eq!(
+                refused(ConnectionPolicy::local_admin(), request).await,
+                format!("Agent session cannot invoke {tier}-tier command on this endpoint")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_on_the_socket_holds_both_tiers() {
+        let operator = ConnectionPolicy::local_admin;
+        assert_eq!(code(operator(), create()).await, passed(CREATE_BEGINS));
+        assert_eq!(code(operator(), delete()).await, passed(DELETE_BEGINS));
+        assert_eq!(
+            serde_json::to_value(operator().caller_stamp()).unwrap(),
+            json!({"name": "local", "role": "operator", "user": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_write_lands_only_in_the_callers_own_database() {
+        let scoped = |own: Option<&str>| {
+            let mut policy = person();
+            policy.database_scope = DatabaseScope::Own(own.map(str::to_string));
+            policy
+        };
+        for request in [create(), delete()] {
+            assert_eq!(
+                refused(scoped(Some("laptop_kb")), request.clone()).await,
+                "workspace writes land only in this credential's own database 'laptop_kb'. \
+                 'fixture' is not it."
+            );
+            assert_eq!(
+                refused(scoped(None), request).await,
+                "this credential holds no database, so no workspace write can land. \
+                 'fixture' was refused."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_read_is_agent_tier() {
+        let list = json!({"command": "workspace.read", "params": {"operation": {"op": "list"}}});
+        assert_eq!(
+            code(ConnectionPolicy::agent_only(), list).await,
+            passed("POST cursor")
+        );
+    }
+
+    #[test]
+    fn the_constructors_grant_what_the_table_says() {
+        let provisioned = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits::default());
+        for (policy, role, workspace) in [
+            (
+                ConnectionPolicy::local_admin(),
+                CallerRole::Operator,
+                WorkspaceGrant::Decide,
+            ),
+            (
+                ConnectionPolicy::agent_only(),
+                CallerRole::Shared,
+                WorkspaceGrant::Read,
+            ),
+            (provisioned, CallerRole::Shared, WorkspaceGrant::Read),
+        ] {
+            assert_eq!(
+                (policy.role, policy.acts_for, policy.workspace),
+                (role, None, workspace)
+            );
+        }
+        assert_eq!(WorkspaceGrant::default(), WorkspaceGrant::Read);
+    }
+
+    #[test]
+    fn a_request_cannot_name_its_caller() {
+        // Review Focus 3.
+        for mut smuggled in [create(), delete()] {
+            smuggled["params"]["caller"] =
+                json!({"name": "laptop", "role": "person", "user": "laptop"});
+            let refused = parse_request(&serde_json::to_vec(&smuggled).unwrap()).unwrap_err();
+            assert_eq!(refused.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+            assert!(refused.error.unwrap().contains("caller"));
+        }
+    }
+
+    #[test]
+    fn the_transport_caller_overwrites_whatever_the_command_held() {
+        let reader = Some(Caller {
+            name: "reader".into(),
+            role: CallerRole::Agent,
+            user: Some("laptop".into()),
+        });
+
+        let mut request: workspace::WriteRequest =
+            serde_json::from_value(create()["params"].clone()).unwrap();
+        request.caller = Some(person().caller_stamp());
+        let mut cmd = DaemonCommand::WorkspaceWrite(request);
+        apply_transport_authority(&mut cmd, &agent());
+        let DaemonCommand::WorkspaceWrite(request) = cmd else {
+            unreachable!()
+        };
+        assert_eq!(request.caller, reader);
+
+        let mut request: workspace::DecideRequest =
+            serde_json::from_value(delete()["params"].clone()).unwrap();
+        request.caller = Some(person().caller_stamp());
+        let mut cmd = DaemonCommand::WorkspaceDecide(request);
+        apply_transport_authority(&mut cmd, &agent());
+        let DaemonCommand::WorkspaceDecide(request) = cmd else {
+            unreachable!()
+        };
+        assert_eq!(request.caller, reader);
     }
 }
