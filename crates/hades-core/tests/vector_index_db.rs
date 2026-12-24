@@ -214,6 +214,33 @@ async fn force_builds_below_the_bar_and_replaces_an_index_hades_did_not_name() {
     .await;
 }
 
+/// The way to an embedder of another dimension, as the deployment notes give it:
+/// an index fixes the vector length, and only an empty collection loses it (s32).
+#[tokio::test]
+async fn an_emptied_collection_drops_its_index_and_takes_another_length() {
+    with_temp_db("vector_length", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 64).await;
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+
+        crud::truncate_collection(&pool, EMBEDDINGS, false)
+            .await
+            .unwrap();
+        // Truncating alone leaves the index, and with it the vector length.
+        assert_eq!(names(&pool).await, ["hades_vec_64"]);
+        let report = ensure(&pool, false).await;
+        assert_eq!(told(&report), ("dropped", Some("below_threshold")));
+        assert_eq!(report.vectors, 0);
+        assert!(names(&pool).await.is_empty());
+
+        let longer = [row(0, DIM * 2, MODEL)];
+        let write = crud::insert_documents(&pool, EMBEDDINGS, &longer, false)
+            .await
+            .unwrap();
+        assert_eq!((write.created, write.errors), (1, 0));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_managed_database_is_skipped_even_when_forced() {
     with_temp_db("vector_managed", Fixtures::Empty, |pool| async move {

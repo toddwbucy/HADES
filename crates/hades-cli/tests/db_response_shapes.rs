@@ -1019,7 +1019,13 @@ async fn an_unused_index_is_logged_and_no_index_is_not() {
         assert_eq!(envelope["data"]["ranking_reason"], reason);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let warned = stderr.lines().any(|line| {
-            line.contains("WARN") && line.contains(reason) && line.contains("embeddings")
+            // One daemon serves several databases with these collection names.
+            // Color codes stand between a field's name and its value.
+            line.contains("WARN")
+                && line.contains(reason)
+                && line.contains("embeddings")
+                && line.contains("database")
+                && line.contains("fixture")
         });
         assert_eq!(warned, logged, "{stderr}");
     }

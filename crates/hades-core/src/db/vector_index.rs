@@ -1105,6 +1105,33 @@ mod tests {
         );
     }
 
+    /// The definition the server is sent. Built in the foreground, an index
+    /// would keep every writer out until it was done (s32).
+    #[tokio::test]
+    async fn the_create_call_carries_the_rules_numbers() {
+        let mut mock = Mock::new(vec![
+            count(100),
+            listed(&[]),
+            one_shape(100),
+            created(1, "hades_vec_100", true),
+            listed(&[vector(1, "hades_vec_100", json!({}))]),
+        ])
+        .await;
+        let report = ensure(&mock.pool, &cfg(64), "embeddings", false).await;
+        assert_eq!(told(&report), ("built", None));
+        for before in [COUNT, LIST, SHAPE] {
+            mock.event(before).await;
+        }
+        assert_eq!(
+            mock.event(CREATE).await,
+            json!({
+                "type": "vector", "name": "hades_vec_100", "fields": ["embedding"],
+                "inBackground": true,
+                "params": {"metric": "cosine", "dimension": 16, "nLists": 10, "defaultNProbe": 10},
+            })
+        );
+    }
+
     /// Another caller's index appears while this build runs. If each of two
     /// callers dropped the other's, none would be left (s32).
     #[tokio::test]

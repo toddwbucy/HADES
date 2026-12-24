@@ -258,6 +258,7 @@ pub async fn rank<G: Clone + Send + 'static>(
     // the normal state of a small collection.
     if !matches!(reason, "requested" | "no_index") {
         warn!(
+            database = %pool.database(),
             collection = source.collection,
             reason,
             detail = detail.as_deref(),

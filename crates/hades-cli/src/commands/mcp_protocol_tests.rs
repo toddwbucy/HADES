@@ -563,8 +563,9 @@ async fn db_query_describes_its_ranking() {
         "How the stored vectors are ranked. `auto` (the default) goes through the \
          collection's vector index where one is ready, and reads every stored vector \
          where none is. `exact` reads every stored vector: slower, and refused above \
-         100,000 vectors. `ranking` in the response names which ran (`index` or \
-         `exact`) and `ranking_reason` says why."
+         100,000 vectors. An index answer can miss a row that `exact` returns. \
+         `ranking` in the response names which ran (`index` or `exact`) and \
+         `ranking_reason` says why."
     );
 }
 
