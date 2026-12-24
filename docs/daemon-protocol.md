@@ -422,6 +422,46 @@ Fetch a single document by collection and key.
 | `collection` | `string` | required | Collection name |
 | `key`        | `string` | required | Document `_key` |
 
+### `db.text` (Agent)
+
+One part of the text stored for a document, the `full_text` of its row in
+`documents`.
+
+| Param         | Type     | Default  | Description |
+|---------------|----------|----------|-------------|
+| `document_id` | `string` | required | `_id` of the row, `documents/KEY` |
+| `offset`      | `int`    | 0        | Byte position in the text where the part starts |
+| `size`        | `int`    | 32768    | The most bytes of text to return, 1024 to 262144. Outside that range returns `INVALID_PARAMS` rather than clamping |
+
+The response has exactly these fields:
+
+| Field          | Meaning |
+|----------------|---------|
+| `document_id`  | The id of the request |
+| `content_hash` | The hash stored at ingest, or null when the row holds none. A hash that differs between two parts means that the document was ingested again between them |
+| `total_bytes`  | Length of the whole stored text |
+| `offset`       | Where this part starts |
+| `next`         | Where the next part starts, or null when this part reaches the end |
+| `text`         | The part |
+
+Every position counts bytes of UTF-8. A chunk's `start_char` and `end_char`
+count the same bytes, so a chunk's `start_char` is a valid `offset`. A part
+never ends inside a character, so it can be up to 3 bytes shorter than `size`.
+The parts from 0, joined, are the stored text byte for byte. An `offset` equal
+to `total_bytes` gives an empty `text` and a null `next`.
+
+The database server cuts the part. The daemon reads at most 2 MiB of its reply,
+and the query may use 256 MiB on the server. A longer text is not refused: its
+first part comes back with the total and `next`.
+
+| Refused | Code |
+|---------|------|
+| An id that is not `documents/KEY`, or a key over 254 bytes | `INVALID_PARAMS` |
+| A `codebase_files` row, which holds no text. Its text is in `codebase_chunks`, found by `file_key` | `INVALID_PARAMS` |
+| An `offset` past the end or inside a character | `INVALID_PARAMS` |
+| A row that holds no text. An empty text is not refused | `INVALID_PARAMS` |
+| No such row, or a database without a `documents` collection | `NOT_FOUND` |
+
 ### `db.lookup` (Agent)
 
 Read-only equality lookup on one field in a named collection. MCP exposes
