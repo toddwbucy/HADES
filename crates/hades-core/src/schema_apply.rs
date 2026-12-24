@@ -1187,4 +1187,78 @@ edge_definitions:
         assert!(matches!(err, ApplyError::Validation(ref errs) if
             errs.iter().any(|e| e.contains("rel_b") && e.contains("type:edge"))));
     }
+
+    /// The shipped schema files, compiled in so that an edit to either one is
+    /// checked without a database (g13 step 1).
+    const CODEBASE_YAML: &str = include_str!("../../../config/schemas/codebase.yaml");
+    const HOME_YAML: &str = include_str!("../../../config/schemas/home.yaml");
+
+    #[test]
+    fn home_yaml_parses_and_validates() {
+        let file = parse(HOME_YAML).unwrap();
+        validate(&file).unwrap();
+    }
+
+    #[test]
+    fn home_yaml_carries_the_code_layer_unchanged() {
+        // home.yaml holds a copy of the code layer, because a schema file has no
+        // include. This is what keeps the two copies in step (g13 step 1).
+        let code = parse(CODEBASE_YAML).unwrap();
+        let home = parse(HOME_YAML).unwrap();
+
+        for want in &code.collections {
+            let got = home.collections.iter().find(|c| c.name == want.name);
+            let got = got.unwrap_or_else(|| panic!("home.yaml lacks collection '{}'", want.name));
+            assert_eq!(got.collection_type, want.collection_type, "{}", want.name);
+            assert_eq!(got.lookup_fields, want.lookup_fields, "{}", want.name);
+        }
+        // Compared as JSON, so a field added to either struct is compared too.
+        for want in &code.edge_definitions {
+            let got = home.edge_definitions.iter().find(|e| e.name == want.name);
+            assert_eq!(json!(got), json!(want), "edge definition '{}'", want.name);
+        }
+        let graph = |file: &SchemaFile| {
+            let found = file
+                .named_graphs
+                .iter()
+                .find(|g| g.name == "codebase_graph");
+            json!(found.expect("codebase_graph is declared"))
+        };
+        assert_eq!(graph(&home), graph(&code));
+        assert_eq!(home.feature_dim, code.feature_dim);
+        assert_eq!(home.model_type, code.model_type);
+    }
+
+    #[test]
+    fn home_yaml_leaves_the_map_out_of_training() {
+        // The owner's choice g13-map-in-training: the map is a graph that can be
+        // walked, and no training load reads it (g13 step 1).
+        const MAP: [&str; 2] = ["home_contains_edges", "home_reading_edges"];
+        let code = parse(CODEBASE_YAML).unwrap();
+        let home = parse(HOME_YAML).unwrap();
+        assert_eq!(home.relation_order, code.relation_order);
+
+        let graph = home.named_graphs.iter().find(|g| g.name == "home_map");
+        let graph = graph.expect("home_map is declared");
+        for relation in MAP {
+            assert!(
+                home.edge_definitions.iter().any(|e| e.name == relation),
+                "{relation} is not an edge definition"
+            );
+            assert!(
+                graph.edges.iter().any(|e| e == relation),
+                "{relation} is not in home_map"
+            );
+        }
+
+        // The other answer to that choice is a change of these two lines only.
+        let head = HOME_YAML
+            .strip_suffix("  # - home_contains_edges\n  # - home_reading_edges\n")
+            .expect("the last two lines are the map relations, as comments");
+        let trained = format!("{head}  - home_contains_edges\n  - home_reading_edges\n");
+        let trained = parse(&trained).unwrap();
+        validate(&trained).unwrap();
+        assert_eq!(trained.relation_order[..4], code.relation_order);
+        assert_eq!(trained.relation_order[4..], MAP);
+    }
 }
