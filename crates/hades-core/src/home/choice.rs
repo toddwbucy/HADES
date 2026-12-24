@@ -76,6 +76,14 @@ impl Choices {
         Self { by_node }
     }
 
+    /// The keys that hold a choice. No other place can change what [`covers`]
+    /// answers.
+    ///
+    /// [`covers`]: Self::covers
+    pub(super) fn nodes(&self) -> impl Iterator<Item = &str> {
+        self.by_node.keys().map(String::as_str)
+    }
+
     /// Whether the file with the key `file` and the name `name` is chosen.
     ///
     /// `above`: the keys of the folders that hold the file, nearest first, the

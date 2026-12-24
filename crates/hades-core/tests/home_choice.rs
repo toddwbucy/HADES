@@ -7,9 +7,9 @@ use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud};
 use hades_core::dispatch::HandlerError;
 use hades_core::home::{
-    self, MAX_CHOICES,
+    self, MAX_CHOICES, MAX_LOOSE_BYTES,
     choice::{Choice, Rule},
-    model::{ApplyParams, ChooseParams, Unchoose},
+    model::{ApplyParams, ChooseParams, ListParams, Unchoose},
     rules::valid_time,
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -660,6 +660,307 @@ async fn an_empty_call_writes_nothing() {
         let reply = listed(&pool).await.unwrap();
         assert_eq!(held(&reply).len(), 2);
         assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+/// One `home_list` call with `chosen`, and the other parameters given.
+async fn try_chosen(pool: &ArangoPool, mut params: Value) -> Result<Value, HandlerError> {
+    params["chosen"] = json!(true);
+    let params: ListParams = serde_json::from_value(params).unwrap();
+    home::list(pool, params).await
+}
+
+/// The rows of a page that has no next one, as key, `upload` and `why`.
+async fn chosen(pool: &ArangoPool, params: Value) -> Vec<(String, String)> {
+    let reply = try_chosen(pool, params).await.unwrap();
+    assert_eq!(reply["next"], Value::Null, "{reply}");
+    let rows = reply["rows"].as_array().unwrap();
+    rows.iter()
+        .map(|row| {
+            assert_eq!(row["kind"], "file");
+            let upload = row["upload"].as_str().unwrap();
+            let upload = match row.get("why") {
+                Some(why) => format!("{upload} {}", why.as_str().unwrap()),
+                None => upload.to_owned(),
+            };
+            (row["_key"].as_str().unwrap().to_owned(), upload)
+        })
+        .collect()
+}
+
+fn uploads(expected: &[(u32, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(n, upload)| (key(*n), upload.to_string()))
+        .collect()
+}
+
+/// Set the fields of a kept copy, which `home::choose` and the list only read.
+async fn stamp(pool: &ArangoPool, n: u32, size: u64, mtime: &str) {
+    query::query(
+        pool,
+        "UPDATE @key WITH @stamp IN home_files",
+        Some(&json!({"key": key(n), "stamp": {
+            "content_hash": "0".repeat(64), "hashed_size": size, "hashed_mtime": mtime,
+            "kept_at": T1,
+        }})),
+        None,
+        false,
+        ExecutionTarget::Writer,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn chosen_lists_what_the_choices_cover_and_no_other_file() {
+    with_home("chosen_covered", |pool| async move {
+        let mut link = file(18);
+        link["link"] = json!(true);
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "Papers", folder(1)),
+                add(2, &key(1), "logs", folder(2)),
+                add(3, "root", "other", folder(3)),
+                add(10, &key(1), "a.pdf", file(10)),
+                add(11, &key(1), "b.log", file(11)),
+                add(12, &key(2), "c.txt", file(12)),
+                add(13, &key(2), "d.md", file(13)),
+                add(14, &key(3), "e.pdf", file(14)),
+                add(15, &key(3), "f.md", file(15)),
+                add(16, "root", "g.md", file(16)),
+                add(17, &key(1), "song.mp3", file(17)),
+                add(18, &key(1), "link.pdf", link),
+                add(19, &key(1), "private.md", file(19)),
+            ],
+        )
+        .await;
+        // A file that something was read from keeps its row when it is gone.
+        insert_read_file(&pool, 20, &key(1), "gone.md").await;
+        applied(&pool, 1, vec![gone(20)]).await;
+        assert_eq!(chosen(&pool, json!({})).await, []);
+
+        set(
+            &pool,
+            vec![
+                include(&key(1), &[]),
+                exclude(&key(1), &["*.log"]),
+                include(&key(2), &["*.md"]),
+                include(&key(15), &[]),
+                exclude(&key(19), &[]),
+            ],
+        )
+        .await;
+        stamp(&pool, 10, 5, T1).await;
+        // The copy is of an older time than the map shows.
+        stamp(&pool, 13, 5, "2026-12-24T10:11:12.123456788Z").await;
+
+        let before = dump(&pool).await;
+        let all = uploads(&[
+            (10, "kept"),
+            (13, "wanted"),
+            (15, "wanted"),
+            (17, "not_taken media"),
+            (18, "not_taken link"),
+        ]);
+        assert_eq!(chosen(&pool, json!({})).await, all);
+        assert_eq!(chosen(&pool, json!({"kind": "file"})).await, all);
+        for (params, expected) in [
+            (json!({"folder": "root"}), &[][..]),
+            (
+                json!({"folder": "root", "below": true}),
+                &[10, 13, 15, 17, 18],
+            ),
+            (json!({"folder": key(1)}), &[10, 17, 18]),
+            (json!({"folder": key(1), "below": true}), &[10, 13, 17, 18]),
+            (json!({"path": "Papers", "below": true}), &[10, 13, 17, 18]),
+            (json!({"path": "other"}), &[15]),
+            (json!({"path": "Papers/a.pdf"}), &[10]),
+            (json!({"path": "Papers/b.log"}), &[]),
+            (json!({"path": "Papers/private.md"}), &[]),
+            (json!({"name": "LINK"}), &[18]),
+            (json!({"ext": "md"}), &[13, 15]),
+            (json!({"state": "mapped"}), &[10, 13, 15, 17, 18]),
+            (json!({"state": "gone"}), &[]),
+            (json!({"date_field": "mtime", "from": "2026-12-25"}), &[]),
+            (
+                json!({"date_field": "mtime", "to": "2026-12-25", "ext": "pdf"}),
+                &[10, 18],
+            ),
+        ] {
+            let keys: Vec<String> = chosen(&pool, params.clone())
+                .await
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            let expected: Vec<String> = expected.iter().copied().map(key).collect();
+            assert_eq!(keys, expected, "{params}");
+        }
+
+        // The paths are made for the rows that stay, or left out.
+        let reply = try_chosen(&pool, json!({"ext": "md"})).await.unwrap();
+        assert_eq!(reply["revision"], 2);
+        assert_eq!(reply["rows"][0]["path"], "Papers/logs/d.md");
+        assert_eq!(reply["rows"][1]["path"], "other/f.md");
+        let reply = try_chosen(&pool, json!({"ext": "md", "paths": false}))
+            .await
+            .unwrap();
+        assert_eq!(reply["rows"][0].get("path"), None);
+
+        // `false` is the same as absent, and names no upload.
+        let list = |params: Value| home::list(&pool, serde_json::from_value(params).unwrap());
+        let plain = list(json!({})).await.unwrap();
+        assert_eq!(list(json!({"chosen": false})).await.unwrap(), plain);
+        assert_eq!(plain["rows"].as_array().unwrap().len(), 14);
+        assert_eq!(plain["rows"][3].get("upload"), None);
+
+        let error = try_chosen(&pool, json!({"kind": "folder"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid parameter 'chosen': chosen is about files"
+        );
+        assert_eq!(dump(&pool).await, before);
+
+        // A choice that cannot be read may be an exclude, so nothing is listed.
+        let bad = stored_choice(&key(3), "exclude", json!("*.md"));
+        insert(&pool, CHOICES, &[bad]).await;
+        let error = try_chosen(&pool, json!({})).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            damaged_text(&format!("{}-exclude", key(3)))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_without_a_chosen_file_still_gives_the_next_cursor() {
+    with_home("chosen_pages", |pool| async move {
+        let ops = (1..=30)
+            .map(|n| add(n, "root", &format!("{n}.md"), file(n)))
+            .collect();
+        applied(&pool, 0, ops).await;
+        set(&pool, vec![include(&key(30), &[])]).await;
+
+        let mut params = json!({"limit": 10});
+        for last in [10, 20] {
+            let reply = try_chosen(&pool, params.clone()).await.unwrap();
+            assert_eq!(reply["rows"], json!([]));
+            assert_eq!(reply["next"], json!(format!("files:{}", key(last))));
+            params["cursor"] = reply["next"].clone();
+        }
+        assert_eq!(chosen(&pool, params).await, uploads(&[(30, "wanted")]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_moved_out_of_a_chosen_folder_is_no_longer_listed() {
+    with_home("chosen_moved", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "chosen", folder(1)),
+                add(2, "root", "other", folder(2)),
+                add(3, &key(1), "inner", folder(3)),
+                add(10, &key(1), "a.md", file(10)),
+                add(11, &key(3), "b.md", file(11)),
+            ],
+        )
+        .await;
+        set(&pool, vec![include(&key(1), &[])]).await;
+        let both = uploads(&[(10, "wanted"), (11, "wanted")]);
+        assert_eq!(chosen(&pool, json!({})).await, both);
+
+        let move_to = |n: u32, parent: &str, name: &str| {
+            json!({"op": "move", "key": key(n), "parent": parent, "name": name})
+        };
+        applied(&pool, 1, vec![move_to(10, &key(2), "a.md")]).await;
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(11, "wanted")]));
+        // The same when a folder between the file and the choice moves.
+        applied(&pool, 2, vec![move_to(3, "root", "inner")]).await;
+        assert_eq!(chosen(&pool, json!({})).await, []);
+        applied(&pool, 3, vec![move_to(2, &key(1), "other")]).await;
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "wanted")]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_repo_lets_a_small_unrouted_file_through() {
+    with_home("chosen_repo", |pool| async move {
+        let mut repo = folder(1);
+        repo["repo"] = json!(true);
+        let mut large = file(12);
+        large["size"] = json!(MAX_LOOSE_BYTES + 1);
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "code", repo),
+                add(2, "root", "notes", folder(2)),
+                add(3, &key(1), "src", folder(3)),
+                add(10, &key(3), "Makefile", file(10)),
+                add(11, &key(2), "Makefile", file(11)),
+                add(12, &key(1), "LICENSE", large),
+            ],
+        )
+        .await;
+        set(&pool, vec![include("root", &[])]).await;
+        assert_eq!(
+            chosen(&pool, json!({})).await,
+            uploads(&[
+                (10, "wanted"),
+                (11, "not_taken unrouted"),
+                (12, "not_taken unrouted"),
+            ])
+        );
+    })
+    .await;
+}
+
+/// The way up is read 16 folders at a time, so 40 folders take three queries.
+#[tokio::test]
+async fn a_choice_far_above_counts_and_a_file_without_a_way_up_is_not_chosen() {
+    with_home("chosen_deep", |pool| async move {
+        let mut top = folder(1);
+        top["repo"] = json!(true);
+        let mut ops = vec![add(1, "root", "d", top)];
+        ops.extend((2..=40).map(|n| add(n, &key(n - 1), "d", folder(n))));
+        ops.push(add(100, &key(40), "Makefile", file(100)));
+        ops.push(add(101, &key(19), "b.md", file(101)));
+        applied(&pool, 0, ops).await;
+
+        // Put there by hand: a ring of two chosen folders with a file in it, and
+        // a file in a folder that is not there.
+        let ring = |n: u32, parent: u32| {
+            json!({
+                "_key": key(n), "parent": key(parent), "name": "r",
+                "entry": format!("{}/r", key(parent)), "dev": "66306", "ino": n.to_string(),
+                "first_seen": T1, "present": true, "repo": false,
+            })
+        };
+        insert(&pool, FOLDERS, &[ring(50, 51), ring(51, 50)]).await;
+        insert_read_file(&pool, 102, &key(50), "c.md").await;
+        insert_read_file(&pool, 103, &key(99), "d.md").await;
+        let docs = [
+            stored_choice(&key(1), "include", json!([])),
+            stored_choice(&key(20), "exclude", json!(["*.md"])),
+            stored_choice(&key(50), "include", json!([])),
+            stored_choice(&key(103), "include", json!([])),
+            stored_choice("root", "include", json!([])),
+        ];
+        insert(&pool, CHOICES, &docs).await;
+        assert_eq!(
+            chosen(&pool, json!({})).await,
+            uploads(&[(100, "wanted"), (101, "wanted")])
+        );
     })
     .await;
 }

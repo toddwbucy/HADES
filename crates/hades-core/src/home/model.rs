@@ -98,6 +98,9 @@ pub struct ListParams {
     pub to: Option<String>,
     /// `false` leaves `path` out of every row.
     pub paths: Option<bool>,
+    /// `true`: only the present files that a choice covers, each with what an
+    /// upload of it would do (g13 step 2).
+    pub chosen: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
 }

@@ -2057,6 +2057,9 @@ impl HadesMcpServer {
                 from: a.from,
                 to: a.to,
                 paths: a.paths,
+                // The tool takes this argument with the upload tools, in Task 8
+                // of g13 step 2.
+                chosen: None,
                 limit: a.limit,
                 cursor: a.cursor,
             }),

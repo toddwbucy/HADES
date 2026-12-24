@@ -1,0 +1,71 @@
+{
+  "revision": 9,
+  "rows": [
+    {
+      "_key": "0a6f3b8c2e1d49f5a7c4b9e8d2f10563",
+      "kind": "file",
+      "parent": "root",
+      "name": "résumé link.pdf",
+      "path": "résumé link.pdf",
+      "dev": "66306",
+      "ino": "1835102",
+      "btime": "2026-12-22T17:40:00.000000000Z",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 31,
+      "mtime": "2026-12-22T17:40:00.000000000Z",
+      "ext": "pdf",
+      "route": "unrouted",
+      "state": "mapped",
+      "link": true,
+      "upload": "not_taken",
+      "why": "link"
+    },
+    {
+      "_key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+      "kind": "file",
+      "parent": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "name": "my notes.md",
+      "path": "café projects/my notes.md",
+      "dev": "66306",
+      "ino": "1835044",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 2318,
+      "mtime": "2026-12-24T10:11:12.123456789Z",
+      "ext": "md",
+      "route": "document",
+      "state": "mapped",
+      "link": false,
+      "content_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "hashed_size": 2318,
+      "hashed_mtime": "2026-12-24T10:11:12.123456789Z",
+      "kept_at": "2026-12-24T10:15:03.000417265Z",
+      "upload": "kept"
+    },
+    {
+      "_key": "7be1d3f05a964c28b1e07d92c4a6f813",
+      "kind": "file",
+      "parent": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "name": "main.rs",
+      "path": "café projects/main.rs",
+      "dev": "66306",
+      "ino": "1835051",
+      "btime": "2026-12-23T08:02:11.482915300Z",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 940,
+      "mtime": "2026-12-24T09:30:00.000000000Z",
+      "ext": "rs",
+      "route": "code",
+      "state": "mapped",
+      "link": false,
+      "upload": "wanted"
+    }
+  ],
+  "next": "files:a41f0c6e8d7b4532908c1fe2b3d4a596",
+  "limits": {
+    "batch_ops": 2000,
+    "list_limit": 2000
+  }
+}

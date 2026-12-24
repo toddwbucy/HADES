@@ -13,6 +13,7 @@
 mod apply;
 pub mod choice;
 mod choose;
+mod covered;
 // The functions that open and write a user's folder have no caller until Task 5
 // of g13 step 2 (`home::put`, `home::sweep`). Task 5 takes this line off.
 #[cfg_attr(not(test), allow(dead_code))]
