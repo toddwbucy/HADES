@@ -733,7 +733,8 @@ async fn import_confirmed(
         .map(serde_json::to_string)
         .collect::<Result<Vec<_>, _>>()?
         .join("\n");
-    let segment = collection_segment(collection).map_err(|e| failure(e.to_string()))?;
+    // Not `failure`: nothing was sent, so nothing is unconfirmed (s37).
+    let segment = collection_segment(collection)?;
     let path =
         format!("import?collection={segment}&type=documents&complete=true&onDuplicate=replace");
     let reply = pool
@@ -851,9 +852,21 @@ mod tests {
     async fn an_import_checks_the_collection_before_sending() {
         let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
         let docs = [json!({"_key": "k"})];
-        let refused = import_confirmed(&pool, "a/b", &docs, "seed").await;
-        let message = refused.unwrap_err().to_string();
-        assert!(message.contains("was refused because"), "{message}");
+        // Nothing was sent, so the refusal is not an unconfirmed import, and the
+        // name is shown escaped.
+        let refused = import_confirmed(&pool, "a\nb", &docs, "seed").await;
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ApplyError::Arango(ArangoError::InvalidSegment { .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            r#"ArangoDB error during apply: the collection name "a\nb" was refused because it holds a control character"#
+        );
         let sent = import_confirmed(&pool, "ok", &docs, "seed").await;
         let message = sent.unwrap_err().to_string();
         assert!(!message.contains("was refused because"), "{message}");
