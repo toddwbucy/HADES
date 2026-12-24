@@ -15,7 +15,7 @@
 //!
 //! - The **link key** is in the link printed on stdout. It works once, and what
 //!   it gives out is the other two.
-//! - The **cookie** is needed on every path.
+//! - The **cookie** is needed on every path but `/open`, which hands it out.
 //! - The **page key** is needed as well on `/api` and every path under `/api/`,
 //!   in the header `x-hades-page-key`. It leaves the process only in the body of
 //!   the answer to the link, where `/open.js` moves it to `localStorage`.
@@ -31,10 +31,27 @@
 //! the link opens once: a closed tab would otherwise cost a restart. A stored
 //! page key is worthless once the process ends.
 //!
-//! This does not keep out a program that can read the person's browser profile
-//! or this process. Nor does it keep out a service worker that a program left
-//! registered for the viewer's scheme, host and port by serving them before the
-//! viewer did: such a worker sees the answer to the link.
+//! **The link can be used by another first.** A browser that is started with
+//! the link as an argument shows it in the process list, and a local user who is
+//! faster than the person can use it. The person learns of it from the text of
+//! their own attempt, which says that the link was already used.
+//!
+//! **A program that served the same scheme, host and port while the viewer was
+//! down** can leave three things in the person's browser, each of which can get
+//! the page key:
+//!
+//! - *Cached files.* A copy of `/open.js`, `/` or `/viewer.js` that the browser
+//!   keeps would run as the viewer's own. The answer to the link asks the browser
+//!   to clear the cache for this address, and names its script with a new query
+//!   each time, so a copy of `/open.js` is not used either way. A browser that
+//!   ignores the request to clear can still use a kept `/` or `/viewer.js`.
+//! - *An open tab.* A page of that program that is still open has the viewer's
+//!   scheme, host and port, and can read `localStorage`.
+//! - *A service worker.* One that is still registered sees the answer to the
+//!   link.
+//!
+//! Nothing here keeps out a program that can read the person's browser profile
+//! or this process.
 
 #![allow(dead_code)] // used from the next task on (g9 step 2)
 
@@ -57,6 +74,10 @@ const LINK_SCRIPT_PATH: &str = "/open.js";
 const LINK_SCRIPT: &str = include_str!("../web/open.js");
 const PAGE_KEY_HEADER: &str = "x-hades-page-key";
 const NO_COOKIE: &str = "Open the link that hades-viewer printed when it started.";
+/// For the right key after its use, so that a person whose link another used
+/// first is told so (g9 step 2).
+const USED_LINK: &str =
+    "This link was already used. If that was not you, stop hades-viewer and start it again.";
 const STALE_TAB: &str = "This page was opened on another database. Reload it.";
 /// The one API route a page calls before it knows the database's name.
 const START_PATH: &str = "/api/start";
@@ -67,6 +88,9 @@ const START_PATH: &str = "/api/start";
 /// key. The script is a file because the policy forbids an inline one, and there
 /// is no refresh element, which would race it (g9 step 2).
 fn opened_page(page_key: &str) -> String {
+    // New in every answer, so that no copy of the script that was cached before
+    // can stand for it. It is no secret and comes from none.
+    let version = random_hex::<8>();
     format!(
         "<!DOCTYPE html>\n\
          <meta charset=\"utf-8\">\n\
@@ -74,7 +98,7 @@ fn opened_page(page_key: &str) -> String {
          <title>hades-viewer</title>\n\
          <p id=\"status\"></p>\n\
          <a href=\"/\">Continue to the viewer</a>\n\
-         <script src=\"{LINK_SCRIPT_PATH}\" defer></script>\n"
+         <script src=\"{LINK_SCRIPT_PATH}?v={version}\" defer></script>\n"
     )
 }
 
@@ -89,8 +113,9 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'u
 /// so that no secret can reach a log or an error text by way of it.
 pub struct Access {
     hosts: Vec<String>,
-    /// The link's key until its first use, then nothing.
-    key: Mutex<Option<String>>,
+    link_key: String,
+    /// Whether the link key has had its one use.
+    used: Mutex<bool>,
     link: String,
     cookie_name: String,
     cookie_value: String,
@@ -121,7 +146,8 @@ impl Access {
         Self {
             hosts: allowed_hosts_for(&addr),
             link: format!("http://{addr}{LINK_PATH}?key={key}"),
-            key: Mutex::new(Some(key)),
+            link_key: key,
+            used: Mutex::new(false),
             // Browsers share cookies between the ports of one host, so the
             // name keeps two viewers from overwriting each other's.
             cookie_name: format!("hades_viewer_{}", addr.port()),
@@ -136,22 +162,23 @@ impl Access {
         self.link.clone()
     }
 
-    /// Takes the key if the query holds it. The comparison and the burn happen
-    /// under one lock, so two uses that arrive together cannot both pass.
-    fn burn(&self, query: Option<&str>) -> bool {
+    /// Uses the link if the query holds its key and nothing has used it. The
+    /// comparison and the burn happen under one lock, so two uses that arrive
+    /// together cannot both pass.
+    fn burn(&self, query: Option<&str>) -> Link {
         let Some(given) =
             query.and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("key=")))
         else {
-            return false;
+            return Link::Refused;
         };
-        let mut key = self.key.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches = key
-            .as_deref()
-            .is_some_and(|key| constant_time_eq(key.as_bytes(), given.as_bytes()));
-        if matches {
-            *key = None;
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if !constant_time_eq(self.link_key.as_bytes(), given.as_bytes()) {
+            Link::Refused
+        } else if std::mem::replace(&mut *used, true) {
+            Link::Used
+        } else {
+            Link::Opens
         }
-        matches
     }
 
     /// Whether any cookie of our exact name has our value. A browser sends the
@@ -183,9 +210,21 @@ impl Access {
     }
 }
 
-/// 32 bytes from the operating system, as 64 lowercase hex characters.
+/// What a request for the link gets.
+enum Link {
+    Opens,
+    Used,
+    Refused,
+}
+
+/// A secret of 32 bytes, as 64 lowercase hex characters.
 fn secret() -> String {
-    let mut bytes = [0u8; 32];
+    random_hex::<32>()
+}
+
+/// `N` bytes from the operating system, as lowercase hex.
+fn random_hex<const N: usize>() -> String {
+    let mut bytes = [0u8; N];
     // With no randomness there is no safe way to serve.
     OsRng
         .try_fill_bytes(&mut bytes)
@@ -270,7 +309,8 @@ async fn known_host(State(access): State<Arc<Access>>, req: Request, next: Next)
     refusal(StatusCode::MISDIRECTED_REQUEST, "unrecognized Host header")
 }
 
-/// One answer for every missing or wrong proof, so that it tells nothing.
+/// One answer for every missing or wrong proof, so that it tells nothing. The
+/// right link key after its use is the one case with its own text.
 fn closed() -> Response {
     (StatusCode::UNAUTHORIZED, NO_COOKIE).into_response()
 }
@@ -280,8 +320,13 @@ fn closed() -> Response {
 async fn link_and_cookie(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
     if req.uri().path() == LINK_PATH {
         // GET alone: a HEAD must neither use up the key nor get the cookie.
-        if req.method() != Method::GET || !access.burn(req.uri().query()) {
+        if req.method() != Method::GET {
             return closed();
+        }
+        match access.burn(req.uri().query()) {
+            Link::Opens => {}
+            Link::Used => return (StatusCode::UNAUTHORIZED, USED_LINK).into_response(),
+            Link::Refused => return closed(),
         }
         tracing::info!("the one-time link was used");
         let cookie = format!(
@@ -291,7 +336,17 @@ async fn link_and_cookie(State(access): State<Arc<Access>>, req: Request, next: 
         // No `Secure`, as loopback HTTP has no TLS, and no end date: the value
         // dies with this process.
         let page = opened_page(&access.page_key);
-        return ([(header::SET_COOKIE, cookie)], Html(page)).into_response();
+        // What an earlier server on this port put in the cache must not run on
+        // the pages that follow. The cache alone: clearing storage would take
+        // what an open tab of the viewer holds.
+        let headers = [
+            (header::SET_COOKIE, cookie),
+            (
+                HeaderName::from_static("clear-site-data"),
+                "\"cache\"".to_string(),
+            ),
+        ];
+        return (headers, Html(page)).into_response();
     }
     if !access.has_cookie(req.headers()) {
         return closed();
@@ -492,6 +547,109 @@ mod tests {
         }
     }
 
+    const USED: &str =
+        "This link was already used. If that was not you, stop hades-viewer and start it again.";
+
+    /// The answer to the right link key after its one use.
+    fn assert_used(reply: &Reply, what: &str) {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(reply.body, USED, "{what}");
+        assert!(reply.headers.get(header::SET_COOKIE).is_none(), "{what}");
+        assert!(reply.headers.get("clear-site-data").is_none(), "{what}");
+        assert_reply_headers(reply.status, &reply.headers);
+    }
+
+    /// The address of the script that the answer to the link loads.
+    fn script_in(body: &str) -> &str {
+        let (_, rest) = body.split_once(r#"<script src=""#).unwrap();
+        rest.split_once('"').unwrap().0
+    }
+
+    #[tokio::test]
+    async fn only_the_answer_to_the_link_clears_the_cache() {
+        let viewer = viewer();
+        let mut others = vec![
+            fetch(&viewer.app, &viewer.open, &[("host", "evil.example")]).await,
+            send(&viewer.app, Method::HEAD, &viewer.open, &[]).await,
+            fetch(&viewer.app, "/open?key=wrong", &[]).await,
+        ];
+        let opened = fetch(&viewer.app, &viewer.open, &[]).await;
+        let values: Vec<_> = opened.headers.get_all("clear-site-data").iter().collect();
+        // The cache alone: "storage" would clear what other tabs hold.
+        assert_eq!(values, [r#""cache""#]);
+        let page = signed(&opened);
+        let both = [page.cookie(), page.key(), ("x-hades-database", DATABASE)];
+        let script = script_in(&opened.body).to_string();
+        for path in [&viewer.open, "/", &script, "/open.js", "/api/x", "/none"] {
+            others.push(fetch(&viewer.app, path, &both).await);
+            others.push(fetch(&viewer.app, path, &[]).await);
+        }
+        others.push(send(&viewer.app, Method::POST, "/api/x", &both).await);
+        for reply in &others {
+            assert!(
+                reply.headers.get("clear-site-data").is_none(),
+                "{}",
+                reply.status
+            );
+        }
+    }
+
+    /// A copy of the script that an earlier server on this port left in the
+    /// cache must not be what the page with the key runs.
+    #[tokio::test]
+    async fn the_script_address_is_new_in_every_answer_to_a_link() {
+        let mut addresses = Vec::new();
+        for _ in 0..2 {
+            let viewer = viewer();
+            let opened = fetch(&viewer.app, &viewer.open, &[]).await;
+            let page = signed(&opened);
+            let address = script_in(&opened.body).to_string();
+            let version = address
+                .strip_prefix("/open.js?v=")
+                .expect("the script has a query");
+            assert_eq!(version.len(), 16);
+            assert!(
+                version
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            let cookie = page.pair.split_once('=').unwrap().1;
+            for secret in [viewer.key.as_str(), cookie, page.page_key.as_str()] {
+                assert!(!secret.contains(version));
+            }
+            let script = fetch(&viewer.app, &address, &[page.cookie()]).await;
+            assert_eq!(script.status, StatusCode::OK);
+            assert_eq!(script.body, include_str!("../web/open.js"));
+            assert_closed(&fetch(&viewer.app, &address, &[]).await, "no cookie");
+            addresses.push(address);
+        }
+        assert_ne!(addresses[0], addresses[1]);
+    }
+
+    #[tokio::test]
+    async fn a_used_link_says_so_and_only_for_the_right_key() {
+        let viewer = viewer();
+        let wrong = format!("/open?key={}", "0".repeat(64));
+        // Before the use, nothing is called used.
+        for uri in [wrong.as_str(), "/open"] {
+            assert_closed(&fetch(&viewer.app, uri, &[]).await, uri);
+        }
+        let page = sign_in(&viewer).await;
+        for headers in [&[][..], &[page.cookie(), page.key()]] {
+            let again = fetch(&viewer.app, &viewer.open, headers).await;
+            assert_used(&again, "right key");
+        }
+        let short = &viewer.open[..viewer.open.len() - 1];
+        for uri in [wrong.as_str(), short, "/open?key=", "/open"] {
+            assert_closed(&fetch(&viewer.app, uri, &[]).await, uri);
+        }
+        for method in [Method::HEAD, Method::POST] {
+            let reply = send(&viewer.app, method.clone(), &viewer.open, &[]).await;
+            assert_ne!(reply.body, USED, "{method}");
+            assert!(reply.headers.get(header::SET_COOKIE).is_none(), "{method}");
+        }
+    }
+
     async fn sign_in(viewer: &Viewer) -> Signed {
         let reply = fetch(&viewer.app, &viewer.open, &[]).await;
         assert_eq!(reply.status, StatusCode::OK);
@@ -653,7 +811,7 @@ mod tests {
         // The used link, with and without what it gave out.
         for headers in [&both[..], &[]] {
             let again = fetch(&viewer.app, &viewer.open, headers).await;
-            assert_closed(&again, "used link");
+            assert_used(&again, "used link");
             later.push(again);
         }
         for reply in &later {
@@ -748,13 +906,11 @@ mod tests {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         );
         assert_eq!(viewer.key.len(), 64);
-        // It moves on without a script, which the policy would not run.
+        // It moves on by a script of its own, not an inline one, which the
+        // policy would not run.
         assert!(!first.body.contains("http-equiv"));
-        assert!(
-            first
-                .body
-                .contains(r#"<script src="/open.js" defer></script>"#)
-        );
+        assert!(first.body.contains(r#"<script src="/open.js?v="#));
+        assert!(first.body.contains(r#"" defer></script>"#));
         assert_eq!(first.body.matches("<script").count(), 1);
         assert!(first.body.contains(r#"<p id="status">"#));
         assert!(first.body.contains(r#"<a href="/">"#));
@@ -765,9 +921,7 @@ mod tests {
         for cookie in [None, Some(pair)] {
             let headers: Vec<_> = cookie.map(|c| ("cookie", c)).into_iter().collect();
             let again = fetch(&viewer.app, &viewer.open, &headers).await;
-            assert_eq!(again.status, StatusCode::UNAUTHORIZED);
-            assert_eq!(again.body, NO_COOKIE);
-            assert!(again.headers.get(header::SET_COOKIE).is_none());
+            assert_used(&again, "second use");
         }
     }
 
@@ -783,16 +937,19 @@ mod tests {
                         (viewer.app.clone(), viewer.open.clone(), start.clone());
                     tokio::spawn(async move {
                         start.wait().await;
-                        let reply = fetch(&app, &open, &[]).await;
-                        (reply.status, reply.headers.contains_key(header::SET_COOKIE))
+                        fetch(&app, &open, &[]).await
                     })
                 })
                 .collect();
             let mut opened = 0;
             for call in calls {
-                let (status, cookie) = call.await.unwrap();
-                assert_eq!(cookie, status == StatusCode::OK);
-                opened += usize::from(cookie);
+                let reply = call.await.unwrap();
+                if reply.status == StatusCode::OK {
+                    assert!(reply.headers.contains_key(header::SET_COOKIE));
+                    opened += 1;
+                } else {
+                    assert_used(&reply, "lost the race");
+                }
             }
             assert_eq!(opened, 1);
         }
