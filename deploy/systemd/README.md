@@ -229,9 +229,11 @@ faiss-backed vector index is unavailable. Without it HADES reports each build as
 `failed` with the server's message, search stays on the exact scan, and a search of
 more than 100,000 vectors is refused. ArangoDB 3.12.11 still accepts this spelling
 and logs at startup that the option has been renamed to `vector-index`. The template
-here and the test runner use the old spelling. Which release brought the new one is
-not recorded here. The s32 plan says that ArangoDB does not let the option be
-switched off again once it is on. HADES has not tested that.
+here and the test runner use the old spelling. The
+[install notes](../../docs/installation-thinkpad.md#database-initialization) for a
+3.12.12.1 build use `vector-index`, and so does `scripts/verify_workspace_backup.py`.
+Which release brought the new one is not recorded here. The s32 plan says that
+ArangoDB does not let the option be switched off again once it is on. HADES has not tested that.
 
 **The embedder's token ceiling is hardware, not preference.** See
 `services/embedding/jina_v4.py` for the measurements. jina v4 advertises
@@ -280,7 +282,7 @@ replaced at the next build, and until then searches scan with `index_mismatch`.
 |---|---|
 | `hades db create-index [-c C] [--force]` | Applies the rule to one vector collection, or to all. `--force` builds now, also under the bar, but never over zero rows |
 | `hades db index-status [-c C]` | Shows for each collection the rows, the index, the rows it was trained on, its lists, dimension and training state, any other vector index on the field, and the action the rule would take. Changes nothing |
-| `hades db index-verify [-c C] [--probes N] [-n N] [--min-overlap X]` | Ranks stored vectors both ways and compares the answers. Changes nothing |
+| `hades db index-verify [-c C] [--probes N] [-n N] [--min-overlap X]` | Ranks stored vectors of one collection both ways and compares the answers. Without `-c` that is `embeddings`, see below. Changes nothing |
 
 | Config key | Default | Meaning |
 |---|---|---|
@@ -299,9 +301,9 @@ finds an unfinished build waits for it first and may then make its own, so one
 collection can take about 220 seconds.
 
 **An index listed as `unusable` is not yet a failure.** ArangoDB 3.12.11 lists every
-new index that way for about a second, with the message `not enough training data for
-vector index`, and then trains it by itself. HADES waits it out. An index that a later
-call finds, waits for, and still sees as `unusable` at the end of its wait is dropped,
+new index that way at first (one to two seconds in the test runs), with the message
+`not enough training data for vector index`, and then trains it by itself.
+HADES waits it out. An index that a later call finds, waits for, and still sees as `unusable` at the end of its wait is dropped,
 and the report is `failed` with the server's message, or `untrained` without one.
 
 **`--force` can leave a time with no index.** A forced rebuild at an unchanged row
@@ -315,8 +317,10 @@ ready, and any other refusal leaves it in place.
 the action `build` where `create-index` answers `skipped`.
 
 **`index-verify`** takes stored vectors, spread evenly in key order, as queries, so it
-needs no embedder. `--probes` is 1 to 200 (default 20) and is cut to the number of
-vectors. `--limit` is 1 to 1,000 (default 10). `--min-overlap` is 0.0 to 1.0 (default
+needs no embedder. It checks one collection per call. When `-c` is left out that is
+`embeddings`, or the text vectors of the profile that `HADES_DEFAULT_COLLECTION` names
+(`codebase_embeddings` for `codebase`). `--probes` is 1 to 200
+(default 20) and is cut to the number of vectors. `--limit` is 1 to 1,000 (default 10). `--min-overlap` is 0.0 to 1.0 (default
 0.95). Each probe costs one index query and one full scan. It exits non-zero when the
 mean overlap is under the bar, or when the scan answered for the index on any probe,
 and it leaves the index as it is. It is refused for a managed database

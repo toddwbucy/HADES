@@ -641,8 +641,10 @@ A `failed` report is still a successful response: the outcome is in the report.
 **Through the daemon a long build answers with a timeout.** One call can wait up to
 110 seconds for a build it finds and up to 110 for its own, for each collection. The
 daemon ends a request at 60 seconds, so the caller then gets `INTERNAL`
-(`request timed out`) and not `pending`. The server keeps building and the next call
-finds the index. The CLI command and the tree ingest do not go through the daemon.
+(`request timed out`) and not `pending`. A build whose create call was already sent
+goes on in the server, and the next call finds that index. Collections the call had not
+reached are not started, and neither is its own build if it was still waiting for an
+earlier one. The CLI command and the tree ingest do not go through the daemon.
 
 ---
 
@@ -1047,7 +1049,7 @@ request-response socket model.
 | `db setup`                 | Managed-database setup ledger (#225) |
 | `db databases`             | Multi-database query (rare)          |
 | `db index-status`          | Vector index per collection, and what `db create-index` would do next (rare) |
-| `db index-verify`          | Compares the vector index with the scan; one full scan per probe |
+| `db index-verify`          | Compares the vector index of one collection with the scan (`embeddings` unless `-c` or `HADES_DEFAULT_COLLECTION` names another); one full scan per probe |
 | `db search`                | Use `db.query` via daemon instead    |
 | `embed service start/stop` | Service lifecycle management         |
 | `embed gpu status/list`    | Hardware query                       |

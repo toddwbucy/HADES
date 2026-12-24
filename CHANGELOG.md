@@ -533,6 +533,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `has_vector_index`, `vector_index` or `total_indexes` reads `index` and
   `other_vector_indexes` instead. It covers the figure vectors too, and refuses a
   name that is not a vector collection.
+- **Breaking:** in the library, `hades_core::db::index::create_vector_index` takes one
+  `VectorIndexSpec` in place of `field`, `dimension`, `n_lists`, `n_probe` and
+  `metric` (s32). A caller now gives the list count itself: it is no longer worked out
+  when left out. `IndexInfo` has three more public fields, `training_state`,
+  `error_message` and `is_newly_created`, which code that builds one by hand must set.
+  `list_indexes_with_building` is new, and the index lists no longer fail on an
+  `inverted` index.
 - A collection that has a vector index refuses vectors of another length, on
   ArangoDB 3.12.11. Since a tree ingest now builds the index, moving a database over
   the bar to an embedder of another dimension takes the steps in

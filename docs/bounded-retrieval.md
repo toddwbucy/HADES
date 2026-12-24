@@ -24,16 +24,17 @@ The first row that applies decides:
 | The index returns fewer rows than the limit, or than the rows it was trained on when that is less | scan | `index_short` |
 | None of the above | index | `index_ready` |
 
-The index list is read on every search that did not ask for `exact`. An index of
-another kind on the collection, such as an `inverted` one, does not matter. The
-figure vectors have their own collection and their own index, so a search ranks
+On an unmanaged database the index list is read on every search that did not ask for
+`exact`. A managed database is searched without a look at it. An index of another kind
+on the collection, such as an `inverted` one, does not matter. The figure vectors have their own collection and their own index, so a search ranks
 them separately and reports `figures_ranking` and `figures_ranking_reason`.
 
 A fallback scan starts afresh: nothing the index returned is carried over. A search
 that found a vector index and did not use it is logged at `warn`, unless the request
 asked for `exact`. Only an error answer from the server falls back. A lost connection,
-or a returned row that fails its check, fails the search. When the fallback scan itself
-fails, the error text names why the index was not used, for example
+or a returned row that fails its check, fails the search (for the figures,
+`figures_state` is `failed` and the passages stay). When the fallback scan itself fails,
+the error text names why the index was not used, for example
 `; the vector index was not used (index_mismatch)`.
 
 **The index is approximate.** HADES asks it for `limit + 16` rows from a share of the
@@ -145,8 +146,10 @@ cannot execute after process termination. Errors return no partial result list.
 ## Existing corpora and rollout
 
 Search rejects a stored row with a missing/mismatched `model` or `dimension`,
-malformed vector values, or a zero vector. One such row fails the whole search by
-name, on either path. What differs is which rows are looked at. The scan checks
+malformed vector values, or a zero vector. One such row among the passage vectors
+fails the whole search, on either path, with an error that says what is wrong but not
+which row. Among the figure vectors it gives `figures_state` `failed`, and the
+passages are still returned. What differs is which rows are looked at. The scan checks
 every row on every search. The index path checks the rows the index returned
 (s32), so a bad row that is never a candidate does not fail the search. A build
 reads the `model` and `dimension` of every row, and builds nothing over a
