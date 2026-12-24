@@ -44,6 +44,10 @@ pub enum DbCmd {
         #[arg(long, default_value_t = hades_core::dispatch::DEFAULT_FIGURE_LIMIT)]
         figure_limit: u32,
 
+        /// Rank by the exact scan of every stored vector, not through the vector index.
+        #[arg(long)]
+        exact: bool,
+
         /// Verbose output.
         #[arg(short = 'V', long)]
         verbose: bool,

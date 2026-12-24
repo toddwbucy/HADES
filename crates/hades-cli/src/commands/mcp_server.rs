@@ -48,6 +48,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
@@ -1074,6 +1075,29 @@ struct DbQueryArgs {
                        the list carries no image."
     )]
     figure_limit: Option<u32>,
+    #[schemars(
+        description = "How the stored vectors are ranked. `auto` (the default) goes through \
+                       the collection's vector index where one is ready, and reads every \
+                       stored vector where none is. `exact` reads every stored vector: \
+                       slower, and refused above 100,000 vectors. `ranking` in the response \
+                       names which ran (`index` or `exact`) and `ranking_reason` says why."
+    )]
+    ranking: Option<String>,
+}
+
+/// `db_query`'s `ranking` argument.
+///
+/// Read here and not by serde, so that a refused value is answered with the
+/// two that are held (s32).
+fn parse_ranking(value: Option<&str>) -> Result<Ranking, McpError> {
+    match value {
+        None | Some("auto") => Ok(Ranking::Auto),
+        Some("exact") => Ok(Ranking::Exact),
+        Some(other) => Err(McpError::invalid_params(
+            format!("ranking '{other}' is not held; the values are `auto` and `exact`"),
+            None,
+        )),
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1695,13 +1719,14 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise."
     )]
     async fn db_query(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let ranking = parse_ranking(a.ranking.as_deref())?;
         self.run(
             "db_query",
             &parts,
@@ -1718,7 +1743,7 @@ impl HadesMcpServer {
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
-                ranking: Default::default(),
+                ranking,
             },
         )
         .await

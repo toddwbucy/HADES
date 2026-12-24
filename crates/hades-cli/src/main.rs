@@ -858,6 +858,7 @@ fn run() -> anyhow::Result<()> {
             structural,
             rerank,
             figure_limit,
+            exact,
             ..
         }) => {
             if rerank {
@@ -877,6 +878,7 @@ fn run() -> anyhow::Result<()> {
                 hybrid,
                 structural,
                 figure_limit,
+                exact,
                 &format,
             ))
         }

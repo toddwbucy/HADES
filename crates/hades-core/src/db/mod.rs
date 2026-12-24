@@ -13,7 +13,6 @@ mod pool;
 pub mod query;
 pub mod transaction;
 mod transport;
-pub mod vector;
 pub mod vector_index;
 pub mod vector_rank;
 

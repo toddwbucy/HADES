@@ -1702,8 +1702,8 @@ mod handlers {
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
-    use crate::db::vector_index;
-    use crate::db::vector_rank::{MAX_SCANNED_EMBEDDINGS, Ranking};
+    use crate::db::vector_index::{self, VectorSource};
+    use crate::db::vector_rank::{self, MAX_SCANNED_EMBEDDINGS, RankRequest, Ranking};
 
     // ── Provisioning handlers ───────────────────────────────────────
 
@@ -5961,9 +5961,10 @@ mod handlers {
 
     /// Semantic search over a collection profile.
     ///
-    /// Two-phase vector search that needs no vector index:
     /// 1. Embed the query text (`retrieval.query` task, not `passage`).
-    /// 2. Fetch stored embedding vectors + keys (compact, no text).
+    /// 2. Take candidate rows from the vector index where one is ready, and
+    ///    every stored row where none is (s32). `ranking` and `ranking_reason`
+    ///    in the response say which ran and why.
     /// 3. Cosine-similarity in Rust, take top-K.
     /// 4. Batch-fetch chunk text + metadata for the top-K only.
     /// 5. Optional hybrid keyword rerank, then optional structural fusion.
@@ -5983,7 +5984,7 @@ mod handlers {
         rerank: bool,
         structural: bool,
         figure_limit: u32,
-        _ranking: Ranking,
+        ranking: Ranking,
     ) -> Result<Value, HandlerError> {
         use crate::persephone::embedding::EmbeddingClient;
 
@@ -6068,6 +6069,8 @@ mod handlers {
                 "result_count": result.items.len(), "results": result.items,
                 "scanned": result.scanned, "embedding_profile_state": "ready",
                 "embedding_binding": result.binding,
+                // Managed databases keep the exact scan (s32).
+                "ranking": "exact", "ranking_reason": "managed_database",
                 "hybrid_applied": false,
                 "structural_applied": false, "structural_reason": "not_requested",
                 // s15/g6 design section 9: the managed path stores no figures
@@ -6114,35 +6117,21 @@ mod handlers {
             "embedded query"
         );
 
-        // Exact streaming scan: the row cap is a work budget, not a memory estimate.
+        // The index or the scan, whichever `rank` picks (s32). Its source and
+        // the task above come from the one resolved profile, so a search
+        // cannot query a collection with another collection's adapter.
         let fk = profile.foreign_key;
-        let fetch_aql = format!(
-            "FOR emb IN @@embeddings RETURN {{ chunk_key: emb.chunk_key, \
-             {fk}: emb.{fk}, model: emb.model, dimension: emb.dimension, embedding: emb.embedding }}"
-        );
-        let limits = query::FoldLimits {
-            batch_size: 4,
-            response_bytes: 256 * 1024,
-            max_rows: MAX_SCANNED_EMBEDDINGS,
-            server_memory_bytes: 32 * 1024 * 1024,
+        let request = RankRequest {
+            query: query_vec,
+            model: &embed_result.model,
+            limit,
+            ranking,
         };
-        let top = crate::retrieval::TopK::new(
-            query_vec.clone(),
-            embed_result.model.clone(),
-            fk,
-            limit as usize,
-        )
-        .map_err(|source| HandlerError::Query {
-            context: "invalid query embedding".into(),
-            source,
-        })?;
-        let top = query::query_fold(
+        let ranked = vector_rank::rank(
             pool,
-            &fetch_aql,
-            json!({"@embeddings": profile.embeddings}),
-            limits,
-            top,
-            |top, row| top.insert(row),
+            &config.vector_index,
+            &VectorSource::text(profile),
+            request,
             admission.clone(),
         )
         .await
@@ -6150,7 +6139,7 @@ mod handlers {
             context: "bounded vector search failed".into(),
             source,
         })?;
-        let items = top.into_items();
+        let items = ranked.items;
 
         let mut results: Vec<Value> = if items.is_empty() {
             Vec::new()
@@ -6186,7 +6175,7 @@ mod handlers {
                     // One row per page leaves bounded cursor-envelope headroom.
                     batch_size: 1,
                     response_bytes: 1024 * 1024 + 64 * 1024,
-                    ..limits
+                    ..vector_rank::SCAN_LIMITS
                 },
                 (Vec::new(), 0_usize),
                 |(rows, bytes), row| {
@@ -6254,16 +6243,17 @@ mod handlers {
         let scanned = if figure_limit == 0 {
             FigureOutcome::Off
         } else {
-            match (profile.figures, profile.figure_embeddings) {
-                (Some(figures_col), Some(vectors_col)) => {
+            match (profile.figures, VectorSource::figures(profile)) {
+                (Some(figures_col), Some(source)) => {
                     let scan = FigureScan {
                         figures_col,
-                        vectors_col,
                         metadata_col: profile.metadata,
-                        query: query_vec,
-                        model: &embed_result.model,
-                        limit: figure_limit,
-                        limits,
+                        source,
+                        request: RankRequest {
+                            limit: figure_limit,
+                            ..request
+                        },
+                        index: &config.vector_index,
                     };
                     // The passages are finished. Bound the figures by what the
                     // transport's timeout leaves, so a slow scan costs the
@@ -6274,12 +6264,12 @@ mod handlers {
                     );
                     within_figure_budget(budget, async {
                         match rank_figures(pool, scan, admission.clone()).await {
-                            Ok(Some(figures)) => {
+                            Ok(Some((figures, ranking))) => {
                                 // One budget for everything the response carries;
                                 // past it, the figures go and the passages stay.
                                 match encoded(&figures) {
                                     Ok(n) if results_bytes + n <= 1024 * 1024 => {
-                                        FigureOutcome::Ok(figures)
+                                        FigureOutcome::Ok(figures, ranking)
                                     }
                                     Ok(_) => FigureOutcome::Failed(
                                         "figures would push the search past its 1 MiB result \
@@ -6299,10 +6289,14 @@ mod handlers {
                 _ => FigureOutcome::Absent,
             }
         };
+        let mut figures_ranking = None;
         let (figures, figures_state, figures_error) = match scanned {
             FigureOutcome::Off => (Vec::new(), "off", None),
             FigureOutcome::Absent => (Vec::new(), "absent", None),
-            FigureOutcome::Ok(figures) => (figures, "ok", None),
+            FigureOutcome::Ok(figures, ranking) => {
+                figures_ranking = Some(ranking);
+                (figures, "ok", None)
+            }
             FigureOutcome::Failed(error) => {
                 tracing::warn!(
                     database = %pool.database(),
@@ -6319,6 +6313,8 @@ mod handlers {
             "model": embed_result.model,
             "dimension": embed_result.dimension,
             "embedding_profile_state": "legacy_unverified",
+            "ranking": ranked.ranking,
+            "ranking_reason": ranked.reason,
             "result_count": results.len(),
             "results": results,
             "hybrid_applied": hybrid_applied,
@@ -6328,6 +6324,9 @@ mod handlers {
             "figures": figures,
             "figures_state": figures_state,
         });
+        if let Some(ranking) = figures_ranking {
+            response["figures_ranking"] = json!(ranking);
+        }
         if let Some(error) = figures_error {
             response["figures_error"] = json!(error);
         }
@@ -6378,7 +6377,8 @@ mod handlers {
     pub(super) enum FigureOutcome {
         Off,
         Absent,
-        Ok(Vec<Value>),
+        /// The figures, and how they were ranked: `index` or `exact` (s32).
+        Ok(Vec<Value>, &'static str),
         Failed(String),
     }
 
@@ -6398,12 +6398,10 @@ mod handlers {
     /// What one figure scan reads and how far it may go.
     struct FigureScan<'a> {
         figures_col: &'static str,
-        vectors_col: &'static str,
         metadata_col: &'static str,
-        query: &'a [f32],
-        model: &'a str,
-        limit: u32,
-        limits: query::FoldLimits,
+        source: VectorSource,
+        request: RankRequest<'a>,
+        index: &'a crate::config::VectorIndexConfig,
     }
 
     /// Whether `name` exists, from the collection's own properties response.
@@ -6440,43 +6438,26 @@ mod handlers {
     /// to its figure row and its document's `source_rel` (s15/g6 design 7).
     ///
     /// `None` means a figure collection is absent: a database ingested before
-    /// s15 has neither, and its search lists no figures. The scan reuses `TopK` and the text
-    /// scan's fold limits and admission, so it is bounded and validated the
-    /// same way: the fetch names `figure_key` `chunk_key`, which is the row
-    /// shape `TopK::insert` checks, and a vector from another model fails the
-    /// search by name exactly as a text vector would.
+    /// s15 has neither, and its search lists no figures. The vectors go through
+    /// the same [`vector_rank::rank`] as the text ones, so they are bounded and
+    /// validated the same way, and a vector from another model fails the
+    /// search by name exactly as a text vector would. The second value says
+    /// how they were ranked (s32).
     async fn rank_figures(
         pool: &ArangoPool,
         scan: FigureScan<'_>,
         admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
-    ) -> Result<Option<Vec<Value>>, HandlerError> {
-        if !collection_exists(pool, scan.vectors_col).await?
+    ) -> Result<Option<(Vec<Value>, &'static str)>, HandlerError> {
+        if !collection_exists(pool, scan.source.collection).await?
             || !collection_exists(pool, scan.figures_col).await?
         {
             return Ok(None);
         }
-        // Design section 4 names the field `parent_key` on every
-        // `figure_embeddings` row, whatever the profile's foreign key is.
-        let fetch_aql = "FOR emb IN @@embeddings RETURN { chunk_key: emb.figure_key, \
-             parent_key: emb.parent_key, model: emb.model, dimension: emb.dimension, \
-             embedding: emb.embedding }";
-        let top = crate::retrieval::TopK::new(
-            scan.query.to_vec(),
-            scan.model.to_string(),
-            "parent_key",
-            scan.limit as usize,
-        )
-        .map_err(|source| HandlerError::Query {
-            context: "invalid query embedding".into(),
-            source,
-        })?;
-        let top = query::query_fold(
+        let vector_rank::Ranked { items, ranking, .. } = vector_rank::rank(
             pool,
-            fetch_aql,
-            json!({"@embeddings": scan.vectors_col}),
-            scan.limits,
-            top,
-            |top, row| top.insert(row),
+            scan.index,
+            &scan.source,
+            scan.request,
             admission.clone(),
         )
         .await
@@ -6484,9 +6465,8 @@ mod handlers {
             context: "bounded figure search failed".into(),
             source,
         })?;
-        let items = top.into_items();
         if items.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((Vec::new(), ranking)));
         }
         // Network agents see `source_rel`, never the absolute `source_path`
         // (design section 8). OCR text is cut to 500 characters: enough to
@@ -6520,10 +6500,10 @@ mod handlers {
                 "items": items,
             }),
             query::FoldLimits {
-                max_rows: u64::from(scan.limit),
+                max_rows: u64::from(scan.request.limit),
                 batch_size: 1,
                 response_bytes: 1024 * 1024 + 64 * 1024,
-                ..scan.limits
+                ..vector_rank::SCAN_LIMITS
             },
             (Vec::new(), 0_usize),
             |(rows, bytes), row| {
@@ -6554,7 +6534,7 @@ mod handlers {
                 row.insert("source_rel".into(), safe);
             }
         }
-        Ok(Some(figures))
+        Ok(Some((figures, ranking)))
     }
 
     // ── Search scoring helpers ────────────────────────────────────────
@@ -8674,10 +8654,10 @@ mod tests {
         assert!(matches!(outcome, handlers::FigureOutcome::Absent));
         // A scan that ends inside its budget is untouched.
         let outcome = handlers::within_figure_budget(Some(Duration::from_secs(5)), async {
-            handlers::FigureOutcome::Ok(Vec::new())
+            handlers::FigureOutcome::Ok(Vec::new(), "exact")
         })
         .await;
-        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref v) if v.is_empty()));
+        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref v, "exact") if v.is_empty()));
     }
 
     /// A stored `source_rel` reaches network agents, so only a plain

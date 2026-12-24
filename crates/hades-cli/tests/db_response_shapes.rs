@@ -913,12 +913,16 @@ async fn search_envelope_reports_structural_disposition() {
     let page = |rows| json!({"result":rows,"hasMore":false});
     let mut vector = vec![0.; 2048];
     vector[0] = 1.;
+    // Read first by every search: no vector index, so the scan answers (s32).
+    let no_index = json!({"indexes":[
+        {"id":"embeddings/0","name":"primary","type":"primary","fields":["_key"]}]});
     for (requested, present, expected) in [
         (false, false, Some("not_requested")),
         (true, false, Some("no_structural_embeddings")),
         (true, true, None),
     ] {
         let mut pages = vec![
+            no_index.clone(),
             page(
                 json!([{"chunk_key":"chunk","parent_key":"doc","model":"jinaai/jina-embeddings-v4","dimension":2048,"embedding":vector} ]),
             ),

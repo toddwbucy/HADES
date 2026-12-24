@@ -26,6 +26,14 @@ async fn request(pool: &ArangoPool, config: &HadesConfig) -> hades_core::dispatc
     .await
 }
 
+/// The index list a search reads first: no vector index, so the scan answers (s32).
+fn no_index() -> Reply {
+    Reply::page(
+        json!({"indexes":[{"id":"embeddings/0","name":"primary","type":"primary","fields":["_key"]}]}),
+    )
+}
+const LIST: &str = "GET index?collection=embeddings";
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -38,7 +46,10 @@ async fn overload_is_explicit_and_timeout_retains_budget_until_cursor_cleanup() 
     let cleanup = Arc::new(Notify::new());
     let mut replies: Vec<_> = gates
         .iter()
-        .map(|gate| Reply::blocked(json!({"id":"123","hasMore":true,"result":[]}), gate.clone()))
+        .flat_map(|gate| {
+            let page = json!({"id":"123","hasMore":true,"result":[]});
+            [no_index(), Reply::blocked(page, gate.clone())]
+        })
         .collect();
     replies.push(Reply::blocked(json!({"error":false}), cleanup.clone()));
     let mut mock = Mock::new(replies).await;
@@ -62,6 +73,7 @@ async fn overload_is_explicit_and_timeout_retains_budget_until_cursor_cleanup() 
             )
             .await
         }));
+        mock.event(LIST).await;
         mock.event("POST cursor").await;
     }
     let response = request(&mock.pool, &config).await;
@@ -171,9 +183,10 @@ async fn invalid_stored_vectors_fail_without_partial_results() {
             "null_dimension" => invalid["dimension"] = json!(null),
             _ => invalid[field] = json!([1, "bad"]),
         }
-        let mut mock = Mock::new(vec![Reply::page(
-            json!({"id":"123","hasMore":true,"result":[stored_vector(0),invalid]}),
-        )])
+        let mut mock = Mock::new(vec![
+            no_index(),
+            Reply::page(json!({"id":"123","hasMore":true,"result":[stored_vector(0),invalid]})),
+        ])
         .await;
         let response = request(&mock.pool, &config).await;
         assert!(!response.success);
@@ -191,6 +204,7 @@ async fn invalid_stored_vectors_fail_without_partial_results() {
             assert!(!error.contains("--force"));
         }
         assert!(response.data.is_none());
+        mock.event(LIST).await;
         mock.event("POST cursor").await;
         mock.released().await;
     }
@@ -206,6 +220,7 @@ async fn oversized_response_and_aggregate_details_fail_without_partial_results()
     let mut config = HadesConfig::default();
     config.embedding.service.socket = socket.to_string_lossy().into_owned();
     let mut mock = Mock::new(vec![
+        no_index(),
         Reply::page(json!({"hasMore":false,"result":[stored_vector(0)]})),
         Reply::page(
             json!({"hasMore":false,"result":[{"parent_key":"p","text":"x".repeat(2*1024*1024)}]}),
@@ -216,12 +231,16 @@ async fn oversized_response_and_aggregate_details_fail_without_partial_results()
     assert_eq!(response.error_code.as_deref(), Some("QUERY_FAILED"));
     assert!(response.error.unwrap().contains("length limit exceeded"));
     assert!(response.data.is_none());
+    mock.event(LIST).await;
     mock.event("POST cursor").await;
     mock.event("POST cursor").await;
 
-    let mut replies = vec![Reply::page(
-        json!({"hasMore":false,"result":(0..20).map(stored_vector).collect::<Vec<_>>()}),
-    )];
+    let mut replies = vec![
+        no_index(),
+        Reply::page(
+            json!({"hasMore":false,"result":(0..20).map(stored_vector).collect::<Vec<_>>()}),
+        ),
+    ];
     for page in 0..5 {
         replies.push(Reply::page(json!({"id":"123","hasMore":page<4,"result":(0..4).map(|_|json!({"parent_key":"p","text":"x".repeat(60_000)})).collect::<Vec<_>>()})));
     }
@@ -245,6 +264,7 @@ async fn oversized_response_and_aggregate_details_fail_without_partial_results()
             .contains("result byte budget exceeded")
     );
     assert!(response.data.is_none());
+    mock.event(LIST).await;
     mock.event("POST cursor").await;
     mock.event("POST cursor").await;
     for _ in 0..4 {
@@ -263,6 +283,7 @@ async fn detail_rows_above_vector_page_limit_fit_result_budget() {
     let mut config = HadesConfig::default();
     config.embedding.service.socket = socket.to_string_lossy().into_owned();
     let mut mock = Mock::new(vec![
+        no_index(),
         Reply::page(json!({"hasMore":false,"result":[stored_vector(0),stored_vector(1)]})),
         Reply::page(json!({"id":"123","hasMore":true,"result":[{"parent_key":"p","text":"x".repeat(300_000),"score":1.0}]})),
         Reply::page(json!({"id":"123","hasMore":false,"result":[{"parent_key":"p","text":"y".repeat(300_000),"score":1.0}]})),
@@ -280,6 +301,7 @@ async fn detail_rows_above_vector_page_limit_fit_result_budget() {
     .await;
     assert!(response.success, "{response:?}");
     assert_eq!(response.data.unwrap()["result_count"], 2);
+    mock.event(LIST).await;
     mock.event("POST cursor").await;
     let detail = mock.event("POST cursor").await;
     assert_eq!(detail["batchSize"], 1);

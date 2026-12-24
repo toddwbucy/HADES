@@ -7,12 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::{debug, warn};
 
 use super::error::ArangoError;
-use super::index::IndexInfo;
+use super::index::{self, IndexInfo, VectorMetric};
 use super::pool::ArangoPool;
 use super::query::{self, FoldLimits};
-use super::vector_index::VectorSource;
+use super::vector_index::{VECTOR_FIELD, VectorSource, candidates, n_probe, trained_count};
 use crate::config::VectorIndexConfig;
 use crate::retrieval::TopK;
 
@@ -69,30 +70,171 @@ pub struct Ranked {
     pub reason: &'static str,
 }
 
-/// Stub for the tests-first commit (s32).
-pub fn choose_path(_ranking: Ranking, _indexes: &[IndexInfo], _query_dimension: usize) -> RankPath {
-    RankPath::Scan { reason: "stub" }
+/// Choose the path from what the caller asked for and the collection's index list.
+///
+/// Only an index HADES built itself, alone on the field, with the scan's metric
+/// and the query's dimension, stands in for the scan. ArangoDB leaves the
+/// choice between two vector indexes on one field undefined, so two are a
+/// mismatch even when each would do.
+pub fn choose_path(ranking: Ranking, indexes: &[IndexInfo], query_dimension: usize) -> RankPath {
+    if ranking == Ranking::Exact {
+        return RankPath::Scan {
+            reason: "requested",
+        };
+    }
+    let mut on_field = indexes
+        .iter()
+        .filter(|index| index.index_type == "vector" && index.fields == [VECTOR_FIELD]);
+    let Some(index) = on_field.next() else {
+        return RankPath::Scan { reason: "no_index" };
+    };
+    let mismatch = RankPath::Scan {
+        reason: "index_mismatch",
+    };
+    if on_field.next().is_some() {
+        return mismatch;
+    }
+    let param = |name| index.params.as_ref().and_then(|params| params.get(name));
+    let number = |name| param(name).and_then(Value::as_u64);
+    let (Some(trained), Some(n_lists)) = (
+        trained_count(&index.name),
+        number("nLists").and_then(|lists| u32::try_from(lists).ok()),
+    ) else {
+        return mismatch;
+    };
+    if param("metric").and_then(Value::as_str) != Some(VectorMetric::Cosine.as_str())
+        || number("dimension") != Some(query_dimension as u64)
+    {
+        return mismatch;
+    }
+    // Before 3.12.9 the server reports no state, and lists only indexes it has
+    // finished building.
+    match index.training_state.as_deref() {
+        None | Some("ready") => RankPath::Index { n_lists, trained },
+        Some(_) => RankPath::Scan {
+            reason: "index_not_ready",
+        },
+    }
 }
 
-/// Stub for the tests-first commit (s32).
-pub fn fallback_reason(_error: &ArangoError) -> Option<&'static str> {
-    Some("stub")
+/// ArangoDB's error number for a vector index that is not trained yet.
+const VECTOR_INDEX_NOT_TRAINED: u32 = 1555;
+
+/// Why the scan takes over after an index query failed, or `None` when the
+/// search has to fail.
+///
+/// Only the server's own refusal falls back. A stored row that failed its
+/// check must fail the search here as it does on the scan, or the index would
+/// hide a corpus that needs repair.
+pub fn fallback_reason(error: &ArangoError) -> Option<&'static str> {
+    match error {
+        ArangoError::Api {
+            error_num: VECTOR_INDEX_NOT_TRAINED,
+            ..
+        } => Some("index_not_ready"),
+        ArangoError::Api { .. } => Some("index_failed"),
+        _ => None,
+    }
 }
 
-/// Stub for the tests-first commit (s32): always the scan.
+/// Rank the vectors of `source` against a query.
+///
+/// The index list is read on every search. A cached one would have to hear
+/// about every rebuild. `guard` is held by whichever query is running until its
+/// cursor is cleaned up, as in [`query::query_fold`].
 pub async fn rank<G: Clone + Send + 'static>(
     pool: &ArangoPool,
-    _cfg: &VectorIndexConfig,
+    cfg: &VectorIndexConfig,
     source: &VectorSource,
     request: RankRequest<'_>,
     guard: G,
 ) -> Result<Ranked, ArangoError> {
-    let items = scan(pool, source, &request, guard).await?;
+    let indexes = match request.ranking {
+        Ranking::Exact => Vec::new(),
+        Ranking::Auto => match index::list_indexes(pool, source.collection).await {
+            // 1203 is "no such collection". The scan then reports it, as it
+            // does for a caller who never asked about an index.
+            Err(ArangoError::Api {
+                status: 404,
+                error_num: 1203,
+                ..
+            }) => Vec::new(),
+            listed => listed?,
+        },
+    };
+    let reason = match choose_path(request.ranking, &indexes, request.query.len()) {
+        RankPath::Scan { reason } => reason,
+        RankPath::Index { n_lists, trained } => {
+            let wanted = candidates(request.limit);
+            let probes = n_probe(n_lists, trained, wanted, cfg.probe_percent);
+            match by_index(pool, source, &request, wanted, probes, guard.clone()).await {
+                Ok(items) if items.len() as u64 >= u64::from(request.limit).min(trained) => {
+                    return Ok(Ranked {
+                        items,
+                        ranking: "index",
+                        reason: "index_ready",
+                    });
+                }
+                Ok(items) => {
+                    debug!(
+                        collection = source.collection,
+                        found = items.len(),
+                        limit = request.limit,
+                        trained,
+                        "the vector index came back short; ranking by the scan"
+                    );
+                    "index_short"
+                }
+                Err(error) => {
+                    let Some(reason) = fallback_reason(&error) else {
+                        return Err(error);
+                    };
+                    // The response carries the reason only, so the server's
+                    // own text has to be kept here.
+                    warn!(
+                        collection = source.collection,
+                        %error,
+                        reason,
+                        "the vector index query failed; ranking by the scan"
+                    );
+                    reason
+                }
+            }
+        }
+    };
     Ok(Ranked {
-        items,
+        items: scan(pool, source, &request, guard).await?,
         ranking: "exact",
-        reason: "stub",
+        reason,
     })
+}
+
+/// Rank the `wanted` rows the index names, from `probes` of its lists.
+async fn by_index<G: Send + 'static>(
+    pool: &ArangoPool,
+    source: &VectorSource,
+    request: &RankRequest<'_>,
+    wanted: u32,
+    probes: u32,
+    guard: G,
+) -> Result<Vec<Value>, ArangoError> {
+    let aql = format!(
+        "FOR emb IN @@embeddings \
+         SORT APPROX_NEAR_COSINE(emb.{VECTOR_FIELD}, @query, {{ nProbe: @n_probe }}) DESC \
+         LIMIT @candidates RETURN {}",
+        row_shape(source)
+    );
+    let bind = json!({
+        "@embeddings": source.collection,
+        "query": request.query,
+        "n_probe": probes,
+        "candidates": wanted,
+    });
+    let limits = FoldLimits {
+        max_rows: u64::from(wanted),
+        ..SCAN_LIMITS
+    };
+    fold(pool, &aql, bind, limits, source, request, guard).await
 }
 
 /// Rank by reading every stored vector.
@@ -103,26 +245,38 @@ async fn scan<G: Send + 'static>(
     guard: G,
 ) -> Result<Vec<Value>, ArangoError> {
     let aql = format!("FOR emb IN @@embeddings RETURN {}", row_shape(source));
+    let bind = json!({"@embeddings": source.collection});
+    fold(pool, &aql, bind, SCAN_LIMITS, source, request, guard).await
+}
+
+/// Score every row `aql` returns. Each call starts its own [`TopK`], so nothing
+/// an index query saw before it failed reaches the scan that follows.
+async fn fold<G: Send + 'static>(
+    pool: &ArangoPool,
+    aql: &str,
+    bind: Value,
+    limits: FoldLimits,
+    source: &VectorSource,
+    request: &RankRequest<'_>,
+    guard: G,
+) -> Result<Vec<Value>, ArangoError> {
+    let top = TopK::new(
+        request.query.to_vec(),
+        request.model.to_string(),
+        source.foreign_key,
+        request.limit as usize,
+    )?;
     let top = query::query_fold(
         pool,
-        &aql,
-        json!({"@embeddings": source.collection}),
-        SCAN_LIMITS,
-        top_k(source, request)?,
+        aql,
+        bind,
+        limits,
+        top,
         |top, row| top.insert(row),
         guard,
     )
     .await?;
     Ok(top.into_items())
-}
-
-fn top_k(source: &VectorSource, request: &RankRequest<'_>) -> Result<TopK, ArangoError> {
-    TopK::new(
-        request.query.to_vec(),
-        request.model.to_string(),
-        source.foreign_key,
-        request.limit as usize,
-    )
 }
 
 /// The row [`TopK::insert`] checks. Both paths return it.
@@ -134,7 +288,7 @@ fn row_shape(source: &VectorSource) -> String {
     } = source;
     format!(
         "{{ chunk_key: emb.{key_field}, {foreign_key}: emb.{foreign_key}, model: emb.model, \
-         dimension: emb.dimension, embedding: emb.embedding }}"
+         dimension: emb.dimension, embedding: emb.{VECTOR_FIELD} }}"
     )
 }
 
