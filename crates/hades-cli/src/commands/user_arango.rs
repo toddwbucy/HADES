@@ -20,6 +20,7 @@ use hades_core::config::{HadesConfig, Password};
 use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
+use hades_core::workspace::{self, AgentAccess};
 use serde_json::{Value, json};
 
 /// Holds one document, [`MARK_KEY`], in each database `hades user` made.
@@ -29,6 +30,8 @@ pub const MARK_FORMAT: &str = "hades-user-database-v1";
 
 /// ArangoDB's name for the grant on every database without its own.
 const EVERY_DATABASE: &str = "*";
+/// Its name for the grant on every collection of a database without its own.
+const EVERY_COLLECTION: &str = "*";
 const SYSTEM: &str = "_system";
 
 /// What an account holds on one database. `None` is a stored refusal. `Unset`
@@ -93,6 +96,27 @@ pub(crate) trait UserBackend {
     #[allow(dead_code)]
     async fn login_works(&self, account: &str, password: &Password, database: &str)
     -> Result<bool>;
+    /// Make the workspace collections that are missing. Changes none that
+    /// exists.
+    // Not called yet: it waits for `hades user agent add` (g8 step 3, Task 4).
+    #[allow(dead_code)]
+    async fn make_workspace_store(&self, database: &str) -> Result<()>;
+    /// ArangoDB refuses one for a collection that does not exist, except `*`.
+    async fn set_collection_grant(
+        &self,
+        account: &str,
+        database: &str,
+        collection: &str,
+        grant: Grant,
+    ) -> Result<()>;
+    /// The account's own grant on every collection of `database`, and on `*`.
+    async fn collection_grants(
+        &self,
+        account: &str,
+        database: &str,
+    ) -> Result<BTreeMap<String, Grant>>;
+    /// What the account gets on a collection of a database it has no entry for.
+    async fn default_collection_grant(&self, account: &str) -> Result<Grant>;
 }
 
 /// ArangoDB on its own socket, as `root`. No `Debug`, so nothing can print it.
@@ -388,6 +412,79 @@ impl UserBackend for RootArango {
             }),
         }
     }
+
+    async fn make_workspace_store(&self, database: &str) -> Result<()> {
+        need_name("database", database)?;
+        workspace::ensure_collections(&self.pool(database))
+            .await
+            .with_context(|| {
+                format!("the workspace collections of database '{database}' could not be made")
+            })
+    }
+
+    async fn set_collection_grant(
+        &self,
+        account: &str,
+        database: &str,
+        collection: &str,
+        grant: Grant,
+    ) -> Result<()> {
+        need_name("account", account)?;
+        need_name("database", database)?;
+        need_name("collection", collection)?;
+        let target = format!("{database}/{collection}");
+        refuse_unset(account, &target, grant)?;
+        let path = format!(
+            "user/{}/database/{}/{}",
+            segment(account),
+            segment(database),
+            segment(collection)
+        );
+        let body = json!({ "grant": grant.to_string() });
+        self.user_api(self.system.put(&path, &body).await)
+            .with_context(|| {
+                format!("'{account}' could not be given {grant} on collection '{target}'")
+            })?;
+        Ok(())
+    }
+
+    async fn collection_grants(
+        &self,
+        account: &str,
+        database: &str,
+    ) -> Result<BTreeMap<String, Grant>> {
+        need_name("account", account)?;
+        need_name("database", database)?;
+        // The listing of `explicit_grants`: only `full=true` tells a
+        // collection's own grant from what the account gets there by default.
+        let path = format!("user/{}/database?full=true", segment(account));
+        self.user_api(self.system.get(&path).await)
+            .and_then(|listing| parse_collection_grants(&listing, database))
+            .with_context(|| {
+                format!(
+                    "the collection grants of '{account}' on database '{database}' \
+                     could not be read"
+                )
+            })
+    }
+
+    async fn default_collection_grant(&self, account: &str) -> Result<Grant> {
+        need_name("account", account)?;
+        // The full listing leaves the collection grant of database `*` out, so
+        // it is asked for by name. The answer is what the account gets, so a
+        // grant on database `*` shows here too.
+        let path = format!(
+            "user/{}/database/{}/{}",
+            segment(account),
+            segment(EVERY_DATABASE),
+            segment(EVERY_COLLECTION)
+        );
+        self.user_api(self.system.get(&path).await)
+            .and_then(|answer| parse_grant(&answer["result"], "*/*"))
+            .with_context(|| {
+                format!("the default collection grant of '{account}' could not be read")
+            })
+    }
 }
 
 /// Both backends call this before anything else. An empty name changes the
@@ -490,19 +587,40 @@ pub fn parse_explicit_grants(listing: &Value) -> Result<BTreeMap<String, Grant>>
     databases
         .iter()
         .map(|(database, entry)| {
-            let grant = match entry["permission"].as_str() {
-                Some("rw") => Grant::Rw,
-                Some("ro") => Grant::Ro,
-                Some("none") => Grant::None,
-                Some("undefined") => Grant::Unset,
-                // Never read as "holds nothing": this is what the wall is
-                // checked with.
-                Some(other) => bail!("ArangoDB lists an unknown grant '{other}' on '{database}'"),
-                None => bail!("ArangoDB lists no permission on '{database}'"),
-            };
+            let grant = parse_grant(&entry["permission"], database)?;
             Ok((database.clone(), grant))
         })
         .collect()
+}
+
+/// Read the same answer for one database: under its `collections`, one level
+/// for each collection and one for `*`. ArangoDB lists none for database `*`.
+fn parse_collection_grants(listing: &Value, database: &str) -> Result<BTreeMap<String, Grant>> {
+    let entry = listing["result"]
+        .get(database)
+        .ok_or_else(|| anyhow!("ArangoDB's listing of grants has no database '{database}'"))?;
+    entry["collections"]
+        .as_object()
+        .ok_or_else(|| anyhow!("ArangoDB lists no collections of database '{database}'"))?
+        .iter()
+        .map(|(collection, level)| {
+            let grant = parse_grant(level, &format!("{database}/{collection}"))?;
+            Ok((collection.clone(), grant))
+        })
+        .collect()
+}
+
+/// ArangoDB's word for a grant. `on` is what the error names.
+fn parse_grant(level: &Value, on: &str) -> Result<Grant> {
+    Ok(match level.as_str() {
+        Some("rw") => Grant::Rw,
+        Some("ro") => Grant::Ro,
+        Some("none") => Grant::None,
+        Some("undefined") => Grant::Unset,
+        // Never read as "holds nothing": this is what the wall is checked with.
+        Some(other) => bail!("ArangoDB lists an unknown grant '{other}' on '{on}'"),
+        None => bail!("ArangoDB lists no permission on '{on}'"),
+    })
 }
 
 /// What differs from the grants a user must hold. Empty when all is right.
@@ -527,25 +645,7 @@ pub(crate) async fn grant_differences<B: UserBackend>(
             lines.push(format!("'{account}' holds {got} on '{db}', expected rw"));
         }
     }
-    let got = holds(&grants, SYSTEM);
-    if got != Grant::None {
-        lines.push(format!("'{account}' holds {got} on _system, expected none"));
-    }
-    for (other, got) in &grants {
-        let checked_elsewhere =
-            other == SYSTEM || other == EVERY_DATABASE || Some(other.as_str()) == database;
-        if !checked_elsewhere && gives_access(*got) {
-            lines.push(format!(
-                "'{account}' holds {got} on '{other}', expected no grant"
-            ));
-        }
-    }
-    let got = holds(&grants, EVERY_DATABASE);
-    if gives_access(got) {
-        lines.push(format!(
-            "'{account}' holds {got} on every database by default, expected none"
-        ));
-    }
+    lines.extend(access_elsewhere(account, &grants, database));
     if let Some(db) = database {
         let got = holds(&arango.explicit_grants(service).await?, db);
         if got != Grant::None {
@@ -555,6 +655,148 @@ pub(crate) async fn grant_differences<B: UserBackend>(
         }
     }
     Ok(lines)
+}
+
+/// What gives `account` more than its own `database`. The rule is the same for
+/// a user's account and for its agents' account, so it is written once (g8).
+fn access_elsewhere(
+    account: &str,
+    grants: &BTreeMap<String, Grant>,
+    database: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let got = holds(grants, SYSTEM);
+    if got != Grant::None {
+        lines.push(format!("'{account}' holds {got} on _system, expected none"));
+    }
+    for (other, got) in grants {
+        let checked_elsewhere =
+            other == SYSTEM || other == EVERY_DATABASE || Some(other.as_str()) == database;
+        if !checked_elsewhere && gives_access(*got) {
+            lines.push(format!(
+                "'{account}' holds {got} on '{other}', expected no grant"
+            ));
+        }
+    }
+    let got = holds(grants, EVERY_DATABASE);
+    if gives_access(got) {
+        lines.push(format!(
+            "'{account}' holds {got} on every database by default, expected none"
+        ));
+    }
+    lines
+}
+
+/// Give `account` what an agent account holds. The collections must exist.
+///
+/// It clears no grant that is too much: [`agent_grant_differences`] names those.
+// Not called yet: it waits for `hades user agent add` (g8 step 3, Task 4).
+#[allow(dead_code)]
+pub(crate) async fn set_agent_grants<B: UserBackend>(
+    arango: &B,
+    account: &str,
+    database: Option<&str>,
+) -> Result<()> {
+    // `_system` first: access to it reaches every database without a grant of
+    // its own, so no moment is open. Then `*`, so nothing rests on a default.
+    arango.set_grant(account, SYSTEM, Grant::None).await?;
+    arango
+        .set_grant(account, EVERY_DATABASE, Grant::None)
+        .await?;
+    let Some(db) = database else {
+        return Ok(());
+    };
+    arango.set_grant(account, db, Grant::Ro).await?;
+    arango
+        .set_collection_grant(account, db, EVERY_COLLECTION, Grant::Ro)
+        .await?;
+    for (collection, access) in workspace::AGENT_GRANTS {
+        arango
+            .set_collection_grant(account, db, collection, agent_grant(access))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Take `account` off `database`, its collection grants included.
+// Not called yet: it waits for `hades user transfer` (g8 step 3, Task 6).
+#[allow(dead_code)]
+pub(crate) async fn revoke_agent_grants<B: UserBackend>(
+    arango: &B,
+    account: &str,
+    database: &str,
+) -> Result<()> {
+    // Only clearing takes the collection grants along. The `none` after it
+    // keeps the account out should it ever get access by default.
+    arango.clear_grant(account, database).await?;
+    arango.set_grant(account, database, Grant::None).await
+}
+
+/// What differs from the grants of [`set_agent_grants`]. Empty when all is
+/// right.
+// Not called yet: it waits for `hades user agent add` (g8 step 3, Task 4).
+#[allow(dead_code)]
+pub(crate) async fn agent_grant_differences<B: UserBackend>(
+    arango: &B,
+    account: &str,
+    database: Option<&str>,
+) -> Result<Vec<String>> {
+    if !arango.account_exists(account).await? {
+        return Ok(vec![format!("account '{account}' does not exist")]);
+    }
+    let grants = arango.explicit_grants(account).await?;
+    let mut lines = Vec::new();
+    if let Some(db) = database {
+        let got = holds(&grants, db);
+        if got != Grant::Ro {
+            lines.push(format!("'{account}' holds {got} on '{db}', expected ro"));
+        }
+    }
+    lines.extend(access_elsewhere(account, &grants, database));
+    // No listing shows this one, so it is asked for by name.
+    let got = arango.default_collection_grant(account).await?;
+    if gives_access(got) {
+        lines.push(format!(
+            "'{account}' holds {got} on every collection by default, expected none"
+        ));
+    }
+    let Some(db) = database else {
+        return Ok(lines);
+    };
+    let mut collections = arango.collection_grants(account, db).await?;
+    for (collection, access) in workspace::AGENT_GRANTS {
+        let want = agent_grant(access);
+        match collections.remove(collection) {
+            None => lines.push(format!(
+                "collection '{collection}' does not exist in '{db}'"
+            )),
+            Some(got) if got != want => lines.push(format!(
+                "'{account}' holds {got} on '{db}/{collection}', expected {want}"
+            )),
+            Some(_) => {}
+        }
+    }
+    let got = collections.remove(EVERY_COLLECTION).unwrap_or(Grant::Unset);
+    if got != Grant::Ro {
+        lines.push(format!("'{account}' holds {got} on '{db}/*', expected ro"));
+    }
+    // What is left has no row in the list. A grant of its own there decides
+    // whatever the database's grant says.
+    for (collection, got) in collections {
+        if got != Grant::Unset {
+            lines.push(format!(
+                "'{account}' holds {got} on '{db}/{collection}', expected no grant of its own"
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+fn agent_grant(access: AgentAccess) -> Grant {
+    match access {
+        AgentAccess::ReadWrite => Grant::Rw,
+        AgentAccess::ReadOnly => Grant::Ro,
+    }
 }
 
 fn holds(grants: &BTreeMap<String, Grant>, database: &str) -> Grant {
@@ -568,6 +810,7 @@ fn gives_access(grant: Grant) -> bool {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::ops::Deref;
 
     use super::*;
@@ -579,6 +822,11 @@ pub(crate) mod testing {
     /// through `*`. The walk pins that a grant on `*` is stored and read back.
     /// It never logs in through one, and it never tries `*` = `none` beside `rw`
     /// on `_system`, which gives access here.
+    ///
+    /// Nor does it pin these answers about collection grants (g8):
+    /// `default_collection_grant` with a database grant on `*` or `_system`, or
+    /// for an account that does not exist, and a grant on collection `*` of a
+    /// database that does not exist.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -587,18 +835,28 @@ pub(crate) mod testing {
         databases: BTreeMap<String, Database>,
         /// By account and database. No entry is `Unset`.
         grants: BTreeMap<(String, String), Grant>,
+        /// By account, database and collection. No entry is `Unset`.
+        collection_grants: BTreeMap<[String; 3], Grant>,
     }
 
     #[derive(Default)]
     struct Database {
         schema_applied: bool,
         mark: Option<Mark>,
+        /// Not those that hold the schema and the mark, which the server lists.
+        collections: BTreeSet<String>,
     }
 
     impl State {
         fn grant(&self, account: &str, database: &str) -> Grant {
             let key = (account.to_owned(), database.to_owned());
             self.grants.get(&key).copied().unwrap_or(Grant::Unset)
+        }
+
+        fn collection_grant(&self, account: &str, database: &str, collection: &str) -> Grant {
+            let key = [account, database, collection].map(str::to_owned);
+            let grant = self.collection_grants.get(&key).copied();
+            grant.unwrap_or(Grant::Unset)
         }
 
         /// The grant with that name, else the default one. `rw` on `_system`
@@ -685,6 +943,37 @@ pub(crate) mod testing {
                 .get(database)
                 .is_some_and(|d| d.schema_applied)
         }
+
+        /// A collection that something else made in `database`, which exists.
+        pub fn with_collection(self, database: &str, name: &str) -> Self {
+            let mut state = self.0.borrow_mut();
+            let database = state.need_database(database).unwrap();
+            database.collections.insert(name.to_owned());
+            drop(state);
+            self
+        }
+
+        pub fn has_collection(&self, database: &str, name: &str) -> bool {
+            let state = self.0.borrow();
+            state
+                .databases
+                .get(database)
+                .is_some_and(|d| d.collections.contains(name))
+        }
+
+        pub fn collection_grant(&self, account: &str, database: &str, name: &str) -> Grant {
+            self.0.borrow().collection_grant(account, database, name)
+        }
+
+        /// Every account's grant on the collection goes with it (g8).
+        pub fn drop_collection(&self, database: &str, name: &str) {
+            let mut state = self.0.borrow_mut();
+            let collections = &mut state.need_database(database).unwrap().collections;
+            assert!(collections.remove(name), "no '{name}' in '{database}'");
+            state
+                .collection_grants
+                .retain(|[_, on, collection], _| on != database || collection != name);
+        }
     }
 
     impl UserBackend for FakeArango {
@@ -716,6 +1005,9 @@ pub(crate) mod testing {
             need_name("account", account)?;
             let mut state = self.0.borrow_mut();
             state.grants.retain(|(holder, _), _| holder != account);
+            state
+                .collection_grants
+                .retain(|[holder, _, _], _| holder != account);
             Ok(state.accounts.remove(account).is_some())
         }
 
@@ -782,6 +1074,9 @@ pub(crate) mod testing {
             state.need_account(account)?;
             let key = (account.to_owned(), database.to_owned());
             state.grants.remove(&key);
+            state
+                .collection_grants
+                .retain(|[holder, on, _], _| holder != account || on != database);
             Ok(())
         }
 
@@ -813,19 +1108,92 @@ pub(crate) mod testing {
             state.need_database(database)?;
             Ok(true)
         }
+
+        async fn make_workspace_store(&self, database: &str) -> Result<()> {
+            need_name("database", database)?;
+            let mut state = self.0.borrow_mut();
+            let collections = &mut state.need_database(database)?.collections;
+            collections.extend(workspace::COLLECTIONS.map(str::to_owned));
+            Ok(())
+        }
+
+        async fn set_collection_grant(
+            &self,
+            account: &str,
+            database: &str,
+            collection: &str,
+            grant: Grant,
+        ) -> Result<()> {
+            need_name("account", account)?;
+            need_name("database", database)?;
+            need_name("collection", collection)?;
+            refuse_unset(account, &format!("{database}/{collection}"), grant)?;
+            let mut state = self.0.borrow_mut();
+            state.need_account(account)?;
+            if collection != EVERY_COLLECTION {
+                ensure!(
+                    state
+                        .need_database(database)?
+                        .collections
+                        .contains(collection),
+                    "fake ArangoDB: no collection '{collection}' in '{database}'"
+                );
+            }
+            let key = [account, database, collection].map(str::to_owned);
+            state.collection_grants.insert(key, grant);
+            Ok(())
+        }
+
+        async fn collection_grants(
+            &self,
+            account: &str,
+            database: &str,
+        ) -> Result<BTreeMap<String, Grant>> {
+            need_name("account", account)?;
+            need_name("database", database)?;
+            let mut state = self.0.borrow_mut();
+            state.need_account(account)?;
+            let mut names = state.need_database(database)?.collections.clone();
+            names.insert(EVERY_COLLECTION.to_owned());
+            Ok(names
+                .into_iter()
+                .map(|name| {
+                    let grant = state.collection_grant(account, database, &name);
+                    (name, grant)
+                })
+                .collect())
+        }
+
+        async fn default_collection_grant(&self, account: &str) -> Result<Grant> {
+            need_name("account", account)?;
+            let state = self.0.borrow();
+            state.need_account(account)?;
+            // The highest of what decides without a grant that names one.
+            let grants = [
+                state.collection_grant(account, EVERY_DATABASE, EVERY_COLLECTION),
+                state.grant(account, EVERY_DATABASE),
+                state.grant(account, SYSTEM),
+            ];
+            Ok([Grant::Rw, Grant::Ro]
+                .into_iter()
+                .find(|level| grants.contains(level))
+                .unwrap_or(Grant::None))
+        }
     }
 
-    const READS: [&str; 6] = [
+    const READS: [&str; 8] = [
         "account_exists",
         "databases",
         "database_exists",
         "read_mark",
         "explicit_grants",
         "login_works",
+        "collection_grants",
+        "default_collection_grant",
     ];
 
     /// Every method of [`UserBackend`].
-    pub const METHODS: [&str; 14] = [
+    pub const METHODS: [&str; 18] = [
         "account_exists",
         "create_account",
         "set_password",
@@ -840,6 +1208,10 @@ pub(crate) mod testing {
         "clear_grant",
         "explicit_grants",
         "login_works",
+        "make_workspace_store",
+        "set_collection_grant",
+        "collection_grants",
+        "default_collection_grant",
     ];
 
     /// Logs every call to a backend, and can make one of them fail.
@@ -1001,6 +1373,37 @@ pub(crate) mod testing {
             let call = self.backend.login_works(account, password, database);
             self.call("login_works", &[account, database], call).await
         }
+        async fn make_workspace_store(&self, database: &str) -> Result<()> {
+            let call = self.backend.make_workspace_store(database);
+            self.call("make_workspace_store", &[database], call).await
+        }
+        async fn set_collection_grant(
+            &self,
+            account: &str,
+            database: &str,
+            collection: &str,
+            grant: Grant,
+        ) -> Result<()> {
+            let call = self
+                .backend
+                .set_collection_grant(account, database, collection, grant);
+            let arguments = [account, database, collection, &grant.to_string()];
+            self.call("set_collection_grant", &arguments, call).await
+        }
+        async fn collection_grants(
+            &self,
+            account: &str,
+            database: &str,
+        ) -> Result<BTreeMap<String, Grant>> {
+            let call = self.backend.collection_grants(account, database);
+            self.call("collection_grants", &[account, database], call)
+                .await
+        }
+        async fn default_collection_grant(&self, account: &str) -> Result<Grant> {
+            let call = self.backend.default_collection_grant(account);
+            self.call("default_collection_grant", &[account], call)
+                .await
+        }
     }
 }
 
@@ -1033,6 +1436,36 @@ mod tests {
         // A listing without the parts is an error, never "holds nothing".
         assert!(parse_explicit_grants(&json!({"result": {"x": {}}})).is_err());
         assert!(parse_explicit_grants(&json!({"error": false})).is_err());
+    }
+
+    #[test]
+    fn collection_grants_are_read_from_the_full_listing() {
+        let listing = json!({"error": false, "code": 200, "result": {
+            "laptop_kb": {"permission": "ro", "collections": {
+                "hades_ws_entries": "rw", "notes_nodes": "undefined", "docs": "none", "*": "ro"
+            }},
+            "odd_kb": {"permission": "ro", "collections": {"docs": "admin"}},
+            "worse_kb": {"permission": "ro", "collections": {"docs": null}},
+            "*": {"permission": "none"}
+        }});
+        let grants = parse_collection_grants(&listing, "laptop_kb").unwrap();
+        let want = [
+            ("hades_ws_entries", Grant::Rw),
+            ("notes_nodes", Grant::Unset),
+            ("docs", Grant::None),
+            ("*", Grant::Ro),
+        ];
+        assert_eq!(grants, want.map(|(name, g)| (name.to_owned(), g)).into());
+        // What cannot be read is an error, never "holds nothing".
+        for (database, want) in [
+            ("odd_kb", "an unknown grant 'admin' on 'odd_kb/docs'"),
+            ("worse_kb", "no permission on 'worse_kb/docs'"),
+            ("gone_kb", "no database 'gone_kb'"),
+            ("*", "no collections of database '*'"),
+        ] {
+            let e = parse_collection_grants(&listing, database).unwrap_err();
+            assert!(format!("{e:#}").contains(want), "{e:#}");
+        }
     }
 
     #[test]
@@ -1279,6 +1712,223 @@ mod tests {
         );
     }
 
+    // ── an agent account (g8) ──────────────────────────────────────
+
+    async fn with_agent() -> FakeArango {
+        let arango = FakeArango::new()
+            .with_database("laptop_kb")
+            .with_database("other_kb")
+            .with_account("laptop_agent")
+            .with_collection("laptop_kb", "notes_nodes");
+        arango.make_workspace_store("laptop_kb").await.unwrap();
+        set_agent_grants(&arango, "laptop_agent", Some("laptop_kb"))
+            .await
+            .unwrap();
+        arango
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_names_every_side_door() {
+        // Review Focus 2.
+        let differs = |arango: FakeArango| async move {
+            agent_grant_differences(&arango, "laptop_agent", Some("laptop_kb"))
+                .await
+                .unwrap()
+        };
+        assert!(differs(with_agent().await).await.is_empty());
+
+        let arango = with_agent().await;
+        arango
+            .set_grant("laptop_agent", "laptop_kb", Grant::Rw)
+            .await
+            .unwrap();
+        assert_eq!(
+            differs(arango).await,
+            ["'laptop_agent' holds rw on 'laptop_kb', expected ro"]
+        );
+
+        let arango = with_agent().await;
+        arango
+            .set_collection_grant("laptop_agent", "laptop_kb", "notes_nodes", Grant::Rw)
+            .await
+            .unwrap();
+        assert_eq!(
+            differs(arango).await,
+            ["'laptop_agent' holds rw on 'laptop_kb/notes_nodes', expected no grant of its own"]
+        );
+
+        let arango = with_agent().await;
+        arango
+            .set_collection_grant("laptop_agent", "*", "*", Grant::Rw)
+            .await
+            .unwrap();
+        assert_eq!(
+            differs(arango).await,
+            ["'laptop_agent' holds rw on every collection by default, expected none"]
+        );
+
+        let arango = with_agent().await;
+        arango.drop_collection("laptop_kb", "hades_ws_events");
+        assert_eq!(
+            differs(arango).await,
+            ["collection 'hades_ws_events' does not exist in 'laptop_kb'"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_on_the_default_collection_of_every_database_is_read() {
+        let arango = with_agent().await;
+        arango
+            .set_collection_grant("laptop_agent", "laptop_kb", "*", Grant::Rw)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent_grant_differences(&arango, "laptop_agent", Some("laptop_kb"))
+                .await
+                .unwrap(),
+            ["'laptop_agent' holds rw on 'laptop_kb/*', expected ro"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_keeps_its_order() {
+        let arango = with_agent().await;
+        for (database, grant) in [
+            ("laptop_kb", Grant::None),
+            ("_system", Grant::Ro),
+            ("other_kb", Grant::Rw),
+            ("*", Grant::Ro),
+        ] {
+            arango
+                .set_grant("laptop_agent", database, grant)
+                .await
+                .unwrap();
+        }
+        for (collection, grant) in [
+            ("hades_ws_entries", Grant::Ro),
+            ("*", Grant::None),
+            ("notes_nodes", Grant::None),
+        ] {
+            arango
+                .set_collection_grant("laptop_agent", "laptop_kb", collection, grant)
+                .await
+                .unwrap();
+        }
+        arango.drop_collection("laptop_kb", "hades_ws_proposals");
+        assert_eq!(
+            agent_grant_differences(&arango, "laptop_agent", Some("laptop_kb"))
+                .await
+                .unwrap(),
+            [
+                "'laptop_agent' holds none on 'laptop_kb', expected ro",
+                "'laptop_agent' holds ro on _system, expected none",
+                "'laptop_agent' holds rw on 'other_kb', expected no grant",
+                "'laptop_agent' holds ro on every database by default, expected none",
+                // ArangoDB answers with what the account gets, so the line
+                // above brings this one along.
+                "'laptop_agent' holds ro on every collection by default, expected none",
+                "'laptop_agent' holds ro on 'laptop_kb/hades_ws_entries', expected rw",
+                "collection 'hades_ws_proposals' does not exist in 'laptop_kb'",
+                "'laptop_agent' holds none on 'laptop_kb/*', expected ro",
+                "'laptop_agent' holds none on 'laptop_kb/notes_nodes', \
+                 expected no grant of its own",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_account_that_is_missing_is_the_only_line() {
+        let arango = Counted::new(FakeArango::new().with_database("laptop_kb"));
+        for database in [Some("laptop_kb"), None] {
+            arango.clear();
+            assert_eq!(
+                agent_grant_differences(&arango, "laptop_agent", database)
+                    .await
+                    .unwrap(),
+                ["account 'laptop_agent' does not exist"]
+            );
+            assert_eq!(arango.calls(), ["account_exists laptop_agent"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_collection_made_again_has_lost_its_grant() {
+        // `server_contract_every_backend_call` shows the server doing the same.
+        let arango = with_agent().await;
+        arango.drop_collection("laptop_kb", "hades_ws_entries");
+        assert!(!arango.has_collection("laptop_kb", "hades_ws_entries"));
+        arango.make_workspace_store("laptop_kb").await.unwrap();
+        assert!(arango.has_collection("laptop_kb", "hades_ws_entries"));
+        assert_eq!(
+            agent_grant_differences(&arango, "laptop_agent", Some("laptop_kb"))
+                .await
+                .unwrap(),
+            ["'laptop_agent' holds unset on 'laptop_kb/hades_ws_entries', expected rw"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agent_grants_are_set_in_an_order_that_opens_nothing() {
+        let arango = Counted::new(
+            FakeArango::new()
+                .with_database("laptop_kb")
+                .with_account("laptop_agent"),
+        );
+        arango.make_workspace_store("laptop_kb").await.unwrap();
+        arango.clear();
+        set_agent_grants(&arango, "laptop_agent", Some("laptop_kb"))
+            .await
+            .unwrap();
+        let want = [
+            "set_grant laptop_agent _system none",
+            "set_grant laptop_agent * none",
+            "set_grant laptop_agent laptop_kb ro",
+            "set_collection_grant laptop_agent laptop_kb * ro",
+            "set_collection_grant laptop_agent laptop_kb hades_ws_workspaces rw",
+            "set_collection_grant laptop_agent laptop_kb hades_ws_entries rw",
+            "set_collection_grant laptop_agent laptop_kb hades_ws_proposals rw",
+            "set_collection_grant laptop_agent laptop_kb hades_ws_events rw",
+        ];
+        assert_eq!(arango.writes(), want);
+
+        arango.clear();
+        set_agent_grants(&arango, "laptop_agent", None)
+            .await
+            .unwrap();
+        assert_eq!(arango.writes(), want[..2]);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_agent_holds_an_explicit_none() {
+        let arango = Counted::new(with_agent().await);
+        assert_eq!(
+            arango.collection_grant("laptop_agent", "laptop_kb", "hades_ws_entries"),
+            Grant::Rw
+        );
+        revoke_agent_grants(&arango, "laptop_agent", "laptop_kb")
+            .await
+            .unwrap();
+        assert_eq!(
+            arango.writes(),
+            [
+                "clear_grant laptop_agent laptop_kb",
+                "set_grant laptop_agent laptop_kb none",
+            ]
+        );
+        assert_eq!(arango.grant("laptop_agent", "laptop_kb"), Grant::None);
+        let left = arango
+            .collection_grants("laptop_agent", "laptop_kb")
+            .await
+            .unwrap();
+        assert!(left.values().all(|g| *g == Grant::Unset), "{left:?}");
+        assert!(
+            agent_grant_differences(&arango, "laptop_agent", None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     // ── the counter ────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1332,6 +1982,8 @@ mod tests {
         other: String,
         /// A database that is never made.
         gone: String,
+        /// A second account, for the collection grants (g8).
+        agent: String,
     }
 
     fn mark(owner: &str) -> Mark {
@@ -1358,6 +2010,7 @@ mod tests {
             database,
             other,
             gone,
+            ..
         } = names;
         let (first, second) = (
             Password::new("fake-pw-first"),
@@ -1533,6 +2186,109 @@ mod tests {
         assert_eq!(again[database], Grant::Unset);
         assert_eq!(again["_system"], fresh["_system"]);
         assert!(!arango.login_works(account, &first, database).await.unwrap());
+
+        walk_an_agent(arango, names).await;
+    }
+
+    /// The part of the walk about collection grants (g8). `names.database` is
+    /// there and has no workspace store yet.
+    async fn walk_an_agent<B: UserBackend>(arango: &B, names: &Names) {
+        let Names {
+            database,
+            gone,
+            agent,
+            ..
+        } = names;
+        let password = Password::new("fake-pw-agent");
+        let all_unset =
+            |grants: &BTreeMap<String, Grant>| grants.values().all(|g| *g == Grant::Unset);
+
+        // An account that is not there.
+        assert!(
+            arango
+                .set_collection_grant(agent, database, "*", Grant::Ro)
+                .await
+                .is_err()
+        );
+        assert!(arango.collection_grants(agent, database).await.is_err());
+
+        // A new one has no collection grant, and none by default.
+        arango.create_account(agent, &password).await.unwrap();
+        let fresh = arango.collection_grants(agent, database).await.unwrap();
+        assert!(all_unset(&fresh) && fresh.contains_key("*"), "{fresh:?}");
+        assert_eq!(
+            arango.default_collection_grant(agent).await.unwrap(),
+            Grant::None
+        );
+        assert!(arango.collection_grants(agent, gone).await.is_err());
+
+        // Before the store exists. So the collections come first.
+        assert!(!fresh.contains_key(workspace::ENTRIES), "{fresh:?}");
+        assert!(
+            arango
+                .set_collection_grant(agent, database, workspace::ENTRIES, Grant::Rw)
+                .await
+                .is_err()
+        );
+        arango
+            .set_collection_grant(agent, database, "*", Grant::Ro)
+            .await
+            .unwrap();
+        assert!(arango.make_workspace_store(gone).await.is_err());
+
+        arango.make_workspace_store(database).await.unwrap();
+        arango.make_workspace_store(database).await.unwrap();
+        assert!(
+            arango
+                .set_collection_grant(agent, database, workspace::ENTRIES, Grant::Unset)
+                .await
+                .is_err()
+        );
+        // The second run is what `agent sync` does.
+        for _ in 0..2 {
+            set_agent_grants(arango, agent, Some(database))
+                .await
+                .unwrap();
+            assert_eq!(
+                agent_grant_differences(arango, agent, Some(database))
+                    .await
+                    .unwrap(),
+                [""; 0]
+            );
+        }
+        let held = arango.collection_grants(agent, database).await.unwrap();
+        assert_eq!(held["*"], Grant::Ro);
+        for name in workspace::COLLECTIONS {
+            assert_eq!(held[name], Grant::Rw, "{name}");
+        }
+        assert!(
+            arango
+                .login_works(agent, &password, database)
+                .await
+                .unwrap()
+        );
+
+        // The collection grants go with the database's, and with the account.
+        arango.clear_grant(agent, database).await.unwrap();
+        let cleared = arango.collection_grants(agent, database).await.unwrap();
+        assert!(all_unset(&cleared), "{cleared:?}");
+        set_agent_grants(arango, agent, Some(database))
+            .await
+            .unwrap();
+        assert!(arango.delete_account(agent).await.unwrap());
+        arango.create_account(agent, &password).await.unwrap();
+        let again = arango.collection_grants(agent, database).await.unwrap();
+        assert!(all_unset(&again), "{again:?}");
+
+        // The side door that no listing shows. It is shut again, because the
+        // server test goes on with this account.
+        for grant in [Grant::Rw, Grant::None] {
+            arango
+                .set_collection_grant(agent, "*", "*", grant)
+                .await
+                .unwrap();
+            assert_eq!(arango.default_collection_grant(agent).await.unwrap(), grant);
+        }
     }
 
     /// Run the walk, and show that it left no method of the trait out and that
@@ -1641,6 +2397,53 @@ mod tests {
                 DATABASE,
                 error(arango.login_works("laptop", &password, "").await),
             ),
+            (
+                "make_workspace_store",
+                DATABASE,
+                error(arango.make_workspace_store("").await),
+            ),
+            (
+                "set_collection_grant, account",
+                ACCOUNT,
+                error(
+                    arango
+                        .set_collection_grant("", "kb", "*", Grant::None)
+                        .await,
+                ),
+            ),
+            (
+                "set_collection_grant, database",
+                DATABASE,
+                error(
+                    arango
+                        .set_collection_grant("laptop", "", "*", Grant::None)
+                        .await,
+                ),
+            ),
+            (
+                "set_collection_grant, collection",
+                "the collection name is empty",
+                error(
+                    arango
+                        .set_collection_grant("laptop", "kb", "", Grant::None)
+                        .await,
+                ),
+            ),
+            (
+                "collection_grants, account",
+                ACCOUNT,
+                error(arango.collection_grants("", "kb").await),
+            ),
+            (
+                "collection_grants, database",
+                DATABASE,
+                error(arango.collection_grants("laptop", "").await),
+            ),
+            (
+                "default_collection_grant",
+                ACCOUNT,
+                error(arango.default_collection_grant("").await),
+            ),
         ]
     }
 
@@ -1658,6 +2461,7 @@ mod tests {
             database: "laptop_kb".into(),
             other: "other_kb".into(),
             gone: "gone_kb".into(),
+            agent: "laptop_agent".into(),
         };
         let arango = Counted::new(FakeArango::new());
         walk_every_method(&arango, &names).await;
@@ -1687,11 +2491,29 @@ mod tests {
                 database: fx.name("kb"),
                 other: fx.name("other"),
                 gone: fx.name("gone"),
+                agent: fx.name("agent"),
             };
-            walk_every_method(&Counted::new(arango), &names).await;
+            let arango = Counted::new(arango);
+            walk_every_method(&arango, &names).await;
 
             // What only the server can show.
             let root = fx.client("root", &fx.root_password, &names.database);
+            // A collection takes the grants on it along when it is dropped, and
+            // a new one of the same name starts without. `hades user agent
+            // sync` exists for that (g8).
+            let (agent, database) = (&names.agent, &names.database);
+            set_agent_grants(&arango, agent, Some(database))
+                .await
+                .unwrap();
+            let granted = arango.collection_grants(agent, database).await.unwrap();
+            assert_eq!(granted[workspace::ENTRIES], Grant::Rw);
+            root.delete(&format!("collection/{}", workspace::ENTRIES))
+                .await
+                .unwrap();
+            arango.make_workspace_store(database).await.unwrap();
+            let remade = arango.collection_grants(agent, database).await.unwrap();
+            assert_eq!(remade[workspace::ENTRIES], Grant::Unset);
+            assert_eq!(remade[workspace::EVENTS], Grant::Rw, "the others stay");
             let meta = root.get("document/hades_schema/meta").await.unwrap();
             assert!(
                 !meta["relation_order"].as_array().unwrap().is_empty(),
@@ -1901,7 +2723,15 @@ mod tests {
 
     #[tokio::test]
     async fn root_sends_the_documented_requests() {
-        let server = Scripted::new(vec![ok(); 9]);
+        let mut replies = vec![ok(); 11];
+        replies.push((
+            200,
+            json!({"error": false, "code": 200, "result": {
+                "laptop_kb": {"permission": "ro", "collections": {"*": "ro"}}
+            }}),
+        ));
+        replies.push((200, json!({"error": false, "code": 200, "result": "none"})));
+        let server = Scripted::new(replies);
         let arango = server.connect().await.unwrap();
         let password = Password::new("fake-pw-laptop");
         arango.create_account("laptop", &password).await.unwrap();
@@ -1923,6 +2753,29 @@ mod tests {
                 .login_works("laptop", &password, "laptop_kb")
                 .await
                 .unwrap()
+        );
+        for (collection, grant) in [("hades_ws_entries", Grant::Rw), ("*", Grant::Ro)] {
+            arango
+                .set_collection_grant("laptop_agent", "laptop_kb", collection, grant)
+                .await
+                .unwrap();
+        }
+        // Refused here too, so no request.
+        let unset = arango
+            .set_collection_grant("laptop_agent", "laptop_kb", "*", Grant::Unset)
+            .await;
+        assert!(unset.is_err());
+        let grants = arango
+            .collection_grants("laptop_agent", "laptop_kb")
+            .await
+            .unwrap();
+        assert_eq!(grants, BTreeMap::from([("*".to_string(), Grant::Ro)]));
+        assert_eq!(
+            arango
+                .default_collection_grant("laptop_agent")
+                .await
+                .unwrap(),
+            Grant::None
         );
         let api = |line: &str| line.replacen(' ', " /_db/_system/_api/", 1);
         assert_eq!(
@@ -1949,8 +2802,72 @@ mod tests {
                     "GET /_db/laptop_kb/_api/collection".to_string(),
                     Value::Null
                 ),
+                (
+                    api("PUT user/laptop_agent/database/laptop_kb/hades_ws_entries"),
+                    json!({"grant": "rw"})
+                ),
+                (
+                    api("PUT user/laptop_agent/database/laptop_kb/%2A"),
+                    json!({"grant": "ro"})
+                ),
+                (api("GET user/laptop_agent/database?full=true"), Value::Null),
+                (api("GET user/laptop_agent/database/%2A/%2A"), Value::Null),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_store_is_made_in_the_named_database_only() {
+        // All four are there, so nothing is written.
+        let mut replies = vec![ok()];
+        replies.extend(vec![(200, json!({"error": false, "type": 2})); 4]);
+        let server = Scripted::new(replies);
+        let arango = server.connect().await.unwrap();
+        arango.make_workspace_store("laptop_kb").await.unwrap();
+        let sent: Vec<String> = server.seen().into_iter().map(|(line, _)| line).collect();
+        let want = workspace::COLLECTIONS
+            .map(|name| format!("GET /_db/laptop_kb/_api/collection/{name}/properties"));
+        assert_eq!(sent[1..], want);
+    }
+
+    #[tokio::test]
+    async fn a_refused_collection_grant_names_the_request_and_the_socket() {
+        let mut replies = vec![ok()];
+        replies.extend(vec![error(403); 3]);
+        let server = Scripted::new(replies);
+        let arango = server.connect().await.unwrap();
+        let answers = [
+            (
+                arango
+                    .set_collection_grant("laptop_agent", "kb", "notes_nodes", Grant::Ro)
+                    .await
+                    .unwrap_err(),
+                "'laptop_agent' could not be given ro on collection 'kb/notes_nodes'",
+            ),
+            (
+                arango
+                    .collection_grants("laptop_agent", "kb")
+                    .await
+                    .unwrap_err(),
+                "the collection grants of 'laptop_agent' on database 'kb' could not be read",
+            ),
+            (
+                arango
+                    .default_collection_grant("laptop_agent")
+                    .await
+                    .unwrap_err(),
+                "the default collection grant of 'laptop_agent' could not be read",
+            ),
+        ];
+        let proxy = format!(
+            "{} refused a request to /_api/user, as a HADES proxy does",
+            server.socket.display()
+        );
+        for (e, want) in answers {
+            assert_no_secret(&e);
+            let m = format!("{e:#}");
+            assert!(m.contains(want) && m.contains(&proxy), "{m}");
+        }
     }
 
     #[tokio::test]
