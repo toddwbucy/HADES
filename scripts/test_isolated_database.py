@@ -131,11 +131,6 @@ def main():
                         help="original source archive for the real-document test")
     benchmark.add_argument("--reading-e2e-python", type=Path,
                            help="run the real guided-reading browser flow with this Python interpreter")
-    benchmark.add_argument("--reading-chat-browser", action="store_true",
-                           help="run browser/Codex reading contracts on a disposable database")
-    parser.add_argument("--reading-chat-auth", type=Path,
-                        help="opt into real Codex inference using a temporary private copy of this auth.json")
-    parser.add_argument("--reading-chat-codex", type=Path, default=Path("/usr/bin/codex"))
     parser.add_argument("--reading-node", type=Path)
     parser.add_argument("--reading-playwright", type=Path)
     parser.add_argument("--reading-chromium", type=Path)
@@ -170,16 +165,6 @@ def main():
         if path and not path.is_file():
             parser.error("graphable input must name an existing file")
 
-    # The reading chat accepts only an http:// loopback MCP URL, and since s11
-    # the endpoint serves only HTTPS, so the browser contract cannot pass.
-    # Refuse it before any server starts rather than report a generic failure.
-    if args.reading_chat_browser:
-        parser.error("reading chat browser is blocked since s11: the chat accepts only an http "
-                     "loopback MCP URL and the endpoint serves only https (docs/codex-reading.md)")
-    if args.reading_chat_browser and not (args.reading_playwright and args.reading_chromium):
-        parser.error("reading chat browser requires --reading-playwright and --reading-chromium")
-    if args.reading_chat_auth and not args.reading_chat_browser:
-        parser.error("reading chat authentication requires --reading-chat-browser")
     # Without this, a missing directory reached hades-extractor as the string
     # "None" and failed only after the private server had started.
     if args.reading_e2e_python and not (args.reading_node and args.reading_playwright
@@ -372,17 +357,6 @@ def main():
                 return
             if args.cli_lifecycle:
                 command("cli-lifecycle", ["-p", "hades-cli", "--test", "codebase_lifecycle"])
-                return
-            if args.reading_chat_browser:
-                env.update(HADES_CHAT_TEST_ROOT=str(root),
-                           PLAYWRIGHT_MODULE=str(args.reading_playwright.absolute()),
-                           CHROMIUM_PATH=str(args.reading_chromium.absolute()),
-                           HADES_CHAT_CODEX=str(args.reading_chat_codex.absolute()))
-                if args.reading_chat_auth:
-                    env["HADES_CHAT_TEST_AUTH"] = str(args.reading_chat_auth.absolute())
-                run_reading_e2e(["cargo", "test", "--locked", "--offline", "-p", "hades-core",
-                                 "--test", "reading_chat", "reading_chat_browser", "--", "--ignored", "--nocapture"],
-                                env, args.command_timeout, results)
                 return
             if args.reading_e2e_python:
                 argv = [str(args.reading_e2e_python), str(REPO / "scripts/test_guided_reading.py"),

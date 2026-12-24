@@ -1,10 +1,12 @@
 # Codex conversations alongside guided reading
 
+> History. g9 removed this feature in December 2026. The conversation now runs in Claude Code.
+
 Investigation for [#214](https://github.com/toddwbucy/HADES/issues/214).
 Verified on 2026-10-18 with **codex-cli 0.163.0** on Linux, using the configured
 `gpt-6-astra` model. The original investigation below is preserved as protocol
 evidence. The Codex broker and reading-desk integration now implement its follow-ups;
-see [setup and recovery](../codex-reading.md). Claude-specific verification is deferred.
+see setup and recovery in `docs/codex-reading.md`. Claude-specific verification is deferred.
 
 ## Decision
 
@@ -26,7 +28,7 @@ all processes. They cannot establish that a conversation is available.
 
 All inference used synthetic text in an isolated Codex home. No existing user
 conversation was resumed, and no HADES database was opened. The reproducible probe
-is [scripts/probe_codex_reading.py](../../scripts/probe_codex_reading.py).
+is `scripts/probe_codex_reading.py`.
 
 | Experiment | Observed result | Consequence |
 | --- | --- | --- |
@@ -220,7 +222,7 @@ HTTP adapter, and `reading-chat.js`: supervised workers, runtime profiles,
 conversation discovery/reference/resume, durable bindings/exchanges, frozen
 context, history reconciliation, approval/input handling, and explicit release.
 `reading_exchange_context` exposes each immutable snapshot through MCP. The
-[operator guide](../codex-reading.md) documents configuration and recovery.
+operator guide, `docs/codex-reading.md`, documents configuration and recovery.
 
 The browser contract uses a disposable database and verifies MCP proposals remain
 pending until human acceptance. Controlled tests cover duplicate submissions,

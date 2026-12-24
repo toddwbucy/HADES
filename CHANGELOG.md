@@ -686,6 +686,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   ignored. The rows in `hades_reading_conversations` and
   `hades_reading_exchanges` are not touched, and `db_get` still returns them by
   key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

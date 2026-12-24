@@ -807,7 +807,6 @@ roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
       hades-daemon hades-viewer
     run python3 "$LOCAL_INSTALL/check-installed-services.py"
     run node "$LOCAL_INSTALL/check-installed-reading-desk.cjs"
-    run node "$LOCAL_INSTALL/check-installed-workspace-chat.cjs"
     run_to "$backup/after.json" "${snapshot[@]}"
     run cmp "$backup/before.json" "$backup/after.json"
     mark install-main.checked "$backup"
@@ -1001,8 +1000,8 @@ record_graphs() {
 }
 
 # Record one database's content digest of each moving collection, as [[name, sha256],
-# ...] in $RECORD/<name>.json. Counts cannot see a record updated in place, as the desk's
-# chat reconcile updates exchanges, so a copy is accepted only on equal contents. The
+# ...] in $RECORD/<name>.json. Counts cannot see a record updated in place, as a desk
+# action updates its session, so a copy is accepted only on equal contents. The
 # projection and digest are the backup manifest's, so a live digest also compares with
 # a backup (#225). Each query runs while the daemon and the viewer are stopped.
 CONTENTS_AQL='FOR d IN @@c SORT d._key RETURN UNSET(d, "_rev")'

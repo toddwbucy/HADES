@@ -3,10 +3,7 @@
 HADES provides a human-led reading desk at `/reading`. The human marks source
 passages and their meaning. An agent in its own terminal reads those exact
 references and proposes notes or connections. Only human acceptance publishes
-interpretation to the graph. The optional [Codex Chat tab](codex-reading.md)
-connects a conversation to the reading; the daemon owns agent execution and credentials.
-See the [Codex conversation investigation](specs/codex-reading.md) for session
-ownership and recovery behavior.
+interpretation to the graph.
 
 ## Start a reading workspace
 
@@ -30,10 +27,7 @@ hades-viewer serve --db reading_trial --reading-db reading_trial \
 
 > **Since s11 the MCP endpoint serves only HTTPS**, loopback included, with one
 > credential per client (`--mcp-clients-file`, see
-> [MCP deployment](mcp-deployment.md#clients-and-credentials)). The reading chat
-> still accepts only an `http://` loopback `mcp_url`, so Codex cannot connect to
-> an s11 endpoint until the chat is given an `https://` URL and the endpoint's
-> certificate. The rest of the reading desk is unaffected.
+> [MCP deployment](mcp-deployment.md#clients-and-credentials)).
 
 Run the daemon and viewer in separate terminals or user services. Set `HADES_CONFIG`
 explicitly and supply existing database credentials through `ARANGO_PASSWORD`.
@@ -96,27 +90,24 @@ sources. Do not treat test acceptances as reviewed research.
 
 Adding the same document again resumes its saved reading, including when the
 filename changes but the bytes are identical. Existing readings keep their title,
-boundaries, notes, and conversation bindings. When several readings already exist,
+boundaries, and notes. When several readings already exist,
 HADES selects the oldest active reading, falling back to the oldest removed one.
 Changed file contents are a different source.
 
 Choose **Remove from desk** on a reading card to hide it from the active list.
 Use **Removed from desk → Restore to desk** to bring it back. Removal and restoration
 are recorded human actions; they retain the original, corrections, highlights,
-accepted graph objects, and conversation history. Save or clear unfinished edits
-and chat text before removing the selected reading. An interrupted action keeps
-its exact retry receipt. Removing a reading does not stop its conversation worker;
-release a running conversation separately when needed.
+and accepted graph objects. Save or clear unfinished edits before removing the
+selected reading. An interrupted action keeps its exact retry receipt.
 
 Under **Archived sources and recovery**, **Open saved reading** resumes or restores
 an existing reading. **Start a separate reading** deliberately creates fresh
 boundaries and notes for the same source. Existing duplicates are not merged;
 remove the copies you no longer want on the desk.
 
-On desktop screens, **Wide layout** expands both side panels, giving the chat panel
-more room for conversation text. Narrow screens retain the stacked layout.
-See the [wide-layout screenshot](screenshots/reading-desk-wide.png) and
-[browser regression evidence](specs/reading-desk-evidence.json).
+On desktop screens, **Wide layout** expands both side panels. Narrow screens retain
+the stacked layout. The [browser regression evidence](specs/reading-desk-evidence.json)
+was recorded before g9 step 2 removed the page's chat.
 
 ## Source fidelity and anchors
 
@@ -272,9 +263,3 @@ own `hades-extractor` with one worker and OCR off. Any Python 3 runs it: the
 fixtures use only the standard library. This test is offline and never selects
 an ambient database.
 Screenshots and exported fixture records stay in the printed temporary directory.
-
-## Document conversations
-
-The optional [Codex Chat tab](codex-reading.md) associates a local conversation
-with a reading and sends selected highlights as immutable exchange context.
-Model proposals still require human review and acceptance in this workflow.

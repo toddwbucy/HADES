@@ -401,8 +401,8 @@ def collection_digest(path, chunk_size=DIGEST_CHUNK):
     documents' canonical forms joined by ",", and "]", so it is hashed one document at a
     time and the result list is never held in memory. `_rev` is dropped here too: it
     differs between a database and its restored copy, while `_key` and `_id` do not.
-    Comparing contents, not counts, is what catches a desk record updated in place, as
-    reading::chat::reconcile does (#225). Returns (sha256, document count).
+    Comparing contents, not counts, is what catches a desk record updated in place, as a
+    desk action updates its session (#225). Returns (sha256, document count).
     """
     name = Path(path).name
     digest, count = hashlib.sha256(b"["), 0

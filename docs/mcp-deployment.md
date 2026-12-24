@@ -557,7 +557,7 @@ Origin gets 401, not 403.
 
 The list is **empty and enforced by default**: any request that carries an
 `Origin` header is refused with 403. Requests with no `Origin` (Claude Code,
-Codex, the checker script, curl) are unaffected and still need the token. Sources,
+the checker script, curl) are unaffected and still need the token. Sources,
 highest first; the first non-empty one replaces the others, they are not merged:
 
 1. `--mcp-allowed-origin ORIGIN`, repeatable or comma-delimited (needs `--mcp-bind`).
