@@ -208,7 +208,7 @@ Seventeen operations on three commands. A command has exactly one tier, so there
 | create | `workspace.write`, workspace tier | A new workspace with a name and a purpose | yes |
 | rename | `workspace.write` | Change the name or the purpose | yes |
 | add | `workspace.write` | Add 1 to 100 entries, all or none | yes |
-| change | `workspace.write` | Change an entry's label, note or seen flag | yes |
+| change | `workspace.write` | Change an item's excerpt, a pin's note or seen flag, or a note's text | yes |
 | remove | `workspace.write` | Mark an entry removed | yes |
 | discard | `workspace.write` | Hide a workspace from the list | yes |
 | restore | `workspace.write` | Bring a discarded workspace back | yes |
@@ -245,6 +245,8 @@ A draft is a node or an edge:
 
 The fields follow the reading desk's `Draft` (`reading/model.rs:37`), so one review screen fits both. `evidence` lists entries of the same workspace. `links` lets a new node name edges from itself to existing objects. An inferred draft needs a rationale.
 
+`is` and `is_not` differ from the reading desk's in one way. Each is a list of statements, on the draft and on the committed note. A statement holds its text, the entry it came from, the proposal that put it there, who proposed it and who committed it. g10 adds a statement to a committed note through a draft kind of its own. With a list from the start, that changes no note that is already stored.
+
 `graph` names an authored graph made by `kg_create`. When it is left out, the draft targets the database's default authored graph, `notes`. That graph is made with the workspace collections.
 
 Either party may propose. Either party may revise a pending proposal. Each revision records who made it.
@@ -261,6 +263,8 @@ Either party may propose. Either party may revise a pending proposal. Each revis
 For the two draft kinds g8 builds, a commit adds rows to an authored graph and changes nothing else, and it embeds nothing. `graph_neighbors`, `graph_traverse` and `db_get` return the new rows. `db_query` does not find them.
 
 No commit of any kind changes a row that ingest owns. A later goal can add a draft kind with its own commit and its own collections, and g12 adds one. Such a kind names the collections its commit writes, and the agent account gets no write grant on them.
+
+g10 adds the one kind whose commit changes a row: it adds a statement to a committed note. g8 sets three conditions for it. It changes only the `is` and `is_not` lists, on a note that a workspace commit made. Each statement carries its own record of who proposed it and who committed it. A retract of the note is refused while the note holds a statement from another committed proposal.
 
 **Decline** closes the proposal and writes nothing to the graph.
 
@@ -365,40 +369,45 @@ The same note sits on s23 and falls with it. It returns only if a user is ever g
 
 ## What later goals ask of the workspace operations
 
-The g10, g11 and g12 designs each list what they need from g8. Each need gets one of three answers. "In g8" means it is in the operation set from the start, because adding it later would change a stored shape or a wire shape. "Theirs to add" means the later goal's own build step adds it, and the last column says what g8 leaves open for that. "Conflicts" means it cannot hold with g8 as designed.
+The g10, g11 and g12 designs each list what they need from g8. This table answers each need, by its number in that design. "In g8" means it is in the operation set from the start, because adding it later would change a stored shape or a wire shape. "Theirs to add" means the later goal's own build step adds it, and the last column says what g8 leaves open for that. "Conflicts" means it cannot hold with g8 as designed.
 
 | Need | Asks | Answer | What g8 does, or leaves open |
 | --- | --- | --- | --- |
-| Anchor fields on a highlight entry | g10 | Theirs to add | g8 no longer points at the reading desk's anchor and builds no highlight. The list of kinds grows by one, and no highlight is ever stored in another shape |
-| `add` checks a highlight against the stored text | g10 | Theirs to add | `add` runs one check for each kind before it writes. A new kind brings its own check, and a check may read other collections |
-| The palette, and a read that returns it | g10 | Theirs to add | g8 fixes no set of kinds. A palette is data: a named list of kinds. A label is stored as a palette name and a kind, both plain text. The read is a new operation on `workspace.read` |
-| A highlight and its draft in one call | g10 | Theirs to add | An entry and a proposal can each name the other in a new field. Every workspace write is one transaction over the workspace collections, so one call can write both rows. Build step 2 leaves the field names `entry` and `proposal` free |
-| `change` attaches a highlight again | g10 | Theirs to add | `change` takes the fields of the entry's kind, and a new kind brings its own. The operation name on an event is plain text |
-| A checked read of one document's highlights | g10 | Theirs to add | Every kind that points holds its pointer in `target`, so `state` can take a filter on it. A reply can gain fields |
-| A commit checks the anchor | g10 | Theirs to add | The first step of a commit is a list of checks, and a refusal carries its reason. A new kind of evidence adds its check |
-| Removing a staged highlight closes its proposal | g10 | Theirs to add | A proposal's list of statuses can grow. One condition from g8: only the proposer's own `remove` closes a proposal. Closing someone else's stays the person's decision |
-| Both names on a read | g10 | In g8 | Build step 1 stores the name, the role and the user on each entry and returns them. Build step 2 does the same for a proposal |
-| `add` takes up to 100 entries, all or none | g11 | In g8 | Build step 1. `add` takes a list from the start (part 4) |
-| An item or a pin may point at any row the map shows | g11 | In g8 | Build step 1. Any collection except the `_` and `hades_` names, and the row must exist (part 4) |
-| A stated result for a repeat add | g11 | In g8 | Build step 1. The entry that exists comes back, and nothing is added (part 4) |
-| A paged read of pointers only | g11 | Theirs to add | `state` pages its entries from the start and takes a filter by kind. The narrower read is a new operation on `workspace.read` |
-| Reads name who added each entry | g11 | In g8 | Build step 1. The same answer as g10's last need |
-| A third draft kind, `workspace` | g12 | Theirs to add | A draft is tagged by kind, and the list of kinds can grow |
-| A commit that writes outside an authored graph | g12 | Theirs to add | Part 6 now holds its "adds rows and changes nothing else" rule to g8's two kinds. A new kind names the collections its commit writes |
-| A commit that rewrites a node | g12 | Theirs to add | The same. Keys from the proposal id are the rule for g8's two kinds |
-| One embedder call before the commit's transaction | g12 | Theirs to add | A kind may prepare outside the transaction. g8's two kinds embed nothing |
-| Retract of a save | g12 | Theirs to add | Retract is written for each kind and checks the stamp, as in part 6 |
-| A `saved` mark, and `changed_since_save` | g12 | Theirs to add | The workspace row takes new fields. Build step 1 keeps the number of the workspace's last event on that row, which is what "changed since" compares |
-| Two more operations, `placements` and `place` | g12 | Theirs to add | The operations of a command can grow (part 5) |
-| A fifth collection, `hades_ws_placements`, that the agent account only reads | g12 | Theirs to add | Each grant names its collection and none follows the prefix (part 9) |
-| A third kind of caller, the placement pass | g12 | Theirs to add | The role is stored as plain text, and the list of roles can grow. Only HADES code builds a caller. No request can |
-| The stamp and each event name the user a caller acts for | g12 | In g8 | Build step 1 for events and entries. Build step 2 for the stamp |
-| An entry can record where it came from | g12 | Theirs to add | An entry row takes new fields that are not required |
-| The workspace's own notes as an ordered list with their authors | g12 | In g8 | Build step 1. `state` returns entries oldest first, takes a filter by kind, and names who added each |
-| A limit on live entries in one workspace | g12 | In g8 | Build step 1. 5,000 live entries (part 4) |
-| Delete is allowed again after a save is retracted | g12 | In g8 | Part 5 now says so for every retracted proposal. Build step 2 |
+| Anchor fields on a highlight entry | g10, 1 | Theirs to add | g8 no longer points at the reading desk's anchor and builds no highlight. The list of kinds grows by one, and no highlight is ever stored in another shape |
+| `add` checks a highlight against the stored text | g10, 2 | Theirs to add | `add` runs one check for each kind before it writes. A new kind brings its own check, and a check may read other collections |
+| The workspace row holds a palette, `create` takes one, and a commit tier operation changes it | g10, 3 | Theirs to add | The workspace row takes new fields, and `create` can gain an argument that is not required. A row with no palette is valid, and g10 says what it means. The operations of `workspace.decide` can grow |
+| Two palette reads | g10, 4 | Theirs to add | The operations of `workspace.read` can grow. A read may read `hades_schema` |
+| `add` and `change` check a label against the workspace's palette | g10, 5 | Theirs to add | g8 fixes no set of kinds and stores no label. A palette is data. g10's highlight stores the label with the palette's name and version |
+| A highlight and its draft in one call | g10, 6 | Theirs to add | An entry and a proposal can each name the other in a new field. Every workspace write is one transaction over the workspace collections, so one call can write both rows. Build step 2 leaves the field names `entry` and `proposal` free |
+| A node draft gains a `type` | g10, 7 | Theirs to add | A draft takes new fields that are not required |
+| `is` and `is_not` hold a list of statements | g10, 7 | In g8 | Build step 2. From the first committed note on, each of the two fields is a list. A statement holds its text, the entry it came from, the proposal that put it there, who proposed it and who committed it (part 6) |
+| A third draft kind, `field`, whose commit adds a statement to a committed note | g10, 7 | Theirs to add | It is the one commit that changes a row. g8 sets three conditions (part 6). It changes only those two lists, on a note that a workspace commit made. Each statement carries its own record of who proposed and who committed. A retract of the note is refused while it holds a statement from another committed proposal |
+| `change` attaches a highlight again | g10, 8 | Theirs to add | `change` takes the fields of the entry's kind, and a new kind brings its own. The operation name on an event is plain text |
+| A checked read of one document's highlights | g10, 9 | Theirs to add | Every kind that points holds its pointer in `target`, so `state` can take a filter on it. A reply can gain fields |
+| A commit checks the anchor | g10, 10 | Theirs to add | The first step of a commit is a list of checks, and a refusal carries its reason. A new kind of evidence adds its check |
+| Removing a staged highlight closes its proposal, or takes its words out of a staged note | g10, 11 | Theirs to add | A proposal's list of statuses can grow. One condition from g8: only the proposer's own `remove` closes a proposal. Closing someone else's stays the person's decision |
+| Both names on a read | g10, 12 | In g8 | Build step 1 stores the name, the role and the user on each entry and returns them. Build step 2 does the same for a proposal |
+| A seen flag on items as well as pins, or on pins only | g10, its panel | Decided here | Pins only. A pin is a message to the other party, and an item is not. The flag can be added to items later as a field that is not required |
+| `add` takes up to 100 entries, all or none | g11, 1 | In g8 | Build step 1. `add` takes a list from the start (part 4) |
+| An item or a pin may point at any row the map shows | g11, 2 | In g8 | Build step 1. Any collection except the `_` and `hades_` names, and the row must exist (part 4) |
+| A stated result for a repeat add | g11, 3 | In g8 | Build step 1. The entry that exists comes back, and nothing is added (part 4) |
+| A paged read of pointers only | g11, 4 | Theirs to add | `state` pages its entries from the start and takes a filter by kind. The narrower read is a new operation on `workspace.read` |
+| A third draft kind, `workspace` | g12, 1 | Theirs to add | A draft is tagged by kind, and the list of kinds can grow |
+| A commit that writes outside an authored graph | g12, 2 | Theirs to add | Part 6 holds its "adds rows and changes nothing else" rule to g8's two kinds. A new kind names the collections its commit writes |
+| A commit that rewrites a node | g12, 3 | Theirs to add | The same. Keys from the proposal id are the rule for g8's two kinds |
+| One embedder call before the commit's transaction | g12, 4 | Theirs to add | A kind may prepare outside the transaction. g8's two kinds embed nothing |
+| Retract of a save | g12, 5 | Theirs to add | Retract is written for each kind and checks the stamp, as in part 6 |
+| A `saved` mark, and `changed_since_save` | g12, 6 | Theirs to add | The workspace row takes new fields. Build step 1 keeps the number of the workspace's last event on that row, which is what "changed since" compares |
+| Two more operations, `placements` and `place` | g12, 7 | Theirs to add | The operations of a command can grow (part 5) |
+| A fifth collection, `hades_ws_placements`, and three saved workspace collections, all read-only for the agent account | g12, 8 | Theirs to add | Each grant names its collection and none follows the prefix. A named `ro` grant sits beside the `*` grant with no change to part 9 |
+| A third kind of caller, the placement pass | g12, 9 | Theirs to add | The role is stored as plain text, and the list of roles can grow. Only HADES code builds a caller. No request can |
+| The stamp and each event name the user a caller acts for | g12, 10 | In g8 | Build step 1 for events and entries. Build step 2 for the stamp |
+| An entry can record where it came from | g12, 11 | Theirs to add | An entry row takes new fields that are not required |
+| The workspace's own notes as an ordered list with their authors | g12, 12 | In g8 | Build step 1. `state` returns entries oldest first, takes a filter by kind, and names who added each |
+| A limit on live entries in one workspace | g12, 13 | In g8 | Build step 1. 5,000 live entries (part 4) |
+| Delete is allowed again after a save is retracted | g12, 14 | In g8 | Part 5 says so for every retracted proposal. Build step 2 |
 
-No need conflicts with g8 as designed. Nine are in g8, and eight of those are in build step 1. Nineteen are the later goal's to add.
+No need conflicts with g8 as designed. Nine answers are "In g8". Seven of those are in build step 1, and two are in build step 2. Twenty-three are the later goal's to add. The one that came nearest to a conflict is g10's `field` draft, because its commit changes a row. It holds under the three conditions in its row.
 
 ## Decided
 
@@ -436,6 +445,8 @@ Todd has not ruled on these. The plan for build step 1 follows them. Each can st
 21. **A workspace holds at most 5,000 live entries.** g11 speaks of several thousand items, and g12 asks for a limit. The number was not measured.
 22. **`delete` is built in the first step.** It gives the commit tier a real command from the start, so an agent's refused decision is tested with a write that would have erased something. The `proposals` read and `revise` are built with proposals, in the second step.
 23. **A call that changes nothing appends no event.** A repeat of a collect leaves no trace in history.
+24. **A seen flag stays on pins only.** g10 asked g8 to decide.
+25. **`is` and `is_not` are lists of statements from the first committed note on,** so that g10's `field` draft changes no stored note. The three conditions on that draft are in part 6.
 
 ## Checks
 
@@ -481,7 +492,7 @@ Todd has not ruled on these. The plan for build step 1 follows them. Each can st
 
 - **g7 (s34 to s36):** each user has an account, a database and a client entry. `hades user` exists. VM 180 runs with accounts required. s35 builds one ArangoDB account for each user. g8 adds to `hades user` in build steps 1 and 3. Two s35 rules widen in build step 1: `rotate` with a token file accepts an agent entry, and `remove` of a user removes its agent entries too. s35 has one open choice, the default schema (`s35-default-schema`). Build step 1 does not depend on it.
 - **g9:** the front end and Claude Code present different credentials. The front end's maps to the person's entry and Claude Code's to an agent entry, whatever form the credential takes. The hook tells the agent which workspace is open and what the person is pointing at. g8 stores neither. When the viewer moves to MCP, the person's reading desk commands (admin tier today, `dispatch.rs:1127`) need the commit tier. g9 removes the Codex chat: the `reading/chat/` folder, the `reading_exchange_context` tool and the two commands behind it. g8 uses none of them and is the same with or without them. g9 adds a certificate to both kinds of entry, and has `agent add` write a folder of files for the agent's machine. Four g9 choices are open. `g9-cert-issuer` and `g9-cert-and-token` set which files `agent add` writes beside the token. `g9-tunnel-retire`, picked as `desk-in-g9`, would put the reading desk on the commit tier in g9, after build step 1. `g9-paired-sessions` changes nothing here.
-- **g10:** the highlight kind of entry, with its fields and its check against the stored text. The palette, which is still open (`g10-palette`) and which g8 treats as data. Whether a highlight alone carries a proposal. What becomes of the reading desk.
+- **g10:** the highlight kind of entry, with its fields and its check against the stored text. Palettes, which are data in `hades_schema`, with one for each workspace. Whether a highlight alone carries a proposal. The `field` draft kind. The one workspace panel. What becomes of the reading desk.
 - **g11:** "add to workspace" is the add operation with items, up to 100 in one call.
 - **g12:** saving a workspace is a new draft kind with its own commit. What gets embedded. A file dropped into a workspace. The placement pass as a third kind of caller.
 - **g13:** who starts an ingest. In this design an agent's credential cannot. Whether folder and file nodes become ends of a link.
@@ -494,9 +505,10 @@ Todd has not ruled on these. The plan for build step 1 follows them. Each can st
 - s35 is being built on another branch. I read its plan and none of its code. The `hades user` commands this design extends do not exist yet.
 - That ArangoDB accepts a grant on one collection for an account that holds `ro` on the database, through the call s35's root backend would gain.
 - Whether 5,000 live entries fit one save transaction (g12). The number was not measured.
+- The three conditions on g10's `field` draft, and the one on g10's eleventh need, are g8's side only. The g10 design has not taken them up.
 - Whether the `notes` graph of build step 2 depends on s35's open choice of a default schema.
 - The grant rules in part 9 come from the ArangoDB 3.12 manual. Nothing was run to confirm that a stream transaction honors a collection grant, or that a collection grant can be set before the collection exists.
 - That the deployed proxies pass a write from an account with `ro` on the database. g7 found that they pass the login header through. It was not tested here.
 - Whether the reading desk's hash chain code can be shared as it is.
 - Whether `kg_create`'s fixed end collections are enough once g13 adds folder and file nodes.
-- The g9, g10, g11, g12 and g13 designs are drafts written at the same time as this one. I read the g9 draft. Of g10, g11 and g12 I read the "Needs from g8" sections and the parts they point at. Of g13 I read only the lines that name g8. Any of them can change.
+- The g9, g10, g11, g12 and g13 designs are drafts written at the same time as this one. I read the g9 draft. Of g10 (at `5094ac5`), g11 (at `95741ff`) and g12 (at `7576693`) I read the "Needs from g8" sections and the parts they point at. Of g13 I read only the lines that name g8. Any of them can change.
