@@ -10,6 +10,8 @@
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
 //!     # default_db: research_kg   # optional (s30): used when a call names no database
 //!     # arango_user: laptop       # optional (g7): the ArangoDB account its calls run as
+//!     # cert_sha256: <64 lowercase hex>   # optional (g9): sha256 of its whole certificate, DER form
+//!     # cert_not_after: 2029-03-28        # optional (g9): startup warns when this date is near
 //! ```
 //!
 //! The file is read once at startup and every rule here is checked then, so a
@@ -17,12 +19,14 @@
 //! one client later. A change takes effect on restart; revoking a client is
 //! deleting its entry.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use hades_core::service::{ConnectionPolicy, DatabaseScope};
 use sha2::{Digest, Sha256};
+
+use super::mcp_client_certs::CertFingerprint;
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
 /// the agent ceiling (CLAUDE.md), so the most a credential grants is the
@@ -49,6 +53,11 @@ pub struct Client {
     /// is held to its own database, `default_db`; `None` there means it holds
     /// no database yet.
     pub arango_user: Option<String>,
+    /// The certificate this client's entry lists (g9).
+    pub cert: Option<CertFingerprint>,
+    /// The end date the operator states for `cert` (g9). It only drives the
+    /// startup warning; the certificate works past it.
+    pub cert_not_after: Option<chrono::NaiveDate>,
 }
 
 #[derive(serde::Deserialize)]
@@ -61,6 +70,10 @@ struct FileEntry {
     default_db: Option<String>,
     #[serde(default)]
     arango_user: Option<String>,
+    #[serde(default, deserialize_with = "present_text")]
+    cert_sha256: Option<String>,
+    #[serde(default, deserialize_with = "present_text")]
+    cert_not_after: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -101,6 +114,7 @@ impl ClientSet {
         let mut names = HashSet::new();
         let mut seen = HashSet::new();
         let mut accounts = HashSet::new();
+        let mut certs = HashMap::new();
         for value in file.clients {
             // Parse each entry alone so an error names the client it is about.
             let label = value
@@ -138,6 +152,7 @@ impl ClientSet {
                 entry.name,
                 path.display()
             );
+            let (cert, cert_not_after) = check_certificate(&entry, path, &mut certs)?;
             // The same name rule a call's `db` argument meets, checked here so a
             // bad entry stops startup naming its client rather than failing
             // every call that client makes (s30). Existence is not checked,
@@ -195,6 +210,8 @@ impl ClientSet {
                 tier: entry.tier,
                 default_db: entry.default_db,
                 arango_user: entry.arango_user,
+                cert,
+                cert_not_after,
             });
             hashes.push(hash);
         }
@@ -232,6 +249,8 @@ impl ClientSet {
                     tier,
                     default_db: None,
                     arango_user: None,
+                    cert: None,
+                    cert_not_after: None,
                 };
                 (client, sha256(token.as_bytes()))
             })
@@ -258,6 +277,18 @@ impl ClientSet {
         for c in &mut self.clients {
             if c.name == client {
                 c.arango_user = Some(arango_user.to_string());
+            }
+        }
+        self
+    }
+
+    /// The same set with `client`'s certificate set to `cert`. Test-only,
+    /// like [`Self::with_default_db`].
+    #[cfg(test)]
+    pub(crate) fn with_cert(mut self, client: &str, cert: CertFingerprint) -> Self {
+        for c in &mut self.clients {
+            if c.name == client {
+                c.cert = Some(cert);
             }
         }
         self
@@ -320,6 +351,69 @@ pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<Connec
     Ok(policy)
 }
 
+/// The text of a key that is present in an entry (g9). A key with no value, or
+/// with a value that is not text, becomes the empty string, which the field's
+/// own rule then refuses. A blank `cert_sha256:` read as absent would leave the
+/// entry open to its token alone, and serde's type error would print the value.
+fn present_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    use serde::Deserialize as _;
+    Ok(Some(match serde_yaml::Value::deserialize(deserializer)? {
+        serde_yaml::Value::String(text) => text,
+        _ => String::new(),
+    }))
+}
+
+/// The certificate rules of one entry (g9). `listed` holds the fingerprints of
+/// the entries before it, each with its client's name. No message repeats a
+/// value, because a token pasted into the wrong field would reach the daemon's
+/// log (the s34 rule).
+fn check_certificate(
+    entry: &FileEntry,
+    path: &Path,
+    listed: &mut HashMap<CertFingerprint, String>,
+) -> Result<(Option<CertFingerprint>, Option<chrono::NaiveDate>)> {
+    let at = || format!("MCP client '{}' in {}", entry.name, path.display());
+    let mut cert = None;
+    if let Some(hex) = &entry.cert_sha256 {
+        let fingerprint = CertFingerprint::parse(hex).with_context(|| {
+            format!(
+                "{}: cert_sha256 must be 64 lowercase hex characters with no colons, the \
+                 SHA-256 of the whole certificate in DER form",
+                at()
+            )
+        })?;
+        if let Some(other) = listed.insert(fingerprint, entry.name.clone()) {
+            anyhow::bail!(
+                "{}: its cert_sha256 is already listed by client '{other}', so the two could \
+                 not be told apart",
+                at()
+            );
+        }
+        cert = Some(fingerprint);
+    }
+    let mut not_after = None;
+    if let Some(date) = &entry.cert_not_after {
+        // The parse error is dropped: the message says what the form is.
+        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()
+            .with_context(|| {
+                format!(
+                    "{}: cert_not_after must be a date written as YYYY-MM-DD",
+                    at()
+                )
+            })?;
+        anyhow::ensure!(
+            cert.is_some(),
+            "{}: cert_not_after is set, but the entry lists no cert_sha256",
+            at()
+        );
+        not_after = Some(date);
+    }
+    Ok((cert, not_after))
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -333,7 +427,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
-fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hash(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64
         || !bytes
@@ -568,6 +662,8 @@ mod tests {
             tier,
             default_db: None,
             arango_user: None,
+            cert: None,
+            cert_not_after: None,
         }
     }
 
@@ -764,5 +860,145 @@ mod tests {
             policy_for(&endpoint, &plain).unwrap().database_scope,
             DatabaseScope::Transport
         );
+    }
+
+    const CERT_A: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const CERT_B: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    #[test]
+    fn an_entry_may_list_its_certificate() {
+        let (_dir, path) = write(&format!(
+            "clients:\n{}    cert_sha256: {CERT_A}\n    cert_not_after: 2029-03-28\n{}",
+            entry("alpha", "read", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        let set = ClientSet::load(&path).unwrap();
+        let [alpha, beta] = set.clients() else {
+            panic!("two entries, got {}", set.clients().len());
+        };
+        assert!(alpha.cert.is_some());
+        assert_eq!(alpha.cert, CertFingerprint::parse(CERT_A));
+        assert_eq!(
+            alpha.cert_not_after,
+            chrono::NaiveDate::from_ymd_opt(2029, 3, 28)
+        );
+        assert_eq!((beta.cert, beta.cert_not_after), (None, None));
+    }
+
+    #[test]
+    fn a_fingerprint_in_the_wrong_form_names_its_client() {
+        let colons = vec!["AB"; 32].join(":");
+        assert_eq!(colons.len(), 95);
+        for bad in [
+            CERT_A.to_uppercase(),
+            colons,
+            CERT_A[..63].to_string(),
+            format!("{CERT_A}c"),
+            format!("{}g", &CERT_A[..63]),
+            String::new(),
+        ] {
+            let m = load_err(&format!(
+                "clients:\n{}    cert_sha256: \"{bad}\"\n",
+                entry("alpha", "read", ALPHA)
+            ));
+            for needle in ["'alpha'", "cert_sha256", "64 lowercase hex"] {
+                assert!(m.contains(needle), "{bad:?}: {needle}: {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_fingerprint_is_not_echoed() {
+        let bad = "Pasted-S3cret-Value!";
+        let m = load_err(&format!(
+            "clients:\n{}    cert_sha256: '{bad}'\n",
+            entry("alpha", "read", ALPHA)
+        ));
+        assert!(m.contains("'alpha'") && m.contains("cert_sha256"), "{m}");
+        assert!(!m.contains(bad), "{m}");
+    }
+
+    #[test]
+    fn two_entries_cannot_list_one_certificate() {
+        let m = load_err(&format!(
+            "clients:\n{}    cert_sha256: {CERT_A}\n{}    cert_sha256: {CERT_A}\n",
+            entry("alpha", "read", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        for needle in ["client 'alpha'", "MCP client 'beta' in", "cert_sha256"] {
+            assert!(m.contains(needle), "{needle}: {m}");
+        }
+    }
+
+    #[test]
+    fn an_end_date_needs_a_certificate_and_a_real_date() {
+        let alpha = entry("alpha", "read", ALPHA);
+        let m = load_err(&format!(
+            "clients:\n{alpha}    cert_not_after: 2029-03-28\n"
+        ));
+        for needle in ["'alpha'", "cert_not_after", "cert_sha256"] {
+            assert!(m.contains(needle), "{needle}: {m}");
+        }
+        for bad in ["2029-13-01", "28-03-2029", "soon", ""] {
+            let m = load_err(&format!(
+                "clients:\n{alpha}    cert_sha256: {CERT_B}\n    cert_not_after: \"{bad}\"\n"
+            ));
+            assert!(
+                m.contains("'alpha'") && m.contains("YYYY-MM-DD"),
+                "{bad:?}: {m}"
+            );
+            assert!(bad.is_empty() || !m.contains(bad), "{bad:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_token_hash_and_a_fingerprint_may_be_equal_across_entries() {
+        let (_dir, path) = write(&format!(
+            "clients:\n{}{}    cert_sha256: {CERT_A}\n",
+            entry("alpha", "read", CERT_A),
+            entry("beta", "read", BETA)
+        ));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[0].cert, None);
+        assert_eq!(set.clients()[1].cert, CertFingerprint::parse(CERT_A));
+    }
+
+    /// g9: read as "lists none", a blank key would leave the entry open to its
+    /// token alone while the operator believes it is pinned.
+    #[test]
+    fn a_certificate_key_with_no_value_is_refused() {
+        let alpha = entry("alpha", "read", ALPHA);
+        for blank in ["cert_sha256:", "cert_sha256: ~"] {
+            let m = load_err(&format!("clients:\n{alpha}    {blank}\n"));
+            for needle in ["'alpha'", "cert_sha256", "64 lowercase hex"] {
+                assert!(m.contains(needle), "{blank}: {needle}: {m}");
+            }
+        }
+        let m = load_err(&format!(
+            "clients:\n{alpha}    cert_sha256: {CERT_A}\n    cert_not_after:\n"
+        ));
+        assert!(m.contains("'alpha'") && m.contains("YYYY-MM-DD"), "{m}");
+    }
+
+    /// g9: serde's own type error prints a scalar it rejects.
+    #[test]
+    fn a_certificate_value_of_another_yaml_type_is_refused_and_not_echoed() {
+        let alpha = entry("alpha", "read", ALPHA);
+        for bad in ["8675309", "[8675309]", "{x: 8675309}"] {
+            let m = load_err(&format!("clients:\n{alpha}    cert_sha256: {bad}\n"));
+            assert!(
+                m.contains("'alpha'") && m.contains("64 lowercase hex"),
+                "{bad}: {m}"
+            );
+            assert!(!m.contains("8675309"), "{bad}: {m}");
+            let m = load_err(&format!(
+                "clients:\n{alpha}    cert_sha256: {CERT_A}\n    cert_not_after: {bad}\n"
+            ));
+            assert!(
+                m.contains("'alpha'") && m.contains("YYYY-MM-DD"),
+                "{bad}: {m}"
+            );
+            assert!(!m.contains("8675309"), "{bad}: {m}");
+        }
     }
 }

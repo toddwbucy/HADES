@@ -310,6 +310,23 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         opts.users_dir.as_deref(),
         opts.require_accounts,
     )?;
+    // g9: a stated end date never refuses a client, so startup goes on and the
+    // log is where the operator learns that a certificate is due for rotation.
+    let today = chrono::Utc::now().date_naive();
+    for warning in super::mcp_client_certs::lifetime_warnings(&clients, today) {
+        let message = if warning.days_left >= 0 {
+            "MCP client certificate nears its stated end date"
+        } else {
+            "MCP client certificate is past its stated end date and works until it is rotated"
+        };
+        tracing::warn!(
+            client = %warning.client,
+            fingerprint = %warning.fingerprint,
+            cert_not_after = %warning.not_after,
+            days_left = warning.days_left,
+            "{message}"
+        );
+    }
     let allowed_origins = resolve_allowed_origins(
         &opts.allowed_origins,
         std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
