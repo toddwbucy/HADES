@@ -370,6 +370,11 @@ class Fixture:
     def databases(self) -> dict:
         return json.loads((self.root / "databases.json").read_text())
 
+    def add_database(self, name: str, fixture: dict) -> None:
+        """A database made after the last run: the server lists it from now on."""
+        with self.lock:
+            self.write_state("databases.json", {**self.databases(), name: fixture})
+
     def plan(self, database: str, outcome: str) -> None:
         if outcome not in OUTCOMES:
             raise ValueError(f"no such outcome: {outcome}")
