@@ -11,4 +11,6 @@ mod store;
 
 pub use draft::*;
 pub use model::*;
-pub use store::{decide, ensure_collections, event_hash, read, write};
+pub use store::{
+    decide, ensure_collections, ensure_notes_graph, ensure_store, event_hash, read, write,
+};

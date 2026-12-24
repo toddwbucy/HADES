@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
-use crate::dispatch::HandlerError;
+use crate::dispatch::{HandlerError, db_graph_list, kg_create};
 use crate::reading::record_hash;
 
 /// The most one ArangoDB reply to a read may hold (g8).
@@ -272,13 +273,68 @@ pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
                 "collection '{name}' is not a document collection, and the workspace store writes only document collections"
             )));
         }
-        if made && [ENTRIES, EVENTS].contains(&name) {
-            index::ensure_lookup_index(pool, name, "workspace")
-                .await
-                .map_err(db_error)?;
+        let lookups: &[&str] = match name {
+            ENTRIES | EVENTS => &["workspace"],
+            PROPOSALS => &["workspace", "status"],
+            _ => &[],
+        };
+        if made {
+            for field in lookups {
+                index::ensure_lookup_index(pool, name, field)
+                    .await
+                    .map_err(db_error)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Make the default authored graph if it is missing. It asks first, so a login
+/// that may not create a collection can call it once the graph exists (s41).
+///
+/// A name that is taken is logged and passed over: a workspace is of use with
+/// no graph to commit into, and `kg_create` has changed nothing of what holds
+/// the name. The same answer comes when another call makes one of the
+/// collections or the graph at this moment. If that leaves no graph, the next
+/// call takes up the empty collections and makes it.
+pub async fn ensure_notes_graph(pool: &ArangoPool) -> Result<(), HandlerError> {
+    // Graph definitions are rows somebody else wrote, so their size is not ours
+    // to assume. The bound is on the clients, so it holds inside `kg_create` too.
+    let bounded = |client: &ArangoClient| {
+        client
+            .clone()
+            .with_response_limit(READ_REPLY_BYTES)
+            .map_err(db_error)
+    };
+    let pool = &ArangoPool::new(bounded(pool.reader())?, bounded(pool.writer())?);
+    let listed = db_graph_list(pool).await?;
+    if listed["graphs"]
+        .as_array()
+        .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == DEFAULT_GRAPH))
+    {
+        return Ok(());
+    }
+    match kg_create(pool, DEFAULT_GRAPH).await {
+        Ok(_) => Ok(()),
+        Err(HandlerError::Conflict(reason)) => {
+            tracing::warn!(
+                database = pool.database(),
+                graph = DEFAULT_GRAPH,
+                reason,
+                "the default authored graph was not made by this call"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Everything a workspace needs: `ensure_collections`, then
+/// `ensure_notes_graph`. The first `create` calls it, and s41's `hades user`
+/// calls it too.
+pub async fn ensure_store(pool: &ArangoPool) -> Result<(), HandlerError> {
+    ensure_collections(pool).await?;
+    ensure_notes_graph(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +353,7 @@ pub async fn write(pool: &ArangoPool, request: WriteRequest) -> Result<Value, Ha
         request.caller.as_ref(),
     )?;
     match &request.operation {
-        WriteOp::Create { .. } => ensure_collections(pool).await?,
+        WriteOp::Create { .. } => ensure_store(pool).await?,
         WriteOp::Add { entries, .. } => {
             // A repeat is answered before its pointers are looked at: a row can
             // have gone since the first call, and the first result still stands.
@@ -1825,5 +1881,112 @@ mod tests {
                 .await;
         }
         assert!(mock.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_create_makes_the_collections_and_then_asks_for_the_graph() {
+        let lookups = |name| match name {
+            ENTRIES | EVENTS => vec!["workspace"],
+            PROPOSALS => vec!["workspace", "status"],
+            _ => vec![],
+        };
+        let mut replies = Vec::new();
+        for name in COLLECTIONS {
+            replies.extend([
+                not_found(1203),
+                Reply::page(json!({})),
+                Reply::page(json!({"type": 2})),
+            ]);
+            replies.extend(lookups(name).iter().map(|_| Reply::page(json!({}))));
+        }
+        replies.push(not_found(1228));
+        let mut mock = Mock::new(replies).await;
+        let sent = request("r1", json!({"op": "create", "name": "n"}));
+        write(&mock.pool, sent).await.unwrap_err();
+        for name in COLLECTIONS {
+            let properties = format!("GET collection/{name}/properties");
+            mock.event(&properties).await;
+            assert_eq!(mock.event("POST collection").await["name"], name);
+            mock.event(&properties).await;
+            for field in lookups(name) {
+                let index = mock.event(&format!("POST index?collection={name}")).await;
+                assert_eq!(index["fields"], json!([field]));
+            }
+        }
+        mock.event("GET gharial").await;
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    fn no_graphs() -> Reply {
+        Reply::page(json!({"graphs": []}))
+    }
+
+    #[tokio::test]
+    async fn an_existing_notes_graph_is_asked_for_and_not_made() {
+        let listed = json!({"graphs": [{"_key": DEFAULT_GRAPH, "edgeDefinitions": []}]});
+        let mut mock = Mock::new(vec![Reply::page(listed)]).await;
+        ensure_notes_graph(&mock.pool).await.unwrap();
+        mock.event("GET gharial").await;
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    /// The name is taken, or another call makes the graph at this moment.
+    #[tokio::test]
+    async fn a_conflict_over_the_notes_graph_is_passed_over() {
+        let held = json!({"result": [{"name": "notes_nodes", "type": 2}]});
+        let raced = Reply {
+            status: 409,
+            body: json!({"error": true, "code": 409, "errorNum": 1207, "errorMessage": "x"}),
+            gate: None,
+        };
+        for (collections, last, request) in [
+            (
+                held,
+                Reply::page(json!({"count": 1})),
+                "GET collection/notes_nodes/count",
+            ),
+            (json!({"result": []}), raced, "POST collection"),
+        ] {
+            let replies = vec![no_graphs(), no_graphs(), Reply::page(collections), last];
+            let mut mock = Mock::new(replies).await;
+            ensure_notes_graph(&mock.pool).await.unwrap();
+            for expected in ["GET gharial", "GET gharial", "GET collection", request] {
+                mock.event(expected).await;
+            }
+            assert!(mock.events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_of_the_notes_graph_is_returned() {
+        let denied = || Reply {
+            status: 403,
+            body: json!({"error": true, "code": 403, "errorNum": 11, "errorMessage": "forbidden"}),
+            gate: None,
+        };
+        let wide = json!({"graphs": [], "x": "x".repeat(READ_REPLY_BYTES)});
+        for (replies, expected) in [
+            // The question itself.
+            (vec![denied()], "forbidden"),
+            (vec![Reply::page(wide)], "response body rejected"),
+            // The first collection `kg_create` makes.
+            (
+                vec![
+                    no_graphs(),
+                    no_graphs(),
+                    Reply::page(json!({"result": []})),
+                    denied(),
+                ],
+                "forbidden",
+            ),
+        ] {
+            let mock = Mock::new(replies).await;
+            match ensure_notes_graph(&mock.pool).await {
+                Err(HandlerError::Query { source, .. }) => {
+                    assert!(source.to_string().contains(expected), "{source}");
+                }
+                other => panic!("expected the database's error, got {other:?}"),
+            }
+        }
     }
 }

@@ -16,6 +16,10 @@ use crate::config::HadesConfig;
 use crate::cursor_mock;
 use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_endpoint, kg_layout, kg_names};
+// The workspace commit is the first user outside this module (g8 step 2). This
+// line joins the one above when it lands.
+#[allow(unused_imports)]
+pub(crate) use handlers::{kg_edge_row, kg_node_row};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
 const MAX_LIMIT: u32 = 1000;
@@ -3838,6 +3842,36 @@ mod handlers {
         Ok(obj.clone())
     }
 
+    /// One row of an authored graph's node collection. `data` may hold no
+    /// reserved field. `kg_add_node` and a workspace commit share it, so the two
+    /// cannot come to write different rows (g8). `stamp` says which wrote it.
+    pub(crate) fn kg_node_row(
+        key: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        kg_key(key)?;
+        let mut row = kg_data(data)?;
+        row.insert("_key".into(), json!(key));
+        row.insert("_hades".into(), stamp);
+        Ok(Value::Object(row))
+    }
+
+    /// One row of its edge collection. The caller has checked that both ends
+    /// exist.
+    pub(crate) fn kg_edge_row(
+        key: &str,
+        from: &str,
+        to: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        let mut row = kg_node_row(key, data, stamp)?;
+        row["_from"] = json!(from);
+        row["_to"] = json!(to);
+        Ok(row)
+    }
+
     /// Require the named graph to have the exact authored edge definition.
     /// This prevents writes into a similarly named collection from silently
     /// missing graph traversal or crossing a different ontology.
@@ -3973,12 +4007,12 @@ mod handlers {
         pool: &ArangoPool,
         params: &KgAddNodeParams,
     ) -> Result<Value, HandlerError> {
+        // The row checks the key too. Asked here first, a bad key is refused
+        // before the graph is looked for, as it always was.
         kg_key(&params.key)?;
         let (nodes, _) = kg_layout(pool, &params.graph).await?;
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &nodes, &Value::Object(data)).await
+        let row = kg_node_row(&params.key, &params.data, json!({"basis": "authored"}))?;
+        db_insert(pool, &nodes, &row).await
     }
 
     /// Insert a keyed edge after confirming both graph endpoints exist.
@@ -4005,12 +4039,14 @@ mod handlers {
                 return Err(HandlerError::NodeNotFound(id.clone()));
             }
         }
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_from".into(), json!(params.from));
-        data.insert("_to".into(), json!(params.to));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &edges, &Value::Object(data)).await
+        let row = kg_edge_row(
+            &params.key,
+            &params.from,
+            &params.to,
+            &params.data,
+            json!({"basis": "authored"}),
+        )?;
+        db_insert(pool, &edges, &row).await
     }
 
     /// Drop a named graph via the Gharial API.
@@ -8246,6 +8282,79 @@ mod handlers {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The rows `kg_add_node`, `kg_add_edge` and a workspace commit write (g8).
+#[cfg(test)]
+mod kg_row_tests {
+    use super::{HandlerError, kg_edge_row, kg_node_row};
+    use serde_json::{Value, json};
+
+    fn stamp() -> Value {
+        json!({"basis": "authored", "source": "workspace"})
+    }
+
+    /// The row of each builder for one key and one `data`.
+    fn both(key: &str, data: &Value) -> [Result<Value, HandlerError>; 2] {
+        [
+            kg_node_row(key, data, stamp()),
+            kg_edge_row(key, "notes_nodes/a", "documents/b", data, stamp()),
+        ]
+    }
+
+    #[track_caller]
+    fn refused(row: Result<Value, HandlerError>, parameter: &str) {
+        match row {
+            Err(HandlerError::InvalidParameter { name, .. }) => assert_eq!(name, parameter),
+            other => panic!("expected a refusal of {parameter}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_node_row_carries_its_stamp() {
+        assert_eq!(
+            kg_node_row("k", &json!({"label": "n"}), stamp()).unwrap(),
+            json!({
+                "_key": "k", "label": "n",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn an_edge_row_carries_its_ends_and_its_stamp() {
+        let data = json!({"relation": "supports"});
+        assert_eq!(
+            kg_edge_row("k", "notes_nodes/a", "documents/b", &data, stamp()).unwrap(),
+            json!({
+                "_key": "k", "_from": "notes_nodes/a", "_to": "documents/b",
+                "relation": "supports",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_takes_no_reserved_field() {
+        for field in ["_key", "_id", "_rev", "_from", "_to", "_hades"] {
+            for row in both("k", &json!({"label": "n", field: "x"})) {
+                refused(row, "data");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_key_makes_no_row() {
+        let data = json!({"label": "n"});
+        for row in both(&"k".repeat(128), &data) {
+            row.unwrap();
+        }
+        for bad in ["a/b", "", &"k".repeat(129)] {
+            for row in both(bad, &data) {
+                refused(row, "key");
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

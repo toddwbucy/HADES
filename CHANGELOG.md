@@ -19,6 +19,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The first workspace of a database also makes an authored graph named `notes`
+  (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
+  `documents` and `codebase_files` where they are missing. A database where that
+  name is taken keeps what it holds and gets no graph. Workspace setup accepts
+  the new collections in a managed database.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
