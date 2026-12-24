@@ -113,7 +113,7 @@ The rule, given the row count now and the count at the last build:
 | Rows have halved and are under the bar | Drop. |
 | Anything else | Keep. |
 
-A rebuild makes the new index first and drops the old one after. Between those two calls a collection has two indexes, and search scans (5.4). Above 100,000 vectors a search in that moment is refused, as every search there is today.
+A rebuild makes the new index first and drops the old one after. Between those two calls a collection has two indexes, and search scans (5.4). Above 100,000 vectors a search in that moment is refused, as every search there is today. This was built differently: see 11.1.
 
 The build call waits 110 seconds. The proxy cuts a request at 120. If the call times out, ArangoDB keeps building, and the result is reported as `pending`. The next ingest or the next run of the command finds the finished index.
 
@@ -133,6 +133,8 @@ Each search reads the collection's index list once. It is one small GET.
 | The server refuses or fails the index query | scan | `index_failed` |
 | The index returns fewer rows than asked | scan | `index_short` |
 | Otherwise | index | `index_ready` |
+
+The first case of the fourth row, "more than one", was built differently: see 11.1.
 
 The index query asks for `limit + 16` rows. It probes 25 percent of the lists (`vector_index.probe_percent`). A large `limit` on a small collection raises that share, up to every list, so the probed lists can hold what was asked for.
 
@@ -177,7 +179,7 @@ For real query texts, `hades db query` is run twice, once with `--exact`. That i
 ### 5.9 What changes in the stated guarantees
 
 - `docs/bounded-retrieval.md:5-7` says the handler never switches to an index by itself. That rule is reversed, and the document is rewritten to say so.
-- **Row checks.** With the scan, every row is checked on every search. With the index, the rows the index returns are checked on every search, and the whole collection is checked once at each build. A bad row that is never a candidate no longer fails every search.
+- **Row checks.** With the scan, every row is checked on every search. With the index, the rows the index returns are checked on every search, and the whole collection is checked once at each build. A bad row that is never a candidate no longer fails every search. What a build checks is narrower than this reads: see 11.2.
 - **Completeness.** The index path can miss a true top row. `ranking` tells the caller which path ran, and `ranking: "exact"` gets the old promise back under the cap.
 
 ## 6. Decisions for Todd
@@ -218,7 +220,7 @@ With `drop-the-index`, section 5.8 and plan Task 5 change: the check drops the i
 - HADES scores the candidates again with `TopK`. Reason: one scoring path.
 - Rebuild at double or at half. Reason: the total rebuild work stays under twice the last build.
 - The index name carries the trained row count. Reason: no state document to keep in step.
-- With more than one vector index on the field, search scans. Reason: ArangoDB says the choice between two is undefined.
+- With more than one vector index on the field, search scans. Reason: ArangoDB says the choice between two is undefined. This was built differently: see 11.1.
 - An agent may send `ranking: "exact"`. Reason: it is today's behaviour, with today's cap.
 - The index list is read on every search and not cached. Reason: a cache would have to hear about every rebuild.
 - The build call waits 110 seconds and then reports `pending`. Reason: the proxy's limit is 120 seconds and the server keeps building.
@@ -261,3 +263,23 @@ s32 can stay one step with one plan. If it is split on the hub, these are the cu
 - That the tree used for the backend check yields 2,000 code vectors. The count is my estimate from the repository's size.
 - That the MCP endpoint on the backend host serves a database named with the `mcp_` prefix. The name follows the s28 plan.
 - The FAISS figure of 39 rows per list is from its wiki FAQ. I did not read the FAISS source.
+
+## 11. Changed in the build
+
+Added on 2026-12-24, after the final review of the build (pull request 296). The text above is as the owner approved it. Two things were built differently, and each place above points here.
+
+### 11.1 Two indexes on one field
+
+Sections 5.3 and 5.4 and one call in section 7 say that a search scans while a collection has more than one vector index.
+
+What is built: a search uses the index when every vector index on the field was named by HADES, is cosine, has the query's dimension and reports ready. While one of them is still training, the search scans with `index_not_ready`. One that fails the other checks gives `index_mismatch`, as before.
+
+Why: the final review found that a rebuild on a large collection switched search off. Above 100,000 vectors a scan is refused. So every search was refused from the start of a rebuild until the old index was dropped, and a build that stopped in between left it so until someone ran a command.
+
+What it costs: ArangoDB does not say which of two indexes answers. The search sends a probe count that is enough for either one. It is worked out from the larger list count and the smaller trained row count. What the server does when that count is larger than the list count of the index it picks is not proven. If the server refuses, the search scans with `index_failed`. HADES scores every candidate itself, so either index gives a correct order of the rows it returns.
+
+This is a ruling of the build's controller, not of the owner. It is listed for the owner in pull request 296.
+
+### 11.2 What a build checks
+
+Section 5.9 says that the whole collection is checked once at each build. A build reads the model and the dimension of every row, and goes on only when all rows name one model and one usable dimension. It does not read a row's keys or its vector. So on the index path a row with a bad key or a bad vector is found only when the index returns it as a candidate.
