@@ -3,6 +3,7 @@
 //! separate ArangoDB server; ARANGO_TESTS=1 makes prerequisites strict.
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::time::Instant;
 
 use hades_core::chunking::{ChunkingStrategy, TextChunk, TokenChunking};
 use hades_core::config::HadesConfig;
@@ -11,7 +12,7 @@ use hades_core::db::{ArangoPool, crud, keys};
 use hades_core::dispatch::{
     DaemonCommand, DbTextParams, DispatchError, HandlerError, MAX_TEXT_PART, dispatch,
 };
-use hades_core::service::handler_error_code;
+use hades_core::service::{error_chain, handler_error_code};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 
@@ -183,6 +184,105 @@ async fn a_text_over_the_reply_limit_is_read_whole() {
         let whole = read_whole(&pool, "documents/long", MAX_TEXT_PART, text.len()).await;
         assert!(whole == text, "the parts are not the stored text");
     })
+    .await;
+}
+
+/// A measurement: which answer the server gives for a text of this size is not
+/// known from its documentation, so both the cut and the named refusal pass.
+/// The isolated runner keeps the printed lines in the log of its CI artifact.
+#[tokio::test]
+async fn a_text_of_16_mib_is_cut_or_refused_by_name() {
+    let text = mixed_text(16 * 1024 * 1024);
+    let row = json!({"_key": "large", "full_text": text});
+    with_documents("text_16_mib", vec![row], |pool| async move {
+        let size = MAX_TEXT_PART as usize;
+        let middle = (0..4)
+            .map(|back| text.len() / 2 - back)
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap();
+        let last = (0..4)
+            .map(|on| text.len() - size + on)
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap();
+        // libtest leaves its own line open under `--nocapture`.
+        println!();
+        for (name, offset) in [("first", 0), ("middle", middle), ("last", last)] {
+            let started = Instant::now();
+            let answer = ask(&pool, "documents/large", offset as u64, Some(MAX_TEXT_PART)).await;
+            let ms = started.elapsed().as_millis();
+            match answer {
+                Ok(reply) => {
+                    let end = (0..4)
+                        .map(|back| (offset + size).min(text.len()) - back)
+                        .find(|at| text.is_char_boundary(*at))
+                        .unwrap();
+                    let part = reply["text"].as_str().unwrap();
+                    assert_eq!(part.len(), end - offset, "{name} part");
+                    // Not `assert_eq!`: a failure would print both texts.
+                    assert!(
+                        part == &text[offset..end],
+                        "the {name} part is not the text"
+                    );
+                    assert_eq!(reply["total_bytes"], text.len(), "{name} part");
+                    let next = (name != "last").then_some(end);
+                    assert_eq!(reply["next"], json!(next), "{name} part");
+                    println!("16 MiB text, {name} part: cut in {ms} ms");
+                }
+                Err(error) => {
+                    let code = handler_error_code(&error);
+                    assert_eq!(
+                        code,
+                        "TEXT_TOO_LARGE",
+                        "{name} part: {}",
+                        error_chain(&error)
+                    );
+                    println!("16 MiB text, {name} part: refused with {code} in {ms} ms");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// The hash `db.text` gives for a document that holds `fields`.
+async fn hash_of(tag: &str, mut fields: Value, expected: Value) {
+    fields["_key"] = json!("paper");
+    fields["full_text"] = json!("a€b");
+    with_documents(tag, vec![fields], |pool| async move {
+        let reply = ask(&pool, "documents/paper", 0, None).await.unwrap();
+        assert_eq!(reply["content_hash"], expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_content_hash_wins() {
+    let fields = json!({
+        "content_hash": "file", "file_ingestion": {"content_sha256": "other"}
+    });
+    hash_of("text_hash_own", fields, json!("file")).await;
+}
+
+#[tokio::test]
+async fn a_profiled_document_gives_the_hash_of_its_file() {
+    let fields = json!({
+        "file_ingestion": {"content_sha256": "file"}, "source_sha256": "text"
+    });
+    hash_of("text_hash_profiled", fields, json!("file")).await;
+    // Over 128 characters, so it counts as absent.
+    let fields = json!({
+        "content_hash": "h".repeat(129), "file_ingestion": {"content_sha256": "file"}
+    });
+    hash_of("text_hash_long", fields, json!("file")).await;
+}
+
+#[tokio::test]
+async fn a_document_not_read_from_a_file_has_no_hash() {
+    hash_of(
+        "text_hash_none",
+        json!({"source_sha256": "text"}),
+        Value::Null,
+    )
     .await;
 }
 

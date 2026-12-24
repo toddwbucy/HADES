@@ -23,8 +23,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
   server cuts the part, so a document of any length costs the daemon one
   bounded reply. Positions count bytes, as a chunk's `start_char` and
-  `end_char` do, and a part never ends inside a character. See
-  `docs/daemon-protocol.md`.
+  `end_char` do, and a part never ends inside a character. A text that the
+  server cannot cut within its memory limit is refused with the new code
+  `TEXT_TOO_LARGE`. `content_hash` is the hash of the file the document was
+  read from, for the documents of both pipelines. See `docs/daemon-protocol.md`.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password

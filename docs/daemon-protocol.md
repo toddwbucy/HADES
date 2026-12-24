@@ -222,6 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
+| `TEXT_TOO_LARGE`       | `db.text` cannot cut this document's text within the memory limit of its query.                                        |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -438,7 +439,7 @@ The response has exactly these fields:
 | Field          | Meaning |
 |----------------|---------|
 | `document_id`  | The id of the request |
-| `content_hash` | The hash stored at ingest, or null when the row holds none. A hash that differs between two parts means that the document was ingested again between them. With a null hash, two readings can be told apart only when `total_bytes` differs |
+| `content_hash` | The hash of the file the document was read from, as stored when it was read. Null for a document that was not read from a file, and for one whose file changed while it was read. A new extraction of an unchanged file changes the text and not this hash |
 | `total_bytes`  | Length of the whole stored text |
 | `offset`       | Where this part starts |
 | `next`         | Where the next part starts, or null when this part reaches the end |
@@ -451,8 +452,10 @@ The parts from 0, joined, are the stored text byte for byte. An `offset` equal
 to `total_bytes` gives an empty `text` and a null `next`.
 
 The database server cuts the part. The daemon reads at most 2 MiB of its reply,
-and the query may use 256 MiB on the server. A longer text is not refused: its
-first part comes back with the total and `next`.
+and the query may use 256 MiB on the server. A text longer than one part is not
+refused: its first part comes back with the total and `next`. A text that the
+server cannot cut within its memory limit is refused with `TEXT_TOO_LARGE`. The
+server reads the whole text for each part, whatever the `size`.
 
 | Refused | Code |
 |---------|------|
@@ -460,6 +463,7 @@ first part comes back with the total and `next`.
 | A `codebase_files` row. Only rows of `documents` are read here. The text of a code file is in `codebase_chunks`, one row for each chunk, found by `file_key` | `INVALID_PARAMS` |
 | An `offset` past the end or inside a character | `INVALID_PARAMS` |
 | A row that holds no text. An empty text is not refused | `INVALID_PARAMS` |
+| A text that one call cannot cut within the database server's memory limit | `TEXT_TOO_LARGE` |
 | No such row, or a database without a `documents` collection | `NOT_FOUND` |
 
 ### `db.lookup` (Agent)

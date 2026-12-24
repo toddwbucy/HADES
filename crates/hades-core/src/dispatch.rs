@@ -181,6 +181,16 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// `db.text` reached the memory limit of its own query (g10 step 1, s51).
+    ///
+    /// Its own code, because `QUERY_FAILED` invites a retry and this text is
+    /// refused each time. No `#[source]`: the caller gets this sentence alone,
+    /// and the database's words go to the log.
+    #[error(
+        "{collection}/{key} holds more text than one call can cut within the database server's memory limit"
+    )]
+    TextTooLarge { collection: String, key: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,6 +1907,11 @@ mod handlers {
     /// the hex form. `SUBSTRING_BYTES` gives null when a cut falls inside a
     /// character. A character is at most 4 bytes, so one of four end positions
     /// fits, and when none does it is the start that is inside a character.
+    ///
+    /// The hash is the one of the file the document was read from. The profiled
+    /// pipeline keeps it inside `file_ingestion`. That object also holds paths,
+    /// so the choice is made here and nothing else of it leaves the server.
+    /// `source_sha256` is not a fallback: it is a hash of the text.
     const TEXT_PART_AQL: &str = "\
         LET row = DOCUMENT(@id) \
         LET held = IS_STRING(row.full_text) \
@@ -1910,8 +1925,11 @@ mod handlers {
             LIMIT 1 \
             RETURN cut) \
         RETURN { found: row != null, held, total, part, \
-          hash: IS_STRING(row.content_hash) AND LENGTH(row.content_hash) <= 128 \
-            ? row.content_hash : null }";
+          hash: FIRST( \
+            FOR hash IN [row.content_hash, row.file_ingestion.content_sha256] \
+              FILTER IS_STRING(hash) AND LENGTH(hash) <= 128 \
+              LIMIT 1 \
+              RETURN hash) }";
 
     /// One part of a stored document's text (g10 step 1, s51).
     ///
@@ -1994,6 +2012,12 @@ mod handlers {
             // A database without a `documents` collection, as in `db_get`.
             if source.is_not_found() {
                 not_found()
+            } else if source.is_query_memory_limit() {
+                tracing::warn!(%document_id, error = %source, "db.text reached its memory limit");
+                HandlerError::TextTooLarge {
+                    collection: documents.into(),
+                    key: key.into(),
+                }
             } else {
                 HandlerError::Query {
                     context: format!("failed to read the text of {document_id}"),
@@ -2032,8 +2056,6 @@ mod handlers {
         let end = offset + text.len() as u64;
         Ok(json!({
             "document_id": document_id,
-            // Null for a profiled document, which stores only `source_sha256`.
-            // That is a hash of the text and would read here as a file hash.
             "content_hash": row.hash,
             "total_bytes": total,
             "offset": offset,
@@ -10579,7 +10601,7 @@ mod tests {
 #[cfg(test)]
 mod db_text_tests {
     use super::*;
-    use crate::service::handler_error_code;
+    use crate::service::{error_chain, handler_error_code};
     use cursor_mock::{Mock, Reply};
     use serde_json::json;
 
@@ -10798,5 +10820,77 @@ mod db_text_tests {
             assert_eq!(error.to_string(), text);
             assert_eq!(handler_error_code(&error), code, "{text}");
         }
+    }
+
+    /// An HTTP 500 as ArangoDB answers a query that failed while it ran.
+    fn failed_query(error_num: u32, message: &str) -> Reply {
+        Reply {
+            status: 500,
+            body: json!({
+                "error": true, "code": 500, "errorNum": error_num, "errorMessage": message
+            }),
+            gate: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_the_server_cannot_cut_is_refused_by_name() {
+        let mock = Mock::new(vec![failed_query(
+            32,
+            "AQL: query would use more memory than allowed (while executing)",
+        )])
+        .await;
+        let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "TEXT_TOO_LARGE");
+        // The whole chain, because that is what a caller gets: the database's
+        // own words must not follow the refusal.
+        assert_eq!(
+            error_chain(&error),
+            "documents/a holds more text than one call can cut within the database server's \
+             memory limit"
+        );
+    }
+
+    /// The global limit has the number and the status of the query's own
+    /// limit, but there the text is not the cause.
+    #[tokio::test]
+    async fn another_database_failure_keeps_its_code() {
+        for (error_num, message) in [
+            (3, "out of memory (while executing)"),
+            (32, "AQL: global memory limit exceeded (while executing)"),
+        ] {
+            let mock = Mock::new(vec![failed_query(error_num, message)]).await;
+            let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+            assert_eq!(handler_error_code(&error), "QUERY_FAILED", "{message}");
+            assert_eq!(
+                error_chain(&error),
+                format!(
+                    "failed to read the text of documents/a: ArangoDB 500: {message} \
+                     (error {error_num})"
+                )
+            );
+        }
+    }
+
+    /// `source_sha256` is a hash of the text and would read as a file's hash.
+    /// The choice is made in the query, because `file_ingestion` holds paths.
+    #[tokio::test]
+    async fn the_query_picks_the_hash_of_the_file() {
+        let mut mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "total": 5, "part": "hello", "hash": "h"
+        }))])
+        .await;
+        ask(&mock, "documents/a", None, None).await.unwrap();
+
+        let body = mock.event("POST cursor").await;
+        let aql = body["query"].as_str().unwrap();
+        assert!(aql.contains("row.content_hash"), "{aql}");
+        assert!(!aql.contains("source_sha256"), "{aql}");
+        let ingestion: Vec<_> = aql.match_indices("file_ingestion").collect();
+        assert_eq!(ingestion.len(), 1, "{aql}");
+        assert!(
+            aql[ingestion[0].0..].starts_with("file_ingestion.content_sha256"),
+            "{aql}"
+        );
     }
 }
