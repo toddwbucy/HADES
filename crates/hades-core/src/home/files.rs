@@ -55,6 +55,11 @@ pub const LARGEST_MAX_FILE_MIB: u64 = 512;
 pub const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The most that one user's copies hold, when the operator names no other.
 pub const DEFAULT_MAX_USER_MIB: u64 = 20 * 1024;
+/// The most files held for one user. A full home map has about 42,000.
+///
+/// This bounds what [`OpenHome::keys`] gives back: the quota in bytes alone would
+/// let millions of tiny files through.
+pub const MAX_COPIES: usize = 250_000;
 /// What is kept free on the disk, when the operator names no other.
 pub const DEFAULT_RESERVE_MIB: u64 = 10 * 1024;
 
@@ -68,7 +73,7 @@ const LEAST_COUNTED: u64 = 4 * 1024;
 const UNFINISHED: &str = ".part";
 const OWNER_ONLY: Mode = Mode::RUSR.union(Mode::WUSR);
 
-/// The bytes that each folder holds, so that a part does not list the folder.
+/// What each folder holds, so that a part does not list the folder.
 ///
 /// An entry is right only for the holder of that folder's lock. An operation
 /// takes the entry out ([`OpenHome::held`]) and puts it back when it knows the
@@ -80,7 +85,30 @@ static HELD: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
 
 struct Held {
     mark: Mark,
+    sum: Sum,
+}
+
+/// Files, and the bytes they count toward the quota. It never wraps around.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sum {
     bytes: u64,
+    files: u64,
+}
+
+impl Sum {
+    fn with(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            files: self.files.saturating_add(other.files),
+        }
+    }
+
+    fn without(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(other.bytes),
+            files: self.files.saturating_sub(other.files),
+        }
+    }
 }
 
 /// Which folder was counted, and when a name in it last changed. A copy that the
@@ -137,6 +165,8 @@ pub struct UserFiles {
     files_dir: PathBuf,
     database: String,
     limits: FileLimits,
+    /// [`MAX_COPIES`], except in a test that must reach it with few files.
+    max_copies: usize,
 }
 
 /// Without the path: what holds this is printed with the parameters of a call.
@@ -188,6 +218,7 @@ impl UserFiles {
             files_dir: files_dir.to_owned(),
             database: database.to_owned(),
             limits,
+            max_copies: MAX_COPIES,
         })
     }
 
@@ -253,6 +284,7 @@ impl UserFiles {
             _lock: lock,
             folder,
             limits: self.limits,
+            max_copies: self.max_copies,
         }))
     }
 
@@ -335,6 +367,7 @@ pub(crate) struct OpenHome {
     /// For the log and as the name in [`HELD`]. Nothing is opened by it.
     folder: PathBuf,
     limits: FileLimits,
+    max_copies: usize,
 }
 
 /// How far an upload has come.
@@ -348,14 +381,14 @@ pub(crate) enum Progress {
 
 /// What a new file takes and gives back, for [`OpenHome::room`].
 struct Room {
-    /// The bytes held without the unfinished file.
-    others: u64,
+    /// What is held without the unfinished file.
+    others: Sum,
     /// What the unfinished file counts at present.
-    unfinished: u64,
+    unfinished: Sum,
     /// What the copy that is replaced counts.
-    old: u64,
+    old: Sum,
     /// What the new file is counted as.
-    new: u64,
+    new: Sum,
     /// The bytes that are written now.
     written: u64,
 }
@@ -388,11 +421,11 @@ impl OpenHome {
         let unfinished = key.unfinished();
         let (file, others, lies) = if offset == 0 {
             let (file, others) = self.start(&unfinished)?;
-            (file, others, 0)
+            (file, others, Sum::default())
         } else {
             let file = self.go_on(key, offset)?;
             // The sum counts the unfinished file as well.
-            let others = self.held()?.saturating_sub(counted(offset));
+            let others = self.held()?.without(counted(offset));
             (file, others, counted(offset))
         };
 
@@ -412,7 +445,7 @@ impl OpenHome {
             if offset == 0 {
                 self.discard(&unfinished, others);
             } else {
-                self.remember(others.saturating_add(lies));
+                self.remember(others.with(lies));
             }
             return Err(refusal);
         }
@@ -432,7 +465,7 @@ impl OpenHome {
             return Err(self.failed("flushing a part", error));
         }
         if end < size {
-            self.remember(others.saturating_add(counted(end)));
+            self.remember(others.with(counted(end)));
             return Ok(Progress::Received(end));
         }
 
@@ -456,7 +489,7 @@ impl OpenHome {
             });
         }
         self.land(&file, key, others)?;
-        self.remember(others.saturating_sub(old).saturating_add(counted(end)));
+        self.remember(others.without(old).with(counted(end)));
         Ok(Progress::Kept)
     }
 
@@ -491,7 +524,7 @@ impl OpenHome {
         let old = self.counted_at(key.as_str())?;
         let room = self.room(Room {
             others,
-            unfinished: 0,
+            unfinished: Sum::default(),
             old,
             new: counted(size),
             written: size,
@@ -515,7 +548,7 @@ impl OpenHome {
             return Ok(false);
         }
         self.land(&file, key, others)?;
-        self.remember(others.saturating_sub(old).saturating_add(counted(length)));
+        self.remember(others.without(old).with(counted(length)));
         Ok(true)
     }
 
@@ -530,26 +563,34 @@ impl OpenHome {
         let removed = self
             .unlink(key.as_str())
             .map_err(|error| self.failed("removing a copy", error))?;
-        self.remember(held.saturating_sub(old));
+        self.remember(held.without(old));
         Ok(removed)
     }
 
-    /// The keys of all copies, sorted. This also counts the folder again.
+    /// The keys of the copies, sorted, and at most [`MAX_COPIES`] of them. This
+    /// also counts the folder again.
     ///
     /// A link under a key is listed, because [`remove`](Self::remove) can take
     /// it away. A folder there is not, because it cannot.
     ///
-    /// The list holds about 75 bytes for each copy. Each copy counts at least
-    /// 4 KiB toward the quota, so a user at the default quota of 20 GiB with
-    /// nothing but tiny files has 5.2 million copies, and a list of 400 MB. A
-    /// map of ten thousand files gives less than 1 MB.
+    /// More copies than that are there only when somebody put them there by hand.
+    /// The reading stops at the limit then, and a later sweep finds the rest when
+    /// this one has removed some.
+    ///
+    /// The largest list: 250,000 keys with 24 bytes in the list and 48 on the
+    /// heap for each are 18 MB, and 3 MB more while the list last grows.
     pub fn keys(&self) -> Result<Vec<MapKey>, Refusal> {
         let mut keys = Vec::new();
         self.walk(|name, stat| {
-            if !kind(stat).is_dir() {
-                keys.extend(MapKey::parse(name));
+            if !kind(stat).is_dir()
+                && let Some(key) = MapKey::parse(name)
+            {
+                if keys.len() >= self.max_copies {
+                    return Ok(Next::Stop);
+                }
+                keys.push(key);
             }
-            Ok(false)
+            Ok(Next::Stays)
         })?;
         keys.sort_unstable();
         Ok(keys)
@@ -567,17 +608,17 @@ impl OpenHome {
             // A time that lies ahead, after the clock was set back, is no age.
             let age = u64::try_from(now.saturating_sub(stat.st_mtime)).unwrap_or(0);
             if !unfinished || kind(stat).is_dir() || Duration::from_secs(age) < older_than {
-                return Ok(false);
+                return Ok(Next::Stays);
             }
             removed += u64::from(self.unlink(name)?);
-            Ok(true)
+            Ok(Next::Gone)
         })?;
         Ok(removed)
     }
 
     /// Take away what lies at the unfinished name and make an empty file there.
-    /// Gives the file, and the bytes held without it.
-    fn start(&self, unfinished: &str) -> Result<(File, u64), Refusal> {
+    /// Gives the file, and what is held without it.
+    fn start(&self, unfinished: &str) -> Result<(File, Sum), Refusal> {
         let held = self.held()?;
         let left = self.counted_at(unfinished)?;
         let made = || -> io::Result<File> {
@@ -592,7 +633,7 @@ impl OpenHome {
             Ok(File::from(file))
         };
         let file = made().map_err(|error| self.failed("starting an upload", error))?;
-        Ok((file, held.saturating_sub(left)))
+        Ok((file, held.without(left)))
     }
 
     /// Open the unfinished file of `key` for the part at `offset`.
@@ -633,17 +674,27 @@ impl OpenHome {
 
     /// Whether the quota and the disk have room for a file.
     fn room(&self, room: Room) -> Result<(), Refusal> {
+        let now = room.others.with(room.unfinished);
+        // Only a new key can add a file, so a replacement is never held to the
+        // number. Every unfinished file is in the sum, so an upload that is never
+        // ended takes a place as well.
+        let most = self.max_copies as u64;
+        if room.old.files == 0 && room.others.with(room.new).files > most {
+            return Err(Refusal {
+                reason: "quota",
+                detail: format!(
+                    "this user's copies are {} files, and the most held for one user is {most}",
+                    now.files
+                ),
+            });
+        }
         let max = self.limits.max_user;
-        let after = room
-            .others
-            .saturating_sub(room.old)
-            .saturating_add(room.new);
-        if after > max {
+        if room.others.without(room.old).with(room.new).bytes > max {
             return Err(Refusal {
                 reason: "quota",
                 detail: format!(
                     "this user's copies hold {} bytes, and the most held for one user is {max}",
-                    room.others.saturating_add(room.unfinished)
+                    now.bytes
                 ),
             });
         }
@@ -658,7 +709,7 @@ impl OpenHome {
     }
 
     /// Put the finished file in place of the copy under `key`, in one step.
-    fn land(&self, file: &File, key: &MapKey, others: u64) -> Result<(), Refusal> {
+    fn land(&self, file: &File, key: &MapKey, others: Sum) -> Result<(), Refusal> {
         let unfinished = key.unfinished();
         let placed = file.sync_all().and_then(|()| {
             rustix::fs::renameat(&self.home, &unfinished, &self.home, key.as_str())
@@ -710,7 +761,7 @@ impl OpenHome {
     /// Remove an unfinished file that is given up, after which the folder holds
     /// `others`. When it cannot be removed the folder is counted again, and a
     /// later sweep or the next upload of the same file takes it away.
-    fn discard(&self, unfinished: &str, others: u64) {
+    fn discard(&self, unfinished: &str, others: Sum) {
         match self.unlink(unfinished) {
             Ok(_) => self.remember(others),
             Err(error) => {
@@ -719,20 +770,20 @@ impl OpenHome {
         }
     }
 
-    /// The bytes this folder holds, taken out of the table. The caller gives the
-    /// new sum to [`remember`](Self::remember).
-    fn held(&self) -> Result<u64, Refusal> {
+    /// What this folder holds, taken out of the table. The caller gives the new
+    /// sum to [`remember`](Self::remember).
+    fn held(&self) -> Result<Sum, Refusal> {
         let known = held_table().remove(&self.folder);
         match known {
-            Some(held) if self.mark().is_ok_and(|mark| mark == held.mark) => Ok(held.bytes),
-            _ => self.walk(|_, _| Ok(false)),
+            Some(held) if self.mark().is_ok_and(|mark| mark == held.mark) => Ok(held.sum),
+            _ => self.walk(|_, _| Ok(Next::Stays)),
         }
     }
 
     /// Put the sum of the folder in the table. Called after the last change.
-    fn remember(&self, bytes: u64) {
+    fn remember(&self, sum: Sum) {
         match self.mark() {
-            Ok(mark) => held_table().insert(self.folder.clone(), Held { mark, bytes }),
+            Ok(mark) => held_table().insert(self.folder.clone(), Held { mark, sum }),
             Err(_) => held_table().remove(&self.folder),
         };
     }
@@ -746,17 +797,17 @@ impl OpenHome {
         })
     }
 
-    /// Show every entry to `visit`, which says whether it removed the entry.
-    /// Gives the sum of what is left, and puts it in the table.
+    /// Show the entries to `visit`, which says how to go on. Gives the sum of what
+    /// is left, and puts it in the table when every entry was seen.
     ///
     /// A foreign name is not shown when it is no UTF-8, and a foreign file is
     /// counted: it takes the same room on the disk. Folders, links and the like
     /// count nothing.
-    fn walk(&self, mut visit: impl FnMut(&str, &Stat) -> io::Result<bool>) -> Result<u64, Refusal> {
+    fn walk(&self, mut visit: impl FnMut(&str, &Stat) -> io::Result<Next>) -> Result<Sum, Refusal> {
         // An error half way must not leave the old sum.
         held_table().remove(&self.folder);
-        let mut sum = || -> io::Result<u64> {
-            let mut bytes: u64 = 0;
+        let mut count = || -> io::Result<(Sum, bool)> {
+            let mut sum = Sum::default();
             for entry in Dir::read_from(&self.home)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -766,19 +817,23 @@ impl OpenHome {
                 let Some(stat) = self.stat(name)? else {
                     continue;
                 };
-                let removed = match name.to_str() {
+                let next = match name.to_str() {
                     Ok(name) => visit(name, &stat)?,
-                    Err(_) => false,
+                    Err(_) => Next::Stays,
                 };
-                if !removed {
-                    bytes = bytes.saturating_add(counted_stat(&stat));
+                match next {
+                    Next::Stays => sum = sum.with(counted_stat(&stat)),
+                    Next::Gone => {}
+                    Next::Stop => return Ok((sum, false)),
                 }
             }
-            Ok(bytes)
+            Ok((sum, true))
         };
-        let bytes = sum().map_err(|error| self.failed("listing", error))?;
-        self.remember(bytes);
-        Ok(bytes)
+        let (sum, whole) = count().map_err(|error| self.failed("listing", error))?;
+        if whole {
+            self.remember(sum);
+        }
+        Ok(sum)
     }
 
     /// What lies at a name, or `None` for nothing. A link is not followed.
@@ -791,9 +846,9 @@ impl OpenHome {
     }
 
     /// What the file at `name` counts toward the quota.
-    fn counted_at(&self, name: &str) -> Result<u64, Refusal> {
+    fn counted_at(&self, name: &str) -> Result<Sum, Refusal> {
         match self.stat(name) {
-            Ok(stat) => Ok(stat.as_ref().map_or(0, counted_stat)),
+            Ok(stat) => Ok(stat.as_ref().map_or(Sum::default(), counted_stat)),
             Err(error) => Err(self.failed("looking at a file", error)),
         }
     }
@@ -808,20 +863,33 @@ impl OpenHome {
     }
 }
 
+/// How [`OpenHome::walk`] goes on after an entry.
+enum Next {
+    /// The entry stays, and is counted.
+    Stays,
+    /// The entry was removed.
+    Gone,
+    /// Read no further. What was counted is not the whole folder.
+    Stop,
+}
+
 fn kind(stat: &Stat) -> FileType {
     FileType::from_raw_mode(stat.st_mode)
 }
 
 /// What a file of `size` bytes counts toward the quota.
-fn counted(size: u64) -> u64 {
-    size.max(LEAST_COUNTED)
+fn counted(size: u64) -> Sum {
+    Sum {
+        bytes: size.max(LEAST_COUNTED),
+        files: 1,
+    }
 }
 
-fn counted_stat(stat: &Stat) -> u64 {
+fn counted_stat(stat: &Stat) -> Sum {
     if kind(stat).is_file() {
         counted(u64::try_from(stat.st_size).unwrap_or(0))
     } else {
-        0
+        Sum::default()
     }
 }
 
@@ -1251,6 +1319,89 @@ mod tests {
         send(&home, KEY, b"").unwrap();
         send(&home, OTHER, b"b").unwrap();
         assert_eq!(send(&home, THIRD, b"c").unwrap_err().reason, "quota");
+    }
+
+    /// Like `opened`, for a user who may have only `most` files.
+    fn opened_for(most: usize) -> (TempDir, UserFiles, OpenHome) {
+        let dir = files_dir();
+        let mut files = user(&dir, LIMITS);
+        assert_eq!(files.max_copies, MAX_COPIES);
+        files.max_copies = most;
+        let home = files.open().unwrap();
+        (dir, files, home)
+    }
+
+    #[test]
+    fn a_new_key_past_the_number_of_files_is_refused() {
+        let (_dir, files, home) = opened_for(2);
+        send(&home, KEY, b"a").unwrap();
+        // Exactly at the limit.
+        assert_eq!(send(&home, OTHER, b"b"), Ok(Progress::Kept));
+
+        let full = Refusal {
+            reason: "quota",
+            detail: "this user's copies are 2 files, and the most held for one user is 2".into(),
+        };
+        assert_eq!(send(&home, THIRD, b"c"), Err(full.clone()));
+        assert_eq!(
+            home.copy_from(&key(KEY), &key(THIRD), &sha(b"a")),
+            Err(full.clone())
+        );
+        assert_eq!(names(&files.home()), [KEY, OTHER]);
+
+        // A replacement adds no file, in one part or in several.
+        assert_eq!(send(&home, KEY, b"new"), Ok(Progress::Kept));
+        let hash = sha(b"abcdef");
+        home.write_part(&key(KEY), 0, b"abc", 6, &hash).unwrap();
+        assert_eq!(
+            home.write_part(&key(KEY), 3, b"def", 6, &hash),
+            Ok(Progress::Kept)
+        );
+        assert_eq!(home.copy_from(&key(KEY), &key(OTHER), &hash), Ok(true));
+        assert_eq!(send(&home, THIRD, b"c"), Err(full));
+
+        // A place that is given back can be taken, also when all is counted anew.
+        home.remove(&key(OTHER)).unwrap();
+        assert_eq!(send(&home, THIRD, b"c"), Ok(Progress::Kept));
+        home.keys().unwrap();
+        assert_eq!(send(&home, OTHER, b"b").unwrap_err().reason, "quota");
+    }
+
+    #[test]
+    fn unfinished_files_take_a_place_each() {
+        let (_dir, files, home) = opened_for(2);
+        let hash = sha(b"abcdef");
+        for text in [KEY, OTHER] {
+            home.write_part(&key(text), 0, b"abc", 6, &hash).unwrap();
+        }
+        let refusal = home
+            .write_part(&key(THIRD), 0, b"abc", 6, &hash)
+            .unwrap_err();
+        assert_eq!(refusal.reason, "quota");
+        assert_eq!(names(&files.home()), [part(KEY), part(OTHER)]);
+        // Those that have a place can go on, and start over.
+        assert_eq!(
+            home.write_part(&key(KEY), 3, b"def", 6, &hash),
+            Ok(Progress::Kept)
+        );
+        assert_eq!(send(&home, OTHER, b"b"), Ok(Progress::Kept));
+    }
+
+    #[test]
+    fn keys_stops_at_the_number_of_files() {
+        let (_dir, files, home) = opened_for(2);
+        for text in [KEY, OTHER] {
+            fs::write(files.home().join(text), b"by hand").unwrap();
+        }
+        assert_eq!(home.keys(), Ok(vec![key(KEY), key(OTHER)]));
+        fs::write(files.home().join(THIRD), b"by hand").unwrap();
+        assert_eq!(home.keys().unwrap().len(), 2);
+        // The count is of the whole folder all the same.
+        let refusal = send(&home, &KEY.replace('1', "4"), b"d").unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            "this user's copies are 3 files, and the most held for one user is 2"
+        );
     }
 
     #[test]
