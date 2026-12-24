@@ -310,15 +310,15 @@ async fn detail_rows_above_vector_page_limit_fit_result_budget() {
     embedder.await.unwrap();
 }
 
-/// Two ready vector indexes on one field, as a rebuild that outlived its wait
-/// leaves them: neither is used (s32).
+/// Two vector indexes on one field during a rebuild. While the new one trains,
+/// neither is used (s32).
 fn two_indexes(collection: &str) -> Reply {
-    let index = |id: u32| {
+    let index = |id: u32, state: &str| {
         json!({"id":format!("{collection}/{id}"),"name":format!("hades_vec_{id}"),"type":"vector",
-            "fields":["embedding"],"trainingState":"ready",
+            "fields":["embedding"],"trainingState":state,
             "params":{"metric":"cosine","dimension":2048,"nLists":8}})
     };
-    Reply::page(json!({"indexes":[index(64), index(128)]}))
+    Reply::page(json!({"indexes":[index(64, "ready"), index(128, "training")]}))
 }
 
 /// One page past the scan's row budget. The rows are never looked at.
@@ -341,7 +341,7 @@ async fn a_failed_scan_says_why_the_index_was_not_used() {
     let response = request(&mock.pool, &config).await;
     assert_eq!(response.error_code.as_deref(), Some("QUERY_FAILED"));
     let error = response.error.unwrap();
-    assert!(error.contains("index_mismatch"), "{error}");
+    assert!(error.contains("index_not_ready"), "{error}");
     assert!(
         error.contains("streaming query row budget exceeded"),
         "{error}"
@@ -416,7 +416,7 @@ async fn figures_name_their_own_ranking_and_reason() {
     assert_eq!(data["ranking_reason"], "no_index");
     assert_eq!(data["figures_state"], "ok", "{data}");
     assert_eq!(data["figures_ranking"], "exact");
-    assert_eq!(data["figures_ranking_reason"], "index_mismatch");
+    assert_eq!(data["figures_ranking_reason"], "index_not_ready");
 
     // A failed figure scan names the reason in its error, and claims no ranking.
     let mut replies = up_to_figures();
@@ -427,7 +427,7 @@ async fn figures_name_their_own_ranking_and_reason() {
     let data = response.data.unwrap();
     assert_eq!(data["figures_state"], "failed", "{data}");
     let error = data["figures_error"].as_str().unwrap();
-    assert!(error.contains("index_mismatch"), "{error}");
+    assert!(error.contains("index_not_ready"), "{error}");
     assert!(
         error.contains("streaming query row budget exceeded"),
         "{error}"

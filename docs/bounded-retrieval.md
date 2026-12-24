@@ -18,8 +18,8 @@ The first row that applies decides:
 | The database has a stored embedding profile (a managed database) | scan | `managed_database` |
 | The request says `ranking: "exact"` (`hades db query --exact`) | scan | `requested` |
 | No vector index on the field `embedding` | scan | `no_index` |
-| More than one, or one that HADES did not name, or one whose metric is not cosine, whose dimension is not the query's, or whose listing has no list count | scan | `index_mismatch` |
-| The server lists the index in a state other than `ready`, or refuses the index query with error 1555 (not trained) | scan | `index_not_ready` |
+| A vector index on that field that HADES did not name, or whose metric is not cosine, whose dimension is not the query's, or whose listing has no list count. One such index is enough, also beside a good one | scan | `index_mismatch` |
+| The server lists a vector index on that field in a state other than `ready`, or refuses the index query with error 1555 (not trained) | scan | `index_not_ready` |
 | The server answers the index query with any other error | scan | `index_failed` |
 | The index returns fewer rows than the limit, or than the rows it was trained on when that is less | scan | `index_short` |
 | None of the above | index | `index_ready` |
@@ -43,13 +43,16 @@ a large limit on a small collection needs more lists to fill it. A true top row 
 a list that was not probed is missed. `ranking: "exact"` misses none, up to the
 scan's limit of 100,000 vectors. No request value forces the index.
 
-**Known gap: a rebuild turns the index off.** On ArangoDB 3.12.11 a new vector
-index is in the index list from the start of its build. While an index is rebuilt
-the collection therefore shows two, and searches scan with `index_mismatch` for the
-whole build. Over 100,000 vectors they are refused for that time (for the figure
-vectors, `figures_state` is `failed` and the passages are still returned). A rebuild that
-ends as `pending` leaves both indexes until the next tree ingest or
-`hades db create-index` drops the old one.
+**Known gap: searches scan while a new index trains.** On ArangoDB 3.12.11 a new
+vector index is in the index list from the start of its build. While an index is
+rebuilt the collection therefore shows two. Searches scan with `index_not_ready` until
+the new one is ready. Over 100,000 vectors they are refused for that time (for the
+figure vectors, `figures_state` is `failed` and the passages are still returned).
+
+**Two ready indexes do not stop search.** A rebuild that ends as `pending` leaves both
+indexes until the next tree ingest or `hades db create-index` drops the old one. When
+the new one is ready, searches use the index again. ArangoDB picks which of the two
+answers. The query probes at least as many lists as the rule gives for either one.
 
 What builds an index, and when, is in
 [the deployment notes](../deploy/systemd/README.md#vector-index).

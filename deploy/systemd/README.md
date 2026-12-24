@@ -327,9 +327,10 @@ and it leaves the index as it is. It is refused for a managed database
 (`managed_database`), an empty collection (`no_vectors`), more than 100,000 vectors,
 and a collection with no index a search would use, with the reason a search gives.
 
-**Known gap: searches scan during a rebuild.** Both indexes are listed while the new
-one is built, and with two on the field a search scans (`index_mismatch`). Over
-100,000 vectors it is refused until the old index is dropped.
+**Known gap: searches scan while a new index trains.** During a rebuild both indexes
+are listed. A search scans (`index_not_ready`) until the new one is ready. Over 100,000
+vectors it is refused for that time. When both are ready, searches use the index again,
+also while the old one is still there.
 
 **Known gap: an index fixes the vector length.** On ArangoDB 3.12.11 a collection with
 a vector index refuses a row whose vector has another length. So after a change to an

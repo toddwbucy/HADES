@@ -322,6 +322,50 @@ async fn index_and_scan_return_the_same_top_rows() {
     .await;
 }
 
+/// A rebuild that outlived its wait leaves two ready indexes, and search has to
+/// keep going through them (s32). With 16 lists the query's six probes fit both
+/// indexes. With 2 they are more than that index has lists, which is what a
+/// collection that grew many times over between two builds brings about.
+#[tokio::test]
+async fn two_ready_indexes_give_the_scans_top_rows() {
+    with_temp_db("rank_two", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 304).await;
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+        let query = unit(0, DIM);
+        let by_scan = ask(&pool, &query, 10, Ranking::Exact).await.unwrap();
+        assert_eq!(by_scan.items.len(), 10);
+
+        for n_lists in [16, 2] {
+            // In the foreground, so it is ready when the call returns.
+            let second = index::create_vector_index(
+                &pool,
+                EMBEDDINGS,
+                &VectorIndexSpec {
+                    name: Some("hades_vec_300"),
+                    field: VECTOR_FIELD,
+                    dimension: DIM as u32,
+                    n_lists,
+                    default_n_probe: 1,
+                    metric: VectorMetric::Cosine,
+                    in_background: false,
+                    request_timeout: None,
+                },
+            )
+            .await
+            .unwrap();
+            let mut listed = names(&pool).await;
+            listed.sort();
+            assert_eq!(listed, ["hades_vec_300", "hades_vec_304"], "{n_lists}");
+
+            let by_index = ask(&pool, &query, 10, Ranking::Auto).await.unwrap();
+            assert_eq!(how(&by_index), ("index", "index_ready"), "{n_lists} lists");
+            assert_eq!(by_index.items, by_scan.items, "{n_lists} lists");
+            index::drop_index(&pool, &second.id).await.unwrap();
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_row_added_after_the_build_is_found() {
     with_temp_db("rank_added", Fixtures::Empty, |pool| async move {

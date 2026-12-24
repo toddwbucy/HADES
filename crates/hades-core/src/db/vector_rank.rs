@@ -17,9 +17,7 @@ use super::error::ArangoError;
 use super::index::{self, IndexInfo, VectorMetric};
 use super::pool::ArangoPool;
 use super::query::{self, ExecutionTarget, FoldLimits};
-use super::vector_index::{
-    VECTOR_FIELD, VectorSource, candidates, index_name, n_probe, trained_count,
-};
+use super::vector_index::{VECTOR_FIELD, VectorSource, candidates, n_probe, trained_count};
 use crate::config::VectorIndexConfig;
 use crate::embedding_profile::admission;
 use crate::retrieval::TopK;
@@ -53,8 +51,15 @@ pub enum Ranking {
 /// Which way one search goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RankPath {
-    Index { n_lists: u32, trained: u64 },
-    Scan { reason: &'static str },
+    /// With several indexes on the field, the most lists and the fewest trained
+    /// rows among them.
+    Index {
+        n_lists: u32,
+        trained: u64,
+    },
+    Scan {
+        reason: &'static str,
+    },
 }
 
 /// What to rank, and for how many rows.
@@ -106,49 +111,58 @@ pub(crate) fn index_note(not_indexed: Option<&str>) -> String {
 
 /// Choose the path from what the caller asked for and the collection's index list.
 ///
-/// Only an index HADES built itself, alone on the field, with the scan's metric
-/// and the query's dimension, stands in for the scan. ArangoDB leaves the
-/// choice between two vector indexes on one field undefined, so two are a
-/// mismatch even when each would do.
+/// Only an index HADES built itself, with the scan's metric and the query's
+/// dimension, stands in for the scan. A rebuild puts two on the field, and one
+/// that outlived its wait leaves them there until the rule is next applied.
+/// ArangoDB leaves the choice between them undefined, but each holds every row,
+/// so either answer will do once all of them are usable and ready. Scanning
+/// instead would refuse every search of a collection too large to scan (s32).
 pub fn choose_path(ranking: Ranking, indexes: &[IndexInfo], query_dimension: usize) -> RankPath {
+    let scan = |reason| RankPath::Scan { reason };
     if ranking == Ranking::Exact {
-        return RankPath::Scan {
-            reason: "requested",
+        return scan("requested");
+    }
+    let mut shape: Option<(u32, u64)> = None;
+    let mut all_ready = true;
+    for index in on_field(indexes) {
+        let Some((n_lists, trained)) = usable_shape(index, query_dimension) else {
+            return scan("index_mismatch");
         };
+        // Before 3.12.9 the server reports no state, and lists only indexes it
+        // has finished building.
+        all_ready &= matches!(index.training_state.as_deref(), None | Some("ready"));
+        // A query carries one probe count, and which index it meets is not
+        // known. The count grows with the lists and shrinks with the trained
+        // rows, so the most lists and the fewest rows give at least the probes
+        // that the rule promises for either index alone.
+        shape = Some(shape.map_or((n_lists, trained), |(lists, rows)| {
+            (lists.max(n_lists), rows.min(trained))
+        }));
     }
-    let mut on_field = indexes
+    match shape {
+        None => scan("no_index"),
+        Some(_) if !all_ready => scan("index_not_ready"),
+        Some((n_lists, trained)) => RankPath::Index { n_lists, trained },
+    }
+}
+
+/// The vector indexes on the field HADES searches.
+fn on_field(indexes: &[IndexInfo]) -> impl Iterator<Item = &IndexInfo> {
+    indexes
         .iter()
-        .filter(|index| index.index_type == "vector" && index.fields == [VECTOR_FIELD]);
-    let Some(index) = on_field.next() else {
-        return RankPath::Scan { reason: "no_index" };
-    };
-    let mismatch = RankPath::Scan {
-        reason: "index_mismatch",
-    };
-    if on_field.next().is_some() {
-        return mismatch;
-    }
+        .filter(|index| index.index_type == "vector" && index.fields == [VECTOR_FIELD])
+}
+
+/// The list count and the trained rows of an index a query of this dimension
+/// can use, once it is ready.
+fn usable_shape(index: &IndexInfo, query_dimension: usize) -> Option<(u32, u64)> {
     let param = |name| index.params.as_ref().and_then(|params| params.get(name));
     let number = |name| param(name).and_then(Value::as_u64);
-    let (Some(trained), Some(n_lists)) = (
-        trained_count(&index.name),
-        number("nLists").and_then(|lists| u32::try_from(lists).ok()),
-    ) else {
-        return mismatch;
-    };
-    if param("metric").and_then(Value::as_str) != Some(VectorMetric::Cosine.as_str())
-        || number("dimension") != Some(query_dimension as u64)
-    {
-        return mismatch;
-    }
-    // Before 3.12.9 the server reports no state, and lists only indexes it has
-    // finished building.
-    match index.training_state.as_deref() {
-        None | Some("ready") => RankPath::Index { n_lists, trained },
-        Some(_) => RankPath::Scan {
-            reason: "index_not_ready",
-        },
-    }
+    let trained = trained_count(&index.name)?;
+    let n_lists = u32::try_from(number("nLists")?).ok()?;
+    let fits = param("metric").and_then(Value::as_str) == Some(VectorMetric::Cosine.as_str())
+        && number("dimension") == Some(query_dimension as u64);
+    fits.then_some((n_lists, trained))
 }
 
 /// ArangoDB's error number for a vector index that is not trained yet.
@@ -338,7 +352,8 @@ pub const MAX_VERIFY_PROBES: u32 = 200;
 pub struct VerifyReport {
     pub collection: String,
     pub vectors: u64,
-    /// The index that was checked, by name.
+    /// The index that was checked, by name. Every one of them, separated by
+    /// commas, when a rebuild left two: the server does not say which it used.
     pub index: String,
     /// Probes that ran: fewer than asked for on a collection with fewer rows.
     pub probes: u32,
@@ -510,7 +525,10 @@ pub async fn verify(
         if index.is_none() {
             let indexes = index::list_indexes_via(pool.writer(), source.collection).await?;
             match choose_path(Ranking::Auto, &indexes, probe.embedding.len()) {
-                RankPath::Index { trained, .. } => index = Some(index_name(trained)),
+                RankPath::Index { .. } => {
+                    let names: Vec<_> = on_field(&indexes).map(|i| i.name.as_str()).collect();
+                    index = Some(names.join(", "));
+                }
                 RankPath::Scan { reason } => {
                     return Err(VerifyError::NoIndex { collection, reason });
                 }
@@ -558,6 +576,7 @@ mod tests {
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::ArangoClient;
     use crate::db::collections::CollectionProfile;
+    use crate::db::vector_index::index_name;
     use crate::embedding_profile::store::COLLECTION;
 
     fn vec_index(name: &str, dimension: u64, metric: &str, state: Option<&str>) -> IndexInfo {
@@ -611,10 +630,6 @@ mod tests {
         let mut no_lists = ready.clone();
         no_lists.params = Some(json!({"metric": "cosine", "dimension": 2048}));
         for odd in [
-            vec![
-                ready.clone(),
-                vec_index("hades_vec_4000", 2048, "cosine", Some("ready")),
-            ],
             vec![vec_index("idx_18", 2048, "cosine", Some("ready"))],
             vec![vec_index("hades_vec_2000", 2048, "l2", Some("ready"))],
             vec![vec_index("hades_vec_2000", 1024, "cosine", Some("ready"))],
@@ -631,6 +646,94 @@ mod tests {
             choose_path(Ranking::Auto, &[training], 2048),
             scan("index_not_ready")
         );
+    }
+
+    /// A rebuild leaves two indexes for a while. The server may answer from
+    /// either, so a search goes through them only when each one would do (s32).
+    #[test]
+    fn several_indexes_are_used_when_each_one_is_usable() {
+        let first = vec_index("hades_vec_2000", 2048, "cosine", Some("ready"));
+        let mut second = vec_index("hades_vec_8000", 2048, "cosine", Some("ready"));
+        second.params = Some(json!({"metric": "cosine", "dimension": 2048, "nLists": 89}));
+        // The most lists and the fewest trained rows, in either order of the list.
+        let both = RankPath::Index {
+            n_lists: 89,
+            trained: 2000,
+        };
+        for listed in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            assert_eq!(choose_path(Ranking::Auto, &listed, 2048), both);
+        }
+        // A server that reports no state lists only finished indexes.
+        let mut stateless = second.clone();
+        stateless.training_state = None;
+        assert_eq!(
+            choose_path(Ranking::Auto, &[first.clone(), stateless], 2048),
+            both
+        );
+
+        let odd = |name, dimension, metric, state| vec_index(name, dimension, metric, Some(state));
+        for (other, reason) in [
+            (
+                odd("hades_vec_8000", 2048, "cosine", "training"),
+                "index_not_ready",
+            ),
+            (
+                odd("hades_vec_8000", 2048, "cosine", "unusable"),
+                "index_not_ready",
+            ),
+            (odd("idx_18", 2048, "cosine", "ready"), "index_mismatch"),
+            (odd("hades_vec_8000", 2048, "l2", "ready"), "index_mismatch"),
+            (
+                odd("hades_vec_8000", 1024, "cosine", "ready"),
+                "index_mismatch",
+            ),
+            // One that never will do outranks one that only needs time.
+            (odd("idx_18", 2048, "cosine", "training"), "index_mismatch"),
+        ] {
+            for listed in [
+                [first.clone(), other.clone()],
+                [other.clone(), first.clone()],
+            ] {
+                assert_eq!(
+                    choose_path(Ranking::Auto, &listed, 2048),
+                    RankPath::Scan { reason },
+                    "{listed:?}"
+                );
+            }
+        }
+    }
+
+    /// Whichever index the server picks, the query probes at least the lists
+    /// the rule gives for that index alone (s32).
+    #[test]
+    fn two_indexes_are_probed_as_much_as_either_alone() {
+        let shapes = [(8, 64), (17, 304), (45, 2_000), (316, 100_000), (32, 5_000)];
+        for limit in [1, 10, 1_000] {
+            for (a, b) in shapes
+                .iter()
+                .flat_map(|a| shapes.iter().map(move |b| (a, b)))
+            {
+                let index = |(lists, trained): (u32, u64)| {
+                    let mut index = vec_index(&index_name(trained), 2048, "cosine", Some("ready"));
+                    index.params =
+                        Some(json!({"metric": "cosine", "dimension": 2048, "nLists": lists}));
+                    index
+                };
+                let path = choose_path(Ranking::Auto, &[index(*a), index(*b)], 2048);
+                let RankPath::Index { n_lists, trained } = path else {
+                    panic!("{a:?} {b:?}: {path:?}");
+                };
+                let probes = |lists, trained| n_probe(lists, trained, candidates(limit), 25);
+                let together = probes(n_lists, trained);
+                assert!(
+                    together >= probes(a.0, a.1) && together >= probes(b.0, b.1),
+                    "{a:?} {b:?} limit {limit}: {together}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -765,6 +868,36 @@ mod tests {
             body["bindVars"],
             json!({"@embeddings": "embeddings", "query": [1.0, 0.0], "n_probe": 8, "candidates": 18})
         );
+    }
+
+    /// [`listed`] with a second ready index beside the first, of 11 lists over 128 rows.
+    fn listed_two() -> Reply {
+        let mut both = listed(64);
+        let second = json!({
+            "id": "embeddings/2", "name": "hades_vec_128", "type": "vector",
+            "fields": ["embedding"], "trainingState": "ready",
+            "params": {"metric": "cosine", "dimension": 2, "nLists": 11},
+        });
+        both.body["indexes"].as_array_mut().unwrap().push(second);
+        both
+    }
+
+    /// What a rebuild that ended `pending` leaves must not keep a collection
+    /// too large for the scan from being searched (s32).
+    #[tokio::test]
+    async fn two_ready_indexes_answer_and_a_refusal_still_falls_back() {
+        let rows = || page(vec![row("a", [1.0, 0.0]), row("b", [1.0, 1.0])]);
+        let (answer, seen) = scripted(vec![listed_two(), rows()], Ranking::Auto).await;
+        let answer = answer.unwrap();
+        assert_eq!((answer.ranking, answer.reason), ("index", "index_ready"));
+        assert_eq!(requests(&seen), [LIST, CURSOR]);
+        assert_eq!(seen[1].1["bindVars"]["n_probe"], 11);
+
+        let replies = vec![listed_two(), refused(400, 1554), rows()];
+        let (answer, _) = scripted(replies, Ranking::Auto).await;
+        let answer = answer.unwrap();
+        assert_eq!((answer.ranking, answer.reason), ("exact", "index_failed"));
+        assert_eq!(keys(&answer), ["a", "b"]);
     }
 
     #[tokio::test]
@@ -1038,6 +1171,24 @@ mod tests {
                 .collect();
             assert_eq!(offsets, expected, "{rows} rows");
         }
+    }
+
+    /// The server may answer from either of two, so the report names both (s32).
+    #[tokio::test]
+    async fn verify_names_every_index_the_server_may_have_used() {
+        let rows = || page(vec![row("a", [1.0, 0.0])]);
+        let replies = vec![
+            count(1),
+            probe("m", [1.0, 0.0]),
+            listed_two(),
+            listed_two(),
+            rows(),
+            rows(),
+        ];
+        let (report, _) = verified(replies, 1, 1).await;
+        let report = report.unwrap();
+        assert_eq!(report.index, "hades_vec_64, hades_vec_128");
+        assert!(report.pass, "{report:?}");
     }
 
     /// Search never uses an index there, so neither the missing one nor one

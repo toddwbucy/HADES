@@ -176,7 +176,7 @@ These operations are **never** available to model agents:
 | `db.delete` | Document deletion | Data loss |
 | `db.purge` | Cascading deletion across collections | Broad data loss |
 | `db.create_collection` | Schema mutation | Can create arbitrary collections |
-| `db.create_index` | Builds, rebuilds or drops vector indexes by the size rule | Performance impact, schema change. While an index is rebuilt, searches of that collection use the scan |
+| `db.create_index` | Builds, rebuilds or drops vector indexes by the size rule | Performance impact, schema change. While a new index trains, searches of that collection use the scan |
 | `db.graph.create` | Graph lifecycle | Structural schema change |
 | `db.graph.drop` | Graph deletion | Destructive, potentially drops collections |
 
