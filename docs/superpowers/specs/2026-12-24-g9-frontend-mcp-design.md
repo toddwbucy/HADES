@@ -19,6 +19,7 @@ Already decided, and not reopened here:
 - HADES is the library and MCP is its catalog. Nothing in this repository coaches the agent (2026-12-19).
 - A browser front end, not a native app. The CLI stays. The Codex chat runtime is retired.
 - `Conveyance_KG` is set aside. Nothing here reads it, moves it or depends on it.
+- The four choices of this design, picked on 2026-12-24 (section 6).
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -103,11 +104,11 @@ A is the only one that keeps the credential out of the page and gives the hooks 
 
 | Where | What | What it holds | What it talks to |
 | --- | --- | --- | --- |
-| User's machine | `hades-viewer serve` | The person's certificate, key and token. The current view. The list of Claude Code sessions. | The page, on loopback HTTP. Hooks, on a Unix socket. The MCP endpoint, on HTTPS. |
+| User's machine | `hades-viewer serve` | The person's certificate, key and token. A copy of the endpoint's certificate. The current view. The list of Claude Code sessions. | The page, on loopback HTTP. Hooks, on a Unix socket. The MCP endpoint, on HTTPS. |
 | User's machine | The browser page | Nothing secret | The viewer process only |
-| User's machine | Claude Code | An agent's certificate, key and token | The MCP endpoint, on HTTPS |
+| User's machine | Claude Code | An agent's certificate, key and token. A copy of the endpoint's certificate. | The MCP endpoint, on HTTPS |
 | User's machine | `hades-viewer hook`, started by Claude Code | Nothing | The viewer's Unix socket |
-| Backend host | `hades daemon` with the MCP endpoint | The clients file and the authority's certificate | ArangoDB, as the caller's account |
+| Backend host | `hades daemon` with the MCP endpoint | Its own certificate and key. The clients file, which lists each client's token hash and certificate fingerprint. | ArangoDB |
 
 The backend never learns about pairing. It sees two clients of one user.
 
@@ -121,7 +122,9 @@ The backend never learns about pairing. It sees two clients of one user.
 - The Host check, the same-origin write gate and the stale-tab database check stay.
 - The viewer binds loopback only. Other local users can open a loopback port, so the page must hold a cookie that the viewer sets from a one-time link it prints at start. Without the cookie every route answers 401.
 
-**TLS on the viewer's side.** TLS 1.3 only. The same three hybrid groups as `mcp_tls.rs:49-57`. It trusts one file, the authority's certificate (depends on g9-cert-issuer). It presents the person's certificate.
+**TLS on the viewer's side.** TLS 1.3 only. The same three hybrid groups as `mcp_tls.rs:49-57`. It presents the person's certificate. It trusts one file, a copy of the endpoint's own certificate, and no system root. It uses the standard rustls check with that one certificate as the only root.
+
+That check refuses a server certificate that is marked as an authority. The command in `docs/mcp-deployment.md:232` makes such a certificate (5.3, "Checked against the libraries"). So step 2 adds `basicConstraints=critical,CA:FALSE` to that command, and step 4 makes the deployed certificate again. Claude Code is pointed at the new file the way it is pointed at the old one.
 
 **One database.** The viewer has no database picker. At start it calls `orient`, which names the caller's database (`dispatch.rs:4742`). It sends that name as `db` on every call. A user with no database yet sees the endpoint's own refusal.
 
@@ -144,66 +147,20 @@ The backend never learns about pairing. It sees two clients of one user.
 | Uploads, extracts, opens a reading, and every action of the person (bound, highlight, correct, accept, reject, change stage): five daemon commands | `reading.rs:234-258` | None. All five are admin tier, and no network client gets admin. Extraction can run ten minutes and an MCP call ends at 60 seconds. | **Gap. The g8 design gives these its commit tier. g10 decides what becomes of the desk.** |
 | Chat: daemon `ReadingChat` | `reading.rs:219` | None | Removed (5.6) |
 
-**What g9 builds from that table** (depends on g9-tunnel-retire).
+**What g9 builds from that table.**
 
 - The graph rows marked "Covered" move to MCP. g9 adds no tool for the viewer.
-- The graph page opens from a start point: a named graph, a list of documents or files (`db_list`), or a search hit. It grows by `graph_neighbors`. The whole-graph load comes back with g11.
-- The reading desk does not move. A user's database holds no reading session, because nothing can open one there (section 3). So the desk would have nothing to list. The viewer stops serving the reading page. Its web files stay in the tree for g10 to reuse or delete.
+- The graph page opens from a start point: a named graph, a list of documents or files (`db_list`), or a search hit. It grows by `graph_neighbors`. This page is a stopgap. The g11 design replaces it with its wide view, and the whole-graph load comes back there.
+- The reading desk does not move. A user's database holds no reading session, because nothing can open one there (section 3). So the desk would have nothing to list. The viewer stops serving the reading page. Its web files stay in the tree. The g10 design reuses some of them, and its last step deletes the rest.
 - `hades-viewer dump`, `--hades-bin`, `--reading-socket`, `--reading-db`, `--password` and the private-address bind are removed. `backend_process.rs` and `reading.rs` are removed.
 
 **The rule in `CLAUDE.md`.** Lines 64 to 66 say the viewer depends on no other HADES crate, shells out to `hades` and consumes the CLI's JSON, and to keep it that way. After g9 the first part becomes true again, because the crate drops `hades-core`. The rest is stale. Only the owner edits that file. Wording he could use: "Depends on no other HADES crate on purpose. It is a client of the MCP endpoint and consumes only its tool contract. Keep it that way." The same stale claim sits in `docs/frontend-workspace.md:7` and `docs/viewer-limits.md:3-4`, which the build step edits.
 
 ### 5.3 Client certificates on the MCP endpoint
 
-**What a certificate adds.** A bearer token is sent in every request. Anything that sees one request can replay it: a log line, a config file, a debug dump. A private key is never sent. The server also turns away a stranger during the TLS handshake, before any HTTP is parsed.
+**What a certificate adds.** A bearer token is sent in every request. Anything that sees one request can replay it: a log line, a config file, a debug dump. A private key is never sent. Once certificates are required, the server also turns away a stranger during the TLS handshake, before any HTTP is parsed.
 
-**Who issues it** (depends on g9-cert-issuer). A small private authority, kept by the operator on the backend host.
-
-- `hades user` makes the authority the first time it needs one. Its key is readable by root only. It sits beside the users folder from s34.
-- The daemon reads only the authority's certificate, named by `--mcp-client-ca`. The daemon cannot read the authority's key, so a daemon that has been broken into cannot issue a certificate.
-- The endpoint checks a client certificate with the standard verifier in rustls. HADES writes no certificate check of its own inside the handshake.
-- The clients file still pins each certificate by its SHA-256, in a new field `cert_sha256`. A certificate the authority signed is refused unless its fingerprint is listed. So a stolen authority key alone connects to nothing.
-
-**How it maps to the client and its tier.** The handshake's certificate gives a fingerprint. The fingerprint picks the entry. The entry gives the name, the tier, the account and the database, as the token does today. The seam is `TlsListener` (`mcp_tls.rs:118-192`) and `require_bearer` (`mcp_server.rs:193-218`).
-
-**With the token** (depends on g9-cert-and-token). Both are needed, and both must pick the same entry. A right token with no certificate, or with another entry's certificate, gets the same 401 as a wrong token. The reply does not say which half failed.
-
-**Rolling it in without a lockout.**
-
-- Without a new flag the server asks for a certificate and accepts a client that has none. An entry that lists `cert_sha256` must present that certificate. An entry that lists none works by token alone, as today.
-- A certificate the authority did not sign fails the handshake.
-- `--mcp-require-client-certs` makes the handshake refuse a client with no certificate, and stops startup when any entry lists none. The deployed backend sets it once every client connects with one.
-- With that flag on, `/healthz` also needs a certificate.
-
-**The key exchange does not change.** `server_provider()` stays as it is. Certificates are ECDSA P-256, as the endpoint's own is today (`docs/mcp-deployment.md:228`). A recorded session is protected by the key exchange, which is post-quantum. A signature cannot be broken after the fact, so a classical signature is acceptable for now.
-
-**Rotation and revocation.**
-
-- Revoke: delete the fingerprint or the entry and restart the daemon. There is no revocation list. The pin is the list.
-- Rotate: `hades user rotate <name>` issues a new key, certificate and token for that entry, and replaces the hashes. The old ones stop at the next restart.
-- Expiry: 825 days, like the endpoint's certificate. `hades user list` shows the days left for each entry. The viewer shows a warning under 30 days.
-
-**How `hades user` issues one.** `hades user add` runs the steps in the g7 design. Then it makes a key and a certificate for the entry, signs the certificate, and writes its hash into the entry. It writes one folder for the operator to carry to the user's machine. Every file is mode 0600 in a folder of mode 0700. Nothing in it is printed.
-
-```
-laptop/
-  authority.crt
-  client.crt
-  client.key
-  client.token
-```
-
-The command that adds an agent entry in the g8 design writes the same folder for that entry.
-
-**On the user's machine.**
-
-- The viewer is started with the endpoint's address and the person's folder.
-- Claude Code reads its certificate and key from `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`, and trusts the authority through `NODE_EXTRA_CA_CERTS`. Those are its documented settings. They point into the agent's folder.
-- `hades-viewer claude-setup` prints the block of Claude Code settings for all of this: the MCP entry, those three variables, the hooks in 5.5, and a deny rule for the person's folder. It prints. It does not edit Claude Code's files. The hook matcher follows the name the MCP entry has in Claude Code, and printing both keeps them the same.
-
-### 5.4 Which credential each process holds
-
-The g7 design left one question to g9: whether the front end and Claude Code need separate credentials for one user. The g8 design needs the answer for its commit rule, and it defines the entries (g8 design, part 2). A user has one person entry. An agent entry names its user with `agent_of`. g9 defines no second shape. It adds one field to both kinds of entry and says which process holds which.
+**Who issues it.** Each certificate signs itself. There is no authority and no authority key to guard. The clients file lists the SHA-256 fingerprint of each client's certificate. A certificate is accepted because its fingerprint is listed, and for no other reason. It works like a line in an SSH `authorized_keys` file.
 
 ```yaml
 clients:
@@ -211,24 +168,166 @@ clients:
     tier: provision
     token_sha256: <64 lowercase hex>
     cert_sha256: <64 lowercase hex>
+    cert_not_after: 2029-03-28
+```
+
+- `cert_sha256` is the SHA-256 of the whole certificate in DER form, as 64 lowercase hex characters. It is the value `openssl x509 -fingerprint -sha256` prints, without the colons and in lower case.
+- A fingerprint in upper case, with colons, or of another length stops startup. The message names the client and the form. It does not repeat the value, in case a token was pasted there.
+- No two entries may list one fingerprint. That stops startup and names both clients.
+- `cert_not_after` is the last day of the certificate's stated lifetime. It is optional, and it is allowed only beside `cert_sha256`.
+
+**The check in the handshake.** The endpoint installs a certificate check of its own in rustls. HADES owns this code, so it is kept small. This is all of it.
+
+1. It takes the SHA-256 of the certificate the client sent, over every byte.
+2. It looks that fingerprint up in the list from the clients file. A fingerprint that is not listed ends the handshake.
+3. rustls then hands the check the client's handshake signature. The check passes it to the same rustls function the standard verifier uses, with the public key from that certificate. A copy of a listed certificate without its key fails here.
+4. Only after both does rustls record the certificate on the connection. The endpoint reads it from there, once for each connection.
+
+**Why the whole certificate, and not its public key.**
+
+- An operator can check it by hand with a stock tool.
+- It covers every byte, the dates and the name included. So the holder of the key cannot make a second certificate that also passes.
+- The check decides without reading any field inside the certificate. A client controls those fields.
+- A key fingerprint would survive a new certificate on the old key. Rotation makes a new key each time, so nothing needs that.
+
+**What is deliberately not checked.**
+
+| Not checked | Why |
+| --- | --- |
+| The certificate's own signature | The listed bytes are trusted as they are. A signature by the certificate's own key proves nothing that the handshake signature does not. |
+| An issuer or a chain | There is none. Further certificates a client sends are not read. |
+| Names inside the certificate | The entry is found by the fingerprint. A name in a certificate grants nothing. |
+| Usage flags and the authority flag | The same reason. A certificate made by hand with `openssl req -x509` can be listed. |
+| The dates inside the certificate | See "Lifetime" below. |
+| A revocation list | The clients file is the list. |
+
+**Lifetime.** Nothing in the handshake enforces an end date. The owner's pick named that cost. The design does this about it:
+
+- A certificate has a stated lifetime of 825 days, like the endpoint's own.
+- `hades user` writes that end date into the certificate, and the same day into `cert_not_after`.
+- `hades user list` shows the days left for each entry.
+- The daemon logs a warning at startup for each entry with 30 days or fewer left, and for each one past its date.
+- The viewer shows the same warning, from its own certificate file.
+- A certificate past its date keeps working until it is rotated or removed.
+
+The reason it is not enforced: the library that parses certificates for rustls does not hand out the dates. It checks them only inside a full chain check, which a self-signed certificate on a list does not go through. Enforcing the date from the clients file would be a second end date that can disagree with the certificate. A hard end date can be added later as one comparison beside the lookup.
+
+**What a refused client sees.**
+
+| Case | Where it stops | What the client sees |
+| --- | --- | --- |
+| A certificate that is on no entry | Handshake | TLS alert `access_denied`. No HTTP reply. |
+| No certificate, and certificates are required | Handshake | TLS alert `certificate_required`. No HTTP reply. |
+| A listed certificate without its key | Handshake | TLS alert `decrypt_error`. No HTTP reply. |
+| TLS 1.2 only, or a classical-only key exchange | Handshake, before any certificate is read | As today: `protocol_version` or `handshake_failure` |
+| A listed certificate with another entry's token | HTTP | The same 401 as a wrong token |
+| The right token with no certificate, when its entry lists one | HTTP | The same 401 |
+| A listed certificate with the token of an entry that lists none | HTTP | The same 401 |
+
+- In TLS 1.3 a client finishes its side of the handshake before the server reads the client's certificate. So the client's connect call can succeed, and the alert arrives at its first read.
+- Every unlisted certificate gets the same alert. The alert says nothing about which entries exist.
+- The daemon logs the refused fingerprint at debug level, like every other failed handshake, so a port scan cannot fill the journal.
+
+**Certificate and token select the same entry.**
+
+- A connection carries at most one certificate, and no two entries list one fingerprint. So a certificate selects at most one entry.
+- The token selects an entry as it does today.
+- A request is accepted when both select the same entry. A connection with no certificate selects none. That is accepted only when the token's entry lists no certificate.
+- Everything else gets the 401 a wrong token gets: the same status, header and body. The reply does not say which half failed. The daemon's log does, with the client's name and the fingerprint. It never holds a token.
+- The rule runs on every request. One connection cannot carry a second entry's token.
+- The seam is `TlsListener` (`mcp_tls.rs:118-192`) and `require_bearer` (`mcp_server.rs:193-218`).
+
+**Rolling it in without a lockout.**
+
+- While no entry lists a certificate, the endpoint asks for none. The handshake is what it is today.
+- Once one entry lists a certificate, the endpoint asks every client for one and accepts a client that has none. An entry that lists `cert_sha256` must present that certificate. An entry that lists none works by token alone, as today.
+- A client that presents some other certificate is refused in the handshake, even when its entry lists none. Any certificate can be listed, so the cure is to list it.
+- `--mcp-require-client-certs` makes the handshake refuse a client with no certificate, and stops startup when any entry lists none. The deployed backend sets it once every client connects with one.
+- With that flag on, `/healthz` also needs a certificate.
+
+**The key exchange does not change.** `server_provider()` stays as it is. Certificates are ECDSA P-256, as the endpoint's own is today (`docs/mcp-deployment.md:228`). A recorded session is protected by the key exchange, which is post-quantum. A signature cannot be broken after the fact, so a classical signature is acceptable for now.
+
+**No session resumption.** The endpoint keeps no TLS session to resume. Every connection makes a full handshake, so every connection goes through the check and proves its key. The cost is one full handshake for each new connection.
+
+**Rotation.** `hades user rotate <name> --client-dir <new folder>` makes a new key, a new certificate and a new token. It replaces both hashes and the date in the entry in one write of the clients file. An entry holds one fingerprint at a time.
+
+- Until the daemon restarts, it accepts the old pair and refuses the new one.
+- From the restart on, it accepts the new pair and refuses the old one.
+- At no time does it accept both, and at no time neither.
+- A mixed pair fails. The new certificate with the old token gets the 401. The old certificate with the new token fails the handshake.
+
+The order for the operator: rotate, carry the folder to the user's machine, restart the daemon, point the client at the new folder. The client is down for the restart and no longer. One limit: if the daemon restarts by itself between the first step and the third, the new pair is live early and the client waits for its folder. A rotated token in s35 has the same limit.
+
+**Revocation.** Remove the entry or rotate it, then restart the daemon. Deleting only the `cert_sha256` line does not revoke anything. It turns the entry into a token-only entry, and with `--mcp-require-client-certs` it stops startup.
+
+**How `hades user` issues one.** s35 builds `hades user add` and `rotate` with `--token-file`. g9 adds `--client-dir <DIR>` beside it, and one of the two is given. With `--client-dir` the command runs the steps in the g7 design. Then it makes a key and a self-signed certificate for the entry and writes the fingerprint and the date into the entry. It makes the folder, mode 0700, with three files of mode 0600. Nothing in them is printed.
+
+```
+laptop/
+  client.crt
+  client.key
+  client.token
+```
+
+- The certificate's subject is the entry's name and nothing else. Claude Code offers its certificate to any server that asks, so the certificate names no person, host or project.
+- The endpoint's own certificate is public. The operator copies it to the user's machine as today (`docs/mcp-deployment.md`, "TLS").
+- The command that adds an agent entry in the g8 design writes the same folder for that entry.
+- Until `hades user` can do this, an operator makes a certificate with `openssl req -x509` and puts its fingerprint in the clients file by hand.
+
+**On the user's machine.**
+
+- The viewer is started with the endpoint's address, the endpoint's certificate and the person's folder.
+- Claude Code reads its certificate and key from `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`, and trusts the endpoint's certificate through `NODE_EXTRA_CA_CERTS`. They point into the agent's folder.
+- Claude Code 2.1.358 was tried on 2026-12-24. With those two variables set it presented the certificate on every request to an HTTPS MCP server that asked for one. Without them it presented none. Its documentation promises this only for sign-in requests.
+- The variables hold one certificate for the whole Claude Code process. So one Claude Code process can be one entry of this endpoint and no more. It also offers that certificate to every other server that asks for one.
+- A Claude Code that already carries a certificate for another purpose lists that certificate's fingerprint in its agent entry.
+- `hades-viewer claude-setup` prints the block of Claude Code settings for all of this: the MCP entry with its bearer header, those three variables, the hooks in 5.5, and a deny rule for the person's folder. It prints. It does not edit Claude Code's files. The hook matcher follows the name the MCP entry has in Claude Code, and printing both keeps them the same.
+
+**If a later Claude Code stops presenting its certificate.** With `--mcp-require-client-certs` on, that Claude Code fails the handshake and shows its HADES server as not connected. The operator then removes the flag and the `cert_sha256` line of the agent's entry, and restarts the daemon. The agent's entry is on its token alone until Claude Code can present a certificate again, or until the agent's calls go through the local viewer process. That costs two things. The agent's token alone is enough to act as the agent. A stranger can finish a handshake and reach the HTTP layer. The person's entry keeps its certificate through all of this.
+
+**Checked against the libraries.** The calls this section leans on were read in the sources of rustls 0.23.49, tokio-rustls 0.26.4 and axum 0.8.8, the versions in `Cargo.lock`. A scratch program outside the repository, built on those versions, ran each handshake case in the table above and showed the alerts listed there. The three HTTP cases are a rule of ours and are not built yet. It also showed these:
+
+- A check of our own compiles against rustls with the three hybrid groups and TLS 1.3 only, and the negotiated group is still `X25519MLKEM768`.
+- A listed certificate whose own end date is past is served.
+- With resumption turned off, a second connection from the same client makes a full handshake.
+- axum hands the connection's certificate to a request as a request extension.
+- A rustls client refuses a server certificate marked as an authority when that certificate is its only root.
+
+Two more things were tried with stock tools on scratch files. The command in `docs/mcp-deployment.md:232` marks its certificate as an authority (OpenSSL 4.1.1). Node 26.14 accepts a self-signed server certificate that is not marked as an authority, when that file is its only root.
+
+### 5.4 Which credential each process holds
+
+The g7 design left one question to g9: whether the front end and Claude Code need separate credentials for one user. They do. The g8 design defines the two kinds of entry (g8 design, part 2), and g9 follows it. A user has one person entry. An agent entry names its user with `agent_of`. g9 defines no second shape. It adds the certificate fields to both kinds of entry and says which process holds which.
+
+```yaml
+clients:
+  - name: laptop
+    tier: provision
+    token_sha256: <64 lowercase hex>
+    cert_sha256: <64 lowercase hex>
+    cert_not_after: 2029-03-28
     arango_user: laptop
     default_db: laptop_kb
   - name: reader
     tier: read
     token_sha256: <64 lowercase hex>
     cert_sha256: <64 lowercase hex>
+    cert_not_after: 2029-03-28
     agent_of: laptop
 ```
 
+- One user, two entries. Each entry has its own key, its own certificate fingerprint and its own token. Nothing is shared between them.
 - The viewer process holds the person's entry. In the g8 design only that entry may commit.
 - Claude Code holds an agent entry.
-- Each entry has its own key, certificate and token.
-- Until g8's first step lands, a user has one entry. The viewer and Claude Code then both use it.
+- Two processes never use one entry. The agent entry comes with g8's first step. Until then Claude Code keeps the person's entry, as it does today, and the viewer is not deployed beside it (section 9, step 4).
+- What an agent may do is decided by HADES, through the agent's own entry. g9 needs nothing more than that from g8.
 - The limit of this wall: both folders belong to the same OS user. Two entries stop an accident and a confused agent. They do not stop a hostile process that runs as that user and reads the person's key. `docs/guided-reading.md:57-58` states the same limit today.
 
 ### 5.5 The hook pairing
 
-**What paired means.** One Claude Code session on the user's machine has been picked in the front end (depends on g9-paired-sessions). From then on, each prompt in that session carries the facts of what is open in the front end. Each HADES tool the session calls makes the front end read its open views again.
+**What paired means.** One Claude Code session on the user's machine has been picked in the front end. From then on, each prompt in that session carries the facts of what is open in the front end. Each HADES tool the session calls makes the front end read its open views again.
+
+**Which sessions.** The hooks are installed once for the user, in Claude Code's user settings file, so they run in every folder. Every session shows in a list in the front end. Only the sessions the person picks there get the view.
 
 **The local channel.** The viewer process listens on a Unix socket in the user's runtime directory, mode 0600. One line of JSON goes in and one comes out. The file's permission is the lock, so there is no secret to hand to a hook. Nothing new listens on TCP.
 
@@ -253,31 +352,43 @@ clients:
 }
 ```
 
-The block goes in Claude Code's user settings file, so it applies in every folder (depends on g9-paired-sessions).
-
 **The hook never blocks.** It always exits 0. It waits 300 ms for the viewer and then prints nothing. With the front end closed, a prompt runs as if no hook were installed.
 
 **How the session learns what is open.** The page tells the viewer process whenever the view changes: `POST /api/view`, behind the same-origin gate. The process keeps the view of the tab that last had focus, in memory only. On `UserPromptSubmit` the hook prints the packet when both are true: the session is paired, and the view has changed since that session last got it. Claude Code adds what a `UserPromptSubmit` hook prints to the agent's context.
 
-**What a hook may put into the agent's context.** Only the packet below. It is at most 4,000 characters. A field appears only when the front end has that thing open.
+**The packet.** It is the only thing a hook may put into the agent's context. g9 owns its envelope: the first line, the database line, the rules below and the size limit. Each other goal owns the lines for its own screen.
 
 ```
 HADES front end, view at 2026-12-24T18:03:11Z
 database: laptop_kb
-workspace: ws_41 "Attention papers"
-document: documents/lost_in_the_middle "Lost in the Middle", source sha256 9f2c...
-selection: block b_0042, characters 118 to 402
-selection_text: "the quoted passage, as a JSON string"
-graph: codebase_graph, node codebase_symbols/abc123
-proposals waiting for review: 2
+graph: codebase_graph, node codebase_symbols/abc123 "dispatch"
 ```
 
-- The packet states what is open. It gives ids, titles, positions and counts.
-- It holds no direction, no tool name, no credential and no path on the user's machine.
-- The only text from a document is its title, cut to 200 characters, and the selection, cut to 1,200 characters. Both are written as quoted JSON strings on one line.
-- The fixed words of the packet pass the directive-phrase test that MCP text passes today (`mcp_protocol_tests.rs:349`, `:377`).
-- The workspace and proposals lines are g8's, the document and selection lines are g10's, and the graph line is g11's. g9 builds the packet with the fields the viewer has when it is built: the database, the named graph, and the selected node or edge.
+- The packet states what is open. It gives ids, names, positions and counts.
+- It holds no direction, no tool name and no credential.
+- It is at most 4,000 characters. A line appears only when the front end has that thing open.
+- Text that comes from the user's data is written as a quoted JSON string on one line. A name is cut to 200 characters and a selection to 1,200.
+- The fixed words of every line pass the directive-phrase test that MCP text passes today (`mcp_protocol_tests.rs:349`, `:377`).
 - The front end shows the last packet word for word, with the session it went to.
+
+**What the packet may say about where the person is.** The packet goes to a model, and so to the model's provider. This rule holds for every goal's lines.
+
+| What | In the packet | Why |
+| --- | --- | --- |
+| An id: a collection and a key | Always | It is what the catalog serves. The agent's own entry decides what it gets for that id. |
+| The thing's own name: a document's title, a folder's or a file's own name, a symbol's name, a workspace's name | Yes, one name for each thing | It is what the person sees for the thing they opened. It comes from the user's database, which the paired agent's entry reads too. One name does not say where a thing is on disk, and it names nothing the person did not open. |
+| A path: on the user's machine, or as a chain of folder names in the map | Never | A path names every folder above the thing, which the person did not open. On the user's machine it is an address the session's own file tools can open, around the library. The g13 design keeps the home folder's path and the login name on the machine, and a packet must not carry them out. |
+
+A name can say anything, because it comes from the user's files. That is why it is quoted and cut, like a selection.
+
+**Who owns which lines.**
+
+| Lines | Owner | Where they are set out |
+| --- | --- | --- |
+| The first line and `database` | g9 | Here |
+| `graph`: the named graph and the selected node or edge | g9, until g11 | Here. The g11 design replaces it with a region line and a selection line (its 5.7). Its region line carries the open folder's id and own name, which the rule above allows. |
+| `workspace` and the count of proposals that wait | g8 | The g8 design |
+| The open document, the selection and the highlights | g10 | The g10 design, 5.7. A selection is a range of bytes of the stored text with the content hash. There are no blocks. |
 
 **How something the agent proposes shows up.**
 
@@ -303,14 +414,16 @@ The proposal never travels through the hook. The database is the truth, and the 
 | Scripts | `scripts/probe_codex_reading.py`, `scripts/test_reading_chat.cjs`, `scripts/tests/fake_codex.py`, `scripts/tests/test_codex_reading_probe.py`. In `scripts/test_isolated_database.py`: the `reading_chat` contract and the three `--reading-chat-*` flags. |
 | Documents | `docs/codex-reading.md`. The Codex parts of `docs/guided-reading.md` (lines 6-9, 31-36, 276-280), `README.md` (42-43, 187-188), `docs/specs/workstation-specific-tests.md` (147-156), `docs/installation-thinkpad.md` (506-533) and `docs/installation-thinkpad-services.md` (55-92). The chat collections and `reading_exchange_context` in the catalog table of `docs/model-operation-vocabulary.md` (lines 50 and 52). |
 
-**What in guided reading survives.** Everything on the backend that is not chat.
+The g8 design lists `reading_exchange_context` as staying. g9 owns its removal, and it goes here with the chat.
+
+**What in guided reading survives g9.** Everything on the backend that is not chat.
 
 - Sources, extraction, sessions and the event history with its hash chain.
 - The stages, boundaries, highlights, corrections, pins and focus.
 - Proposals through `reading_propose`, and acceptance by the person.
 - `reading_context` and the export.
 
-The backend keeps all of it. The viewer stops serving the reading page until g10 (5.2).
+The backend keeps all of it. The viewer stops serving the reading page (5.2). The g10 design's last step then removes the two tools `reading_context` and `reading_propose`, and the page files it did not reuse. That removal is g10's.
 
 **What replaces the chat's parts.**
 
@@ -333,61 +446,18 @@ The carried note says a guided-reading request names no database and uses the da
 
 There is nothing for the user to choose, so the viewer has no picker. The g8 design closes the note about a user changing their own default database (its part 11).
 
-## 6. Decisions for Todd
+## 6. Decided
 
-**Who issues a client certificate.** This fixes what the operator must guard and how much certificate code HADES owns. It is hard to change once certificates are handed out.
+The owner picked all four on the hub on 2026-12-24. The design above says one thing for each.
 
-```decision g9-cert-issuer
-question: Who issues the client certificates for the MCP endpoint?
-options:
-- private-authority: hades user signs each certificate with an authority key kept root-only on the backend host. The endpoint uses the standard verifier and still pins each fingerprint. It costs one more root-only secret.
-- pinned-self-signed: Each certificate signs itself and only its fingerprint is listed. There is no authority key to guard. It costs a certificate check of HADES's own inside the TLS handshake, and nothing enforces an end date.
-recommend: private-authority
-about: s23
-```
+| Question | Id | Pick | Date |
+| --- | --- | --- | --- |
+| Who issues the client certificates for the MCP endpoint? | `g9-cert-issuer` | `pinned-self-signed`: each certificate signs itself and only its fingerprint is listed | 2026-12-24 |
+| Does a client present both a certificate and a bearer token, or does the certificate replace the token? | `g9-cert-and-token` | `both`: every client presents both, and both must pick the same entry | 2026-12-24 |
+| Which Claude Code sessions on the machine receive what is open in the front end? | `g9-paired-sessions` | `picked-in-front-end`: the hooks are installed once, and only the sessions the person picks get the view | 2026-12-24 |
+| When is the tunnel viewer on the backend host removed, and what happens to the reading desk? | `g9-tunnel-retire` | `read-first`: it goes as soon as search and the graph work over MCP, and the reading desk goes with it until g10 | 2026-12-24 |
 
-With `pinned-self-signed`: in 5.3 the authority, `--mcp-client-ca` and the signing step go away, and the endpoint gets its own verifier. The viewer trusts the endpoint's certificate file directly. The `cert_sha256` field and everything else stay.
-
-**Certificate with the token, or instead of it.** This sets how many secrets each client carries. It also decides whether the token check that runs today stays as a second wall.
-
-```decision g9-cert-and-token
-question: Does a client present both a certificate and a bearer token, or does the certificate replace the token?
-options:
-- both: Every client presents a certificate and a token, and both must pick the same entry. Two independent checks. It costs two secrets to issue and rotate for each entry.
-- certificate-replaces-token: An entry with a certificate needs no token. One secret for each entry and no token in Claude Code's config. It costs the second check, and it rests on Claude Code presenting its certificate on every call, which is not verified.
-recommend: both
-about: s23
-```
-
-With `certificate-replaces-token`: `token_sha256` becomes optional for an entry that lists a certificate, the folder loses its token file, and `claude-setup` prints no header.
-
-**Which Claude Code sessions get the view.** The person may run several sessions at once, most of them on unrelated code. This decides whether those sessions carry reading context and pay tokens for it.
-
-```decision g9-paired-sessions
-question: Which Claude Code sessions on the machine receive what is open in the front end?
-options:
-- picked-in-front-end: The hooks are installed once for the user. Every session shows in a list in the front end, and only the sessions the person picks get the view. It costs a small list and one click for each session.
-- one-folder: The hooks sit in one folder's project settings. Every session started there is paired and no other ever is. Nothing to pick. It costs chatting about the library from that one folder only.
-- every-session: Every session on the machine gets the view. Nothing to build or pick. It costs unrelated sessions carrying reading context.
-recommend: picked-in-front-end
-about: s23
-```
-
-With `one-folder`: the pick goes away, and `claude-setup` prints a project settings file. With `every-session`: the pick goes away and the hook prints the packet for any session. The list of sessions stays in both, as a display.
-
-**When the tunnel viewer goes, and the reading desk with it.** After g7 the tunnel viewer shows only the database that is set aside. The reading desk works only there. It does not come to the laptop with the viewer, because every action in it is admin tier and no network client gets admin.
-
-```decision g9-tunnel-retire
-question: When is the tunnel viewer on the backend host removed, and what happens to the reading desk?
-options:
-- read-first: It goes as soon as search and the graph work over MCP, and the reading desk goes with it until g10 brings the document view. Smallest g9, and it matches the hub note. It costs having no reading desk anywhere until g10.
-- retire-last: The same build, but the backend host keeps today's viewer until g10 lands. The reading desk stays in use through the tunnel. It costs g9 staying open, an old viewer binary that main can no longer build, and a plan that leans on the database that is set aside.
-- desk-in-g9: g9 also moves the reading desk onto MCP, then removes the tunnel. It needs g8's commit tier, upload in parts, extraction as a job and source bytes in ranges. It costs one more build step, and g10 may rebuild the same screens.
-recommend: read-first
-about: s23
-```
-
-With `retire-last`: step 4 below splits. Its deploy part runs after step 3, and its removal part waits for g10. The two viewers need different local ports. With `desk-in-g9`: a fifth step comes before step 4 and after g8's first step. The reading page stays in the viewer, and the three reading gaps in the table in 5.2 are built here.
+The first pick was not the draft's recommendation. The draft recommended a private authority. Section 5.3 was written again for the pick.
 
 ## 7. Calls of mine
 
@@ -400,20 +470,28 @@ Each can be overruled before the plan is written.
 5. **No database picker.** One user has one database.
 6. **g9 adds no tool for the viewer.** Each gap goes to the goal that owns it.
 7. **`hades-viewer dump` is removed.** Its job was to prove the CLI contract, which ends.
-8. **g9 follows g8's person and agent entries.** Two designs must not define one file twice. The viewer holds the person's entry, because only the person commits.
-9. **The certificate check is optional until `--mcp-require-client-certs`.** It is the same pattern as `--mcp-require-accounts`, and no working client is locked out.
-10. **The authority also signs the endpoint's own certificate.** Each client then trusts one file, and a new endpoint certificate needs no copy to each client.
-11. **The authority's certificate is limited to the backend's own names, if the tools allow it.** Claude Code trusts that file for every connection it makes.
-12. **`hades user` makes the keys on the backend host.** The other way is a signing request made on the user's machine. That keeps the key at home and costs two trips.
-13. **Command hooks and a Unix socket.** A file permission is the lock, and it works on every event. An HTTP hook needs a secret and cannot run on `SessionStart`. A state file cannot carry the refresh signal back.
-14. **The packet is sent only when the view changed.** A view that did not change costs no tokens.
-15. **The selected text rides in the packet.** It comes from a document, so it can say anything. It is capped and quoted. The other choice is ids only, which costs the agent one call and loses a selection that was never saved.
-16. **HADES keeps no record of what a hook sent.** Claude Code's transcript holds it. The exchange journal goes with Codex.
-17. **`reading_exchange_context` is removed.** Nothing writes an exchange any more, and a tool must earn its place in every agent's context. The g8 design lists this tool as staying.
-18. **The "Waiting for review" list is g9's.** It is where a proposal shows up, which this goal was asked to design. It is one list and two buttons on g8's operations.
-19. **`claude-setup` prints and does not write.** Claude Code's settings files belong to the person.
-20. **The tray's copy packet loses one sentence.** It says "Resolve IDs for full content and check source versions" (`web/workspace-model.js:64`). That is a direction to an agent.
-21. **The whole Codex chat goes in the step that moves the viewer.** The viewer's chat route needs `hades-core`, which that step drops.
+8. **g9 follows g8's person and agent entries.** Two designs must not define one file twice. One user has two entries, and two processes never use one entry.
+9. **The fingerprint covers the whole certificate, not the key.** The reasons are in 5.3.
+10. **The check reads no field inside a certificate.** No name, no date, no flag. The less of a client's bytes our own code reads, the less there is to get wrong.
+11. **An old certificate is reported, not refused.** The pick named this cost. A hard end date is one comparison to add later, and it would bring a lockout that arrives by calendar.
+12. **An unlisted certificate fails the handshake even while certificates are optional.** One rule in both modes. The other way is to treat it as no certificate, which is a second rule in the security path.
+13. **One fingerprint for each entry.** A second fingerprint during a rotation would be a time when both certificates work.
+14. **A rotation changes the certificate and the token together.** The user's machine then swaps one whole folder and never mixes old and new.
+15. **No TLS session resumption on the endpoint.** Every connection then goes through the check. It costs one full handshake for each connection.
+16. **The certificate check is optional until `--mcp-require-client-certs`.** It is the same pattern as `--mcp-require-accounts`, and no working client is locked out.
+17. **The viewer checks the endpoint with the standard rustls check.** The endpoint's certificate is its only root. The other way is a fingerprint check in the viewer too, which is a second certificate check of our own. The cost of this way: the endpoint's certificate must not be marked as an authority, so it is made again (5.2).
+18. **`hades user` makes the keys on the backend host.** The other way is to make the key on the user's machine and send only the certificate. That keeps the key at home and costs two trips.
+19. **`hades user` makes certificates with `rcgen`.** It is in the build today for tests only, and it uses the same crypto library as the endpoint. It becomes part of the `hades` binary. The other way is to run the `openssl` program, which is one more thing the backend host must have.
+20. **Command hooks and a Unix socket.** A file permission is the lock, and it works on every event. An HTTP hook needs a secret and cannot run on `SessionStart`. A state file cannot carry the refresh signal back.
+21. **The packet is sent only when the view changed.** A view that did not change costs no tokens.
+22. **The packet carries ids and one own name for each thing, and never a path.** The table in 5.5 gives the reasons.
+23. **The selected text rides in the packet.** It comes from a document, so it can say anything. It is capped and quoted. The other choice is ids only, which costs the agent one call and loses a selection that was never saved.
+24. **HADES keeps no record of what a hook sent.** Claude Code's transcript holds it. The exchange journal goes with Codex.
+25. **`reading_exchange_context` is removed, and g9 owns that.** Nothing writes an exchange any more, and a tool must earn its place in every agent's context.
+26. **The "Waiting for review" list is g9's.** It is where a proposal shows up, which this goal was asked to design. It is one list and two buttons on g8's operations.
+27. **`claude-setup` prints and does not write.** Claude Code's settings files belong to the person.
+28. **The tray's copy packet loses one sentence.** It says "Resolve IDs for full content and check source versions" (`web/workspace-model.js:64`). That is a direction to an agent.
+29. **The whole Codex chat goes in the step that moves the viewer.** The viewer's chat route needs `hades-core`, which that step drops.
 
 ## 8. Checks
 
@@ -421,11 +499,12 @@ Each can be overruled before the plan is written.
 
 - With the right certificate and token, a call works.
 - The right token with no certificate is refused with 401. So is the right token with another entry's certificate.
-- A certificate the authority did not sign fails the handshake.
+- A certificate that is on no entry fails the handshake. So does a listed certificate without its key.
 - A classical-only key exchange and TLS 1.2 still fail, with the commands at `docs/mcp-deployment.md:243-246` plus a client certificate.
 - With `--mcp-require-client-certs`, a client with no certificate fails the handshake, and an entry with no fingerprint stops startup by name.
-- After `hades user rotate`, the old certificate is refused and the new one works.
-- Claude Code, started with its certificate variables, lists the tools.
+- Two entries with one fingerprint stop startup. So does a fingerprint in upper case.
+- After `hades user rotate`, and before the daemon restarts, the old pair works and the new one is refused. After the restart it is the other way round.
+- Claude Code, started with its certificate variables, lists the tools on a test endpoint that requires a certificate.
 
 **The viewer on MCP.**
 
@@ -453,44 +532,44 @@ Each can be overruled before the plan is written.
 - The paired session calls a HADES tool. The session list in the front end shows the tool's name within two seconds.
 - Once g8's second step has landed: the agent proposes a note. It shows under "Waiting for review" within two seconds. The person commits it there. The same commit from Claude Code is refused.
 - A test fails if the packet's fixed words contain a directive phrase.
+- A test fails if a packet line holds a path separator outside a quoted string or an id.
 
 ## 9. Proposed build steps
 
 1. **Client certificates on the MCP endpoint, issued by `hades user`.**
    Touches `crates/hades-cli/src/commands/mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs`, the `hades user` command from s35, `docs/mcp-deployment.md`, `deploy/systemd/README.md`.
-   Its first task is to confirm that Claude Code presents its certificate on tool calls (see "Not verified").
-   Check: on a test endpoint, the certificate checks in section 8 pass.
+   The endpoint half comes first and needs only s34. The `hades user` half needs s35.
+   Check: on a test endpoint, the certificate checks in section 8 pass. The last one is run by hand with Claude Code against an endpoint that requires a certificate.
 
 2. **`hades-viewer` speaks MCP and runs on the user's machine, and the Codex chat is removed.**
-   Touches `crates/hades-frontend/` (source, `web/`, `Cargo.toml`), the reading tools in `mcp_server.rs`, every file in the table in 5.6, `docs/frontend-workspace.md`, `docs/viewer-limits.md`, `docs/guided-reading.md`.
+   Touches `crates/hades-frontend/` (source, `web/`, `Cargo.toml`), the reading tools in `mcp_server.rs`, every file in the table in 5.6, `docs/frontend-workspace.md`, `docs/viewer-limits.md`, `docs/guided-reading.md`, the certificate command in `docs/mcp-deployment.md`.
    Check: the viewer checks and the Codex checks in section 8 pass on a machine with no `hades` binary.
 
 3. **Pair the front end with Claude Code by hooks.**
    Touches `crates/hades-frontend/` (the socket, the `hook` and `claude-setup` commands, the session list and the review list in `web/`), `config/examples/`, `docs/frontend-workspace.md`.
    Check: the pairing checks in section 8 pass.
 
-4. **Deploy g9, and retire the tunnel viewer** (depends on g9-tunnel-retire).
+4. **Deploy g9, and retire the tunnel viewer.**
    Touches `deploy/systemd/hades-viewer.service` (removed), `deploy/systemd/README.md` (the interim section goes, a front end install section comes), `docs/installation.md`.
-   Check: the backend runs with `--mcp-require-client-certs`. The laptop's front end and Claude Code each connect with their own certificate. The backend host runs no viewer unit and nothing listens on its port 8088. The laptop holds no ssh forward.
+   Check: the backend runs with `--mcp-require-client-certs` and an endpoint certificate that is not marked as an authority. The laptop's front end and Claude Code each connect with their own entry and their own certificate. The backend host runs no viewer unit and nothing listens on its port 8088. The laptop holds no ssh forward.
 
-Step 1 needs s35. It does not need g8. It adds a certificate to every kind of entry that exists when it is built. Step 2 needs step 1, so the viewer is written once against the final credential. Step 3 needs step 2. Its review list needs g8's second step, and the rest of step 3 does not.
+Step 1 does not need g8. It adds a certificate to every kind of entry that exists when it is built. Step 2 needs step 1, so the viewer is written once against the final credential. Its checks use the person's entry alone. Step 3 needs step 2. Its review list needs g8's second step, and the rest of step 3 does not. Step 4 needs g8's first step, because that step brings the agent entry that Claude Code moves to.
 
 ## Assumes from other goals
 
 - **g7 (s34, s35, s36).** A client entry names an account and a database. `hades user add`, `rotate`, `remove` and `list` exist, with a users folder. g9 adds certificates to that command and that file.
-- **g8.** Its person and agent entries (`agent_of`), and the command that adds an agent entry. Its commit tier, which only the person's entry holds. Its `propose`, `proposals`, `commit` and `decline` operations. The workspace id and name that the packet shows. That one user holds one database, so the viewer needs no picker.
-- **g10.** It decides what becomes of the reading desk, and until then the front end has none. It says how a document's text and bytes reach the page from another machine: originals of up to 8 MiB against a 2 MiB reply, and extraction of up to ten minutes against a 60 second call. It gives the document id and the selection anchor that the packet names.
-- **g11.** It brings back the whole-graph view with a server-side overview. It gives the graph focus that the packet names.
-- **g13.** Its mapper is a mode of `hades-viewer` and shares the viewer's MCP client and the person's credential. Its `home.yaml` keeps the lookup fields of `codebase.yaml`, which two rows in 5.2 need. If g13's first step is built before step 2 here, it writes that MCP client and step 2 takes it over.
+- **g8.** Its person and agent entries (`agent_of`), and the command that adds an agent entry. What an agent may do is decided by HADES through the agent's own entry. Its commit tier, which only the person's entry holds. Its `propose`, `proposals`, `commit` and `decline` operations. The workspace id and name that the packet shows. That one user holds one database, so the viewer needs no picker. Its deploy step moves Claude Code to the agent entry.
+- **g10.** It decides what becomes of the reading desk, and until then the front end has none. It reads a document's text in parts through its own tool, and the original never crosses the network. It owns the packet's lines for an open document. Its last step removes the reading page files g9 leaves, and the `reading_context` and `reading_propose` tools.
+- **g11.** It replaces the graph page g9 builds, and brings back the whole-graph view with a server-side overview. It owns the packet's graph lines, under the rule in 5.5.
+- **g13.** Its mapper is a mode of `hades-viewer` and shares the viewer's MCP client and the person's credential, certificate and token both. Its `home.yaml` keeps the lookup fields of `codebase.yaml`, which two rows in 5.2 need. If g13's first step is built before step 2 here, it writes that MCP client and step 2 takes it over. Every name the front end can show comes from the user's database, and a private folder is never recorded there.
 - **g14.** It owns the backup scripts that name Codex transcript paths.
 
 ## 10. Not verified
 
-- **Whether Claude Code presents its client certificate on MCP tool calls.** Its public network page says the certificate variables apply to the sign-in requests it sends to a remote MCP server. I found no statement about tool calls. If it does not, the agent's entry stays on its token. `--mcp-require-client-certs` then waits until Claude Code can present one, or until the agent's calls go through the local viewer process.
-- **Whether a rustls client accepts the endpoint certificate that is deployed today.** The documented `openssl req -x509` command may mark that certificate as an authority, which rustls refuses for a server. Call 10 replaces that certificate in any case.
-- **The exact rustls 0.23 calls** for an optional client certificate, and how axum 0.8 hands the handshake's certificate to `require_bearer` through `TlsListener`. I wrote both from memory of those libraries.
-- **Whether name limits on the authority's certificate** work in rcgen, rustls and Node together (call 11).
-- **The hook facts.** They come from Claude Code's public hooks page as read on 2026-12-24: the event names, that a `UserPromptSubmit` hook's output is added to context, the cap of 10,000 characters, command hooks on `SessionStart`, the `mcp__<server>__.*` matcher, and `async` for command hooks. I did not read the last part of that page. No hook was run.
-- **The s34 branch.** I read its change to `mcp_clients.rs` only, at commit c66a4c2. It is in review and may change.
-- **The g8 and g13 designs.** I read both drafts, at commits e050cfe and bffe73e. Neither is approved, and both can change. The g10 and g11 designs were not written.
-- **Nothing was run.** Every claim about the code comes from reading files at commit 60b5c6a. `db_lookup` returning a file's chunks in a user database is read from the schema file, not tried.
+- **Claude Code and its certificate, beyond one trial.** The trial is in 5.3: version 2.1.358, an HTTPS MCP server that asked for a certificate and did not require one. The server answered 404, so no tool call was seen. Not tried: a server that requires the certificate, a whole session with tool calls, a key with a passphrase, a second server in the same process, other versions. The behavior is not in Claude Code's documentation, so an update can change it. Step 1 tries it against the real endpoint with a required certificate.
+- **The endpoint certificate that is deployed today.** It was not read. The documented command marks a certificate as an authority, and a rustls client refuses that (5.2). Node accepts a self-signed certificate that is not marked as an authority (5.3). Claude Code itself was not tried with one. Step 1 tries it.
+- **The hook facts.** They come from Claude Code's public hooks page as read on 2026-12-24: the event names, that a `UserPromptSubmit` hook's output is added to context, the cap of 10,000 characters, command hooks on `SessionStart`, the `mcp__<server>__.*` matcher, and `async` for command hooks. The last part of that page was not read. No hook was run.
+- **The s34 branch.** Its endpoint files were read at commit 5ba05c2: `mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs` and `main.rs`. It is in review and may change.
+- **s35.** `hades user` is not built. Its plan was read. The `--client-dir` flag here is written against that plan.
+- **The other designs.** g8 was read at e050cfe, for the shape of its entries only. It is being revised. g10 was read at 139b32b and g11 at 95741ff, for their packet lines and what they assume from g9. g13 was read at b82de82, for what leaves the machine. None is approved.
+- **What was run.** No build and no test of the repository. One scratch program outside it, and `openssl` and Node on scratch files (5.3). Every other claim about the code comes from reading files at commit 60b5c6a. `db_lookup` returning a file's chunks in a user database is read from the schema file, not tried.
