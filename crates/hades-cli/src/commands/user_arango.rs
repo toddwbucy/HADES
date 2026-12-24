@@ -165,6 +165,7 @@ fn segment(name: &str) -> String {
 
 impl UserBackend for RootArango {
     async fn account_exists(&self, account: &str) -> Result<bool> {
+        need_name("account", account)?;
         // 404 for an account that does not exist.
         match self.system.get(&format!("user/{}", segment(account))).await {
             Err(e) if e.is_not_found() => Ok(false),
@@ -176,6 +177,7 @@ impl UserBackend for RootArango {
     }
 
     async fn create_account(&self, account: &str, password: &Password) -> Result<()> {
+        need_name("account", account)?;
         // 409 for a name that is taken. No grant goes with it: a new account
         // holds nothing.
         let body = json!({ "user": account, "passwd": password.expose(), "active": true });
@@ -185,6 +187,7 @@ impl UserBackend for RootArango {
     }
 
     async fn set_password(&self, account: &str, password: &Password) -> Result<()> {
+        need_name("account", account)?;
         // PATCH changes what is named and keeps the grants. PUT replaces the
         // account and would reset them.
         let path = format!("user/{}", segment(account));
@@ -197,6 +200,7 @@ impl UserBackend for RootArango {
     }
 
     async fn delete_account(&self, account: &str) -> Result<bool> {
+        need_name("account", account)?;
         // 404 for an account that does not exist. Its grants go with it.
         let path = format!("user/{}", segment(account));
         match self.system.delete(&path).await {
@@ -229,10 +233,12 @@ impl UserBackend for RootArango {
     }
 
     async fn database_exists(&self, database: &str) -> Result<bool> {
+        need_name("database", database)?;
         Ok(self.databases().await?.iter().any(|name| name == database))
     }
 
     async fn create_database(&self, database: &str) -> Result<()> {
+        need_name("database", database)?;
         // 409 for a name that is taken. Never a `users` field: it would make
         // accounts and grants that no step of the setup knows of.
         self.system
@@ -243,6 +249,7 @@ impl UserBackend for RootArango {
     }
 
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
+        need_name("database", database)?;
         let failed = || format!("the schema of database '{database}' could not be applied");
         let pool = self.pool(database);
         // `db schema init` refuses a schema that holds documents, and a second
@@ -274,6 +281,7 @@ impl UserBackend for RootArango {
     }
 
     async fn read_mark(&self, database: &str) -> Result<Option<Mark>> {
+        need_name("database", database)?;
         // Any 404 is "no mark": the document (1202), the collection (1203) or
         // the database is missing.
         match crud::get_document(&self.pool(database), MARK_COLLECTION, MARK_KEY).await {
@@ -286,6 +294,7 @@ impl UserBackend for RootArango {
     }
 
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()> {
+        need_name("database", database)?;
         let failed = || format!("the mark in database '{database}' could not be written");
         let pool = self.pool(database);
         match crud::create_collection(&pool, MARK_COLLECTION, None).await {
@@ -308,6 +317,8 @@ impl UserBackend for RootArango {
     }
 
     async fn set_grant(&self, account: &str, database: &str, grant: Grant) -> Result<()> {
+        need_name("account", account)?;
+        need_name("database", database)?;
         refuse_unset(account, database, grant)?;
         let path = format!("user/{}/database/{}", segment(account), segment(database));
         let body = json!({ "grant": grant.to_string() });
@@ -319,6 +330,7 @@ impl UserBackend for RootArango {
     }
 
     async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>> {
+        need_name("account", account)?;
         // Without `full=true` the listing holds the effective access, where an
         // explicit `none` and no entry look the same.
         let path = format!("user/{}/database?full=true", segment(account));
@@ -335,6 +347,8 @@ impl UserBackend for RootArango {
         password: &Password,
         database: &str,
     ) -> Result<bool> {
+        need_name("account", account)?;
+        need_name("database", database)?;
         let client = ArangoClient::with_socket(
             self.socket.clone(),
             &segment(database),
@@ -357,6 +371,14 @@ impl UserBackend for RootArango {
             }),
         }
     }
+}
+
+/// Both backends call this before anything else. An empty name changes the
+/// request: `user/` lists every account, so an account named `""` would exist.
+/// `--service-account` and a hand-edited clients file can hold one (s35).
+fn need_name(what: &str, name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "the {what} name is empty");
+    Ok(())
 }
 
 /// Both backends hold to this, so it is written once.
@@ -527,8 +549,12 @@ pub(crate) mod testing {
     /// ArangoDB in memory. What it does is what the contract walk in this
     /// file's tests shows the server doing.
     ///
-    /// One thing the walk does not pin: a grant on a database that does not
-    /// exist is an error here, and the server may accept it.
+    /// What the walk does not pin, so this fake's answer is unproven:
+    /// - a grant on a database that does not exist. It is an error here, and
+    ///   the server may accept it.
+    /// - access through `*`. The walk pins that a grant on `*` is stored and
+    ///   read back. It never logs in through one, and it never tries `*` =
+    ///   `none` beside `rw` on `_system`, which gives access here.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -639,10 +665,12 @@ pub(crate) mod testing {
 
     impl UserBackend for FakeArango {
         async fn account_exists(&self, account: &str) -> Result<bool> {
+            need_name("account", account)?;
             Ok(self.has_account(account))
         }
 
         async fn create_account(&self, account: &str, password: &Password) -> Result<()> {
+            need_name("account", account)?;
             ensure!(
                 !self.has_account(account),
                 "fake ArangoDB: account '{account}' exists"
@@ -653,6 +681,7 @@ pub(crate) mod testing {
         }
 
         async fn set_password(&self, account: &str, password: &Password) -> Result<()> {
+            need_name("account", account)?;
             let mut state = self.0.borrow_mut();
             state.need_account(account)?;
             state.accounts.insert(account.to_owned(), password.clone());
@@ -660,6 +689,7 @@ pub(crate) mod testing {
         }
 
         async fn delete_account(&self, account: &str) -> Result<bool> {
+            need_name("account", account)?;
             let mut state = self.0.borrow_mut();
             state.grants.retain(|(holder, _), _| holder != account);
             Ok(state.accounts.remove(account).is_some())
@@ -670,10 +700,12 @@ pub(crate) mod testing {
         }
 
         async fn database_exists(&self, database: &str) -> Result<bool> {
+            need_name("database", database)?;
             Ok(self.has_database(database))
         }
 
         async fn create_database(&self, database: &str) -> Result<()> {
+            need_name("database", database)?;
             ensure!(
                 !self.has_database(database),
                 "fake ArangoDB: database '{database}' exists"
@@ -686,21 +718,26 @@ pub(crate) mod testing {
         }
 
         async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
+            need_name("database", database)?;
             schema_apply::validate(schema)?;
             self.0.borrow_mut().need_database(database)?.schema_applied = true;
             Ok(())
         }
 
         async fn read_mark(&self, database: &str) -> Result<Option<Mark>> {
+            need_name("database", database)?;
             Ok(self.mark(database))
         }
 
         async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()> {
+            need_name("database", database)?;
             self.0.borrow_mut().need_database(database)?.mark = Some(mark.clone());
             Ok(())
         }
 
         async fn set_grant(&self, account: &str, database: &str, grant: Grant) -> Result<()> {
+            need_name("account", account)?;
+            need_name("database", database)?;
             refuse_unset(account, database, grant)?;
             let mut state = self.0.borrow_mut();
             state.need_account(account)?;
@@ -713,6 +750,7 @@ pub(crate) mod testing {
         }
 
         async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>> {
+            need_name("account", account)?;
             let state = self.0.borrow();
             state.need_account(account)?;
             let names = state.databases.keys().map(String::as_str);
@@ -728,6 +766,8 @@ pub(crate) mod testing {
             password: &Password,
             database: &str,
         ) -> Result<bool> {
+            need_name("account", account)?;
+            need_name("database", database)?;
             let mut state = self.0.borrow_mut();
             if state.accounts.get(account) != Some(password) || !state.has_access(account, database)
             {
@@ -1199,11 +1239,12 @@ mod tests {
         assert!(arango.has_database("kb"), "the lost call had its effect");
         arango.create_database("kb_two").await.unwrap();
 
+        // The right password, but `one` holds no grant.
         assert!(
-            arango
+            !arango
                 .login_works("one", &password, "_system")
                 .await
-                .is_ok()
+                .unwrap()
         );
         assert_eq!(
             arango.calls(),
@@ -1441,6 +1482,97 @@ mod tests {
             );
         }
         assert!(!calls.concat().contains("fake-pw"));
+        // After the check above, which these calls must not satisfy.
+        assert_refused(&empty_name_answers(arango).await);
+    }
+
+    /// Call every method that takes a name with an empty one. Each row is the
+    /// call, the error it must give, and the error it gave.
+    async fn empty_name_answers<B: UserBackend>(
+        arango: &B,
+    ) -> Vec<(&'static str, &'static str, Option<String>)> {
+        const ACCOUNT: &str = "the account name is empty";
+        const DATABASE: &str = "the database name is empty";
+        fn error<T>(result: Result<T>) -> Option<String> {
+            result.err().map(|e| format!("{e:#}"))
+        }
+        let password = Password::new("fake-pw-empty");
+        let schema = schema_apply::parse(SCHEMA).unwrap();
+        let mark = mark("laptop");
+        vec![
+            (
+                "account_exists",
+                ACCOUNT,
+                error(arango.account_exists("").await),
+            ),
+            (
+                "create_account",
+                ACCOUNT,
+                error(arango.create_account("", &password).await),
+            ),
+            (
+                "set_password",
+                ACCOUNT,
+                error(arango.set_password("", &password).await),
+            ),
+            (
+                "delete_account",
+                ACCOUNT,
+                error(arango.delete_account("").await),
+            ),
+            (
+                "database_exists",
+                DATABASE,
+                error(arango.database_exists("").await),
+            ),
+            (
+                "create_database",
+                DATABASE,
+                error(arango.create_database("").await),
+            ),
+            (
+                "apply_schema",
+                DATABASE,
+                error(arango.apply_schema("", &schema).await),
+            ),
+            ("read_mark", DATABASE, error(arango.read_mark("").await)),
+            (
+                "write_mark",
+                DATABASE,
+                error(arango.write_mark("", &mark).await),
+            ),
+            (
+                "set_grant, account",
+                ACCOUNT,
+                error(arango.set_grant("", "kb", Grant::None).await),
+            ),
+            (
+                "set_grant, database",
+                DATABASE,
+                error(arango.set_grant("laptop", "", Grant::None).await),
+            ),
+            (
+                "explicit_grants",
+                ACCOUNT,
+                error(arango.explicit_grants("").await),
+            ),
+            (
+                "login_works, account",
+                ACCOUNT,
+                error(arango.login_works("", &password, "kb").await),
+            ),
+            (
+                "login_works, database",
+                DATABASE,
+                error(arango.login_works("laptop", &password, "").await),
+            ),
+        ]
+    }
+
+    fn assert_refused(answers: &[(&str, &str, Option<String>)]) {
+        for (call, want, got) in answers {
+            assert_eq!(got.as_deref(), Some(*want), "{call}");
+        }
     }
 
     #[tokio::test]
@@ -1652,19 +1784,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_name_sends_no_request() {
+        // More replies than are needed, so a request that does leave is
+        // answered and recorded.
+        let server = Scripted::new(vec![ok(); 30]);
+        let arango = server.connect().await.unwrap();
+        let answers = empty_name_answers(&arango).await;
+        let sent: Vec<String> = server.seen().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(sent, ["GET /_db/_system/_api/user/root"], "only the login");
+        assert_refused(&answers);
+    }
+
+    /// `e` in every format holds no password, as it is or in the header that
+    /// carries it.
+    fn assert_no_secret(e: &anyhow::Error) {
+        use base64::Engine;
+
+        let m = format!("{e} {e:#} {e:?} {e:#?}");
+        assert!(!m.contains("fake-pw") && !m.contains("Basic "), "{m}");
+        for login in ["root:fake-pw-root", "laptop:fake-pw-laptop"] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(login);
+            assert!(!m.contains(&encoded), "{m}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_refusal_names_the_socket_and_no_password() {
         let server = Scripted::new(vec![error(401)]);
-        let m = format!("{:#}", server.connect().await.err().unwrap());
+        let e = server.connect().await.err().unwrap();
+        assert_no_secret(&e);
+        let m = format!("{e:#}");
         let socket = server.socket.display();
         assert!(
             m.contains(&format!("ArangoDB refused the root login on {socket}")),
             "{m}"
         );
-        assert!(!m.contains("fake-pw"), "{m}");
 
         drop(server);
         let server = Scripted::new(vec![error(403)]);
-        let m = format!("{:#}", server.connect().await.err().unwrap());
+        let e = server.connect().await.err().unwrap();
+        assert_no_secret(&e);
+        let m = format!("{e:#}");
         assert!(m.contains("as a HADES proxy does"), "{m}");
 
         // A proxy that lets the first read through still refuses the writes.
@@ -1693,9 +1853,9 @@ mod tests {
             server.socket.display()
         );
         for e in errors {
-            // `{:#?}` too, because it prints the fields of the error inside.
-            let m = format!("{e:#} {e:?} {e:#?}");
-            assert!(m.contains(&want) && !m.contains("fake-pw"), "{m}");
+            assert_no_secret(&e);
+            let m = format!("{e:#}");
+            assert!(m.contains(&want), "{m}");
         }
     }
 
