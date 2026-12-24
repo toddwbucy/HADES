@@ -962,6 +962,49 @@ mod tests {
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
     }
 
+    /// g9: each of the two "require" flags, given alone on the command line,
+    /// turns on its own check and not the other one.
+    #[test]
+    fn each_require_flag_turns_on_only_its_own_check() {
+        use clap::Parser as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The one entry, `test`, has no account and lists no certificate, so
+        // either check refuses it, and the error names the flag that asked.
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        for (flag, accounts, client_certs) in [
+            ("--mcp-require-accounts", true, false),
+            ("--mcp-require-client-certs", false, true),
+        ] {
+            let cli = crate::Cli::try_parse_from([
+                "hades",
+                "daemon",
+                "--mcp-bind",
+                "127.0.0.1:10443",
+                "--mcp-clients-file",
+                clients.to_str().unwrap(),
+                "--mcp-tls-cert",
+                cert.to_str().unwrap(),
+                "--mcp-tls-key",
+                key.to_str().unwrap(),
+                flag,
+            ])
+            .unwrap();
+            let (_, opts) = crate::daemon_options(cli.command).unwrap();
+            let opts = opts.expect("the endpoint is on");
+            let set = (opts.require_accounts, opts.require_client_certs);
+            // Opens no socket: `prepare_mcp` only checks and builds.
+            let error = prepare_mcp(&config, opts)
+                .err()
+                .expect("the entry must stop startup");
+            let m = format!("{error:#}");
+            assert!(m.contains(&format!("and {flag} requires")), "{flag}: {m}");
+            assert_eq!(set, (accounts, client_certs), "{flag}");
+        }
+    }
+
     /// g9: what the clients file and the flag say is what the handshake does.
     /// The app and the TLS config are the ones `prepare_mcp` returns, so a
     /// policy that is loaded and logged but never handed on fails here.

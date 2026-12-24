@@ -407,6 +407,64 @@ impl Cli {
     }
 }
 
+/// The socket path and the MCP options that a parsed `daemon` command asks for.
+/// Apart from the match arm in `run` so that a test can hold each security flag
+/// to the field it sets (g9): two of them are bools side by side, and crossing
+/// them compiles.
+fn daemon_options(
+    command: Commands,
+) -> anyhow::Result<(Option<String>, Option<commands::daemon::McpOptions>)> {
+    let Commands::Daemon {
+        socket,
+        mcp_bind,
+        mcp_clients_file,
+        mcp_tls_cert,
+        mcp_tls_key,
+        mcp_users_dir,
+        mcp_require_accounts,
+        mcp_require_client_certs,
+        mcp_token_file,
+        mcp_dbs,
+        mcp_db_prefixes,
+        mcp_ingest_roots,
+        mcp_attach_roots,
+        mcp_guided_reading,
+        mcp_allowed_origins,
+    } = command
+    else {
+        anyhow::bail!("not the daemon command");
+    };
+    let on = commands::daemon::check_mcp_flags(
+        mcp_bind.as_deref(),
+        mcp_clients_file.as_deref(),
+        mcp_tls_cert.as_deref(),
+        mcp_tls_key.as_deref(),
+        mcp_token_file.as_deref(),
+    )?;
+    let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
+        (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
+            Some(commands::daemon::McpOptions {
+                guided_reading: mcp_guided_reading,
+                bind,
+                clients_file,
+                tls_cert,
+                tls_key,
+                users_dir: mcp_users_dir,
+                require_accounts: mcp_require_accounts,
+                require_client_certs: mcp_require_client_certs,
+                extra_dbs: mcp_dbs,
+                provision_db_prefixes: mcp_db_prefixes,
+                provision_ingest_roots: mcp_ingest_roots,
+                attach_roots: mcp_attach_roots,
+                allowed_origins: mcp_allowed_origins,
+            })
+        }
+        // check_mcp_flags returned false, or refused every other mix.
+        _ => None,
+    };
+    Ok((socket, mcp))
+}
+
 /// Process entry. Errors that carry a proxy code (s12b) are reported with it;
 /// every other error leaves the way `main` returning `Err` always did.
 fn main() -> std::process::ExitCode {
@@ -812,52 +870,9 @@ fn run() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
         }
-        Commands::Daemon {
-            socket,
-            mcp_bind,
-            mcp_clients_file,
-            mcp_tls_cert,
-            mcp_tls_key,
-            mcp_users_dir,
-            mcp_require_accounts,
-            mcp_require_client_certs,
-            mcp_token_file,
-            mcp_dbs,
-            mcp_db_prefixes,
-            mcp_ingest_roots,
-            mcp_attach_roots,
-            mcp_guided_reading,
-            mcp_allowed_origins,
-        } => {
+        command @ Commands::Daemon { .. } => {
             init_tracing();
-            let on = commands::daemon::check_mcp_flags(
-                mcp_bind.as_deref(),
-                mcp_clients_file.as_deref(),
-                mcp_tls_cert.as_deref(),
-                mcp_tls_key.as_deref(),
-                mcp_token_file.as_deref(),
-            )?;
-            let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
-                (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
-                    Some(commands::daemon::McpOptions {
-                        guided_reading: mcp_guided_reading,
-                        bind,
-                        clients_file,
-                        tls_cert,
-                        tls_key,
-                        users_dir: mcp_users_dir,
-                        require_accounts: mcp_require_accounts,
-                        require_client_certs: mcp_require_client_certs,
-                        extra_dbs: mcp_dbs,
-                        provision_db_prefixes: mcp_db_prefixes,
-                        provision_ingest_roots: mcp_ingest_roots,
-                        attach_roots: mcp_attach_roots,
-                        allowed_origins: mcp_allowed_origins,
-                    })
-                }
-                // check_mcp_flags returned false, or refused every other mix.
-                _ => None,
-            };
+            let (socket, mcp) = daemon_options(command)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::daemon::run(&config, socket.as_deref(), mcp))
         }
