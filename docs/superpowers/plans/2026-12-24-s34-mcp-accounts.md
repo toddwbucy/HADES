@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-24-g7-user-owned-databases-design.md`, sections 1, 2, 3 and 6, and the Checks that belong to them. The owner approved it on the hub as q-my1s738j (2026-12-24).
 
-**Not in this plan:** the `hades user` admin command (spec section 4, step s35), and the VM 180 deploy with the laptop as first user (step s36). Until s35, a test or an operator makes accounts and grants by hand.
+**Not in this plan:** the `hades user` admin command (spec section 4, step s35), and the VM 180 deploy with the laptop as first user (step s36). Until s35, a test or an operator makes accounts and grants by hand. The user setup runbook in `deploy/systemd/README.md` and the pointer in `docs/installation.md` (spec section 7) land with s35, when the command they describe exists.
 
 ## Global Constraints
 
@@ -113,7 +113,7 @@ git commit -m "Give the database password a type that prints as hidden (s34)"
 ### Task 2: A client with an account provisions its own database only
 
 **Files:**
-- Modify: `crates/hades-core/src/service.rs:48-80` (the struct), `:110-148` (three constructors), `:151-169` (`permits_database`), `:427-476` (the gate and the create arm)
+- Modify: `crates/hades-core/src/service.rs:49-88` (the struct), `:110-148` (three constructors), `:151-169` (`permits_database`), `:429-476` (the gate and the create arm)
 - Test: the `provisioning_target_tests` module in the same file
 
 **Interfaces:**
@@ -184,6 +184,13 @@ async fn an_account_client_creates_no_database() {
     let error = refused(own(Some("alpha_kb")), Some("alpha_kb"), create).await;
     assert!(error.contains("creates none"), "{error}");
 }
+
+#[tokio::test]
+async fn an_account_client_cannot_force_a_reseed_of_its_own_database() {
+    // The own-database rule lets the call through, and the #193 rule stops it.
+    let error = refused(own(Some("fixture")), Some("fixture"), schema_init(true)).await;
+    assert!(error.contains("hades db schema init --force"), "{error}");
+}
 ```
 
 - [ ] **Step 2: Run them**
@@ -210,7 +217,7 @@ git commit -m "Gate an account client's provisioning writes on its own database 
 ### Task 3: `arango_user` in the clients file
 
 **Files:**
-- Modify: `crates/hades-cli/src/commands/mcp_clients.rs:38-57` (`Client`, `FileEntry`), `:92-154` (`load`), `:157-185` (test builders), `:216-237` (`policy_for`)
+- Modify: `crates/hades-cli/src/commands/mcp_clients.rs:40-57` (`Client`, `FileEntry`), `:78-154` (`load`), `:160-185` (test builders), `:216-237` (`policy_for`)
 - Test: the `tests` module in the same file
 
 **Interfaces:**
@@ -339,7 +346,9 @@ impl AccountSet {
   - the password is empty after the newline is removed
 - With no account in the clients file, `load` succeeds with an empty set and never looks at `users_dir`.
 
-- [ ] **Step 1: Write the failing tests.** A helper writes a users folder in a `tempfile::tempdir()` and sets file modes with `PermissionsExt`. Clients come from `ClientSet::from_entries(...).with_account(...)`.
+- [ ] **Step 1: Write the failing tests.** Two helpers in the test module:
+  - `users_dir(files: &[(&str, &str, u32)]) -> tempfile::TempDir` writes one `<account>.password` per entry, with that content and that mode (`PermissionsExt`).
+  - `one_account(name: &str) -> ClientSet` is one `read` client called `name` whose account is also `name`, built with `ClientSet::from_entries(...).with_account(...)`.
 
 ```rust
 #[test]
@@ -394,15 +403,15 @@ git commit -m "Read each client's ArangoDB password from its own file at startup
 ### Task 5: A call runs as the caller's account, in its own database
 
 **Files:**
-- Modify: `crates/hades-cli/src/commands/mcp_server.rs:116-168` (`ClientPolicies`), `:267-366` (`PoolCache`), `:378-392` (`Authority`, `DbTarget`), `:1158-1192` (`call`)
-- Test: the `tests` module in the same file, beside the s30 allowlist tests at `:2540`
+- Modify: `crates/hades-cli/src/commands/mcp_server.rs:116-168` (`ClientPolicies`), `:267-366` (`PoolCache`), `:378-392` (`Authority`, `DbTarget`), `:1149-1192` (`call`)
+- Test: the `tests` module in the same file, beside the s30 allowlist tests at `:2544`
 
 **Interfaces:**
 - Consumes: `AccountSet`, `Account` (Task 4).
 - Produces:
   - `Authority.account: Option<Arc<Account>>`
   - `DbTarget.account: Option<Arc<Account>>`. `DbTarget` keeps its derives. Existing literals add `account: None`.
-  - `ClientPolicies::new(clients: ClientSet, accounts: &AccountSet, endpoint: &ConnectionPolicy) -> Result<Self>`. `ClientPolicies::single` sets `account: None`.
+  - `ClientPolicies::new(clients: ClientSet, accounts: &AccountSet, endpoint: &ConnectionPolicy) -> Result<Self>`, one new argument on the signature at `:125`. `ClientPolicies::single` sets `account: None`.
   - `call` copies `Authority.account` into the `DbTarget`.
 - `PoolCache::entry_for` when `target.account` is `Some(account)`:
   - Own database is `target.client_default`. If it is `None`, refuse with exactly `this client holds no database`.
@@ -513,8 +522,8 @@ git commit -m "Run each MCP call as the caller's account, in its own database on
 ### Task 6: The two flags and the startup wiring
 
 **Files:**
-- Modify: `crates/hades-cli/src/main.rs:214-300` (the `Daemon` flags), `:788-830` (building `McpOptions`), the `format_contract_tests` module
-- Modify: `crates/hades-cli/src/commands/daemon.rs:33-65` (`McpOptions`), `:292-338` (`prepare_mcp`)
+- Modify: `crates/hades-cli/src/main.rs:214-300` (the `Daemon` flags), `:787-830` (building `McpOptions`), the `format_contract_tests` module
+- Modify: `crates/hades-cli/src/commands/daemon.rs:34-65` (`McpOptions`), `:292-338` (`prepare_mcp`)
 
 **Interfaces:**
 - Consumes: `AccountSet::load`, `ClientPolicies::new` (Tasks 4 and 5).
@@ -599,7 +608,8 @@ pub struct AccountFixture {
 }
 
 impl AccountFixture {
-    /// A client that logs in as `account` and targets `database`.
+    /// A client that logs in as `account` and targets `database`, built with
+    /// `ArangoClient::with_socket` (`db/transport.rs:212`).
     pub fn client(&self, account: &TestAccount, database: &str) -> ArangoClient;
 }
 
@@ -720,7 +730,7 @@ The test, `account_wall_over_mcp`. Model the daemon start, the stand-in embedder
   - Flags: `--mcp-users-dir`, `--mcp-require-accounts`, `--mcp-ingest-root <tree>`, and `--mcp-db-prefix zz_unused_`, a prefix that matches neither user database.
 - Assertions:
   1. As alpha, `db_schema_init` with no `db` succeeds. Its database matches no prefix, so the own-database rule let it through.
-  2. As alpha, `ingest_start` with no `db` on a small tree, waited to completion, succeeds. Then `fx.client(&fx.a, &fx.a.database)` counts more than zero rows in the collection the ingest fills, and the same collection does not exist in `fx.b.database` (checked as `fx.b`).
+  2. As alpha, `ingest_start` with no `db` on a small tree, waited to completion, succeeds. Then `fx.client(&fx.a, &fx.a.database)` counts more than zero rows in the collection the ingest fills, and the same collection does not exist in `fx.b.database` (checked as `fx.b`). The daemon's own login holds `none` on that database, so only a child process that logged in as alpha could have written those rows. This is the test the spec asks for on the sealed config.
   3. As alpha, `ingest_start` and a read tool, each naming `fx.b.database`, return `isError: true` with exactly `database '<b>' is not held for this client (held: <a>)`.
   4. As alpha, a read tool naming `fx.shared.database`, the endpoint default, gets the same refusal form.
   5. As alpha, `db_create_database` named `zz_unused_x` answers `ACCESS_DENIED` with "creates none". Afterwards `fx.client(&fx.shared, "_system")` lists no database of that name.
