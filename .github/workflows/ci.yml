@@ -189,6 +189,10 @@ jobs:
           docker pull "$(python3 -c "import runpy; print(runpy.run_path('scripts/test_isolated_database.py')['IMAGE'])")"
       - name: Strict disposable database contracts
         run: python3 scripts/test_isolated_database.py --docker
+      # The server above runs with logins off, so no grant can refuse anything
+      # there. This one has them on, and proves ArangoDB is the wall (s34).
+      - name: Account wall contracts with logins on
+        run: python3 scripts/test_isolated_database.py --docker --accounts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
