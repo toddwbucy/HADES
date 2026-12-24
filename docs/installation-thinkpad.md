@@ -562,6 +562,8 @@ that preference automatically. Use **Resume** if the conversation was disconnect
 by the daemon restart. Reading removal/restoration and duplicate prevention are
 described in [Guided document reading](guided-reading.md).
 
+> g9 step 2 removed the conversation controls named here (December 2026).
+
 Deployment checks issued no research mutations or model messages. Functional
 mutation tests ran separately against disposable databases before merging.
 Local evidence is in `.local-install/reading-desk-deployment.json`,
@@ -906,9 +908,10 @@ The step checks the build's hashes and refuses unless `~/.local/bin` holds eithe
 the old executables, `hades.yaml` and a `before.json` snapshot; the preflight, which
 must report zero active conversations; the viewer and the daemon stopped; a staged
 install; the daemon's readiness check; and the
-[post-install checks](#post-install-checks-for-52d04d4) with the new hashes and without
-`check-installed-workspace-chat.cjs`, which left the step with the chat (g9 step 2). It records
-the backup directory as the marker `install-main.backup` before stopping anything, and
+[post-install checks](#post-install-checks-for-52d04d4) with the new hashes, except
+`check-installed-workspace-chat.cjs`: the `09df08f` build still contains the reading
+chat, and since g9 step 2 the step no longer checks it. The step records the backup
+directory as the marker `install-main.backup` before stopping anything, and
 `install-main.checked` once the checks pass. A re-run after a failure finds the new
 executables and the backup marker, starts the daemon and the viewer if they are
 stopped, and repeats the checks. If the executables were installed some other way, the
@@ -1058,7 +1061,7 @@ completed one:
    then a content digest per collection (`contents-source.json`,
    `contents-backup.json`). The digest is the manifest's own: SHA-256 of the documents
    sorted by `_key`, without `_rev`, as canonical JSON. Counts alone cannot see a
-   record updated in place, as a desk action updates its session. A reading
+   record updated in place, as extracting an archived source updates its row. A reading
    changed after the backup, or a resume days later over a changed desk, fails here;
    the step removes the final backup's markers, so the re-run takes a fresh one.
 3. The final backup verified in isolation (`conveyance-kg-final-verify-result.json`);
