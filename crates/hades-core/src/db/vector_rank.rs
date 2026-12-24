@@ -21,6 +21,7 @@ use super::vector_index::{
     VECTOR_FIELD, VectorSource, candidates, index_name, n_probe, trained_count,
 };
 use crate::config::VectorIndexConfig;
+use crate::embedding_profile::admission;
 use crate::retrieval::TopK;
 
 /// Work bound for exact scanning; memory is bounded independently by pages and top-K.
@@ -381,6 +382,13 @@ pub enum VerifyError {
 }
 
 /// The share of the scan's rows that the index returned too.
+///
+/// Counted by `chunk_key`, which has to be unique within an answer. It is
+/// because every writer of a vector row derives the row's `_key` from that key
+/// (`keys::embedding_key`, `keys::figure_embedding_key`, and the same value on
+/// the managed paths), so a second row for one chunk replaces the first or is
+/// refused. No index on the collection enforces it: a row inserted by hand
+/// could repeat a key.
 pub fn overlap(by_index: &[Value], by_scan: &[Value]) -> f64 {
     if by_scan.is_empty() {
         return 1.0;
@@ -469,6 +477,14 @@ pub async fn verify(
     required_overlap: f64,
 ) -> Result<VerifyReport, VerifyError> {
     let collection = source.collection.to_string();
+    // Search scans there whatever is on the collection, and `create-index` skips
+    // it, so `no_index` would send the operator the wrong way.
+    if admission::is_managed(pool).await? {
+        return Err(VerifyError::NoIndex {
+            collection,
+            reason: "managed_database",
+        });
+    }
     let vectors = crud::count_collection_via(pool.writer(), source.collection).await?;
     if vectors == 0 {
         return Err(VerifyError::NoIndex {
@@ -484,14 +500,13 @@ pub async fn verify(
     }
     // More probes than rows would rank the same row again.
     let probes = u64::from(probes.max(1)).min(vectors);
-    let step = vectors / probes;
 
     let mut index = None;
     let mut overlaps = Vec::new();
     let (mut index_times, mut scan_times) = (Vec::new(), Vec::new());
     let (mut identical, mut fallbacks) = (0, 0);
     for i in 0..probes {
-        let probe = probe_at(pool, source, i * step).await?;
+        let probe = probe_at(pool, source, i * vectors / probes).await?;
         if index.is_none() {
             let indexes = index::list_indexes_via(pool.writer(), source.collection).await?;
             match choose_path(Ranking::Auto, &indexes, probe.embedding.len()) {
@@ -543,6 +558,7 @@ mod tests {
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::ArangoClient;
     use crate::db::collections::CollectionProfile;
+    use crate::embedding_profile::store::COLLECTION;
 
     fn vec_index(name: &str, dimension: u64, metric: &str, state: Option<&str>) -> IndexInfo {
         serde_json::from_value(json!({
@@ -884,13 +900,22 @@ mod tests {
         page(vec![json!({"model": model, "embedding": vector})])
     }
 
-    /// [`verify`] on a mock whose read-only route is down.
+    /// [`verify`] on a database that is not managed, which the mock answers for
+    /// by itself.
     async fn verified(
         replies: Vec<Reply>,
         probes: u32,
         limit: u32,
     ) -> (Result<VerifyReport, VerifyError>, Vec<(String, Value)>) {
-        let mut mock = Mock::new(replies).await;
+        verified_on(Mock::new(replies).await, probes, limit).await
+    }
+
+    /// [`verify`] on a mock whose read-only route is down.
+    async fn verified_on(
+        mut mock: Mock,
+        probes: u32,
+        limit: u32,
+    ) -> (Result<VerifyReport, VerifyError>, Vec<(String, Value)>) {
         let absent = mock._dir.path().join("absent.sock");
         let reader = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
         mock.pool = ArangoPool::new(reader, mock.pool.writer().clone());
@@ -994,21 +1019,54 @@ mod tests {
 
     #[tokio::test]
     async fn verify_spreads_its_probes_through_the_collection() {
-        let mut replies = vec![count(9)];
-        for i in 0..2 {
-            replies.push(probe("m", [1.0, 0.0]));
-            if i == 0 {
-                replies.push(listed(9));
+        // Five rows and three probes: also with fewer than twice as many rows
+        // as probes, the last rows have to be reached.
+        for (rows, probes, expected) in [(9, 2, vec![0, 4]), (5, 3, vec![0, 1, 3])] {
+            let mut replies = vec![count(rows)];
+            for i in 0..probes {
+                replies.push(probe("m", [1.0, 0.0]));
+                if i == 0 {
+                    replies.push(listed(rows));
+                }
+                replies.extend([listed(rows), page(best(2, "k1")), page(best(2, "k1"))]);
             }
-            replies.extend([listed(9), page(best(2, "k1")), page(best(2, "k1"))]);
+            let (report, seen) = verified(replies, probes, 2).await;
+            assert_eq!(report.unwrap().probes, probes);
+            let offsets: Vec<_> = seen
+                .iter()
+                .filter_map(|(_, body)| body["bindVars"]["offset"].as_u64())
+                .collect();
+            assert_eq!(offsets, expected, "{rows} rows");
         }
-        let (report, seen) = verified(replies, 2, 2).await;
-        assert_eq!(report.unwrap().probes, 2);
-        let offsets: Vec<_> = seen
-            .iter()
-            .filter_map(|(_, body)| body["bindVars"].get("offset"))
-            .collect();
-        assert_eq!(offsets, [0, 4]);
+    }
+
+    /// Search never uses an index there, so neither the missing one nor one
+    /// built by hand is what the operator has to hear about.
+    #[tokio::test]
+    async fn verify_refuses_a_managed_database_before_it_reads_anything_else() {
+        let managed = Reply::page(json!({"name": COLLECTION, "type": 2}));
+        let mock = Mock::with_policy_responses(vec![managed]).await;
+        let (answer, seen) = verified_on(mock, 8, 10).await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifyError::NoIndex {
+                    reason: "managed_database",
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            requests(&seen),
+            [format!("GET collection/{COLLECTION}/properties")]
+        );
+
+        // Not knowing is an error, and not a database that is not managed.
+        let mock = Mock::with_policy_responses(vec![refused(403, 11)]).await;
+        let (failed, seen) = verified_on(mock, 8, 10).await;
+        assert!(matches!(failed, Err(VerifyError::Db(_))), "{failed:?}");
+        assert_eq!(seen.len(), 1);
     }
 
     #[tokio::test]

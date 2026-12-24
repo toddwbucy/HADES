@@ -22,6 +22,16 @@ async fn run_root_with_vectors(
     pages: Vec<Value>,
     vectors: Vec<Vec<f32>>,
 ) -> (std::process::Output, Vec<String>) {
+    let (output, calls) = run_recorded(args, pages, vectors).await;
+    (output, calls.into_iter().map(|(call, _)| call).collect())
+}
+
+/// The output, and every request with its body (`null` for one without).
+async fn run_recorded(
+    args: &[&str],
+    pages: Vec<Value>,
+    vectors: Vec<Vec<f32>>,
+) -> (std::process::Output, Vec<(String, Value)>) {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("db.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -44,11 +54,14 @@ async fn run_root_with_vectors(
                 return (axum::http::StatusCode::NOT_FOUND,
                     Json(json!({"error":true,"code":404,"errorNum":1203,"errorMessage":"collection not found"}))).into_response();
             }
-            calls
-                .lock()
-                .unwrap()
-                .push(format!("{method} {}", request.uri().path()));
-            if method == "DELETE" {
+            let call = format!("{method} {}", request.uri().path());
+            let delete = method == "DELETE";
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            calls.lock().unwrap().push((call, body));
+            if delete {
                 Json(json!({"error":false})).into_response()
             } else {
                 let mut response = responses
@@ -1055,6 +1068,71 @@ async fn index_verify_exits_by_what_it_measured() {
         );
         assert_eq!(calls, [count, cursor, index, index, cursor, cursor]);
     }
+}
+
+/// s32: every argument reaches the check, each in its own place. All four
+/// differ from their defaults and from one another.
+#[tokio::test]
+async fn index_verify_passes_each_argument_where_it_belongs() {
+    let page = |rows: Vec<Value>| json!({"result":rows,"hasMore":false});
+    let ranked = |keys: [&str; 3]| {
+        let rows = keys.iter().enumerate().map(|(i, key)| {
+            json!({"chunk_key":key,"file_key":"file","model":"m",
+                "dimension":2,"embedding":[1.0, 0.1 * i as f64]})
+        });
+        page(rows.collect())
+    };
+    let list = json!({"indexes":[{"id":"codebase_embeddings/1","name":"hades_vec_5",
+        "type":"vector","fields":["embedding"],
+        "params":{"metric":"cosine","dimension":2,"nLists":1}}]});
+    let mut pages = vec![json!({"count":5})];
+    for probe in 0..2 {
+        pages.push(page(vec![json!({"model":"m","embedding":[1.0,0.0]})]));
+        if probe == 0 {
+            pages.push(list.clone());
+        }
+        pages.extend([
+            list.clone(),
+            ranked(["a", "b", "x"]),
+            ranked(["a", "b", "c"]),
+        ]);
+    }
+    let args = [
+        "db",
+        "index-verify",
+        "-c",
+        "codebase_embeddings",
+        "--probes",
+        "2",
+        "--limit",
+        "3",
+        "--min-overlap",
+        "0.5",
+    ];
+    let (output, calls) = run_recorded(&args, pages, Vec::new()).await;
+    // Two of three rows are shared, which passes at 0.5 and not at 0.95.
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = &envelope["data"];
+    assert_eq!(report["collection"], "codebase_embeddings");
+    assert_eq!(report["probes"], 2);
+    assert_eq!(report["limit"], 3);
+    assert_eq!(report["required_overlap"], 0.5);
+
+    assert_eq!(
+        calls[0].0,
+        "GET /_db/fixture/_api/collection/codebase_embeddings/count"
+    );
+    let bound = |name: &str| -> Vec<Value> {
+        calls
+            .iter()
+            .filter_map(|(_, body)| body["bindVars"].get(name).cloned())
+            .collect()
+    };
+    assert_eq!(bound("@embeddings"), ["codebase_embeddings"; 6]);
+    assert_eq!(bound("offset"), [0, 2]);
+    // The index is asked for the limit and 16 more.
+    assert_eq!(bound("candidates"), [19, 19]);
 }
 
 /// s32: a refusal is an error envelope that names the collection and the reason.
