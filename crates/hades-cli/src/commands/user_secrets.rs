@@ -140,4 +140,53 @@ mod tests {
             "{m}"
         );
     }
+
+    /// Whoever can change what a link points at would choose the password that
+    /// is sent as root, so the link itself is refused (s35).
+    #[test]
+    fn a_link_as_the_root_password_file_is_refused_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pw");
+        let link = dir.path().join("root.pw");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The same answer for no target, one that is wrong and one that would
+        // pass alone: nothing about the target is looked at.
+        for mode in [None, Some(0o644), Some(0o600)] {
+            if let Some(mode) = mode {
+                std::fs::write(&target, "linked-s3cret\n").unwrap();
+                std::fs::set_permissions(&target, Permissions::from_mode(mode)).unwrap();
+            }
+            let m = format!("{:#}", root_password(Some(&link), None).unwrap_err());
+            assert!(
+                m.contains("the ArangoDB root user") && m.contains("is not a regular file"),
+                "{mode:?}: {m}"
+            );
+            assert!(m.contains("root.pw") && !m.contains("s3cret"), "{m}");
+        }
+    }
+
+    /// On a thread, so a version that waits for a writer fails this test
+    /// instead of stopping the run (s35).
+    #[test]
+    fn a_fifo_as_the_root_password_file_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.pw");
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(format!(
+                "{:#}",
+                root_password(Some(&path), None).unwrap_err()
+            ));
+        });
+        let m = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("root_password waited on a FIFO");
+        assert!(
+            m.contains("the ArangoDB root user") && m.contains("is not a regular file"),
+            "{m}"
+        );
+    }
 }
