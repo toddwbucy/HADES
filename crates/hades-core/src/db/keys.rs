@@ -35,6 +35,16 @@ const MAX_KEY_LEN: usize = 254;
 /// `_chunk_{index}_emb` with a 20-digit index. `_fig_{index}_emb` is shorter.
 const LONGEST_DOCUMENT_KEY_SUFFIX: usize = "_chunk_".len() + 20 + "_emb".len();
 
+/// The longest document key kept as the rule before s38 gave it, 244 bytes.
+///
+/// A stored document always has a picture or a passage beside it, written in
+/// the same transaction. The least it can have is one picture and no text, and
+/// then the longest key built from it is `{key}_fig_0_emb` (a first passage
+/// needs two bytes more). Past this length that key was refused and the
+/// transaction with it, so no document can be sitting under such a key and
+/// changing it moves nothing (s38).
+const LONGEST_KEPT_DOCUMENT_KEY: usize = MAX_KEY_LEN - "_fig_0_emb".len();
+
 /// Characters ArangoDB documents as legal in a `_key`.
 fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
@@ -64,8 +74,9 @@ fn is_key_char(c: char) -> bool {
 /// This is the one rule for turning a document's path into a key. Every caller
 /// that writes or looks up a document by its path goes through here.
 ///
-/// 1. Drop the extension and apply [`normalize_document_key`]. If that is a
-///    legal key it is the answer, byte for byte. Ingest finds the stored
+/// 1. Drop the extension and apply [`normalize_document_key`]. If a document
+///    can be stored under that, it is the answer, byte for byte: it is legal
+///    and at most `LONGEST_KEPT_DOCUMENT_KEY` bytes. Ingest finds the stored
 ///    document again by this key, so a key that moved would store every
 ///    document a second time.
 /// 2. Otherwise the old rule could never have stored the file, and the key is
@@ -92,8 +103,10 @@ fn is_key_char(c: char) -> bool {
 /// both were ingested with a root or both without, because it compares the
 /// source it recorded.
 ///
-/// A legal key is returned even when it is so long that its chunk keys pass 254
-/// bytes, since step 1 wins; only a fixed key reserves room for them.
+/// Only a fixed key reserves room for every chunk. A kept key a few bytes under
+/// the limit can still be too long for a document with text or many passages,
+/// which fails as before. It stays, because a smaller document can be stored
+/// under it.
 ///
 /// # Examples
 /// ```
@@ -110,7 +123,7 @@ pub fn document_path_key(rel_path: &Path) -> String {
     let stem = stem.to_string_lossy();
     let key = normalize_document_key(&stem);
     // `.` and `..` cannot come out of the normalization, which maps every dot.
-    if (1..=MAX_KEY_LEN).contains(&key.len()) && key.chars().all(is_key_char) {
+    if (1..=LONGEST_KEPT_DOCUMENT_KEY).contains(&key.len()) && key.chars().all(is_key_char) {
         return key;
     }
 
@@ -462,7 +475,9 @@ mod tests {
     }
 
     /// The rule for a document path as it stood before s38, kept as the oracle:
-    /// a stored document is found again only under the key this gave it.
+    /// the key ingest looked a document up by. The pipeline then stripped once
+    /// more, which moved only names with two touching version suffixes, such as
+    /// `ipv6v2`; their ingest never completed.
     fn document_path_key_before_s38(rel_path: &str) -> String {
         let rel = Path::new(rel_path).with_extension("");
         let rel = rel.to_string_lossy();
@@ -597,15 +612,39 @@ mod tests {
             assert_eq!(document_path_key_before_s38(path), key, "oracle: {path}");
             assert_eq!(document_path_key(Path::new(path)), key, "{path}");
         }
-        // The longest key ArangoDB takes, and one byte more.
-        let at_limit = format!("{}.md", "n".repeat(254));
-        assert_eq!(document_path_key(Path::new(&at_limit)), "n".repeat(254));
-        let over = format!("{}.md", "n".repeat(255));
-        assert_ne!(document_path_key(Path::new(&over)), "n".repeat(255));
+    }
+
+    /// 244 bytes is the longest key a stored document can have: a picture with
+    /// no text, whose longest key is `{key}_fig_0_emb`. From 245 up nothing was
+    /// ever stored, so those are fixed, and every key they lead to fits.
+    #[test]
+    fn an_old_key_is_kept_exactly_while_a_document_could_be_stored_under_it() {
+        let shortest_longest = |key: &str| figure_embedding_key(&figure_key(key, 0)).len();
+        let kept = "n".repeat(244);
+        assert_eq!(shortest_longest(&kept), 254);
+        assert_eq!(document_path_key(Path::new(&format!("{kept}.md"))), kept);
+
+        for length in [245, 254, 255] {
+            let old = "n".repeat(length);
+            assert!(shortest_longest(&old) > 254);
+            let key = document_path_key(Path::new(&format!("{old}.md")));
+            assert_ne!(key, old, "{length}");
+            let chunk = chunk_key(&key, usize::MAX);
+            let figure = figure_key(&key, usize::MAX);
+            for derived in [
+                embedding_key(&chunk),
+                figure_embedding_key(&figure),
+                chunk,
+                figure,
+                key,
+            ] {
+                assert_legal_key(&derived);
+            }
+        }
     }
 
     /// Random paths from an alphabet that is mostly legal: wherever the rule
-    /// before s38 gave a legal key the new one gives the same bytes, and
+    /// before s38 gave a key a document could be stored under, the new one gives the same bytes, and
     /// everywhere else it gives a legal one.
     #[test]
     fn generated_paths_keep_every_key_that_was_legal() {
@@ -631,11 +670,11 @@ mod tests {
             let before = document_path_key_before_s38(&path);
             let now = document_path_key(Path::new(&path));
             assert_legal_key(&now);
-            let was_legal = (1..=254).contains(&before.len())
+            let was_kept = (1..=244).contains(&before.len())
                 && before
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "_-:.@()+,=;$!*'%".contains(c));
-            if was_legal {
+            if was_kept {
                 assert_eq!(now, before, "{path:?}");
                 kept += 1;
             } else {

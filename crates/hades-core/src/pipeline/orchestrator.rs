@@ -1213,16 +1213,18 @@ mod tests {
     /// bytes. `ipv6v2.md` is keyed `ipv6`; read as a raw identifier once more,
     /// that lost a second version suffix and was stored as `ip`.
     #[tokio::test]
-    async fn the_pipeline_stores_under_the_key_it_is_given() {
+    async fn the_pipeline_never_rewrites_the_key_it_is_given() {
         let (dir, db) = crate::db::segment::harness::unreachable_pool();
         let socket = dir.path().join("service.sock");
-        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let pipeline = Pipeline::new(
             ExtractionClient::connect_unix_at(&socket).await.unwrap(),
             EmbeddingClient::connect_unix_at(&socket).await.unwrap(),
             db,
             PipelineConfig::default(),
         );
+        // Nothing answers from here on, so an extraction fails at once.
+        drop(listener);
         let path = Path::new("ipv6v2.md");
         let key = keys::document_path_key(path);
         assert_eq!(key, "ipv6");
@@ -1234,6 +1236,14 @@ mod tests {
         assert_eq!(single.doc_key, key);
         let batch = pipeline.process_batch(&[(path, &key)], &chunker).await;
         assert_eq!(batch.results[0].doc_key, key);
+        // `process_batch` stops at its admission check when no database
+        // answers, so the group behind it is called directly.
+        let mut results = Vec::new();
+        pipeline
+            .process_group(&[(path, &key)], &chunker, &mut results)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_key, key);
     }
 
     /// s37: a document key derived from a file name is checked before the

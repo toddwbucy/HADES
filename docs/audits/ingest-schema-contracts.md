@@ -53,8 +53,12 @@ Explicit ID wins; otherwise a root-relative extensionless path is normalized,
 with out-of-root inputs falling back to a stem with a warning. Normalization
 strips a trailing version suffix and replaces dots/slashes with underscores;
 this is not a collision-free encoding. Since s38 a path whose normalized form is
-not a legal key gets a sanitized form plus a digest of the whole path instead
-(`db::keys::document_path_key`); every legal key is unchanged. Paths are canonicalized before extraction.
+not a legal key, or is longer than the 244 bytes a document could be stored under,
+gets a sanitized form plus a digest of the whole path instead
+(`db::keys::document_path_key`); every other key is unchanged. Before s38 the
+pipeline stripped a second touching version suffix, so `ipv6v2.md` was stored as
+`ip`; it is now `ipv6`, and an old copy stays until it is purged (see the README).
+Paths are canonicalized before extraction.
 Existing relative identities are compared where both are available; otherwise
 absolute identities are compared only when neither side has a relative identity.
 Mixed legacy identity shapes are tolerated. Identity mismatch fails even under

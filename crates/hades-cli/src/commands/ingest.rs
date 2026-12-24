@@ -1039,10 +1039,8 @@ fn derive_doc_key(path: &Path, custom_id: Option<&str>, root: Option<&Path>) -> 
     // The whole name goes to the rule, not the stem, so that a name it has to
     // fix is told apart by extension as well (s38).
     match path.file_name() {
-        Some(name) if path.file_stem().is_some_and(|s| s.to_str().is_some()) => {
-            keys::document_path_key(Path::new(name))
-        }
-        _ => "unknown".to_string(),
+        Some(name) => keys::document_path_key(Path::new(name)),
+        None => "unknown".to_string(),
     }
 }
 
@@ -1372,6 +1370,17 @@ mod tests {
         let file = tmp.path().join("paper.md");
         std::fs::write(&file, "x").expect("write");
         assert_eq!(derive_doc_key(&file, None, Some(&file)), "paper");
+    }
+
+    /// Every name that is not UTF-8 used to be keyed `unknown` without a root.
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_are_told_apart_without_a_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let key =
+            |name: &[u8]| derive_doc_key(Path::new(std::ffi::OsStr::from_bytes(name)), None, None);
+        assert_ne!(key(b"a\xff.md"), key(b"a\xfe.md"));
+        assert_eq!(derive_doc_key(Path::new(".."), None, None), "unknown");
     }
 
     /// `--id` is an identifier the caller chose, not a path: it is not rewritten
