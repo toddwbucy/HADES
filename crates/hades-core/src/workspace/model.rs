@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::draft::Draft;
 use crate::dispatch::HandlerError;
 
 pub const WORKSPACES: &str = "hades_ws_workspaces";
@@ -26,9 +27,15 @@ pub const MAX_REPLY_BYTES: usize = 1024 * 1024;
 pub const PAGE_DEFAULT: u32 = 100;
 pub const PAGE_MAX: u32 = 500;
 pub const LIST_MAX: usize = 100;
+pub const MAX_PENDING_PROPOSALS: u64 = 500;
+/// The copies of one draft's evidence, as JSON (g8).
+pub const MAX_EVIDENCE_BYTES: usize = 128 * 1024;
+/// The most pending proposals `state` lists.
+pub const STATE_PROPOSALS: usize = 100;
 
 const MAX_REQUEST_ID_BYTES: usize = 96;
 const WORKSPACE_ID_LEN: usize = 16;
+/// The digits of an entry's or a proposal's number.
 const MAX_ENTRY_DIGITS: usize = 10;
 const MAX_COLLECTION_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 254;
@@ -105,6 +112,31 @@ pub enum NewEntry {
     },
 }
 
+/// Where a proposal stands. Stored as plain text, and the list can grow (g10).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    #[default]
+    Pending,
+    Committed,
+    Declined,
+    Retracted,
+}
+
+impl ProposalStatus {
+    /// The status as it is stored and as a refusal names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Committed => "committed",
+            Self::Declined => "declined",
+            Self::Retracted => "retracted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
@@ -133,6 +165,17 @@ pub enum ReadOp {
         workspace: String,
         #[serde(default)]
         after: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    Proposals {
+        #[serde(default)]
+        status: ProposalStatus,
+        #[serde(default)]
+        workspace: Option<String>,
+        /// A proposal id.
+        #[serde(default)]
+        after: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
     },
@@ -194,6 +237,16 @@ pub enum WriteOp {
     Restore {
         workspace: String,
     },
+    Propose {
+        workspace: String,
+        draft: Draft,
+    },
+    /// The proposal's id holds its workspace's.
+    Revise {
+        proposal: String,
+        revision: u64,
+        draft: Draft,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,15 +278,19 @@ impl ReadRequest {
                 workspace, limit, ..
             } => {
                 check_workspace(workspace)?;
-                match *limit {
-                    Some(limit) if !(1..=PAGE_MAX).contains(&limit) => {
-                        Err(HandlerError::InvalidLimit {
-                            limit,
-                            max: PAGE_MAX,
-                        })
-                    }
-                    _ => Ok(()),
+                check_page(*limit)
+            }
+            ReadOp::Proposals {
+                status: _,
+                workspace,
+                after,
+                limit,
+            } => {
+                workspace.as_deref().map_or(Ok(()), check_workspace)?;
+                if let Some(after) = after {
+                    split_proposal("after", after)?;
                 }
+                check_page(*limit)
             }
         }
     }
@@ -309,6 +366,15 @@ impl WriteRequest {
             WriteOp::Discard { workspace } | WriteOp::Restore { workspace } => {
                 check_workspace(workspace)
             }
+            WriteOp::Propose { workspace, draft } => {
+                check_workspace(workspace)?;
+                draft.check(workspace)
+            }
+            WriteOp::Revise {
+                proposal,
+                revision: _,
+                draft,
+            } => draft.check(proposal_workspace(proposal)?),
         }
     }
 }
@@ -334,6 +400,8 @@ impl WriteOp {
             Self::Remove { .. } => "remove",
             Self::Discard { .. } => "discard",
             Self::Restore { .. } => "restore",
+            Self::Propose { .. } => "propose",
+            Self::Revise { .. } => "revise",
         }
     }
 }
@@ -410,9 +478,27 @@ fn check_envelope(request_id: &str, label: Option<&str>) -> Result<(), HandlerEr
     Ok(())
 }
 
-fn check_workspace(workspace: &str) -> Result<(), HandlerError> {
+fn check_page(limit: Option<u32>) -> Result<(), HandlerError> {
+    match limit {
+        Some(limit) if !(1..=PAGE_MAX).contains(&limit) => Err(HandlerError::InvalidLimit {
+            limit,
+            max: PAGE_MAX,
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn is_workspace_id(id: &str) -> bool {
     let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-    if workspace.len() != WORKSPACE_ID_LEN || !workspace.bytes().all(hex) {
+    id.len() == WORKSPACE_ID_LEN && id.bytes().all(hex)
+}
+
+fn is_number(digits: &str) -> bool {
+    (1..=MAX_ENTRY_DIGITS).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn check_workspace(workspace: &str) -> Result<(), HandlerError> {
+    if !is_workspace_id(workspace) {
         return Err(invalid(
             "workspace",
             format!("a workspace id is {WORKSPACE_ID_LEN} hexadecimal characters"),
@@ -421,16 +507,27 @@ fn check_workspace(workspace: &str) -> Result<(), HandlerError> {
     Ok(())
 }
 
+/// The workspace part of a proposal id. Refuses anything else with name `proposal`
+/// and reason `a proposal id is a workspace id, -p and a number`.
+pub fn proposal_workspace(id: &str) -> Result<&str, HandlerError> {
+    split_proposal("proposal", id)
+}
+
+/// As `proposal_workspace`, for an id that came in the field `name`.
+fn split_proposal<'a>(name: &str, id: &'a str) -> Result<&'a str, HandlerError> {
+    id.split_once("-p")
+        .filter(|(workspace, number)| is_workspace_id(workspace) && is_number(number))
+        .map(|(workspace, _)| workspace)
+        .ok_or_else(|| invalid(name, "a proposal id is a workspace id, -p and a number"))
+}
+
 /// An entry id carries its workspace's id, so an id from another workspace is
 /// refused before any row is read.
 pub(super) fn check_entry_id(workspace: &str, name: &str, entry: &str) -> Result<(), HandlerError> {
     let number = entry
         .strip_prefix(workspace)
         .and_then(|rest| rest.strip_prefix('-'));
-    let numbered = number.is_some_and(|digits| {
-        (1..=MAX_ENTRY_DIGITS).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-    });
-    if !numbered {
+    if !number.is_some_and(is_number) {
         return Err(invalid(
             name,
             format!("an entry id of workspace '{workspace}' is that id, a hyphen and a number"),
@@ -689,6 +786,99 @@ mod tests {
             json!({"op": "history", "workspace": WS}),
         ] {
             check_read(operation).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_new_operations_parse_from_their_wire_shape() {
+        let id = format!("{WS}-p1");
+        let draft = json!({"kind": "node", "label": "Claim"});
+        for (name, operation) in [
+            (
+                "propose",
+                json!({"op": "propose", "workspace": WS, "draft": draft}),
+            ),
+            (
+                "revise",
+                json!({"op": "revise", "proposal": id, "revision": 1, "draft": draft}),
+            ),
+        ] {
+            let request: WriteRequest = serde_json::from_value(write(operation)).unwrap();
+            assert_eq!(request.operation.name(), name);
+            request.check().unwrap();
+        }
+        check_read(json!({"op": "proposals"})).unwrap();
+        for status in ["pending", "committed", "declined", "retracted"] {
+            check_read(json!({
+                "op": "proposals", "status": status, "workspace": WS, "after": id, "limit": 500,
+            }))
+            .unwrap();
+        }
+        let ReadOp::Proposals { status, .. } =
+            serde_json::from_value(json!({"op": "proposals"})).unwrap()
+        else {
+            panic!("proposals parsed as another operation");
+        };
+        assert_eq!(status, ProposalStatus::Pending);
+    }
+
+    #[test]
+    fn a_draft_is_checked_against_its_own_workspace() {
+        let foreign = json!({
+            "kind": "node", "label": "Claim", "evidence": ["fedcba9876543210-1"],
+        });
+        let reason = format!("an entry id of workspace '{WS}' is that id, a hyphen and a number");
+        for operation in [
+            json!({"op": "propose", "workspace": WS, "draft": foreign}),
+            json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": foreign}),
+        ] {
+            refused(check_write(operation), "draft.evidence[0]", &reason);
+        }
+        refused(
+            check_write(json!({
+                "op": "propose", "workspace": "nowhere",
+                "draft": {"kind": "node", "label": "Claim"},
+            })),
+            "workspace",
+            "a workspace id is 16 hexadecimal characters",
+        );
+        refused(
+            check_read(json!({"op": "proposals", "workspace": "nowhere"})),
+            "workspace",
+            "a workspace id is 16 hexadecimal characters",
+        );
+    }
+
+    #[test]
+    fn a_proposal_id_follows_its_rule() {
+        let reason = "a proposal id is a workspace id, -p and a number";
+        for good in [format!("{WS}-p1"), format!("{WS}-p1234567890")] {
+            assert_eq!(proposal_workspace(&good).unwrap(), WS);
+        }
+        for bad in [
+            String::new(),
+            WS.to_string(),
+            format!("{WS}-1"),
+            format!("{WS}-p"),
+            format!("{WS}-p1x"),
+            format!("{WS}-p12345678901"),
+            format!("{}-p1", WS.to_uppercase()),
+            format!("é{WS}-p1"),
+        ] {
+            refused(proposal_workspace(&bad).map(drop), "proposal", reason);
+            refused(
+                check_write(json!({
+                    "op": "revise", "proposal": bad, "revision": 1,
+                    "draft": {"kind": "node", "label": "Claim"},
+                })),
+                "proposal",
+                reason,
+            );
+            refused(
+                check_read(json!({"op": "proposals", "after": bad})),
+                "after",
+                reason,
+            );
         }
     }
 
@@ -983,7 +1173,7 @@ mod tests {
 
     #[test]
     fn a_page_limit_is_one_to_five_hundred() {
-        for op in ["state", "history"] {
+        for op in ["state", "history", "proposals"] {
             let read = |limit: u32| check_read(json!({"op": op, "workspace": WS, "limit": limit}));
             for bad in [0, 501] {
                 match read(bad) {

@@ -1,0 +1,1066 @@
+//! Proposals: drafts staged in a workspace, their revisions and the reads of
+//! them (g8).
+//!
+//! Nothing here writes a graph row. A proposal reaches the graph only through a
+//! commit.
+//!
+//! One row is up to about 200 KiB, so a statement that scans or sorts proposals
+//! returns their keys alone, and touches at most four short fields. ArangoDB
+//! reads whole documents once a scan touches more than five. The rows are then
+//! fetched by key.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::draft::{DEFAULT_GRAPH, Draft};
+use super::model::*;
+use super::store::{
+    PAGE_LOOKS, Page, PageCursor, PageRows, Prepared, Tx, Workspace, bounded, ensure_notes_graph,
+    fetch_or_empty, in_order, json_error, missing, number, read_page, rows_missing, text,
+};
+use crate::db::ArangoPool;
+use crate::dispatch::{HandlerError, kg_layout};
+
+/// A row is at most 64 KiB of draft and 128 KiB of evidence, and three times
+/// that when ArangoDB escapes text outside ASCII. Four are about 2.4 MiB, which
+/// keeps under the 4 MiB of one reply (g8).
+const PROPOSAL_BATCH: usize = 4;
+
+const PROPOSAL_ROWS: PageRows = PageRows {
+    collection: PROPOSALS,
+    field: "proposals",
+    cursor: PageCursor::Id,
+    batch: PROPOSAL_BATCH,
+};
+
+/// A proposal row, as stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Proposal {
+    /// `{workspace}-p{seq}`.
+    #[serde(rename = "_key")]
+    pub key: String,
+    pub format: u32,
+    pub workspace: String,
+    pub seq: u64,
+    pub kind: String,
+    pub draft: Draft,
+    /// A copy of each evidence entry, as it stood when this revision was recorded.
+    pub evidence: Vec<Value>,
+    pub revision: u64,
+    pub status: ProposalStatus,
+    pub proposed_by: Caller,
+    /// The proposer's free text about itself, such as a model name.
+    pub label: Option<String>,
+    pub proposed_at: String,
+    pub revised_by: Option<Caller>,
+    pub revised_at: Option<String>,
+    pub decided_by: Option<Caller>,
+    pub decided_at: Option<String>,
+    pub reason: Option<String>,
+    pub created_ids: Vec<String>,
+    pub retracted_by: Option<Caller>,
+    pub retracted_at: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Before the transaction
+// ---------------------------------------------------------------------------
+
+/// Refuse a workspace that is not held or takes no write.
+///
+/// `prepare` can make the notes graph, and a refused call leaves nothing
+/// behind. So this comes before it. The transaction asks again, and its answer
+/// is the authority.
+pub(super) async fn look_for_workspace(pool: &ArangoPool, id: &str) -> Result<(), HandlerError> {
+    let rows = fetch_or_empty(
+        pool,
+        "FOR w IN @@workspaces FILTER w._key == @workspace LIMIT 1 RETURN w",
+        json!({"@workspaces": WORKSPACES, "workspace": id}),
+        1,
+    )
+    .await?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| missing(WORKSPACES, id))?;
+    let workspace: Workspace = serde_json::from_value(row).map_err(json_error)?;
+    workspace.check_writable()
+}
+
+/// As `look_for_workspace`, for a call that names a pending proposal.
+pub(super) async fn look_for_pending(
+    pool: &ArangoPool,
+    id: &str,
+    revision: u64,
+    operation: &str,
+) -> Result<(), HandlerError> {
+    let rows = fetch_or_empty(
+        pool,
+        "FOR p IN @@proposals FILTER p._key == @proposal LIMIT 1 \
+         RETURN {status: p.status, revision: p.revision}",
+        json!({"@proposals": PROPOSALS, "proposal": id}),
+        1,
+    )
+    .await?;
+    let mut row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| missing(PROPOSALS, id))?;
+    look_for_workspace(pool, proposal_workspace(id)?).await?;
+    let status = serde_json::from_value(row["status"].take()).map_err(json_error)?;
+    check_pending(id, status, number(&row, "revision")?, revision, operation)
+}
+
+/// Refuse a proposal that is decided, or that moved past the revision the call
+/// names. Status comes first: it says why no newer revision would pass either.
+fn check_pending(
+    id: &str,
+    status: ProposalStatus,
+    held: u64,
+    named: u64,
+    operation: &str,
+) -> Result<(), HandlerError> {
+    if status != ProposalStatus::Pending {
+        return Err(HandlerError::Conflict(format!(
+            "proposal '{id}' is {}, and {operation} takes a pending proposal",
+            status.name()
+        )));
+    }
+    if held != named {
+        return Err(HandlerError::Conflict(format!(
+            "proposal '{id}' is at revision {held}, not {named}"
+        )));
+    }
+    Ok(())
+}
+
+impl Draft {
+    /// The collections that hold this draft's ends. It makes the default graph
+    /// when that is the one named and it is not there.
+    pub(super) async fn prepare(&self, pool: &ArangoPool) -> Result<Prepared, HandlerError> {
+        let graph = self.graph();
+        if graph == DEFAULT_GRAPH {
+            ensure_notes_graph(pool).await?;
+        }
+        let (nodes, _) = kg_layout(&bounded(pool)?, graph)
+            .await
+            .map_err(|error| match error {
+                // It calls its parameter `graph`, and a draft names it by its path.
+                HandlerError::InvalidParameter { reason, .. } => invalid("draft.graph", reason),
+                other => other,
+            })?;
+        Ok(Prepared {
+            writes: Vec::new(),
+            reads: vec![nodes, "documents".into(), "codebase_files".into()],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inside the transaction
+// ---------------------------------------------------------------------------
+
+impl Tx {
+    pub(super) async fn propose(
+        &self,
+        mut workspace: Workspace,
+        draft: Draft,
+    ) -> Result<Value, HandlerError> {
+        let pending = workspace.pending_proposals;
+        if pending >= MAX_PENDING_PROPOSALS {
+            return Err(HandlerError::Conflict(format!(
+                "workspace '{}' holds {pending} pending proposals and one workspace holds at most {MAX_PENDING_PROPOSALS}",
+                workspace.key
+            )));
+        }
+        let evidence = self.grounds(&workspace.key, &draft).await?;
+        workspace.proposal_seq += 1;
+        workspace.pending_proposals += 1;
+        let proposal = Proposal {
+            key: format!("{}-p{}", workspace.key, workspace.proposal_seq),
+            format: ROW_FORMAT,
+            workspace: workspace.key.clone(),
+            seq: workspace.proposal_seq,
+            kind: draft.kind().into(),
+            draft,
+            evidence,
+            revision: 1,
+            status: ProposalStatus::Pending,
+            proposed_by: self.call.caller.clone(),
+            label: self.call.label.clone(),
+            proposed_at: self.at.clone(),
+            revised_by: None,
+            revised_at: None,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            created_ids: Vec::new(),
+            retracted_by: None,
+            retracted_at: None,
+        };
+        let row = serde_json::to_value(&proposal).map_err(json_error)?;
+        self.insert(PROPOSALS, &[row]).await?;
+        self.finish(workspace, proposal.receipt()).await
+    }
+
+    pub(super) async fn revise(
+        &self,
+        id: &str,
+        revision: u64,
+        draft: Draft,
+    ) -> Result<Value, HandlerError> {
+        let mut proposal = self.proposal(id).await?;
+        let workspace = self.writable(&proposal.workspace).await?;
+        check_pending(
+            id,
+            proposal.status,
+            proposal.revision,
+            revision,
+            self.call.operation,
+        )?;
+        let evidence = self.grounds(&workspace.key, &draft).await?;
+        if draft == proposal.draft && evidence == proposal.evidence {
+            return Ok(workspace.receipt(false, proposal.receipt()));
+        }
+        proposal.kind = draft.kind().into();
+        proposal.draft = draft;
+        proposal.evidence = evidence;
+        proposal.revision += 1;
+        proposal.revised_by = Some(self.call.caller.clone());
+        proposal.revised_at = Some(self.at.clone());
+        let row = serde_json::to_value(&proposal).map_err(json_error)?;
+        self.replace(PROPOSALS, id, &row).await?;
+        self.finish(workspace, proposal.receipt()).await
+    }
+
+    pub(super) async fn proposal(&self, id: &str) -> Result<Proposal, HandlerError> {
+        let row = self
+            .row(PROPOSALS, id)
+            .await?
+            .ok_or_else(|| missing(PROPOSALS, id))?;
+        serde_json::from_value(row).map_err(json_error)
+    }
+
+    /// Check a draft's ends, and return the copies of its evidence.
+    async fn grounds(&self, workspace: &str, draft: &Draft) -> Result<Vec<Value>, HandlerError> {
+        if let Some((name, id)) = self.missing_end(&draft.ends()).await? {
+            return Err(invalid(
+                name,
+                format!("no row '{id}' in database '{}'", self.client.database()),
+            ));
+        }
+        self.evidence(workspace, draft.evidence()).await
+    }
+
+    /// The copies of a draft's evidence entries, in the draft's order, from live entries.
+    pub(super) async fn evidence(
+        &self,
+        workspace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Value>, HandlerError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .aql(
+                "FOR e IN @@entries \
+                 FILTER e._key IN @ids AND e.workspace == @workspace AND e.removed == false \
+                 RETURN UNSET(e, \"_id\", \"_rev\")",
+                json!({"@entries": ENTRIES, "ids": ids, "workspace": workspace}),
+            )
+            .await?;
+        copy_evidence(workspace, ids, rows)
+    }
+
+    /// The first of `ends` whose row this database does not hold.
+    ///
+    /// One statement for each collection, because a transaction reads only the
+    /// collections it declared and `DOCUMENT()` finds its collection at run time.
+    pub(super) async fn missing_end(
+        &self,
+        ends: &[(String, String)],
+    ) -> Result<Option<(String, String)>, HandlerError> {
+        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (_, id) in ends {
+            // `check` has passed the shape. An id without it stays unheld.
+            if let Some((collection, key)) = id.split_once('/') {
+                wanted.entry(collection).or_default().insert(key);
+            }
+        }
+        let mut held = BTreeSet::new();
+        for (collection, keys) in wanted {
+            let rows = self
+                .aql(
+                    "FOR r IN @@collection FILTER r._key IN @keys RETURN r._id",
+                    json!({"@collection": collection, "keys": keys}),
+                )
+                .await?;
+            held.extend(rows.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        Ok(ends.iter().find(|(_, id)| !held.contains(id)).cloned())
+    }
+}
+
+impl Proposal {
+    /// What a receipt adds for it.
+    fn receipt(&self) -> Value {
+        json!({"proposal": self.key, "revision": self.revision, "kind": self.kind})
+    }
+}
+
+/// The live entries `rows`, copied in the order of `ids`.
+fn copy_evidence(
+    workspace: &str,
+    ids: &[String],
+    mut rows: Vec<Value>,
+) -> Result<Vec<Value>, HandlerError> {
+    let mut copies = Vec::with_capacity(ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        let at = rows
+            .iter()
+            .position(|row| row["_key"] == id.as_str())
+            .ok_or_else(|| {
+                invalid(
+                    format!("draft.evidence[{i}]"),
+                    format!("no live entry '{id}' in workspace '{workspace}'"),
+                )
+            })?;
+        copies.push(copy_entry(id, rows.swap_remove(at)));
+    }
+    let n = serde_json::to_vec(&copies).map_err(json_error)?.len();
+    if n > MAX_EVIDENCE_BYTES {
+        return Err(invalid(
+            "draft.evidence",
+            format!(
+                "the evidence holds {n} bytes, and a proposal holds at most {MAX_EVIDENCE_BYTES}"
+            ),
+        ));
+    }
+    Ok(copies)
+}
+
+/// What a proposal keeps of an entry: every field but the entry's own
+/// bookkeeping. So a later kind of entry is copied whole with no change here,
+/// and a pin that was marked seen does not count as changed (g8).
+fn copy_entry(id: &str, row: Value) -> Value {
+    let mut copy = match row {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    for field in [
+        "_key",
+        "format",
+        "workspace",
+        "seq",
+        "revision",
+        "removed",
+        "removed_by",
+        "removed_at",
+        "changed_by",
+        "changed_at",
+        "seen",
+    ] {
+        copy.remove(field);
+    }
+    copy.insert("entry".into(), json!(id));
+    Value::Object(copy)
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// The proposals of one status, oldest first.
+pub(super) async fn list(
+    pool: &ArangoPool,
+    status: ProposalStatus,
+    workspace: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Value, HandlerError> {
+    let mut bind = json!({"@proposals": PROPOSALS, "status": status, "limit": limit + 1});
+    let scope = match workspace {
+        Some(id) => {
+            bind["workspace"] = json!(id);
+            "FILTER p.workspace == @workspace "
+        }
+        // None of a discarded workspace's proposals can be decided.
+        None => {
+            bind["@workspaces"] = json!(WORKSPACES);
+            "FOR w IN @@workspaces FILTER w._key == p.workspace AND w.discarded == false "
+        }
+    };
+    let past = match after {
+        Some(id) => {
+            bind["at"] = json!(proposed_at(pool, id).await?);
+            bind["after"] = json!(id);
+            // Two workspaces can propose in one microsecond, so the time alone
+            // does not say where a page ended.
+            "FILTER p.proposed_at > @at OR (p.proposed_at == @at AND p._key > @after) "
+        }
+        None => "",
+    };
+    let statement = format!(
+        "FOR p IN @@proposals FILTER p.status == @status {scope}{past}\
+         SORT p.proposed_at ASC, p._key ASC LIMIT @limit RETURN p._key"
+    );
+    for _ in 0..PAGE_LOOKS {
+        // The rows are read after their keys, so one that is revised or decided
+        // in between is returned as it then is.
+        let keys = fetch_or_empty(pool, &statement, bind.clone(), limit as usize + 1).await?;
+        let reply = json!({"database": pool.database()});
+        if let Some(reply) = read_page(pool, &PROPOSAL_ROWS, &keys, limit, reply).await? {
+            return Ok(reply);
+        }
+    }
+    Err(rows_missing("proposals"))
+}
+
+/// When a proposal was made, which never changes. So a page can start after one
+/// that has been decided since.
+async fn proposed_at(pool: &ArangoPool, id: &str) -> Result<String, HandlerError> {
+    let rows = fetch_or_empty(
+        pool,
+        "FOR p IN @@proposals FILTER p._key == @after LIMIT 1 \
+         RETURN {proposed_at: p.proposed_at}",
+        json!({"@proposals": PROPOSALS, "after": id}),
+        1,
+    )
+    .await?;
+    let row = rows.first().ok_or_else(|| {
+        invalid(
+            "after",
+            format!("no proposal '{id}' in database '{}'", pool.database()),
+        )
+    })?;
+    text(row, "proposed_at").map(str::to_owned)
+}
+
+/// Put `proposals` and `proposals_partial` into the first page of a `state`:
+/// the proposals of `keys` without their drafts. `false` means a row was gone,
+/// and the caller looks again.
+///
+/// `keys` holds one more than `STATE_PROPOSALS` when there are more. Reading
+/// 100 whole rows takes ArangoDB about 20 MiB of its 64. What comes back of one
+/// is a label and two ids beside the stamps, a few KiB at its widest.
+pub(super) async fn put_heads(
+    pool: &ArangoPool,
+    keys: &[Value],
+    reply: &mut Value,
+) -> Result<bool, HandlerError> {
+    let wanted = &keys[..keys.len().min(STATE_PROPOSALS)];
+    let rows = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        // `KEEP` passes over a field the draft does not hold, so the statement
+        // need not know the kind.
+        fetch_or_empty(
+            pool,
+            "FOR p IN @@proposals FILTER p._key IN @keys \
+             RETURN MERGE( \
+                 KEEP(p.draft, \"graph\", \"label\", \"from\", \"to\", \"relation\"), \
+                 {id: p._key, kind: p.kind, revision: p.revision, status: p.status, \
+                  proposed_by: p.proposed_by, proposed_at: p.proposed_at, \
+                  revised_by: p.revised_by})",
+            json!({"@proposals": PROPOSALS, "keys": wanted}),
+            STATE_PROPOSALS,
+        )
+        .await?
+    };
+    let Some(rows) = in_order(rows, "id", wanted) else {
+        return Ok(false);
+    };
+    reply["proposals"] = json!([]);
+    reply["proposals_partial"] = json!(false);
+    let mut page = Page::new(reply)?;
+    for row in rows {
+        if !page.push(row)? {
+            break;
+        }
+    }
+    reply["proposals_partial"] = json!(page.rows.len() < keys.len());
+    reply["proposals"] = Value::Array(page.rows);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::{read, write};
+    use super::*;
+    use crate::cursor_mock::{Mock, Reply};
+
+    const WS: &str = "0123456789abcdef";
+
+    fn cursor(rows: Value) -> Reply {
+        Reply::page(json!({"result": rows, "hasMore": false}))
+    }
+
+    fn not_found(error_num: u32) -> Reply {
+        Reply {
+            status: 404,
+            body: json!({"error": true, "code": 404, "errorNum": error_num, "errorMessage": "x"}),
+            gate: None,
+        }
+    }
+
+    fn begun() -> Reply {
+        Reply::page(json!({"result": {"id": "123", "status": "running"}}))
+    }
+
+    fn ended(status: &str) -> Reply {
+        Reply::page(json!({"result": {"id": "123", "status": status}}))
+    }
+
+    fn graphs() -> Reply {
+        let ends = json!(["notes_nodes", "documents", "codebase_files"]);
+        Reply::page(json!({"graphs": [{"_key": "notes", "edgeDefinitions": [
+            {"collection": "notes_edges", "from": ends, "to": ends},
+        ]}]}))
+    }
+
+    fn reader() -> Caller {
+        Caller {
+            name: "reader".into(),
+            role: CallerRole::Agent,
+            user: Some("laptop".into()),
+        }
+    }
+
+    fn workspace_row(discarded: bool) -> Value {
+        json!({
+            "_key": WS, "format": 1, "name": "n", "purpose": "", "discarded": discarded,
+            "created_by": reader(), "created_at": "t0", "updated_at": "t0", "entry_seq": 3,
+            "live_entries": 3, "proposal_seq": 1, "pending_proposals": 1,
+            "committed_proposals": 0, "event_seq": 5, "last_event_hash": "h",
+        })
+    }
+
+    fn proposal_row(draft: Value, evidence: Value) -> Value {
+        json!({
+            "_key": format!("{WS}-p1"), "format": 1, "workspace": WS, "seq": 1,
+            "kind": draft["kind"], "draft": draft, "evidence": evidence, "revision": 1,
+            "status": "pending", "proposed_by": reader(), "label": null, "proposed_at": "t0",
+            "revised_by": null, "revised_at": null, "decided_by": null, "decided_at": null,
+            "reason": null, "created_ids": [], "retracted_by": null, "retracted_at": null,
+        })
+    }
+
+    fn node() -> Value {
+        json!({"kind": "node", "label": "Claim"})
+    }
+
+    /// `node` as HADES holds it, with the fields the caller left out.
+    fn stored(draft: Value) -> Value {
+        serde_json::to_value(serde_json::from_value::<Draft>(draft).unwrap()).unwrap()
+    }
+
+    fn propose(draft: Value) -> Value {
+        json!({"op": "propose", "workspace": WS, "draft": draft})
+    }
+
+    fn revise(revision: u64, draft: Value) -> Value {
+        json!({
+            "op": "revise", "proposal": format!("{WS}-p1"), "revision": revision, "draft": draft,
+        })
+    }
+
+    async fn send(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
+        let mut request: WriteRequest =
+            serde_json::from_value(json!({"request_id": "r1", "operation": operation})).unwrap();
+        request.caller = Some(reader());
+        write(pool, request).await
+    }
+
+    async fn ask(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
+        let request = serde_json::from_value(json!({"operation": operation})).unwrap();
+        read(pool, request).await
+    }
+
+    #[track_caller]
+    fn refused(result: Result<Value, HandlerError>, name: &str, reason: &str) {
+        match result {
+            Err(HandlerError::InvalidParameter {
+                name: got_name,
+                reason: got_reason,
+            }) => assert_eq!((got_name.as_str(), got_reason.as_str()), (name, reason)),
+            other => panic!("expected a refusal of {name}, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn conflict(result: Result<Value, HandlerError>, message: &str) {
+        match result {
+            Err(HandlerError::Conflict(got)) => assert_eq!(got, message),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn absent(result: Result<Value, HandlerError>, collection: &str, key: &str) {
+        match result {
+            Err(HandlerError::DocumentNotFound {
+                collection: got_collection,
+                key: got_key,
+            }) => assert_eq!(
+                (got_collection.as_str(), got_key.as_str()),
+                (collection, key)
+            ),
+            other => panic!("expected {collection}/{key} to be missing, got {other:?}"),
+        }
+    }
+
+    /// The requests a mock has seen, as `METHOD path`.
+    fn seen(mock: &mut Mock) -> Vec<String> {
+        std::iter::from_fn(|| mock.events.try_recv().ok())
+            .map(
+                |(request, _)| match request.split_once(&format!("{EVENTS}/")) {
+                    // The event's key is a hash.
+                    Some((path, _)) => format!("{path}{EVENTS}"),
+                    None => request,
+                },
+            )
+            .collect()
+    }
+
+    const REPLAY: &str = "GET document/hades_ws_events";
+
+    #[test]
+    fn an_evidence_copy_leaves_out_the_entrys_bookkeeping() {
+        let id = format!("{WS}-2");
+        let row = json!({
+            "_key": id, "format": 1, "workspace": WS, "seq": 2, "added_by": reader(),
+            "label": "m", "added_at": "t1", "revision": 4, "removed": false, "removed_by": null,
+            "removed_at": null, "changed_by": reader(), "changed_at": "t2", "kind": "pin",
+            "target": "documents/p", "note": "see 4", "seen": true,
+            // A field of a kind that is not built yet.
+            "anchor": {"page": 3},
+        });
+        assert_eq!(
+            copy_evidence(WS, std::slice::from_ref(&id), vec![row]).unwrap(),
+            [json!({
+                "entry": id, "kind": "pin", "target": "documents/p", "note": "see 4",
+                "added_by": reader(), "label": "m", "added_at": "t1", "anchor": {"page": 3},
+            })]
+        );
+    }
+
+    #[test]
+    fn evidence_keeps_the_drafts_order_and_names_a_missing_entry() {
+        let id = |n: usize| format!("{WS}-{n}");
+        let row = |n: usize| json!({"_key": id(n), "kind": "note", "text": n.to_string()});
+        let copies = copy_evidence(WS, &[id(3), id(1)], vec![row(1), row(3)]).unwrap();
+        assert_eq!(
+            (&copies[0]["entry"], &copies[1]["entry"]),
+            (&json!(id(3)), &json!(id(1)))
+        );
+        refused(
+            copy_evidence(WS, &[id(1), id(2)], vec![row(1)]).map(Value::from),
+            "draft.evidence[1]",
+            &format!("no live entry '{WS}-2' in workspace '{WS}'"),
+        );
+    }
+
+    #[test]
+    fn evidence_is_at_most_128_kib_as_json() {
+        let ids = [format!("{WS}-1"), format!("{WS}-2")];
+        let copy = |bytes: usize| {
+            let row = |id: &str, n| json!({"_key": id, "kind": "note", "text": "x".repeat(n)});
+            copy_evidence(WS, &ids, vec![row(&ids[0], bytes), row(&ids[1], 0)])
+        };
+        let empty = serde_json::to_vec(&copy(0).unwrap()).unwrap().len();
+        copy(131_072 - empty).unwrap();
+        refused(
+            copy(131_073 - empty).map(Value::from),
+            "draft.evidence",
+            "the evidence holds 131073 bytes, and a proposal holds at most 131072",
+        );
+    }
+
+    /// Nothing is made for a call that is refused: the graph is not even asked
+    /// for.
+    #[tokio::test]
+    async fn a_refused_call_does_not_reach_the_graph() {
+        let id = format!("{WS}-p1");
+        let head =
+            |status: &str, revision: u64| cursor(json!([{"status": status, "revision": revision}]));
+        let live = || cursor(json!([workspace_row(false)]));
+        let discarded = || cursor(json!([workspace_row(true)]));
+        let closed =
+            format!("workspace '{WS}' is discarded and takes no write until it is restored");
+        // No workspace collection at all, then one without the row.
+        for gone in [|| not_found(1203), || cursor(json!([]))] {
+            let mut mock = Mock::new(vec![not_found(1202), gone()]).await;
+            absent(send(&mock.pool, propose(node())).await, WORKSPACES, WS);
+            assert_eq!(seen(&mut mock), [REPLAY, "POST cursor"]);
+
+            let mut mock = Mock::new(vec![not_found(1202), gone()]).await;
+            absent(send(&mock.pool, revise(1, node())).await, PROPOSALS, &id);
+            assert_eq!(seen(&mut mock), [REPLAY, "POST cursor"]);
+        }
+        let mut mock = Mock::new(vec![not_found(1202), discarded()]).await;
+        conflict(send(&mock.pool, propose(node())).await, &closed);
+        assert_eq!(seen(&mut mock), [REPLAY, "POST cursor"]);
+
+        for (replies, message) in [
+            ([head("pending", 1), discarded()], closed.clone()),
+            (
+                // The status answers before the revision, which is stale too.
+                [head("committed", 2), live()],
+                format!("proposal '{id}' is committed, and revise takes a pending proposal"),
+            ),
+            (
+                [head("pending", 3), live()],
+                format!("proposal '{id}' is at revision 3, not 1"),
+            ),
+        ] {
+            let [first, second] = replies;
+            let mut mock = Mock::new(vec![not_found(1202), first, second]).await;
+            conflict(send(&mock.pool, revise(1, node())).await, &message);
+            assert_eq!(seen(&mut mock), [REPLAY, "POST cursor", "POST cursor"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_graph_that_is_not_authored_is_refused_by_its_path() {
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            cursor(json!([workspace_row(false)])),
+            graphs(),
+        ])
+        .await;
+        let mut draft = node();
+        draft["graph"] = json!("nosuch");
+        refused(
+            send(&mock.pool, propose(draft)).await,
+            "draft.graph",
+            "'nosuch' is not an authored KG created by kg.create",
+        );
+        assert_eq!(seen(&mut mock), [REPLAY, "POST cursor", "GET gharial"]);
+    }
+
+    /// The lookups outside the transaction hold their bound: a reply past it is
+    /// refused and not held.
+    #[tokio::test]
+    async fn the_lookups_before_the_transaction_are_bounded() {
+        let wide = "x".repeat(4 * 1024 * 1024);
+        for replies in [
+            vec![Reply::page(json!({"request_hash": wide}))],
+            vec![not_found(1202), cursor(json!([{"name": wide}]))],
+            vec![
+                not_found(1202),
+                cursor(json!([workspace_row(false)])),
+                graphs(),
+                Reply::page(json!({"graphs": [], "x": wide})),
+            ],
+        ] {
+            let mock = Mock::new(replies).await;
+            let error = send(&mock.pool, propose(node())).await.unwrap_err();
+            // The graph listing names its own context, so the cause is looked at.
+            assert!(
+                matches!(
+                    &error,
+                    HandlerError::Query { source, .. }
+                        if source.to_string().contains("response body rejected")
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_propose_writes_its_row_and_its_event_in_one_transaction() {
+        let entry = json!({
+            "_key": format!("{WS}-3"), "kind": "note", "text": "t", "on": null, "revision": 1,
+        });
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            cursor(json!([workspace_row(false)])),
+            graphs(),
+            graphs(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([workspace_row(false)])),
+            cursor(json!(["documents/a"])),
+            cursor(json!([entry])),
+            Reply::page(json!([{"_key": format!("{WS}-p2")}])),
+            cursor(json!([])),
+            // The event's key is not known here, so its row is refused below.
+            Reply::page(json!([{"error": true, "errorNum": 1210}])),
+            ended("aborted"),
+        ])
+        .await;
+        let mut draft = node();
+        draft["links"] = json!([{"to": "documents/a", "relation": "cites"}]);
+        draft["evidence"] = json!([format!("{WS}-3")]);
+        let error = send(&mock.pool, propose(draft)).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("hades_ws_events did not store every row"),
+            "{error}"
+        );
+
+        while mock.events.try_recv().unwrap().0 != "GET gharial" {}
+        mock.event("GET gharial").await;
+        let begin = mock.event("POST transaction/begin").await;
+        assert_eq!(
+            begin["collections"],
+            json!({
+                "exclusive": [WORKSPACES, ENTRIES, EVENTS, PROPOSALS],
+                "read": ["notes_nodes", "documents", "codebase_files"],
+                "allowImplicit": false,
+            })
+        );
+        for _ in ["event", "workspace"] {
+            mock.event("POST cursor").await;
+        }
+        let ends = mock.event("POST cursor").await;
+        assert_eq!(
+            ends["bindVars"],
+            json!({"@collection": "documents", "keys": ["a"]})
+        );
+        mock.event("POST cursor").await;
+        let rows = mock.event(&format!("POST document/{PROPOSALS}")).await;
+        let row = &rows[0];
+        assert_eq!(row["_key"], format!("{WS}-p2"));
+        assert_eq!(
+            row["evidence"],
+            json!([{"entry": format!("{WS}-3"), "kind": "note", "text": "t", "on": null}])
+        );
+        assert_eq!(
+            (&row["status"], &row["revision"], &row["seq"], &row["kind"]),
+            (&json!("pending"), &json!(1), &json!(2), &json!("node"))
+        );
+        assert_eq!(row["proposed_by"], json!(reader()));
+        let workspace = mock.event("POST cursor").await["bindVars"]["row"].clone();
+        assert_eq!(
+            (&workspace["proposal_seq"], &workspace["pending_proposals"]),
+            (&json!(2), &json!(2))
+        );
+        let events = mock.event(&format!("POST document/{EVENTS}")).await;
+        assert_eq!(
+            events[0]["receipt"],
+            json!({
+                "workspace": WS, "sequence": 6, "changed": true,
+                "proposal": format!("{WS}-p2"), "revision": 1, "kind": "node",
+            })
+        );
+        mock.event("DELETE transaction/123").await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_revise_writes_nothing() {
+        let held = cursor(json!([proposal_row(stored(node()), json!([]))]));
+        // The fixture has no reply for a write, so one would fail the call.
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            cursor(json!([{"status": "pending", "revision": 1}])),
+            cursor(json!([workspace_row(false)])),
+            graphs(),
+            graphs(),
+            begun(),
+            cursor(json!([])),
+            held,
+            cursor(json!([workspace_row(false)])),
+            ended("committed"),
+        ])
+        .await;
+        assert_eq!(
+            send(&mock.pool, revise(1, node())).await.unwrap(),
+            json!({
+                "workspace": WS, "sequence": 5, "changed": false,
+                "proposal": format!("{WS}-p1"), "revision": 1, "kind": "node",
+            })
+        );
+        assert_eq!(
+            seen(&mut mock).last().map(String::as_str),
+            Some("PUT transaction/123")
+        );
+    }
+
+    fn ids(n: usize) -> Vec<String> {
+        (1..=n).map(|seq| format!("{WS}-p{seq}")).collect()
+    }
+
+    fn rows(ids: &[String], text: &str) -> Value {
+        // Not in the order asked for: ArangoDB promises none.
+        ids.iter()
+            .rev()
+            .map(|id| json!({"_key": id, "text": text}))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn proposals_are_found_by_key_and_read_in_fours() {
+        let ids = ids(6);
+        let mut mock = Mock::new(vec![
+            cursor(json!([{"proposed_at": "t9"}])),
+            cursor(json!(ids)),
+            cursor(rows(&ids[..4], "t")),
+            cursor(rows(&ids[4..5], "t")),
+        ])
+        .await;
+        let after = format!("{WS}-p9");
+        let reply = ask(
+            &mock.pool,
+            json!({"op": "proposals", "after": after, "limit": 5}),
+        )
+        .await
+        .unwrap();
+        let expected: Vec<Value> = ids[..5]
+            .iter()
+            .map(|id| json!({"id": id, "text": "t"}))
+            .collect();
+        assert_eq!(
+            reply,
+            json!({"proposals": expected, "more": ids[4], "database": "fixture"})
+        );
+
+        mock.event("POST cursor").await;
+        let scan = mock.event("POST cursor").await;
+        assert_eq!(
+            scan["query"],
+            "FOR p IN @@proposals FILTER p.status == @status \
+             FOR w IN @@workspaces FILTER w._key == p.workspace AND w.discarded == false \
+             FILTER p.proposed_at > @at OR (p.proposed_at == @at AND p._key > @after) \
+             SORT p.proposed_at ASC, p._key ASC LIMIT @limit RETURN p._key"
+        );
+        assert_eq!(
+            scan["bindVars"],
+            json!({
+                "@proposals": PROPOSALS, "@workspaces": WORKSPACES, "status": "pending",
+                "at": "t9", "after": after, "limit": 6,
+            })
+        );
+        for batch in [&ids[..4], &ids[4..5]] {
+            assert_eq!(
+                mock.event("POST cursor").await["bindVars"],
+                json!({"@collection": PROPOSALS, "keys": batch})
+            );
+        }
+    }
+
+    /// ArangoDB refuses a bind variable that its statement does not use, so
+    /// each form of the statement carries its own.
+    #[tokio::test]
+    async fn a_named_workspace_is_read_discarded_or_not() {
+        let mut mock = Mock::new(vec![cursor(json!([]))]).await;
+        let reply = ask(
+            &mock.pool,
+            json!({"op": "proposals", "workspace": WS, "status": "declined"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({"proposals": [], "more": null, "database": "fixture"})
+        );
+        let scan = mock.event("POST cursor").await;
+        assert_eq!(
+            scan["query"],
+            "FOR p IN @@proposals FILTER p.status == @status FILTER p.workspace == @workspace \
+             SORT p.proposed_at ASC, p._key ASC LIMIT @limit RETURN p._key"
+        );
+        assert_eq!(
+            scan["bindVars"],
+            json!({
+                "@proposals": PROPOSALS, "status": "declined", "workspace": WS, "limit": 101,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_cannot_start_after_a_proposal_that_is_not_held() {
+        let after = format!("{WS}-p9");
+        for reply in [cursor(json!([])), not_found(1203)] {
+            let mock = Mock::new(vec![reply]).await;
+            refused(
+                ask(&mock.pool, json!({"op": "proposals", "after": after})).await,
+                "after",
+                &format!("no proposal '{after}' in database 'fixture'"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_lists_the_heads_in_order_and_says_when_there_are_more() {
+        let ids = ids(101);
+        let head = |id: &String| json!({"id": id, "kind": "node", "label": "Claim"});
+        for (held, partial) in [(100, false), (101, true)] {
+            let heads: Vec<Value> = ids[..100].iter().rev().map(head).collect();
+            let mut mock = Mock::new(vec![
+                cursor(json!([{
+                    "workspace": workspace_row(false), "keys": [], "pending": ids[..held],
+                }])),
+                cursor(json!(heads)),
+            ])
+            .await;
+            let reply = ask(&mock.pool, json!({"op": "state", "workspace": WS}))
+                .await
+                .unwrap();
+            let expected: Vec<Value> = ids[..100].iter().map(head).collect();
+            assert_eq!(reply["proposals"], json!(expected));
+            assert_eq!(reply["proposals_partial"], partial);
+            let scan = mock.event("POST cursor").await;
+            assert_eq!(scan["bindVars"]["first"], true);
+            assert_eq!(scan["bindVars"]["heads"], 101);
+            assert_eq!(
+                mock.event("POST cursor").await["bindVars"],
+                json!({"@proposals": PROPOSALS, "keys": ids[..100]})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_heads_count_toward_the_page() {
+        // 90 heads of 6 KiB leave room for about 40 entries of 12,000 bytes.
+        let pending = ids(90);
+        let heads: Vec<Value> = pending
+            .iter()
+            .map(|id| json!({"id": id, "label": "x".repeat(6 * 1024)}))
+            .collect();
+        let entries: Vec<String> = (1..=100).map(|seq| format!("{WS}-{seq}")).collect();
+        let batch = |keys: &[String]| -> Value {
+            keys.iter()
+                .enumerate()
+                .map(|(i, id)| json!({"_key": id, "seq": i + 1, "text": "x".repeat(12_000)}))
+                .collect()
+        };
+        let mock = Mock::new(vec![
+            cursor(json!([{
+                "workspace": workspace_row(false), "keys": entries, "pending": pending,
+            }])),
+            cursor(json!(heads)),
+            cursor(batch(&entries[..40])),
+            cursor(batch(&entries[40..80])),
+        ])
+        .await;
+        let reply = ask(&mock.pool, json!({"op": "state", "workspace": WS}))
+            .await
+            .unwrap();
+        assert_eq!(reply["proposals"].as_array().unwrap().len(), 90);
+        let held = reply["entries"].as_array().unwrap().len();
+        assert!((30..45).contains(&held), "{held}");
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_REPLY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_later_page_of_a_state_has_no_proposals() {
+        let mut mock = Mock::new(vec![cursor(json!([{
+            "workspace": workspace_row(false), "keys": [], "pending": [],
+        }]))])
+        .await;
+        let reply = ask(
+            &mock.pool,
+            json!({"op": "state", "workspace": WS, "after": 4}),
+        )
+        .await
+        .unwrap();
+        assert!(reply.get("proposals").is_none());
+        assert!(reply.get("proposals_partial").is_none());
+        let scan = mock.event("POST cursor").await;
+        assert_eq!(scan["bindVars"]["first"], false);
+    }
+}

@@ -107,6 +107,14 @@ impl Draft {
         }
     }
 
+    /// The authored graph the draft is for.
+    pub fn graph(&self) -> &str {
+        match self {
+            Self::Node(node) => &node.graph,
+            Self::Edge(edge) => &edge.graph,
+        }
+    }
+
     pub fn evidence(&self) -> &[String] {
         match self {
             Self::Node(node) => &node.evidence,
@@ -134,9 +142,6 @@ impl Draft {
 
     /// The rows outside the draft that must exist: field name, then
     /// `collection/key`.
-    // The store asks this when it records a proposal, in a later change of g8.
-    // `expect` fails the build once it does, so this line cannot outlive that.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn ends(&self) -> Vec<(String, String)> {
         match self {
             Self::Node(node) => node

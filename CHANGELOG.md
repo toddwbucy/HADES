@@ -19,6 +19,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
+  `revise` replaces the draft of a pending one, and the read `proposals` pages
+  them by status, oldest first. A proposal keeps a copy of the evidence it cites
+  and names who proposed and who last revised it. Nothing reaches a graph. The
+  first page of `state` lists up to 100 pending proposals without their drafts,
+  and a workspace shows its counts of pending and committed ones. A workspace
+  holds at most 500 pending proposals. No MCP tool serves these yet.
 - The first workspace of a database also makes an authored graph named `notes`
   (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
   `documents` and `codebase_files` where they are missing. A database where that
