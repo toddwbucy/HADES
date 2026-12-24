@@ -3066,8 +3066,18 @@ mod tests {
             let err = pools.entry_for(&t(named, None)).await.unwrap_err();
             assert!(err.contains("is not served by this endpoint"), "{err}");
         }
-        let cached = pools.pools.read().await;
-        assert!(cached.keys().all(|(login, _)| login.is_some()));
+        {
+            let cached = pools.pools.read().await;
+            assert!(cached.keys().all(|(login, _)| login.is_some()));
+            for name in ["mcp_alpha", "_system"] {
+                assert!(!cached.contains_key(&(None, name.to_string())), "{name}");
+            }
+        }
+        // The handler names `_system` itself, so the request seen above does
+        // not show which database the context was opened on. This does.
+        let (config, pool) = pools.creation_entry().unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("_system"));
+        assert_eq!(pool.database(), "_system");
     }
 
     #[test]

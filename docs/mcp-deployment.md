@@ -78,7 +78,9 @@ name under a configured provisioning prefix and an allowed local source director
 It creates that database, so `--token-file` must hold the token of a
 `tier: provision` client without an `arango_user`. A client with its own database
 account creates none and cannot pass it: use the
-[account client check](#check-an-account-client) for that one.
+[account client check](#check-an-account-client) for that one. With
+`--mcp-require-accounts` every client has an account, so this check cannot run at
+all, and steps 1 and 2 of the account client check are what remains.
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
@@ -444,7 +446,10 @@ With the token of `reader`:
 
 3. `db_collections {"db":"laptop_kb"}` is refused with
    `database 'laptop_kb' is not served by this endpoint (served: ...)`, and the
-   served list does not name `laptop_kb`.
+   served list does not name `laptop_kb`. With `--mcp-require-accounts` no
+   such client exists and this step cannot run: steps 1 and 2 still do, and
+   another account client that holds a database and names `laptop_kb` gets the
+   refusal of step 2.
 
 HADES gives both refusals before any login, so they say nothing about the `none`
 grants. [Check the grants](#check-the-grants) covers those.
