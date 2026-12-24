@@ -582,3 +582,91 @@ async fn a_managed_search_says_it_ranked_by_the_scan() {
     })
     .await;
 }
+
+/// The name is what matters here: tests run in the order of their full names, and
+/// this one has to come first. On a server that never trained a background index
+/// every other test would wait for its build to the end of the budget, and the
+/// runner would stop the target before the timelines below were printed (s32).
+mod a0_server {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Create an index and look at both index lists until it is ready, with no
+    /// write after the create call. Gives whether it became ready in time, and
+    /// each change of what the server says of it.
+    async fn timeline(pool: &ArangoPool, name: &str, in_background: bool) -> (bool, String) {
+        let started = Instant::now();
+        let created = index::create_vector_index(
+            pool,
+            EMBEDDINGS,
+            &VectorIndexSpec {
+                name: Some(name),
+                field: VECTOR_FIELD,
+                dimension: DIM as u32,
+                n_lists: 8,
+                default_n_probe: 8,
+                metric: VectorMetric::Cosine,
+                in_background,
+                request_timeout: Some(LIMIT),
+            },
+        )
+        .await
+        .unwrap();
+        let mut changes = vec![json!({
+            "ms": started.elapsed().as_millis() as u64,
+            "created": {
+                "isNewlyCreated": created.is_newly_created,
+                "trainingState": created.training_state,
+                "errorMessage": created.error_message,
+            },
+        })];
+
+        let mut last = Value::Null;
+        let mut ready = false;
+        while started.elapsed() < LIMIT {
+            let of = |list: Vec<index::IndexInfo>| list.into_iter().find(|i| i.id == created.id);
+            let all = of(index::list_indexes_with_building(pool, EMBEDDINGS)
+                .await
+                .unwrap());
+            let plain = of(index::list_indexes(pool, EMBEDDINGS).await.unwrap()).is_some();
+            let state = all.as_ref().and_then(|i| i.training_state.clone());
+            let now = json!({
+                "listed": all.is_some(),
+                "inPlainList": plain,
+                "trainingState": state,
+                "errorMessage": all.as_ref().and_then(|i| i.error_message.clone()),
+            });
+            if now != last {
+                let mut change = now.clone();
+                change["ms"] = json!(started.elapsed().as_millis() as u64);
+                changes.push(change);
+                last = now;
+            }
+            // Before 3.12.9 there is no state, and the plain list holds only
+            // indexes that are done.
+            ready |= state.as_deref() == Some("ready") || (state.is_none() && plain);
+            if ready && plain {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        index::drop_index(pool, &created.id).await.unwrap();
+        (ready, Value::from(changes).to_string())
+    }
+
+    #[tokio::test]
+    async fn the_server_trains_a_background_index_without_further_writes() {
+        with_temp_db("vector_training", Fixtures::Empty, |pool| async move {
+            embeddings(&pool, 64).await;
+            let (background, seen) = timeline(&pool, "s32_background", true).await;
+            eprintln!("s32 server facts: background timeline={seen}");
+            let (foreground, seen_foreground) = timeline(&pool, "s32_foreground", false).await;
+            eprintln!("s32 server facts: foreground timeline={seen_foreground}");
+            assert!(background, "not ready in {LIMIT:?}: {seen}");
+            assert!(foreground, "not ready in {LIMIT:?}: {seen_foreground}");
+        })
+        .await;
+    }
+}

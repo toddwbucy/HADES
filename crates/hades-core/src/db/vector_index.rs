@@ -203,26 +203,18 @@ const DUPLICATE_NAME: u32 = 1207;
 /// The largest dimension HADES stores, and so the largest it indexes.
 const MAX_DIMENSION: u64 = 8192;
 
-/// Where the server is with an index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Ready,
-    /// Not finished: searches cannot use it yet.
-    Building,
-    Unusable,
-}
-
-fn state(index: &IndexInfo) -> State {
+/// Whether the server is done with an index, so that searches can use it.
+///
+/// `unusable` is no verdict, with a message or without one. Release 3.12.11
+/// answers so, "not enough training data for vector index", right after a create
+/// call in the background, also over rows enough to train on. So every state but
+/// `ready` is waited out, and only the deadline ends a wait.
+fn is_ready(index: &IndexInfo) -> bool {
     match index.training_state.as_deref() {
         // Before 3.12.9 the server reports no state. `vector_indexes` has
         // marked the ones it is still building.
-        None | Some("ready") => State::Ready,
-        // The server says `unusable` both of an index it could not train and of
-        // one it has not trained yet. Only the first comes with a message.
-        Some("unusable") if index.error_message.is_some() => State::Unusable,
-        // `training`, `ingesting`, not trained yet, and the mark of
-        // `vector_indexes`.
-        Some(_) => State::Building,
+        None => true,
+        Some(state) => state == "ready",
     }
 }
 
@@ -258,9 +250,8 @@ fn current(indexes: &[IndexInfo], rows: u64, min_vectors: u64) -> Option<&IndexI
     indexes
         .iter()
         .filter_map(|index| Some((index, trained_count(&index.name)?)))
-        .max_by_key(|(index, trained)| {
+        .max_by_key(|(_, trained)| {
             (
-                state(index) != State::Unusable,
                 plan(rows, min_vectors, Some(*trained)) == Action::Keep,
                 *trained,
             )
@@ -323,11 +314,7 @@ async fn inspect(
         .filter(|index| ours.is_none_or(|ours| ours.id != index.id))
         .map(|index| index.id.clone())
         .collect();
-    // An unusable index counts as none, because `ensure` drops it first.
-    let trained = ours
-        .filter(|ours| state(ours) != State::Unusable)
-        .and(status.trained);
-    status.action = plan(status.vectors, cfg.min_vectors, trained);
+    status.action = plan(status.vectors, cfg.min_vectors, status.trained);
     Ok((status, indexes))
 }
 
@@ -465,31 +452,20 @@ async fn apply_rule(
     let mut finished: Option<String> = None;
     while let Some(building) = indexes
         .iter()
-        .find(|i| trained_count(&i.name).is_some() && state(i) == State::Building)
+        .find(|i| trained_count(&i.name).is_some() && !is_ready(i))
     {
         match wait_until_settled(pool, collection, &building.id, deadline).await? {
             Settled::Pending => {
-                if never_trained(pool, collection, &building.id).await? {
+                if let Some(reason) = never_trained(pool, collection, &building.id).await? {
                     drop_vector_index(pool, &building.id).await?;
-                    return Ok(Outcome::Failed("untrained".to_string()));
+                    return Ok(Outcome::Failed(reason));
                 }
                 report.index = Some(building.name.clone());
                 return Ok(Outcome::TimedOut);
             }
             Settled::Ready(_) => finished = Some(building.id.clone()),
-            // Both are settled by the plan below.
-            Settled::Unusable(_) | Settled::Gone => {}
-        }
-        (status, indexes) = inspect(pool, cfg, collection).await?;
-    }
-
-    let unusable: Vec<&IndexInfo> = indexes
-        .iter()
-        .filter(|i| trained_count(&i.name).is_some() && state(i) == State::Unusable)
-        .collect();
-    if !unusable.is_empty() {
-        for index in unusable {
-            drop_vector_index(pool, &index.id).await?;
+            // The plan below starts from what is there now.
+            Settled::Gone => {}
         }
         (status, indexes) = inspect(pool, cfg, collection).await?;
     }
@@ -674,10 +650,6 @@ async fn build(
             report.n_lists = Some(lists);
             Ok(Outcome::TimedOut)
         }
-        Settled::Unusable(reason) => {
-            drop_vector_index(pool, &new.id).await?;
-            Ok(Outcome::Failed(reason))
-        }
         Settled::Gone => Ok(Outcome::Failed(format!(
             "index '{name}' was gone before it was ready"
         ))),
@@ -706,20 +678,30 @@ async fn drop_remains(
     Ok(found)
 }
 
-/// Whether an index that was waited for to the deadline will never be trained.
+/// Why an index that was waited for to the deadline will never be trained, or
+/// `None` when it still may be.
 ///
-/// A build in flight is hidden from the plain list. One that is listed there
-/// and still untrained, with no message, has no build that could end it, and
-/// every later call would wait for it again.
-async fn never_trained(pool: &ArangoPool, collection: &str, id: &str) -> Result<bool, ArangoError> {
-    let untrained = vector_indexes(pool, collection).await?.iter().any(|i| {
-        i.id == id && i.training_state.as_deref() == Some("unusable") && i.error_message.is_none()
-    });
-    Ok(untrained
-        && index::list_indexes(pool, collection)
-            .await?
-            .iter()
-            .any(|i| i.id == id))
+/// A build in flight is hidden from the plain list. An index that is listed
+/// there and still `unusable` has no build that could end it, and every later
+/// call would wait for it again.
+async fn never_trained(
+    pool: &ArangoPool,
+    collection: &str,
+    id: &str,
+) -> Result<Option<String>, ArangoError> {
+    let indexes = vector_indexes(pool, collection).await?;
+    let Some(untrained) = indexes
+        .into_iter()
+        .find(|i| i.id == id && i.training_state.as_deref() == Some("unusable"))
+    else {
+        return Ok(None);
+    };
+    let plain = index::list_indexes(pool, collection).await?;
+    Ok(plain.iter().any(|i| i.id == id).then(|| {
+        untrained
+            .error_message
+            .unwrap_or_else(|| "untrained".to_string())
+    }))
 }
 
 /// The dimension of the stored vectors, or `None` when the rows do not all name
@@ -748,13 +730,12 @@ async fn stored_dimension(pool: &ArangoPool, collection: &str) -> Result<Option<
 enum Settled {
     /// With every vector index on the field, the new one included.
     Ready(Vec<IndexInfo>),
-    Unusable(String),
     /// No longer listed: dropped by someone, or its build failed.
     Gone,
     Pending,
 }
 
-/// Read the index list until `id` is ready or unusable, or `deadline` passes.
+/// Read the index list until `id` is ready or gone, or `deadline` passes.
 async fn wait_until_settled(
     pool: &ArangoPool,
     collection: &str,
@@ -773,16 +754,8 @@ async fn wait_until_settled(
         let Some(index) = indexes.iter().find(|index| index.id == id) else {
             return Ok(Settled::Gone);
         };
-        match state(index) {
-            State::Ready => return Ok(Settled::Ready(indexes)),
-            State::Unusable => {
-                return Ok(Settled::Unusable(
-                    index.error_message.clone().unwrap_or_else(|| {
-                        "the server reports the new index as unusable".to_string()
-                    }),
-                ));
-            }
-            State::Building => {}
+        if is_ready(index) {
+            return Ok(Settled::Ready(indexes));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -1170,77 +1143,129 @@ mod tests {
         );
     }
 
-    /// `unusable` with no message: the server has not trained it yet.
-    fn untrained(id: u32, name: &str) -> Value {
-        vector(id, name, json!({"trainingState": "unusable"}))
-    }
+    /// What 3.12.11 says of an index it has just made in the background.
+    const NO_DATA: &str = "not enough training data for vector index";
 
-    #[tokio::test]
-    async fn a_new_index_not_trained_yet_is_waited_for() {
-        let (report, seen) = scripted(
-            vec![
-                count(64),
-                listed(&[]),
-                one_shape(64),
-                created(1, "hades_vec_64", true),
-                listed(&[untrained(1, "hades_vec_64")]),
-                listed(&[vector(1, "hades_vec_64", json!({}))]),
-            ],
-            64,
-            false,
-            LONG,
+    fn unusable(id: u32, name: &str, message: Option<&str>) -> Value {
+        vector(
+            id,
+            name,
+            json!({"trainingState": "unusable", "errorMessage": message}),
         )
-        .await;
-        assert_eq!(told(&report), ("built", None));
-        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST, LIST]);
     }
 
     #[tokio::test]
-    async fn a_new_index_not_trained_in_time_is_pending_and_stays() {
-        let mut replies = vec![
-            count(64),
-            listed(&[]),
-            one_shape(64),
-            created(1, "hades_vec_64", true),
-        ];
-        // More looks than the budget has time for.
-        replies.extend((0..8).map(|_| listed(&[untrained(1, "hades_vec_64")])));
-        let (report, seen) = scripted(replies, 64, false, Duration::from_millis(600)).await;
-        assert_eq!(told(&report), ("pending", Some("build_timed_out")));
-        assert!(!seen.iter().any(|r| r.starts_with("DELETE")), "{seen:?}");
+    async fn a_new_index_listed_as_unusable_is_waited_for() {
+        // With the message is what 3.12.11 answers right after a create call in
+        // the background.
+        for message in [Some(NO_DATA), None] {
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(&[]),
+                    one_shape(64),
+                    created(1, "hades_vec_64", true),
+                    listed(&[unusable(1, "hades_vec_64", message)]),
+                    listed(&[unusable(1, "hades_vec_64", message)]),
+                    listed(&[vector(1, "hades_vec_64", json!({}))]),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("built", None), "{message:?}");
+            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST, LIST, LIST]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_index_still_unusable_at_the_deadline_is_pending_and_both_stay() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        for message in [Some(NO_DATA), None] {
+            let mut replies = vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                created(2, "hades_vec_128", true),
+            ];
+            // More looks than the budget has time for.
+            replies.extend(
+                (0..8).map(|_| listed(&[old.clone(), unusable(2, "hades_vec_128", message)])),
+            );
+            let (report, seen) = scripted(replies, 64, false, Duration::from_millis(600)).await;
+            assert_eq!(
+                told(&report),
+                ("pending", Some("build_timed_out")),
+                "{message:?}"
+            );
+            assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+            assert!(!seen.iter().any(|r| r.starts_with("DELETE")), "{seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_found_index_listed_as_unusable_is_waited_for() {
+        let ready = || listed(&[vector(1, "hades_vec_64", json!({}))]);
+        for message in [Some(NO_DATA), None] {
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(&[unusable(1, "hades_vec_64", message)]),
+                    listed(&[unusable(1, "hades_vec_64", message)]),
+                    ready(),
+                    count(64),
+                    ready(),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("kept", None), "{message:?}");
+            assert_eq!(seen, [COUNT, LIST, LIST, LIST, COUNT, LIST]);
+        }
     }
 
     #[tokio::test]
     async fn a_found_index_that_never_trains_is_dropped_at_the_deadline() {
         // Listed in full and still untrained: no build is running that could
         // end this, and without the drop every later call would wait again.
-        let found = || listed(&[untrained(1, "hades_vec_64")]);
-        let (report, seen) = scripted(
-            vec![count(64), found(), found(), found(), dropped()],
-            64,
-            false,
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(told(&report), ("failed", Some("untrained")));
-        assert_eq!(
-            seen,
-            [COUNT, LIST, LIST, PLAIN, "DELETE index/embeddings/1"]
-        );
+        for (message, reason) in [(Some(NO_DATA), NO_DATA), (None, "untrained")] {
+            let found = || listed(&[unusable(1, "hades_vec_64", message)]);
+            let (report, seen) = scripted(
+                vec![count(64), found(), found(), found(), dropped()],
+                64,
+                false,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(told(&report), ("failed", Some(reason)));
+            assert_eq!(
+                seen,
+                [COUNT, LIST, LIST, PLAIN, "DELETE index/embeddings/1"]
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_found_index_still_hidden_at_the_deadline_is_pending_and_stays() {
-        let found = || listed(&[untrained(1, "hades_vec_64")]);
-        let (report, seen) = scripted(
-            vec![count(64), found(), found(), listed(&[])],
-            64,
-            false,
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(told(&report), ("pending", Some("build_timed_out")));
-        assert_eq!(seen, [COUNT, LIST, LIST, PLAIN]);
+        for message in [Some(NO_DATA), None] {
+            let found = || listed(&[unusable(1, "hades_vec_64", message)]);
+            let (report, seen) = scripted(
+                vec![count(64), found(), found(), listed(&[])],
+                64,
+                false,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(
+                told(&report),
+                ("pending", Some("build_timed_out")),
+                "{message:?}"
+            );
+            assert_eq!(seen, [COUNT, LIST, LIST, PLAIN]);
+        }
     }
 
     #[tokio::test]
@@ -1531,74 +1556,5 @@ mod tests {
             );
             assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST], "{status}");
         }
-    }
-
-    #[tokio::test]
-    async fn an_unusable_new_index_is_dropped_and_the_old_one_stays() {
-        let old = vector(1, "hades_vec_64", json!({}));
-        let unusable = vector(
-            2,
-            "hades_vec_128",
-            json!({"trainingState": "unusable", "errorMessage": "too few rows"}),
-        );
-        let (report, seen) = scripted(
-            vec![
-                count(128),
-                listed(std::slice::from_ref(&old)),
-                one_shape(128),
-                created(2, "hades_vec_128", true),
-                listed(&[old, unusable]),
-                dropped(),
-            ],
-            64,
-            false,
-            LONG,
-        )
-        .await;
-        assert_eq!(
-            (report.outcome, report.reason.as_deref()),
-            ("failed", Some("too few rows"))
-        );
-        assert_eq!(
-            seen,
-            [
-                COUNT,
-                LIST,
-                SHAPE,
-                CREATE,
-                LIST,
-                "DELETE index/embeddings/2"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unusable_index_of_ours_is_dropped_before_the_plan() {
-        let unusable = vector(
-            1,
-            "hades_vec_64",
-            json!({"trainingState": "unusable", "errorMessage": "too few rows"}),
-        );
-        let (report, seen) = scripted(
-            vec![
-                count(63),
-                listed(&[unusable]),
-                dropped(),
-                count(63),
-                listed(&[]),
-            ],
-            64,
-            false,
-            LONG,
-        )
-        .await;
-        assert_eq!(
-            (report.outcome, report.reason.as_deref()),
-            ("none", Some("below_threshold"))
-        );
-        assert_eq!(
-            seen,
-            [COUNT, LIST, "DELETE index/embeddings/1", COUNT, LIST]
-        );
     }
 }
