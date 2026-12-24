@@ -222,7 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
-| `TEXT_TOO_LARGE`       | `db.text` cannot cut this document's text within the memory limit of its query.                                        |
+| `TEXT_TOO_LARGE`       | The document holds more text than `db.text` reads. The two limits are listed under `db.text`.                          |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -451,13 +451,17 @@ the document counts the same bytes, so it is a valid `offset`: `start_char`, or
 The parts from 0, joined, are the stored text byte for byte. An `offset` equal
 to `total_bytes` gives an empty `text` and a null `next`.
 
-The database server cuts the part. The daemon reads at most 2 MiB of its reply,
-and the query runs with a memory limit of 256 MiB. That limit does not count
-every temporary string the server builds, so one call can use more memory than
-that. When the limit stops the query, the call is refused with `TEXT_TOO_LARGE`.
-The server reads the whole text for each part, whatever the `size`. A text
-longer than one part is not refused for that: its first part comes back with the
-total and `next`.
+The database server cuts the part, and the daemon reads at most 2 MiB of its
+reply. A text longer than one part is not refused for that: its first part comes
+back with the total and `next`. The server reads the whole text for each part,
+whatever the `size`.
+
+A text of more than 16,777,216 characters is refused with `TEXT_TOO_LARGE`, at
+every `offset`. The server checks the length before it builds anything from the
+text. The text of such a row is not available through `db.text`. The query also
+runs with a memory limit of 256 MiB, which does not count every temporary string
+the server builds. When that limit stops the query, a shorter text is refused
+with the same code.
 
 | Refused | Code |
 |---------|------|
@@ -465,7 +469,7 @@ total and `next`.
 | A `codebase_files` row. Only rows of `documents` are read here. The text of a code file is in `codebase_chunks`, one row for each chunk, found by `file_key` | `INVALID_PARAMS` |
 | An `offset` past the end or inside a character | `INVALID_PARAMS` |
 | A row that holds no text. An empty text is not refused | `INVALID_PARAMS` |
-| A text that one call cannot cut within the database server's memory limit | `TEXT_TOO_LARGE` |
+| A text of more than 16,777,216 characters, or a shorter one when the memory limit of the query stops the cut | `TEXT_TOO_LARGE` |
 | No such row, or a database without a `documents` collection | `NOT_FOUND` |
 
 ### `db.lookup` (Agent)

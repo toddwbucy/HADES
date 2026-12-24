@@ -21,12 +21,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 - `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
-  server cuts the part, so a document of any length costs the daemon one
-  bounded reply. Positions count bytes, as a chunk's `start_char` and
-  `end_char` do, and a part never ends inside a character. A text that the
-  server cannot cut within its memory limit is refused with the new code
-  `TEXT_TOO_LARGE`. `content_hash` is the hash of the file the document was
-  read from, for the documents of both pipelines. See `docs/daemon-protocol.md`.
+  server cuts the part, so each call costs the daemon one bounded reply.
+  Positions count bytes, as a chunk's `start_char` and `end_char` do, and a
+  part never ends inside a character. A text of more than 16,777,216
+  characters is refused with the new code `TEXT_TOO_LARGE`, and so is a shorter
+  one when the memory limit of the query stops the cut. `content_hash` is the
+  hash of the file the document was read from, for the documents of both
+  pipelines. See `docs/daemon-protocol.md`.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password

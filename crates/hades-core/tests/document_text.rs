@@ -10,7 +10,8 @@ use hades_core::config::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud, keys};
 use hades_core::dispatch::{
-    DaemonCommand, DbTextParams, DispatchError, HandlerError, MAX_TEXT_PART, dispatch,
+    DB_TEXT_AQL_FOR_TEST, DaemonCommand, DbTextParams, DispatchError, HandlerError, MAX_TEXT_PART,
+    db_text_for_test, dispatch,
 };
 use hades_core::service::{error_chain, handler_error_code};
 use hades_core::test_support::{Fixtures, with_temp_db};
@@ -240,6 +241,54 @@ async fn a_text_of_16_mib_is_cut_or_refused_by_name() {
                 }
             }
         }
+    })
+    .await;
+}
+
+/// The bound counts characters, not bytes: the text at the bound is three
+/// times as long in bytes. One of its characters is two units of UTF-16.
+#[tokio::test]
+async fn a_text_over_the_bound_is_refused_before_it_is_built() {
+    let rows = vec![
+        json!({"_key": "at", "full_text": "é€😀"}),
+        json!({"_key": "over", "full_text": "é€😀a"}),
+    ];
+    with_documents("text_bound", rows, |pool| async move {
+        let reply = db_text_for_test(&pool, "documents/at", 3).await.unwrap();
+        assert_eq!(reply["text"], "é€😀");
+        assert_eq!(reply["total_bytes"], 9);
+
+        let error = db_text_for_test(&pool, "documents/over", 3)
+            .await
+            .unwrap_err();
+        assert_eq!(handler_error_code(&error), "TEXT_TOO_LARGE");
+        assert_eq!(
+            error_chain(&error),
+            "documents/over holds more text than db_text reads. The most is 16777216 characters, \
+             and less when the database server's memory limit stops the cut"
+        );
+
+        // The row the server gives for it: no length in bytes, which needs the
+        // hex form, and no part.
+        let bind = json!({"id": "documents/over", "offset": 0, "size": 32_768, "most": 3});
+        let rows = query::query(
+            &pool,
+            DB_TEXT_AQL_FOR_TEST,
+            Some(&bind),
+            None,
+            false,
+            ExecutionTarget::Reader,
+        )
+        .await
+        .unwrap()
+        .results;
+        assert_eq!(
+            rows,
+            [json!({
+                "found": true, "held": true, "over": true, "total": null, "part": null,
+                "hash": null
+            })]
+        );
     })
     .await;
 }
