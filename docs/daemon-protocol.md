@@ -222,7 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
@@ -755,7 +755,7 @@ One page of the stored map. It takes no lock and writes nothing.
 | `date_field` | `string` | null    | `first_seen`, `mtime` or `gone_at`. A row without that date is left out. `mtime` gives files only |
 | `from`       | `string` | null    | A time or the start of one, included. It bounds the date that `date_field` names |
 | `to`         | `string` | null    | A time or the start of one, not included. It bounds the date that `date_field` names |
-| `paths`      | `bool`   | true    | `false` leaves `path` out of every row and saves the query that makes it |
+| `paths`      | `bool`   | true    | `false` leaves `path` out of every row and saves the queries that make it |
 | `limit`      | `u32`    | 1000    | Rows in a page, 1 to 2,000 |
 | `cursor`     | `string` | null    | The `next` of the page before |
 
@@ -792,8 +792,22 @@ that names a file gives that one row, whatever the filters say.
 ```
 
 - `revision` and the rows of a page are read in one query, so they belong
-  together. `path` is made by a second query and is not stored: a folder moved
-  between the two shows its new path beside the older revision.
+  together. `path` is made by later queries and is not stored: a folder moved
+  in between shows its new path beside the older revision. A row whose path
+  would pass 4,096 bytes, or whose chain of folders does not end at the home
+  folder, has no `path`: one is stated only when it was followed all the way to
+  the home folder.
+- A path, and a page of one folder, follow the `parent` of the rows. A page with
+  `below`, and the check of `home.apply` that no folder moves into itself, follow
+  the edges of `home_contains_edges`. `home.apply` writes both in one
+  transaction. Where they differ, after a write from elsewhere, `parent` is the
+  one that says where a row is.
+- A page with `below` walks everything below the folder, under a server memory
+  limit of 256 MiB. Two such walks run at once in the daemon, for all clients
+  together, and a third call is refused at once with `CONFLICT`. A walk over the
+  memory limit fails with `QUERY_FAILED`. A page whose reading fails part way is
+  an error too, and gives no rows. `below` on the home folder is no walk: it
+  pages the whole map.
 - `rows` holds folders first and then files, each in the order of their keys. A
   row is the stored row with `kind` and `path` added, and without `entry`, `_id`
   and `_rev`.
@@ -814,6 +828,9 @@ Before the first batch, a call with neither `folder` nor `path`, and one with
 | A `cursor` of another shape | `INVALID_PARAMS` | `invalid parameter 'cursor': the cursor is not one this operation returned` |
 | A `folder` that names no folder | `NOT_FOUND` | `node not found: home_folders/{folder}` |
 | A `path` that names no present row | `NOT_FOUND` | `node not found: home map row at path '{path}'` |
+| A `path` of more than 4,096 bytes | `INVALID_PARAMS` | `invalid parameter 'path': a path holds at most 4096 bytes` |
+| A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
+| The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
 
 ### `home.apply` (Provisioning)
 

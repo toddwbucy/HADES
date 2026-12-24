@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Value, json};
 
 use super::choice::{Choice, Choices, Rule, pattern_refusal};
-use super::list::{paths, take_page};
+use super::list::{Page, paths};
 use super::model::{ChooseParams, Unchoose};
 use super::rules::{child_path, now_stamp, valid_key};
 use super::{
@@ -442,24 +442,29 @@ async fn reply(pool: &ArangoPool) -> Result<Value, HandlerError> {
     let folders: Vec<String> = folders.into_iter().collect();
     let paths = paths(pool, &folders).await?;
 
-    let (choices, more) = take_page(entries(&rows, &paths), MAX_CHOICES, LIST_PAGE_BYTES);
-    Ok(json!({"choices": choices, "more": more}))
+    let page = entries(&rows, &paths);
+    let mut reply = json!({"more": page.more});
+    // Moved in. `json!` would copy the entries, and hold the page twice.
+    reply["choices"] = Value::Array(page.rows);
+    Ok(reply)
 }
 
 /// The entries of the reply, up to the first one that passes the page's bytes.
 ///
-/// 500 long paths are more than a page. The one entry too many is what tells
-/// `take_page` that the list was cut.
-fn entries(rows: &[(Choice, Value)], paths: &HashMap<String, String>) -> Vec<Value> {
-    let mut used = 0;
-    rows.iter()
+/// 500 long paths are more than a page, so nothing is built after the one entry
+/// too many, which is what tells that the list was cut.
+fn entries(rows: &[(Choice, Value)], paths: &HashMap<String, String>) -> Page {
+    let mut page = Page::new(MAX_CHOICES, LIST_PAGE_BYTES);
+    for entry in rows
+        .iter()
         .filter_map(|(choice, row)| entry(choice, row, paths))
-        .take_while(|entry| {
-            let open = used <= LIST_PAGE_BYTES;
-            used += entry.to_string().len();
-            open
-        })
-        .collect()
+    {
+        page.push(entry);
+        if page.more {
+            break;
+        }
+    }
+    page
 }
 
 /// One entry of the reply.
@@ -805,18 +810,17 @@ mod tests {
         let paths = HashMap::from([(NODE.to_string(), "p".repeat(4_000))]);
         let row = json!({"file": {"present": true, "parent": NODE, "name": "a.md"}});
         let rows = vec![(include(&"a".repeat(32), &[]), row); MAX_CHOICES];
-        let built = entries(&rows, &paths);
-        let size: usize = built.iter().map(|entry| entry.to_string().len()).sum();
+        let page = entries(&rows, &paths);
+        let size = serde_json::to_string(&page.rows).unwrap().len();
         assert!(
-            size > LIST_PAGE_BYTES && size < LIST_PAGE_BYTES + 8 * 1024,
+            size > LIST_PAGE_BYTES - 8 * 1024 && size <= LIST_PAGE_BYTES,
             "{size}"
         );
-        // One was built that the page does not hold, so the cut is reported.
-        let (page, more) = take_page(built.clone(), MAX_CHOICES, LIST_PAGE_BYTES);
-        assert_eq!((page.len(), more), (built.len() - 1, true));
+        // One was left out, so the cut is reported.
+        assert!(page.more);
 
         let few = entries(&rows[..3], &paths);
-        assert_eq!(few.len(), 3);
+        assert_eq!((few.rows.len(), few.more), (3, false));
     }
 
     #[test]
