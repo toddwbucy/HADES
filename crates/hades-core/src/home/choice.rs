@@ -1,0 +1,352 @@
+//! Which files a set of choices covers (g13 step 2).
+//!
+//! All pure, like [`rules`](super::rules): the stored choices, the list of
+//! chosen files and the gate on uploads have to give one answer for one file.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{MAX_LOOSE_BYTES, MAX_PATTERN_BYTES};
+
+/// Extensions that are never uploaded (g13 step 2).
+///
+/// The routing table calls these documents, and the extractor refuses them, so
+/// a kept copy of one could never be read.
+const NEVER_UPLOADED: &[&str] = &[
+    "aac", "avi", "flac", "m4a", "mkv", "mov", "mp3", "mp4", "ogg", "wav", "webm",
+];
+
+/// What a choice says about what it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    Include,
+    Exclude,
+}
+
+/// One choice on a folder or a file of the map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    /// A map row's key, or [`ROOT_KEY`](super::ROOT_KEY) for the home folder.
+    pub node: String,
+    pub rule: Rule,
+    /// File name patterns. With none, the rule covers every name.
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
+/// The choices at one node, each as its patterns.
+#[derive(Debug, Clone, Default)]
+struct Place {
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+/// The choices of one map, by node.
+#[derive(Debug, Clone, Default)]
+pub struct Choices {
+    by_node: HashMap<String, Place>,
+}
+
+impl Choices {
+    /// A node holds at most one choice of each rule: the database cannot hold
+    /// two, because the row's key is `<node>-<rule>`. So the last one given
+    /// wins here.
+    pub fn new(choices: impl IntoIterator<Item = Choice>) -> Self {
+        let mut by_node: HashMap<String, Place> = HashMap::new();
+        for choice in choices {
+            let place = by_node.entry(choice.node).or_default();
+            match choice.rule {
+                Rule::Include => place.include = Some(choice.patterns),
+                Rule::Exclude => place.exclude = Some(choice.patterns),
+            }
+        }
+        Self { by_node }
+    }
+
+    /// Whether the file with the key `file` and the name `name` is chosen.
+    ///
+    /// `above`: the keys of the folders that hold the file, nearest first, the
+    /// root last. g11's summary calls this (g13 design, "What later goals ask
+    /// of the map").
+    pub fn covers<'a>(
+        &self,
+        file: &str,
+        name: &str,
+        above: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        // The nearest place with something to say about this name decides.
+        std::iter::once(self.by_node.get(file))
+            .chain(above.into_iter().map(|node| self.by_node.get(node)))
+            .flatten()
+            .find_map(|place| {
+                let applies = |patterns: &Vec<String>| {
+                    patterns.is_empty() || patterns.iter().any(|p| matches(p, name))
+                };
+                if place.exclude.as_ref().is_some_and(applies) {
+                    return Some(false);
+                }
+                // An include that does not match also stops the walk: it
+                // narrows what a choice further up covers. An exclude that does
+                // not match says nothing.
+                place.include.as_ref().map(applies)
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Whether `name` matches `pattern`: `*` is any run of characters, `?` is one,
+/// and every other character is itself, letter case ignored.
+///
+/// Only the last `*` is ever gone back to, so the work is at most the length of
+/// the pattern times the length of the name, however many stars there are.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    // The pattern position after the last star, and the name position up to
+    // which that star has taken.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            Some(&c) if c == '?' || c.to_lowercase().eq(name[n].to_lowercase()) => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((after, taken)) = star else {
+                    return false;
+                };
+                p = after;
+                n = taken + 1;
+                star = Some((after, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+/// Why a pattern is refused, or `None` when it is accepted.
+pub fn pattern_refusal(pattern: &str) -> Option<&'static str> {
+    let refused = pattern.is_empty()
+        || pattern.len() > MAX_PATTERN_BYTES
+        || pattern.contains(|c: char| c == '/' || c.is_control());
+    refused.then_some("a pattern is 1 to 64 bytes and holds no slash and no control character")
+}
+
+/// Why a chosen file is not uploaded: `link`, `media` or `unrouted`. `None`
+/// when it is.
+///
+/// `ext` and `route` are the map row's own, and `in_repo` says whether a folder
+/// above the file is a repository: there a small file that no pipeline claims,
+/// such as a `Makefile`, is part of the code.
+pub fn not_taken(
+    ext: &str,
+    route: &str,
+    link: bool,
+    size: u64,
+    in_repo: bool,
+) -> Option<&'static str> {
+    if link {
+        Some("link")
+    } else if NEVER_UPLOADED.contains(&ext) {
+        Some("media")
+    } else if route == "unrouted" && !(in_repo && size <= MAX_LOOSE_BYTES) {
+        Some("unrouted")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::home::{MAX_LOOSE_BYTES, MAX_PATTERN_BYTES, ROOT_KEY};
+    use crate::ingest_routing::is_document_extension;
+
+    const FOLDER: &str = "1111111111111111111111111111111a";
+    const FILE: &str = "2222222222222222222222222222222b";
+
+    fn choice(node: &str, rule: Rule, patterns: &[&str]) -> Choice {
+        Choice {
+            node: node.into(),
+            rule,
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    fn include(node: &str, patterns: &[&str]) -> Choice {
+        choice(node, Rule::Include, patterns)
+    }
+
+    fn exclude(node: &str, patterns: &[&str]) -> Choice {
+        choice(node, Rule::Exclude, patterns)
+    }
+
+    #[test]
+    fn the_nearest_choice_decides() {
+        // The file is `a.txt` in `FOLDER`, which lies in the home folder.
+        let cases = [
+            (
+                "a plain exclude",
+                vec![include(ROOT_KEY, &[]), exclude(FOLDER, &[])],
+                false,
+            ),
+            (
+                "a matching exclude wins over an include at the same place",
+                vec![include(FOLDER, &[]), exclude(FOLDER, &["*.txt"])],
+                false,
+            ),
+            ("a plain include", vec![include(FOLDER, &[])], true),
+            (
+                "a matching include",
+                vec![include(FOLDER, &["*.txt"])],
+                true,
+            ),
+            (
+                "an include that does not match stops",
+                vec![include(ROOT_KEY, &[]), include(FOLDER, &["*.pdf"])],
+                false,
+            ),
+            (
+                "an include that does not match stops beside such an exclude",
+                vec![
+                    include(ROOT_KEY, &[]),
+                    include(FOLDER, &["*.pdf"]),
+                    exclude(FOLDER, &["*.log"]),
+                ],
+                false,
+            ),
+            (
+                "an exclude that does not match goes up",
+                vec![include(ROOT_KEY, &[]), exclude(FOLDER, &["*.log"])],
+                true,
+            ),
+            ("no choice at all", vec![], false),
+            (
+                "an exclude that does not match and nothing above",
+                vec![exclude(FOLDER, &["*.log"])],
+                false,
+            ),
+            (
+                "a file's own exclude below an included folder",
+                vec![include(FOLDER, &[]), exclude(FILE, &[])],
+                false,
+            ),
+            (
+                "a file's own include below an excluded folder",
+                vec![exclude(FOLDER, &[]), include(FILE, &[])],
+                true,
+            ),
+        ];
+        for (case, choices, covered) in cases {
+            let choices = Choices::new(choices);
+            assert_eq!(
+                choices.covers(FILE, "a.txt", [FOLDER, ROOT_KEY]),
+                covered,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_include_with_patterns_narrows_the_one_above() {
+        let choices = Choices::new([include(ROOT_KEY, &[]), include(FOLDER, &["*.pdf"])]);
+        assert!(!choices.covers(FILE, "a.txt", [FOLDER, ROOT_KEY]));
+        assert!(choices.covers(FILE, "b.txt", [ROOT_KEY]));
+    }
+
+    #[test]
+    fn an_exclude_with_patterns_takes_out_only_what_matches() {
+        let choices = Choices::new([include(FOLDER, &[]), exclude(FOLDER, &["*.log"])]);
+        assert!(!choices.covers(FILE, "a.log", [FOLDER, ROOT_KEY]));
+        assert!(choices.covers(FILE, "a.txt", [FOLDER, ROOT_KEY]));
+    }
+
+    #[test]
+    fn patterns_match_a_name_with_star_and_question_mark() {
+        assert!(matches("*.pdf", "A.PDF"));
+        assert!(!matches("*.pdf", "a.pdf.txt"));
+        assert!(matches("a?c", "abc"));
+        assert!(matches("a?c", "a\u{e9}c"));
+        assert!(!matches("a?c", "ac"));
+        assert!(matches("[a]", "[a]"));
+        assert!(!matches("[a]", "a"));
+        // The last star takes more when what follows it fails.
+        assert!(matches("*ab", "aab"));
+        assert!(matches("a*", "a"));
+        assert!(matches("*", ""));
+        assert!(!matches("", "a"));
+    }
+
+    #[test]
+    fn a_pattern_with_many_stars_is_not_slow() {
+        let pattern = "*a".repeat(32);
+        let name = format!("{}b", "a".repeat(255));
+        let start = Instant::now();
+        assert!(!matches(&pattern, &name));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_pattern_is_refused_for_a_slash_a_control_character_or_its_size() {
+        assert_eq!(pattern_refusal(&"p".repeat(MAX_PATTERN_BYTES)), None);
+        // Bytes, not characters: 32 two-byte characters are 64 bytes.
+        assert_eq!(pattern_refusal(&"\u{e9}".repeat(32)), None);
+
+        let too_long = "p".repeat(MAX_PATTERN_BYTES + 1);
+        let two_byte = "\u{e9}".repeat(33);
+        for pattern in [
+            "",
+            "a/b",
+            "a\0b",
+            "a\nb",
+            "a\u{7f}b",
+            too_long.as_str(),
+            two_byte.as_str(),
+        ] {
+            assert_eq!(
+                pattern_refusal(pattern),
+                Some("a pattern is 1 to 64 bytes and holds no slash and no control character"),
+                "{pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_media_and_loose_files_are_not_taken() {
+        assert_eq!(not_taken("pdf", "document", false, 1, false), None);
+        assert_eq!(not_taken("rs", "code", false, 1, false), None);
+        // A link is named first, whatever else holds.
+        assert_eq!(not_taken("mp3", "unrouted", true, 1, true), Some("link"));
+        assert_eq!(not_taken("mp3", "document", false, 1, true), Some("media"));
+
+        assert_eq!(
+            not_taken("", "unrouted", false, MAX_LOOSE_BYTES, true),
+            None
+        );
+        assert_eq!(
+            not_taken("", "unrouted", false, MAX_LOOSE_BYTES + 1, true),
+            Some("unrouted")
+        );
+        assert_eq!(
+            not_taken("", "unrouted", false, MAX_LOOSE_BYTES, false),
+            Some("unrouted")
+        );
+    }
+
+    #[test]
+    fn every_never_uploaded_extension_is_one_the_routing_claims() {
+        for ext in NEVER_UPLOADED {
+            assert!(is_document_extension(ext), "{ext}");
+        }
+    }
+}

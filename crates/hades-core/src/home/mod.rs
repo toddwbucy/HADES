@@ -2,13 +2,14 @@
 //! in that user's own database (g13 step 1).
 //!
 //! This module holds what every side of the map has to agree on: the names and
-//! limits below, the pure [`rules`], and the wire types in [`model`]. [`apply()`]
-//! is the only writer of the map, and [`list()`] reads it page by page. The
-//! collections come from `config/schemas/home.yaml`, and the JSON in
-//! `testdata/home/` is the wire contract that the writer, the reader and the
-//! front end test against.
+//! limits below, the pure [`rules`] and [`choice`], and the wire types in
+//! [`model`]. [`apply()`] is the only writer of the map, and [`list()`] reads it
+//! page by page. The collections come from `config/schemas/home.yaml`, and the
+//! JSON in `testdata/home/` is the wire contract that the writer, the reader and
+//! the front end test against.
 
 mod apply;
+pub mod choice;
 mod list;
 pub mod model;
 pub mod rules;
@@ -78,3 +79,16 @@ pub const CLOSED_REASONS: &[&str] = &[
 ];
 /// What the map knows about a file's content.
 pub const STATES: &[&str] = &["mapped", "current", "drifted", "gone"];
+/// One row per choice of what is read (g13 step 2).
+pub const CHOICES: &str = "home_choices";
+/// The most choices one map holds.
+pub const MAX_CHOICES: usize = 500;
+/// The most entries of `set` and `remove` together that one call takes.
+pub const MAX_CHOICE_EDITS: usize = 100;
+/// The most patterns one choice holds.
+pub const MAX_PATTERNS: usize = 16;
+/// The longest pattern, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 64;
+/// The largest file that no pipeline claims and that is still uploaded from a
+/// repository (g13 step 2).
+pub const MAX_LOOSE_BYTES: u64 = 1024 * 1024;

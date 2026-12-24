@@ -1,0 +1,18 @@
+{
+  "set": [
+    {
+      "node": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "rule": "include",
+      "patterns": ["*.pdf", "*.md"]
+    },
+    {
+      "node": "5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+      "rule": "exclude"
+    }
+  ],
+  "remove": [
+    {
+      "node": "9d4c2b1a0f8e47d6b5a3928170f6e5d4"
+    }
+  ]
+}
