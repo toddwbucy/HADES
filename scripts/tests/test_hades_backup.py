@@ -528,6 +528,331 @@ class ReadingTest(BackupTest):
             tool.read_dump(dump)
 
 
+README = """This folder is a plain export of one HADES database.
+It needs no database software to read.
+
+Each .jsonl file is one collection. Each line is one JSON document.
+_key is the name of a document inside its collection.
+_id is the collection name, a slash, and the _key.
+In an edge file, _from and _to hold the _id of the two documents the edge joins.
+graphs.json lists the named graphs: which edge files join which document files.
+manifest.json lists every file with its document count and its SHA-256.
+
+Vectors (embeddings) are left out. They are rebuilt by ingesting the sources again.
+manifest.json names each field that was left out, and how many times.
+"""
+FILES = ["README.txt", "graphs.json", "links.jsonl", "manifest.json", "notes.jsonl"]
+
+
+class ExportTest(BackupTest):
+    def exported(self, database="alpha_kb"):
+        return self.fx.backup_dir / "export" / database
+
+    def lines(self, path):
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def backed_up(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        return tool, tool.load_config(self.fx.env)
+
+    def cut(self, collection):
+        data = next((self.fx.latest("alpha_kb") / "dump").glob(collection + "_*.data.json.gz"))
+        data.write_bytes(data.read_bytes()[: data.stat().st_size // 2])
+
+    def export(self, *args, out, env=None):
+        return self.fx.run("export", "--database", "alpha_kb", *args, "--out", str(out), env=env)
+
+    def test_the_export_is_one_readable_file_per_collection(self):
+        self.fx.run("run")
+        out = self.exported()
+        self.assertEqual(sorted(p.name for p in out.iterdir()), FILES)
+        notes = self.lines(out / "notes.jsonl")
+        self.assertEqual([n["_key"] for n in notes], ["n1", "n2"])
+        self.assertEqual(notes[0]["text"], "first")
+        edge = json.loads((out / "links.jsonl").read_text())
+        self.assertEqual((edge["_from"], edge["_to"]), ("notes/n1", "notes/n2"))
+        self.assertEqual(json.loads((out / "graphs.json").read_text())[0]["_key"], "notes_graph")
+        self.assertIs(self.status()["databases"]["alpha_kb"]["export_ok"], True)
+
+    def test_vectors_are_left_out_and_counted(self):
+        self.fx.run("run")
+        out = self.exported()
+        self.assertNotIn("embedding", (out / "notes.jsonl").read_text())
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(manifest["format"], "hades-plain-export/1")
+        self.assertEqual(manifest["with_vectors"], False)
+        self.assertEqual(manifest["collections"]["notes"],
+                         {"kind": "document", "file": "notes.jsonl", "documents": 2,
+                          "sha256": hashlib.sha256((out / "notes.jsonl").read_bytes()).hexdigest(),
+                          "left_out": {"embedding": 1}})
+        self.assertEqual(manifest["collections"]["links"]["kind"], "edge")
+        self.assertEqual(manifest["skipped"], ["_analyzers"])
+        self.assertEqual((manifest["database"], manifest["source_run"], manifest["server_version"]),
+                         ("alpha_kb", self.status()["run"], "3.12.14"))
+        self.assertRegex(manifest["created"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_a_long_list_of_whole_numbers_is_kept(self):
+        tool = load_tool()
+        doc = {"_key": "k", "offsets": list(range(200)), "scores": [1.0] * 64,
+               "embedding": [0.25] * 64, "nested": {"late": [0.5] * 2048}}
+        kept, left_out = tool.strip_vectors(doc, keep=False)
+        self.assertEqual(sorted(kept), ["_key", "nested", "offsets", "scores"])
+        self.assertEqual(kept["nested"], {})
+        self.assertEqual(left_out, {"embedding": 1, "nested.late": 1})
+        self.assertEqual(tool.strip_vectors(doc, keep=True), (doc, {}))
+
+    def test_what_counts_as_a_vector(self):
+        tool = load_tool()
+        self.assertTrue(tool.is_vector([0] * 63 + [0.5]))
+        for value in ([0.5] * 63, [True] * 63 + [0.5], ["a"] * 63 + [0.5], [None] + [0.5] * 64,
+                      [[0.5] * 64] * 64, (0.5,) * 64, "x" * 64, None):
+            self.assertFalse(tool.is_vector(value), str(value)[:40])
+        # Lists are not searched: a list of records stays as it was stored.
+        doc = {"chunks": [{"embedding": [0.5] * 64}]}
+        self.assertEqual(tool.strip_vectors(doc, keep=False), (doc, {}))
+
+    def test_keeping_vectors_is_a_setting(self):
+        self.assertEqual(self.fx.run("run", env={"HADES_BACKUP_EXPORT_VECTORS": "1"}).returncode, 0)
+        out = self.exported()
+        self.assertEqual(self.lines(out / "notes.jsonl")[1]["embedding"], [0.5] * 64)
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertIs(manifest["with_vectors"], True)
+        self.assertEqual(manifest["collections"]["notes"]["left_out"], {})
+        head = README.split("Vectors (embeddings)")[0]
+        self.assertEqual((out / "README.txt").read_text(), head + "Vectors (embeddings) are included.\n")
+
+    def test_the_readme_is_the_fixed_text(self):
+        self.fx.run("run")
+        self.assertEqual((self.exported() / "README.txt").read_text(), README)
+
+    def test_an_odd_collection_name_gets_a_safe_file(self):
+        content = {"type": 2, "docs": [{"_key": "a"}], "indexes": []}
+        names = {"my notes": "my%20notes.jsonl", "manifest": "manifest.jsonl",
+                 "v1.graphs": "v1%2Egraphs.jsonl"}
+        self.fx = self.fixture({"alpha_kb": {"collections": {n: content for n in names}, "graphs": []}})
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        manifest = json.loads((self.exported() / "manifest.json").read_text())
+        self.assertEqual({n: c["file"] for n, c in manifest["collections"].items()}, names)
+        self.assertEqual(sorted(p.name for p in self.exported().iterdir()),
+                         sorted([*names.values(), "README.txt", "graphs.json", "manifest.json"]))
+        self.assertEqual(json.loads((self.exported() / "graphs.json").read_text()), [])
+
+    def test_text_is_written_as_utf8_and_stored_data_is_not_masked(self):
+        docs = [{"_key": "a", "text": "caf\u00e9 " + self.fx.password},
+                {"_key": "b", "text": "half a pair \ud800"}]
+        self.fx = self.fixture({"alpha_kb": {"collections": {
+            "notes": {"type": 2, "docs": docs, "indexes": []}}, "graphs": []}})
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        raw = (self.exported() / "notes.jsonl").read_bytes()
+        self.assertIn("caf\u00e9 ".encode("utf-8"), raw)
+        self.assertEqual([d["text"] for d in self.lines(self.exported() / "notes.jsonl")],
+                         [d["text"] for d in docs])
+
+    def test_an_export_of_a_named_run(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        first = self.status()["run"]
+        databases = self.fx.databases()
+        databases["alpha_kb"]["collections"]["notes"]["docs"].pop()
+        self.fx.write_state("databases.json", databases)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        second = self.status()["run"]
+        # The export reads a dump on disk: no login, no server.
+        self.fx.password_file.unlink()
+        asked = len(self.fx.requests())
+
+        out = self.fx.root / "old"
+        done = self.export("--run", first, out=out)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads((out / "manifest.json").read_text())["source_run"], first)
+        self.assertEqual(len(self.lines(out / "notes.jsonl")), 2)
+        self.assertEqual((self.fx.data(done)["source_run"], json.loads(done.stdout)["command"]),
+                         (first, "export"))
+
+        done = self.export(out=self.fx.root / "newest")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.fx.data(done)["source_run"], second)
+        self.assertEqual(len(self.lines(self.fx.root / "newest" / "notes.jsonl")), 1)
+        self.assertEqual(len(self.fx.requests()), asked)
+
+        done = self.export("--run", "20000101T000000Z", out=self.fx.root / "never")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("no good backup", self.fx.data(done)["refused"])
+        self.assertFalse((self.fx.root / "never").exists())
+
+    def test_the_newest_good_backup_is_the_default(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        good = self.status()["run"]
+        self.fx.plan("alpha_kb", "truncate")
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        done = self.export(out=self.fx.root / "out")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.fx.data(done)["source_run"], good)
+
+    def test_export_refuses_a_folder_that_is_not_empty(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        out = self.fx.root / "mine"
+        out.mkdir()
+        out.chmod(0o755)
+        (out / "notes.jsonl").write_text("mine")
+        done = self.export(out=out)
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("is not empty", self.fx.data(done)["refused"])
+        self.assertEqual([p.name for p in out.iterdir()], ["notes.jsonl"])
+        self.assertEqual(((out / "notes.jsonl").read_text(), stat.S_IMODE(out.stat().st_mode)),
+                         ("mine", 0o755))
+        self.assertEqual(list(self.fx.root.glob(".mine*")), [])
+
+    def test_export_takes_only_an_empty_folder_of_its_own(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        real = self.fx.root / "real"
+        real.mkdir()
+        (self.fx.root / "link").symlink_to(real)
+        (self.fx.root / "file").write_text("mine")
+        for name in ("link", "file", "absent/out"):
+            with self.subTest(name=name):
+                done = self.export(out=self.fx.root / name)
+                self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertEqual((list(real.iterdir()), (self.fx.root / "file").read_text()), ([], "mine"))
+        tool = load_tool()
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaisesRegex(tool.Refused, "not owned"):
+            tool.claim_out_folder(real)
+        # A person's own empty folder is taken, and closed to everyone else.
+        real.chmod(0o755)
+        done = self.export(out=real)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(p.name for p in real.iterdir()), FILES)
+        self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o700)
+        self.assertEqual(list(self.fx.root.glob(".real*")), [])
+
+    def test_an_export_is_private_whatever_the_umask(self):
+        tool, cfg = self.backed_up()
+        out = self.fx.root / "out"
+        with self.fx.in_process():
+            os.umask(0)     # in_process() puts the old mask back
+            tool.write_export(cfg, "alpha_kb", self.fx.latest("alpha_kb"), out)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+        for path in out.iterdir():
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600, path)
+
+    def test_a_failed_export_keeps_the_last_one(self):
+        tool, cfg = self.backed_up()
+        self.cut("notes")
+        with self.assertRaisesRegex(tool.DumpError, "notes_"):
+            tool.write_export(cfg, "alpha_kb", self.fx.latest("alpha_kb"), self.exported())
+        self.assertEqual([n["_key"] for n in self.lines(self.exported() / "notes.jsonl")], ["n1", "n2"])
+        self.assertEqual(sorted(p.name for p in self.exported().parent.iterdir()), ["alpha_kb", "beta_kb"])
+
+    def test_a_crash_in_the_swap_does_not_lose_the_last_export(self):
+        tool, cfg = self.backed_up()
+        folder = self.exported().parent
+        # Killed between the two renames: the last good export is aside, the
+        # half-written one is beside it.
+        self.exported().rename(folder / ".alpha_kb.old")
+        (folder / ".alpha_kb.new").mkdir(mode=0o700)
+        for name in ("links.jsonl", ".manifest.json.tmp"):
+            (folder / ".alpha_kb.new" / name).write_text("half")
+        self.cut("notes")
+        with self.assertRaises(tool.DumpError):
+            tool.write_export(cfg, "alpha_kb", self.fx.latest("alpha_kb"), self.exported())
+        self.assertEqual(len(self.lines(self.exported() / "notes.jsonl")), 2)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["alpha_kb", "beta_kb"])
+        # Killed after the swap, before the old one was deleted.
+        (folder / ".alpha_kb.old").mkdir(mode=0o700)
+        (folder / ".alpha_kb.old" / "notes.jsonl").write_text("older")
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["alpha_kb", "beta_kb"])
+
+    def test_a_swap_that_cannot_finish_puts_the_last_export_back(self):
+        tool, cfg = self.backed_up()
+        before = (self.exported() / "manifest.json").read_bytes()
+        real = Path.rename
+
+        def no_way_in(path, target):
+            if path.name.endswith(".new"):
+                raise OSError(errno.EIO, "a fake fault")
+            return real(path, target)
+
+        with mock.patch.object(Path, "rename", no_way_in), self.assertRaisesRegex(OSError, "a fake fault"):
+            tool.write_export(cfg, "alpha_kb", self.fx.latest("alpha_kb"), self.exported())
+        self.assertEqual((self.exported() / "manifest.json").read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.exported().parent.iterdir()), ["alpha_kb", "beta_kb"])
+
+    def test_a_failed_export_fails_the_run_and_keeps_the_backup(self):
+        (self.fx.backup_dir / "export").mkdir(mode=0o700)
+        self.exported().write_text("in the way")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertFalse(json.loads(done.stdout)["success"])
+        status = self.status()
+        self.assertEqual(status, self.run_record())
+        self.assertIs(status["ok"], False)
+        alpha, beta = status["databases"]["alpha_kb"], status["databases"]["beta_kb"]
+        self.assertEqual((alpha["ok"], alpha["export_ok"]), (True, False))
+        self.assertIn("is left alone", alpha["export_error"])
+        self.assertEqual((beta["ok"], beta["export_ok"]), (True, True))
+        self.assertEqual(self.exported().read_text(), "in the way")
+        tool = load_tool()
+        self.assertEqual([(b.database, b.ok) for b in tool.backups(tool.load_config(self.fx.env))],
+                         [("alpha_kb", True), ("beta_kb", True)])
+
+    def test_a_stop_during_an_export_keeps_the_backups_line(self):
+        tool = load_tool()
+        with mock.patch.object(tool, "write_export", side_effect=KeyboardInterrupt):
+            done = self.run_here(tool)
+        self.assertEqual(done.returncode, 1)
+        status = self.status()
+        self.assertIs(status["ok"], False)
+        self.assertIs(status["databases"]["alpha_kb"]["ok"], True)
+        self.assertNotIn("export_ok", status["databases"]["alpha_kb"])
+
+    def test_nothing_outside_an_export_is_ever_deleted(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        folder = self.exported().parent
+        elsewhere = self.fx.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "notes.jsonl").write_text("keep me")
+
+        def link(path):
+            path.symlink_to(elsewhere)
+
+        def link_inside(path):
+            path.mkdir(mode=0o700)
+            (path / "notes.jsonl").symlink_to(elsewhere / "notes.jsonl")
+
+        def stranger(path):
+            path.mkdir(mode=0o700)
+            (path / "thesis.txt").write_text("keep me")
+
+        for name in (".alpha_kb.new", ".alpha_kb.old"):
+            for plant in (link, link_inside, stranger):
+                with self.subTest(name=name, plant=plant.__name__):
+                    plant(folder / name)
+                    before = sorted(p.name for p in (folder / name).iterdir())
+                    self.assertEqual(self.fx.run("run").returncode, 1)
+                    self.assertIs(self.status()["databases"]["alpha_kb"]["export_ok"], False)
+                    self.assertEqual(sorted(p.name for p in (folder / name).iterdir()), before)
+                    self.assertEqual((elsewhere / "notes.jsonl").read_text(), "keep me")
+                    if (folder / name).is_symlink():
+                        (folder / name).unlink()
+                    else:
+                        for path in (folder / name).iterdir():
+                            path.unlink()
+                        (folder / name).rmdir()
+
+    def test_an_export_folder_that_leads_elsewhere_is_refused(self):
+        elsewhere = self.fx.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        export = self.fx.backup_dir / "export"
+        export.symlink_to(elsewhere)
+        self.assert_refused(self.fx.run("run"), "export is not a folder of its own")
+        self.assertEqual((self.written(), list(elsewhere.iterdir())), (["export"], []))
+        export.unlink()
+        export.write_text("not a folder")
+        self.assert_refused(self.fx.run("run"), "export is not a folder of its own")
+
+
 class FakesTest(BackupTest):
     def test_a_missing_fake_stops_the_test_before_the_script(self):
         for name in ("arangodump", "arangorestore", "systemctl"):

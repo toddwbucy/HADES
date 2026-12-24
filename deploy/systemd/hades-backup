@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Back up every ArangoDB database with ArangoDB's own dump tool (s33).
+"""Back up every ArangoDB database with ArangoDB's own dump tool, and write a
+plain JSON Lines export from each backup (s33).
 
 A systemd timer runs this as root, so three rules hold everywhere below:
 
@@ -7,6 +8,8 @@ A systemd timer runs this as root, so three rules hold everywhere below:
   it. It is never an argument, and redact() stands in front of every output.
 - A folder without a .partial ending is a complete, readable backup. Everything
   is written and synced under a .partial name first and renamed last.
+- An export is built beside its place and renamed in when it is complete. The
+  only folders ever deleted are export folders, one file at a time.
 - Nothing here writes to a database, and nothing sends an HTTP DELETE (#118).
 
 stdout carries one JSON envelope, stderr the log.
@@ -48,6 +51,24 @@ PASSWORD_VARIABLE = "HADES_BACKUP_TOOL_PASSWORD"
 INSERT_MARKER = 2300
 # What status.json says from a run's start to its end (s33). The alert reads it.
 NOT_FINISHED = "the run did not finish"
+# The files of a plain export besides its .jsonl files. The last is what
+# write_json leaves behind when it is killed.
+EXPORT_FILES = {"manifest.json", "graphs.json", "README.txt", ".manifest.json.tmp"}
+README_HEAD = """This folder is a plain export of one HADES database.
+It needs no database software to read.
+
+Each .jsonl file is one collection. Each line is one JSON document.
+_key is the name of a document inside its collection.
+_id is the collection name, a slash, and the _key.
+In an edge file, _from and _to hold the _id of the two documents the edge joins.
+graphs.json lists the named graphs: which edge files join which document files.
+manifest.json lists every file with its document count and its SHA-256.
+
+"""
+README_NO_VECTORS = """Vectors (embeddings) are left out. They are rebuilt by ingesting the sources again.
+manifest.json names each field that was left out, and how many times.
+"""
+README_VECTORS = "Vectors (embeddings) are included.\n"
 
 
 class Refused(Exception):
@@ -56,6 +77,10 @@ class Refused(Exception):
 
 class DumpError(Exception):
     """One database's dump failed or cannot be trusted. The others go on."""
+
+
+class ExportError(Exception):
+    """One database's plain export failed. Its backup still stands."""
 
 
 # --- output -----------------------------------------------------------------
@@ -89,7 +114,7 @@ def log(text: str) -> None:
 
 def describe(error: BaseException) -> str:
     """An error as one safe line. Never a traceback: it could show a value."""
-    if isinstance(error, (Refused, DumpError)):
+    if isinstance(error, (Refused, DumpError, ExportError)):
         return redact(str(error))
     if isinstance(error, KeyboardInterrupt):
         return "stopped before it finished"
@@ -516,6 +541,209 @@ def backups(cfg: Config) -> list[Backup]:
             for path in real_folders(run)]
 
 
+# --- plain export -----------------------------------------------------------
+
+def is_vector(value) -> bool:
+    """An embedding, known by its shape, so a new field name needs no new code."""
+    # Whole numbers alone are authored data: offsets, page numbers, counts.
+    return (isinstance(value, list) and len(value) >= 64
+            and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value)
+            and any(isinstance(item, float) and not item.is_integer() for item in value))
+
+
+def strip_vectors(doc: dict, keep: bool) -> tuple[dict, dict[str, int]]:
+    """The document without its vector fields, and a count per dotted path left out."""
+    left_out: dict[str, int] = {}
+    if keep:
+        return doc, left_out
+
+    def walk(value: dict, prefix: str) -> dict:
+        kept = {}
+        for name, inner in value.items():
+            path = prefix + name
+            if is_vector(inner):
+                left_out[path] = left_out.get(path, 0) + 1
+            else:
+                # Nested objects only: a list stays as it was stored.
+                kept[name] = walk(inner, path + ".") if isinstance(inner, dict) else inner
+        return kept
+
+    return walk(doc, ""), left_out
+
+
+def write_file(path: Path, chunks: Iterator[bytes]) -> str:
+    """A new private file, written as the chunks come. Returns its SHA-256."""
+    digest = hashlib.sha256()
+    # O_EXCL: never into a file, or through a link, that is already there.
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with open(handle, "wb") as out:
+        for chunk in chunks:
+            out.write(chunk)
+            digest.update(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    return digest.hexdigest()
+
+
+def json_bytes(value, indent: int | None = None) -> bytes:
+    # Stored data, so not masked. A lone half of a surrogate pair has no UTF-8
+    # form; backslashreplace writes it as the JSON escape that means the same.
+    return (json.dumps(value, ensure_ascii=False, indent=indent) + "\n").encode("utf-8", "backslashreplace")
+
+
+def export_collection(path: Path, files: list[Path], keep_vectors: bool) -> dict:
+    """One .jsonl file, a document at a time: embeddings can be gigabytes."""
+    documents = 0
+    left_out: dict[str, int] = {}
+
+    def lines() -> Iterator[bytes]:
+        nonlocal documents
+        for doc in iter_documents(files):
+            kept, dropped = strip_vectors(doc, keep_vectors)
+            for name, count in dropped.items():
+                left_out[name] = left_out.get(name, 0) + count
+            documents += 1
+            yield json_bytes(kept)
+
+    digest = write_file(path, lines())
+    return {"file": path.name, "documents": documents, "sha256": digest, "left_out": left_out}
+
+
+def build_export(cfg: Config, database: str, db_dir: Path, folder: Path) -> dict:
+    """Every file of one export, from the dump alone. The manifest comes last."""
+    backup = json.loads((db_dir / "manifest.json").read_bytes())
+    found = read_dump(db_dir / "dump")
+    collections, skipped = {}, []
+    for name, collection in sorted(found.items()):
+        if not name.startswith("_"):
+            kind = "edge" if collection["type"] == 3 else "document"
+            # safe_name writes "." as %2E, so no collection can take the name
+            # of another file here.
+            path = folder / (safe_name(name) + ".jsonl")
+            collections[name] = {"kind": kind,
+                                 **export_collection(path, collection["files"], cfg.export_vectors)}
+        elif name != "_graphs":
+            skipped.append(name)
+    graphs = list(iter_documents(found.get("_graphs", {"files": []})["files"]))
+    write_file(folder / "graphs.json", iter([json_bytes(graphs, indent=2)]))
+    readme = README_HEAD + (README_VECTORS if cfg.export_vectors else README_NO_VECTORS)
+    write_file(folder / "README.txt", iter([readme.encode("utf-8")]))
+    manifest = {"format": "hades-plain-export/1", "database": database, "source_run": backup["run"],
+                "server_version": backup["server_version"], "created": stamp(now()),
+                "with_vectors": cfg.export_vectors, "collections": collections, "skipped": skipped}
+    write_json(folder / "manifest.json", manifest)
+    return manifest
+
+
+def check_export_folder(path: Path) -> None:
+    """Refuse to move or delete anything but a folder that holds an export."""
+    if not os.path.lexists(path):
+        return
+    info = path.lstat()     # of a link itself, never of what it points to
+    ours = stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+    if ours:
+        with os.scandir(path) as entries:
+            ours = all(entry.is_file(follow_symlinks=False)
+                       and (entry.name in EXPORT_FILES or entry.name.endswith(".jsonl"))
+                       for entry in entries)
+    if not ours:
+        raise ExportError(f"{path} holds something that is not part of an export, so it is left alone")
+
+
+def remove_export(path: Path) -> None:
+    """Delete one export folder. File by file, not a tree: no link is followed."""
+    check_export_folder(path)
+    if os.path.lexists(path):
+        for entry in list(path.iterdir()):
+            entry.unlink()
+        path.rmdir()
+
+
+def settle_export(out_dir: Path, fresh: Path, aside: Path) -> None:
+    """Clear up after a run that was killed inside write_export."""
+    # Killed between the two renames: the last good export is the one aside.
+    if not os.path.lexists(out_dir) and os.path.lexists(aside):
+        check_export_folder(aside)
+        aside.rename(out_dir)
+    remove_export(aside)
+    remove_export(fresh)
+
+
+def swap_export(out_dir: Path, fresh: Path, aside: Path) -> None:
+    """Put a finished export in its place, then delete the one it replaces."""
+    check_export_folder(out_dir)
+    if os.path.lexists(out_dir):
+        out_dir.rename(aside)
+    try:
+        fresh.rename(out_dir)
+    except BaseException:
+        if os.path.lexists(aside):
+            aside.rename(out_dir)
+        raise
+    # On disk before the old one goes.
+    sync_folder(out_dir.parent)
+    remove_export(aside)
+
+
+def write_export(cfg: Config, database: str, db_dir: Path, out_dir: Path) -> dict:
+    """Write the export of one backup to out_dir and return its manifest.
+
+    A reader of out_dir finds the old export or the new one. When this fails,
+    the old one stays.
+    """
+    # safe_name() never starts a name with a dot, so these two are nobody's export.
+    fresh = out_dir.with_name(f".{out_dir.name}.new")
+    aside = out_dir.with_name(f".{out_dir.name}.old")
+    settle_export(out_dir, fresh, aside)
+    # Before the work: a folder that cannot be replaced is said at once.
+    check_export_folder(out_dir)
+    fresh.mkdir(mode=0o700)
+    try:
+        manifest = build_export(cfg, database, db_dir, fresh)
+        sync_folder(fresh)
+        swap_export(out_dir, fresh, aside)
+    except BaseException:
+        # A full disk must get the space back. What failed is what is reported.
+        with contextlib.suppress(OSError, ExportError):
+            remove_export(fresh)
+        raise
+    return manifest
+
+
+def claim_out_folder(out: Path) -> Path:
+    """The folder a person named for an export: new, or empty and their own."""
+    try:
+        if out.is_symlink():
+            raise Refused(f"{out} is a link; name the folder itself")
+        try:
+            out.mkdir(mode=0o700)
+        except FileExistsError:
+            if not out.is_dir():
+                raise Refused(f"{out} is not a folder") from None
+            # Its owner could swap the export for something else.
+            if out.stat().st_uid != os.geteuid():
+                raise Refused(f"{out} is not owned by the user running this script") from None
+            if any(out.iterdir()):
+                raise Refused(f"{out} is not empty") from None
+        # An empty folder of theirs needs no chmod: swap_export() renames the
+        # finished 0700 folder over it.
+        return out.resolve()
+    except OSError as error:
+        raise Refused(f"{out} cannot be used: {error.strerror}") from None
+
+
+def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Make the export of any kept backup again. No login and no server."""
+    good = [b for b in backups(cfg)
+            if b.ok and b.database == args.database and args.run in (None, b.run)]
+    if not good:
+        where = f" in run {args.run}" if args.run else ""
+        raise Refused(f"there is no good backup of {args.database!r}{where}")
+    out = claim_out_folder(Path(args.out))
+    manifest = write_export(cfg, args.database, good[-1].path, out)
+    return True, {"out": str(out), **manifest}
+
+
 # --- run --------------------------------------------------------------------
 
 def check_folder(cfg: Config) -> None:
@@ -528,10 +756,10 @@ def check_folder(cfg: Config) -> None:
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise Refused(f"the backup folder {cfg.dir} must be owned by the user running this script, "
                       "with mode 0700")
-    runs = cfg.dir / "runs"
-    if runs.is_symlink() or (runs.exists() and not runs.is_dir()):
-        # Backups would land, and old ones be deleted, wherever a link points.
-        raise Refused(f"{runs} is not a folder of its own")
+    for folder in (cfg.dir / "runs", cfg.dir / "export"):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            # Files would land, and old ones be deleted, wherever a link points.
+            raise Refused(f"{folder} is not a folder of its own")
     if shutil.disk_usage(cfg.dir).free < cfg.min_free_gib * 1024 ** 3:
         raise Refused(f"the backup folder {cfg.dir} has less than {cfg.min_free_gib} GiB free")
 
@@ -627,6 +855,19 @@ def try_database(cfg: Config, password: str, database: str, run: Path, versions:
     return result
 
 
+def try_export(cfg: Config, database: str, run: Path) -> dict:
+    """The export's part of a database's line. Its failure leaves the backup good."""
+    try:
+        export = cfg.dir / "export"
+        export.mkdir(mode=0o700, exist_ok=True)
+        name = safe_name(database)
+        write_export(cfg, database, run / name, export / name)
+    except Exception as error:
+        log(f"{database!r}: the export failed: {describe(error)}")
+        return {"export_ok": False, "export_error": describe(error)}
+    return {"export_ok": True}
+
+
 def back_up_all(cfg: Config, status: dict) -> None:
     """Fill in the status as the work goes on, so a stop leaves what is known."""
     password = read_password(cfg.password_file)
@@ -648,8 +889,12 @@ def back_up_all(cfg: Config, status: dict) -> None:
     if not databases:
         log("no user database was found, so nothing was backed up")
     for database in databases:
-        status["databases"][database] = try_database(cfg, password, database, run, versions)
-    status["ok"] = all(result["ok"] for result in status["databases"].values())
+        result = try_database(cfg, password, database, run, versions)
+        # Recorded first: a stop during the export must not lose the backup's line.
+        status["databases"][database] = result
+        if result["ok"]:
+            result.update(try_export(cfg, database, run))
+    status["ok"] = all(result["ok"] and result["export_ok"] for result in status["databases"].values())
 
 
 def write_status(cfg: Config, status: dict) -> None:
@@ -668,7 +913,7 @@ def write_status(cfg: Config, status: dict) -> None:
         raise failure
 
 
-def command_run(cfg: Config) -> tuple[bool, dict]:
+def command_run(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     check_folder(cfg)
     with hold_lock(cfg):
         status = {"format": "hades-backup-status/1", "run": None, "started": stamp(now()),
@@ -688,7 +933,7 @@ def command_run(cfg: Config) -> tuple[bool, dict]:
     return status["ok"], status
 
 
-COMMANDS = {"run": command_run}
+COMMANDS = {"run": command_run, "export": command_export}
 
 
 def main(argv: list[str]) -> int:
@@ -696,9 +941,13 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hades-backup", description="Back up every ArangoDB database.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="back up every database now")
+    export = commands.add_parser("export", help="write the plain export of a kept backup")
+    export.add_argument("--database", required=True, help="the database to export")
+    export.add_argument("--run", help="the run to export from; the newest good backup by default")
+    export.add_argument("--out", required=True, help="a new or empty folder")
     args = parser.parse_args(argv)
     try:
-        success, data = COMMANDS[args.command](load_config(os.environ))
+        success, data = COMMANDS[args.command](load_config(os.environ), args)
     except Refused as error:
         text = describe(error)
         log(f"refused: {text}")
