@@ -550,7 +550,14 @@ usage, extended key usage, subject alternative name, name constraints, CRL
 distribution points or signed certificate timestamps. Startup sees only the
 fingerprint and cannot warn about a certificate that breaks this. Its client is
 refused in the handshake with `certificate_unknown`, or with `bad_certificate`
-when the bytes are not a certificate at all.
+when its DER encoding is broken or the bytes are not a certificate at all.
+
+Its key must also be one the TLS library can verify: ECDSA on P-256, P-384 or
+P-521, Ed25519, RSA of 2048 to 8192 bits (but not a key of the separate
+RSASSA-PSS type), or ML-DSA. The command above makes a P-256 key. Check this
+before you list a certificate that was made for another purpose. A client that
+signs with a key outside this list fails the handshake, with `decrypt_error` or
+`illegal_parameter`.
 
 **Lifetime.** Nothing enforces an end date. `cert_not_after` is what you state,
 and the endpoint does not compare it with the date inside the certificate. From
@@ -574,7 +581,7 @@ The startup line `MCP clients loaded` shows the mode in `client_certificates`:
 
 In the second mode, a client that presents a certificate on no entry is refused
 in the handshake, even when its own entry lists none. The certificate need not
-have been made for HADES: a Claude Code that already carries one offers it here
+have been made for HADES: a Claude Code that already carries one can offer it here
 too. List that certificate on the client's entry, or stop the client presenting it.
 
 With `--mcp-require-client-certs`, an entry without a `cert_sha256` stops startup,
@@ -620,9 +627,20 @@ say which half was wrong. The log does.
    certificate needs it.
 3. See every client connect. A `mcp tool call` line with `caller=<name>` for an
    entry that lists a certificate shows that the client presented it. A client
-   that does not present it gets the 401, and the log names it.
+   that does not present it gets the 401, and the log names it. A client that
+   presents a certificate on no entry fails the handshake, and only the
+   [debug log](#what-the-log-holds) shows it. A mistyped `cert_sha256` looks the
+   same.
 4. Set `--mcp-require-client-certs` and restart. The startup line reads
    `required, N listed`.
+
+The way back for a client that cannot present its certificate: remove both
+`cert_sha256` and `cert_not_after` from its entry, turn
+`--mcp-require-client-certs` off if it is on, and restart. That client is then on
+its token alone, and with the flag off a caller with no certificate can again
+finish the handshake with the endpoint. The other entries still need the
+certificates they list. While any entry lists one, the client must also stop
+presenting a certificate that is on no entry.
 
 #### Rotate or revoke
 
@@ -686,16 +704,22 @@ export CLAUDE_CODE_CLIENT_CERT=<identity-folder>/client.crt
 export CLAUDE_CODE_CLIENT_KEY=<identity-folder>/client.key
 ```
 
-They hold one certificate for the whole process, and Claude Code offers it to
-every server that asks. So one Claude Code process can be one entry of this
-endpoint that lists a certificate, and no more.
+They hold one certificate for the whole process, not one for each server, so
+expect any server that asks to be offered it. So one Claude Code process can be
+one entry of this endpoint that lists a certificate, and no more.
 
 Claude Code's documentation promises these variables only for sign-in requests.
 What is known beyond that is one trial, of Claude Code 2.1.358 on 2026-12-24.
 With the variables set, it presented its certificate to an HTTPS MCP server that
-asked for one and did not require it. Without them it presented none. Claude Code
-has not been tried against an endpoint that requires a certificate. Try yours
-before you set `--mcp-require-client-certs`, and again after an update.
+asked for one and did not require it. Without them it presented none.
+
+Not tried: a server that requires a certificate, a whole session with tool calls,
+and a server that names no authority in its certificate request. This endpoint
+names none in any mode, so the trial does not show that Claude Code presents its
+certificate to this endpoint, even with the flag off. An entry needs its
+certificate from the moment it lists one. So check Claude Code at step 3 of
+[the roll-in](#turn-it-on-without-a-lockout), before you set
+`--mcp-require-client-certs`, and again after an update of Claude Code.
 
 ### TLS: TLS 1.3 and post-quantum key exchange only
 
@@ -742,10 +766,14 @@ curl --cacert endpoint.crt --cert client.crt --key client.key https://<lan-ip>:1
 curl --cacert endpoint.crt https://<lan-ip>:10443/healthz
 ```
 
-The first prints `{"status":"ok"}`. With `--mcp-require-client-certs` the second
-fails with a TLS error and gets no HTTP reply. With the flag off it prints the
-same as the first. `/healthz` is outside the token check, so this says nothing
-about the token.
+The first prints `{"status":"ok"}`. Read the startup line before you trust that.
+While `client_certificates` reads `not asked for`, the endpoint asks for no
+certificate, and the first command passes with any. Once it reads `optional` or
+`required`, a certificate on no entry fails here.
+
+With `--mcp-require-client-certs` the second fails with a TLS error and gets no
+HTTP reply. With the flag off it prints the same as the first. `/healthz` is
+outside the token check, so this says nothing about the token.
 
 The endpoint's own certificate does not change when clients get certificates. For
 the day you replace it: a client can trust the old and the new one from one file,
@@ -793,7 +821,7 @@ body, `_meta` or other headers can raise it (see `daemon-protocol.md`).
 | Plain HTTP (no TLS handshake) | 400, plain text `this endpoint serves only https`, then the connection closes |
 | TLS 1.2 only, or no post-quantum key exchange group offered | the TLS handshake fails, no HTTP response |
 | Client certificate refused, or missing with `--mcp-require-client-certs` | the TLS handshake fails, no HTTP response ([the alerts](#what-a-refused-client-sees)) |
-| No or wrong bearer token, or a certificate and token that do not belong to the same entry | 401, `WWW-Authenticate: Bearer` |
+| No or wrong bearer token, a token whose entry lists a certificate the connection did not prove, or a token whose entry lists none on a connection that proved one | 401, `WWW-Authenticate: Bearer` |
 | HTTP version other than 1.0 or 1.1 (for example h2c) | 505, before the token check and before the body is read |
 | `Host` not localhost or the bind address | 403 |
 | `Origin` present but not on the allowlist, malformed, or not UTF-8 | 403, plain-text body |

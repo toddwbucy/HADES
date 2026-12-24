@@ -22,9 +22,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - Client certificates on the MCP endpoint (g9): a clients file entry may list
   the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
   last day of its stated lifetime with `cert_not_after`. That client then needs
-  its certificate and its token on every request, and any other mix gets the 401
-  that a wrong token gets. The handshake accepts only a listed certificate whose
-  key the client holds. While no entry lists one, the handshake asks for none.
+  its certificate and its token on every request. While no entry lists one, the
+  handshake asks for none. Once one does, a certificate on no entry, or one whose
+  key the client does not hold, fails the handshake. A certificate and a token
+  that do not belong to the same entry get the 401 that a wrong token gets, and
+  so does the token without its certificate while the flag below is off.
   `--mcp-require-client-certs` (`HADES_MCP_REQUIRE_CLIENT_CERTS`) refuses a client
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
