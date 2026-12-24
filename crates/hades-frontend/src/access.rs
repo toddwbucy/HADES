@@ -7,18 +7,34 @@
 //! Every rule against them is in this file.
 //!
 //! [`guard`] applies them from the outside in: the reply headers, Host, the
-//! one-time link and the cookie, writes, the stale tab, and then the route. The
-//! reply headers are outermost, so they are on every answer, a refused Host
-//! included.
+//! one-time link and the cookie, the page key, writes, the stale tab, and then
+//! the route. The reply headers are outermost, so they are on every answer, a
+//! refused Host included.
 //!
-//! One limit of the cookie: browsers do not separate cookies by port. A server
-//! that another local user runs on another port of the same loopback name, and
-//! that the person opens in the same browser, receives the viewer's cookie, and
-//! can then send it to the viewer with whatever other headers it chooses, so
-//! the gates above do not hold against it. `SameSite` does not stop this,
-//! because ports of one host are one site, and `HttpOnly` does not, because it
-//! hides the cookie from scripts and not from servers. The cookie stops working
-//! when the viewer's process ends.
+//! Each run makes three secrets:
+//!
+//! - The **link key** is in the link printed on stdout. It works once, and what
+//!   it gives out is the other two.
+//! - The **cookie** is needed on every path.
+//! - The **page key** is needed as well on `/api` and every path under `/api/`,
+//!   in the header `x-hades-page-key`. It leaves the process only in the body of
+//!   the answer to the link, where `/open.js` moves it to `localStorage`.
+//!
+//! The cookie alone is not enough for the API because browsers do not separate
+//! cookies by port: a server that another local user runs on another port of
+//! the same loopback name, and that the person opens in the same browser,
+//! receives the cookie. `SameSite` does not stop this, because ports of one host
+//! are one site, and `HttpOnly` hides a cookie from scripts, not from servers.
+//! `localStorage` belongs to one scheme, host and port, so that server does not
+//! get the page key. With the cookie it can still read the static files, which
+//! hold nothing private. `localStorage` rather than `sessionStorage`, because
+//! the link opens once: a closed tab would otherwise cost a restart. A stored
+//! page key is worthless once the process ends.
+//!
+//! This does not keep out a program that can read the person's browser profile
+//! or this process. Nor does it keep out a service worker that a program left
+//! registered for the viewer's scheme, host and port by serving them before the
+//! viewer did: such a worker sees the answer to the link.
 
 #![allow(dead_code)] // used from the next task on (g9 step 2)
 
@@ -36,21 +52,31 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const LINK_PATH: &str = "/open";
+const LINK_SCRIPT_PATH: &str = "/open.js";
+/// Answered by [`guard`] itself, as part of the answer to the link.
+const LINK_SCRIPT: &str = include_str!("../web/open.js");
+const PAGE_KEY_HEADER: &str = "x-hades-page-key";
 const NO_COOKIE: &str = "Open the link that hades-viewer printed when it started.";
 const STALE_TAB: &str = "This page was opened on another database. Reload it.";
 /// The one API route a page calls before it knows the database's name.
 const START_PATH: &str = "/api/start";
 
-/// The reply to the link. A redirect would lose a `SameSite=Strict` cookie when
-/// the link was followed from another site's page, so the page moves on by
-/// itself, with no script because the policy forbids an inline one (g9 step 2).
-const OPENED: &str = concat!(
-    "<!DOCTYPE html>\n",
-    "<meta charset=\"utf-8\">\n",
-    "<meta http-equiv=\"refresh\" content=\"0; url=/\">\n",
-    "<title>hades-viewer</title>\n",
-    "<a href=\"/\">Continue to the viewer</a>\n",
-);
+/// The reply to the link, with the page key in its `meta` element. A redirect
+/// would lose a `SameSite=Strict` cookie when the link was followed from another
+/// site's page, so the page moves on by its own script, which first stores the
+/// key. The script is a file because the policy forbids an inline one, and there
+/// is no refresh element, which would race it (g9 step 2).
+fn opened_page(page_key: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"hades-page-key\" content=\"{page_key}\">\n\
+         <title>hades-viewer</title>\n\
+         <p id=\"status\"></p>\n\
+         <a href=\"/\">Continue to the viewer</a>\n\
+         <script src=\"{LINK_SCRIPT_PATH}\" defer></script>\n"
+    )
+}
 
 /// What keeps the page's requests on loopback (g9 step 2). `index.html` holds an
 /// inline style block and the layout library starts its worker from a blob:
@@ -60,7 +86,7 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'u
                       base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// The secrets and names one run of the viewer answers to. It has no `Debug`,
-/// so that neither secret can reach a log or an error text by way of it.
+/// so that no secret can reach a log or an error text by way of it.
 pub struct Access {
     hosts: Vec<String>,
     /// The link's key until its first use, then nothing.
@@ -68,6 +94,7 @@ pub struct Access {
     link: String,
     cookie_name: String,
     cookie_value: String,
+    page_key: String,
     database: String,
 }
 
@@ -99,6 +126,7 @@ impl Access {
             // name keeps two viewers from overwriting each other's.
             cookie_name: format!("hades_viewer_{}", addr.port()),
             cookie_value: secret(),
+            page_key: secret(),
             database,
         }
     }
@@ -143,6 +171,16 @@ impl Access {
                 })
             })
     }
+
+    /// Whether the request names the page key, in exactly one header.
+    fn has_page_key(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(PAGE_KEY_HEADER).iter();
+        matches!(
+            (values.next(), values.next()),
+            (Some(value), None)
+                if constant_time_eq(value.as_bytes(), self.page_key.as_bytes())
+        )
+    }
 }
 
 /// 32 bytes from the operating system, as 64 lowercase hex characters.
@@ -182,16 +220,17 @@ fn allowed_hosts_for(addr: &SocketAddr) -> Vec<String> {
     hosts
 }
 
-/// Wraps every route in `inner`, and adds `GET /open`.
+/// Wraps every route in `inner`, and adds `GET /open` and `GET /open.js`.
 ///
-/// `/open` is answered here and not by a route, so no route or fallback of
-/// `inner` can stand in its place. A route added to the returned router
+/// Both are answered here and not by a route, so no route or fallback of
+/// `inner` can stand in their place. A route added to the returned router
 /// afterwards would be outside every gate.
 pub fn guard(inner: Router, access: Arc<Access>) -> Router {
     // The last layer added is the outermost one.
     inner
         .layer(middleware::from_fn_with_state(access.clone(), current_tab))
         .layer(middleware::from_fn(same_origin_write))
+        .layer(middleware::from_fn_with_state(access.clone(), page_key))
         .layer(middleware::from_fn_with_state(
             access.clone(),
             link_and_cookie,
@@ -231,10 +270,14 @@ async fn known_host(State(access): State<Arc<Access>>, req: Request, next: Next)
     refusal(StatusCode::MISDIRECTED_REQUEST, "unrecognized Host header")
 }
 
-/// The link sets the cookie once; everything else needs it. No log here names
-/// the query or the cookie, which hold the secrets.
+/// One answer for every missing or wrong proof, so that it tells nothing.
+fn closed() -> Response {
+    (StatusCode::UNAUTHORIZED, NO_COOKIE).into_response()
+}
+
+/// The link gives out both proofs once; everything else needs the cookie. No log
+/// here names the query, the cookie or the page, which hold the secrets.
 async fn link_and_cookie(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
-    let closed = || (StatusCode::UNAUTHORIZED, NO_COOKIE).into_response();
     if req.uri().path() == LINK_PATH {
         // GET alone: a HEAD must neither use up the key nor get the cookie.
         if req.method() != Method::GET || !access.burn(req.uri().query()) {
@@ -247,9 +290,27 @@ async fn link_and_cookie(State(access): State<Arc<Access>>, req: Request, next: 
         );
         // No `Secure`, as loopback HTTP has no TLS, and no end date: the value
         // dies with this process.
-        return ([(header::SET_COOKIE, cookie)], Html(OPENED)).into_response();
+        let page = opened_page(&access.page_key);
+        return ([(header::SET_COOKIE, cookie)], Html(page)).into_response();
     }
     if !access.has_cookie(req.headers()) {
+        return closed();
+    }
+    if req.uri().path() == LINK_SCRIPT_PATH
+        && (req.method() == Method::GET || req.method() == Method::HEAD)
+    {
+        let kind = [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
+        return (kind, LINK_SCRIPT).into_response();
+    }
+    next.run(req).await
+}
+
+/// The API needs the page key too, on every method. The test is on the path as
+/// written, which is what the routes match, so another spelling of `/api` finds
+/// no route under it.
+async fn page_key(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if (path == "/api" || path.starts_with("/api/")) && !access.has_page_key(req.headers()) {
         return closed();
     }
     next.run(req).await
@@ -398,12 +459,227 @@ mod tests {
         send(app, Method::GET, uri, headers).await
     }
 
-    /// Follows the link and returns the `name=value` pair a browser would send.
-    async fn sign_in(viewer: &Viewer) -> String {
+    const PAGE_KEY: &str = "x-hades-page-key";
+
+    /// The two proofs a page holds after it followed the link.
+    struct Signed {
+        /// The `name=value` pair a browser would send.
+        pair: String,
+        page_key: String,
+    }
+
+    impl Signed {
+        fn cookie(&self) -> (&'static str, &str) {
+            ("cookie", &self.pair)
+        }
+
+        fn key(&self) -> (&'static str, &str) {
+            (PAGE_KEY, &self.page_key)
+        }
+    }
+
+    /// The page key in the answer to the link, or nothing.
+    fn page_key_in(body: &str) -> Option<&str> {
+        let (_, rest) = body.split_once(r#"<meta name="hades-page-key" content=""#)?;
+        rest.split_once('"').map(|(value, _)| value)
+    }
+
+    fn signed(reply: &Reply) -> Signed {
+        let set = reply.headers[header::SET_COOKIE].to_str().unwrap();
+        Signed {
+            pair: set.split(';').next().unwrap().to_string(),
+            page_key: page_key_in(&reply.body).unwrap_or_default().to_string(),
+        }
+    }
+
+    async fn sign_in(viewer: &Viewer) -> Signed {
         let reply = fetch(&viewer.app, &viewer.open, &[]).await;
         assert_eq!(reply.status, StatusCode::OK);
-        let set = reply.headers[header::SET_COOKIE].to_str().unwrap();
-        set.split(';').next().unwrap().to_string()
+        signed(&reply)
+    }
+
+    fn assert_closed(reply: &Reply, what: &str) {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(reply.body, NO_COOKIE, "{what}");
+        assert!(reply.headers.get(header::SET_COOKIE).is_none(), "{what}");
+    }
+
+    /// The headers a write from the viewer's own page carries.
+    fn write_headers() -> [(&'static str, &'static str); 3] {
+        [
+            ("origin", "http://127.0.0.1:8088"),
+            ("x-hades-workspace", "1"),
+            ("sec-fetch-site", "same-origin"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_api_needs_the_page_key_beside_the_cookie() {
+        let viewer = viewer();
+        let page = sign_in(&viewer).await;
+        let named = ("x-hades-database", DATABASE);
+        for (method, path) in [
+            (Method::GET, "/api/x"),
+            (Method::HEAD, "/api/x"),
+            (Method::GET, "/api/start"),
+            (Method::GET, "/api/none"),
+            (Method::GET, "/api"),
+            (Method::GET, "/api/"),
+            (Method::OPTIONS, "/api/x"),
+            (Method::DELETE, "/api/x"),
+        ] {
+            let reply = send(&viewer.app, method.clone(), path, &[page.cookie(), named]).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        // A write that passes every other gate.
+        let write = [&[page.cookie(), named][..], &write_headers()].concat();
+        let reply = send(&viewer.app, Method::POST, "/api/x", &write).await;
+        assert_closed(&reply, "write");
+        assert_eq!(viewer.writes.load(Ordering::SeqCst), 0);
+        // Before the write gate and the stale tab, which would name their rules.
+        let reply = send(&viewer.app, Method::POST, "/api/x", &[page.cookie()]).await;
+        assert_closed(&reply, "bare write");
+        let reply = fetch(&viewer.app, "/api/x", &[page.cookie()]).await;
+        assert_closed(&reply, "stale read");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_or_repeated_page_key_is_refused() {
+        let viewer = viewer();
+        let page = sign_in(&viewer).await;
+        let right = page.page_key.as_str();
+        let short = &right[..right.len().saturating_sub(1)];
+        let long = format!("{right}0");
+        let upper = right.to_uppercase();
+        let joined = format!("{right}, {right}");
+        let zeros = "0".repeat(64);
+        let base = [page.cookie(), ("x-hades-database", DATABASE)];
+        let write = [&base[..], &write_headers()].concat();
+        let mut cases: Vec<Vec<(&str, &str)>> = [&zeros, short, &long, &upper, &joined, ""]
+            .into_iter()
+            .map(|value| vec![(PAGE_KEY, value)])
+            .collect();
+        for pair in [(right, right), (right, &zeros[..]), (&zeros[..], right)] {
+            cases.push(vec![(PAGE_KEY, pair.0), (PAGE_KEY, pair.1)]);
+        }
+        for case in &cases {
+            let reply = fetch(&viewer.app, "/api/x", &[&base[..], case].concat()).await;
+            assert_closed(&reply, &format!("read {case:?}"));
+            let headers = [&write[..], case].concat();
+            let reply = send(&viewer.app, Method::POST, "/api/x", &headers).await;
+            assert_closed(&reply, &format!("write {case:?}"));
+        }
+        assert_eq!(viewer.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn both_proofs_open_the_api_and_neither_alone() {
+        let viewer = viewer();
+        let page = sign_in(&viewer).await;
+        let named = ("x-hades-database", DATABASE);
+        let both = [page.cookie(), page.key(), named];
+        assert_eq!(fetch(&viewer.app, "/api/x", &both).await.body, "x");
+        let write = [&both[..], &write_headers()].concat();
+        let reply = send(&viewer.app, Method::POST, "/api/x", &write).await;
+        assert_eq!(reply.body, "written");
+        assert_eq!(viewer.writes.load(Ordering::SeqCst), 1);
+        let reply = fetch(&viewer.app, "/api/x", &[page.key(), named]).await;
+        assert_closed(&reply, "no cookie");
+    }
+
+    /// Routes match the path as it is written, so another spelling of `/api`
+    /// reaches no handler under it.
+    #[tokio::test]
+    async fn no_spelling_of_api_reaches_a_handler_without_the_page_key() {
+        let viewer = viewer();
+        let page = sign_in(&viewer).await;
+        let headers = [page.cookie(), ("x-hades-database", DATABASE)];
+        for path in [
+            "//api/x",
+            "/%61pi/x",
+            "/ap%69/x",
+            "/API/x",
+            "/api%2Fx",
+            "/%2Fapi/x",
+            "/./api/x",
+            "/x/../api/x",
+            "/api;a/x",
+        ] {
+            let reply = fetch(&viewer.app, path, &headers).await;
+            assert_eq!(reply.body, "inner fallback", "{path}");
+        }
+        // A request that names the whole address has the same path.
+        let absolute = format!("http://{HOST}/api/x");
+        let reply = fetch(&viewer.app, &absolute, &headers).await;
+        assert_closed(&reply, "absolute form");
+        for path in ["/api//x", "/api/./x", "/api/%78"] {
+            let reply = fetch(&viewer.app, path, &headers).await;
+            assert_closed(&reply, path);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_key_leaves_only_in_the_answer_to_the_link() {
+        let viewer = viewer();
+        let opened = fetch(&viewer.app, &viewer.open, &[]).await;
+        let page = signed(&opened);
+        let secret = page.page_key.as_str();
+        assert_eq!(secret.len(), 64);
+        assert!(
+            secret
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(opened.body.matches(secret).count(), 1);
+        for (name, value) in &opened.headers {
+            assert!(!value.to_str().unwrap().contains(secret), "{name}");
+        }
+        let both = [page.cookie(), page.key(), ("x-hades-database", DATABASE)];
+        let mut later = Vec::new();
+        for path in [
+            "/",
+            "/open.js",
+            "/api/x",
+            "/api/start",
+            "/api/none",
+            "/none",
+        ] {
+            later.push(fetch(&viewer.app, path, &both).await);
+            later.push(fetch(&viewer.app, path, &[page.cookie()]).await);
+            later.push(fetch(&viewer.app, path, &[]).await);
+        }
+        later.push(send(&viewer.app, Method::POST, "/api/x", &both).await);
+        later.push(fetch(&viewer.app, "/", &[("host", "evil.example"), page.key()]).await);
+        // The used link, with and without what it gave out.
+        for headers in [&both[..], &[]] {
+            let again = fetch(&viewer.app, &viewer.open, headers).await;
+            assert_closed(&again, "used link");
+            later.push(again);
+        }
+        for reply in &later {
+            assert!(!reply.body.contains(secret), "{}", reply.status);
+            assert!(!reply.body.contains("hades-page-key\" content"));
+            for (name, value) in &reply.headers {
+                assert!(!value.to_str().unwrap().contains(secret), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_script_needs_the_cookie_and_carries_the_headers() {
+        let viewer = viewer();
+        let closed = fetch(&viewer.app, "/open.js", &[]).await;
+        assert_closed(&closed, "/open.js");
+        assert_reply_headers(closed.status, &closed.headers);
+        let page = sign_in(&viewer).await;
+        let script = fetch(&viewer.app, "/open.js", &[page.cookie()]).await;
+        assert_eq!(script.status, StatusCode::OK);
+        assert_reply_headers(script.status, &script.headers);
+        assert_eq!(
+            script.headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(script.body, include_str!("../web/open.js"));
     }
 
     #[test]
@@ -473,13 +749,15 @@ mod tests {
         );
         assert_eq!(viewer.key.len(), 64);
         // It moves on without a script, which the policy would not run.
+        assert!(!first.body.contains("http-equiv"));
         assert!(
             first
                 .body
-                .contains(r#"http-equiv="refresh" content="0; url=/""#)
+                .contains(r#"<script src="/open.js" defer></script>"#)
         );
+        assert_eq!(first.body.matches("<script").count(), 1);
+        assert!(first.body.contains(r#"<p id="status">"#));
         assert!(first.body.contains(r#"<a href="/">"#));
-        assert!(!first.body.contains("<script"));
 
         let page = fetch(&viewer.app, "/", &[("cookie", pair)]).await;
         assert_eq!((page.status, page.body.as_str()), (StatusCode::OK, "page"));
@@ -551,20 +829,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_key_and_the_cookie_are_not_one_value() {
+    async fn the_three_secrets_are_three_values_and_none_serves_as_another() {
         let viewer = viewer();
-        let pair = sign_in(&viewer).await;
-        let value = pair.split_once('=').unwrap().1;
-        assert!(!viewer.open.contains(value));
-        let posing = format!("hades_viewer_{PORT}={}", viewer.key);
-        let reply = fetch(&viewer.app, "/", &[("cookie", &posing)]).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        // Neither later secret opens the link, and the link stays unused.
+        let early = fetch(&viewer.app, "/open?key=", &[]).await;
+        assert_closed(&early, "empty key");
+        let page = sign_in(&viewer).await;
+        let cookie = page.pair.split_once('=').unwrap().1;
+        let values = [viewer.key.as_str(), cookie, page.page_key.as_str()];
+        assert!(values[0] != values[1] && values[1] != values[2] && values[0] != values[2]);
+        assert!(!viewer.open.contains(cookie));
+        let named = ("x-hades-database", DATABASE);
+        for (index, value) in values.iter().enumerate() {
+            let posing = format!("hades_viewer_{PORT}={value}");
+            let reply = fetch(&viewer.app, "/", &[("cookie", &posing)]).await;
+            let expected = if index == 1 { 200 } else { 401 };
+            assert_eq!(reply.status.as_u16(), expected, "as the cookie: {index}");
+            let headers = [page.cookie(), (PAGE_KEY, *value), named];
+            let reply = fetch(&viewer.app, "/api/x", &headers).await;
+            let expected = if index == 2 { 200 } else { 401 };
+            assert_eq!(reply.status.as_u16(), expected, "as the page key: {index}");
+        }
+        let fresh = self::viewer();
+        for value in [cookie, page.page_key.as_str()] {
+            let reply = fetch(&fresh.app, &format!("/open?key={value}"), &[]).await;
+            assert_closed(&reply, "as the link key");
+        }
+        sign_in(&fresh).await;
     }
 
     #[tokio::test]
     async fn the_cookie_is_found_by_its_exact_name() {
         let viewer = viewer();
-        let pair = sign_in(&viewer).await;
+        let pair = sign_in(&viewer).await.pair;
         let (name, value) = pair.split_once('=').unwrap();
         let wrong = format!("{name}={}", "0".repeat(64));
 
@@ -613,7 +910,7 @@ mod tests {
             assert_eq!(reply.status, StatusCode::MISDIRECTED_REQUEST, "{host}");
             assert!(reply.headers.get(header::SET_COOKIE).is_none());
         }
-        let pair = sign_in(&viewer).await;
+        let pair = sign_in(&viewer).await.pair;
         let reply = fetch(
             &viewer.app,
             "/",
@@ -630,8 +927,8 @@ mod tests {
     #[tokio::test]
     async fn a_write_from_another_site_is_refused() {
         let viewer = viewer();
-        let pair = sign_in(&viewer).await;
-        let base = [("cookie", pair.as_str()), ("x-hades-database", DATABASE)];
+        let page = sign_in(&viewer).await;
+        let base = [page.cookie(), page.key(), ("x-hades-database", DATABASE)];
         let origin = format!("http://{HOST}");
         let good = [
             ("origin", origin.as_str()),
@@ -693,12 +990,12 @@ mod tests {
     #[tokio::test]
     async fn a_stale_database_name_is_409() {
         let viewer = viewer();
-        let pair = sign_in(&viewer).await;
-        let cookie = ("cookie", pair.as_str());
+        let page = sign_in(&viewer).await;
+        let (cookie, key) = (page.cookie(), page.key());
         for headers in [
-            vec![cookie],
-            vec![cookie, ("x-hades-database", "other")],
-            vec![cookie, ("x-hades-database", "")],
+            vec![cookie, key],
+            vec![cookie, key, ("x-hades-database", "other")],
+            vec![cookie, key, ("x-hades-database", "")],
         ] {
             for path in ["/api/x", "/api/none", "/api/start/x"] {
                 let reply = fetch(&viewer.app, path, &headers).await;
@@ -710,10 +1007,10 @@ mod tests {
                 );
             }
         }
-        let named = [cookie, ("x-hades-database", DATABASE)];
+        let named = [cookie, key, ("x-hades-database", DATABASE)];
         assert_eq!(fetch(&viewer.app, "/api/x", &named).await.body, "x");
         assert_eq!(
-            fetch(&viewer.app, "/api/start", &[cookie]).await.body,
+            fetch(&viewer.app, "/api/start", &[cookie, key]).await.body,
             "start"
         );
         assert_eq!(fetch(&viewer.app, "/", &[cookie]).await.body, "page");
@@ -746,8 +1043,8 @@ mod tests {
             assert_reply_headers(reply.status, &reply.headers);
         }
 
-        let pair = sign_in(&viewer).await;
-        let cookie = ("cookie", pair.as_str());
+        let page = sign_in(&viewer).await;
+        let cookie = page.cookie();
         let unknown = fetch(&viewer.app, "/none", &[cookie]).await;
         assert_eq!(unknown.status, StatusCode::NOT_FOUND);
         assert_reply_headers(unknown.status, &unknown.headers);
@@ -767,8 +1064,8 @@ mod tests {
     async fn every_reply_carries_the_policy() {
         let viewer = viewer();
         let opened = fetch(&viewer.app, &viewer.open, &[]).await;
-        let pair = opened.headers[header::SET_COOKIE].to_str().unwrap();
-        let cookie = ("cookie", pair.split(';').next().unwrap());
+        let page = signed(&opened);
+        let (cookie, key) = (page.cookie(), page.key());
         let replies = [
             (StatusCode::OK, opened.headers.clone()),
             {
@@ -780,11 +1077,11 @@ mod tests {
                 (reply.status, reply.headers)
             },
             {
-                let reply = send(&viewer.app, Method::POST, "/api/x", &[cookie]).await;
+                let reply = send(&viewer.app, Method::POST, "/api/x", &[cookie, key]).await;
                 (reply.status, reply.headers)
             },
             {
-                let reply = fetch(&viewer.app, "/api/x", &[cookie]).await;
+                let reply = fetch(&viewer.app, "/api/x", &[cookie, key]).await;
                 (reply.status, reply.headers)
             },
             {
@@ -845,11 +1142,17 @@ mod tests {
                 replies.push(fetch(&viewer.app, &viewer.open, &[("host", "evil.example")]).await);
                 replies.push(send(&viewer.app, Method::HEAD, &viewer.open, &[]).await);
                 replies.push(fetch(&viewer.app, &viewer.open, &[]).await);
-                let set = replies[2].headers[header::SET_COOKIE].to_str().unwrap();
-                let pair = set.split(';').next().unwrap().to_string();
+                let page = signed(&replies[2]);
                 secrets.push(viewer.key.clone());
-                secrets.push(pair.split_once('=').unwrap().1.to_string());
-                let cookie = ("cookie", pair.as_str());
+                secrets.push(page.pair.split_once('=').unwrap().1.to_string());
+                secrets.push(page.page_key.clone());
+                let (cookie, key) = (page.cookie(), page.key());
+                let named = ("x-hades-database", DATABASE);
+                replies.push(fetch(&viewer.app, "/api/x", &[cookie, key, named]).await);
+                replies.push(fetch(&viewer.app, "/api/x", &[cookie, key]).await);
+                let wrong = (PAGE_KEY, "wrong");
+                replies.push(fetch(&viewer.app, "/api/x", &[cookie, wrong]).await);
+                replies.push(fetch(&viewer.app, "/open.js", &[cookie]).await);
                 replies.push(fetch(&viewer.app, &viewer.open, &[cookie]).await);
                 replies.push(fetch(&viewer.app, "/", &[]).await);
                 replies.push(fetch(&viewer.app, "/", &[cookie]).await);
@@ -860,12 +1163,17 @@ mod tests {
         });
         // An empty capture would prove nothing.
         assert!(logs.contains("the one-time link was used"), "{logs}");
+        assert_eq!(secrets.len(), 3);
         for secret in &secrets {
+            assert_eq!(secret.len(), 64);
             assert!(!logs.contains(secret.as_str()));
             for (index, reply) in replies.iter().enumerate() {
-                assert!(!reply.body.contains(secret.as_str()), "reply {index}");
+                // The page key is in the body of the answer to the link.
+                if index != 2 || secret != &secrets[2] {
+                    assert!(!reply.body.contains(secret.as_str()), "reply {index}");
+                }
                 for (name, value) in &reply.headers {
-                    // The one place the cookie's value may leave the server.
+                    // The one header the cookie's value may leave the server in.
                     if index == 2 && name == header::SET_COOKIE && secret == &secrets[1] {
                         continue;
                     }
