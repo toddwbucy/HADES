@@ -76,7 +76,7 @@ Short file names below mean this. Viewer files are in `crates/hades-frontend/src
 - The clients file is read once at startup. Deleting an entry revokes it (`mcp_clients.rs:14-17`).
 - It serves 26 tools (`mcp_server.rs:1274-1804`). A call may last 60 seconds, send 16 MiB and receive 2 MiB (`mcp_server.rs:65-78`).
 - A request that carries an `Origin` header is refused unless the operator listed that origin (`mcp_server.rs:2125-2130`). So no browser page calls it today.
-- On the s34 branch an entry can name an ArangoDB account. That client then reaches only its own database, and two entries cannot share an account.
+- Since s34 merged into main (pull request 288, 2026-12-24), an entry can name an ArangoDB account. That client then reaches only its own database, and two entries cannot share an account.
 
 **Guided reading.**
 
@@ -427,7 +427,7 @@ A name can say anything, because it comes from the user's files. That is why it 
 | --- | --- | --- |
 | The first line and `database` | g9 | Here |
 | `graph`: the named graph and the selected node or edge | g9, until g11 | Here. The g11 design replaces it with a region line and a selection line (its 5.7). Its region line carries the open folder's id and own name, which the rule above allows. |
-| `workspace` and the count of proposals that wait | g8 | The g8 design |
+| `workspace` and the count of proposals that wait | g10 | The g10 design, 5.7 and its call 30. Its last build (s54) writes the line. The g8 design sets none out. |
 | The open document, the selection and the highlights | g10 | The g10 design, 5.7. A selection is a range of bytes of the stored text with the content hash. There are no blocks. |
 
 **How something the agent proposes shows up.**
@@ -499,9 +499,11 @@ The owner picked all four on the hub on 2026-12-24. The design above says one th
 
 The first pick was not the draft's recommendation. The draft recommended a private authority. Section 5.3 was written again for the pick.
 
+A choice from the plan for step 1, picked on the hub on 2026-12-24 at 2:41 PM: `g9s1-key-origin`, where a client's private key is made. The pick is `backend-makes-folder`. `hades user` makes the key, the certificate and the token on the backend host and writes one folder to carry.
+
 ## 7. Calls of mine
 
-Each can be overruled before the plan is written.
+The owner approved this design with these calls in it and ruled on one of them alone, call 21.
 
 1. **The viewer process is the MCP client, not the page** (approach A).
 2. **`hades-frontend` drops `hades-core` and speaks MCP as JSON over HTTPS.** One contract, and a small separate binary.
@@ -523,7 +525,7 @@ Each can be overruled before the plan is written.
 18. **`endpoint.crt` may hold more than one pin.** A change of the endpoint's certificate then cuts off no client.
 19. **The front end has one MCP client, and g13's first step writes it.** g9 owns its flags, its folder and its checks, so two goals do not each build one.
 20. **One folder holds everything an install needs but the address.** `hades user` writes it, and the viewer and Claude Code read it.
-21. **`hades user` makes the keys on the backend host.** The other way is to make the key on the user's machine and send only the certificate. That keeps the key at home and costs two trips. The plan for step 1 puts this to the owner as `g9s1-key-origin`.
+21. **`hades user` makes the keys on the backend host.** The other way is to make the key on the user's machine and send only the certificate. That keeps the key at home and costs two trips. The plan for step 1 put this to the owner as `g9s1-key-origin`, and the pick is under "Decided".
 22. **`hades user` makes certificates with `rcgen`.** It is in the build today for tests only, and it uses the same crypto library as the endpoint. It becomes part of the `hades` binary. The other way is to run the `openssl` program, which is one more thing the backend host must have.
 23. **Command hooks and a Unix socket.** A file permission is the lock, and it works on every event. An HTTP hook needs a secret and cannot run on `SessionStart`. A state file cannot carry the refresh signal back.
 24. **The packet is sent only when the view changed.** A view that did not change costs no tokens.
@@ -578,32 +580,34 @@ Each can be overruled before the plan is written.
 - A test fails if the packet's fixed words contain a directive phrase.
 - A test fails if a packet line holds a path separator outside a quoted string or an id.
 
-## 9. Proposed build steps
+## 9. Build steps
 
-1. **Client certificates on the MCP endpoint, issued by `hades user`, presented by the front end.**
+The owner approved this design on the hub on 2026-12-24 at 2:39 PM. The hub holds the four steps as s43 to s46, and each step below carries its id.
+
+1. **s43. Client certificates on the MCP endpoint, issued by `hades user`, presented by the front end.**
    Touches `crates/hades-cli/src/commands/mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs`, the `hades user` command from s35, the `client_identity` seam in `crates/hades-frontend/src/mcp_client.rs`, `docs/mcp-deployment.md`, `deploy/systemd/README.md`.
-   The endpoint half comes first and needs only s34. The `hades user` half needs s35. The front end half needs the MCP client from g13's first step.
+   The endpoint half comes first and needs only s34. The `hades user` half needs s35. The front end half needs the MCP client from g13's first build (s47).
    Check: on a test endpoint, the certificate checks in section 8 pass. The last one is run by hand with Claude Code against an endpoint that requires a certificate.
 
-2. **`hades-viewer serve` speaks MCP through that client and runs on the user's machine, and the Codex chat is removed.**
+2. **s44. `hades-viewer serve` speaks MCP through that client and runs on the user's machine, and the Codex chat is removed.**
    Touches `crates/hades-frontend/` (source, `web/`, `Cargo.toml`), the reading tools in `mcp_server.rs`, every file in the table in 5.6, `docs/frontend-workspace.md`, `docs/viewer-limits.md`, `docs/guided-reading.md`.
    Check: the viewer checks and the Codex checks in section 8 pass on a machine with no `hades` binary.
 
-3. **Pair the front end with Claude Code by hooks.**
+3. **s45. Pair the front end with Claude Code by hooks.**
    Touches `crates/hades-frontend/` (the socket, the `hook` and `claude-setup` commands, the session list and the review list in `web/`), `config/examples/`, `docs/frontend-workspace.md`.
    Check: the pairing checks in section 8 pass.
 
-4. **Deploy g9, and retire the tunnel viewer.**
+4. **s46. Deploy g9, and retire the tunnel viewer.**
    Touches `deploy/systemd/hades-viewer.service` (removed), `deploy/systemd/README.md` (the interim section goes, a front end install section comes), `docs/installation.md`, and the two check scripts `scripts/check_mcp_workflow.py` and `scripts/check_retrieval_eval.py`. Those reach the endpoint with a token and the endpoint's certificate file (`check_mcp_workflow.py:58`). They present no certificate today, and they need one before the flag is set.
    Check: the backend runs with `--mcp-require-client-certs`. The laptop's front end and Claude Code each connect with their own entry and their own certificate. The backend host runs no viewer unit and nothing listens on its port 8088. The laptop holds no ssh forward.
 
-Step 1 does not need g8. It adds a certificate to every kind of entry that exists when it is built. Its endpoint half and g13's first step touch different crates, so they can be built in either order with no rework. Its last task fills the seam in g13's client, so it comes after both. One rule holds for every deploy: a person's entry lists a certificate only once the front end on that machine can present it. Step 2 needs step 1 and g13's client, so the viewer is written once against the final credential. Its checks use the person's entry alone. Step 3 needs step 2. Its review list needs g8's second step, and the rest of step 3 does not. Step 4 needs g8's first step, because that step brings the agent entry that Claude Code moves to.
+Step 1 does not need g8. It adds a certificate to every kind of entry that exists when it is built. Its endpoint half and g13's first step touch different crates, so they can be built in either order with no rework. Its last task fills the seam in g13's client, so it comes after both. One rule holds for every deploy: a person's entry lists a certificate only once the front end on that machine can present it. Step 2 (s44) needs step 1 and the front end's MCP client, which g13's first build (s47) makes, so the viewer is written once against the final credential. So s44 waits on s47 as well as on s43. Its checks use the person's entry alone. Step 3 needs step 2. Its review list needs g8's second build (s40), and the rest of step 3 does not. Step 4 (s46) needs g8's first build (s39), because that step brings the agent entry that Claude Code moves to. So s46 waits on s39.
 
 ## Assumes from other goals
 
 - **g7 (s34, s35, s36).** A client entry names an account and a database. `hades user add`, `rotate`, `remove` and `list` exist, with a users folder. g9 adds certificates to that command and that file.
 - **g8.** Its person and agent entries (`agent_of`), and the command that adds an agent entry. What an agent may do is decided by HADES through the agent's own entry. Its commit tier, which only the person's entry holds. Its `propose`, `proposals`, `commit` and `decline` operations. The workspace id and name that the packet shows. That one user holds one database, so the viewer needs no picker. Its deploy step moves Claude Code to the agent entry.
-- **g10.** It decides what becomes of the reading desk, and until then the front end has none. It reads a document's text in parts through its own tool, and the original never crosses the network. It owns the packet's lines for an open document. Its last step removes the reading page files g9 leaves, and the `reading_context` and `reading_propose` tools.
+- **g10.** It decides what becomes of the reading desk, and until then the front end has none. It reads a document's text in parts through its own tool, and the original never crosses the network. It owns the packet's lines for an open document, and its last build (s54) writes the `workspace` line. Its last step removes the reading page files g9 leaves, and the `reading_context` and `reading_propose` tools.
 - **g11.** It replaces the graph page g9 builds, and brings back the whole-graph view with a server-side overview. It owns the packet's graph lines, under the rule in 5.5.
 - **g13.** Its first build step writes the front end's one MCP client, with the flags, the folder and the pin of 5.2. Where that step names one of them otherwise, it changes to match. Its mapper is a mode of `hades-viewer` and holds the person's entry: the token, and the certificate once step 1 here fills the seam. Its `home.yaml` keeps the lookup fields of `codebase.yaml`, which two rows in 5.2 need. Every name the front end can show comes from the user's database, and a private folder is never recorded there.
 - **g14.** It owns the backup scripts that name Codex transcript paths.
@@ -612,10 +616,10 @@ Step 1 does not need g8. It adds a certificate to every kind of entry that exist
 
 - **Claude Code and its certificate, beyond one trial.** The trial is in 5.3: version 2.1.358, an HTTPS MCP server that asked for a certificate and did not require one. The server answered 404, so no tool call was seen. Not tried: a server that requires the certificate, a whole session with tool calls, a key with a passphrase, a second server in the same process, other versions. The behavior is not in Claude Code's documentation, so an update can change it. Step 1 tries it against the real endpoint with a required certificate.
 - **The endpoint certificate that is deployed today.** I did not read it. The author of the g13 plan read a client's copy and found it marked as an authority. The pin in 5.2 works for both kinds.
-- **The front end's check of the endpoint.** It was tried in the scratch program, not in `hades-frontend`. The g13 plan that builds the client was read at `da89497`, and it is being revised.
+- **The front end's check of the endpoint.** It was tried in the scratch program, not in `hades-frontend`. The g13 plan that builds the client was read at `da89497`. It was revised after that, at `657a59f`.
 - **Claude Code and the endpoint's certificate.** Claude Code was tried only with an endpoint certificate that is marked as an authority, in one file with one certificate. A file with two certificates was tried with Node, not with Claude Code.
 - **The hook facts.** They come from Claude Code's public hooks page as read on 2026-12-24: the event names, that a `UserPromptSubmit` hook's output is added to context, the cap of 10,000 characters, command hooks on `SessionStart`, the `mcp__<server>__.*` matcher, and `async` for command hooks. The last part of that page was not read. No hook was run.
-- **The s34 branch.** Its endpoint files were read at commit 5ba05c2: `mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs` and `main.rs`. It is in review and may change.
+- **s34.** Its endpoint files were read on its branch at commit 5ba05c2: `mcp_tls.rs`, `mcp_clients.rs`, `mcp_server.rs`, `daemon.rs` and `main.rs`. It merged into main on 2026-12-24 as 91e312b (pull request 288). Of those five files only `mcp_server.rs` changed in between, and it was not read again.
 - **s35.** `hades user` is not built. Two of its files are, at `869827d`. The `--identity-dir` flag here is written against its plan.
-- **The other designs.** g8 was read at e050cfe, for the shape of its entries only. It is being revised. g10 was read at 139b32b and g11 at 95741ff, for their packet lines and what they assume from g9. g13 was read at b82de82, for what leaves the machine. None is approved.
+- **The other designs.** g8 was read at e050cfe, for the shape of its entries only. g13 was read at b82de82, for what leaves the machine. Both were approved after that, g8 at 2cfb94a and g13 at 3769890. g10 was read at 139b32b and g11 at 95741ff, for their packet lines and what they assume from g9. Both are drafts and were revised after that, g10 at e9f3b6e and g11 at bf1d15f. The `workspace` row in 5.5 comes from g10 at e9f3b6e.
 - **What was run.** No build and no test of the repository. One scratch program outside it, and `openssl` and Node on scratch files (5.2 and 5.3). Every other claim about the code comes from reading files at commit 60b5c6a. `db_lookup` returning a file's chunks in a user database is read from the schema file, not tried.
