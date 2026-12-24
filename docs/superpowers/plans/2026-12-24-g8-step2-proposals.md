@@ -4,7 +4,7 @@
 
 **Goal:** An agent or the person stages a note or a link as a proposal inside a workspace. Only the person's commit writes it to the graph, in one transaction that writes everything or nothing.
 
-**Architecture:** Proposals are rows of `hades_ws_proposals`, written by the store of build step 1 with its request ids, revisions and event chain. A draft is an open enum tagged by `kind`, and each kind brings its own checks, collections and rows. A commit reads the graph's layout first, then opens one transaction over the workspace collections and that graph's two collections. The graph rows are built by the same functions `kg_add_node` and `kg_add_edge` use.
+**Architecture:** Proposals are rows of `hades_ws_proposals`, written by the store of build step 1 with its request ids, revisions and event chain. A draft is an open enum tagged by `kind`, and each kind brings its own checks, collections and rows. A commit reads the graph's layout first, then opens one transaction over the workspace collections and that graph's two collections. The graph rows are built by the same functions `kg_add_node` and `kg_add_edge` use. `delete` no longer runs in one transaction. It marks the workspace, erases its rows in bounded batches, and can be resumed.
 
 **Tech Stack:** Rust 2024, serde, schemars, rmcp 3.x, ArangoDB 3.12 stream transactions. Python 3 for the check script and the test runner. No new dependencies.
 
@@ -76,11 +76,16 @@ Each can be overruled before the build starts.
 12. **A discarded workspace takes no commit, decline or retract.** This follows step 1's rule that it takes only `restore` and `delete`.
 13. **`workspace.decide` becomes `WriteScope::Other`.** It now writes the graph. An agent then stays refused even if the command were given the agent tier by mistake.
 14. **A failure to make the `notes` graph does not fail `workspace_create`** when the reason is a conflict, such as a user's own `notes_nodes` with rows in it. A draft that names another graph still works.
-15. **The relation is 1 to 64 letters, digits, underscores or hyphens.** It is a value on the edge and no list holds the allowed ones.
+15. **`delete` runs in stages and resumes** (Task 5). It replaces step 1's one-transaction `delete`. ArangoDB charges a remove for its keys and not for the row's body, but one workspace has no limit on its events or decided proposals. So no row count is small enough to promise that one transaction holds them all.
+16. **Decided proposals and events of one workspace have no cap.** A cap would be a dead end of its own: a full workspace could take no commit, decline or retract. None is needed, because every read of them is paged and a delete takes them in batches. The caps that exist, 5,000 live entries and 500 pending proposals, each have a way out: `remove`, or a decision.
+17. **Once a delete has begun, `restore` is refused.** Rows may be gone already. Any credential of the commit tier can finish it, under any request id.
+18. **A delete of a workspace that is already deleted returns the first delete's receipt with `changed: false`.** Step 1 answered `NOT_FOUND`. Without this, a person who lost the last reply could not tell success from a wrong id.
+19. **The relation is 1 to 64 letters, digits, underscores or hyphens.** It is a value on the edge and no list holds the allowed ones.
 
 ## Global Constraints
 
-- Every write of an operation is one transaction. The graph rows, the proposal, the workspace row and the event change together or not at all.
+- Every write of an operation is one transaction, except `delete`. The graph rows, the proposal, the workspace row and the event change together or not at all.
+- `delete` is a series of transactions, each bounded. Every call moves it forward, and no size of workspace stops it.
 - Authority comes from the transport. The proposer and the committer are `Call.caller`, never a field of a request. `proposed_by`, `committed_by`, `_hades`, `_key` and `status` are refused as unknown fields.
 - An agent's `commit`, `decline` and `retract` are refused by the tier check before any database call.
 - A commit of the two kinds here adds rows to `<graph>_nodes` and `<graph>_edges` of one authored graph. It changes no existing row and embeds nothing.
@@ -101,6 +106,7 @@ Each can be overruled before the build starts.
 3. An agent changes the evidence after the person has read the proposal. The commit is refused and writes nothing (Task 4).
 4. A draft tries to name a collection, a key or an owner of its own. It is refused at parse or by the end rule, and nothing is stored (Tasks 1 and 3).
 5. The person retracts a note that another edge ends at, or whose key another tool has since reused. The retract is refused and removes nothing (Task 5).
+6. A delete stops part way, or meets a workspace far larger than one transaction holds. The next delete goes on from there and ends with the same receipt (Task 5).
 
 ## File Structure
 
@@ -108,7 +114,7 @@ Each can be overruled before the build starts.
 |---|---|
 | `crates/hades-core/src/workspace/draft.rs` | New. `Draft`, its two kinds, their shape checks |
 | `crates/hades-core/src/workspace/proposals.rs` | New. The proposal row, propose, revise, decline, the `proposals` read |
-| `crates/hades-core/src/workspace/decide.rs` | New. The graph rows, commit, retract, the place for later goals' work |
+| `crates/hades-core/src/workspace/decide.rs` | New. The graph rows, commit, retract, the staged delete, the place for later goals' work |
 | `crates/hades-core/src/workspace/store.rs` | New operations routed, `Prepared`, counters, `state`, `delete`, the `notes` graph |
 | `crates/hades-core/src/workspace/model.rs`, `mod.rs` | The new operations, their checks, exports |
 | `crates/hades-core/src/dispatch.rs` | Three row builders shared by `kg_add_node`, `kg_add_edge` and commit. `write_scope` of `workspace.decide` |
@@ -652,13 +658,13 @@ Add these:
 
 ---
 
-### Task 5: Decline, retract, and delete with proposals
+### Task 5: Decline, retract, and a delete that resumes
 
 Proof: CI.
 
 **Files:**
-- Modify: `workspace/model.rs` (`DecideOp::Decline`, `DecideOp::Retract`), `decide.rs`, `proposals.rs`, `store.rs:657` (`delete`), `CHANGELOG.md`
-- Test: `model.rs`, `crates/hades-core/tests/workspace_proposals.rs`, `tests/workspace_store.rs` (the `delete` receipt)
+- Modify: `workspace/model.rs` (`DecideOp::Decline`, `DecideOp::Retract`), `decide.rs`, `proposals.rs`, `store.rs` (`Workspace`, `writable`, `set_discarded`, `state`, `history`, and `delete` at `:657`, which moves to `decide.rs`), `CHANGELOG.md`
+- Test: `model.rs`, `crates/hades-core/tests/workspace_proposals.rs`, `tests/workspace_store.rs` (`discard_restore_and_delete`)
 
 **Interfaces:**
 - Consumes: Task 3's `Proposal`, `Prepared`, `Tx::proposal`. Task 4's `after_graph_change` and `created_ids`. `crud::list_collections(pool, true)`.
@@ -673,6 +679,24 @@ impl Draft {
     /// The collections this kind's retract writes and reads. Outside the transaction.
     pub(super) async fn prepare_retract(&self, pool: &ArangoPool) -> Result<Prepared, HandlerError>;
 }
+
+/// On the workspace row from the first step of a delete to the last. `Workspace`
+/// holds it as `#[serde(default)] deleting: Option<Deleting>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Deleting {
+    /// The key of the delete's event, which the batches leave alone.
+    pub event: String,
+    pub entries_erased: u64, pub proposals_erased: u64, pub events_erased: u64,
+}
+/// Rows one transaction of a delete erases, by collection.
+const ERASE_ENTRIES: usize = 1_000;
+const ERASE_PROPOSALS: usize = 100;
+const ERASE_EVENTS: usize = 100;
+/// A call starts no further batch after this long. The transport ends a request at 60 seconds.
+const DELETE_BUDGET: Duration = Duration::from_secs(30);
+
+/// Begin or resume the delete of a workspace, and run it until it ends or the budget does.
+pub(super) async fn delete(pool: &ArangoPool, call: Call, workspace: &str) -> Result<Value, HandlerError>;
 ```
 
 - **Decline** closes a pending proposal at the named revision. It stores `decided_by`, `decided_at` and `reason`, and writes nothing to the graph. `reason` is at most 2,000 bytes. A decline of a proposal already declined at that revision returns `changed: false` and keeps the first reason.
@@ -682,13 +706,31 @@ impl Draft {
   - For each node it would remove, it looks in every edge collection for one edge with that node as `_from` or `_to` that is not in `created_ids`. One found refuses the call.
   - It removes the rows by key, edges first, sets `status` to `retracted` with `retracted_by` and `retracted_at`, moves the counter, calls `after_graph_change` with the removed ids, and finishes.
   - The receipt adds `proposal`, `revision`, `removed_ids` and `already_gone`. A repeat with a new request id returns `changed: false`, `removed_ids: []` and every id under `already_gone`.
-- **Delete** also erases the workspace's proposals, and its receipt gains `proposals_erased`. It refuses while one is committed.
+- **Delete** replaces step 1's one-transaction `delete` with these stages. Each is its own transaction over the four workspace collections, through `transact`.
+  1. **Begin.** It looks up the request id first, so an id used with another payload is refused here. It refuses a live workspace, as in step 1, and one that holds a committed proposal. Then it sets `deleting` on the workspace row and appends the `delete` event with the receipt so far, `finished: false`. The event claims the request id and names who deleted the workspace, whatever happens next.
+  2. **Erase.** Each transaction erases one batch of one collection: entries, then proposals, then events. The `delete` event is skipped. The same transaction adds the batch to the counts in `deleting`. So the counts are right after any break.
+  3. **End.** When no row is left, one transaction writes the final receipt into the `delete` event, seals its hash again over the same `previous_hash` and `sequence`, and removes the workspace row. The event is the only one left and nothing follows it in the chain.
+- **A repeat resumes.** While the workspace row exists with `deleting` set, every `delete` of it goes on at stage 2, under the first request id or a new one, from any caller of the commit tier. Once the row is gone, the first request id returns the final receipt. Another id returns the same receipt with `changed: false`. That event is found by `workspace` and `operation == "delete"` in the events. An id that was never a workspace stays `NOT_FOUND`.
+- **The receipt** is step 1's with `proposals_erased` and `finished` added. A call that reaches `DELETE_BUDGET` returns the counts so far with `finished: false`. The budget is looked at after a batch, so every call erases at least one. A call cut off by the 60 second request timeout loses only its running batch.
+- **Everything else on a workspace being deleted.** `writable` and `set_discarded` refuse every other write and decision, `restore` too. The workspace view gains `deleting`, true or false, so `list` with `discarded: true` shows it. `state` returns the view with no entries and no proposals. `history` returns only the `delete` event as soon as there is one. The `proposals` read leaves its proposals out, also when the workspace is named. So no read reports a half erased page.
+- **Two deletes at once** take the exclusive locks in turn. Each batch is counted once, and both end with the same counts.
+
+Why a batch always fits. `maxTransactionSize` (`db/transaction.rs:81`) is ArangoDB's own option on the stream transaction. It is no HADES count of request bytes. ArangoDB 3.12's source (`RocksDBTrxBaseMethods.cpp`) compares it with the memory the transaction tracks. A delete adds the growth of the write batch, which holds the key, and an overhead made from the key's length. The body is not charged.
+
+| Batch | Largest row | If the whole body were charged | As 3.12 charges it, at a guess of 1 KiB a row |
+|---|---|---|---|
+| 1,000 entries | about 14 KiB | about 13.7 MiB of 32 | about 1 MiB |
+| 100 proposals | about 200 KiB | about 19.5 MiB of 32 | about 0.1 MiB |
+| 100 events | about 264 KiB | about 25.8 MiB of 32 | about 0.1 MiB |
+
+So each batch fits by either count, with at least 6 MiB to spare in the worse one. A later goal that adds a larger entry kind keeps `ERASE_ENTRIES` times its largest row under 32 MiB.
 
 | Case | Text (`Conflict`) |
 |---|---|
 | Retract of a proposal that is not committed | `proposal '{id}' is {status}, and retract takes a committed proposal` |
 | A row carries another stamp | `row '{row}' no longer carries the stamp of proposal '{id}', and retract removes only rows that do` |
 | Another edge ends at a row | `edge '{edge}' ends at '{row}', and retract removes no row that another edge ends at` |
+| Any other write or decision during a delete | `workspace '{id}' is being deleted and takes no other write. Another delete of it continues where the last one stopped` |
 | Delete with a committed proposal | `workspace '{id}' holds committed proposal '{proposal}', and delete erases no history behind rows in the graph` |
 
 - [ ] **Step 1: Write the failing tests** in `tests/workspace_proposals.rs`:
@@ -725,15 +767,20 @@ Add these:
 - `a_decline_writes_no_graph_row`: the reason and `decided_by` come back in `proposals` with `status: declined`. A commit of it is `CONFLICT`. A second decline returns `changed: false` and the first reason stays.
 - `a_commit_and_a_decline_at_once_leave_one_decision`: after `tokio::join!`, one passed and one is `CONFLICT`. A node row exists only when the status is `committed`.
 - `an_agent_is_refused_every_decision`: `decline` of its own proposal and `retract` of a committed one are `ACCESS_DENIED` through `handle_request`, and `counts` is unchanged.
-- `delete_waits_for_a_retract`: `delete` of a discarded workspace with a committed proposal is refused and erases nothing. After restore, retract and discard, it passes with `proposals_erased` right. The workspace leaves no proposal row and one event.
+- `delete_waits_for_a_retract`: `delete` of a discarded workspace with a committed proposal is refused and erases nothing. After restore, retract and discard, it passes with `finished: true` and `proposals_erased` right. The workspace leaves no proposal row and one event.
+- `a_delete_broken_between_batches_resumes` (Review Focus 6): plant 2,500 entry rows with `crud::insert_documents`. A schema on `hades_ws_workspaces` refuses a row whose `deleting.entries_erased` is 2000, set as Task 4 does. The delete `d1` fails, and exactly 1,500 entries are left. Take the schema off. `d1` again returns `finished: true` and `entries_erased: 2500`, and the one event left has a right `event_hash`. A second case resumes with `d2` and gets the same counts, and its event names the caller of `d1`.
+- `a_workspace_being_deleted_takes_no_other_write`: in the broken state of the test above, `add`, `rename`, `restore`, `propose` and `commit` are each `CONFLICT` with the text above. `list` with `discarded: true` shows `deleting: true`. `state` returns no entries. `history` returns the one `delete` event. The agent's `delete` through `handle_request` is `ACCESS_DENIED` and erases nothing.
+- `a_workspace_far_above_one_transaction_is_deleted` (Review Focus 6): plant 120,000 small entry rows with one AQL insert, and 200 event rows of 200 KiB. First, `transaction::run` with one `REMOVE` of all of them fails with ArangoDB error 32, which proves that step 1's way would dead-end here. Then `delete` is called with one request id until `finished` is true, at most 20 times. The counts grow with every call. No row of the workspace is left but its event, and the counts equal what was planted.
+- `two_deletes_at_once_count_each_row_once`: `tokio::join!` of `d1` and `d2` on a workspace with 2,500 entries. Both return `finished: true` with `entries_erased: 2500`, and one event is left.
+- `a_request_id_cannot_start_two_deletes`: with `d1` broken part way on one workspace, `d1` on another is `CONFLICT` and marks nothing. The first still ends.
 - `a_pending_edge_to_a_retracted_note_is_refused`: the edge was proposed before the retract, and its commit is refused with the "no longer holds that row" text.
 
-In `tests/workspace_store.rs`, `discard_restore_and_delete` gains `"proposals_erased": 0` in the expected receipt.
+In `tests/workspace_store.rs`, `discard_restore_and_delete` changes in two places. The expected receipt gains `"proposals_erased": 0` and `"finished": true`. The delete `r10` of the workspace that is gone returns that receipt with `changed: false`, where it expected `NOT_FOUND`. A delete of an id that never existed is added and is `NOT_FOUND`.
 
 - [ ] **Step 2: Run.** `cargo build -p hades-core --tests`. Expected: FAIL to compile, or no variant `Retract`.
-- [ ] **Step 3: Implement.** The edge look is one query for each edge collection: `FOR e IN @@edges FILTER (e._from IN @rows OR e._to IN @rows) AND e._id NOT IN @own LIMIT 1 RETURN {edge: e._id, row: e._to IN @rows ? e._to : e._from}`.
+- [ ] **Step 3: Implement.** The edge look is one query for each edge collection: `FOR e IN @@edges FILTER (e._from IN @rows OR e._to IN @rows) AND e._id NOT IN @own LIMIT 1 RETURN {edge: e._id, row: e._to IN @rows ? e._to : e._from}`. A batch of a delete is `LET erased = (FOR r IN @@collection FILTER r.workspace == @workspace AND r._key != @event LIMIT @batch REMOVE r IN @@collection RETURN 1) RETURN LENGTH(erased)`. A transaction that erases nothing from one collection goes on to the next, and ends the delete when all three are empty.
 - [ ] **Step 4: Run.** `cargo test -p hades-core --lib && cargo build -p hades-core --tests`, then the gates. CI: `workspace_proposals` and `workspace_store` pass.
-- [ ] **Step 5: Commit,** with a `CHANGELOG.md` line. `git commit -m "Decline and retract proposals, and hold delete while one is committed (g8)"`
+- [ ] **Step 5: Commit,** with a `CHANGELOG.md` line. `git commit -m "Decline and retract proposals, and delete a workspace in stages (g8)"`
 
 ---
 
@@ -809,7 +856,7 @@ The tool texts:
 - Changed texts of step 1:
   - `workspace_state` gains, before `At most limit entries`: `The first page also lists up to 100 pending proposals without their drafts, and workspace_proposals returns the drafts.`
   - `workspace_list`: `its live entry count` becomes `its counts of live entries and of pending and committed proposals`.
-  - `workspace_delete`: `with its entries and its history` becomes `with its entries, its proposals and its history`. Its last sentence becomes `Refused: a workspace that is not discarded, and one with a committed proposal.`
+  - `workspace_delete`, whole: `Erases a discarded workspace with its entries, its proposals and its history, and leaves one event that records who deleted it and when. The rows go in batches. finished is false when a large workspace was not done within the call, and the same call again continues it. Once a delete has begun, the workspace takes no other write, and restore is refused. Returns the counts erased. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and one with a committed proposal.`
   - `workspace_discard`: the last sentence becomes `A discarded workspace takes no other write and no decision on its proposals.`
 - The instructions paragraph that step 1 added gains, after its sentence on `workspace_delete`: `workspace_propose and workspace_revise stage a note or a link, and workspace_proposals lists them. workspace_commit writes one to the graph, workspace_decline closes one and workspace_retract removes what a commit wrote. Those three are held for the credential that owns the database.`
 - The two draft tools share one function: `fn flat_draft(kind: &str, fields: serde_json::Map<String, Value>) -> Result<Draft, String>`. `fields` holds only the arguments that were sent. It adds `kind` and parses `Draft`. A field that belongs to the other kind returns `a draft of kind {kind} holds no {field}`, and a kind that is not held returns `kind is node or edge, not '{kind}'`. The tool returns the text through `gate_refusal("INVALID_PARAMS", ..)` with no dispatch.
@@ -900,7 +947,7 @@ Proof: local.
 | `commit PROPOSAL --revision N`, `decline PROPOSAL --revision N [--reason T]`, `retract PROPOSAL --revision N` | One decision with a fresh request id |
 | `roundtrip --agent-token-file F` | The whole check with both credentials, in the caller's own database |
 
-`roundtrip` uses `exercise(person, agent, report)`: the agent creates a workspace, adds a note entry and proposes a note that cites it. Its commit must be `ACCESS_DENIED`, and `db_count` of `notes_nodes` must not move. The person commits, repeats it and gets the same ids. The agent proposes a second note with a link to the first, and the person commits it. `graph_neighbors` on the first note returns the second. The person then retracts both, newest first, discards the workspace and deletes it. The report names each step. When a step fails, the report names the workspace id and what is left, and the script removes nothing more.
+`roundtrip` uses `exercise(person, agent, report)`: the agent creates a workspace, adds a note entry and proposes a note that cites it. Its commit must be `ACCESS_DENIED`, and `db_count` of `notes_nodes` must not move. The person commits, repeats it and gets the same ids. The agent proposes a second note with a link to the first, and the person commits it. `graph_neighbors` on the first note returns the second. The person then retracts both, newest first, discards the workspace and deletes it, repeating the delete until `finished` is true. The report names each step. When a step fails, the report names the workspace id and what is left, and the script removes nothing more.
 
 - [ ] **Step 1: Write the failing tests** in `test_workspace_ops.py`, with a fake peer for each credential as `scripts/tests/test_mcp_workflow.py:20-62` has:
   - `test_a_whole_roundtrip_leaves_no_row`: the calls end with retract, retract, discard, delete, and `success` is true.
@@ -911,7 +958,7 @@ Proof: local.
   - `test_no_token_is_printed`: the output of a failing run holds neither token.
 - [ ] **Step 2: Run.** `python3 -m unittest discover -s scripts/tests -p 'test_workspace_ops.py' -v`. Expected: FAIL, the script is not there.
 - [ ] **Step 3: Write the script, then the documents.**
-  - `daemon-protocol.md`: the params, results and refusal texts of the six operations, the statuses, the draft fields and limits, the rows a commit writes with their stamp, and the account table of this plan. The commit tier now writes the graph.
+  - `daemon-protocol.md`: the params, results and refusal texts of the six operations, the statuses, the stages of a delete and its `finished` field, the draft fields and limits, the rows a commit writes with their stamp, and the account table of this plan. The commit tier now writes the graph.
   - `model-operation-vocabulary.md`: `hades_ws_proposals` is ROUTE by `workspace_proposals`. The six operations. No count is guessed: take each from the command table.
   - `mcp-deployment.md`: six rows in the tool table, one paragraph on what an agent's entry may do with a proposal, and how to run the script. It says that until s41 only the HADES tier check keeps an agent out of the graph.
   - `CHANGELOG.md`: the script.
@@ -938,7 +985,11 @@ In step 2 a `remove` of an entry closes no proposal. A commit that cites the ent
 - `CLAUDE.md`'s sentence on command tiers names four. After step 1 there are six. After this step the commit tier also writes the graph, and `workspace.decide` has the write scope `Other`.
 - `CLAUDE.md`'s ontology part says a database's graphs come from its schema. The `notes` graph is made by the code with the first workspace, as `kg_create` makes one. It is not in `hades_schema`, so graph-embed training does not read it.
 - The first `workspace_create` also makes `documents` and `codebase_files` when they are missing, because `kg_create` does.
-- Name any assertion of step 1's tests that changed. This plan expects two: the workspace view and the `delete` receipt.
+- Task 5 replaces step 1's one-transaction `delete` with a staged one. These of step 1's tests change:
+  - `discard_restore_and_delete` in `tests/workspace_store.rs`: the receipt gains `proposals_erased` and `finished`, and a delete of a deleted workspace under a new request id returns the receipt with `changed: false` and not `NOT_FOUND`.
+  - Any assertion on a whole workspace view, in `tests/workspace_store.rs` or `store.rs`: it gains `pending_proposals`, `committed_proposals` and `deleting`.
+  - The test literals of `Workspace` in `store.rs` gain the new fields.
+  - Name any other that changed.
 - Nothing merges and nothing deploys without the owner.
 
 ## Not verified
@@ -946,7 +997,8 @@ In step 2 a `remove` of an entry closes no proposal. A commit that cites the ent
 - No build and no test was run. The code was read at `f355730`. Step 1's Tasks 4 to 8 were not built then, so Tasks 6 to 9 rest on that plan's text.
 - That an ArangoDB collection schema accepts `not` with `enum`, and that a strict one refuses a row sent through the Document API inside a stream transaction. If it does not, break the commit with a unique index on `sequence` in `hades_ws_events` and a planted event that holds the next number.
 - An authored edge can still dangle. A document that is removed while a commit runs is not locked, and `kg_add_edge` checks its ends outside a transaction. Both are so today for `kg_add_edge`.
-- That `delete` of a workspace with many large decided proposals fits the 32 MiB a transaction may hold (`db/transaction.rs:81`). Step 1's `delete` has the same open question for entries. A `delete` that does not fit fails whole.
+- The size a remove costs was read from ArangoDB's 3.12 source through a page reader that quotes parts. The overhead constants were not seen, so 1 KiB a row is a guess. The batches fit without it. The premise that 120,000 removes in one transaction fail with error 32 is not measured. If they pass, the test plants more rows until they fail.
+- How many batches one call runs in 30 seconds. `finished` and the repeat make the answer harmless.
 - That a stream transaction honors a collection grant, which s41 depends on.
 - That serde refuses an unknown field in a struct held by an internally tagged variant. `a_draft_names_nothing_but_its_own_fields` settles it.
 - The limits in call 8 were chosen and not measured.
