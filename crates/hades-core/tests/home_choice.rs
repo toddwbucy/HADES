@@ -517,13 +517,33 @@ async fn the_501st_choice_is_refused() {
             .map(|n| stored_choice(&key(n), "include", json!([])))
             .collect();
         insert(&pool, CHOICES, &more).await;
-        let text = refusal(&pool, vec![], vec![unchoose(&key(1), None)]).await;
+        let text = refusal(&pool, vec![include(&key(1), &[])], vec![]).await;
         assert_eq!(
             text,
             refusal_text("one map holds at most 500 choices and this one would hold more than 600")
         );
+
+        // A call that only removes is held to no limit, so the map can be brought
+        // down. The list fails until it is down, and says that the change is stored.
+        let off = |from: u32, to: u32| (from..=to).map(|n| unchoose(&key(n), None)).collect();
+        let error = edit(&pool, vec![], off(1, 100)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            stored_text(&format!("{}-include", key(601)))
+        );
+        assert_eq!(all(&pool, CHOICES).await.len(), 510);
+        let reply = edit(&pool, vec![], off(101, 110)).await.unwrap();
+        assert_eq!(held(&reply).len(), MAX_CHOICES);
     })
     .await;
+}
+
+/// The error of a call whose change was stored and whose list met a bad row.
+fn stored_text(key: &str) -> String {
+    format!(
+        "service error: the choices were changed as asked, and only the list of them could not be \
+         read: home_choices holds a row that home_choose does not write: {key}"
+    )
 }
 
 fn damaged_text(key: &str) -> String {
@@ -573,13 +593,25 @@ async fn a_stored_choice_that_breaks_the_rules_stops_every_reader() {
         }
 
         // A row that names no node is not taken for one whose row left the map:
-        // dropping it could be dropping an exclude.
-        insert(&pool, CHOICES, &[with("node", Value::Null)]).await;
-        let error = edit(&pool, vec![include("root", &[])], vec![])
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), damaged_text(&include_key));
-        assert_eq!(all(&pool, CHOICES).await.len(), 2);
+        // dropping it could be dropping an exclude. The same for one that is a key
+        // but for a newline at its end. The change itself is stored each time.
+        for (node, patterns) in [
+            (Value::Null, "*.a"),
+            (json!(format!("{}\n", key(9))), "*.b"),
+        ] {
+            insert(&pool, CHOICES, &[with("node", node)]).await;
+            let error = edit(&pool, vec![include("root", &[patterns])], vec![])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
+            assert_eq!(error.to_string(), stored_text(&include_key));
+            let stored = all(&pool, CHOICES).await;
+            assert_eq!(stored.len(), 2, "{stored:?}");
+            assert_eq!(stored[1]["patterns"], json!([patterns]));
+            crud::delete_document(&pool, CHOICES, &include_key)
+                .await
+                .unwrap();
+        }
     })
     .await;
 }

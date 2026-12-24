@@ -31,9 +31,12 @@ const CUT: usize = MAX_PATTERN_BYTES + 1;
 /// More were put there by hand, and nothing here goes through all of those.
 const MOST_AFTER_A_CALL: usize = MAX_CHOICES + MAX_CHOICE_EDITS;
 
-/// The working memory of one query on the server. A row put there by hand can be
-/// of any size, and the server loads a row before it cuts it. A query that needs
-/// more fails, and the call with it. The good rows of a full map are under 1 MiB.
+/// The working memory of one query on the server. A query that needs more fails,
+/// and the call with it. The good rows of a full map are under 1 MiB.
+///
+/// The server loads a row before it cuts it and before this limit acts. So the
+/// largest single stored row comes on top, and for a row put there by hand only
+/// the database's own limit on a document bounds that.
 const SERVER_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest answer to one statement in the transaction. The largest that is
@@ -55,32 +58,58 @@ const READ_BYTES: usize = 5 * 1024 * 1024;
 ///
 /// What one call holds at most, its queries running one after the other:
 /// - The server: [`SERVER_BYTES`] for a query, and 32 MiB for the transaction
-///   (`db::transaction`), so 64 MiB.
+///   (`db::transaction`), so 64 MiB, and the largest single stored row.
 /// - This process: the answer of [`read`] as text and parsed ([`READ_BYTES`]
 ///   twice, and about 2 MiB for the parsed structure), 500 paths of 4 KiB from
 ///   `home::paths` (2 MiB), and a page of [`LIST_PAGE_BYTES`] built once and
 ///   copied into the reply (2 MiB): 16 MiB.
 pub async fn choose(pool: &ArangoPool, params: ChooseParams) -> Result<Value, HandlerError> {
     check(&params)?;
-    if !params.set.is_empty() || !params.remove.is_empty() {
-        let caller = params.caller.unwrap_or_else(|| "local".into());
-        let (set, remove) = (params.set, params.remove);
-        in_transaction(
-            pool,
-            &[CHOICES],
-            &[FOLDERS, FILES],
-            "changing the choices of the home map",
-            move |db| async move { edit(&db, &set, &remove, &caller).await },
-        )
-        .await?;
+    if params.set.is_empty() && params.remove.is_empty() {
+        return reply(pool).await;
     }
-    reply(pool).await
+    let caller = params.caller.unwrap_or_else(|| "local".into());
+    let (set, remove) = (params.set, params.remove);
+    in_transaction(
+        pool,
+        &[CHOICES],
+        &[FOLDERS, FILES],
+        "changing the choices of the home map",
+        move |db| async move { edit(&db, &set, &remove, &caller).await },
+    )
+    .await?;
+    reply(pool).await.map_err(after_the_commit)
+}
+
+/// The error of a list that failed after its call's change was committed.
+///
+/// Every refusal here says that nothing was changed, so silence about the change
+/// would be read the same way. The class stays, and with it the error code.
+fn after_the_commit(error: HandlerError) -> HandlerError {
+    let tell = |text: String| {
+        format!(
+            "the choices were changed as asked, and only the list of them could not be read: {text}"
+        )
+    };
+    match error {
+        HandlerError::ServiceError(text) => HandlerError::ServiceError(tell(text)),
+        HandlerError::Query { context, source } => HandlerError::Query {
+            context: tell(context),
+            source,
+        },
+        // `reply` makes no other class: `read` and `home::paths` give these two.
+        other => other,
+    }
 }
 
 /// Every choice of the map. An error when a stored row breaks the rules.
 ///
 /// A choice that cannot be read may be an exclude, so no caller goes on with
 /// the others: nothing is uploaded and no copy is removed on a guess.
+///
+/// What one call holds at most. This process: the answer of [`read`] as text and
+/// parsed ([`READ_BYTES`] twice, and about 2 MiB for the parsed structure), so
+/// 12 MiB. The server: [`SERVER_BYTES`], and the largest single stored row.
 pub async fn choices(pool: &ArangoPool) -> Result<Choices, HandlerError> {
     let rows = read(pool, "").await?;
     Ok(Choices::new(rows.into_iter().map(|(choice, _)| choice)))
@@ -169,6 +198,8 @@ async fn edit(
         check_nodes(db, set).await?;
     }
     if !remove.is_empty() {
+        // By key alone: a row put there by hand under a key that is not
+        // `<node>-<rule>` is out of reach here and needs the database.
         let keys: BTreeSet<String> = remove
             .iter()
             .flat_map(|Unchoose { node, rule }| {
@@ -207,19 +238,26 @@ async fn edit(
     // row, and a damaged row stays to stop its readers, because dropping it could
     // be dropping an exclude.
     //
-    // The scan stops one row past `MOST_AFTER_A_CALL`, and so does the count.
-    // With that many rows the call is refused below, whatever this dropped.
+    // The length is asked for too, because `$` also matches before a last newline.
+    //
+    // The scan stops one row past `MOST_AFTER_A_CALL`, and so does the count. Only
+    // a map filled by hand has more, and there a later call drops the rest.
     let limit = MOST_AFTER_A_CALL + 1;
     let aql = format!(
         "FOR c IN {CHOICES} LIMIT {limit} \
            LET node = LEFT(c.node, {CUT}) \
-           FILTER REGEX_TEST(node, \"^[0-9a-f]{{32}}$\") \
+           FILTER LENGTH(node) == 32 AND REGEX_TEST(node, \"^[0-9a-f]{{32}}$\") \
            FILTER LENGTH(FOR d IN {FOLDERS} FILTER d._key == node LIMIT 1 RETURN 1) == 0 \
            FILTER LENGTH(FOR d IN {FILES} FILTER d._key == node LIMIT 1 RETURN 1) == 0 \
            REMOVE c._key IN {CHOICES}"
     );
     statement(db, &aql, json!({})).await?;
 
+    // A call that only removes always goes through, so that a map which holds too
+    // many can be brought down step by step.
+    if set.is_empty() {
+        return Ok(());
+    }
     let aql = format!("RETURN LENGTH(FOR c IN {CHOICES} LIMIT {limit} RETURN 1)");
     let held = statement(db, &aql, json!({}))
         .await?
@@ -584,10 +622,119 @@ mod tests {
         }
     }
 
+    const DAMAGED: &str = "service error: home_choices holds a row that home_choose does not \
+                           write: bad";
+    const STORED: &str = "the choices were changed as asked, and only the list of them could not \
+                          be read";
+
+    fn cursor(result: Value) -> Reply {
+        Reply::page(json!({"result": result, "hasMore": false}))
+    }
+
+    fn committed() -> Reply {
+        Reply::page(json!({"result": {"id": "1", "status": "committed"}}))
+    }
+
+    fn unavailable() -> Reply {
+        Reply {
+            status: 503,
+            body: json!({"error": true, "errorMessage": "private fixture failure"}),
+            gate: None,
+        }
+    }
+
+    /// The answer of the list's read: one choice on a folder that is in the map.
+    fn one_held() -> Reply {
+        cursor(json!([{
+            "key": format!("{NODE}-include"), "node": NODE, "rule": "include", "patterns": [],
+            "set_at": "", "folder": {"present": true}, "file": null,
+        }]))
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_after_a_commit_says_that_the_change_is_stored() {
+        // The three ways the list fails: a damaged row, its read, and the paths.
+        let failures = || {
+            [
+                vec![cursor(json!([{"key": "bad"}]))],
+                vec![unavailable()],
+                vec![one_held(), unavailable()],
+            ]
+        };
+        let texts = [
+            DAMAGED.replace("service error: ", ""),
+            "reading the choices of the home map".into(),
+            "reading the home map".into(),
+        ];
+        for ((failure, text), i) in failures().into_iter().zip(&texts).zip(0..) {
+            let mut replies = up_to_the_count(1);
+            replies.push(committed());
+            replies.extend(failure);
+            let mock = Mock::new(replies).await;
+            let error = choose(&mock.pool, set_one()).await.unwrap_err();
+            // The class is kept, so the code a client sees is too.
+            let class = if i == 0 { "service error: " } else { "" };
+            assert_eq!(
+                matches!(error, HandlerError::ServiceError(_)),
+                i == 0,
+                "{error:?}"
+            );
+            assert_eq!(
+                matches!(error, HandlerError::Query { .. }),
+                i != 0,
+                "{error:?}"
+            );
+            assert_eq!(error.to_string(), format!("{class}{STORED}: {text}"));
+        }
+
+        // A call that changed nothing has nothing to say about a change.
+        for (failure, text) in failures().into_iter().zip(&texts) {
+            let mock = Mock::new(failure).await;
+            let error = choose(&mock.pool, ChooseParams::default())
+                .await
+                .unwrap_err();
+            let shown = error.to_string();
+            assert_eq!(shown.trim_start_matches("service error: "), text);
+        }
+        let mock = Mock::new(vec![cursor(json!([{"key": "bad"}]))]).await;
+        let error = choices(&mock.pool).await.unwrap_err();
+        assert_eq!(error.to_string(), DAMAGED);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_only_removes_is_not_held_to_the_limit() {
+        // No count is asked for: the mock has no answer for one.
+        let replies = vec![
+            Reply::page(json!({"result": {"id": "1", "status": "running"}})),
+            cursor(json!([])),
+            cursor(json!([])),
+            committed(),
+            cursor(json!([])),
+        ];
+        let mut mock = Mock::new(replies).await;
+        let params = ChooseParams {
+            remove: vec![Unchoose {
+                node: NODE.into(),
+                rule: None,
+            }],
+            ..ChooseParams::default()
+        };
+        let reply = choose(&mock.pool, params).await.unwrap();
+        assert_eq!(reply, json!({"choices": [], "more": false}));
+        for expected in [
+            "POST transaction/begin",
+            "POST cursor",
+            "POST cursor",
+            "PUT transaction/1",
+            "POST cursor",
+        ] {
+            mock.event(expected).await;
+        }
+    }
+
     /// The answers of a call that sets one folder's choice and finds `held` rows
     /// after it: begin, the nodes, the write, the rows that left, the count.
     fn up_to_the_count(held: usize) -> Vec<Reply> {
-        let cursor = |result: Value| Reply::page(json!({"result": result, "hasMore": false}));
         vec![
             Reply::page(json!({"result": {"id": "1", "status": "running"}})),
             cursor(json!([{"folders": [NODE], "closed": [], "files": []}])),
@@ -607,9 +754,7 @@ mod tests {
     #[tokio::test]
     async fn every_query_of_a_call_has_a_memory_limit() {
         let mut replies = up_to_the_count(1);
-        replies.push(Reply::page(
-            json!({"result": {"id": "1", "status": "committed"}}),
-        ));
+        replies.push(committed());
         // No row of the map any more, so no path is asked for.
         let row = json!({
             "key": format!("{NODE}-include"), "node": NODE, "rule": "include", "patterns": [],
