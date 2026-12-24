@@ -12,7 +12,7 @@ Neither exists today. An authored node has no vector, so no search finds it. A n
 
 It comes now because g8, g13 and s32 are being designed today, and each leaves a part to this goal. g8 leaves the draft kind for a save. g13 leaves what happens after a new file is read. s32 builds the fast search that placement leans on.
 
-This design stands on the g8, g13 and g9 drafts. The owner ruled on their main choices on 2026-12-24, and those rulings are taken as decided here. Where the g8 draft and a ruling differ, the ruling wins.
+This design stands on the g8, g13 and g9 drafts. The owner picked their choices on the hub on 2026-12-24, and those picks are taken as decided here.
 
 What this design rests on:
 
@@ -21,9 +21,10 @@ What this design rests on:
 - 2026-12-18, the sketch: "a workspace built only from graph content will embed close to its own members, so its vector may just echo them. What makes it distinct is the reason behind it, a note on what the user was after. That note is the candidate for what gets embedded."
 - 2026-12-18, the sketch, under IS NOT: "Embedder similarity treated as the final word".
 - 2026-12-24: no sync and no kept versions of files (hub choice c-my17ksnu).
-- 2026-12-24, ruling on g8: workspace data lives in the user's one database.
-- 2026-12-24, ruling on g8: there is no second ArangoDB account for agents. An agent acts as its user, with the user's own ArangoDB account. HADES is the only gate between an agent and a graph write. The agent's client entry names the user it acts for and holds the narrower tier. Every write records who made it and for whom.
-- 2026-12-24, rulings on g13: a chosen file is uploaded and the backend keeps one copy. The first use of the map is asking what is where.
+- 2026-12-24, pick on g8 (`own-database`): workspace data lives in the user's one database.
+- 2026-12-24, pick on g8 (`agent-account`): each user gets a second ArangoDB account that only its agents use. It reads the graph and writes the workspace collections. ArangoDB itself refuses its graph writes. The HADES tier check is the first wall and that account is the second.
+- 2026-12-24, picks on g13: a chosen file is uploaded and the backend keeps one copy. The first use of the map is asking what is where.
+- 2026-12-24, picks on g9: pinned self-signed certificates, a certificate and a token for each client, sessions picked in the front end, and the tunnel viewer retired once reading works over MCP.
 
 ## Goals, non-goals, anti-goals
 
@@ -105,14 +106,31 @@ I recommend A. A suggestion is cheap to make again from stored vectors, so it ca
 
 ### 1. Who acts, and what keeps the graph
 
-An agent acts as its user. Its calls reach ArangoDB as the user's own account, so ArangoDB would let it write any collection in that database. HADES is the only gate. The agent's client entry names the user it acts for (`agent_of`) and holds the narrower tier: it may propose, and it may not commit (owner's ruling, 2026-12-24).
+Two walls keep an agent from the graph (owner's pick `agent-account`, 2026-12-24).
+
+- **The first wall is the HADES tier check.** An agent's client entry names the user it acts for (`agent_of`) and holds the narrower tier. It may propose, and it may not commit.
+- **The second wall is ArangoDB.** An agent's calls connect as the user's agent account. That account reads the graph and writes only the workspace collections it is granted. ArangoDB refuses anything else, whatever HADES allowed.
 
 For this design that means:
 
-- **A save by an agent is a proposal.** The node appears only when the person's credential commits it.
-- **The placement pass is the system proposing.** It runs inside an ingest job, as the user's account, for the user whose job it is. It writes suggestion rows and nothing else.
+- **A save by an agent is a proposal.** The node appears only when the person's credential commits it. The commit runs as the user's own account.
 - **Ruling on a suggestion is the person's.** An agent's call is refused by tier.
-- **No code path in the placement pass writes an edge collection or `saved_workspaces`.** Nothing in ArangoDB would stop it, so a test holds it to that (see "Checks").
+- **The agent account cannot write any collection this design adds.** The table below says why for each.
+
+| Collection | Agent account | Why |
+| --- | --- | --- |
+| `saved_workspaces`, `saved_holds_edges`, `saved_workspace_embeddings` | `ro` | They are graph. Only a save writes them, a save is a commit, and only the person commits. An agent reads them to search and to follow edges |
+| `hades_ws_placements` | `ro` | Only the pass and the person's `place` write it. An agent reads suggestions and rules on none. This differs from g8's four workspace collections, which the agent account writes |
+
+Under g8's grants a collection with no grant of its own is already `ro` for the agent account. This design still sets `ro` by name on all four. Then a later change to that default cannot open them, and `hades user list` can check each one. It costs the one operator command g8 names for a new workspace collection: `hades user` makes `hades_ws_placements` and sets the four grants, in the same run that applies the schema layer of part 2 to a user's database.
+
+**Which account the placement pass runs as.** The user's own account. The pass is the last phase of an ingest job, and the job's child process already connects as the user who started it (g7 design, section 3). An agent's credential cannot start an ingest (g8). The pass does not use the agent account, for three reasons:
+
+- That account would need `rw` on `hades_ws_placements`. Then any agent could write or change a suggestion, and a suggestion would no longer be known to come from the pass.
+- The pass is part of the ingest. One job writes as one account.
+- The agent account cannot make a collection (g8, part 9).
+
+So the second wall does not stand behind the pass. The user's account may write the graph, and only the pass's own code keeps it to suggestion rows. No code path in the pass writes an edge collection or `saved_workspaces`, and a test holds it to that (see "Checks").
 
 Who made each row, and for whom:
 
@@ -295,7 +313,7 @@ The job start takes `placement: false` to leave the pass out. It takes `placemen
 
 ### 8. Suggestions: where they are kept and how they are ruled on
 
-**Where.** `hades_ws_placements`, a fifth workspace collection in the user's one database. One row for each document:
+**Where.** `hades_ws_placements`, a fifth workspace collection in the user's one database. The agent account reads it and cannot write it (part 1). One row for each document:
 
 | Field | Meaning |
 | --- | --- |
@@ -398,7 +416,7 @@ recommend: suggest-only
 about: s26
 ```
 
-With `suggest-only` the design stands as written. With `similar-edges`: part 2 gains an edge collection from `documents` to `documents`, owned by the pass and stamped as made by `placement` for its user. Part 7 writes into it and removes a document's old edges when it is read again. The fourth bullet of part 1 no longer holds for that one collection. Part 8 stays for workspace suggestions. Build step 3 grows. With `on-request`: parts 7 to 9 become one read operation that computes part 7 for one document. `hades_ws_placements`, `place`, the job phase and build step 4 are dropped. Part 10 still runs.
+With `suggest-only` the design stands as written. With `similar-edges`: part 2 gains an edge collection from `documents` to `documents`, owned by the pass and stamped as made by `placement` for its user. Part 7 writes into it and removes a document's old edges when it is read again. The rule in part 1 that the pass writes no edge collection no longer holds for that one collection, and the agent account gets `ro` on it. Part 8 stays for workspace suggestions. Build step 3 grows. With `on-request`: parts 7 to 9 become one read operation that computes part 7 for one document. `hades_ws_placements`, `place`, the job phase and build step 4 are dropped. Part 10 still runs.
 
 ### Whether a saved workspace keeps its earlier saves
 
@@ -462,18 +480,21 @@ Todd has not ruled on these. Each can be changed before the plan is written.
 23. **Without the index, placement does not run past 100,000 vectors.** A partial answer would look like a full one.
 24. **A dropped file must be inside the mapped home.**
 25. **The pass is recorded as `placement`, acting for the user whose job it is.** It is not the person and not an agent, and the row should say so.
+26. **The pass runs as the user's own account, inside the ingest job.** The agent account would need write access that every agent would then share.
+27. **The agent account gets `ro` by name on the four new collections,** not only through the default for ungranted collections. A named grant can be checked and cannot drift.
 
 ## Checks
 
 - **Unit tests,** no server: the embed text builder, with its order, its bound and its left-out notes. Which entry becomes which edge. The placement arithmetic on made-up vectors: the probe, own chunks dropped, the near set, `held`, the floors and `nothing_near`.
 - **Isolated ArangoDB tests,** on the logins-on test server from s34:
   - The agent proposes a save. Its commit is refused by HADES and nothing is written. The proposal names the agent and the user it acts for.
+  - With the HADES tier check bypassed, ArangoDB refuses the agent account's write to `saved_workspaces`, `saved_holds_edges`, `saved_workspace_embeddings` and `hades_ws_placements`. It lets that account read all four.
   - The person's commit writes one node, one edge for each listed entry and one vector row. An entry added after the draft is not written. The stamp names who proposed, for which user, and who committed.
   - A second save with one entry removed leaves one node and one edge fewer.
   - A save that changes only the members calls the embedder zero times.
   - A save with the embedder stopped commits, and the node says `vector_state: absent`.
   - Retract removes the node, its edges and its vector. Delete of a saved workspace is refused.
-  - The placement pass runs with the embedder stopped. Every edge collection and `saved_workspaces` have the same row counts before and after. Each row it wrote says `placement`, the user and the job.
+  - The placement pass runs as the user's own account, with the embedder stopped. Every edge collection and `saved_workspaces` have the same row counts before and after. Each row it wrote says `placement`, the user and the job.
   - An accept of 3 pairs adds 3 entries and no edge. After the person saves that workspace, 3 edges exist.
   - The agent's `place` call is refused, and its `placements` call returns the rows.
 - **Catalog tests:** the directive phrase test passes over the new text (`crates/hades-cli/src/commands/mcp_protocol_tests.rs:385`). The coverage table lists the four collections with a route.
@@ -488,21 +509,21 @@ Todd has not ruled on these. Each can be changed before the plan is written.
 Steps 1 and 2 wait on g8's first two steps. Step 3 waits on s32. Steps 3 and 4 use g13's map for the folder and the drop, and run without them where g13 is not built.
 
 1. **Save a workspace as a node.** The schema layer, the `workspace` draft kind, the commit that writes and rewrites the node and its edges, retract, and `saved` in `list` and `state`. No vector yet.
-   Touches: `config/schemas/home.yaml`, g8's workspace module under `crates/hades-core/src/`, `dispatch.rs`, `service.rs`, `crates/hades-cli/src/commands/mcp_server.rs`, `docs/codebase-graph-ontology.md`, `docs/model-operation-vocabulary.md`, `CHANGELOG.md`.
-   Check: the agent's commit of a save is refused. The person's commit writes one node and one edge for each listed entry, each stamped with who proposed, for which user, and who committed. `graph_neighbors` on `workspace_graph` returns them. A second save with one entry removed leaves one node and one edge fewer. Retract removes all of it.
+   Touches: `config/schemas/home.yaml`, g8's workspace module under `crates/hades-core/src/`, `dispatch.rs`, `service.rs`, `crates/hades-cli/src/commands/mcp_server.rs`, the `hades user` module from s35 (the three `ro` grants), `deploy/systemd/README.md`, `docs/codebase-graph-ontology.md`, `docs/model-operation-vocabulary.md`, `CHANGELOG.md`.
+   Check: the agent's commit of a save is refused. The person's commit writes one node and one edge for each listed entry, each stamped with who proposed, for which user, and who committed. `graph_neighbors` on `workspace_graph` returns them. A second save with one entry removed leaves one node and one edge fewer. Retract removes all of it. With the tier check bypassed, ArangoDB refuses the agent account's write to each of the three collections.
 2. **The node's vector and the search list** (depends on g12-what-embeds). The embed text, the vector row, the two profile fields, the `workspaces` list and its tool text.
    Touches: `crates/hades-core/src/db/collections.rs`, `dispatch.rs`, the workspace module, `mcp_server.rs`, `mcp_protocol_tests.rs`, the schema file, `docs/model-operation-vocabulary.md`, `CHANGELOG.md`.
    Check: on the backend host, a query that rewords one of three purposes lists that workspace first. The passages are the same as with the list off, and the s17 scored run is unchanged. A save that changes only the members makes no embed call.
 3. **The placement pass** (depends on g12-placement-writes). The probe, the near set, the suggestions, `hades_ws_placements`, the `placements` operation, and the `placement` object in the ingest result.
-   Touches: a new placement module under `crates/hades-core/src/`, `crates/hades-cli/src/commands/ingest.rs`, s32's search function, `dispatch.rs`, `mcp_server.rs`, a new `scripts/check_placement.py` modeled on `scripts/check_retrieval_eval.py`, `docs/daemon-protocol.md`, `CHANGELOG.md`.
-   Check: the pass runs with the embedder stopped and changes no edge collection. Each row names `placement`, the user and the job. The corpus of part 10 meets its bars on the backend host.
+   Touches: a new placement module under `crates/hades-core/src/`, `crates/hades-cli/src/commands/ingest.rs`, s32's search function, `dispatch.rs`, `mcp_server.rs`, the `hades user` module (making `hades_ws_placements` and its `ro` grant), a new `scripts/check_placement.py` modeled on `scripts/check_retrieval_eval.py`, `docs/daemon-protocol.md`, `CHANGELOG.md`.
+   Check: the pass runs as the user's account with the embedder stopped and changes no edge collection. Each row names `placement`, the user and the job. With the tier check bypassed, ArangoDB refuses the agent account's write to `hades_ws_placements`. The corpus of part 10 meets its bars on the backend host.
 4. **Ruling in bulk, and the real library.** `place`, the accepted and declined counts, the 30-day removal, and the first use on the owner's database.
    Touches: the placement module, `dispatch.rs`, `service.rs`, `mcp_server.rs`, `scripts/check_placement.py`, `deploy/systemd/README.md`, `CHANGELOG.md`.
    Check: the last item of "Checks". An accept of one group in one call adds its entries, and the next save adds the edges. An agent's `place` call is refused.
 
 ## Needs from g8
 
-These are the things this design asks of g8 that its draft does not have. They are written against the owner's rulings of 2026-12-24, not against the draft's part 9.
+These are the things this design asks of g8 that its draft does not have.
 
 1. A third draft kind, `workspace`, on propose, revise, commit, decline and retract. Its draft holds entry ids and text. It has no `graph`, `from` or `to`.
 2. A commit that writes outside an authored graph: into `saved_workspaces`, `saved_holds_edges` and `saved_workspace_embeddings`. g8's commit writes only `<graph>_nodes` and `<graph>_edges`.
@@ -511,9 +532,9 @@ These are the things this design asks of g8 that its draft does not have. They a
 5. Retract of a save removes the node, its edges and its vector. Retract of any save but the last is refused, because a later save replaced it.
 6. A `saved` mark on the workspace row: the node, when, who, the entry ids and the text hash. `list` and `state` show `saved` and `changed_since_save`.
 7. Two more operations on g8's commands: `placements` on `workspace.read` and `place` on `workspace.decide`. The set grows from 17 to 19.
-8. A fifth collection, `hades_ws_placements`, made at the first placement pass. With no agent account, it needs no grant.
+8. A fifth workspace collection, `hades_ws_placements`. It costs the one operator command g8's part 9 names: `hades user` makes it, with its index on `expires_at`, and grants the agent account `ro` on it. That is not the `rw` the other four `hades_ws_` collections get, because no agent operation writes it: the pass runs as the user's own account, and `place` is the person's. The same command grants the agent account `ro` by name on `saved_workspaces`, `saved_holds_edges` and `saved_workspace_embeddings`. They are graph, a save is a commit, and the agent account must not write them. `hades user list` checks all four grants, and `transfer` moves them with the database.
 9. A third kind of caller beside the person and the agent: the system pass, recorded as `placement` with the user it ran for. g8's stamp and history have a place for it.
-10. The stamp and each history event name the user that a caller acts for, as the ruling asks. This design copies that field onto the node, its edges and each suggestion row.
+10. The stamp and each history event name the user that a caller acts for, as g8's part 2 puts it on each command. This design copies that field onto the node, its edges and each suggestion row.
 11. An entry can record where it came from, such as `placement` or `drop`, as a label.
 12. The notes on the workspace itself can be read as an ordered list with their authors.
 13. A limit on live entries in one workspace, so that a save fits in one transaction.
@@ -525,13 +546,13 @@ These are the things this design asks of g8 that its draft does not have. They a
 2. It says whether the index or the scan answered, and whether a scan stopped at the row limit.
 3. A way to leave out one document's own chunks, or a note that the caller must ask for more and drop them.
 4. Scores from the index and from the scan that can share one floor.
-5. Vectors stored by a job can be found through the index as soon as the job has stored them. If not, how stale the index can be.
+5. Vectors stored by a job can be found through the index as soon as the job has stored them. If not, how stale the index can be. If an ingest builds the index as its last step (s32's open choice `g14-index-build-trigger`), the placement pass runs after that build.
 6. Thousands of searches in a row from one job do not hold interactive searches out. The pass makes one search at a time.
 
 ## Assumes from other goals
 
-- **g8.** Everything in "Needs from g8". Also its `agent_of` entries and its tiers as ruled, its `notes` graph, and its rule that delete is refused for a workspace with a committed proposal.
-- **g9.** The front end holds the person's credential and Claude Code holds an agent's, each with a certificate and a token as ruled. Save and `place` are calls from the front end. The hook packet may carry the count of open placements as a fact. g9 owns the packet.
+- **g8.** Everything in "Needs from g8". Also its `agent_of` entries, its two tiers, its agent account and that account's grants, its `notes` graph, and its rule that delete is refused for a workspace with a committed proposal.
+- **g9.** The front end holds the person's credential and Claude Code holds an agent's. They are two client entries joined by `agent_of`, each with a certificate and a token. Save and `place` are calls from the front end. The hook packet may carry the count of open placements as a fact, to the sessions picked in the front end. g9 owns the packet.
 - **g10.** A highlight entry carries its anchor, its label and the document's content hash, as g8 says. If g10 turns a highlight into a committed note, a workspace holds that note by an item entry. I assume g10's review screen lists placements beside proposals. No goal owns that screen yet.
 - **g11.** The graph view draws `saved_workspaces` as a kind of node and reads `workspace_graph` with `graph_neighbors`. Its overview counts this graph. A click on a workspace node can open the workspace of the same id. "Collect" is g8's `add`.
 - **g13.** A document read from a mapped file has the file's key. A mapped file row names its folder. `home_ingest` runs the same child process as `ingest_start`, so the pass rides on both. The dry run of `home_forget` can list the saved workspaces that hold a file. The user database is made from `config/schemas/home.yaml`. Until g13 is built there is no folder in a suggestion and no drop, and the edge definition leaves out `home_files` and `home_folders`.
@@ -542,7 +563,8 @@ These are the things this design asks of g8 that its draft does not have. They a
 
 - **`Bastion/graph-methodology.md` is not in the repository.** It is not at main `60b5c6a` and git history holds no such path. CLAUDE.md line 317 and the README point at it. I could not read how it says new material is to be placed or what evidence an edge needs. The evidence rule used here is g8's stamp and section 8 of `docs/codebase-graph-ontology.md`.
 - I ran no build, no test, no database, no embedder and no service. Every claim about the code comes from reading it at main `60b5c6a`.
-- The g8, g9 and g13 designs are drafts. The g8 draft still describes a second ArangoDB account for agents. I followed the owner's ruling and not that part of the draft. The g10, g11 and s32 drafts did not exist when I wrote this.
+- The g8, g9 and g13 designs are drafts, and g9 is being revised to separate client entries. The g10, g11 and s32 drafts did not exist when I wrote this, and I have not read them since.
+- The grant rules are g8's, taken from the ArangoDB 3.12 manual. Nothing was run to confirm that ArangoDB refuses a write from an account with `ro` on a collection, inside a stream transaction or outside one. g8 lists the same gap.
 - Every cost in part 9 is arithmetic. The time of one short embed call, of one index search and of one scan pass was not measured. The 20 KB for a stored vector is an estimate from 2,048 numbers as JSON.
 - Whether a mean of passage vectors compared with passage vectors separates topics well. Part 10 is the test.
 - The bars in part 10 and the floors in part 7 are proposals. No number here comes from a run.
