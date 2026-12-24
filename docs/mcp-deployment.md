@@ -342,7 +342,9 @@ matches a prefix or is `HADES_DATABASE`:
 - A provisioning write that names it gets the "not served" refusal above. The
   service layer checks again, but the first refusal is the one a client sees.
 - If it is `HADES_DATABASE`, a client with no `default_db` of its own has every
-  call that names no database refused.
+  call that names no database refused. `create_database` is the exception,
+  because it takes only the name of the new database: a `tier: provision` client
+  without an account can still create a permitted name that no client owns.
 
 So an entry without an account behaves as it did before in every way but one: it
 cannot read, write or create a database that an account client owns.
