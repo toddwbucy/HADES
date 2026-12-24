@@ -507,6 +507,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
   `scripts/test_reading_chat.cjs` stops with that reason.
 
+- `kg.create` answers `CONFLICT` for every form of a lost race for one graph
+  name (g8): ArangoDB's errors 1210 and 1200 beside 1925. Those two were a
+  query failure before.
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
   what is refused, and no longer tells the agent what to do. For example,

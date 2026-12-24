@@ -74,6 +74,18 @@ async fn the_first_workspace_makes_the_notes_graph() {
     .await;
 }
 
+/// The two calls meet in every step of making the collections and the graph.
+/// Neither may fail for coming second.
+#[tokio::test]
+async fn two_first_workspaces_at_once_share_one_notes_graph() {
+    with_temp_db("ws_proposals", Fixtures::Empty, |pool| async move {
+        let (first, second) = tokio::join!(create(&pool, "r1"), create(&pool, "r2"));
+        assert_ne!(first, second);
+        assert_eq!(graphs(&pool).await, [DEFAULT_GRAPH]);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_taken_name_does_not_stop_a_workspace() {
     with_temp_db("ws_proposals", Fixtures::Empty, |pool| async move {
