@@ -31,11 +31,13 @@ const DIMENSION: usize = 2048;
 
 /// `value` with every scalar replaced by the name of its JSON type.
 ///
-/// An array becomes the set of the shapes its items have, not the shape of its
-/// first item. The two `orient` profiles differ in shape, and the server
-/// chooses the order of graphs, collections and neighbors, so a first item
-/// would hide the other shapes and could change between runs. A null is a type
-/// of its own and matches only a null.
+/// An array becomes the shape of every item, sorted, and repeats are kept. A
+/// document with a title and one without differ in shape, and the server
+/// chooses the order of rows, graphs and collections, so the first item alone
+/// would hide the others and could change between runs. Without the repeats, a
+/// row that lost its title would pass as one more row that never had one. So a
+/// file holds as many rows as the reply. A null is a type of its own and
+/// matches only a null.
 fn shape(value: &Value) -> Value {
     match value {
         Value::Null => json!("null"),
@@ -45,7 +47,6 @@ fn shape(value: &Value) -> Value {
         Value::Array(items) => {
             let mut shapes: Vec<Value> = items.iter().map(shape).collect();
             shapes.sort_by_key(Value::to_string);
-            shapes.dedup();
             Value::Array(shapes)
         }
         Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), shape(v))).collect(),
@@ -87,22 +88,37 @@ fn gaps(value: &Value) -> BTreeSet<String> {
 #[test]
 fn a_shape_tells_a_renamed_key_another_type_and_a_null_apart() {
     let base = json!({"rows": [{"id": "a", "n": 1}]});
-    // Values, counts and the order of rows are not part of a shape.
-    assert_eq!(
-        shape(&base),
-        shape(&json!({"rows": [{"n": 7, "id": "b"}, {"id": "c", "n": 0}]}))
-    );
+    assert_eq!(shape(&base), shape(&json!({"rows": [{"n": 7, "id": "b"}]})));
     for other in [
         json!({"rows": [{"key": "a", "n": 1}]}),
         json!({"rows": [{"id": "a"}]}),
         json!({"rows": [{"id": "a", "n": "1"}]}),
         json!({"rows": [{"id": "a", "n": null}]}),
-        // A second row of another shape counts, though the first row matches.
-        json!({"rows": [{"id": "a", "n": 1}, {"id": "b"}]}),
         json!({"rows": []}),
     ] {
         assert_ne!(shape(&base), shape(&other), "{other}");
     }
+
+    // Two rows with a title and one without, as `db_query` returns them.
+    let mixed = json!([{"id": "a", "t": "x"}, {"id": "a", "t": "x"}, {"id": "b", "t": null}]);
+    assert_eq!(
+        shape(&mixed),
+        shape(&json!([{"id": "b", "t": null}, {"id": "a", "t": "x"}, {"id": "c", "t": "y"}])),
+        "the order of rows is not part of a shape"
+    );
+    for other in [
+        // Either kind of row loses a key.
+        json!([{"id": "a", "t": "x"}, {"id": "a"}, {"id": "b", "t": null}]),
+        json!([{"id": "a", "t": "x"}, {"id": "a", "t": "x"}, {"t": null}]),
+        // One row turns into the other kind. Both kinds are still there.
+        json!([{"id": "a", "t": "x"}, {"id": "a", "t": null}, {"id": "b", "t": null}]),
+        // A row is missing.
+        json!([{"id": "a", "t": "x"}, {"id": "b", "t": null}]),
+        json!([{"id": "a", "t": "x"}, {"id": "a", "t": "x"}]),
+    ] {
+        assert_ne!(shape(&mixed), shape(&other), "{other}");
+    }
+
     assert!(gaps(&base).is_empty());
     assert_eq!(
         gaps(&json!({"rows": [{"id": null}], "none": [], "empty": {}})),
@@ -127,13 +143,13 @@ async fn insert_chunk(
     pool: &ArangoPool,
     (chunks, embeddings, key_field): (&str, &str, &str),
     parent: &str,
-    index: usize,
+    (index, total): (usize, usize),
     text: &str,
     vector: Vec<f64>,
 ) {
     let key = format!("{parent}_chunk_{index}");
     let mut chunk = json!({
-        "_key": key, "chunk_index": index, "total_chunks": 2, "text": text,
+        "_key": key, "chunk_index": index, "total_chunks": total, "text": text,
     });
     chunk[key_field] = json!(parent);
     if key_field == "parent_key" {
@@ -155,8 +171,14 @@ async fn insert(pool: &ArangoPool, collection: &str, row: Value) {
         .unwrap_or_else(|e| panic!("seeding {collection}: {e}"));
 }
 
-/// One document and one code file with two chunks each, and the graph `papers`
-/// with one edge from the document to its first chunk.
+/// Two documents, one code file, their chunks, and the graph `papers` with one
+/// edge from the first document to its first chunk.
+///
+/// `paper_a` has the title that `--metadata` or an older ingest gave it.
+/// `paper_b` has what the native ingest writes and so has no title, no
+/// `external_id` and no `processing_timestamp`. Every document ingested with
+/// no `--metadata` is like it, and a parser that requires a title must fail on
+/// these files.
 async fn seed(pool: &ArangoPool) {
     insert(
         pool,
@@ -172,6 +194,31 @@ async fn seed(pool: &ArangoPool) {
             // Absent from db_get.json: a bulk field is not sent unasked.
             "full_text": "Late chunking reads the whole window first. \
                           Each passage is then pooled from its own tokens.",
+        }),
+    )
+    .await;
+    // The fields `Pipeline::store` writes, then the ones `hades ingest` adds.
+    insert(
+        pool,
+        "documents",
+        json!({
+            "_key": "paper_b",
+            "full_text": "A reader opens each page in order.",
+            "tables": 0,
+            "equations": 0,
+            "images": 0,
+            "chunk_count": 1,
+            "embedding_model": MODEL,
+            "embedding_dimension": DIMENSION,
+            "embedding_window_plan": null,
+            "extractor_metadata": {"extractor": "docling"},
+            "source": "local",
+            "source_git": null,
+            "source_path": "/corpus/papers/paper_b.md",
+            "source_rel": "papers/paper_b.md",
+            "content_hash": "sha256:example",
+            "ingested_at": "2026-12-21T11:30:00.000000+00:00",
+            "status": "PROCESSED",
         }),
     )
     .await;
@@ -191,37 +238,44 @@ async fn seed(pool: &ArangoPool) {
 
     let document = ("chunks", "embeddings", "parent_key");
     let code = ("codebase_chunks", "codebase_embeddings", "file_key");
-    for (names, parent, index, text, vector) in [
+    for (names, parent, place, text, vector) in [
         (
             document,
             "paper_a",
-            0,
+            (0, 2),
             "Late chunking reads the whole window first.",
             vector(1.0, 0.0),
         ),
         (
             document,
             "paper_a",
-            1,
+            (1, 2),
             "Each passage is then pooled from its own tokens.",
             vector(0.6, 0.8),
         ),
         (
+            document,
+            "paper_b",
+            (0, 1),
+            "A reader opens each page in order.",
+            vector(0.8, 0.6),
+        ),
+        (
             code,
             "src_search_rs",
-            0,
+            (0, 2),
             "pub fn window(text: &str) -> usize { text.len() }",
             vector(1.0, 0.0),
         ),
         (
             code,
             "src_search_rs",
-            1,
+            (1, 2),
             "pub fn pool(rows: &[f32]) -> f32 { rows.iter().sum() }",
             vector(0.6, 0.8),
         ),
     ] {
-        insert_chunk(pool, names, parent, index, text, vector).await;
+        insert_chunk(pool, names, parent, place, text, vector).await;
     }
 
     pool.writer()
@@ -322,8 +376,8 @@ async fn orient_has_the_shape_of_its_file() {
         // Not in calls.json: the client asks this once, when it connects, to
         // learn the name of its database.
         json!({"command": "orient", "params": {"collection": null}}),
-        // A code file row has neither field. The document's row beside it
-        // pins the type both have when they are there.
+        // `paper_b` and the code file have neither field. The row of
+        // `paper_a` pins the type both have when they are there.
         &[
             ".profiles[].recent[].processing_timestamp",
             ".profiles[].recent[].title",
@@ -360,6 +414,7 @@ async fn db_list_has_the_shape_of_its_file() {
         "viewer_list",
         include_str!("../testdata/viewer/replies/db_list.json"),
         command("list_documents"),
+        // No gap for `paper_b`: a field that a row lacks is left out of it.
         &[],
     )
     .await;
@@ -371,8 +426,10 @@ async fn db_query_has_the_shape_of_its_file() {
         "viewer_query",
         include_str!("../testdata/viewer/replies/db_query.json"),
         command("search_documents"),
-        // The viewer asks for no figures, so the list is always empty.
-        &[".figures"],
+        // The viewer asks for no figures, so the list is always empty. A
+        // search sends null for a field that the document lacks, where a
+        // list leaves the key out.
+        &[".figures", ".results[].external_id", ".results[].title"],
     )
     .await;
 }

@@ -4,7 +4,7 @@
   "model": "jinaai/jina-embeddings-v4",
   "dimension": 2048,
   "embedding_profile_state": "legacy_unverified",
-  "result_count": 2,
+  "result_count": 3,
   "results": [
     {
       "parent_key": "paper_a",
@@ -16,6 +16,17 @@
       "score": 0.85,
       "vector_score": 1.0,
       "keyword_score": 0.5
+    },
+    {
+      "parent_key": "paper_b",
+      "text": "A reader opens each page in order.",
+      "chunk_index": 0,
+      "total_chunks": 1,
+      "title": null,
+      "external_id": null,
+      "score": 0.56,
+      "vector_score": 0.8,
+      "keyword_score": 0.0
     },
     {
       "parent_key": "paper_a",

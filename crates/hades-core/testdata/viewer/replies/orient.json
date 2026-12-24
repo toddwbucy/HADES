@@ -6,15 +6,16 @@
       "metadata_collection": "documents",
       "chunks_collection": "chunks",
       "embeddings_collection": "embeddings",
-      "documents": 1,
-      "chunks": 2,
-      "embeddings": 2,
+      "documents": 2,
+      "chunks": 3,
+      "embeddings": 3,
       "recent": [
         {
           "_key": "paper_a",
           "title": "Pooling after the window",
           "processing_timestamp": "2026-12-20T09:14:03.120000+00:00"
-        }
+        },
+        {"_key": "paper_b", "title": null, "processing_timestamp": null}
       ]
     },
     {
@@ -30,5 +31,5 @@
       ]
     }
   ],
-  "totals": {"documents": 2, "chunks": 4, "embeddings": 4}
+  "totals": {"documents": 3, "chunks": 5, "embeddings": 5}
 }

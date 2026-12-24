@@ -6,8 +6,9 @@
       "_key": "paper_a",
       "title": "Pooling after the window",
       "external_id": "example-0001"
-    }
+    },
+    {"_id": "documents/paper_b", "_key": "paper_b"}
   ],
-  "count": 1,
-  "full_count": 1
+  "count": 2,
+  "full_count": 2
 }
