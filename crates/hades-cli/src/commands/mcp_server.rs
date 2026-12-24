@@ -55,9 +55,11 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
-#[cfg(test)]
-use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
+#[cfg(test)]
+use hades_core::service::{DatabaseScope, WorkspaceGrant};
+#[cfg(test)]
+use hades_core::workspace::CallerRole;
 
 use super::mcp_accounts::{Account, AccountSet};
 #[cfg(test)]
@@ -140,8 +142,27 @@ impl ClientPolicies {
                 // client that names an account must never end up with it: that
                 // would read as `hades` without a word (s34). Checked here,
                 // where the authority is built, whatever the caller passed.
-                let account = match &client.arango_user {
-                    Some(user) => {
+                let account = match (&client.agent_of, &client.arango_user) {
+                    // An agent runs as its user (g8), so the login must be the
+                    // one of that entry's account.
+                    (Some(user), _) => {
+                        let login = clients
+                            .clients()
+                            .iter()
+                            .find(|c| c.name == *user)
+                            .and_then(|c| c.arango_user.as_deref());
+                        let account = accounts
+                            .for_client(&client.name)
+                            .filter(|account| login == Some(account.user.as_str()));
+                        Some(account.with_context(|| {
+                            format!(
+                                "MCP client '{}' is an agent of '{user}', but no login was \
+                                 loaded for that user's account",
+                                client.name
+                            )
+                        })?)
+                    }
+                    (None, Some(user)) => {
                         let account = accounts
                             .for_client(&client.name)
                             .filter(|account| account.user == *user);
@@ -153,13 +174,14 @@ impl ClientPolicies {
                             )
                         })?)
                     }
-                    None => None,
+                    (None, None) => None,
                 };
                 let mut policy = policy_for(endpoint, client)?;
-                // An account client is held to its own name by its scope. Every
-                // other client is told which names are taken, so it cannot
-                // create a user's database on the shared login (g7, s34).
-                if client.arango_user.is_none() {
+                // An account client and its agents are held to its own name by
+                // their scope. Every other client is told which names are
+                // taken, so it cannot create a user's database on the shared
+                // login (g7, s34, g8).
+                if client.user().is_none() {
                     policy.reserved_databases = owned.clone();
                 }
                 let authority = Authority {
@@ -504,7 +526,8 @@ pub(crate) struct Authority {
     /// only from there, so no request byte can choose or widen it.
     pub default_db: Option<String>,
     /// The ArangoDB login the client's calls run as (s34). `None` is the
-    /// shared login, and only for a client whose entry names no account.
+    /// shared login, and only for a client whose entry names neither an account
+    /// nor a user it is an agent of (g8).
     pub account: Option<Arc<Account>>,
 }
 
@@ -3200,6 +3223,156 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+    }
+
+    // --- an agent of a user (g8) -------------------------------------------
+
+    /// The user `alpha` on the account `alpha-login`, its agent `reader`, and
+    /// `beta` with neither.
+    fn a_user_and_its_agent() -> ClientSet {
+        ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha-login")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha")
+    }
+
+    #[test]
+    fn an_agent_gets_its_users_database_and_login() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec!["/srv/hades-ingest".into()],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let reader = policies.authorize("tok-r").unwrap();
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(
+            reader.account.as_ref().map(|a| a.user.as_str()),
+            Some("alpha-login")
+        );
+        // The agent is held by its scope, as its user is. The names are for the
+        // client that has neither.
+        assert!(reader.policy.reserved_databases.is_empty());
+        assert_eq!(
+            policies
+                .authorize("tok-b")
+                .unwrap()
+                .policy
+                .reserved_databases,
+            vec!["alpha_kb".to_string()]
+        );
+        assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+
+        assert_eq!(reader.policy.role, CallerRole::Agent);
+        assert_eq!(reader.policy.workspace, WorkspaceGrant::Write);
+        assert_eq!(reader.policy.acts_for.as_deref(), Some("alpha"));
+        assert_eq!(reader.policy.caller.as_deref(), Some("reader"));
+        assert!(!reader.policy.allow_provisioning);
+        assert_eq!(
+            reader.policy.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+    }
+
+    /// Without this an agent would run on the shared login, which `None` means.
+    #[test]
+    fn an_agent_with_no_loaded_login_stops_startup() {
+        for reader in [
+            None,
+            // Its user's entry name is not its user's account.
+            Some(("reader", "alpha", "pw-other")),
+            Some(("reader", "someone-else", "pw-other")),
+        ] {
+            let mut entries = vec![("alpha", "alpha-login", "pw-alpha")];
+            entries.extend(reader);
+            let error = ClientPolicies::new(
+                a_user_and_its_agent(),
+                &AccountSet::from_entries(&entries),
+                &ConnectionPolicy::agent_only(),
+            )
+            .err()
+            .expect("a missing login must stop startup");
+            assert_eq!(
+                format!("{error:#}"),
+                "MCP client 'reader' is an agent of 'alpha', but no login was loaded for that \
+                 user's account"
+            );
+        }
+    }
+
+    /// An agent runs in the pool its user runs in, `create_database` included:
+    /// that call never gets the `_system` context on the shared login, which
+    /// has no cached pool to be seen by (s34, g8).
+    #[tokio::test]
+    async fn an_agent_shares_its_users_pool_and_never_gets_the_creation_context() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec![],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        // Pinned to sockets nothing listens on, so no call can connect.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut config = test_config();
+        config.database.sockets.readonly = Some(socket("ro.sock"));
+        config.database.sockets.readwrite = Some(socket("rw.sock"));
+        config.database.sockets.fallback = false;
+        let pools = Arc::new(PoolCache::new(config, &[], vec!["mcp_".into()]).unwrap());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher {
+                pools: pools.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts
+            .extensions
+            .insert(policies.authorize("tok-r").unwrap());
+        let result = server
+            .create_database(
+                Extension(parts),
+                Parameters(CreateDatabaseArgs {
+                    name: "mcp_new".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            result.is_error == Some(true) && text.contains("ACCESS_DENIED"),
+            "{text}"
+        );
+        // The refused call went by the agent's own pool. The creation context
+        // is never cached, so with it this would be empty.
+        let held = (Some("alpha-login".to_string()), "alpha_kb".to_string());
+        assert_eq!(
+            pools.pools.read().await.keys().cloned().collect::<Vec<_>>(),
+            vec![held]
+        );
+
+        let mut entries = Vec::new();
+        for token in ["tok-a", "tok-r"] {
+            let authority = policies.authorize(token).unwrap();
+            let target = DbTarget {
+                named: None,
+                client_default: authority.default_db,
+                account: authority.account,
+            };
+            entries.push(pools.entry_for(&target).await.unwrap());
+        }
+        assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
+        assert_eq!(pools.pools.read().await.len(), 1);
     }
 
     // --- database names ----------------------------------------------------
