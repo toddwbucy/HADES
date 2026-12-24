@@ -654,8 +654,12 @@ Code.
    a `mcp tool call` line with that client's name. A client that fails here may
    carry a certificate from somewhere else. Stop it presenting that certificate.
 4. Set up one client of each kind with the token and the certificate of `reader`.
-   Try one kind at a time, and make one tool call with each.
-5. Look for a `mcp tool call` line with `caller=reader` for each kind. It proves
+   Try one kind at a time, and make one tool call with each. For Claude Code, set
+   the certificate variables for that one launch, not in the shell profile, or a
+   working Claude Code on that machine presents this certificate too and is
+   refused.
+5. Look for a `mcp tool call` line with `caller=reader` for each kind. It must be
+   a new line, logged after this restart and by that kind's own call. It proves
    that this kind of client presented the certificate. It proves that even when
    the line says `ok=false`.
 
@@ -669,6 +673,9 @@ looks the same as a certificate on no entry.
 The way back: remove the entry `reader` and restart. The startup line reads
 `not asked for`, and every working entry is as it was.
 
+When you no longer need the entry `reader`, remove it and restart the daemon,
+because its token and certificate work until that restart.
+
 **Then, move one working entry for each restart.** Use only kinds of client that
 passed on the spare entry. For the entry `laptop`:
 
@@ -679,9 +686,9 @@ passed on the spare entry. For the entry `laptop`:
    the client is refused until it presents the certificate.
 3. Set the client up to present its certificate, start it again, and make one
    tool call.
-4. Look for a `mcp tool call` line with `caller=laptop`. Its entry lists a
-   certificate, so the line proves that the client presented it. Only then start
-   on the next entry.
+4. Look for a `mcp tool call` line with `caller=laptop`. It must be a new line,
+   logged after this restart. Its entry lists a certificate, so the line proves
+   that the client presented it. Only then start on the next entry.
 
 The way back for that client: remove both `cert_sha256` and `cert_not_after` from
 its entry, and restart. Stop the client presenting the certificate, because it is
@@ -693,9 +700,10 @@ and you have seen the line for every client.
 
 1. Set `--mcp-require-client-certs` and restart. The startup line reads
    `required, N listed`, and N is the number of entries.
-2. Make one tool call from each client again, and look for its line. A client
-   that presents no certificate now fails in the handshake. It gets the alert
-   `certificate_required` and no 401, and only the debug log shows it.
+2. Make one tool call from each client again, and look for its line. It must be a
+   new line, logged after this restart. A client that presents no certificate now
+   fails in the handshake. It gets the alert `certificate_required` and no 401,
+   and only the debug log shows it.
 
 The way back: turn the flag off and restart. A caller with no certificate can then
 finish the handshake again. Every entry still needs the certificate it lists. To
@@ -704,7 +712,10 @@ of the part before.
 
 **Before you roll back to an older `hades`.** A `hades` from before client
 certificates does not start while any entry holds `cert_sha256` or
-`cert_not_after`, so remove both from every entry first.
+`cert_not_after`, so remove both from every entry first. Also take
+`--mcp-require-client-certs` off the command line first, because an older `hades`
+does not know the flag and does not start with it. It ignores the environment
+form, `HADES_MCP_REQUIRE_CLIENT_CERTS`.
 
 #### Rotate or revoke
 
