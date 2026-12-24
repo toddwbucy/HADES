@@ -1589,13 +1589,13 @@ async fn a_token_with_its_own_entrys_certificate_is_dispatched() {
     let (a, b) = two_fingerprints();
     let router = certificate_router(fake.clone(), a, b);
     let (body, headers) = orient_call(100);
-    for (authorization, certificate) in [
-        ("Bearer alpha-token", Some(a)),
-        ("Bearer beta-token", Some(b)),
-        ("Bearer gamma-token", None),
+    for (case, authorization, certificate) in [
+        ("alpha", "Bearer alpha-token", Some(a)),
+        ("beta", "Bearer beta-token", Some(b)),
+        ("gamma, which lists none", "Bearer gamma-token", None),
     ] {
         let (status, ..) = post_with(&router, authorization, certificate, &body, &headers).await;
-        assert_eq!(status, StatusCode::OK, "{authorization}, {certificate:?}");
+        assert_eq!(status, StatusCode::OK, "{case}");
     }
     assert_eq!(callers(&fake), ["alpha", "beta", "gamma"]);
 }
@@ -1607,17 +1607,16 @@ async fn every_certificate_mismatch_is_the_wrong_token_401_and_never_dispatched(
     let router = certificate_router(fake.clone(), a, b);
     let (body, headers) = orient_call(101);
     let wrong_token = post_with(&router, "Bearer wrong", None, &body, &headers).await;
-    for (authorization, certificate) in [
-        ("Bearer wrong", None),
-        ("Bearer alpha-token", None),
-        ("Bearer alpha-token", Some(b)),
-        ("Bearer gamma-token", Some(a)),
-        ("Bearer wrong", Some(a)),
+    for (case, authorization, certificate) in [
+        ("a wrong token", "Bearer wrong", None),
+        ("no certificate", "Bearer alpha-token", None),
+        ("beta's certificate", "Bearer alpha-token", Some(b)),
+        ("an entry that lists none", "Bearer gamma-token", Some(a)),
+        ("a certificate and a wrong token", "Bearer wrong", Some(a)),
         // Refused before the token check, by the same reply.
-        ("Basic alpha-token", Some(a)),
-        ("alpha-token", Some(a)),
+        ("another scheme", "Basic alpha-token", Some(a)),
+        ("no scheme", "alpha-token", Some(a)),
     ] {
-        let case = format!("{authorization}, {certificate:?}");
         let reply = post_with(&router, authorization, certificate, &body, &headers).await;
         assert_eq!(reply.0, StatusCode::UNAUTHORIZED, "{case}");
         assert_eq!(reply.1.get("www-authenticate").unwrap(), "Bearer", "{case}");

@@ -2491,7 +2491,7 @@ pub async fn serve_app(
 /// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
 /// they do not take slots from the process-wide connection cap, which another
 /// test fills on purpose.
-async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+pub(super) async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Display + std::fmt::Debug,

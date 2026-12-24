@@ -252,6 +252,16 @@ enum Commands {
         )]
         mcp_require_accounts: bool,
 
+        /// Refuse a client that presents no certificate, in the TLS handshake, and
+        /// refuse to start while any client in the clients file lists no `cert_sha256`.
+        #[arg(
+            long,
+            env = "HADES_MCP_REQUIRE_CLIENT_CERTS",
+            requires = "mcp_bind",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        mcp_require_client_certs: bool,
+
         /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
         /// stops startup with a message naming the replacement.
         #[arg(long, env = "HADES_MCP_TOKEN_FILE", hide = true)]
@@ -810,6 +820,7 @@ fn run() -> anyhow::Result<()> {
             mcp_tls_key,
             mcp_users_dir,
             mcp_require_accounts,
+            mcp_require_client_certs,
             mcp_token_file,
             mcp_dbs,
             mcp_db_prefixes,
@@ -836,6 +847,7 @@ fn run() -> anyhow::Result<()> {
                         tls_key,
                         users_dir: mcp_users_dir,
                         require_accounts: mcp_require_accounts,
+                        require_client_certs: mcp_require_client_certs,
                         extra_dbs: mcp_dbs,
                         provision_db_prefixes: mcp_db_prefixes,
                         provision_ingest_roots: mcp_ingest_roots,
@@ -1586,6 +1598,49 @@ mod format_contract_tests {
                 .unwrap_or_else(|| panic!("no --{long}"));
             assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "{long}");
         }
+    }
+
+    /// g9: the flag parses, and means nothing without the endpoint.
+    #[test]
+    fn the_client_cert_flag_parses_and_needs_the_endpoint() {
+        let cli = Cli::try_parse_from([
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+            "--mcp-require-client-certs",
+        ])
+        .unwrap();
+        let Commands::Daemon {
+            mcp_require_client_certs,
+            ..
+        } = cli.command
+        else {
+            panic!("not the daemon command");
+        };
+        assert!(mcp_require_client_certs);
+        assert!(Cli::try_parse_from(["hades", "daemon", "--mcp-require-client-certs"]).is_err());
+    }
+
+    /// g9: its environment form, read off the clap definition as above.
+    #[test]
+    fn the_client_cert_flag_has_its_environment_name() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        let arg = daemon
+            .get_arguments()
+            .find(|a| a.get_long() == Some("mcp-require-client-certs"))
+            .expect("no --mcp-require-client-certs");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("HADES_MCP_REQUIRE_CLIENT_CERTS")
+        );
     }
 
     #[test]

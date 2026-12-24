@@ -50,6 +50,9 @@ pub struct McpOptions {
     /// Refuse to start while any client has no account (s34), so that none is
     /// left running on the shared login by omission.
     pub require_accounts: bool,
+    /// Refuse a client with no certificate in the handshake, and refuse to
+    /// start while any client lists none (g9).
+    pub require_client_certs: bool,
     /// Databases served in addition to the configured default. The
     /// endpoint refuses any database not on this list or under a provisioning
     /// prefix, and never provisions one that matches no prefix (#193).
@@ -342,7 +345,10 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     }
     let policy = mcp_policy(&opts)?;
     // g9: read off the entries before the next line takes them.
-    let client_certs = super::mcp_client_certs::ClientCertPolicy::for_clients(&clients, false)?;
+    let client_certs = super::mcp_client_certs::ClientCertPolicy::for_clients(
+        &clients,
+        opts.require_client_certs,
+    )?;
     let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
     tracing::info!(
         clients = ?clients.names(),
@@ -677,6 +683,7 @@ mod tests {
             tls_key,
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
@@ -783,6 +790,7 @@ mod tests {
             tls_key: key.clone(),
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
@@ -834,6 +842,7 @@ mod tests {
             tls_key: key.clone(),
             users_dir: Some(users.clone()),
             require_accounts: false,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
@@ -869,6 +878,7 @@ mod tests {
             tls_key: key.clone(),
             users_dir: None,
             require_accounts,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
@@ -891,6 +901,179 @@ mod tests {
         // The same files start without the flag, so it alone refused them.
         let prepared = prepare_mcp(&config, with(free_port(), false));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// Endpoint options that differ from the plainest only in the g9 flag.
+    fn cert_opts(
+        port: u16,
+        clients: &Path,
+        cert: &Path,
+        key: &Path,
+        require_client_certs: bool,
+    ) -> McpOptions {
+        McpOptions {
+            bind: format!("127.0.0.1:{port}"),
+            clients_file: clients.to_path_buf(),
+            tls_cert: cert.to_path_buf(),
+            tls_key: key.to_path_buf(),
+            users_dir: None,
+            require_accounts: false,
+            require_client_certs,
+            guided_reading: false,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            attach_roots: vec![],
+            allowed_origins: vec![],
+        }
+    }
+
+    /// g9: `--mcp-require-client-certs` reaches the check it turns on.
+    #[test]
+    fn a_required_client_certificate_stops_prepare_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        // The one entry, `test`, lists no certificate.
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let prepare =
+            |port, require| prepare_mcp(&config, cert_opts(port, &clients, &cert, &key, require));
+
+        let port = free_port();
+        let error = prepare(port, true)
+            .err()
+            .expect("an entry without a certificate must stop startup");
+        let m = format!("{error:#}");
+        assert!(
+            m.contains("'test'") && m.contains("--mcp-require-client-certs"),
+            "{m}"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        // The same files start without the flag, so it alone refused them.
+        let prepared = prepare(free_port(), false);
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+
+        // Once the entry lists a certificate, the flag lets it start.
+        let mut listed = std::fs::read_to_string(&clients).unwrap();
+        listed.push_str(&format!("    cert_sha256: {}\n", "b".repeat(64)));
+        std::fs::write(&clients, listed).unwrap();
+        let prepared = prepare(free_port(), true);
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g9: what the clients file and the flag say is what the handshake does.
+    /// The app and the TLS config are the ones `prepare_mcp` returns, so a
+    /// policy that is loaded and logged but never handed on fails here.
+    #[tokio::test]
+    async fn the_handshake_follows_the_clients_file_and_the_flag() {
+        use crate::commands::mcp_tls::testing::{
+            Holds, Seen, client_cert, client_config, pair, roots, tls_send,
+        };
+        use crate::commands::mcp_tls::{HANDSHAKE_TIMEOUT, TlsListener};
+        use sha2::{Digest, Sha256};
+
+        const FAKE_TOKEN: &str = "fake-token";
+        const HEALTHZ: &[u8] =
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        // Answered by the endpoint itself, so it needs no database.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let tools_list = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Authorization: Bearer {FAKE_TOKEN}\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             MCP-Protocol-Version: 2025-11-25\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let server = pair();
+        let (a, b) = (client_cert("laptop"), client_cert("reader"));
+        let dir = tempfile::tempdir().unwrap();
+        let clients = dir.path().join("mcp-clients.yaml");
+        let token_sha256: String = Sha256::digest(FAKE_TOKEN)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let entry = format!(
+            "clients:\n  - name: laptop\n    tier: read\n    token_sha256: {token_sha256}\n"
+        );
+        let listed = format!("{entry}    cert_sha256: {}\n", a.fingerprint);
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+
+        // Served as `run_inner` serves it, minus the process-wide connection
+        // cap, which another test fills on purpose.
+        let serve = async |clients_yaml: &str, require: bool| {
+            std::fs::write(&clients, clients_yaml).unwrap();
+            let opts = cert_opts(0, &clients, &server.cert, &server.key, require);
+            let PreparedMcp {
+                app, tls, shutdown, ..
+            } = prepare_mcp(&config, opts).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let listener = TlsListener::new(listener, tls, HANDSHAKE_TIMEOUT);
+            tokio::spawn(mcp_server::serve_on(
+                listener,
+                app,
+                shutdown.listener_token(),
+            ));
+            addr
+        };
+        let send = async |addr, holds: Holds<'_>, request: &[u8]| {
+            let tls13 = &[&rustls::version::TLS13];
+            let client = client_config(roots(&server), holds, None, tls13);
+            tls_send(addr, client, request).await
+        };
+        let served = |seen: Seen, want: u16, needle: &str, case: &str| match seen {
+            Seen::Served { status, body, .. } => {
+                assert_eq!(status, want, "{case}: {body}");
+                assert!(body.contains(needle), "{case}: {body}");
+            }
+            other => panic!("{case}: {other:?}"),
+        };
+        let refused = |seen: Seen, alert: &str, case: &str| match seen {
+            Seen::Refused(error) => assert!(error.contains(alert), "{case}: {error}"),
+            other => panic!("{case}: {other:?}"),
+        };
+        let mcp = tools_list.as_bytes();
+        let (health, tools) = (r#""status":"ok""#, r#""tools":["#);
+        let wrong_token = "missing or invalid bearer token\n";
+
+        // Listed, flag off: a certificate is asked for and may be left out.
+        // The token of an entry that lists one is then refused.
+        let addr = serve(&listed, false).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        served(seen, 200, health, "flag off, none, /healthz");
+        let seen = send(addr, Holds::Cert(&a), HEALTHZ).await;
+        served(seen, 200, health, "flag off, listed, /healthz");
+        let seen = send(addr, Holds::Cert(&b), HEALTHZ).await;
+        refused(seen, "AccessDenied", "flag off, unlisted, /healthz");
+        let seen = send(addr, Holds::Cert(&a), mcp).await;
+        served(seen, 200, tools, "flag off, listed, /mcp");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        served(seen, 401, wrong_token, "flag off, none, /mcp");
+
+        // Listed, flag on: no certificate, no request, on any route.
+        let addr = serve(&listed, true).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        refused(seen, "CertificateRequired", "flag on, none, /healthz");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        refused(seen, "CertificateRequired", "flag on, none, /mcp");
+        let seen = send(addr, Holds::Cert(&a), HEALTHZ).await;
+        served(seen, 200, health, "flag on, listed, /healthz");
+        let seen = send(addr, Holds::Cert(&a), mcp).await;
+        served(seen, 200, tools, "flag on, listed, /mcp");
+        let seen = send(addr, Holds::Cert(&b), HEALTHZ).await;
+        refused(seen, "AccessDenied", "flag on, unlisted, /healthz");
+
+        // No entry lists one, flag off: token alone, as before g9.
+        let addr = serve(&entry, false).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        served(seen, 200, health, "none listed, none, /healthz");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        served(seen, 200, tools, "none listed, none, /mcp");
     }
 
     #[tokio::test]
@@ -1041,6 +1224,7 @@ mod mcp_policy_tests {
             tls_key: PathBuf::from("/dev/null"),
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             extra_dbs: vec![],
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),
