@@ -326,23 +326,36 @@ impl ClientsDoc {
         );
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("MCP clients file {} cannot be read", path.display()))?;
+        // The parser's message quotes what it found, and in the wrong file
+        // that is a whole token or password (`--token-file` given as
+        // `--clients-file`), so only the place is reported (s35).
+        let file: ClientsFile = match serde_yaml::from_str(&raw) {
+            Ok(file) => file,
+            Err(e) => {
+                let place = e.location().map_or_else(String::new, |at| {
+                    format!(" (line {}, column {})", at.line(), at.column())
+                });
+                anyhow::bail!(
+                    "MCP clients file {} is not a YAML `clients:` list{place}. Its content is \
+                     not shown",
+                    path.display()
+                );
+            }
+        };
         // `ClientSet::load` refuses a file with no client, which is what
         // removing the last one leaves.
-        let entries = if serde_yaml::from_str::<ClientsFile>(&raw)
-            .is_ok_and(|file| file.clients.is_empty())
-        {
+        let entries = if file.clients.is_empty() {
             Vec::new()
         } else {
-            // The daemon's loader first, so a bad file gets its message.
+            // The daemon's loader first, so a bad entry gets its message.
             ClientSet::load(path)?;
-            let invalid = || format!("MCP clients file {} is not valid", path.display());
-            serde_yaml::from_str::<ClientsFile>(&raw)
-                .with_context(invalid)?
-                .clients
+            file.clients
                 .into_iter()
                 .map(serde_yaml::from_value)
                 .collect::<Result<_, _>>()
-                .with_context(invalid)?
+                // Only a file changed since that load gets here. No cause, for
+                // the same reason as above.
+                .map_err(|_| anyhow::anyhow!("MCP clients file {} is not valid", path.display()))?
         };
         Ok(Self {
             path: path.to_path_buf(),
@@ -420,6 +433,10 @@ impl ClientsDoc {
     /// A process killed inside this call can leave the new file beside the
     /// clients file, as `.<file name>.<hex>.new`. It holds token hashes, not
     /// tokens. The daemon never reads it, and nothing here removes it.
+    ///
+    /// A POSIX ACL on the old file is not carried over. With one, the group
+    /// bits of the mode are its mask, so the new file gives those bits to the
+    /// owning group and drops the named entries.
     pub fn save(&self, new_file_gid: u32) -> Result<()> {
         #[derive(serde::Serialize)]
         struct Written<'a> {
@@ -995,6 +1012,8 @@ mod tests {
             "# hand-made\nclients:\n{}    default_db: research_kg\n",
             entry("reader", "read", ALPHA)
         ));
+        // A mode no umask gives, so a save that sets its own mode shows.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
         let before = std::fs::metadata(&path).unwrap();
         let mut doc = ClientsDoc::load(&path).unwrap();
         doc.add(file_entry("laptop", BETA, true, Some("laptop_kb")))
@@ -1179,6 +1198,62 @@ mod tests {
         let m = format!("{:#}", doc.save(gid).unwrap_err());
         assert!(m.contains("was removed"), "{m}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_clients_file_is_not_repeated() {
+        // `--token-file` or a password file given as `--clients-file`.
+        for content in ["fake-token-s3cret", "fake-password-s3cret\n"] {
+            let (_dir, path) = write(content);
+            for result in [ClientsDoc::load(&path), ClientsDoc::load_or_new(&path)] {
+                let error = result.unwrap_err();
+                for m in [format!("{error:#}"), format!("{error:?}")] {
+                    assert!(!m.contains("s3cret"), "{m}");
+                    assert!(m.contains(path.to_str().unwrap()), "{m}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_touches_the_named_entry_and_keeps_the_order() {
+        // Four, and the second removed: with three, `swap_remove` of the
+        // middle one leaves the same order as `remove`.
+        let (_dir, path) = write(&format!(
+            "clients:\n{}{}{}{}",
+            entry("one", "read", ALPHA),
+            entry("two", "read", BETA),
+            entry("three", "read", &"c".repeat(64)),
+            entry("four", "read", &"d".repeat(64)),
+        ));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let was = doc.entries().to_vec();
+        assert_eq!(doc.remove("two").unwrap(), was[1]);
+        assert_eq!(
+            doc.entries(),
+            [was[0].clone(), was[2].clone(), was[3].clone()]
+        );
+        let new_hash = "e".repeat(64);
+        doc.set_token_hash("four", &new_hash).unwrap();
+        doc.set_default_db("four", Some("four_kb")).unwrap();
+        let mut four = was[3].clone();
+        four.token_sha256 = new_hash;
+        four.default_db = Some("four_kb".into());
+        assert_eq!(doc.entries(), [was[0].clone(), was[2].clone(), four]);
+    }
+
+    #[test]
+    fn a_link_put_there_after_the_load_is_not_replaced() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let doc = ClientsDoc::load(&path).unwrap();
+        let moved = dir.path().join("moved.yaml");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        // A group it can set, so only the link can refuse the save.
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let m = format!("{:#}", doc.save(gid).unwrap_err());
+        assert!(m.contains("not a regular file"), "{m}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
     }
 
     #[test]
