@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::error::ArangoError;
 use super::index::{self, IndexInfo, VectorMetric};
@@ -68,6 +68,33 @@ pub struct Ranked {
     /// `index` or `exact`.
     pub ranking: &'static str,
     pub reason: &'static str,
+}
+
+/// Why a ranking failed.
+#[derive(Debug, thiserror::Error)]
+#[error("ranking stored vectors failed{}", index_note(*.not_indexed))]
+pub struct RankError {
+    /// Why the index was not used, when the scan that stood in for it is what
+    /// failed. A collection too large to scan fails with the scan's own row
+    /// budget, which says nothing of the index that needs repair (s32).
+    pub not_indexed: Option<&'static str>,
+    pub source: ArangoError,
+}
+
+impl From<ArangoError> for RankError {
+    fn from(source: ArangoError) -> Self {
+        Self {
+            not_indexed: None,
+            source,
+        }
+    }
+}
+
+/// What an error message adds about the index, or nothing.
+pub(crate) fn index_note(not_indexed: Option<&str>) -> String {
+    not_indexed.map_or_else(String::new, |reason| {
+        format!("; the vector index was not used ({reason})")
+    })
 }
 
 /// Choose the path from what the caller asked for and the collection's index list.
@@ -148,10 +175,10 @@ pub async fn rank<G: Clone + Send + 'static>(
     source: &VectorSource,
     request: RankRequest<'_>,
     guard: G,
-) -> Result<Ranked, ArangoError> {
+) -> Result<Ranked, RankError> {
     let indexes = match request.ranking {
         Ranking::Exact => Vec::new(),
-        Ranking::Auto => match index::list_indexes(pool, source.collection).await {
+        Ranking::Auto => match index::list_indexes_via(pool.writer(), source.collection).await {
             // 1203 is "no such collection". The scan then reports it, as it
             // does for a caller who never asked about an index.
             Err(ArangoError::Api {
@@ -162,8 +189,8 @@ pub async fn rank<G: Clone + Send + 'static>(
             listed => listed?,
         },
     };
-    let reason = match choose_path(request.ranking, &indexes, request.query.len()) {
-        RankPath::Scan { reason } => reason,
+    let (reason, detail) = match choose_path(request.ranking, &indexes, request.query.len()) {
+        RankPath::Scan { reason } => (reason, None),
         RankPath::Index { n_lists, trained } => {
             let wanted = candidates(request.limit);
             let probes = n_probe(n_lists, trained, wanted, cfg.probe_percent);
@@ -176,34 +203,37 @@ pub async fn rank<G: Clone + Send + 'static>(
                     });
                 }
                 Ok(items) => {
-                    debug!(
-                        collection = source.collection,
-                        found = items.len(),
-                        limit = request.limit,
-                        trained,
-                        "the vector index came back short; ranking by the scan"
-                    );
-                    "index_short"
+                    let found = format!("{} of {} rows", items.len(), request.limit);
+                    ("index_short", Some(found))
                 }
                 Err(error) => {
                     let Some(reason) = fallback_reason(&error) else {
-                        return Err(error);
+                        return Err(error.into());
                     };
-                    // The response carries the reason only, so the server's
-                    // own text has to be kept here.
-                    warn!(
-                        collection = source.collection,
-                        %error,
-                        reason,
-                        "the vector index query failed; ranking by the scan"
-                    );
-                    reason
+                    (reason, Some(error.to_string()))
                 }
             }
         }
     };
+    // An index that is there and was not used needs somebody's attention, and
+    // the caller of a search may not be the one to give it. No index at all is
+    // the normal state of a small collection.
+    if !matches!(reason, "requested" | "no_index") {
+        warn!(
+            collection = source.collection,
+            reason,
+            detail = detail.as_deref(),
+            "the vector index was not used; ranking by the scan"
+        );
+    }
+    let items = scan(pool, source, &request, guard)
+        .await
+        .map_err(|source| RankError {
+            not_indexed: (request.ranking == Ranking::Auto).then_some(reason),
+            source,
+        })?;
     Ok(Ranked {
-        items: scan(pool, source, &request, guard).await?,
+        items,
         ranking: "exact",
         reason,
     })
@@ -296,6 +326,7 @@ fn row_shape(source: &VectorSource) -> String {
 mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
+    use crate::db::ArangoClient;
     use crate::db::collections::CollectionProfile;
 
     fn vec_index(name: &str, dimension: u64, metric: &str, state: Option<&str>) -> IndexInfo {
@@ -430,7 +461,14 @@ mod tests {
         replies: Vec<Reply>,
         ranking: Ranking,
     ) -> (Result<Ranked, ArangoError>, Vec<(String, Value)>) {
-        let mut mock = Mock::new(replies).await;
+        asked(Mock::new(replies).await, ranking).await
+    }
+
+    /// [`scripted`] on a mock the test has already set up.
+    async fn asked(
+        mut mock: Mock,
+        ranking: Ranking,
+    ) -> (Result<Ranked, ArangoError>, Vec<(String, Value)>) {
         let request = RankRequest {
             query: &[1.0, 0.0],
             model: "m",
@@ -445,7 +483,8 @@ mod tests {
             request,
             (),
         )
-        .await;
+        .await
+        .map_err(|error| error.source);
         let mut seen = Vec::new();
         while let Ok(event) = mock.events.try_recv() {
             seen.push(event);
@@ -558,6 +597,49 @@ mod tests {
             );
             assert_eq!(requests(&seen), [LIST, CURSOR], "{bad}");
         }
+    }
+
+    /// The server lists an inverted index's fields as objects. One beside the
+    /// vector index, or alone, must not cost the collection its search (s32).
+    #[tokio::test]
+    async fn an_index_of_another_kind_does_not_stop_the_search() {
+        let inverted = || {
+            json!({"id": "embeddings/2", "name": "inv", "type": "inverted",
+                "fields": [{"name": "parent_key"}, {"name": "embedding", "analyzer": "identity"}]})
+        };
+        let mut both = listed(64);
+        both.body["indexes"]
+            .as_array_mut()
+            .unwrap()
+            .push(inverted());
+        let replies = vec![both, page(vec![row("a", [1.0, 0.0]), row("b", [1.0, 1.0])])];
+        let (answer, _) = scripted(replies, Ranking::Auto).await;
+        let answer = answer.unwrap();
+        assert_eq!((answer.ranking, answer.reason), ("index", "index_ready"));
+
+        let alone = Reply::page(json!({"indexes": [inverted()]}));
+        let replies = vec![alone, page(vec![row("a", [1.0, 0.0])])];
+        let (answer, _) = scripted(replies, Ranking::Auto).await;
+        let answer = answer.unwrap();
+        assert_eq!((answer.ranking, answer.reason), ("exact", "no_index"));
+    }
+
+    /// Search keeps to the writer route, so it still answers when only the
+    /// read-only proxy is down (s32).
+    #[tokio::test]
+    async fn a_search_never_uses_the_reader_route() {
+        let mut mock = Mock::new(vec![
+            listed(64),
+            page(vec![row("a", [1.0, 0.0]), row("b", [1.0, 1.0])]),
+        ])
+        .await;
+        let absent = mock._dir.path().join("absent.sock");
+        let reader = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
+        mock.pool = ArangoPool::new(reader, mock.pool.writer().clone());
+        let (answer, seen) = asked(mock, Ranking::Auto).await;
+        let answer = answer.unwrap();
+        assert_eq!((answer.ranking, answer.reason), ("index", "index_ready"));
+        assert_eq!(requests(&seen), [LIST, CURSOR]);
     }
 
     #[tokio::test]

@@ -985,6 +985,33 @@ async fn query_exact_ranks_by_the_scan_and_says_so() {
     }
 }
 
+/// s32: an index that is there and not used is logged for the operator. No
+/// index at all is the normal state of a small collection, and stays quiet.
+#[tokio::test]
+async fn an_unused_index_is_logged_and_no_index_is_not() {
+    let page = |rows| json!({"result":rows,"hasMore":false});
+    let mut vector = vec![0.; 2048];
+    vector[0] = 1.;
+    let foreign = json!([{"id":"embeddings/1","name":"idx_1","type":"vector",
+        "fields":["embedding"],"params":{"metric":"cosine","dimension":2048,"nLists":8}}]);
+    for (indexes, reason, logged) in [
+        (foreign, "index_mismatch", true),
+        (json!([]), "no_index", false),
+    ] {
+        let pages = vec![json!({"indexes":indexes}), page(json!([]))];
+        let args = ["db", "query", "fixture"];
+        let (output, _) = run_root_with_vectors(&args, pages, vec![vector.clone()]).await;
+        assert!(output.status.success(), "{output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["data"]["ranking_reason"], reason);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let warned = stderr.lines().any(|line| {
+            line.contains("WARN") && line.contains(reason) && line.contains("embeddings")
+        });
+        assert_eq!(warned, logged, "{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn formerly_fixed_json_commands_honor_global_format() {
     for format in ["json", "jsonl", "table"] {

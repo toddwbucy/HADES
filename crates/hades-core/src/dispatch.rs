@@ -1703,7 +1703,9 @@ mod handlers {
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
     use crate::db::vector_index::{self, VectorSource};
-    use crate::db::vector_rank::{self, MAX_SCANNED_EMBEDDINGS, RankRequest, Ranking};
+    use crate::db::vector_rank::{
+        self, MAX_SCANNED_EMBEDDINGS, RankError, RankRequest, Ranked, Ranking,
+    };
 
     // ── Provisioning handlers ───────────────────────────────────────
 
@@ -6135,10 +6137,7 @@ mod handlers {
             admission.clone(),
         )
         .await
-        .map_err(|source| HandlerError::Query {
-            context: "bounded vector search failed".into(),
-            source,
-        })?;
+        .map_err(|error| rank_failed("bounded vector search failed", error))?;
         let items = ranked.items;
 
         let mut results: Vec<Value> = if items.is_empty() {
@@ -6264,12 +6263,12 @@ mod handlers {
                     );
                     within_figure_budget(budget, async {
                         match rank_figures(pool, scan, admission.clone()).await {
-                            Ok(Some((figures, ranking))) => {
+                            Ok(Some(figures)) => {
                                 // One budget for everything the response carries;
                                 // past it, the figures go and the passages stay.
-                                match encoded(&figures) {
+                                match encoded(&figures.items) {
                                     Ok(n) if results_bytes + n <= 1024 * 1024 => {
-                                        FigureOutcome::Ok(figures, ranking)
+                                        FigureOutcome::Ok(figures)
                                     }
                                     Ok(_) => FigureOutcome::Failed(
                                         "figures would push the search past its 1 MiB result \
@@ -6293,9 +6292,9 @@ mod handlers {
         let (figures, figures_state, figures_error) = match scanned {
             FigureOutcome::Off => (Vec::new(), "off", None),
             FigureOutcome::Absent => (Vec::new(), "absent", None),
-            FigureOutcome::Ok(figures, ranking) => {
-                figures_ranking = Some(ranking);
-                (figures, "ok", None)
+            FigureOutcome::Ok(ranked) => {
+                figures_ranking = Some((ranked.ranking, ranked.reason));
+                (ranked.items, "ok", None)
             }
             FigureOutcome::Failed(error) => {
                 tracing::warn!(
@@ -6324,8 +6323,11 @@ mod handlers {
             "figures": figures,
             "figures_state": figures_state,
         });
-        if let Some(ranking) = figures_ranking {
+        // The figure vectors have their own index, so neither value can be
+        // read off the passages' (s32).
+        if let Some((ranking, reason)) = figures_ranking {
             response["figures_ranking"] = json!(ranking);
+            response["figures_ranking_reason"] = json!(reason);
         }
         if let Some(error) = figures_error {
             response["figures_error"] = json!(error);
@@ -6377,8 +6379,8 @@ mod handlers {
     pub(super) enum FigureOutcome {
         Off,
         Absent,
-        /// The figures, and how they were ranked: `index` or `exact` (s32).
-        Ok(Vec<Value>, &'static str),
+        /// The figures, and how they were ranked (s32).
+        Ok(Ranked),
         Failed(String),
     }
 
@@ -6393,6 +6395,16 @@ mod handlers {
             source = cause.source();
         }
         message
+    }
+
+    /// A failed ranking under the search's own context. The cause stays an
+    /// `ArangoError` in the chain, which is where the stable error codes are
+    /// read from, so the word on the index goes in the context (s32).
+    fn rank_failed(context: &str, error: RankError) -> HandlerError {
+        HandlerError::Query {
+            context: format!("{context}{}", vector_rank::index_note(error.not_indexed)),
+            source: error.source,
+        }
     }
 
     /// What one figure scan reads and how far it may go.
@@ -6441,19 +6453,19 @@ mod handlers {
     /// s15 has neither, and its search lists no figures. The vectors go through
     /// the same [`vector_rank::rank`] as the text ones, so they are bounded and
     /// validated the same way, and a vector from another model fails the
-    /// search by name exactly as a text vector would. The second value says
-    /// how they were ranked (s32).
+    /// search by name exactly as a text vector would. The answer's `items`
+    /// are the joined figures, beside how they were ranked and why (s32).
     async fn rank_figures(
         pool: &ArangoPool,
         scan: FigureScan<'_>,
         admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
-    ) -> Result<Option<(Vec<Value>, &'static str)>, HandlerError> {
+    ) -> Result<Option<Ranked>, HandlerError> {
         if !collection_exists(pool, scan.source.collection).await?
             || !collection_exists(pool, scan.figures_col).await?
         {
             return Ok(None);
         }
-        let vector_rank::Ranked { items, ranking, .. } = vector_rank::rank(
+        let ranked = vector_rank::rank(
             pool,
             scan.index,
             &scan.source,
@@ -6461,12 +6473,9 @@ mod handlers {
             admission.clone(),
         )
         .await
-        .map_err(|source| HandlerError::Query {
-            context: "bounded figure search failed".into(),
-            source,
-        })?;
-        if items.is_empty() {
-            return Ok(Some((Vec::new(), ranking)));
+        .map_err(|error| rank_failed("bounded figure search failed", error))?;
+        if ranked.items.is_empty() {
+            return Ok(Some(ranked));
         }
         // Network agents see `source_rel`, never the absolute `source_path`
         // (design section 8). OCR text is cut to 500 characters: enough to
@@ -6497,7 +6506,7 @@ mod handlers {
             json!({
                 "figures_col": scan.figures_col,
                 "metadata_col": scan.metadata_col,
-                "items": items,
+                "items": ranked.items,
             }),
             query::FoldLimits {
                 max_rows: u64::from(scan.request.limit),
@@ -6534,7 +6543,10 @@ mod handlers {
                 row.insert("source_rel".into(), safe);
             }
         }
-        Ok(Some((figures, ranking)))
+        Ok(Some(Ranked {
+            items: figures,
+            ..ranked
+        }))
     }
 
     // ── Search scoring helpers ────────────────────────────────────────
@@ -8654,10 +8666,14 @@ mod tests {
         assert!(matches!(outcome, handlers::FigureOutcome::Absent));
         // A scan that ends inside its budget is untouched.
         let outcome = handlers::within_figure_budget(Some(Duration::from_secs(5)), async {
-            handlers::FigureOutcome::Ok(Vec::new(), "exact")
+            handlers::FigureOutcome::Ok(crate::db::vector_rank::Ranked {
+                items: Vec::new(),
+                ranking: "exact",
+                reason: "no_index",
+            })
         })
         .await;
-        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref v, "exact") if v.is_empty()));
+        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref r) if r.reason == "no_index"));
     }
 
     /// A stored `source_rel` reaches network agents, so only a plain

@@ -258,7 +258,9 @@ async fn ask(
         limit,
         ranking,
     };
-    vector_rank::rank(pool, &cfg(64), &source, request, ()).await
+    vector_rank::rank(pool, &cfg(64), &source, request, ())
+        .await
+        .map_err(|error| error.source)
 }
 
 fn how(ranked: &Ranked) -> (&'static str, &'static str) {
@@ -488,7 +490,9 @@ async fn db_query_says_which_ranking_ran() {
         assert_eq!(after["results"].as_array().unwrap().len(), 5);
         assert_eq!(after["results"], exact["results"]);
         // Figures were off, so no figure ranking is claimed.
-        assert!(exact.get("figures_ranking").is_none(), "{exact}");
+        for field in ["figures_ranking", "figures_ranking_reason"] {
+            assert!(exact.get(field).is_none(), "{exact}");
+        }
 
         // The query is embedded with the adapter of the profile it searches.
         embedder.await.unwrap();
@@ -535,11 +539,13 @@ async fn figures_are_ranked_through_their_own_index() {
         let before = search(&pool, &config, params.clone()).await;
         assert_eq!(before["figures_state"], "ok", "{before}");
         assert_eq!(before["figures_ranking"], "exact");
+        assert_eq!(before["figures_ranking_reason"], "no_index");
 
         let report = vector_index::ensure(&pool, &config.vector_index, vectors, false).await;
         assert_eq!(told(&report), ("built", None));
         let after = search(&pool, &config, params).await;
         assert_eq!(after["figures_ranking"], "index", "{after}");
+        assert_eq!(after["figures_ranking_reason"], "index_ready");
         // The passages have no index of their own, and say so.
         assert_eq!(after["ranking"], "exact");
         assert_eq!(after["ranking_reason"], "no_index");
@@ -578,7 +584,9 @@ async fn a_managed_search_says_it_ranked_by_the_scan() {
         assert_eq!(answer["result_count"], 1);
         assert_eq!(answer["ranking"], "exact");
         assert_eq!(answer["ranking_reason"], "managed_database");
-        assert!(answer.get("figures_ranking").is_none(), "{answer}");
+        for field in ["figures_ranking", "figures_ranking_reason"] {
+            assert!(answer.get(field).is_none(), "{answer}");
+        }
     })
     .await;
 }

@@ -6,12 +6,13 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
+use super::transport::ArangoClient;
 
 /// Percent-encode a string for use as a URL query parameter value.
 fn encode_query_value(s: &str) -> String {
@@ -61,6 +62,7 @@ pub struct IndexInfo {
     #[serde(rename = "type")]
     pub index_type: String,
     /// Indexed field names.
+    #[serde(deserialize_with = "field_names")]
     pub fields: Vec<String>,
     /// Additional params (metric, dimension, nLists for vector indexes).
     #[serde(default)]
@@ -76,14 +78,45 @@ pub struct IndexInfo {
     pub is_newly_created: Option<bool>,
 }
 
+/// Field names from an index listing.
+///
+/// Most kinds list a field as its name. An `inverted` index lists an object
+/// that holds the name beside the field's options. One such index must not make
+/// the whole list unreadable, because every search reads it (s32).
+fn field_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field {
+        Name(String),
+        Options { name: String },
+    }
+    let fields = Vec::<Field>::deserialize(deserializer)?;
+    Ok(fields
+        .into_iter()
+        .map(|(Field::Name(name) | Field::Options { name })| name)
+        .collect())
+}
+
 /// List all indexes on a collection.
 #[instrument(skip(pool), fields(db = %pool.database()))]
 pub async fn list_indexes(
     pool: &ArangoPool,
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
+    list_indexes_via(pool.reader(), collection).await
+}
+
+/// [`list_indexes`] on a route the caller names.
+///
+/// Search passes the writer (s32). Every other request it makes takes that
+/// route, so a proxy-only deployment can lose its read-only proxy and still
+/// search. The list must not be the one request that ends that.
+pub(crate) async fn list_indexes_via(
+    client: &ArangoClient,
+    collection: &str,
+) -> Result<Vec<IndexInfo>, ArangoError> {
     let encoded = encode_query_value(collection);
-    read_indexes(pool, &format!("index?collection={encoded}")).await
+    read_indexes(client, &format!("index?collection={encoded}")).await
 }
 
 /// [`list_indexes`], with the indexes the server is still building.
@@ -95,11 +128,12 @@ pub async fn list_indexes_with_building(
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
     let encoded = encode_query_value(collection);
-    read_indexes(pool, &format!("index?collection={encoded}&withHidden=true")).await
+    let path = format!("index?collection={encoded}&withHidden=true");
+    read_indexes(pool.reader(), &path).await
 }
 
-async fn read_indexes(pool: &ArangoPool, path: &str) -> Result<Vec<IndexInfo>, ArangoError> {
-    let resp = pool.reader().get(path).await?;
+async fn read_indexes(client: &ArangoClient, path: &str) -> Result<Vec<IndexInfo>, ArangoError> {
+    let resp = client.get(path).await?;
 
     let indexes = resp
         .get("indexes")
