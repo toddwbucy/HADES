@@ -36,8 +36,9 @@
 //! - `ARANGO_TESTS=1` turns every skip into a panic, so a run that exercised
 //!   nothing cannot report green.
 //!
-//! [`with_temp_accounts`] needs a server with logins on, which the one above
-//! is not, so it reads its own variables and never these (s34):
+//! [`with_temp_accounts`] and [`with_auth_server`] need a server with logins on,
+//! which the one above is not, so they read their own variables and never these
+//! (s34):
 //!
 //! - `ARANGO_AUTH_SOCKET` names that server's socket.
 //! - `ARANGO_AUTH_ROOT_PASSWORD` is its `root` password, required with the socket.
@@ -278,22 +279,12 @@ impl AccountFixture {
     }
 }
 
-/// Create three accounts that own one database each, run `f` with them, then
-/// remove all six whether or not `f` panicked (s34).
+/// The server with logins on that the environment names, as its socket and its
+/// `root` password. `None` is a skip, already reported on stderr.
 ///
-/// Skips, with a line on stderr, when `ARANGO_AUTH_SOCKET` is absent; under
-/// `ARANGO_AUTH_TESTS=1` a skip is a panic. A named server that then refuses the
-/// setup is always a panic: only a runner that made that server sets the
-/// variable, so there is no machine on which a refusal is expected.
-///
-/// `tag` is at most 8 characters of `a-z` and `0-9`, starting with a letter,
-/// because the account names go into an MCP clients file and must pass its
-/// 32-character name rule.
-pub async fn with_temp_accounts<F, Fut>(tag: &str, f: F)
-where
-    F: FnOnce(AccountFixture) -> Fut,
-    Fut: Future<Output = ()>,
-{
+/// One definition for both fixtures below, so their skip and panic rules cannot
+/// drift apart (s35).
+fn auth_server_from_env(tag: &str) -> Option<(PathBuf, String)> {
     assert!(
         tag.len() <= 8
             && tag.starts_with(|c: char| c.is_ascii_lowercase())
@@ -310,7 +301,7 @@ where
             );
         }
         eprintln!("skipping: ARANGO_AUTH_SOCKET must name a test server with logins on");
-        return;
+        return None;
     };
     let socket = PathBuf::from(socket);
     let Some(root_password) = std::env::var("ARANGO_AUTH_ROOT_PASSWORD")
@@ -330,8 +321,30 @@ where
             "skipping: ArangoDB socket not found at {}",
             socket.display()
         );
-        return;
+        return None;
     }
+    Some((socket, root_password))
+}
+
+/// Create three accounts that own one database each, run `f` with them, then
+/// remove all six whether or not `f` panicked (s34).
+///
+/// Skips, with a line on stderr, when `ARANGO_AUTH_SOCKET` is absent; under
+/// `ARANGO_AUTH_TESTS=1` a skip is a panic. A named server that then refuses the
+/// setup is always a panic: only a runner that made that server sets the
+/// variable, so there is no machine on which a refusal is expected.
+///
+/// `tag` is at most 8 characters of `a-z` and `0-9`, starting with a letter,
+/// because the account names go into an MCP clients file and must pass its
+/// 32-character name rule.
+pub async fn with_temp_accounts<F, Fut>(tag: &str, f: F)
+where
+    F: FnOnce(AccountFixture) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let Some((socket, root_password)) = auth_server_from_env(tag) else {
+        return;
+    };
 
     let run = format!(
         "{}-{}",
@@ -376,6 +389,115 @@ where
 
     for (path, e) in fixture.remove(&sys).await {
         eprintln!("warning: failed to remove test fixture '{path}': {e}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A server with logins on, for a test that makes its own accounts and
+/// databases (s35). No `Debug`, as for [`AccountFixture`].
+pub struct AuthServer {
+    pub socket: PathBuf,
+    pub root_password: String,
+    /// Starts every name the test may make: `{tag}-{pid}-{seq}-`.
+    pub prefix: String,
+}
+
+impl AuthServer {
+    /// `_system` as `root`.
+    pub fn root(&self) -> ArangoClient {
+        self.client("root", &self.root_password, "_system")
+    }
+
+    /// `{prefix}{role}`. `role` is at most 8 of a-z and 0-9, so the name
+    /// passes the client, account and database name rules.
+    pub fn name(&self, role: &str) -> String {
+        assert!(
+            (1..=8).contains(&role.len())
+                && role
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "fixture role '{role}' must be 1 to 8 of a-z and 0-9"
+        );
+        format!("{}{role}", self.prefix)
+    }
+
+    /// A client that logs in as `account` and targets `database`.
+    pub fn client(&self, account: &str, password: &str, database: &str) -> ArangoClient {
+        ArangoClient::with_socket(self.socket.clone(), database, account, password)
+    }
+
+    /// Delete every account and database whose name starts with the prefix,
+    /// returning what could not be listed or deleted. Every removal is tried
+    /// even when an earlier one fails.
+    async fn remove_all(&self) -> Vec<(String, ArangoError)> {
+        let sys = self.root();
+        let mut failed = Vec::new();
+        for (path, name) in [("user", "/user"), ("database", "")] {
+            let listing = match sys.get(path).await {
+                Ok(listing) => listing,
+                Err(e) => {
+                    failed.push((path.to_owned(), e));
+                    continue;
+                }
+            };
+            // An account is `{"user": name, ..}`, a database only its name.
+            let names = listing["result"].as_array().into_iter().flatten();
+            let ours = names
+                .filter_map(|entry| entry.pointer(name)?.as_str())
+                .filter(|name| name.starts_with(&self.prefix));
+            for name in ours {
+                let path = format!("{path}/{name}");
+                if let Err(e) = sys.delete(&path).await {
+                    failed.push((path, e));
+                }
+            }
+        }
+        failed
+    }
+}
+
+/// Run `f` with a server that has logins on, then remove what it made there,
+/// whether or not `f` panicked (s35).
+///
+/// For a test of code that makes accounts and databases itself. Every name it
+/// makes must come from [`AuthServer::name`]: only names with this run's prefix
+/// are removed. The prefix holds the process id and a counter, so no other
+/// test, and nothing that was on the server before, has one.
+///
+/// Skips and panics as [`with_temp_accounts`] does, and takes the same `tag`.
+pub async fn with_auth_server<F, Fut>(tag: &str, f: F)
+where
+    F: FnOnce(AuthServer) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let Some((socket, root_password)) = auth_server_from_env(tag) else {
+        return;
+    };
+    let prefix = format!(
+        "{tag}-{}-{}-",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let server = || AuthServer {
+        socket: socket.clone(),
+        root_password: root_password.clone(),
+        prefix: prefix.clone(),
+    };
+    let ours = server();
+    // Leftovers from a killed run with this process id are ours. A failure here
+    // is a refused `root`, which is never expected on a server a runner made.
+    if let Some((what, e)) = ours.remove_all().await.into_iter().next() {
+        panic!("clearing '{what}' as root before the test failed: {e}");
+    }
+
+    let outcome = AssertUnwindSafe(async { f(server()).await })
+        .catch_unwind()
+        .await;
+
+    for (what, e) in ours.remove_all().await {
+        eprintln!("warning: failed to remove test fixture '{what}': {e}");
     }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
