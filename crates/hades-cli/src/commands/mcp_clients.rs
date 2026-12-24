@@ -153,9 +153,11 @@ impl ClientSet {
                 );
             }
             if let Some(account) = &entry.arango_user {
+                // The value is not echoed (s34): a password or token pasted
+                // into the wrong field would reach the daemon's log.
                 anyhow::ensure!(
                     valid_name(account),
-                    "MCP client '{}' in {}: arango_user '{account}' is not an account name: \
+                    "MCP client '{}' in {}: arango_user is not an account name: \
                      1 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit",
                     entry.name,
                     path.display()
@@ -639,6 +641,18 @@ mod tests {
                 "{bad}: {m}"
             );
         }
+    }
+
+    #[test]
+    fn a_rejected_account_value_is_not_echoed() {
+        let bad = "Pasted-S3cret-Value!";
+        let m = load_err(
+            &ACCOUNT
+                .replace("{A}", ALPHA)
+                .replace("arango_user: alpha", &format!("arango_user: '{bad}'")),
+        );
+        assert!(m.contains("'alpha'") && m.contains("arango_user"), "{m}");
+        assert!(!m.contains(bad), "{m}");
     }
 
     #[test]
