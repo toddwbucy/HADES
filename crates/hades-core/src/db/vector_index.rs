@@ -495,12 +495,12 @@ async fn apply_rule(
     }
     report.vectors = status.vectors;
 
-    // Under `force`, a build that ended during this call is the answer to it, as
-    // long as the rule would keep it. It is kept by id: an older index with a
-    // larger trained count may be within the rule too, and keeping that one, or
-    // building again, would throw this build away on every forced call.
-    if force
-        && let Some(built) = finished.and_then(|id| indexes.iter().find(|i| i.id == id))
+    // A build that ended during this call is the one kept, as long as the rule
+    // would keep it. It is kept by id: an older index with a larger trained count
+    // may be within the rule too, and going by the count would throw away the
+    // build that fits the rows as they are now. Under `force` it is the build
+    // that was asked for, so it is no reason to start another.
+    if let Some(built) = finished.and_then(|id| indexes.iter().find(|i| i.id == id))
         && plan(status.vectors, cfg.min_vectors, trained_count(&built.name)) == Action::Keep
     {
         report.index = Some(built.name.clone());
@@ -1262,29 +1262,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn force_keeps_the_finished_build_over_a_larger_old_index() {
+    async fn the_build_a_call_waited_for_is_kept_over_a_larger_old_index() {
         // The rule would keep either one, and by trained count the old one wins.
         let old = vector(1, "hades_vec_64", json!({}));
         let building = vector(2, "hades_vec_60", json!({"trainingState": "training"}));
         let both = || listed(&[old.clone(), vector(2, "hades_vec_60", json!({}))]);
-        let (report, seen) = scripted(
-            vec![
-                count(60),
-                listed(&[old.clone(), building]),
-                both(),
-                count(60),
-                both(),
-                dropped(),
-            ],
-            64,
-            true,
-            LONG,
-        )
-        .await;
-        assert_eq!(told(&report), ("kept", None));
-        assert_eq!(report.index.as_deref(), Some("hades_vec_60"));
-        let drop_old = "DELETE index/embeddings/1";
-        assert_eq!(seen, [COUNT, LIST, LIST, COUNT, LIST, drop_old]);
+        for force in [true, false] {
+            let (report, seen) = scripted(
+                vec![
+                    count(60),
+                    listed(&[old.clone(), building.clone()]),
+                    both(),
+                    count(60),
+                    both(),
+                    dropped(),
+                ],
+                64,
+                force,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("kept", None), "force {force}");
+            assert_eq!(
+                report.index.as_deref(),
+                Some("hades_vec_60"),
+                "force {force}"
+            );
+            let drop_old = "DELETE index/embeddings/1";
+            assert_eq!(seen, [COUNT, LIST, LIST, COUNT, LIST, drop_old]);
+        }
     }
 
     #[tokio::test]
