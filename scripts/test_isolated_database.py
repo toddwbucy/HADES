@@ -395,7 +395,7 @@ def main():
              "--arangosearch.commit-threads", "1", "--arangosearch.consolidation-threads", "1",
              "--arangosearch.execution-threads-limit", "1"]
     if args.accounts or args.backup:
-        flags +=["--server.authentication-unix-sockets", "true",
+        flags += ["--server.authentication-unix-sockets", "true",
                   "--server.jwt-secret-keyfile", directory + "/jwt.key"]
     container = f"hades-tests-{os.getpid()}-{root.name}"
     if args.docker:

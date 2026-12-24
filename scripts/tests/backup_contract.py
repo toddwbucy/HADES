@@ -200,6 +200,7 @@ class BackupContract(unittest.TestCase):
                      {"type": "persistent", "name": "by_text", "fields": ["text"]}, (201,))
             notes = [{"_key": f"n{i}", "text": f"note {i}", "embedding": [(i + j) / 7 for j in range(64)]}
                      for i in range(200)]
+            one_note = notes[7]
             links = [{"_key": f"e{i}", "_from": f"notes/n{i}", "_to": f"notes/n{i + 1}"} for i in range(50)]
             pages = [{"_key": f"p{i}", "title": f"page {i}"} for i in range(3)]
             for database, name, documents in ((self.a, "notes", notes), (self.a, "links", links),
@@ -317,6 +318,9 @@ class BackupContract(unittest.TestCase):
             self.assertEqual(sorted(result["closed_to"]), sorted([self.shared_user, self.person]))
             # Asked here too, so that this does not rest on the script's own comparison.
             self.assertEqual(self.count(self.copy_a, "notes"), 200)
+            # A count says nothing about content. The vector too: only the export leaves it out.
+            back = self.ask(root, "GET", f"/_db/{self.copy_a}/_api/document/notes/{one_note['_key']}")
+            self.assertEqual({name: back.get(name) for name in one_note}, one_note)
             indexes = self.ask(root, "GET", f"/_db/{self.copy_a}/_api/index?collection=notes")["indexes"]
             self.assertIn(("persistent", ["text"]), [(index["type"], index["fields"]) for index in indexes])
             graphs = self.ask(root, "GET", f"/_db/{self.copy_a}/_api/gharial")["graphs"]
@@ -334,10 +338,14 @@ class BackupContract(unittest.TestCase):
             self.ask(shared, "GET", f"/_db/{self.a}/_api/collection")
 
         with self.check(11, "a restore onto a name that exists is refused and changes nothing"):
+            # A second load of the same dump would leave 200 documents as well. It
+            # would not leave this one, which the dump does not hold.
+            self.ask(root, "POST", f"/_db/{self.copy_a}/_api/document/notes", {"_key": "marker"}, (201, 202))
             refused = self.backup("restore", "--database", self.a, "--as", self.copy_a,
                                   as_root=True, expected=2)["refused"]
             self.assertIn("exists", refused)
-            self.assertEqual(self.count(self.copy_a, "notes"), 200)
+            self.assertEqual(self.count(self.copy_a, "notes"), 201)
+            self.ask(root, "GET", f"/_db/{self.copy_a}/_api/document/notes/marker")
 
         with self.check(12, "check passes now, and fails when nothing counts as fresh"):
             # The two copies were made after the last run, so they are not stale.

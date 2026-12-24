@@ -112,15 +112,15 @@ class BackupModeTests(unittest.TestCase):
             (folder / "sbin" / name).touch(mode=0o755)
         self.assertEqual(runner.tool_folder(server), folder.resolve() / "sbin")
 
-    def run_contract(self, root, program):
+    def run_contract(self, root, program, results, timeout=30):
+        """The runner's part around a stand-in for the contract. Returns what it recorded."""
         contract = root / "contract.py"
         contract.write_text(program)
-        results = {}
         env = {"PATH": "/usr/bin:/bin"}
         with mock.patch.object(runner, "BACKUP_CONTRACT", contract), \
              mock.patch.object(runner, "lower_priority"), mock.patch("builtins.print"):
             try:
-                runner.run_backup_contract(root, env, Path("/the/tools"), "fake-root-pw", 30, results)
+                runner.run_backup_contract(root, env, Path("/the/tools"), "fake-root-pw", timeout, results)
             finally:
                 # The docker client is called with env, so the password stays out of it.
                 self.assertEqual(env, {"PATH": "/usr/bin:/bin"})
@@ -131,8 +131,8 @@ class BackupModeTests(unittest.TestCase):
         result = self.run_contract(root, "import os, stat\n"
                                    "for name in sorted(os.environ): print(name, os.environ[name], sep='=')\n"
                                    "folder = os.environ['HADES_BACKUP_CONTRACT_ROOT']\n"
-                                   "print('mode', oct(stat.S_IMODE(os.stat(folder).st_mode)))\n")
-        self.assertTrue(result["passed"])
+                                   "print('mode', oct(stat.S_IMODE(os.stat(folder).st_mode)))\n", {})
+        self.assertIs(result["passed"], True)
         said = (root / "backup-contract.log").read_text().splitlines()
         for line in (f"ARANGO_AUTH_SOCKET={root}/arango.sock", "ARANGO_AUTH_ROOT_PASSWORD=fake-root-pw",
                      "ARANGO_AUTH_TESTS=1", f"HADES_BACKUP_CONTRACT_ROOT={root}/backup-contract",
@@ -140,9 +140,22 @@ class BackupModeTests(unittest.TestCase):
             self.assertIn(line, said)
 
     def test_a_failed_contract_is_recorded_and_fails_the_run(self):
-        root = self.folder()
+        results = {}
         with self.assertRaisesRegex(RuntimeError, "backup-contract.log"):
-            self.run_contract(root, "raise SystemExit(1)\n")
+            self.run_contract(self.folder(), "raise SystemExit(1)\n", results)
+        # results.json is what a person reads after the run, so it must agree.
+        recorded = results["backup-contract"]
+        self.assertEqual((recorded["passed"], recorded["exit_code"]), (False, 1))
+
+    def test_a_contract_that_runs_out_of_time_is_recorded_and_stopped(self):
+        results = {}
+        with mock.patch.object(runner, "stop_group", side_effect=runner.stop_group) as stop, \
+             self.assertRaises(subprocess.TimeoutExpired):
+            self.run_contract(self.folder(), "import time\ntime.sleep(60)\n", results, timeout=0.3)
+        recorded = results["backup-contract"]
+        self.assertIs(recorded["passed"], False)
+        self.assertIn("timed out", recorded["error"])
+        self.assertFalse(runner.group_running(stop.call_args.args[0].pid))
 
     def test_backup_is_a_mode_of_its_own(self):
         # Refused by the argument parser, so nothing is made or started. The
