@@ -44,6 +44,12 @@ pub struct McpOptions {
     pub tls_cert: std::path::PathBuf,
     /// PEM private key for `tls_cert`, not readable by other users.
     pub tls_key: std::path::PathBuf,
+    /// Folder of `<account>.password` files (s34). Needed once any client in
+    /// the clients file has an `arango_user`.
+    pub users_dir: Option<std::path::PathBuf>,
+    /// Refuse to start while any client has no account (s34), so that none is
+    /// left running on the shared login by omission.
+    pub require_accounts: bool,
     /// Databases served in addition to the configured default. The
     /// endpoint refuses any database not on this list or under a provisioning
     /// prefix, and never provisions one that matches no prefix (#193).
@@ -296,6 +302,13 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
     mcp_server::ensure_private_bind(&addr)?;
     let clients = super::mcp_clients::ClientSet::load(&opts.clients_file)?;
+    // s34: read straight after the clients file, so that a login that cannot
+    // be used stops startup before anything else is built.
+    let accounts = super::mcp_accounts::AccountSet::load(
+        &clients,
+        opts.users_dir.as_deref(),
+        opts.require_accounts,
+    )?;
     let allowed_origins = resolve_allowed_origins(
         &opts.allowed_origins,
         std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
@@ -310,12 +323,10 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
     }
     let policy = mcp_policy(&opts)?;
-    // s34: no login is loaded yet, so a clients file that names an account
-    // stops startup here rather than running on the shared login.
-    let accounts = super::mcp_accounts::AccountSet::default();
     let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
     tracing::info!(
         clients = ?clients.names(),
+        accounts = accounts.len(),
         "MCP clients loaded"
     );
     let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key)?;
@@ -643,6 +654,8 @@ mod tests {
             clients_file,
             tls_cert,
             tls_key,
+            users_dir: None,
+            require_accounts: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
@@ -747,6 +760,8 @@ mod tests {
             clients_file: clients.to_path_buf(),
             tls_cert: cert.clone(),
             tls_key: key.clone(),
+            users_dir: None,
+            require_accounts: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
@@ -772,6 +787,50 @@ mod tests {
 
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(prepare_mcp(&config, with(&clients, free_port())).is_ok());
+    }
+
+    /// s34: a login that cannot be read stops the endpoint before it opens.
+    #[test]
+    fn a_bad_account_stops_prepare_mcp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        std::fs::write(
+            &clients,
+            "clients:\n  - name: test\n    tier: read\n    arango_user: alpha\n    \
+             token_sha256: \
+             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let with = |port: u16| McpOptions {
+            bind: format!("127.0.0.1:{port}"),
+            clients_file: clients.clone(),
+            tls_cert: cert.clone(),
+            tls_key: key.clone(),
+            users_dir: Some(users.clone()),
+            require_accounts: false,
+            guided_reading: false,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            attach_roots: vec![],
+            allowed_origins: vec![],
+        };
+
+        let port = free_port();
+        let m = format!("{:#}", prepare_mcp(&config, with(port)).err().unwrap());
+        assert!(m.contains("'test'") && m.contains("is missing"), "{m}");
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        let password = users.join("alpha.password");
+        std::fs::write(&password, "fake-password\n").unwrap();
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let prepared = prepare_mcp(&config, with(free_port()));
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
     }
 
     #[tokio::test]
@@ -920,6 +979,8 @@ mod mcp_policy_tests {
             clients_file: PathBuf::from("/dev/null"),
             tls_cert: PathBuf::from("/dev/null"),
             tls_key: PathBuf::from("/dev/null"),
+            users_dir: None,
+            require_accounts: false,
             extra_dbs: vec![],
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),

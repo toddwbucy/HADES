@@ -33,8 +33,6 @@ pub struct AccountSet {
     accounts: HashMap<String, Arc<Account>>,
 }
 
-// s34: wired into the daemon by the next two tasks.
-#[allow(dead_code)]
 impl AccountSet {
     /// Read the password of every client that has an account. Fails closed on
     /// the first one that cannot be used, naming its client. With
