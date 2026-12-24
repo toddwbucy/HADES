@@ -1,11 +1,11 @@
 [
   {
-    "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
+    "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Refused for a client with its own database account, which creates no database. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "name": {
-          "description": "Name of the database to create. Must begin with a prefix this endpoint is allowed to provision.",
+          "description": "Name of the database to create. Must begin with a prefix this endpoint is allowed to provision. No name is accepted from a client with its own database account.",
           "type": "string"
         }
       },
@@ -280,7 +280,7 @@
     "name": "db_query"
   },
   {
-    "description": "Seed a database's hades_schema collection, which runtime operations read. The step create_database points at: a fresh database has no schema, and graph loading fails without one. Requires provisioning, and only for a database whose name matches a provisioning prefix. A database whose hades_schema already holds documents is refused rather than overwritten.",
+    "description": "Seed a database's hades_schema collection, which runtime operations read. The step create_database points at: a fresh database has no schema, and graph loading fails without one. Requires provisioning. A client with its own database account seeds only its own database, and any other client only one whose name matches a provisioning prefix. A database whose hades_schema already holds documents is refused rather than overwritten.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -453,7 +453,7 @@
     "name": "graph_traverse"
   },
   {
-    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix.",
+    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -589,7 +589,7 @@
     "name": "kg_add_node"
   },
   {
-    "description": "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database matching the configured prefix.",
+    "description": "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database: its own for a client with its own database account, and one matching a provisioning prefix for any other client.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

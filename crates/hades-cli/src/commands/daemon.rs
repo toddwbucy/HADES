@@ -292,8 +292,9 @@ struct PreparedMcp {
 }
 
 /// Check and build the MCP endpoint without opening a socket: the bind
-/// policy, clients file, Origin allowlist, endpoint policy, each client's tier
-/// and the TLS pair, then the app. Any failure stops daemon startup here, so a
+/// policy, clients file, client accounts and their password files, Origin
+/// allowlist, endpoint policy, each client's tier and login, and the TLS pair,
+/// then the app. Any failure stops daemon startup here, so a
 /// misconfigured endpoint never listens.
 fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let addr: std::net::SocketAddr = opts
@@ -830,6 +831,45 @@ mod tests {
         std::fs::write(&password, "fake-password\n").unwrap();
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
         let prepared = prepare_mcp(&config, with(free_port()));
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// s34: `--mcp-require-accounts` reaches the check it turns on.
+    #[test]
+    fn a_required_account_stops_prepare_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        // The one entry, `test`, has no `arango_user`.
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let with = |port: u16, require_accounts: bool| McpOptions {
+            bind: format!("127.0.0.1:{port}"),
+            clients_file: clients.clone(),
+            tls_cert: cert.clone(),
+            tls_key: key.clone(),
+            users_dir: None,
+            require_accounts,
+            guided_reading: false,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            attach_roots: vec![],
+            allowed_origins: vec![],
+        };
+
+        let port = free_port();
+        let error = prepare_mcp(&config, with(port, true))
+            .err()
+            .expect("an entry without an account must stop startup");
+        let m = format!("{error:#}");
+        assert!(
+            m.contains("'test'") && m.contains("--mcp-require-accounts"),
+            "{m}"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        // The same files start without the flag, so it alone refused them.
+        let prepared = prepare_mcp(&config, with(free_port(), false));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
     }
 

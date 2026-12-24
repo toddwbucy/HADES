@@ -26,7 +26,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   start while an entry has no account. An account client reaches only its own
   database, its `default_db`, and creates none. A database that such a client
   owns is closed to every other client of the endpoint, one without an account
-  included. See `docs/mcp-deployment.md`.
+  included. An account entry whose `default_db` is a system database (a name that
+  starts with `_`) stops startup. A relative `--mcp-users-dir` stops startup. See
+  `docs/mcp-deployment.md`.
 - `deploy/systemd/hades-viewer.service` (s29): the graph viewer as a system
   unit on the backend host, as user `hades` with the proxy groups, bound to
   `127.0.0.1:8088` and reached from a workstation by ssh tunnel. An interim

@@ -241,8 +241,9 @@ enum Commands {
 
         /// Refuse to start while any client in the clients file has no
         /// `arango_user`.
-        // s34: BoolishValueParser so the environment form is declared: true,
-        // 1, yes, on or false, 0, no, off, and anything else stops startup.
+        // s34: BoolishValueParser so the environment form is declared: y, yes,
+        // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
+        // else stops startup.
         #[arg(
             long,
             env = "HADES_MCP_REQUIRE_ACCOUNTS",
@@ -1550,7 +1551,16 @@ mod format_contract_tests {
             ][..],
         ]
         .concat();
-        assert!(Cli::try_parse_from(with).is_ok());
+        let Commands::Daemon {
+            mcp_users_dir,
+            mcp_require_accounts,
+            ..
+        } = Cli::try_parse_from(with).unwrap().command
+        else {
+            panic!("not the daemon command");
+        };
+        assert_eq!(mcp_users_dir, Some(PathBuf::from("/etc/hades/users")));
+        assert!(mcp_require_accounts);
         for alone in [
             &["--mcp-users-dir", "/u"][..],
             &["--mcp-require-accounts"][..],

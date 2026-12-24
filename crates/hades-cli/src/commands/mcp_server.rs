@@ -509,7 +509,8 @@ pub(crate) struct DbTarget {
 #[derive(Debug)]
 pub(crate) enum DispatchError {
     /// The pool lookup refused the target database. Carries the message
-    /// `PoolCache::entry_for` wrote, which names what is served.
+    /// `PoolCache::entry_for` wrote, which names what is served, or for a
+    /// client with an account what it holds (s34).
     Refused(String),
 }
 
@@ -904,7 +905,7 @@ struct SchemaInitArgs {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct CreateDatabaseArgs {
     #[schemars(
-        description = "Name of the database to create. Must begin with a prefix this endpoint is allowed to provision."
+        description = "Name of the database to create. Must begin with a prefix this endpoint is allowed to provision. No name is accepted from a client with its own database account."
     )]
     name: String,
 }
@@ -1484,7 +1485,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Seed a database's hades_schema collection, which runtime operations read. The step create_database points at: a fresh database has no schema, and graph loading fails without one. Requires provisioning, and only for a database whose name matches a provisioning prefix. A database whose hades_schema already holds documents is refused rather than overwritten."
+        description = "Seed a database's hades_schema collection, which runtime operations read. The step create_database points at: a fresh database has no schema, and graph loading fails without one. Requires provisioning. A client with its own database account seeds only its own database, and any other client only one whose name matches a provisioning prefix. A database whose hades_schema already holds documents is refused rather than overwritten."
     )]
     async fn db_schema_init(
         &self,
@@ -1504,7 +1505,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet."
+        description = "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Refused for a client with its own database account, which creates no database. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet."
     )]
     async fn create_database(
         &self,
@@ -1525,7 +1526,7 @@ impl HadesMcpServer {
 
     /// Expose graph creation to provisioning-enabled MCP clients.
     #[tool(
-        description = "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database matching the configured prefix."
+        description = "Create a named authored knowledge graph with its own node and edge collections. It can link to existing processed documents and codebase files. Requires provisioning and an existing database: its own for a client with its own database account, and one matching a provisioning prefix for any other client."
     )]
     async fn kg_create(
         &self,
@@ -1588,7 +1589,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix."
+        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix."
     )]
     async fn ingest_start(
         &self,
@@ -1960,9 +1961,10 @@ impl ServerHandler for HadesMcpServer {
              graphs to choose from. A code graph built by ingest is \
              `codebase_graph`. `graph_list` reports each graph with its edge \
              definitions, which name the real edge collections.\n\n\
-             Building a graph: `create_database`, then `kg_create`, creates an \
-             authored graph. `kg_add_node` adds keyed nodes and `kg_add_edge` \
-             links them to other authored nodes or existing `documents` and \
+             Building a graph: `kg_create` creates an authored graph in an existing \
+             database. `create_database` creates a database, and is refused to a \
+             client with its own database account. `kg_add_node` adds keyed nodes \
+             and `kg_add_edge` links them to other authored nodes or existing `documents` and \
              `codebase_files`. `graph_list` reports the result. \
              `ingest_start` takes one directory and routes every \
              file by extension, code to the analyzers and documents to extraction, \
@@ -1972,9 +1974,12 @@ impl ServerHandler for HadesMcpServer {
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
              purge, insert and graph drop are unavailable. `create_database`, \
              `db_schema_init`, `ingest_start`, and `kg_*` writes need provisioning, \
-             which is off unless the operator enabled it. They act only on databases whose names match \
-             the operator's provisioning prefixes, including when `db` is omitted, \
-             and `ingest_start` reads only from specific directories. \
+             which is off unless the operator enabled it. A client with its own database \
+             account reads and writes only its own database, whatever the prefixes, and \
+             `create_database` is refused to it. For any other client these writes act \
+             only on databases whose names match the operator's provisioning prefixes, \
+             including when `db` is omitted. `ingest_start` reads only from specific \
+             directories. \
              `db_schema_init` seeds only a database with no schema yet; it never \
              replaces one. A policy refusal names what would have been permitted, and \
              the same request is refused again. `MCP_BUSY` (every dispatch slot in \
@@ -2968,6 +2973,29 @@ mod tests {
                 .reserved_databases
                 .is_empty()
         );
+    }
+
+    /// The case where the reserved names decide (s34): a `read` client may
+    /// create nothing anyway, but a `provision` client on the shared login
+    /// could take a user's database name that matches a prefix.
+    #[test]
+    fn a_provision_client_without_an_account_cannot_take_an_owned_name() {
+        let clients = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("beta".into(), ClientTier::Provision, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb");
+        let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw-a")]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["alpha_".into()],
+            ingest_roots: vec![],
+        });
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let beta = policies.authorize("tok-b").unwrap().policy;
+        assert!(!beta.permits_database("alpha_kb"));
+        // The prefix is in effect, so only the reserved name was refused.
+        assert!(beta.permits_database("alpha_other"));
     }
 
     #[test]
