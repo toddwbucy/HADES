@@ -142,7 +142,10 @@ bounds:
   and all `kg.*` commands are checked against
   the database they would write, including the transport's default, so a
   database served only for reading is never seeded or ingested into (#193).
-  Agent-tier task writes are not provisioning and are not held to the prefix
+  Agent-tier task writes are not provisioning and are not held to the prefix.
+  A network client with its own database account is held to that account's one
+  database instead of the prefixes and creates none, and a database such a client
+  owns is refused to every other network client (s34)
 - an ingest path must exist and canonicalize to somewhere inside one of the
   permitted roots, so `..` and symlinks cannot walk out
 

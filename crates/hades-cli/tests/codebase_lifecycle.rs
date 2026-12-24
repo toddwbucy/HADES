@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
 };
 use hades_core::db::{ArangoPool, keys};
-use hades_core::test_support::{Fixtures, with_temp_db};
+use hades_core::test_support::{Fixtures, with_temp_accounts, with_temp_db};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -373,11 +373,17 @@ fn fixture_tls_client() -> rustls::ClientConfig {
 struct PrivateMcp {
     client: reqwest::Client,
     url: String,
+    token: String,
     next_id: std::sync::atomic::AtomicU64,
 }
 
 impl PrivateMcp {
     async fn connect(address: std::net::SocketAddr) -> Self {
+        Self::connect_as(address, "private-fixture-token").await
+    }
+
+    /// Connect as the client whose bearer token is `token` (s34).
+    async fn connect_as(address: std::net::SocketAddr, token: &str) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .use_preconfigured_tls(fixture_tls_client())
@@ -391,6 +397,7 @@ impl PrivateMcp {
         let mcp = Self {
             client,
             url: format!("https://{address}/mcp"),
+            token: token.to_string(),
             next_id: std::sync::atomic::AtomicU64::new(2),
         };
         let response = mcp
@@ -414,7 +421,7 @@ impl PrivateMcp {
         let request = self
             .client
             .post(&self.url)
-            .bearer_auth("private-fixture-token")
+            .bearer_auth(&self.token)
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2025-03-26")
             .json(&body);
@@ -451,6 +458,22 @@ impl PrivateMcp {
         let response = self.post(json!({"jsonrpc":"2.0","id":id,"method":"tools/call", "params":{"name":name,"arguments":arguments}})).await;
         let message = Self::message(response, id).await;
         serde_json::from_str(message["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    /// The raw JSON-RPC `result`. A refusal from the pool lookup is plain text
+    /// with `isError: true`, which `call_tool` cannot parse (s34).
+    async fn call_tool_result(&self, name: &str, arguments: Value) -> Value {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let response = self
+            .post(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}))
+            .await;
+        let message = Self::message(response, id).await;
+        assert!(
+            message["result"].is_object(),
+            "{name} gave no tool result: {message}"
+        );
+        message["result"].clone()
     }
 
     async fn start(&self, db: &str, path: &Path) -> Value {
@@ -770,6 +793,288 @@ async fn mcp_ingestion_limit_and_tree_ownership_span_databases() {
             assert!(!socket.exists());
         })
         .await;
+    })
+    .await;
+}
+
+/// The daemon envelope inside a tool result.
+fn tool_envelope(result: &Value) -> Value {
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool result without text: {result}"));
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("unexpected tool envelope: {text}"))
+}
+
+/// Two MCP clients, two ArangoDB accounts, two databases, and a daemon whose
+/// own login ArangoDB shuts out of both (g7, s34). It needs a server with
+/// logins on, so only `test_isolated_database.py --accounts` runs it for real.
+#[tokio::test]
+async fn account_wall_over_mcp() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ALPHA_TOKEN: &str = "fake-alpha-token-for-tests";
+    const BETA_TOKEN: &str = "fake-beta-token-for-tests";
+
+    /// Call a tool and keep its result for the secret check at the end.
+    async fn call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+        let result = mcp.call_tool_result(tool, args).await;
+        seen.push(result.to_string());
+        result
+    }
+
+    with_temp_accounts("mcpwall", |fx| async move {
+        let embedder = Embedder::new().await;
+        // Apart from the ingest root, so no password file is ingestible.
+        let private = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let source = tree.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("fixture.py"),
+            "def target():\n    return 'quartz_wall'\n",
+        )
+        .unwrap();
+
+        // `mcp_endpoint_file` rewrites its own one-client file on every call,
+        // so the two-client file has another name.
+        let token = private.path().join("token");
+        std::fs::write(&token, "private-fixture-token\n").unwrap();
+        let clients = private.path().join("wall-clients.yaml");
+        let mut entries = String::from("clients:\n");
+        for (name, tier, secret, account) in [
+            ("alpha", "provision", ALPHA_TOKEN, &fx.a),
+            ("beta", "read", BETA_TOKEN, &fx.b),
+        ] {
+            let hash: String = sha2::Sha256::digest(secret.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            entries.push_str(&format!(
+                "  - name: {name}\n    tier: {tier}\n    token_sha256: {hash}\n    \
+                 default_db: {}\n    arango_user: {}\n",
+                account.database, account.user
+            ));
+        }
+        std::fs::write(&clients, entries).unwrap();
+        let users = private.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for account in [&fx.a, &fx.b] {
+            let path = users.join(format!("{}.password", account.user));
+            std::fs::write(&path, format!("{}\n", account.password)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let socket = private.path().join("daemon.sock");
+        let log = private.path().join("daemon.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+            .args(["--db", &fx.shared.database, "daemon", "--socket"])
+            .arg(&socket)
+            .args(["--mcp-bind", &address.to_string()])
+            .arg("--mcp-clients-file")
+            .arg(&clients)
+            .args([
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&token, McpFile::Key).as_str(),
+                "--mcp-require-accounts",
+                // Matches neither user database, so only the own-database rule
+                // can let alpha's writes through.
+                "--mcp-db-prefix",
+                "zz_unused_",
+            ])
+            .arg("--mcp-users-dir")
+            .arg(&users)
+            .arg("--mcp-ingest-root")
+            .arg(tree.path())
+            .env("ARANGO_SOCKET", &fx.socket)
+            .env("ARANGO_RO_SOCKET", &fx.socket)
+            .env("ARANGO_RW_SOCKET", &fx.socket)
+            .env("ARANGO_USERNAME", &fx.shared.user)
+            .env("ARANGO_PASSWORD", &fx.shared.password)
+            // The root login must not be what makes a call work.
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            .env("HADES_EMBEDDER_SOCKET", &embedder.socket)
+            .env(
+                "HADES_EXTRACTOR_SOCKET",
+                embedder._directory.path().join("absent-extractor.sock"),
+            )
+            .env_remove("HADES_DISABLE_LATE_CHUNKING")
+            .env_remove("HADES_DEFAULT_COLLECTION")
+            .env("HADES_USE_GPU", "false")
+            .env("TOKIO_WORKER_THREADS", "2")
+            // The secret check below reads this log, so its level is fixed.
+            .env("RUST_LOG", "info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut daemon = PrivateDaemon {
+            child,
+            ingests: Vec::new(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none(),
+                    "{}",
+                    std::fs::read_to_string(&log).unwrap()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let alpha = PrivateMcp::connect_as(address, ALPHA_TOKEN).await;
+        let beta = PrivateMcp::connect_as(address, BETA_TOKEN).await;
+        let mut seen = Vec::new();
+
+        // 1. Alpha seeds its own database, which matches no prefix.
+        let seeded = call(&alpha, &mut seen, "db_schema_init", json!({"seed":"empty"})).await;
+        assert_eq!(tool_envelope(&seeded)["success"], true, "{seeded}");
+
+        // 2. Alpha ingests. The daemon's own login holds `none` on alpha's
+        // database, so only a child that logged in as alpha can write there.
+        let started = call(&alpha, &mut seen, "ingest_start", json!({"path":source})).await;
+        let started = tool_envelope(&started);
+        if let Some(pid) = started["data"]["pid"].as_u64() {
+            daemon.ingests.push((pid as u32, source.clone()));
+        }
+        assert_eq!(started["success"], true, "{started}");
+        assert_eq!(started["data"]["database"], fx.a.database, "{started}");
+        let job = started["data"]["job_id"].as_str().unwrap();
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let status = call(&alpha, &mut seen, "ingest_status", json!({"job_id":job})).await;
+                let status = tool_envelope(&status);
+                assert_eq!(status["success"], true, "{status}");
+                if !matches!(
+                    status["data"]["status"].as_str(),
+                    Some("starting" | "running")
+                ) {
+                    break status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("alpha's ingest did not finish");
+        assert_eq!(finished["data"]["status"], "completed", "{finished}");
+        let files = hades_core::db::collections::CODEBASE.files;
+        let stored = fx
+            .client(&fx.a, &fx.a.database)
+            .get(&format!("collection/{files}/count"))
+            .await
+            .unwrap();
+        assert!(stored["count"].as_u64().unwrap() > 0, "{stored}");
+        // Asked for by name: a listing leaves out what the login cannot read,
+        // while this answers 403 for that and 1203 only for true absence.
+        let absent = fx
+            .client(&fx.b, &fx.b.database)
+            .get(&format!("collection/{files}"))
+            .await;
+        assert!(
+            matches!(
+                absent,
+                Err(hades_core::db::ArangoError::Api {
+                    status: 404,
+                    error_num: 1203,
+                    ..
+                })
+            ),
+            "{absent:?}"
+        );
+
+        // 3 and 4. Any other database is refused before a login is used: beta's
+        // for a write and a read, and the endpoint's own default for a read.
+        for (tool, args, named) in [
+            (
+                "ingest_start",
+                json!({"db":fx.b.database,"path":source}),
+                &fx.b.database,
+            ),
+            (
+                "db_collections",
+                json!({"db":fx.b.database}),
+                &fx.b.database,
+            ),
+            (
+                "db_collections",
+                json!({"db":fx.shared.database}),
+                &fx.shared.database,
+            ),
+        ] {
+            let refused = call(&alpha, &mut seen, tool, args).await;
+            assert_eq!(refused["isError"], true, "{tool}: {refused}");
+            assert_eq!(
+                refused["content"][0]["text"],
+                format!(
+                    "database '{named}' is not held for this client (held: {})",
+                    fx.a.database
+                ),
+                "{tool}"
+            );
+        }
+
+        // 5. The name matches the endpoint's prefix, so only the account rule
+        // refuses it.
+        let created = call(
+            &alpha,
+            &mut seen,
+            "create_database",
+            json!({"name":"zz_unused_x"}),
+        )
+        .await;
+        assert_eq!(created["isError"], true, "{created}");
+        let created = tool_envelope(&created);
+        assert_eq!(created["error_code"], "ACCESS_DENIED", "{created}");
+        assert!(
+            created["error"].as_str().unwrap().contains("creates none"),
+            "{created}"
+        );
+        let databases = fx
+            .client(&fx.shared, "_system")
+            .get("database")
+            .await
+            .unwrap();
+        let names = databases["result"].as_array().unwrap();
+        // The first check shows that the listing works at all.
+        assert!(names.contains(&json!(fx.shared.database)), "{databases}");
+        assert!(!names.contains(&json!("zz_unused_x")), "{databases}");
+
+        // 6. Beta names no database and gets its own, not the endpoint default.
+        let oriented = call(&beta, &mut seen, "orient", json!({})).await;
+        let oriented = tool_envelope(&oriented);
+        assert_eq!(oriented["success"], true, "{oriented}");
+        assert_eq!(oriented["data"]["database"], fx.b.database, "{oriented}");
+
+        // 7. No secret reached the log or a client. A failure names the kind of
+        // secret and never prints it.
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains("mcp tool call"),
+            "the daemon log was not captured"
+        );
+        for (kind, secret) in [
+            ("the shared account's password", fx.shared.password.as_str()),
+            ("alpha's password", fx.a.password.as_str()),
+            ("beta's password", fx.b.password.as_str()),
+            ("alpha's token", ALPHA_TOKEN),
+            ("beta's token", BETA_TOKEN),
+        ] {
+            assert!(!log.contains(secret), "the daemon log holds {kind}");
+            assert!(
+                !seen.iter().any(|result| result.contains(secret)),
+                "a tool result holds {kind}"
+            );
+        }
     })
     .await;
 }

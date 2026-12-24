@@ -9,6 +9,7 @@
 //!     tier: provision   # or: read
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
 //!     # default_db: research_kg   # optional (s30): used when a call names no database
+//!     # arango_user: laptop       # optional (g7): the ArangoDB account its calls run as
 //! ```
 //!
 //! The file is read once at startup and every rule here is checked then, so a
@@ -20,7 +21,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use hades_core::service::ConnectionPolicy;
+use hades_core::service::{ConnectionPolicy, DatabaseScope};
 use sha2::{Digest, Sha256};
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
@@ -44,6 +45,10 @@ pub struct Client {
     /// (s30). Readable by this client only; `None` falls back to the
     /// endpoint's own database.
     pub default_db: Option<String>,
+    /// The ArangoDB account this client's calls run as (g7). A client with one
+    /// is held to its own database, `default_db`; `None` there means it holds
+    /// no database yet.
+    pub arango_user: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -54,6 +59,8 @@ struct FileEntry {
     token_sha256: String,
     #[serde(default)]
     default_db: Option<String>,
+    #[serde(default)]
+    arango_user: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -93,6 +100,7 @@ impl ClientSet {
         let mut hashes = Vec::new();
         let mut names = HashSet::new();
         let mut seen = HashSet::new();
+        let mut accounts = HashSet::new();
         for value in file.clients {
             // Parse each entry alone so an error names the client it is about.
             let label = value
@@ -144,12 +152,70 @@ impl ClientSet {
                     path.display()
                 );
             }
+            if let Some(account) = &entry.arango_user {
+                // The operator gives the account `rw` on this database, and on
+                // `_system` that grant reaches every database without an
+                // explicit one (s34).
+                if let Some(db) = entry.default_db.as_deref().filter(|db| db.starts_with('_')) {
+                    anyhow::bail!(
+                        "MCP client '{}' in {}: default_db '{db}' cannot be the database of a \
+                         client with an arango_user, because names that start with '_' are \
+                         ArangoDB's system databases",
+                        entry.name,
+                        path.display()
+                    );
+                }
+                // The value is not echoed (s34): a password or token pasted
+                // into the wrong field would reach the daemon's log.
+                anyhow::ensure!(
+                    valid_name(account),
+                    "MCP client '{}' in {}: arango_user is not an account name: \
+                     1 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit",
+                    entry.name,
+                    path.display()
+                );
+                // Neither is a client's account: `root` administers the server
+                // and `hades` is the daemon's own user (g7).
+                anyhow::ensure!(
+                    !matches!(account.as_str(), "root" | "hades"),
+                    "MCP client '{}' in {}: arango_user '{account}' is reserved",
+                    entry.name,
+                    path.display()
+                );
+                anyhow::ensure!(
+                    accounts.insert(account.clone()),
+                    "MCP client '{}' in {}: arango_user '{account}' is already used by another \
+                     entry",
+                    entry.name,
+                    path.display()
+                );
+            }
             clients.push(Client {
                 name: entry.name,
                 tier: entry.tier,
                 default_db: entry.default_db,
+                arango_user: entry.arango_user,
             });
             hashes.push(hash);
+        }
+        // An account owns its database, so no other entry may default to it
+        // (g7). Checked after the loop: the other entry may come first.
+        for owner in clients.iter().filter(|c| c.arango_user.is_some()) {
+            let Some(db) = &owner.default_db else {
+                continue;
+            };
+            if let Some(other) = clients
+                .iter()
+                .find(|c| c.name != owner.name && c.default_db.as_ref() == Some(db))
+            {
+                anyhow::bail!(
+                    "MCP client '{}' in {}: it has an arango_user, so client '{}' cannot also \
+                     name default_db '{db}'",
+                    owner.name,
+                    path.display(),
+                    other.name
+                );
+            }
         }
         Ok(Self { clients, hashes })
     }
@@ -165,6 +231,7 @@ impl ClientSet {
                     name,
                     tier,
                     default_db: None,
+                    arango_user: None,
                 };
                 (client, sha256(token.as_bytes()))
             })
@@ -179,6 +246,18 @@ impl ClientSet {
         for c in &mut self.clients {
             if c.name == client {
                 c.default_db = Some(db.to_string());
+            }
+        }
+        self
+    }
+
+    /// The same set with `client`'s account set to `arango_user`. Test-only,
+    /// like [`Self::with_default_db`].
+    #[cfg(test)]
+    pub(crate) fn with_account(mut self, client: &str, arango_user: &str) -> Self {
+        for c in &mut self.clients {
+            if c.name == client {
+                c.arango_user = Some(arango_user.to_string());
             }
         }
         self
@@ -233,6 +312,11 @@ pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<Connec
         }
     };
     policy.caller = Some(client.name.clone());
+    // In both tiers (g7): an account with no database is `Own(None)`, never
+    // `Transport`, which would bring the prefix rule back for it.
+    if client.arango_user.is_some() {
+        policy.database_scope = DatabaseScope::Own(client.default_db.clone());
+    }
     Ok(policy)
 }
 
@@ -483,6 +567,7 @@ mod tests {
             name: name.into(),
             tier,
             default_db: None,
+            arango_user: None,
         }
     }
 
@@ -522,5 +607,162 @@ mod tests {
         ] {
             assert!(m.contains(needle), "{needle}: {m}");
         }
+    }
+
+    const ACCOUNT: &str = "clients:\n  - name: alpha\n    tier: read\n    token_sha256: {A}\n    \
+                           arango_user: alpha\n    default_db: alpha_kb\n";
+
+    #[test]
+    fn an_entry_may_name_its_account() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[0].arango_user.as_deref(), Some("alpha"));
+        assert_eq!(set.clients()[0].default_db.as_deref(), Some("alpha_kb"));
+    }
+
+    #[test]
+    fn an_account_may_hold_no_database_yet() {
+        let body = ACCOUNT
+            .replace("{A}", ALPHA)
+            .replace("    default_db: alpha_kb\n", "");
+        let (_dir, path) = write(&body);
+        assert_eq!(
+            ClientSet::load(&path).unwrap().clients()[0].default_db,
+            None
+        );
+    }
+
+    #[test]
+    fn a_bad_or_reserved_account_name_stops_the_load() {
+        for bad in [
+            "root",
+            "hades",
+            "Alpha",
+            "",
+            "a b",
+            "-lead",
+            &"x".repeat(33),
+        ] {
+            let m = load_err(
+                &ACCOUNT
+                    .replace("{A}", ALPHA)
+                    .replace("arango_user: alpha", &format!("arango_user: '{bad}'")),
+            );
+            assert!(
+                m.contains("'alpha'") && m.contains("arango_user"),
+                "{bad}: {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_account_value_is_not_echoed() {
+        let bad = "Pasted-S3cret-Value!";
+        let m = load_err(
+            &ACCOUNT
+                .replace("{A}", ALPHA)
+                .replace("arango_user: alpha", &format!("arango_user: '{bad}'")),
+        );
+        assert!(m.contains("'alpha'") && m.contains("arango_user"), "{m}");
+        assert!(!m.contains(bad), "{m}");
+    }
+
+    #[test]
+    fn two_entries_cannot_share_an_account() {
+        let m = load_err(&format!(
+            "{}{}    arango_user: alpha\n",
+            ACCOUNT.replace("{A}", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        assert!(m.contains("'beta'") && m.contains("arango_user"), "{m}");
+    }
+
+    #[test]
+    fn an_account_shares_its_database_with_no_other_entry() {
+        let account = ACCOUNT.replace("{A}", ALPHA);
+        let plain = format!("{}    default_db: alpha_kb\n", entry("beta", "read", BETA));
+        // The rule needs every entry, so it holds in either file order.
+        let before = account.replacen("clients:\n", &format!("clients:\n{plain}"), 1);
+        for body in [format!("{account}{plain}"), before] {
+            let m = load_err(&body);
+            assert!(
+                m.contains("MCP client 'alpha' in") && m.contains("'beta'"),
+                "{m}"
+            );
+            assert!(m.contains("alpha_kb"), "{m}");
+        }
+    }
+
+    /// s34: a unique `arango_user` on each entry does not make the database
+    /// they share any less shared.
+    #[test]
+    fn two_accounts_cannot_share_a_database() {
+        let with = |name: &str, hash: &str| {
+            format!(
+                "{}    arango_user: {name}\n    default_db: alpha_kb\n",
+                entry(name, "read", hash)
+            )
+        };
+        let (alpha, beta) = (with("alpha", ALPHA), with("beta", BETA));
+        for body in [format!("{alpha}{beta}"), format!("{beta}{alpha}")] {
+            let m = load_err(&format!("clients:\n{body}"));
+            assert!(m.contains("'alpha'") && m.contains("'beta'"), "{m}");
+            assert!(m.contains("alpha_kb"), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_account_cannot_hold_a_system_database() {
+        let account = ACCOUNT
+            .replace("{A}", ALPHA)
+            .replace("default_db: alpha_kb", "default_db: _system");
+        let m = load_err(&account);
+        assert!(
+            m.contains("'alpha'") && m.contains("default_db '_system'"),
+            "{m}"
+        );
+        assert!(m.contains("system databases"), "{m}");
+        // An entry without an account keeps the rule it had.
+        let (_dir, path) = write(&account.replace("    arango_user: alpha\n", ""));
+        assert_eq!(
+            ClientSet::load(&path).unwrap().clients()[0]
+                .default_db
+                .as_deref(),
+            Some("_system")
+        );
+    }
+
+    #[test]
+    fn entries_without_an_account_may_still_share_a_default() {
+        let (_dir, path) = write(&format!(
+            "clients:\n{}    default_db: shared_kb\n{}    default_db: shared_kb\n",
+            entry("alpha", "read", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        assert_eq!(ClientSet::load(&path).unwrap().clients().len(), 2);
+    }
+
+    #[test]
+    fn an_account_sets_the_own_database_scope_in_both_tiers() {
+        let endpoint = endpoint_with_provisioning();
+        // An account holding no database is still `Own`: `Transport` would
+        // bring the prefix rule back for it.
+        let set = ClientSet::from_entries(vec![("alpha".into(), ClientTier::Read, "t".into())])
+            .with_account("alpha", "alpha");
+        for tier in [ClientTier::Read, ClientTier::Provision] {
+            for db in [Some("alpha_kb".to_string()), None] {
+                let mut client = set.clients()[0].clone();
+                client.tier = tier;
+                client.default_db = db.clone();
+                let policy = policy_for(&endpoint, &client).unwrap();
+                assert_eq!(policy.database_scope, DatabaseScope::Own(db));
+            }
+        }
+        let mut plain = client("beta", ClientTier::Provision);
+        plain.default_db = Some("beta_kb".into());
+        assert_eq!(
+            policy_for(&endpoint, &plain).unwrap().database_scope,
+            DatabaseScope::Transport
+        );
     }
 }

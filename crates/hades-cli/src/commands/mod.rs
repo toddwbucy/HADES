@@ -27,6 +27,7 @@ pub mod graph_embed_train;
 pub mod graph_embed_update;
 pub mod graphable;
 pub mod ingest;
+pub mod mcp_accounts;
 pub mod mcp_clients;
 pub mod mcp_server;
 pub mod mcp_tls;
