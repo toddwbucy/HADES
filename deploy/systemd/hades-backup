@@ -24,7 +24,6 @@ import base64
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-import errno
 import fcntl
 import gzip
 import hashlib
@@ -409,38 +408,44 @@ def safe_name(name: str) -> str:
 OPEN_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def resolve(path: Path) -> Path:
-    """The real path of something that exists. Any trouble is an OSError."""
-    try:
-        return path.resolve(strict=True)
-    except RuntimeError:
-        # What Python 3.9 to 3.12 raise for a loop of links.
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from None
+# A backup folder is two levels deep, and a run folder three.
+MAX_DEPTH = 16
+
+
+def absolute(path: Path) -> Path:
+    """The path from /, by its text alone: no link is looked up (s33)."""
+    # abspath() keeps two slashes at the start, and //a is not equal to /a.
+    return Path("/" + os.path.abspath(path).lstrip("/"))
 
 
 @contextlib.contextmanager
 def open_checked(folder: Path, about: str | None = None, advice: str = "") -> Iterator[tuple[Path, int]]:
     """Open a folder that nobody but root and this user can swap or write in.
 
-    The caller needs no check done before. Yields the resolved path and an open
-    descriptor of that folder, which is closed on the way out. Refused names
-    the first folder from / down that is a link, belongs to somebody else, or
-    can be written by group or others; `about` and `advice` go around that
-    text. A missing folder is an OSError.
+    The caller needs no check done before. Yields the absolute path that was
+    walked, which holds no link, and an open descriptor of that folder, which is
+    closed on the way out. Refused names the first step from / down that is a
+    link, belongs to somebody else, or can be written by group or others;
+    `about` and `advice` go around that text. A missing folder is an OSError.
+
+    Links are refused and not resolved (s33): one that sits in a folder others
+    can write would let them choose where root works, and change it at any time.
     """
-    path = resolve(folder)
+    path = absolute(folder)
     # Each step is opened inside the one before it, which has just passed. So
     # nobody could swap a name between its check and its use.
     here = None
     try:
         for place in [*reversed(path.parents), path]:
-            def refuse(problem: str) -> Refused:
+            def refuse(problem: str, advice: str = advice) -> Refused:
                 return Refused(f"{about or folder} cannot be used: {place} {problem}{advice}")
             try:
                 # O_PATH: a folder above may be closed to reading.
                 below = os.open(place.name or "/", OPEN_FOLDER | os.O_PATH, dir_fd=here)
             except NotADirectoryError:
-                raise refuse("is not a real folder") from None
+                if stat.S_ISLNK(os.stat(place.name, dir_fd=here, follow_symlinks=False).st_mode):
+                    raise refuse("is a link", "; name the real folder") from None
+                raise refuse("is not a folder") from None
             here, above = below, here
             if above is not None:
                 os.close(above)
@@ -506,15 +511,20 @@ def exists(folder: int, name: str) -> bool:
     return True
 
 
-def remove_tree(parent: int, name: str) -> None:
+def remove_tree(parent: int, name: str, depth: int = MAX_DEPTH) -> None:
     """Delete one folder and everything in it, following no link (s33).
 
     For pruning: a backup folder under runs/<run id>/, or an emptied run folder.
     The caller holds the descriptor of the folder it is in, from open_checked().
     A link or a file in the folder's place, or a folder of another user, is a
-    FolderError and stays. A link inside is removed as a link. A failure half
-    way leaves the rest, and a backup that lost its manifest is not a good one.
+    FolderError and stays. So is a tree deeper than MAX_DEPTH; `depth` is what is
+    left of it, and only this function passes it. A link inside is removed as a
+    link. A failure half way leaves the rest, and a backup that lost its manifest
+    is not a good one.
     """
+    if depth == 0:
+        # Not a backup, and Python's own limit is no error a caller expects (s33).
+        raise FolderError(f"{name} is too deep inside the folder that is being removed")
     with open_folder(parent, name, private=False) as folder:
         with os.scandir(folder) as entries:
             found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
@@ -526,7 +536,7 @@ def remove_tree(parent: int, name: str) -> None:
             os.fsync(folder)
         for inner, is_folder in found:
             if is_folder:
-                remove_tree(folder, inner)
+                remove_tree(folder, inner, depth - 1)
             else:
                 os.unlink(inner, dir_fd=folder)
     # Should another folder or a link stand here by now, this fails: rmdir takes
@@ -560,9 +570,17 @@ def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
     The caller holds the descriptor of a folder that others cannot write, from
     open_checked() or open_folder(). In the body the data is on disk as
     .NAME.tmp, so a full disk shows before the caller does what cannot be undone
-    (setting an account's password, s33). A clean end replaces NAME in one step.
-    Any error, in the body too, removes the .tmp and leaves NAME as it was. A
-    link at either name is replaced, never followed.
+    (setting an account's password, s33). A link at either name is replaced,
+    never followed. What a failure leaves:
+
+    - Before or in the body: NAME as it was, and no .tmp.
+    - After the body, in the move: the same, and the OSError says that NAME is
+      still the old file.
+    - After the move, when the folder is synced: NAME is the new file, and the
+      OSError says so. Only a power loss could still bring the old one back.
+
+    A stop (KeyboardInterrupt) that lands in the move does not undo the body's
+    work: NAME becomes the new file, and then the stop goes on.
     """
     temp = f".{one_name(name)}.tmp"
     try:
@@ -571,12 +589,25 @@ def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
             os.unlink(temp, dir_fd=folder)
         create_file(folder, temp, iter([data]))
         yield
-        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp, dir_fd=folder)
         raise
-    os.fsync(folder)
+    try:
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except KeyboardInterrupt:
+        # Not there any more: the first one had done it.
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        raise
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=folder)
+        raise OSError(f"{name} is still the old file, the new one could not be moved in: {error}") from None
+    try:
+        os.fsync(folder)
+    except OSError as error:
+        raise OSError(f"{name} is the new file, but its folder could not be synced to disk: {error}") from None
 
 
 def masked_json(value: dict) -> bytes:
@@ -841,6 +872,13 @@ def check_export(parent: int, path: Path) -> None:
             pass
 
 
+def is_whole_export(parent: int, path: Path) -> bool:
+    """Whether an export has its manifest, which is written last. ExportError as open_export()."""
+    with open_export(parent, path) as (folder, names):
+        return ("manifest.json" in names and
+                stat.S_ISREG(os.stat("manifest.json", dir_fd=folder, follow_symlinks=False).st_mode))
+
+
 def remove_export(parent: int, path: Path) -> None:
     """Delete one export folder, if it is there. File by file: no link is followed."""
     if not exists(parent, path.name):
@@ -855,14 +893,15 @@ def settle_export(parent: int, path: Path) -> None:
     """Clear up after a write_export() that did not finish, now or in a killed run."""
     fresh, aside = working_names(path)
     if exists(parent, aside.name):
-        if exists(parent, path.name):
-            # Stopped after the swap: the new one is in place, and whole. If a
-            # stray stands there instead, the one aside is the last good export.
-            check_export(parent, path)
+        if exists(parent, path.name) and is_whole_export(parent, path):
+            # Stopped after the swap: the new one is in place.
             remove_export(parent, aside)
         else:
-            # Stopped between the two renames.
+            # Stopped between the two renames, or something without a manifest
+            # stands there: the one aside is the last good export (s33). What is
+            # not part of an export was an ExportError just now, and both stay.
             check_export(parent, aside)
+            remove_export(parent, path)
             os.rename(aside.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
     remove_export(parent, fresh)
 
@@ -939,18 +978,17 @@ def close_empty_folder(parent: int, path: Path) -> None:
         # s33: from here nobody else can add a file. One may have come just before.
         os.fchmod(folder, 0o700)
         if os.listdir(folder):
-            raise Refused(f"{path} is not empty")
+            raise Refused(f"{path} is not empty any more, and its mode is now 0700")
 
 
 def claim_out_folder(cfg: Config, out: Path) -> Path:
     """The folder a person named for an export: new, or empty and their own.
 
-    cfg comes from check_folder(). Returns the resolved path, which is the only
-    one to use from here on.
+    cfg comes from check_folder(). Returns the path that was walked, which is the
+    only one to use from here on.
     """
     try:
-        if out.name in ("", ".."):
-            out = resolve(out)
+        out = absolute(out)
         if not out.name:
             raise Refused(f"{out} is a mount point; name a folder inside it")
         advice = "; name a folder inside a folder that only you can write"
@@ -971,7 +1009,8 @@ def claim_out_folder(cfg: Config, out: Path) -> Path:
                 close_empty_folder(parent, target)
             return target
     except FolderError as error:
-        raise Refused(f"{out.parent}/{error}; name a new folder, or an empty one of your own") from None
+        raise Refused(f"{out.parent}/{error}; name the real folder, "
+                      "a new one or an empty one of your own") from None
     except OSError as error:
         raise Refused(f"{out} cannot be used: {error.strerror}") from None
 
@@ -985,7 +1024,14 @@ def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
         where = f" in run {args.run}" if args.run else ""
         raise Refused(f"there is no good backup of {args.database!r}{where}")
     out = claim_out_folder(cfg, Path(args.out))
-    manifest = write_export(cfg, args.database, good[-1].path, out)
+    try:
+        manifest = write_export(cfg, args.database, good[-1].path, out)
+    except BaseException:
+        # s33: it may have been the person's own folder, with another mode.
+        with contextlib.suppress(OSError):
+            if not os.listdir(out):
+                log(f"{out} is still empty, and its mode is now 0700")
+        raise
     return True, {"out": str(out), **manifest}
 
 
@@ -995,7 +1041,8 @@ def check_folder(cfg: Config) -> Config:
     """Refuse a backup folder that is not there, or that somebody else can reach.
 
     Every subcommand that touches the folder calls this first, and works with
-    the settings it returns: their `dir` is the resolved path that was checked.
+    the settings it returns: their `dir` is the path that was walked. A link on
+    the way is refused.
     """
     about = f"the backup folder {cfg.dir}"
     try:
