@@ -70,7 +70,11 @@ impl AccountSet {
                      is set: give --mcp-users-dir or HADES_MCP_USERS_DIR"
                 )
             })?;
-            let password = read_password(name, &dir.join(format!("{user}.password")))?;
+            let password = read_secret_file(
+                &format!("MCP client '{name}'"),
+                &dir.join(format!("{user}.password")),
+                0o007,
+            )?;
             let account = Account {
                 user: user.clone(),
                 password,
@@ -107,9 +111,11 @@ impl AccountSet {
     }
 }
 
-/// The password in `path`, for the client called `name`.
-fn read_password(name: &str, path: &Path) -> Result<Password> {
-    let at = || format!("MCP client '{name}': password file {}", path.display());
+/// The password in `path`, which belongs to `owner`: a client here, or the
+/// ArangoDB root user in `hades user` (s35). A file with any permission in
+/// `forbidden_mode` is refused: `0o007` lets the group read it, `0o077` does not.
+pub(crate) fn read_secret_file(owner: &str, path: &Path, forbidden_mode: u32) -> Result<Password> {
+    let at = || format!("{owner}: password file {}", path.display());
     // `symlink_metadata` so a link is refused rather than followed: what it
     // points at can be changed by someone who cannot write the users folder.
     let meta = match std::fs::symlink_metadata(path) {
@@ -118,9 +124,14 @@ fn read_password(name: &str, path: &Path) -> Result<Password> {
         Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
     };
     anyhow::ensure!(meta.is_file(), "{} is not a regular file", at());
+    let rule = if forbidden_mode & 0o070 == 0 {
+        "is readable by others: remove every permission for others (mode 0640)"
+    } else {
+        "is readable by group or others: remove every permission for both (mode 0600)"
+    };
     anyhow::ensure!(
-        meta.permissions().mode() & 0o007 == 0,
-        "{} is readable by others: remove every permission for others (mode 0640)",
+        meta.permissions().mode() & forbidden_mode == 0,
+        "{} {rule}",
         at()
     );
     let mut password =
