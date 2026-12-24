@@ -1865,7 +1865,7 @@ def close_copy(root: Arango, new: str, accounts: list[str]) -> list[str]:
     failed, last = [], ""
     for account in accounts:
         try:
-            pass  # PROBE (s33): put back in the next commit
+            set_grant(root, account, new, "none")
         except (OSError, http.client.HTTPException, ChangeError) as error:
             # The others are still tried: a copy open to one is better than to all.
             failed.append(account)
