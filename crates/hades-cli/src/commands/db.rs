@@ -274,6 +274,31 @@ pub enum DbCmd {
         collection: Option<String>,
     },
 
+    /// Compare the vector index's answers with the exact scan's.
+    ///
+    /// Takes stored vectors, spread through the collection, as queries and
+    /// ranks each one both ways. Needs no embedder and changes nothing. Exits
+    /// non-zero when the mean overlap is under the bar or when a probe was not
+    /// answered by the index. Refused without a usable index, and above the
+    /// 100,000 vectors a scan reads.
+    IndexVerify {
+        /// Vector collection. The default profile's text vectors when left out.
+        #[arg(short = 'c', long)]
+        collection: Option<String>,
+
+        /// Stored vectors to rank, 1 to 200. Each one costs a full scan.
+        #[arg(long, default_value_t = 20)]
+        probes: u32,
+
+        /// Rows to compare for each probe, 1 to 1,000.
+        #[arg(short = 'n', long, default_value_t = 10)]
+        limit: u32,
+
+        /// Lowest mean overlap that passes, 0.0 to 1.0.
+        #[arg(long, default_value_t = 0.95)]
+        min_overlap: f64,
+    },
+
     /// Graph operations.
     #[command(subcommand)]
     Graph(DbGraphCmd),

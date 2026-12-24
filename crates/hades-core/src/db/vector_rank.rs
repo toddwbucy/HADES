@@ -322,6 +322,80 @@ fn row_shape(source: &VectorSource) -> String {
     )
 }
 
+/// The most probes one [`verify`] runs. Each reads the whole collection once
+/// for its scan (s32).
+pub const MAX_VERIFY_PROBES: u32 = 200;
+
+/// How far the index's answers are from the scan's, over the probes that ran.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub collection: String,
+    pub vectors: u64,
+    /// The index that was checked, by name.
+    pub index: String,
+    /// Probes that ran: fewer than asked for on a collection with fewer rows.
+    pub probes: u32,
+    pub limit: u32,
+    /// Probes whose two answers were the same rows in the same order.
+    pub identical: u32,
+    /// Probes the scan answered although the index was asked.
+    pub fallbacks: u32,
+    pub mean_overlap: f64,
+    pub min_overlap: f64,
+    pub index_ms_median: u64,
+    pub scan_ms_median: u64,
+    pub required_overlap: f64,
+    pub pass: bool,
+}
+
+/// Why [`verify`] has no report to give.
+#[derive(Debug, thiserror::Error)]
+pub enum VerifyError {
+    #[error(
+        "'{collection}' has no vector index that a search would use ({reason}), \
+         so there is nothing to compare with the scan"
+    )]
+    NoIndex {
+        collection: String,
+        reason: &'static str,
+    },
+    #[error(
+        "'{collection}' holds {vectors} vectors and a scan reads at most \
+         {MAX_SCANNED_EMBEDDINGS}, so there is no scan to compare the index with"
+    )]
+    AboveScanCap { collection: String, vectors: u64 },
+    #[error("reading the stored vectors failed")]
+    Db(#[from] ArangoError),
+    /// Kept whole: it says why the index was not used when the scan that stood
+    /// in for it failed.
+    #[error(transparent)]
+    Rank(#[from] RankError),
+}
+
+/// The share of the scan's rows that the index returned too.
+pub fn overlap(by_index: &[Value], by_scan: &[Value]) -> f64 {
+    // Stub: the tests come first (s32).
+    let _ = (by_index, by_scan);
+    -1.0
+}
+
+/// Rank stored rows through the index and by the scan, and compare the answers.
+pub async fn verify(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    source: &VectorSource,
+    probes: u32,
+    limit: u32,
+    required_overlap: f64,
+) -> Result<VerifyReport, VerifyError> {
+    // Stub: the tests come first (s32).
+    let _ = (pool, cfg, probes, limit, required_overlap);
+    Err(VerifyError::NoIndex {
+        collection: source.collection.to_string(),
+        reason: "stub",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +727,276 @@ mod tests {
         let (answer, seen) = scripted(vec![refused(403, 11)], Ranking::Auto).await;
         assert!(answer.is_err());
         assert_eq!(requests(&seen), [LIST]);
+    }
+
+    // `verify` against scripted replies: which rows it probes, what it asks the
+    // server, and how it judges the two answers.
+
+    const COUNT: &str = "GET collection/embeddings/count";
+
+    fn count(rows: u64) -> Reply {
+        Reply::page(json!({"count": rows}))
+    }
+
+    /// The stored row one probe is taken from.
+    fn probe(model: &str, vector: [f64; 2]) -> Reply {
+        page(vec![json!({"model": model, "embedding": vector})])
+    }
+
+    /// [`verify`] on a mock whose read-only route is down.
+    async fn verified(
+        replies: Vec<Reply>,
+        probes: u32,
+        limit: u32,
+    ) -> (Result<VerifyReport, VerifyError>, Vec<(String, Value)>) {
+        let mut mock = Mock::new(replies).await;
+        let absent = mock._dir.path().join("absent.sock");
+        let reader = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
+        mock.pool = ArangoPool::new(reader, mock.pool.writer().clone());
+        let source = VectorSource::text(CollectionProfile::get("default").unwrap());
+        let answer = verify(
+            &mock.pool,
+            &VectorIndexConfig::default(),
+            &source,
+            probes,
+            limit,
+            0.95,
+        )
+        .await;
+        let mut seen = Vec::new();
+        while let Ok(event) = mock.events.try_recv() {
+            seen.push(event);
+        }
+        (answer, seen)
+    }
+
+    /// `n` rows, best first for `[1, 0]`, the last one named `last`.
+    fn best(n: usize, last: &str) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let key = if i + 1 == n {
+                    last.to_string()
+                } else {
+                    format!("k{i}")
+                };
+                row(&key, [1.0, 0.1 * i as f64])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlap_is_the_share_of_the_scans_rows_the_index_returned() {
+        let keys = |ks: &[&str]| {
+            ks.iter()
+                .map(|k| json!({"chunk_key": k}))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            overlap(&keys(&["a", "b", "c", "d"]), &keys(&["a", "b", "c", "d"])),
+            1.0
+        );
+        assert_eq!(
+            overlap(&keys(&["a", "b", "x", "y"]), &keys(&["a", "b", "c", "d"])),
+            0.5
+        );
+        assert_eq!(overlap(&keys(&[]), &keys(&["a"])), 0.0);
+        assert_eq!(overlap(&keys(&[]), &keys(&[])), 1.0);
+    }
+
+    /// Three rows and eight probes: each row is ranked once, by its own model
+    /// and vector, and nothing is sent but reads on the search's route.
+    #[tokio::test]
+    async fn verify_ranks_each_row_once_when_there_are_fewer_than_probes() {
+        let stored = [("m0", [1.0, 0.0]), ("m1", [0.0, 1.0]), ("m2", [1.0, 1.0])];
+        let mut replies = vec![count(3)];
+        for (i, (model, vector)) in stored.into_iter().enumerate() {
+            replies.push(probe(model, vector));
+            if i == 0 {
+                replies.push(listed(3));
+            }
+            let mut found = row("a", vector);
+            found["model"] = json!(model);
+            replies.extend([listed(3), page(vec![found.clone()]), page(vec![found])]);
+        }
+        let (report, seen) = verified(replies, 8, 1).await;
+        let report = report.unwrap();
+        assert_eq!((report.probes, report.vectors, report.limit), (3, 3, 1));
+        assert_eq!((report.identical, report.fallbacks), (3, 0));
+        assert_eq!((report.mean_overlap, report.min_overlap), (1.0, 1.0));
+        assert_eq!(report.collection, "embeddings");
+        assert_eq!(report.index, "hades_vec_3");
+        assert!(report.pass);
+
+        let first = [COUNT, CURSOR, LIST, LIST, CURSOR, CURSOR];
+        let next = [CURSOR, LIST, CURSOR, CURSOR];
+        assert_eq!(requests(&seen), [&first[..], &next, &next].concat());
+        let bound = |name: &str| -> Vec<Value> {
+            seen.iter()
+                .filter_map(|(_, body)| body["bindVars"].get(name).cloned())
+                .collect()
+        };
+        assert_eq!(bound("offset"), [0, 1, 2]);
+        assert_eq!(
+            bound("query"),
+            [json!([1.0, 0.0]), json!([0.0, 1.0]), json!([1.0, 1.0])]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_spreads_its_probes_through_the_collection() {
+        let mut replies = vec![count(9)];
+        for i in 0..2 {
+            replies.push(probe("m", [1.0, 0.0]));
+            if i == 0 {
+                replies.push(listed(9));
+            }
+            replies.extend([listed(9), page(best(2, "k1")), page(best(2, "k1"))]);
+        }
+        let (report, seen) = verified(replies, 2, 2).await;
+        assert_eq!(report.unwrap().probes, 2);
+        let offsets: Vec<_> = seen
+            .iter()
+            .filter_map(|(_, body)| body["bindVars"].get("offset"))
+            .collect();
+        assert_eq!(offsets, [0, 4]);
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_what_it_cannot_compare() {
+        let (none, seen) = verified(vec![count(0)], 8, 10).await;
+        let none = none.unwrap_err();
+        assert!(
+            matches!(
+                none,
+                VerifyError::NoIndex {
+                    reason: "no_vectors",
+                    ..
+                }
+            ),
+            "{none:?}"
+        );
+        assert_eq!(requests(&seen), [COUNT]);
+
+        let (large, seen) = verified(vec![count(MAX_SCANNED_EMBEDDINGS + 1)], 8, 10).await;
+        let large = large.unwrap_err();
+        assert!(
+            matches!(
+                large,
+                VerifyError::AboveScanCap {
+                    vectors: 100_001,
+                    ..
+                }
+            ),
+            "{large:?}"
+        );
+        assert_eq!(requests(&seen), [COUNT]);
+
+        // The listed index has two dimensions and is ready. A model of another
+        // width makes it one no search would use.
+        let wide = page(vec![json!({"model": "m", "embedding": [1.0, 0.0, 0.0]})]);
+        let (other, seen) = verified(vec![count(64), wide, listed(64)], 8, 10).await;
+        let other = other.unwrap_err();
+        assert!(
+            matches!(
+                other,
+                VerifyError::NoIndex {
+                    reason: "index_mismatch",
+                    ..
+                }
+            ),
+            "{other:?}"
+        );
+        assert_eq!(requests(&seen), [COUNT, CURSOR, LIST]);
+
+        for (error, reason) in [
+            (none, "no_vectors"),
+            (large, "100000"),
+            (other, "index_mismatch"),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("'embeddings'") && message.contains(reason),
+                "{message}"
+            );
+        }
+    }
+
+    /// The scan that stood in agrees with the scan, and that proves nothing
+    /// about the index.
+    #[tokio::test]
+    async fn a_probe_the_index_did_not_answer_fails_the_pass() {
+        let replies = vec![
+            count(1),
+            probe("m", [1.0, 0.0]),
+            listed(1),
+            listed(1),
+            refused(400, 1554),
+            page(best(1, "a")),
+            page(best(1, "a")),
+        ];
+        let (report, _) = verified(replies, 1, 1).await;
+        let report = report.unwrap();
+        assert_eq!((report.fallbacks, report.mean_overlap), (1, 1.0));
+        assert!(!report.pass, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn an_index_that_misses_rows_is_reported_and_does_not_pass() {
+        let replies = vec![
+            count(2),
+            probe("m", [1.0, 0.0]),
+            listed(2),
+            listed(2),
+            page(best(2, "k1")),
+            page(best(2, "k1")),
+            probe("m", [1.0, 0.0]),
+            listed(2),
+            page(best(2, "x")),
+            page(best(2, "k1")),
+        ];
+        let (report, _) = verified(replies, 2, 2).await;
+        let report = report.unwrap();
+        assert_eq!((report.identical, report.fallbacks), (1, 0));
+        assert_eq!((report.mean_overlap, report.min_overlap), (0.75, 0.5));
+        assert_eq!(report.required_overlap, 0.95);
+        assert!(!report.pass, "{report:?}");
+    }
+
+    /// Ten overlaps of 1.0 and ten of 0.9 average 0.95. Added up as floats
+    /// they come to a hair less, which must not fail the default bar.
+    #[tokio::test]
+    async fn a_mean_exactly_at_the_bar_passes() {
+        let mut replies = vec![count(20)];
+        for i in 0..20 {
+            replies.push(probe("m", [1.0, 0.0]));
+            if i == 0 {
+                replies.push(listed(20));
+            }
+            let last = if i < 10 { "k9" } else { "x" };
+            replies.extend([listed(20), page(best(10, last)), page(best(10, "k9"))]);
+        }
+        let (report, _) = verified(replies, 20, 10).await;
+        let report = report.unwrap();
+        assert_eq!((report.mean_overlap, report.min_overlap), (0.95, 0.9));
+        assert!(report.pass, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_cannot_be_ranked_says_why_the_index_was_not_used() {
+        let replies = vec![
+            count(1),
+            probe("m", [1.0, 0.0]),
+            listed(1),
+            listed(1),
+            refused(400, 1554),
+            refused(500, 32),
+        ];
+        let (report, _) = verified(replies, 1, 1).await;
+        let error = report.unwrap_err();
+        assert!(
+            matches!(&error, VerifyError::Rank(rank) if rank.not_indexed == Some("index_failed")),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("index_failed"), "{error}");
     }
 }

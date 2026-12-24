@@ -389,6 +389,22 @@ pub async fn run_index_status(
     Ok(())
 }
 
+/// `hades db index-verify [--collection C] [--probes N] [--limit N] [--min-overlap X] [--format F]`
+///
+/// CLI-only: the operator's check of the vector index against the scan (s32).
+pub async fn run_index_verify(
+    config: &HadesConfig,
+    collection: Option<&str>,
+    probes: u32,
+    limit: u32,
+    min_overlap: f64,
+    format: &str,
+) -> Result<()> {
+    // Stub: the tests come first (s32).
+    let _ = (config, collection, probes, limit, min_overlap, format);
+    anyhow::bail!("index-verify is a stub")
+}
+
 /// `hades db databases [--format F]`
 ///
 /// CLI-only — lists accessible databases.
@@ -428,6 +444,19 @@ mod tests {
         // No database is configured, so getting as far as a client would fail
         // with another message.
         let error = run_index_status(&HadesConfig::default(), Some("documents"), "json")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'documents'"), "{error}");
+        for source in hades_core::db::vector_index::vector_sources() {
+            assert!(error.contains(source.collection), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn index_verify_refuses_a_collection_no_profile_names_before_any_io() {
+        let config = HadesConfig::default();
+        let error = run_index_verify(&config, Some("documents"), 20, 10, 0.95, "json")
             .await
             .unwrap_err()
             .to_string();

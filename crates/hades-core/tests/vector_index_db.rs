@@ -5,7 +5,7 @@ use hades_core::config::{HadesConfig, VectorIndexConfig};
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::index::{self, VectorIndexSpec, VectorMetric};
 use hades_core::db::vector_index::{self, Action, IndexReport, VECTOR_FIELD, VectorSource};
-use hades_core::db::vector_rank::{self, RankRequest, Ranked, Ranking};
+use hades_core::db::vector_rank::{self, RankRequest, Ranked, Ranking, VerifyError, verify};
 use hades_core::db::{ArangoError, ArangoPool, crud};
 use hades_core::embedding_profile::store::COLLECTION;
 use hades_core::pipeline::profiled_documents::DocumentInput;
@@ -587,6 +587,37 @@ async fn a_managed_search_says_it_ranked_by_the_scan() {
         for field in ["figures_ranking", "figures_ranking_reason"] {
             assert!(answer.get(field).is_none(), "{answer}");
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn verify_compares_both_paths_and_refuses_when_there_is_no_index() {
+    with_temp_db("rank_verify", Fixtures::Empty, |pool| async move {
+        let source = VectorSource::text(CollectionProfile::get("default").unwrap());
+        embeddings(&pool, 304).await;
+        let refused = verify(&pool, &cfg(64), &source, 8, 10, 0.95).await;
+        assert!(
+            matches!(
+                refused,
+                Err(VerifyError::NoIndex {
+                    reason: "no_index",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+        let report = verify(&pool, &cfg(64), &source, 8, 10, 0.95).await.unwrap();
+        assert_eq!(
+            (report.probes, report.fallbacks, report.vectors),
+            (8, 0, 304)
+        );
+        assert!(report.pass && report.mean_overlap >= 0.95, "{report:?}");
+        assert_eq!(report.index, "hades_vec_304");
+        // The check leaves the index as it was.
+        assert_eq!(names(&pool).await, ["hades_vec_304"]);
     })
     .await;
 }
