@@ -9,7 +9,7 @@
 //! one stops the daemon before the listener opens (s34). No message here
 //! carries anything read from a password file: it would reach the daemon's log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -65,8 +65,8 @@ impl AccountSet {
             let Some(user) = &client.arango_user else {
                 anyhow::ensure!(
                     !require_accounts,
-                    "MCP client '{name}' has no arango_user, and --mcp-require-accounts \
-                     requires one for every client"
+                    "MCP client '{name}' has neither an arango_user nor an agent_of, and \
+                     --mcp-require-accounts requires one of them on every entry"
                 );
                 continue;
             };
@@ -102,9 +102,10 @@ impl AccountSet {
         self.accounts.get(client).cloned()
     }
 
-    /// How many clients log in to an account. A user's agents each count (g8).
+    /// How many accounts are logged in to. A user and its agents share one (g8).
     pub fn len(&self) -> usize {
-        self.accounts.len()
+        let users: HashSet<&str> = self.accounts.values().map(|a| a.user.as_str()).collect();
+        users.len()
     }
 
     /// Test-only: (client name, account, password).

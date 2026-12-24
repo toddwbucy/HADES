@@ -236,7 +236,7 @@ impl ClientPolicies {
     }
 
     /// The databases that belong to a client with an account (g7), which
-    /// `PoolCache` serves to nobody else.
+    /// `PoolCache` serves to nobody but that client and its agents (g8).
     pub fn owned_databases(&self) -> Vec<String> {
         account_databases(&self.clients)
     }
@@ -3279,6 +3279,88 @@ mod tests {
             reader.policy.database_scope,
             DatabaseScope::Own(Some("alpha_kb".into()))
         );
+    }
+
+    /// Two users and an agent of each, from the files an operator writes to the
+    /// authority of a request (g8). With one user, code that gave an agent some
+    /// user's database or login would look right.
+    #[test]
+    fn each_agent_gets_its_own_users_database_and_login() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for account in ["login-a", "login-b"] {
+            let path = dir.path().join(format!("{account}.password"));
+            std::fs::write(&path, format!("pw-{account}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let entry = |name: &str, rest: &str| {
+            let hash: String = Sha256::digest(format!("tok-{name}"))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+        };
+        let entries = [
+            entry(
+                "laptop",
+                "    arango_user: login-a\n    default_db: laptop_kb\n",
+            ),
+            entry("reader", "    agent_of: laptop\n"),
+            entry(
+                "desk",
+                "    arango_user: login-b\n    default_db: desk_kb\n",
+            ),
+            entry("scout", "    agent_of: desk\n"),
+        ];
+        // Users first, agents first, and each user before the other.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            let file = dir.path().join("mcp-clients.yaml");
+            let body = order.map(|i| entries[i].as_str()).concat();
+            std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+            let clients = ClientSet::load(&file).unwrap();
+            let accounts = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+            // Two accounts, whatever number of clients logs in to them.
+            assert_eq!(accounts.len(), 2);
+            let policies =
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+
+            use CallerRole::{Agent, Person};
+            use WorkspaceGrant::{Decide, Write};
+            for (name, role, workspace, user, database, login) in [
+                ("laptop", Person, Decide, "laptop", "laptop_kb", "login-a"),
+                ("reader", Agent, Write, "laptop", "laptop_kb", "login-a"),
+                ("desk", Person, Decide, "desk", "desk_kb", "login-b"),
+                ("scout", Agent, Write, "desk", "desk_kb", "login-b"),
+            ] {
+                let got = policies.authorize(&format!("tok-{name}")).unwrap();
+                let at = format!("{name} in order {order:?}");
+                assert_eq!(got.policy.role, role, "{at}");
+                assert_eq!(got.policy.workspace, workspace, "{at}");
+                assert_eq!(got.policy.acts_for.as_deref(), Some(user), "{at}");
+                assert_eq!(got.policy.caller.as_deref(), Some(name), "{at}");
+                assert_eq!(
+                    got.policy.database_scope,
+                    DatabaseScope::Own(Some(database.into())),
+                    "{at}"
+                );
+                assert_eq!(got.default_db.as_deref(), Some(database), "{at}");
+                let account = got.account.unwrap();
+                assert_eq!(account.user, login, "{at}");
+                assert_eq!(account.password.expose(), format!("pw-{login}"), "{at}");
+            }
+
+            let held = |name: &str| {
+                let got = policies.authorize(&format!("tok-{name}")).unwrap();
+                (got.account.unwrap(), got.default_db)
+            };
+            let (reader, scout) = (held("reader"), held("scout"));
+            assert_eq!(reader, held("laptop"));
+            assert_eq!(scout, held("desk"));
+            assert_ne!(reader.0, scout.0);
+            assert_ne!(reader.1, scout.1);
+        }
     }
 
     /// Without this an agent would run on the shared login, which `None` means.

@@ -2399,8 +2399,9 @@ pub(crate) mod workspace_gate_tests {
         policy
     }
 
-    /// That user's agent, on the same endpoint. On one that provisions it
-    /// differs only in its attach roots, which are the endpoint's.
+    /// That user's agent, on the same endpoint. On a provisioning endpoint
+    /// without guided reading it differs only in its attach roots, which are
+    /// the endpoint's.
     pub(crate) fn agent() -> ConnectionPolicy {
         let mut policy = person();
         policy.caller = Some("reader".into());
