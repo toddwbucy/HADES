@@ -9,4 +9,6 @@ mod model;
 mod store;
 
 pub use model::*;
+#[cfg(feature = "test-support")]
+pub use store::decide_within;
 pub use store::{decide, ensure_collections, event_hash, read, write};
