@@ -341,13 +341,16 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
     }
     let policy = mcp_policy(&opts)?;
+    // g9: read off the entries before the next line takes them.
+    let client_certs = super::mcp_client_certs::ClientCertPolicy::for_clients(&clients, false)?;
     let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
     tracing::info!(
         clients = ?clients.names(),
         accounts = accounts.len(),
+        client_certificates = %client_certs,
         "MCP clients loaded"
     );
-    let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key)?;
+    let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key, &client_certs)?;
     // One gate for the process: every request's server shares its permits,
     // and shutdown drains the dispatches it tracks.
     let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
