@@ -8,9 +8,9 @@
 
 **Tech Stack:** Rust 1.98.1, edition 2024. ArangoDB 3.12 through `db::transaction`, `db::query` and `db::crud`. `rmcp` and `schemars` for the tools. In the front end: `ignore` for the walk, `reqwest` over `rustls` (aws-lc-rs) for HTTPS.
 
-**Spec:** `docs/superpowers/specs/2026-12-24-g13-home-map-design.md` on branch `docs/g13-home-map-design` at `d9702af`. Sections 1, 2, 8 and 9, the "Decided" record, and "What later goals ask of the map".
+**Spec:** `docs/superpowers/specs/2026-12-24-g13-home-map-design.md` on branch `docs/g13-home-map-design` at `3769890`. Sections 1, 2, 4, 8 and 9, the "Decided" record, the open choice `g13-map-in-training`, and "What later goals ask of the map". The front end's MCP client follows section 5.2 of the g9 design, `docs/superpowers/specs/2026-12-24-g9-frontend-mcp-design.md` at `1cba4ca`.
 
-**Not in this plan:** Choices, upload, each user's folder on the backend, and reading the chosen set. The refusal of `ingest_start` by path for account clients (design section 5, build step 2). The match by hash (design section 1, rule 3), which needs a reading and comes with build step 3. A watcher or a timer. The run at viewer start (design section 1, "When it runs"), which waits until g9 puts the viewer on the user's machine. Client certificates, which are g9's first build step. g11's two `hades_nav_` collections and its "mark the summary old" call. g10's `figures` lookup field. g12's collections. Any screen. Any deploy, and the map of the real laptop, which is the owner's check after merge.
+**Not in this plan:** Choices, upload, each user's folder on the backend, and reading the chosen set. The refusal of `ingest_start` by path for account clients (design section 5, build step 2). The match by hash (design section 1, rule 3), which needs a reading and comes with build step 3. Training on the map, which is the owner's open choice `g13-map-in-training`. `db_figure` and search taking a mapped file's place from the map, which is build step 3. A watcher or a timer. The run at viewer start (design section 1, "When it runs"), which waits until g9 puts the viewer on the user's machine. Client certificates, which are g9's first build step. g11's two `hades_nav_` collections and its "mark the summary old" call. g10's `figures` lookup field. g12's collections. Any screen. Any deploy, and the map of the real laptop, which is the owner's check after merge.
 
 ## Global Constraints
 
@@ -30,31 +30,35 @@
 
 The owner has not ruled on these. Each one is a place where the design left room.
 
-1. **The map relations are in `relation_order`.** The brief for this plan asks that the map load through `graph::load`. The loader scans only that list. This turns over the design draft's call 15, and the design now says so. The price is 8 KiB of feature memory for each map node in a training load. The list only grows once a model is trained on a database.
-2. **The front end pins the endpoint's certificate by its bytes.** The endpoint's certificate is marked as a CA, and the standard verifier in `rustls` refuses such a certificate as a server certificate (`rustls-webpki` 0.103.17, `verify_cert.rs:462`). So the client accepts exactly the certificate in its identity folder and checks the handshake signature. It checks no name and no end date. g9's viewer meets the same wall.
+1. **A row's place is also stored as one text, `entry`.** It is the parent's key, a slash and the name. A schema file declares lookup indexes over one field each (`schema_apply.rs:588`, `db/index.rs:155`). So one indexed read by folder and name needs one field that holds both. The first version of this plan had no index over the pair. The other way was to teach schema files a two-field index, and that changes shared code for one user.
+2. **The front end pins the endpoint's certificate by its bytes.** The endpoint's certificate is marked as a CA, and the standard verifier in `rustls` refuses such a certificate as a server certificate (`rustls-webpki` 0.103.17, `verify_cert.rs:462`). The g9 design chose the same pin and owns its rules (its section 5.2). Task 7 follows them.
 3. **`dev` and `ino` travel and rest as strings of digits.** An inode number can pass 2^53, and a page in a browser would lose it as a number.
 4. **A time is one fixed text shape,** `2026-12-24T10:11:12.123456789Z`. Text order is then time order, and the mapper can compare a stored time with a fresh one exactly.
 5. **A name that is not UTF-8 is not mapped.** It is counted in the run's summary. Sending it changed would make a row no path leads to.
-6. **`gone` and closing a folder touch one row. A folder `move` touches every row below.** The mapper sends one `gone` for each vanished row, deepest first. A move is capped at 20,000 rows below, and a CI test proves that number fits one transaction.
+6. **No op writes more than one row and one edge.** A `move` of a folder writes the folder's own row and nothing below it. `gone` and closing a folder touch one row, and the mapper sends one `gone` for each vanished row, deepest first. So no op grows with what a folder holds, and no size is refused.
 7. **The two commands are refused on every connection without its own database,** the daemon's local socket included. Design call 13 says the operations exist only for a client with an account.
-8. **The backend makes `ext`, `route` and `path` from the name.** The mapper sends none of them, so they cannot disagree with the name.
+8. **The backend makes `ext`, `route` and `entry` from the name and the parent.** The mapper sends none of them, so they cannot disagree with the name.
 9. **Two JSON fixture files are the wire contract between the crates.** The core, the MCP layer and the front end each test against the same two files. No crate depends on another for it.
 10. **`home_apply` takes `ops` as plain JSON objects in the tool schema.** The handler parses each one and names its position in a refusal. The tool schema stays small, because every client carries it for a whole session.
+11. **That a place holds one present row is a check in the handler, not an index.** A file and a folder of one name sit in two collections, and no index spans both. The check runs under the transaction's exclusive locks (`db/transaction.rs:80`).
+12. **A gone row frees its place.** It keeps `parent` and `name` as its last place and loses `entry`. The first version of this plan refused a new row at a place a gone row held. A read file that was deleted would then have blocked a folder of the same name for good.
+13. **`home_list` takes a file's path as well as a folder's,** and then gives that file's one row. This takes the place of the design draft's `db_lookup` by path.
+14. **The mapper matches every file by place before it matches any file by identity.** Some programs save by moving the old file aside and writing a new one. The key then stays with the name the user knows.
 
 ## Review Focus
 
-1. **CLAUDE.md critical rule 4.** A graph loads only what `relation_order` names. Pinned by `home_yaml_keeps_the_code_relations_first` (Task 1) and `a_map_written_by_apply_loads_through_graph_load` (Task 3).
+1. **CLAUDE.md critical rule 4, and training.** A graph load takes only what `relation_order` names, and the map is not in it. The map is reached by traversal over the named graph `home_map`. Pinned by `home_yaml_leaves_the_map_out_of_training` (Task 1), and by `a_traversal_over_the_named_graph_returns_the_map` and `a_graph_load_holds_no_map_node` (Task 3).
 2. **What leaves the machine.** A request holds names, sizes, times, device and inode numbers, flags and closed reasons. No content, no hash, no path, no link target. Pinned by `every_request_holds_only_listed_fields`, `an_unreadable_file_is_mapped_without_being_opened` and `the_root_path_never_leaves` (Task 9), and by `the_call_fixture_parses_as_ops`, which refuses a `content` field (Task 2).
 3. **Closed and private folders.** Nothing inside a closed folder is listed or sent. A private folder leaves no trace. A broken settings file stops the run before anything is sent. Pinned by `a_hidden_folder_is_one_closed_row_and_nothing_inside_is_read`, `a_private_folder_leaves_no_trace` and `a_bad_settings_file_stops_the_run` (Task 8), and on the backend by `an_add_under_a_closed_folder_is_refused` (Task 3).
-4. **Keys.** A key is random hex. It is legal for any name, two paths never share one, and a second run keeps it. Pinned by `a_map_key_is_never_changed_by_the_document_key_rule` (Task 2), `names_of_any_spelling_are_stored_whole` and `a_second_row_at_one_place_is_refused` (Task 3), and `a_second_run_sends_nothing` (Task 9).
+4. **Keys.** A key is random hex. It is legal for any name, two paths never share one, and a second run keeps it. Pinned by `a_map_key_is_never_changed_by_the_document_key_rule` (Task 2), `names_of_any_spelling_are_stored_whole` and `a_second_row_at_one_place_is_refused` (Task 3), `a_path_that_names_a_file_gives_that_one_row` (Task 4), and `a_second_run_sends_nothing` (Task 9).
 5. **A real home folder.** Links and link loops: `a_link_is_one_row_and_is_never_followed`. A folder that cannot be read: `an_unreadable_folder_is_closed_with_its_reason`. A name that is not UTF-8: `a_name_that_is_not_utf8_is_counted_and_not_sent`. Sockets and pipes: `a_special_file_is_counted_and_not_mapped`. A file that vanishes during the walk: `a_file_that_vanished_is_counted_and_skipped`. Another file system: `a_folder_on_another_device_is_closed`. All in Task 8. A folder that moves during the walk: `two_folders_with_one_identity_stop_the_run` (Task 9).
 6. **A move must never carry a key to the wrong file.** Hard links: `two_hard_links_are_two_rows_and_never_a_move`. A reused inode: `a_reused_inode_with_another_birth_time_is_gone_and_add`. No birth time: `without_a_birth_time_a_file_needs_size_and_time_and_a_folder_never_moves`. All in Task 9.
 7. **All or nothing, and one run at a time.** Pinned by `one_bad_op_refuses_the_whole_batch` and `a_stale_revision_is_refused_whole` (Task 3), and `every_prefix_of_the_ops_leaves_a_valid_map` (Task 9).
-8. **A folder move.** Rows below are found by walking edges, never by a text range on `path`, because ArangoDB sorts text by language rules. Pinned by `a_folder_move_keeps_every_key_below_and_rewrites_the_paths`, which has the siblings `a`, `ab` and `a b`, and by `a_folder_move_at_the_row_cap_fits_one_transaction` (Task 3).
+8. **A folder move never dead-ends.** It writes one row and one edge, whatever is below, and no size is refused. Every row below keeps its key. No row holds a path, so no row can be left with an old one, and nothing matches rows by a text range. Pinned by `a_folder_move_writes_one_row_and_one_edge`, which has the siblings `a`, `ab` and `a b`, and by `a_folder_move_with_more_below_than_one_transaction_holds` (Task 3). Also by `a_row_below_a_moved_folder_lists_at_its_new_path` (Task 4) and `a_renamed_top_folder_is_one_op` (Task 9). The same holds for a place a gone row left: `a_gone_row_frees_its_place` (Task 3).
 9. **Authority.** Tier, own database only, account clients only, and the caller stamped by the service. Pinned by the seven service tests of Task 5 and by the block in `account_wall_over_mcp` (Task 6).
-10. **The credential.** The token is read from a file only the user can read. It is in no argument, no log line, no error and no `Debug` output. TLS 1.3 only, hybrid groups only, one pinned certificate. One seam for the client certificate. Pinned by the tests of Task 7.
+10. **The credential.** The token is read from a file only the user can read. It is in no argument, no log line, no error and no `Debug` output. TLS 1.3 only, hybrid groups only, and only a certificate listed in `endpoint.crt`. One seam for the client certificate. Pinned by the tests of Task 7. The pin has two halves, the bytes and proof of the key, and the second must never be left out. The reviewer finds the place where the verifier hands the handshake signature to `rustls::crypto::verify_tls13_signature`, and cites it as file and line. The reviewer also says which change to the production code makes `a_server_that_presents_the_pinned_certificate_without_its_key_is_refused` fail.
 11. **Catalog voice.** Pinned by `every_agent_facing_text_reads_as_a_catalog_not_directions` and the longer `the_new_refusals_read_as_a_catalog` (Task 6).
-12. **Size.** A home folder can hold close to a million files. The walk keeps one small record for each entry, with a parent index and no full path. A batch holds at most 2,000 ops and a page at most 2,000 rows and 1 MiB. Pinned by `a_tree_of_20000_files_maps_in_bounded_batches` (Task 9) and `a_page_never_passes_one_mebibyte` (Task 4). The 50,000-file run is a deploy check.
+12. **Size.** A home folder can hold close to a million files. The walk keeps one small record for each entry, with a parent index and no full path. The comparison builds no path either. A batch holds at most 2,000 ops and a page at most 2,000 rows and 1 MiB. Pinned by `a_tree_of_20000_files_maps_in_bounded_batches` (Task 9) and `a_page_never_passes_one_mebibyte` (Task 4). The 50,000-file run is a deploy check.
 
 ## File Structure
 
@@ -64,11 +68,11 @@ The owner has not ruled on these. Each one is a place where the design left room
 | `crates/hades-core/tests/home_map.rs` (new) | 1, 3, 4 | Every ArangoDB test of this plan |
 | `scripts/test_isolated_database.py` | 1 | `home_map` joins `DATABASE_CONTRACTS` |
 | `crates/hades-core/src/home/mod.rs` (new) | 2 | Names, limits, re-exports |
-| `crates/hades-core/src/home/rules.rs` (new) | 2 | Pure rules: key, name, time, path, route, state |
+| `crates/hades-core/src/home/rules.rs` (new) | 2 | Pure rules: key, name, time, entry, path, route, state |
 | `crates/hades-core/src/home/model.rs` (new) | 2 | `Op`, `Node`, `ApplyParams`, `ListParams` |
 | `crates/hades-core/testdata/home/apply_call.json`, `list_reply.json` (new) | 2 | The wire contract |
 | `crates/hades-core/src/home/apply.rs` (new) | 3 | `home::apply` |
-| `crates/hades-core/src/home/list.rs` (new) | 4 | `home::list`, `home::revision` |
+| `crates/hades-core/src/home/list.rs` (new) | 4 | `home::list`, `home::paths`, `home::revision` |
 | `crates/hades-core/src/dispatch.rs`, `service.rs` | 5 | Two commands, their tiers, the gate, the caller stamp |
 | `docs/daemon-protocol.md` | 5 | The two commands |
 | `crates/hades-cli/src/commands/mcp_server.rs`, `mcp_protocol_tests.rs`, `testdata/mcp_tools_list.json` | 6 | Two tools |
@@ -110,10 +114,10 @@ The file copies lines 34 to 100 of `config/schemas/codebase.yaml` unchanged: `fe
 collections:
   - name: home_folders
     type: document
-    lookup_fields: [path, parent]
+    lookup_fields: [entry, parent]
   - name: home_files
     type: document
-    lookup_fields: [path, parent, content_hash, state]
+    lookup_fields: [entry, parent, content_hash, state]
   - name: home_choices
     type: document
     lookup_fields: [node]
@@ -142,11 +146,19 @@ relation_order:
   - codebase_calls_edges
   - codebase_imports_edges
   - codebase_implements_edges
-  - home_contains_edges
-  - home_reading_edges
+  # The map is a graph, and it is not trained (g13, the owner's choice
+  # g13-map-in-training). To train on the folder tree, take the "# " off the
+  # two lines below. Nothing else in this file changes. The price: 8 KiB of
+  # feature memory for each map node in a training load (2,048 floats of 4
+  # bytes). The list only grows once a model is trained on a database, so
+  # the two lines cannot be taken out of that database again.
+  # - home_contains_edges
+  # - home_reading_edges
 ```
 
-Its header comment says four things. What the file is for. The apply command, `hades --db <database> schema apply config/schemas/home.yaml`, with `--force` once the database holds map rows (`schema_apply.rs:798`). Why the map relations are in `relation_order` (CLAUDE.md critical rule 4). Who writes which collection: the mapper writes folders, files and containing edges, the user writes choices, ingest writes reading edges.
+The two map relations are edge definitions and edges of the named graph `home_map`. That is what a traversal needs. They are the last two lines of the file, as comments, so the other answer to `g13-map-in-training` is a change of two lines. `schema_apply::validate` accepts an edge definition that `relation_order` does not name (`schema_apply.rs:435-453`).
+
+Its header comment says three things. What the file is for. The apply command, `hades --db <database> schema apply config/schemas/home.yaml`, with `--force` once the database holds map rows (`schema_apply.rs:798`). Who writes which collection: the mapper writes folders, files and containing edges, the user writes choices, ingest writes reading edges.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -154,11 +166,11 @@ In `schema_apply.rs`, with `include_str!("../../../config/schemas/home.yaml")` a
 
 - `home_yaml_parses_and_validates`: `parse` then `validate` return `Ok`.
 - `home_yaml_carries_the_code_layer_unchanged`: every collection of `codebase.yaml` is in `home.yaml` with the same name, type and lookup fields. The same holds for each edge definition and for `codebase_graph`. `feature_dim` and `model_type` are equal.
-- `home_yaml_keeps_the_code_relations_first`: `relation_order[..4]` equals the whole `relation_order` of `codebase.yaml`. `relation_order[4..]` equals `["home_contains_edges", "home_reading_edges"]`.
+- `home_yaml_leaves_the_map_out_of_training`: `relation_order` equals the whole `relation_order` of `codebase.yaml`. Both map relations are edge definitions, and both are edges of the named graph `home_map`. The last two lines of the file are `  # - home_contains_edges` and `  # - home_reading_edges`. With the `# ` taken off those two lines and nothing else changed, the text parses and validates, and `relation_order[4..]` equals `["home_contains_edges", "home_reading_edges"]`.
 
 In `tests/home_map.rs`:
 
-- `home_yaml_applies_to_an_empty_database`: after `with_home`, `RuntimeSchema::load` returns `Ok`. `relation_index("home_contains_edges") == Some(4)` and `relation_index("home_reading_edges") == Some(5)`. `list_indexes` shows a persistent index on `path` and on `parent` for `home_folders`, and on `path`, `parent`, `content_hash` and `state` for `home_files`. A second `apply` with `force: false` returns `Ok` with `collections_created == 0`.
+- `home_yaml_applies_to_an_empty_database`: after `with_home`, `RuntimeSchema::load` returns `Ok` with `num_relations == 4`. `relation_index("home_contains_edges")` and `relation_index("home_reading_edges")` are both `None`. `list_indexes` shows a persistent index on `entry` and on `parent` for `home_folders`, and on `entry`, `parent`, `content_hash` and `state` for `home_files`. `DaemonCommand::DbGraphList` names the graph `home_map` with both map relations in it. A second `apply` with `force: false` returns `Ok` with `collections_created == 0`.
 
 - [ ] **Step 2: Run them and see them fail**
 
@@ -202,8 +214,9 @@ pub const FILES: &str = "home_files";
 pub const CONTAINS: &str = "home_contains_edges";
 pub const ROOT_KEY: &str = "root";
 pub const MAX_BATCH_OPS: usize = 2_000;
-pub const MAX_MOVE_ROWS: usize = 20_000;
 pub const MAX_NAME_BYTES: usize = 255;
+/// How far a walk over the containing edges goes. See the decisions below.
+pub const MAX_DEPTH: u32 = 4_096;
 pub const LIST_DEFAULT_LIMIT: u32 = 1_000;
 pub const LIST_MAX_LIMIT: u32 = 2_000;
 pub const LIST_PAGE_BYTES: usize = 1024 * 1024;
@@ -217,7 +230,8 @@ pub fn name_refusal(name: &str) -> Option<&'static str>;  // None when the name 
 pub fn valid_number(text: &str) -> bool;                  // 1 to 20 ASCII digits
 pub fn valid_time(text: &str) -> bool;                    // 2026-12-24T10:11:12.123456789Z
 pub fn now_stamp() -> String;                             // the same shape, in UTC
-pub fn child_path(parent_path: &str, name: &str) -> String;
+pub fn entry_of(parent: &str, name: &str) -> String;       // "<parent key>/<name>", the stored lookup text
+pub fn child_path(parent_path: &str, name: &str) -> String; // made on read, never stored
 pub fn ext_of(name: &str) -> String;                      // lowercase, no dot, "" when none
 pub fn route_of(name: &str, link: bool) -> &'static str;  // "code", "document" or "unrouted"
 pub fn state_after_change(state: &str, size_or_time_changed: bool) -> &'static str;
@@ -256,7 +270,7 @@ pub struct ApplyParams {
 #[serde(deny_unknown_fields)]
 pub struct ListParams {
     pub folder: Option<String>,     // a folder's key
-    pub path: Option<String>,       // a folder's path below the home folder, "" for the home folder
+    pub path: Option<String>,       // a path below the home folder, "" for the home folder itself
     pub below: Option<bool>,        // with a folder: everything below it, not only what is in it
     pub kind: Option<String>,       // "folder" or "file"
     pub name: Option<String>,       // part of a name, letter case ignored
@@ -265,6 +279,7 @@ pub struct ListParams {
     pub date_field: Option<String>, // "first_seen", "mtime" or "gone_at"
     pub from: Option<String>,       // a time or the start of one, included
     pub to: Option<String>,         // a time or the start of one, not included
+    pub paths: Option<bool>,        // false leaves `path` out of every row
     pub limit: Option<u32>,
     pub cursor: Option<String>,
 }
@@ -273,13 +288,15 @@ pub struct ListParams {
 The rules, each a decision:
 
 - `name_refusal` returns `Some("a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte")` or `None`. Nothing else refuses a name.
-- `child_path("", name)` is the name. Otherwise it is the parent path, one slash, and the name.
+- `entry_of` is the parent's key, one slash, and the name. A key holds no slash, so the first slash splits it back for any name.
+- `child_path("", name)` is the name. Otherwise it is the parent path, one slash, and the name. It is used when a page is read. No path is stored.
+- `MAX_DEPTH` bounds every walk over the containing edges, because an AQL traversal needs a number. A path of 4,096 bytes holds at most 2,047 folders, and the mapper reads a folder by its full path. So the mapper cannot make a deeper row on Linux.
 - `ext_of` and `route_of` call `Path::new(name)`. A link is always `unrouted`.
 - `state_after_change`: `current` becomes `drifted` when size or time changed. Every other state stays.
 - `state_after_back`: `gone` becomes `drifted`. This step cannot check a hash, so it does not claim `current`.
 - `kept_when_gone` is false only for `mapped`.
 
-`apply_call.json` holds the arguments of one `home_apply` call: `revision` and five ops, one of each kind, with a folder node, a file node and a link. `list_reply.json` holds the `data` of one `home_list` reply: a folder row, a closed folder row, a file row and a link row, `revision`, `next` and `limits`.
+`apply_call.json` holds the arguments of one `home_apply` call: `revision` and five ops, one of each kind, with a folder node, a file node and a link. `list_reply.json` holds the `data` of one `home_list` reply: a folder row, a closed folder row, a file row and a link row, `revision`, `next` and `limits`. Each row has `parent`, `name` and `path`, and none has `entry`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -289,6 +306,7 @@ In `home::rules::tests`:
 - `a_map_key_is_never_changed_by_the_document_key_rule`: for 256 keys built from fixed byte patterns, `normalize_document_key(key) == key`. One of them ends in `1`, one in `f1`.
 - `names_are_refused_for_four_reasons_only`: accepts `my notes.md`, `R&D.txt`, `"na\u{ef}ve caf\u{e9}.pdf"`, `...`, `a.b`, `a_b`, `2501.12345v2`, a name with a line break, and a name of 255 bytes. Refuses the empty name, `.`, `..`, `a/b`, `"a\0b"` and a name of 256 bytes.
 - `a_path_is_the_parent_path_and_the_name`: `child_path("", "a") == "a"` and `child_path("a", "b c") == "a/b c"`.
+- `an_entry_is_the_parent_key_a_slash_and_the_name`: `entry_of("root", "a b") == "root/a b"`. For each accepted name of the test above, the text after the first slash of its entry is the name.
 - `ext_and_route_come_from_the_name`: `Notes.MD` gives `md` and `document`. `main.rs` gives `rs` and `code`. `LICENSE` gives the empty text and `unrouted`. `x.pdf` as a link gives `unrouted`.
 - `a_time_has_one_shape`: accepts `2026-12-24T10:11:12.123456789Z`. Refuses `+00:00` in place of `Z`, six digits after the point, and a date alone. `valid_time(&now_stamp())` holds.
 - `the_state_rules`: one assertion for each line of the three state rules above.
@@ -308,7 +326,7 @@ Expected: a compile error, because the module is missing.
 - [ ] **Step 4: Run them**
 
 Run: `cargo test -p hades-core --lib home::`
-Expected: 9 passed.
+Expected: 10 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -328,7 +346,7 @@ git commit -m "Add the home map rules and wire types (g13 step 1)"
 - Modify: `crates/hades-core/src/home/mod.rs`, `crates/hades-core/tests/home_map.rs`
 
 **Interfaces:**
-- Consumes: Task 2. `db::transaction::run` (`db/transaction.rs:25`), `dispatch::HandlerError` (`dispatch.rs:106`), `graph::load` (`graph/loader.rs:79`).
+- Consumes: Task 2. `db::transaction::run` (`db/transaction.rs:25`), `dispatch::HandlerError` (`dispatch.rs:106`). Two tests also call `dispatch::dispatch` with `DaemonCommand::DbGraphTraverse` (`dispatch.rs:1424`) and `graph::load` (`graph/loader.rs:79`). `home::apply` itself calls neither.
 - Produces:
 
 ```rust
@@ -341,12 +359,14 @@ The reply is `{"revision": 4, "applied": {"add": 2, "move": 0, "change": 1, "gon
 
 | Row | Fields |
 | --- | --- |
-| The home folder, `home_folders/root` | `_key`, `name` (empty), `path` (empty), `present`, `first_seen`, `revision`, `applied_at`, `applied_by` |
-| A folder | `_key`, `parent`, `name`, `path`, `dev`, `ino`, `btime` (when known), `first_seen`, `present`, `gone_at` (when gone), `closed` (when closed), `repo` |
-| A file | `_key`, `parent`, `name`, `path`, `dev`, `ino`, `btime` (when known), `first_seen`, `present`, `gone_at` (when gone), `size`, `mtime`, `ext`, `route`, `state`, `link` |
+| The home folder, `home_folders/root` | `_key`, `name` (empty), `present`, `first_seen`, `revision`, `applied_at`, `applied_by` |
+| A folder | `_key`, `parent`, `name`, `entry` (while present), `dev`, `ino`, `btime` (when known), `first_seen`, `present`, `gone_at` (when gone), `closed` (when closed), `repo` |
+| A file | `_key`, `parent`, `name`, `entry` (while present), `dev`, `ino`, `btime` (when known), `first_seen`, `present`, `gone_at` (when gone), `size`, `mtime`, `ext`, `route`, `state`, `link` |
 | A containing edge | `_key` (the child's key), `_from` (`home_folders/<parent>`), `_to` |
 
 An absent field is absent, not null. `revision` on the root row is the map revision that g11 reads.
+
+No row holds a path. `parent` and `name` are a row's place. `entry` is `entry_of(parent, name)`, and the lookup index on it finds the present row at a place in one read. A gone row keeps `parent` and `name` as its last place and has no `entry`, so its place is free.
 
 **The order of work.**
 
@@ -359,17 +379,17 @@ An absent field is absent, not null. `revision` on the root row is the map revis
 7. The ops run in order. Each must hold against the map as the earlier ops left it. The first that does not is refused as `invalid parameter 'ops': op {i} ({op}): {reason}. Nothing was applied`, and the transaction is dropped.
 8. When any row changed, `revision` goes up by one and `applied_at` and `applied_by` are set. `applied_by` is `params.caller`, or `local`. A batch that changed nothing leaves the revision alone.
 
-**What each op needs and does.**
+**What each op needs and does.** No op writes more than one row and one edge, beside the root row's revision.
 
 | Op | It does | Nothing happens when |
 | --- | --- | --- |
-| `add` | Inserts the row with `first_seen`, `present: true`, and for a file `ext`, `route` and `state: mapped`. Inserts its containing edge. | The key is in the map at the same parent, name and kind |
-| `move` | Sets `parent`, `name`, `path` and the edge's `_from`. For a folder, rewrites `path` on every row below, found by walking `home_contains_edges` outward from the folder. | Parent and name are already those |
+| `add` | Inserts the row with `entry`, `first_seen`, `present: true`, and for a file `ext`, `route` and `state: mapped`. Inserts its containing edge. | The key is in the map at the same parent, name and kind |
+| `move` | Sets `parent`, `name` and `entry` on the row, and `_from` on its edge. For a folder too, and whatever it holds: no row below is read or written. | Parent and name are already those |
 | `change` | Refreshes `dev`, `ino`, `btime`, and `size`, `mtime`, `link` or `closed`, `repo`. A file's state follows `state_after_change`. | Every value is already that |
-| `gone` | Removes a row and its edge when `kept_when_gone` is false, or when it is a folder with no row below. Otherwise sets `present: false`, `gone_at`, and for a file `state: gone`. | The key is not in the map, or the row is already gone |
-| `back` | Sets `present: true`, drops `gone_at`, refreshes as `change` does. A file's state follows `state_after_back`. | The row is present |
+| `gone` | Removes a row and its edge when `kept_when_gone` is false, or when it is a folder that no row names as `parent`. Otherwise sets `present: false` and `gone_at`, drops `entry`, and for a file sets `state: gone`. | The key is not in the map, or the row is already gone |
+| `back` | Sets `present: true`, sets `entry` again, drops `gone_at`, refreshes as `change` does. A file's state follows `state_after_back`. | The row is present |
 
-**The reasons a single op is refused.**
+**The reasons a single op is refused.** None of them depends on how many rows a folder holds.
 
 | Ops | When | `{reason}` |
 | --- | --- | --- |
@@ -380,13 +400,12 @@ An absent field is absent, not null. `revision` on the root row is the map revis
 | `add`, `change`, `back` | `closed` is not in `CLOSED_REASONS` | `closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings` |
 | `add` | The key is in the map at another parent, name or kind | `key {key} is already in the map at another place` |
 | `add`, `move`, `back` | The parent is not a present folder without `closed` | `parent {parent} is not an open folder in the map` |
-| `add`, `move` | Another row, present or gone, holds that parent and name | `'{name}' is already in folder {parent} as {other}` |
+| `add`, `move`, `back` | Another present row, a file or a folder, holds that parent and name | `'{name}' is already in folder {parent} as {other}` |
 | `move`, `change`, `back` | The key is not in the map | `key {key} is not in the map` |
 | `move`, `change` | The row is gone | `key {key} is gone from the home folder` |
-| `move` | The new parent is the row or below it | `a folder cannot move into itself` |
-| `move` | More than 20,000 rows are below | `the folder holds {n} rows below it and one move rewrites at most 20000` |
+| `move` | The new parent is the folder itself, or a folder below it | `a folder cannot move into itself` |
 | `change`, `back` | The node's kind is not the row's | `key {key} is a {kind}` |
-| `gone`, `change` | A folder goes or closes while it holds a present row | `folder {key} still holds present rows` |
+| `gone`, `change` | A folder goes or closes while a present row names it as `parent` | `folder {key} still holds present rows` |
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -396,19 +415,24 @@ All in `tests/home_map.rs`, each inside `with_home`. A small helper builds ops a
 - `the_same_batch_twice_changes_nothing_the_second_time`: the second call names revision 1. Its reply has `revision: 1` and `unchanged` equal to the op count. Every row is equal to what it was.
 - `a_stale_revision_is_refused_whole`: the error is the `CONFLICT` text above and no row was written.
 - `one_bad_op_refuses_the_whole_batch`: three ops, the second with the name `a/b`. The message starts `invalid parameter 'ops': op 1 (add):`. The first op's row is not stored and the revision did not move.
-- `names_of_any_spelling_are_stored_whole`: files named `my notes.md`, `R&D.txt`, `"na\u{ef}ve caf\u{e9}.pdf"`, `...`, `a.b`, `a_b`, `2501.12345v2` and `2501.12345` in one folder. Eight rows with eight keys. Each row's `name` and `path` are equal to what was sent, byte for byte. An equality query on `path` finds each one.
-- `a_second_row_at_one_place_is_refused` and `a_reused_key_at_another_place_is_refused`.
+- `names_of_any_spelling_are_stored_whole`: files named `my notes.md`, `R&D.txt`, `"na\u{ef}ve caf\u{e9}.pdf"`, `...`, `a.b`, `a_b`, `2501.12345v2` and `2501.12345` in one folder. Eight rows with eight keys. Each row's `name` is equal to what was sent, byte for byte. Its `entry` is the folder's key, a slash and that name. An equality query on `entry` finds each one.
+- `a_second_row_at_one_place_is_refused`: a second file of one name in one folder, and a folder named as a present file there. Both are refused.
+- `a_reused_key_at_another_place_is_refused`.
+- `a_gone_row_frees_its_place`: one file row is inserted by hand with `state: "current"`. After `gone` it has no `entry`. An `add` of a folder with the same name in the same folder is accepted. A `back` of the file is then refused, and the reason starts with the file's name and `is already in folder`.
 - `an_add_under_a_closed_folder_is_refused`.
-- `a_file_move_keeps_its_key_and_changes_parent_name_path_and_edge`.
-- `a_folder_move_keeps_every_key_below_and_rewrites_the_paths`: the tree holds `a/b/c.txt`, `a/d.txt`, `ab/e.txt`, `a b/f.txt` and `"a/\u{e9}t\u{e9}/g.txt"`. Folder `a` moves to `z/a2`. The paths below become `z/a2/b/c.txt`, `z/a2/d.txt` and `"z/a2/\u{e9}t\u{e9}/g.txt"`. `ab/e.txt` and `a b/f.txt` did not change. No key changed.
-- `a_folder_cannot_move_into_itself`.
-- `a_folder_move_at_the_row_cap_fits_one_transaction`: 20,000 file rows and edges are inserted below one folder with `crud::insert_documents`. One move succeeds and a sampled row has its new path. With one more row the move is refused with the count.
-- `gone_removes_a_mapped_file_and_keeps_a_read_one`: one file row is inserted by hand with `state: "current"`. After `gone` on both files, the mapped one and its edge are absent. The read one has `present: false`, a `gone_at`, and `state: "gone"`. After `back` it has `present: true`, `state: "drifted"`, and no `gone_at`.
+- `a_file_move_keeps_its_key_and_changes_parent_name_entry_and_edge`.
+- `a_folder_move_writes_one_row_and_one_edge`: the tree holds `a/b/c.txt`, `a/d.txt`, `ab/e.txt`, `a b/f.txt` and `"a/\u{e9}t\u{e9}/g.txt"`. Folder `a` moves to `z/a2`. Its row has `z`'s key as `parent`, the name `a2` and the matching `entry`. Its edge has `z` as `_from`. Every other row and every other edge has the `_key` and the `_rev` it had before the move.
+- `a_folder_cannot_move_into_itself`: into itself, and into a folder two levels below it. In one batch, `x` moves into `y` and then `y` moves into `x`, and the second op is refused.
+- `a_folder_move_with_more_below_than_one_transaction_holds`: one folder holds 100,000 file rows and their edges, inserted with `crud::insert_documents` in chunks of 5,000. Each name is 200 bytes. By arithmetic the rows are about 70 MiB, and one transaction holds 32 MiB (`db/transaction.rs:81`). The test reads the `_key` and `_rev` of every row below. One `move` of the folder succeeds. The folder's row and edge are at the new place. The `_key` and `_rev` of every row below are what they were. The revision went up by one.
+- `gone_removes_a_mapped_file_and_keeps_a_read_one`: one file row is inserted by hand with `state: "current"`. After `gone` on both files, the mapped one and its edge are absent. The read one has `present: false`, a `gone_at`, `state: "gone"` and no `entry`. After `back` it has `present: true`, `state: "drifted"`, its `entry`, and no `gone_at`.
 - `a_folder_with_present_rows_cannot_go_or_close`.
 - `a_change_refreshes_metadata_and_drifts_a_read_file`.
-- `stored_rows_hold_exactly_these_fields`: the key sets of the root row, an open folder, a closed folder, a file, a link and an edge equal the table above.
+- `stored_rows_hold_exactly_these_fields`: the key sets of the root row, an open folder, a closed folder, a file, a link, a gone file and an edge equal the table above. No row has a field named `path`.
 - `the_caller_is_recorded_on_the_root_row`: with `caller: Some("laptop")` the root row has `applied_by: "laptop"`.
-- `a_map_written_by_apply_loads_through_graph_load`: a map of two folders and three files. `RuntimeSchema::load` then `graph::load` return `Ok`. The id map holds six nodes, the root included. The graph holds five edges, all with relation index 4. `collection_names` holds `home_folders` and `home_files`. No node has an embedding.
+- `a_traversal_over_the_named_graph_returns_the_map`: a map of two folders and three files, written by `home::apply`. Through `dispatch::dispatch`, a `DaemonCommand::DbGraphTraverse` from `home_folders/root`, outbound, depth 1 to 5, with `graph: Some("home_map")`, returns five results. Their vertices are the two folder rows and the three file rows. Each result's edge is in `home_contains_edges` and has the vertex's key as its own key. `DaemonCommand::DbGraphNeighbors` on one folder returns the rows directly inside it. The same traversal with no `graph` is refused, and the text names `codebase_graph` and `home_map`.
+- `a_graph_load_holds_no_map_node`: the same map, and beside it one row in `codebase_files`, one in `codebase_symbols` and one edge in `codebase_defines_edges`, inserted by hand as `tests/graph_loader.rs:22-50` inserts its rows. `RuntimeSchema::load` then `graph::load` return `Ok`. `schema.meta.num_relations` is 4. The graph holds two nodes and one edge. No collection name in `id_map.nodes_by_collection()` starts with `home_`.
+
+The traversal in the first of those two is `handlers::db_graph_traverse` (`dispatch.rs:3441`). The MCP tools `graph_traverse` (`mcp_server.rs:1810`) and `graph_neighbors` (`mcp_server.rs:1787`) both end in it, the second through `db_graph_neighbors` (`dispatch.rs:3562`). Its query is `FOR v, e IN ... GRAPH @graph` (`dispatch.rs:3476`), and it takes the graph's name from the call or from the Gharial list (`dispatch.rs:3394`). `dispatch.rs` does not name `relation_order` anywhere. Nothing in this plan's code calls `graph::load`: its callers are `graph_embed_update.rs:96` and `hades-prefetch/src/prefetcher.rs:414`, both training.
 
 - [ ] **Step 2: See them fail**
 
@@ -417,14 +441,21 @@ Expected: a compile error, because `home::apply` is missing.
 
 - [ ] **Step 3: Write `home/apply.rs`**
 
-Read what the batch touches, check the ops against a working copy in memory, then write. A batch of 2,000 ops must not make 2,000 round trips for reads. The checks come before the first write, so a refusal leaves the transaction empty.
+Read what the batch touches, check the ops against a working copy in memory, then write. A batch of 2,000 ops must not make 2,000 round trips for reads. The reads are a few queries:
+
+- the rows of every key an op names,
+- the present rows at every `entry` an op would take, in both collections,
+- for each folder that goes or closes, whether any row names it as `parent`, and whether a present one does,
+- for each folder `move`, the folders above its new parent. This is one traversal for the batch, inbound over `home_contains_edges`, to depth `MAX_DEPTH`.
+
+The check for a folder moving into itself then walks the working copy. So it sees the moves that came earlier in the same batch. The checks come before the first write, so a refusal leaves the transaction empty.
 
 - [ ] **Step 4: See them compile, and run them in CI**
 
 Run: `cargo test -p hades-core --test home_map --no-run`
 Expected: it compiles.
 CI: `python3 scripts/test_isolated_database.py --docker --contract home_map`
-Expected: every test of Tasks 1 and 3 passes. If `a_folder_move_at_the_row_cap_fits_one_transaction` fails on the transaction size, lower `MAX_MOVE_ROWS` to a number that passes, and change the two texts that name it.
+Expected: every test of Tasks 1 and 3 passes.
 
 - [ ] **Step 5: Commit**
 
@@ -435,9 +466,9 @@ git commit -m "Apply a batch of map changes in one transaction (g13 step 1)"
 
 ---
 
-### Task 4: `home::list` and `home::revision`
+### Task 4: `home::list`, `home::paths` and `home::revision`
 
-**Proof:** local for three tests, CI for seven.
+**Proof:** local for four tests, CI for twelve.
 
 **Files:**
 - Create: `crates/hades-core/src/home/list.rs`
@@ -449,26 +480,55 @@ git commit -m "Apply a batch of map changes in one transaction (g13 step 1)"
 
 ```rust
 pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<serde_json::Value, HandlerError>;
+/// The path below the home folder of each folder key given, made on read.
+/// The home folder's own path is "". Build steps 2 and 3 and g10 call this.
+pub async fn paths(pool: &ArangoPool, folders: &[String]) -> Result<HashMap<String, String>, HandlerError>;
 /// The map revision. 0 before the first batch. g11's summary reads this.
 pub async fn revision(pool: &ArangoPool) -> Result<u64, HandlerError>;
-pub(crate) fn row(kind: &str, stored: serde_json::Value) -> serde_json::Value;
+pub(crate) fn row(kind: &str, stored: serde_json::Value, folder_path: Option<&str>) -> serde_json::Value;
+pub(crate) fn path_of_chain(names_upward: &[String]) -> String;
 pub(crate) fn take_page(rows: Vec<serde_json::Value>, limit: usize, budget: usize) -> (Vec<serde_json::Value>, bool);
 pub(crate) fn parse_cursor(text: &str) -> Option<(&str, &str)>;
 ```
 
 The reply is `{"revision": 4, "rows": [...], "next": "files:0a1b..." , "limits": {"batch_ops": 2000, "list_limit": 2000}}`. `next` is null on the last page.
 
+**How a path is made.** No row stores one. `paths` runs one query for all the folder keys it is given:
+
+```aql
+FOR k IN @keys
+  RETURN { key: k, names: (
+    FOR v IN 0..@max_depth INBOUND CONCAT("home_folders/", k) home_contains_edges
+      OPTIONS { order: "bfs" }
+      RETURN v.name ) }
+```
+
+The names come from the folder up to the home folder, whose name is empty. `path_of_chain` turns them round, drops the empty one and joins them with `/`. `list` calls `paths` once for a page, with the distinct `parent` keys of its rows. A row's `path` is `child_path` of its folder's path and its own name. A gone row gets the path of its last place.
+
+**What it costs.** These are counts of steps. Nothing was timed.
+
+| Call | Work on the backend |
+| --- | --- |
+| A page of the rows in one folder | One walk up, as many edge steps as the folder is deep |
+| A page of 2,000 rows from 2,000 folders, each ten deep | 20,000 edge steps, in one query |
+| The same page with `paths: false` | No walk |
+| `path` given, ten parts | Ten indexed reads on `entry`, before the page is read |
+| `below: true` | Each page walks every row below the folder |
+
 The decisions:
 
-- A row is the stored row without `_id` and `_rev`, plus `kind` (`folder` or `file`). The root row is never a row.
+- A row is the stored row without `_id`, `_rev` and `entry`, plus `kind` (`folder` or `file`) and `path`. With `paths: false` it has no `path`. The mapper asks that way. The root row is never a row.
 - Rows come as folders in key order, then files in key order. The cursor is `folders:<key>` or `files:<key>`, the last key of the page.
-- With no `folder` and no `path`, the whole map is paged. With one of them, the rows directly inside that folder. With `below: true`, everything below it, matched by the start of `path`.
+- With no `folder` and no `path`, the whole map is paged in key order.
+- With `folder`, the rows directly inside that folder, found by the lookup index on `parent`.
+- With `path`, the row at that path is found first. The path is split at `/`. Each part is one equality read on `entry` in `home_folders`, starting from `root`. The last part is also read in `home_files`. Only present rows have an `entry`, so a path leads only through present rows. When the path names a folder, the call goes on as with `folder`. When it names a file, the reply holds that file's one row, whatever the filters say.
+- With `below: true`, everything below the folder. It is a traversal outward from the folder over `home_contains_edges`, to depth `MAX_DEPTH`, sorted by key inside each of the two kinds. It is never a match on text.
 - `ext`, `state`, and `date_field: mtime` are about files. With any of them, no folder is returned.
 - `name` matches a part of the name, letter case ignored. `from` and `to` compare as text, so `2026-12` is a valid start.
 - A page ends at `limit` rows or at 1 MiB of rows, whichever comes first. It always holds one row at least.
 - `limit` outside 1 to 2,000 is `HandlerError::InvalidLimit`.
 - These are `INVALID_PARAMS`, with the parameter named: `folder` and `path` together (`folder and path name the same thing and one call takes one of them`), a `kind`, `state` or `date_field` outside its list, `from` or `to` without `date_field`, and a cursor that does not parse (`the cursor is not one this operation returned`).
-- A `folder` or `path` that names no folder is `HandlerError::NodeNotFound`, with `home_folders/{key}` or `home folder at path '{path}'`.
+- A `folder` that names no folder is `HandlerError::NodeNotFound` with `home_folders/{key}`. A `path` that names no present row is `NodeNotFound` with `home map row at path '{path}'`.
 - A missing collection is the `NOT_FOUND` of Task 3, item 4 of its order of work.
 
 - [ ] **Step 1: Write the failing tests**
@@ -477,13 +537,19 @@ Local, in `home::list::tests`:
 
 - `take_page_stops_at_the_byte_budget_and_keeps_one_row_at_least`.
 - `a_cursor_round_trips_and_a_bad_one_is_refused`.
-- `rows_match_the_reply_fixture`: `row` over the four stored rows of `list_reply.json` gives its four rows.
+- `a_chain_of_names_becomes_a_path`: `["c d", "b", "a", ""]` gives `a/b/c d`. `[""]` gives the empty text.
+- `rows_match_the_reply_fixture`: `row` over the four stored rows of `list_reply.json`, each with its folder's path, gives its four rows. A stored `entry` is not in a row.
 
 CI, in `tests/home_map.rs`:
 
 - `list_pages_the_whole_map_without_the_root`: 25 rows read with `limit: 10` come as three pages, each row once, the root never.
-- `list_gives_what_a_folder_holds_by_key_and_by_path`.
+- `list_gives_what_a_folder_holds_by_key_and_by_path`: both calls give the same rows. Each row's `path` is the folder's path, a slash and the row's name. The folder's path holds a space and a letter outside ASCII.
+- `a_path_that_names_a_file_gives_that_one_row`: for a file three folders deep. A path with one wrong part is `NOT_FOUND`.
 - `list_below_a_folder_takes_only_its_subtree`: with the siblings `a`, `ab` and `a b`.
+- `a_row_below_a_moved_folder_lists_at_its_new_path`: the tree and the move of Task 3's `a_folder_move_writes_one_row_and_one_edge`. Afterwards `path: "z/a2"` with `below` gives `z/a2/b/c.txt`, `z/a2/d.txt` and `"z/a2/\u{e9}t\u{e9}/g.txt"`, with the keys they had. `path: "a"` is `NOT_FOUND`. `ab/e.txt` and `a b/f.txt` list where they were.
+- `rows_hold_no_entry_and_paths_can_be_left_out`: no row of any page has `entry`. With `paths: false` no row has `path`.
+- `a_gone_row_lists_at_its_last_place`.
+- `paths_for_a_page_of_2000_folders_ten_deep`: a chain of ten folders with 2,000 folders in the last one, inserted by hand. `paths` over the 2,000 keys gives 2,000 paths of eleven parts each.
 - `list_filters_by_name_part_extension_state_kind_and_dates`.
 - `a_page_never_passes_one_mebibyte`: 2,000 files with names of 255 bytes, `limit: 2000`. The serialized `rows` are at most 1 MiB and `next` is set.
 - `list_on_a_database_without_the_schema_names_the_schema_file`: on `with_temp_db` with no schema, the code is `NOT_FOUND` and the text holds `config/schemas/home.yaml`.
@@ -499,7 +565,7 @@ Expected: a compile error.
 - [ ] **Step 4: Run them**
 
 Run: `cargo test -p hades-core --lib home::`
-Expected: 12 passed.
+Expected: 14 passed.
 CI: `python3 scripts/test_isolated_database.py --docker --contract home_map`
 
 - [ ] **Step 5: Commit**
@@ -602,23 +668,23 @@ git commit -m "Route home.list and home.apply through dispatch and the service (
 
 **Interfaces:**
 - Consumes: Task 5. `HadesMcpServer::run` (`mcp_server.rs:1238`), `db_field_doc!` (`:837`).
-- Produces: `HomeListArgs` with `db` and the twelve fields of `ListParams`, and `HomeApplyArgs { db: Option<String>, revision: u64, ops: Vec<serde_json::Value> }`. Both derive `serde::Deserialize` and `schemars::JsonSchema`.
+- Produces: `HomeListArgs` with `db` and the thirteen fields of `ListParams`, and `HomeApplyArgs { db: Option<String>, revision: u64, ops: Vec<serde_json::Value> }`. Both derive `serde::Deserialize` and `schemars::JsonSchema`.
 
 The tool count goes from 26 to 28. Provisioning tools go from seven to eight.
 
 The description of `home_list`:
 
-> The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account.
+> The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account.
 
 The description of `home_apply`:
 
-> Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A folder move rewrites the path of every row below it, at most 20000 rows. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database.
+> Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database.
 
 Each argument's description is one plain statement, for example `ops`: "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
 
 One paragraph joins the server instructions, before "Ownership:":
 
-> Home map: a client with its own database account may hold a map of its home folder, one row for each folder and file. `home_list` pages it, and `db_get`, `db_lookup`, `graph_neighbors` and `graph_traverse` on the graph `home_map` read it too. The map holds names, sizes and times, never file content. `home_apply` writes it and needs provisioning.
+> Home map: a client with its own database account may hold a map of its home folder, one row for each folder and file. `home_list` pages it, takes a folder or a file by path, and gives each row's path. `db_get`, `db_lookup`, `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored rows, which hold a folder key and a name and no path. A traversal with no graph named is refused while the database holds two graphs. The map holds names, sizes and times, never file content. `home_apply` writes it and needs provisioning.
 
 The coverage table in `docs/model-operation-vocabulary.md` gains one row: `home_folders`, `home_files` and `home_contains_edges`, read by `home_list`, `db_get`, `db_lookup`, `graph_neighbors` and `graph_traverse`.
 
@@ -629,9 +695,9 @@ The coverage table in `docs/model-operation-vocabulary.md` gains one row: `home_
 In `mcp_protocol_tests.rs`:
 
 - The counts at `:474` and `:489` become 28, and `:399` becomes `> 28`.
-- `home_list_reaches_the_dispatcher_with_its_filters`: a call with `path`, `below`, `ext` and `limit` gives one `DaemonCommand::HomeList` with those four values.
+- `home_list_reaches_the_dispatcher_with_its_filters`: a call with `path`, `below`, `ext`, `paths` and `limit` gives one `DaemonCommand::HomeList` with those five values.
 - `home_apply_reaches_the_dispatcher_with_the_fixture_ops`: the arguments are `crates/hades-core/testdata/home/apply_call.json`, read with `include_str!`. The dispatcher sees one `DaemonCommand::HomeApply` with the same `revision` and the same five ops, and `caller` is not taken from the arguments.
-- `the_new_refusals_read_as_a_catalog` gains the three texts of Task 5, the `NOT_FOUND` and `CONFLICT` texts of Task 3, and every `{reason}` of Task 3's table.
+- `the_new_refusals_read_as_a_catalog` gains the three texts of Task 5, the `NOT_FOUND` and `CONFLICT` texts of Task 3, every `{reason}` of Task 3's table, and the two `INVALID_PARAMS` texts and the `home map row at path` text of Task 4.
 
 In `mcp_server.rs`: the counts at `:3223` and `:3602` become 28, and the sorted list at `:3243-3276` gains `home_apply` and `home_list`.
 
@@ -639,7 +705,7 @@ In `codebase_lifecycle.rs`, a block in `account_wall_over_mcp` before its last c
 
 - The test makes `home_folders`, `home_files` and `home_contains_edges` in alpha's database with alpha's own client.
 - alpha's `home_list` gives `revision: 0` and no rows.
-- alpha's `home_apply` with one folder and one file gives `revision: 1`. alpha's `home_list` then gives those two rows.
+- alpha's `home_apply` with one folder and one file gives `revision: 1`. alpha's `home_list` then gives those two rows, each with its `path`.
 - alpha's own ArangoDB client reads the file row in alpha's database. So the write ran as alpha's account.
 - beta, a `read` client, is refused `home_apply` with `ACCESS_DENIED`.
 - beta's `home_list` with `db` set to alpha's database is refused with `database '{name}' is not held for this client (held: {own})`.
@@ -683,14 +749,14 @@ Tasks 7 to 9 need Tasks 2 and 6 only for the two fixture files and the tool name
 - Modify: `crates/hades-frontend/Cargo.toml`, `crates/hades-frontend/src/main.rs:11-17` (one `mod` line)
 
 **Interfaces:**
-- Consumes: the wire the test client speaks at `crates/hades-cli/tests/codebase_lifecycle.rs:386-477`, and the three key exchange groups of `mcp_tls.rs:49-57`.
+- Consumes: the wire the test client speaks at `crates/hades-cli/tests/codebase_lifecycle.rs:386-477`, the three key exchange groups of `mcp_tls.rs:49-57`, and the rules of the g9 design, section 5.2.
 - Produces:
 
 ```rust
 /// What the front end holds to reach its endpoint. One folder, as the g9 design lays it out.
 pub struct Identity {
     token: Token,                                        // no Debug, no Display
-    endpoint_cert: rustls_pki_types::CertificateDer<'static>,
+    endpoint_certs: Vec<rustls_pki_types::CertificateDer<'static>>,  // every one is a pin
     client: Option<ClientIdentity>,
 }
 /// The client's own certificate and key. g9's first build step fills this in.
@@ -716,23 +782,30 @@ pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(70);
 ```
 
-This is the one MCP client of the front end. g9's second build step extends it for the viewer. It holds nothing about the map.
+This is the one MCP client of the front end, and the g9 design owns its rules (its section 5.2). g9's second build step extends it for the viewer. It holds nothing about the map.
 
-The identity folder:
+g9's first step fills the seam in its last task (g9 design, "Proposed build steps"). The rest of that step touches other crates. So it and this task can be built in either order.
+
+The identity folder, with the names of the g9 design:
 
 | File | Read in this plan | What it is |
 | --- | --- | --- |
-| `client.token` | yes | The bearer token. One trailing line break is dropped. |
-| `endpoint.crt` | yes | The endpoint's own certificate, in PEM. The first certificate in it is the pin. |
-| `client.crt`, `client.key` | no | The seam. `client_identity` does not open them. |
+| `client.token` | yes | The bearer token, on one line. One trailing line break is dropped. |
+| `client.crt`, `client.key` | no | The client's certificate and its key, in PEM. This is the seam. `client_identity` does not open them. |
+| `endpoint.crt` | yes | The endpoint's own certificate, in PEM. Every certificate in this file is a pin. |
 
 The decisions:
 
 - `load_identity` refuses a `client.token` that is missing, is not a regular file, is empty, or has any permission for group or others. The last text is `{file} is readable by other users (mode {mode}), and the mode it needs is 0600`. No text holds the token.
+- `load_identity` refuses an `endpoint.crt` that is missing or holds no certificate. It keeps every certificate in the file, so an old and a new endpoint certificate can sit there while one is changed.
 - The token type has no `Debug` and no `Display` that shows it. `Identity` prints as `Identity { .. }`.
 - The endpoint must start with `https://`. Another scheme is refused before any connection.
 - `tls_config`: TLS 1.3 only. The provider is aws-lc-rs with exactly `X25519MLKEM768`, `SECP256R1MLKEM768` and `SECP384R1MLKEM1024`. ALPN is `http/1.1`.
-- The server check is a pin. A `ServerCertVerifier` accepts the handshake only when the server's certificate is equal, byte for byte, to the one in `endpoint.crt`. `verify_tls13_signature` calls `rustls::crypto::verify_tls13_signature` with the provider's algorithms. `verify_tls12_signature` always fails. Call 2 says why the standard verifier cannot be used.
+- The server check is a pin, in the three parts the g9 design gives it:
+  1. The certificate the server sent must equal, byte for byte, a certificate in `endpoint.crt`. Any other ends the handshake.
+  2. `rustls` then hands the verifier the server's handshake signature. The verifier passes it to `rustls::crypto::verify_tls13_signature`, with the provider's algorithms and the certificate the server sent. A server that presents the pinned certificate without its key fails here.
+  3. Nothing else is read: no name, no date, no flag and no system root.
+- **The custom verifier delegates the signature checks to the crypto provider and never answers them itself.** `verify_tls13_signature` and `verify_tls12_signature` each call the `rustls::crypto` function of the same name (`rustls` 0.23.49, `crypto/mod.rs:15`). `supported_verify_schemes` comes from the provider. The non-test code never calls `HandshakeSignatureValid::assertion()`. The endpoint's certificate is public, so a check of the bytes alone accepts anyone who has a copy. The g9 design's probe showed it: with the signature check taken out, a server without the key was served.
 - The seam: `tls_config` matches on `identity.client`. `None` ends the builder with `with_no_client_auth()`. `Some` ends it with `with_client_auth_cert`. That match is the only place g9 touches for the certificate.
 - The session is the one the test client at `codebase_lifecycle.rs:386-418` opens: `initialize`, then `notifications/initialized`, then `tools/call`. Each request carries the bearer token, `accept: application/json, text/event-stream` and `mcp-protocol-version`. A reply is JSON or an event stream, and is read up to `MAX_REPLY_BYTES`.
 - `connect` calls `orient` and keeps `data.database`. `call` adds that name as `db` to every call.
@@ -749,8 +822,12 @@ In `mcp_client::tests`. A helper starts a loopback TLS listener with a certifica
 - `the_token_is_in_no_debug_output_and_no_error`: the `Debug` text of `Identity`, and the text of every error these tests produce, do not hold the token.
 - `the_seam_reads_no_client_certificate_yet`: with `client.crt` and `client.key` present in the folder, `client_identity` returns `Ok(None)`.
 - `a_plain_http_endpoint_is_refused_before_any_connection`.
-- `the_pinned_certificate_is_accepted_though_it_is_marked_as_a_ca`: `connect` succeeds.
+- `the_pinned_certificate_is_accepted_with_a_ca_mark_a_past_end_date_and_another_name`: the listener's certificate has all three, and `connect` succeeds.
 - `another_certificate_for_the_same_address_is_refused`.
+- `a_server_that_presents_the_pinned_certificate_without_its_key_is_refused`: the listener hands out the pinned certificate with another key. `with_single_cert` refuses such a pair (`rustls` 0.23.49, `server/builder.rs:70`). So the test builds a `CertifiedKey::new` (`crypto/signer.rs:180`) and gives it through `with_cert_resolver` (`server/builder.rs:102`). `connect` fails, and the listener saw no MCP request.
+- `with_two_pins_both_servers_are_accepted`: `endpoint.crt` holds two certificates. A listener with the first and a listener with the second are both accepted.
+- `an_endpoint_file_with_no_certificate_is_refused`.
+- `the_verifier_never_asserts_a_signature_itself`: the text of `mcp_client.rs` before its test module does not hold `HandshakeSignatureValid::assertion`.
 - `a_server_without_the_hybrid_groups_is_refused`: the listener offers only `X25519`.
 - `connect_learns_the_database_and_every_call_names_it`: the listener's `orient` names `laptop_kb`. A later `call("home_list", json!({}))` arrives with `db: "laptop_kb"` and the bearer token.
 - `a_reply_as_an_event_stream_is_read`.
@@ -767,7 +844,9 @@ Expected: a compile error.
 - [ ] **Step 4: Run them**
 
 Run: `cargo test -p hades-frontend --bin hades-viewer mcp_client::`
-Expected: 12 passed.
+Expected: 16 passed.
+
+Then prove the test that guards the second half of the pin. Replace the body of the verifier's `verify_tls13_signature` with `Ok(HandshakeSignatureValid::assertion())`. Run `cargo test -p hades-frontend --bin hades-viewer mcp_client::`. Expected: `a_server_that_presents_the_pinned_certificate_without_its_key_is_refused` and `the_verifier_never_asserts_a_signature_itself` fail. Put the delegation back by editing the file, and run the tests again. Expected: 16 passed. The commit message names the file and line of the delegation.
 
 - [ ] **Step 5: Commit**
 
@@ -903,7 +982,7 @@ git commit -m "Walk a folder into map entries, with closed and private folders (
 
 ```rust
 // map/wire.rs
-pub struct StoredRow { /* the fields of a home_list row the comparison reads */ }
+pub struct StoredRow { /* key, kind, parent, name, present and metadata. No path. */ }
 pub struct Stored { pub revision: u64, pub rows: Vec<StoredRow>, pub batch_ops: usize }
 pub fn read_page(data: &serde_json::Value) -> anyhow::Result<(u64, Vec<StoredRow>, Option<String>, usize)>;
 pub fn add_op(key: &str, parent: &str, entry: &Entry) -> serde_json::Value;
@@ -922,7 +1001,7 @@ pub(crate) trait MapBackend {
     async fn list(&self, cursor: Option<String>) -> Result<serde_json::Value, ToolError>;
     async fn apply(&self, revision: u64, ops: &[serde_json::Value]) -> Result<serde_json::Value, ToolError>;
 }
-impl MapBackend for McpClient { /* home_list with limit 2000, home_apply */ }
+impl MapBackend for McpClient { /* home_list with limit 2000 and paths false, home_apply */ }
 pub struct Summary { /* serializes to the JSON below */ }
 pub async fn run<B: MapBackend>(backend: &B, walk: Walk, dry_run: bool) -> anyhow::Result<Summary>;
 pub fn new_key() -> String;   // 16 random bytes as 32 lowercase hex characters
@@ -934,16 +1013,19 @@ The mode:
 hades-viewer map --mcp-endpoint <https URL> --identity-dir <DIR> [--root <DIR>] [--settings <FILE>] [--dry-run]
 ```
 
-`--mcp-endpoint` and `--identity-dir` also read `HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR`. No flag and no variable takes a token. `--root` defaults to the home folder. `--settings` defaults to `~/.config/hades/map.yaml`, and that default may be absent.
+`--mcp-endpoint` and `--identity-dir` also read `HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR`. No flag and no variable takes a token or a key. These are the names of the g9 design, section 5.2. `--root` defaults to the home folder. `--settings` defaults to `~/.config/hades/map.yaml`, and that default may be absent.
 
-**The comparison**, design section 1:
+**The comparison**, design section 1. A stored row's place is its `parent` key and its `name`. The comparison builds no path, and it reads none from the backend.
 
-1. A walked entry and a stored row with the same path and kind are the same node. A present row with other metadata is a `change`. A gone row is a `back`.
-2. A stored row whose path now holds the other kind is `gone`, with every stored row below it. The walked entry is an `add`.
-3. A walked entry with no stored path, and one present stored row whose path is not on disk, are a `move` when they have the same kind, device, inode and birth time, and no third entry or row shares those three values. With no birth time, a file must also have the same size and time, and a folder is never matched. A row below a kind change of rule 2 is never matched.
-4. A folder is matched before anything inside it. What is below a moved folder is then compared at its new place.
-5. Every walked entry left is an `add` with a new key. Every present stored row left is a `gone`.
-6. Two walked folders with the same device and inode mean the tree changed during the walk. `diff` returns `WalkChanged` and nothing is sent.
+1. The root entry is the root row. Folders are settled from the top down, a folder before anything inside it. Inside a walked folder that is settled as the stored row F, a walked entry and a present stored row with `parent` F, the same name and the same kind are the same node. Other metadata is a `change`.
+2. A present stored row at that place of the other kind is `gone`, with every stored row below it. The walked entry stays unmatched.
+3. An unmatched walked entry is a `back` when exactly one gone row of its kind has that place as its last place. With two or more such rows it is not matched here.
+4. An unmatched walked folder and a present stored folder that nothing has matched so far are a `move` when they have the same device, inode and birth time, and no other entry or row shares those three values. With no birth time a folder is never matched. The entries inside it are then compared under rule 1 with the rows that name that folder as `parent`, wherever the folder now sits.
+5. A file is matched by identity only when every folder is settled and every file has been compared by place. An unmatched walked file and a present stored file that nothing has matched are a `move` under the conditions of rule 4. With no birth time they must also have the same size and time. A row below a kind change of rule 2 is never matched.
+6. Every walked entry left is an `add` with a new key. Every present stored row left is a `gone`.
+7. Two walked folders with the same device and inode mean the tree changed during the walk. `diff` returns `WalkChanged` and nothing is sent.
+
+Entries at one depth are taken in the byte order of their names. So one walk and one stored map always give the same plan.
 
 **The order of the ops.** First the `gone` ops of rule 2, deepest first. Then one op for each walked entry that needs one, parents before children. Then every other `gone`, deepest first. Every prefix of this list leaves a valid map, so a run that is cut short is finished by the next run.
 
@@ -982,22 +1064,26 @@ In `map::diff::tests`, with walks and stored maps built by hand:
 - `an_edited_file_is_a_change` and `a_deleted_file_is_gone`.
 - `a_renamed_file_is_a_move_and_keeps_its_key`.
 - `a_moved_folder_is_one_move_and_nothing_below_it_is_sent`.
+- `a_renamed_top_folder_is_one_op`: the stored map holds 20,000 files below one top folder. The walk has that folder under another name. The plan is one op, a `move`.
+- `what_is_inside_a_moved_folder_is_matched_by_its_key`: a folder moved and one file inside it edited. The plan is one `move` and one `change`.
+- `a_file_saved_by_moving_the_old_one_aside_keeps_its_key`: the stored `a.pdf` has inode 5. The walk has `a.pdf.bak` with inode 5 and `a.pdf` with inode 9. `a.pdf` is a `change` under the stored key, and `a.pdf.bak` is an `add`.
 - `a_file_moved_out_of_a_deleted_folder_keeps_its_key`: its `move` comes before the folder's `gone`.
 - `a_file_moved_into_a_new_folder_follows_that_folders_add`.
 - `a_file_replaced_by_a_folder_of_the_same_name_is_gone_then_add`.
-- `a_gone_row_whose_path_returns_is_back`.
+- `a_gone_row_whose_place_fills_again_is_back`.
+- `two_gone_rows_at_one_place_are_an_add`.
 - `two_hard_links_are_two_rows_and_never_a_move`: two entries share a device and inode. One stored row with those values vanished. No `move` is made.
 - `a_reused_inode_with_another_birth_time_is_gone_and_add`.
 - `without_a_birth_time_a_file_needs_size_and_time_and_a_folder_never_moves`.
 - `two_folders_with_one_identity_stop_the_run`.
-- `every_prefix_of_the_ops_leaves_a_valid_map`: the ops of five mixed cases are applied one at a time to a model of Task 3's rules, and none is refused.
+- `every_prefix_of_the_ops_leaves_a_valid_map`: the ops of six mixed cases are applied one at a time to a model of Task 3's rules, and none is refused. One case is a read file replaced by a folder of the same name.
 
 In `map::run::tests`, with a `MapBackend` held in memory that keeps every request body:
 
 - `a_run_pages_the_map_and_chains_the_revisions`.
 - `a_conflict_starts_the_read_again_and_a_third_one_stops`.
 - `a_dry_run_sends_no_apply`.
-- `every_request_holds_only_listed_fields`: a tree with files, a link, a closed folder and a repo is mapped. In every `apply` body, an op holds only `op`, `key`, `parent`, `name` and `node`. A node holds only `kind`, `dev`, `ino`, `btime`, `size`, `mtime`, `link`, `closed` and `repo`. No body holds the text of any file in the tree.
+- `every_request_holds_only_listed_fields`: a tree with files, a link, a closed folder and a repo is mapped. In every `apply` body, an op holds only `op`, `key`, `parent`, `name` and `node`. A node holds only `kind`, `dev`, `ino`, `btime`, `size`, `mtime`, `link`, `closed` and `repo`. No body holds the text of any file in the tree. Every `list` body holds only `limit`, `cursor` and `paths`, and `paths` is false.
 - `an_unreadable_file_is_mapped_without_being_opened`: a file of mode 000 gets its `add` with the right size.
 - `the_root_path_never_leaves`: the temporary root has a marker in its name, and no request body holds it.
 - `a_tree_of_20000_files_maps_in_bounded_batches`: 20,000 empty files in 100 folders. No batch holds more than 2,000 ops, and the summary's `stored` equals the walked count.
@@ -1054,7 +1140,7 @@ What changes follows s35's open choice `s35-default-schema`:
 
 - [ ] **Step 1: Write the failing test**
 
-Under `built-in`, in `user_add` tests: `the_default_schema_holds_the_home_map`. `schema_apply::parse(DEFAULT_SCHEMA)` gives a file with the collection `home_folders` and a `relation_order` of six. Under the other two picks, the test parses the file the runbook names.
+Under `built-in`, in `user_add` tests: `the_default_schema_holds_the_home_map`. `schema_apply::parse(DEFAULT_SCHEMA)` gives a file with the collection `home_folders`, the named graph `home_map`, and a `relation_order` of four. Under the other two picks, the test parses the file the runbook names.
 
 - [ ] **Step 2: See it fail**
 
@@ -1085,22 +1171,38 @@ These are checks on real hosts. None runs without the owner's word.
 
 - On the backend host, with a check user that is dropped afterwards: `hades-viewer map --root <a generated tree of 50,000 files>`. The run prints its time and its bytes. A second run sends nothing. Then the tree's top folder is renamed, and the next run sends one `move`.
 - On the laptop, after s36: `hades-viewer map`. `walked` and `stored` match, and `content_bytes_sent` is 0. From Claude Code, `home_list` with a path answers what a folder holds, and finds a file by name, type and date. This is the owner's check.
-- Lines in `CLAUDE.md` that this work makes stale. Only the owner edits that file.
-  - The provisioning paragraph lists four commands. `home.apply` is one more.
-  - Critical rule 4 names `config/schemas/codebase.yaml` as the file to apply. For a user database it is `config/schemas/home.yaml`.
-  - The `hades-frontend` paragraph says the crate shells out to `hades` and depends on no HADES crate. The `map` mode speaks MCP and shells out to nothing. The crate still depends on `hades-core` for the reading desk, until g9.
-- For g9: its viewer will meet call 2. The endpoint's certificate is marked as a CA, and the standard `rustls` verifier refuses it.
-- For g11: `home::revision` and the root row's `revision` are the map revision. Every map write goes through `home::apply`, which is the one place for the "mark the summary old" call.
+
+## Notes for the pull request
+
+The pull request's text carries these.
+
+**For the owner: three lines of `CLAUDE.md` go stale.** This work does not edit that file.
+
+| Where | It says today | What is true after this work |
+| --- | --- | --- |
+| "One dispatch layer, two front doors", the paragraph on `Provisioning` | "`Provisioning` covers `db.create_database`, `db.schema_init`, `ingest.start` and `ingest.status`" | It also covers `home.apply`, which writes only into the caller's own database. |
+| Critical rule 4, near its end | "Apply a schema file when creating a database: `config/schemas/codebase.yaml` for the universal code layer" | A user's database takes `config/schemas/home.yaml`. It carries the same code layer and the same four relations, and it adds the map collections. |
+| "Architecture", the item on `hades-frontend` | "Depends on **no** other HADES crate on purpose: it shells out to `hades` and consumes the CLI's JSON/jsonl contract." | The `map` mode speaks MCP and shells out to nothing. The crate's manifest depends on `hades-core` for the reading desk, until g9 drops it. |
+
+**For the owner's choice `g13-map-in-training`.** This plan builds `not-yet`. Under `train-on-it`, the two comment marks come off in `home.yaml`. Four tests then turn round: `home_yaml_leaves_the_map_out_of_training`, `home_yaml_applies_to_an_empty_database`, `a_graph_load_holds_no_map_node` and Task 10's test.
+
+**For g9.** Task 7 follows its section 5.2. Its first step fills `client_identity`.
+
+**For g10.** Its draft reads `path` as a stored field of `home_files`. The field is made on read. `home::paths` makes it, and `home_list` gives it on each row.
+
+**For g11.** `home::revision` and the root row's `revision` are the map revision. Every map write goes through `home::apply`, which is the one place for the "mark the summary old" call.
 
 ## Not verified
 
-- Nothing in this plan was built or run. Every name, signature and line number was read in the worktree at `5ba05c2`.
-- That 20,000 rewritten rows fit the 32 MiB transaction size of `db::transaction::run`. The CI test `a_folder_move_at_the_row_cap_fits_one_transaction` settles it, and Task 3 says what to do if it fails.
+- Nothing in this plan was built or run. Every name, signature and line number was read in the worktree at `5ba05c2`. The `rustls` lines were read in the source of its version 0.23.49.
+- The run time of `a_folder_move_with_more_below_than_one_transaction_holds` in CI. It inserts 200,000 rows. The size of its rows is arithmetic.
+- The cost of a path made on read, and of a page below a large folder. Task 4 counts steps. No query was timed.
+- That the mapper cannot make a row deeper than `MAX_DEPTH`. It follows from the path limit of Linux. No deep tree was walked.
 - That a batch of 2,000 ops finishes inside the 60-second request limit on the backend host. The 50,000-file check measures it.
 - The cost of `home_list` over a map of a million rows. A filter that matches few rows reads many to fill a page.
 - That `serde` refuses unknown fields inside the tagged enums `Op` and `Node` as written. `the_call_fixture_parses_as_ops` proves it or shows it.
-- The names `--mcp-endpoint`, `--identity-dir` and `endpoint.crt`. The g9 design says the viewer is started with the endpoint's address and the person's folder. It names no flag, and it names no file for the endpoint's certificate under the owner's pick of pinned certificates. g9's plan may rename them. They are in one module.
-- That the endpoint's certificate is marked as a CA on every install. I read it on one client's copy. The pin of call 2 works for both kinds.
+- That the endpoint's certificate is marked as a CA on every install. I read it on one client's copy. The pin works for both kinds.
+- The g9 plan was not read. What Task 7 says about the order of the two builds comes from the g9 design at `1cba4ca`.
 - Whether the read-write proxy passes the collection, index and graph calls that `schema apply` makes when the login is a user's own account. An operator can use ArangoDB's own socket.
 - The memory of a walk of a million entries, and of the stored map read back for the comparison. Both are held in memory in one run.
 - s35 is not on this branch. Task 10 is written against its plan, not its code.
