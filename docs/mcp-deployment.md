@@ -250,6 +250,9 @@ These rules are checked at startup, and an error names the client:
 - An entry with an account shares its `default_db` with no other entry, with or
   without an account. The error names both clients. Entries without an account
   may still share one.
+- The `default_db` of an entry with an account cannot start with `_`, because
+  those names are ArangoDB's system databases and `rw` on `_system` reaches every
+  database that has no explicit grant.
 - `default_db` is still optional. A client with an account and no `default_db`
   holds no database yet, and every call it makes is refused.
 
@@ -257,8 +260,10 @@ These rules are checked at startup, and an error names the client:
 
 The clients file never holds a password. Each account has its own file,
 `<dir>/<arango_user>.password`, and the daemon takes the folder from
-`--mcp-users-dir` or `HADES_MCP_USERS_DIR`. Make each file root-owned, group
-`hades`, mode 0640, in a folder of mode 0750. The content is the password. One
+`--mcp-users-dir` or `HADES_MCP_USERS_DIR`. A relative path stops startup,
+because it would name a different folder from each working directory. Make each
+file root-owned, group `hades`, mode 0640, in a folder that is also root-owned,
+group `hades`, and of mode 0750. The content is the password. One
 trailing newline is removed, and everything else is part of the password.
 
 The daemon reads every file once, before the listener opens. It refuses to start
@@ -272,13 +277,14 @@ when:
 
 Each refusal names the client, and each one about a file names its path. None of
 them shows the content. The daemon checks nothing else about the file: its owner
-and group, its group permissions and the folder's mode are yours to get right.
+and group, its group permissions, and the folder's owner, group and mode are
+yours to get right.
 
 Startup does not log in to ArangoDB. A wrong password, or a missing `rw` on the
 account's own database, shows on the client's first call, not at startup.
 Nothing in HADES checks the `none` grants or looks for extra grants
 ([below](#what-the-account-needs-in-arangodb)), so a call that succeeds does not
-show that they are right. Restart the daemon after changing a password.
+show that they are right. [Check them yourself](#check-the-grants). Restart the daemon after changing a password.
 
 With `--mcp-require-accounts`, an entry without an `arango_user` stops startup.
 `HADES_MCP_REQUIRE_ACCOUNTS` sets it from the environment. `y`, `yes`, `t`,
@@ -304,8 +310,11 @@ A call that names any other database is refused with
 `database '{name}' is not held for this client (held: {own})`. A client that
 holds no database gets `this client holds no database` for every call.
 
-`create_database` is refused, the client's own database name included:
+`create_database` is refused, the client's own database name included. A
+`tier: provision` client that holds a database gets
 `a client with its own database account holds one database and creates none; '{name}' was not created`.
+One that holds none gets `this client holds no database`, and a `tier: read`
+client that holds one is stopped by its tier first.
 
 The six provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
 `kg_add_node`, `kg_add_edge` and `reading_propose`) need `tier: provision` and
@@ -329,14 +338,29 @@ matches a prefix or is `HADES_DATABASE`:
   it to `--mcp-dbs` does not help here.
 - `create_database` under that name gets
   `this endpoint may not create database '{name}'. Permitted prefixes: ...`,
-  even where a prefix matches. The service layer likewise refuses a provisioning
-  write aimed at it, with
-  `provisioning writes may target only a database this endpoint may create; '{name}' is not one`.
+  even where a prefix matches.
+- A provisioning write that names it gets the "not served" refusal above. The
+  service layer checks again, but the first refusal is the one a client sees.
 - If it is `HADES_DATABASE`, a client with no `default_db` of its own has every
   call that names no database refused.
 
 So an entry without an account behaves as it did before in every way but one: it
 cannot read, write or create a database that an account client owns.
+
+**Ownership lasts as long as the entry.** HADES treats a database as owned only
+while an entry with an `arango_user` names it. Remove that entry and restart, and
+HADES serves the database again to clients on the shared login if it is listed in
+`--mcp-dbs`, matches a prefix, is `HADES_DATABASE` or is another entry's
+`default_db`. Only the ArangoDB grant then stands. Give a client's database a name
+that is in none of those places.
+
+#### What this does not cover
+
+HADES checks only the clients of the MCP endpoint. The daemon's Unix socket, the
+`hades` CLI and the viewer are not among them. They run on the shared `hades`
+login, the socket and the CLI can run raw AQL, and HADES does not stop them from
+opening a database that an account client owns. The explicit `none` grant for
+`hades` on that database is the only wall on that side.
 
 #### What the account needs in ArangoDB
 
@@ -349,9 +373,55 @@ cannot read, write or create a database that an account client owns.
 An operator sets these on ArangoDB's own socket, because both proxies refuse
 `/_api/user`.
 
+Create the database as ArangoDB's `root`, not as `hades`. ArangoDB gives the
+login that creates a database `rw` on it, so after `hades db create-database` the
+`hades` login holds `rw` there until you replace that grant with `none`.
+
+The grants bind only while ArangoDB's `server.authentication` and
+`server.authentication-unix-sockets` are both on
+([Proxy-only ArangoDB](../deploy/systemd/README.md#proxy-only-arangodb)). With
+either off, a login on the socket is not held to them.
+
+#### Check the grants
+
+Run this on ArangoDB's own socket after you set the grants, and again after you
+change one. `curl` asks for each password, so none is on the command line.
+
+First read what is configured, as ArangoDB's `root`:
+
+```bash
+s=/run/arangodb3/arangodb.sock
+curl -s --unix-socket "$s" -u root "http://localhost/_api/user/hades/database?full=true"
+curl -s --unix-socket "$s" -u root "http://localhost/_api/user/laptop/database?full=true"
+```
+
+`result` has one entry for each database, and its `permission` is the configured
+grant. `undefined` means that no explicit grant is set.
+
+- For `hades`, `laptop_kb` must be `none`. `undefined` is not enough.
+- For `laptop`, `laptop_kb` must be `rw`, `_system` must be `none`, and no other
+  database, nor the `*` entry for all the rest, may be `ro` or `rw`.
+
+Then try the wall. Each command prints only the HTTP status:
+
+```bash
+try() { curl -s -o /dev/null -w '%{http_code}\n' --unix-socket "$s" -u "$1" "http://localhost/_db/$2/_api/collection"; }
+try laptop laptop_kb      # 200
+try laptop _system        # 401 or 403
+try laptop <another-db>   # 401 or 403
+try hades <served-db>     # 200
+try hades laptop_kb       # 401 or 403
+```
+
+`<another-db>` is any other database that exists, and `<served-db>` is one the
+endpoint serves on the shared login. A wrong password also answers 401, so a
+refusal counts only when the same login and password got the 200. If a refusal
+line answers 200, the grant is wrong or authentication is off.
+
 **One limit.** The ingest folders are set for the whole endpoint, so two
-`provision` users can each ingest the same folder. An account keeps one user's
-database from another, not the files under `--mcp-ingest-root`.
+`provision` users can each ingest the same folder. The picture folders
+(`--mcp-attach-root`) are set for the whole endpoint in the same way. An account
+keeps one user's database from another, not the files under either.
 
 ### TLS: TLS 1.3 and post-quantum key exchange only
 
