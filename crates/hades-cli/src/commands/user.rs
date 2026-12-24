@@ -1,0 +1,552 @@
+//! `hades user`: the users of the MCP endpoint, managed as root on its host
+//! (g7, s35).
+//!
+//! It is CLI only. It talks to ArangoDB's own socket as `root` and edits the
+//! clients file and the users folder, so nothing that a socket carries may
+//! reach it: there is no `DaemonCommand` for any of this.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use hades_core::config::{HadesConfig, Password};
+use serde_json::{Value, json};
+
+use super::mcp_clients::{ClientTier, valid_name};
+use super::output::{self, OutputFormat};
+use super::user_add::{AddOutcome, AddRequest, add};
+use super::user_arango::{RootArango, UserBackend, refuse_proxy_socket};
+use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
+use super::user_store::UsersDir;
+
+#[derive(Debug, clap::Subcommand)]
+pub enum UserCmd {
+    /// Make a user: an ArangoDB account, its private database (`--db`), a
+    /// password file, a token file and an entry in the clients file.
+    ///
+    /// A run that stopped is finished by the same command. An account or a
+    /// database that this command did not make is never taken over.
+    Add(AddArgs),
+}
+
+/// What every subcommand takes.
+#[derive(Debug, clap::Args)]
+pub struct UserArgs {
+    /// The clients file of the MCP endpoint, as the daemon's --mcp-clients-file.
+    #[arg(long, env = "HADES_MCP_CLIENTS_FILE")]
+    pub clients_file: PathBuf,
+
+    /// The folder of ArangoDB password files, as the daemon's --mcp-users-dir.
+    #[arg(long, env = "HADES_MCP_USERS_DIR")]
+    pub users_dir: PathBuf,
+
+    /// ArangoDB's own socket. A proxy socket is refused.
+    #[arg(long, default_value = hades_core::db::DIRECT_SOCKET)]
+    pub arango_socket: PathBuf,
+
+    /// File with the ArangoDB root password, mode 0600. Without it the password
+    /// comes from ARANGO_ROOT_PASSWORD.
+    #[arg(long)]
+    pub root_password_file: Option<PathBuf>,
+
+    /// The ArangoDB account that the daemon itself uses. It is shut out of
+    /// every user's database.
+    #[arg(long, default_value = "hades")]
+    pub service_account: String,
+
+    /// Exists only to be refused. A `Password`, so no debug print shows it.
+    #[arg(long, hide = true)]
+    pub root_password: Option<Password>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AddArgs {
+    /// The user's name, which is also its client name and its ArangoDB account.
+    pub name: String,
+
+    /// Where the user's new bearer token is written, mode 0600. The file must
+    /// not exist.
+    #[arg(long)]
+    pub token_file: PathBuf,
+
+    /// What the user may do over MCP.
+    #[arg(long, value_enum, default_value = "read")]
+    pub tier: ClientTier,
+
+    /// Schema file for the database. Default: the built-in schema for code.
+    #[arg(long)]
+    pub schema: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub common: UserArgs,
+}
+
+/// What every subcommand works with. Holding one holds the lock of the users
+/// folder.
+pub(crate) struct Admin<'a, B: UserBackend> {
+    pub arango: &'a B,
+    pub users: UsersDir,
+    pub clients_file: PathBuf,
+    pub service_account: String,
+}
+
+/// Run one subcommand. `database` is `--db` as it was typed: a database is made
+/// under that name, so one that only HADES_DATABASE names is not taken (s35).
+pub async fn run(
+    config: &HadesConfig,
+    command: UserCmd,
+    database: Option<&str>,
+    format: &str,
+) -> Result<()> {
+    let format = OutputFormat::parse(format)?;
+    match command {
+        UserCmd::Add(args) => {
+            let common = &args.common;
+            check_common(config, common)?;
+            // Before the users folder is opened, so a mistyped name touches nothing.
+            let database = database.context(
+                "user add needs --db <database>, the database to make for this user. \
+                 HADES_DATABASE is not used here",
+            )?;
+            let request = AddRequest::new(
+                &args.name,
+                Some(database),
+                args.tier,
+                args.schema.as_deref(),
+                &args.token_file,
+                &common.service_account,
+            )?;
+            let users = UsersDir::open(&common.users_dir)?;
+            let arango = connect(config, common).await?;
+            let admin = Admin {
+                arango: &arango,
+                users,
+                clients_file: common.clients_file.clone(),
+                service_account: common.service_account.clone(),
+            };
+            match add(&admin, &request).await {
+                Ok(outcome) => {
+                    let report = add_report(&request, &admin.clients_file, &outcome);
+                    output::print_output_with_success("user.add", report, &format, true);
+                    eprintln!("Restart the daemon to load client '{}'.", request.name);
+                    Ok(())
+                }
+                Err(e) => {
+                    // A stopped setup leaves things behind, so a script that
+                    // reads only stdout must see the failure too (s35).
+                    let report = json!({
+                        "name": request.name,
+                        "database": request.database,
+                        "error": format!("{e:#}"),
+                    });
+                    output::print_output_with_success("user.add", report, &format, false);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+/// The refusals that need nothing but the arguments and the config.
+fn check_common(config: &HadesConfig, args: &UserArgs) -> Result<()> {
+    ensure!(
+        args.root_password.is_none(),
+        "a password on the command line is refused: it is in the shell history and in the \
+         process list. Give {ROOT_PASSWORD_ENV} or --root-password-file, and change the password \
+         that was typed"
+    );
+    // Its grant on each user's database is set to `none`. With `root` there,
+    // that would take the server's own administrator out (s35).
+    ensure!(
+        valid_name(&args.service_account) && args.service_account != "root",
+        "--service-account does not name a shared account: it is 1 to 32 characters of a-z, \
+         0-9, '-' and '_', starting with a letter or digit, and never root"
+    );
+    refuse_proxy_socket(config, &args.arango_socket)
+}
+
+async fn connect(config: &HadesConfig, args: &UserArgs) -> Result<RootArango> {
+    // `.ok()`: the error for a value that is not Unicode prints the value.
+    let from_env = std::env::var(ROOT_PASSWORD_ENV).ok();
+    let password = root_password(args.root_password_file.as_deref(), from_env)?;
+    RootArango::connect(config, &args.arango_socket, password).await
+}
+
+/// The data of the `user.add` envelope. It names files and holds no secret.
+fn add_report(request: &AddRequest, clients_file: &Path, outcome: &AddOutcome) -> Value {
+    json!({
+        "name": request.name,
+        "arango_user": request.name,
+        "database": request.database,
+        "tier": request.tier,
+        "clients_file": clients_file.display().to_string(),
+        "password_file": outcome.password_file.display().to_string(),
+        "token_file": outcome.token_file.display().to_string(),
+        "resumed": outcome.resumed,
+        // The daemon reads the clients file only when it starts.
+        "restart_required": true,
+    })
+}
+
+/// What the tests of every subcommand run on (s35).
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::ops::Deref;
+    use std::os::unix::fs::PermissionsExt;
+
+    use hades_core::test_support::AuthServer;
+
+    use super::*;
+    use crate::commands::mcp_accounts::AccountSet;
+    use crate::commands::mcp_clients::{ClientSet, ClientsDoc};
+    use crate::commands::user_add::AddOutcome;
+    use crate::commands::user_arango::testing::{Counted, FakeArango};
+    use crate::commands::user_arango::{Grant, UserBackend};
+    use crate::commands::user_secrets::sha256_hex;
+
+    /// The files of one install in a temporary folder, and a backend.
+    pub(crate) struct Fixture<B> {
+        dir: tempfile::TempDir,
+        service: String,
+        pub(crate) arango: Counted<B>,
+    }
+
+    /// The fixture without a server.
+    pub(crate) type Fx = Fixture<FakeArango>;
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    impl<B: UserBackend> Fixture<B> {
+        fn over(backend: B, service: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, mode) in [("users", 0o750), ("etc", 0o700), ("tokens", 0o700)] {
+                let path = dir.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                // Set explicitly: the mode a new folder gets depends on the umask.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            Self {
+                dir,
+                service: service.into(),
+                arango: Counted::new(backend),
+            }
+        }
+
+        /// This takes the lock of the users folder, so a test holds one at a time.
+        pub(crate) fn admin(&self) -> Admin<'_, Counted<B>> {
+            Admin {
+                arango: &self.arango,
+                users: UsersDir::open(&self.dir.path().join("users")).unwrap(),
+                clients_file: self.clients_file(),
+                service_account: self.service.clone(),
+            }
+        }
+
+        /// Alone in its folder, and not there until a user is added.
+        pub(crate) fn clients_file(&self) -> PathBuf {
+            self.dir.path().join("etc/mcp-clients.yaml")
+        }
+
+        pub(crate) fn token_dir(&self) -> PathBuf {
+            self.dir.path().join("tokens")
+        }
+
+        /// The content of the token file that [`Self::request`] names.
+        pub(crate) fn token(&self, name: &str) -> String {
+            std::fs::read_to_string(self.token_dir().join(format!("{name}.token"))).unwrap()
+        }
+
+        /// Tier `read` and the default schema.
+        pub(crate) fn request(&self, name: &str, database: Option<&str>) -> AddRequest {
+            let token = self.token_dir().join(format!("{name}.token"));
+            AddRequest::new(
+                name,
+                database,
+                ClientTier::Read,
+                None,
+                &token,
+                &self.service,
+            )
+            .unwrap()
+        }
+
+        pub(crate) async fn add(&self, name: &str, database: &str) -> Result<AddOutcome> {
+            add(&self.admin(), &self.request(name, Some(database))).await
+        }
+
+        pub(crate) async fn add_without_database(&self, name: &str) -> Result<AddOutcome> {
+            add(&self.admin(), &self.request(name, None)).await
+        }
+
+        /// The files of a finished user, read as the daemon reads them. Returns
+        /// the account's password. No message here holds a secret.
+        fn assert_files(&self, name: &str, database: &str) -> Password {
+            let clients = ClientSet::load(&self.clients_file()).unwrap();
+            let doc = ClientsDoc::load(&self.clients_file()).unwrap();
+            let entry = doc.entry(name).unwrap();
+            assert_eq!(entry.arango_user.as_deref(), Some(name));
+            assert_eq!(entry.default_db.as_deref(), Some(database));
+            assert_eq!(entry.tier, ClientTier::Read);
+
+            let token = self.token(name);
+            assert_eq!(
+                mode_of(&self.token_dir().join(format!("{name}.token"))),
+                0o600
+            );
+            let token = token.strip_suffix('\n').expect("one line");
+            assert_eq!(sha256_hex(&Password::new(token)), entry.token_sha256);
+            let client = clients.authenticate(token).map(|c| c.name.as_str());
+            assert_eq!(client, Some(name));
+
+            let admin = self.admin();
+            assert_eq!(admin.users.record(name).unwrap(), None);
+            assert_eq!(mode_of(&admin.users.password_path(name)), 0o640);
+            let accounts = AccountSet::load(&clients, Some(admin.users.path()), true).unwrap();
+            accounts.for_client(name).unwrap().password.clone()
+        }
+    }
+
+    impl Fixture<FakeArango> {
+        pub(crate) fn new() -> Self {
+            Self::with(FakeArango::new())
+        }
+
+        pub(crate) fn with(fake: FakeArango) -> Self {
+            Self::over(fake, "hades")
+        }
+
+        /// Everything a finished `add` leaves, on disk and in ArangoDB.
+        pub(crate) fn assert_finished(&self, name: &str, database: &str) {
+            let password = self.assert_files(name, database);
+            // `assert!`: a failure must not print the passwords.
+            assert!(self.arango.password_of(name).as_ref() == Some(&password));
+            assert!(self.arango.schema_applied(database));
+            for (account, on, grant) in [
+                (name, database, Grant::Rw),
+                (name, "_system", Grant::None),
+                ("hades", database, Grant::None),
+            ] {
+                assert_eq!(self.arango.grant(account, on), grant, "{account} on {on}");
+            }
+            let mark = self.arango.mark(database).unwrap();
+            assert_eq!(mark.owner.as_deref(), Some(name));
+        }
+    }
+
+    /// The same on the server that a runner made, with a stand-in for the
+    /// shared account that holds `rw` on `_system`.
+    pub(crate) struct ServerFx<'a> {
+        files: Fixture<RootArango>,
+        server: &'a AuthServer,
+        service_password: Password,
+    }
+
+    impl Deref for ServerFx<'_> {
+        type Target = Fixture<RootArango>;
+        fn deref(&self) -> &Self::Target {
+            &self.files
+        }
+    }
+
+    impl<'a> ServerFx<'a> {
+        pub(crate) async fn new(server: &'a AuthServer) -> Self {
+            let root = Password::new(server.root_password.clone());
+            let arango = RootArango::connect(&HadesConfig::default(), &server.socket, root)
+                .await
+                .unwrap();
+            let (service, service_password) = (server.name("svc"), Password::new("fake-pw-svc"));
+            // Before the counter, so the log holds only what a command did.
+            arango
+                .create_account(&service, &service_password)
+                .await
+                .unwrap();
+            arango
+                .set_grant(&service, "_system", Grant::Rw)
+                .await
+                .unwrap();
+            Self {
+                files: Fixture::over(arango, &service),
+                server,
+                service_password,
+            }
+        }
+
+        /// ArangoDB itself holds the wall: the user reaches its own database
+        /// and nothing else, and the shared account does not reach it.
+        pub(crate) async fn assert_walled(&self, name: &str, database: &str) {
+            let password = self.assert_files(name, database);
+            // Past the counter, whose log belongs to the command under test.
+            let arango: &RootArango = &self.arango;
+            let others = arango.databases().await.unwrap();
+            let others = others
+                .iter()
+                .filter(|d| d.starts_with(&self.server.prefix) && *d != database);
+            assert!(arango.login_works(name, &password, database).await.unwrap());
+            for other in others.map(String::as_str).chain(["_system"]) {
+                assert!(
+                    !arango.login_works(name, &password, other).await.unwrap(),
+                    "'{name}' reaches '{other}'"
+                );
+            }
+            let service = &self.service;
+            for (on, reached) in [("_system", true), (database, false)] {
+                let got = arango.login_works(service, &self.service_password, on);
+                assert_eq!(got.await.unwrap(), reached, "'{service}' on '{on}'");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::testing::Fx;
+    use super::*;
+
+    /// Arguments that nothing is wrong with, over a users folder in `dir`.
+    fn args(dir: &Path) -> AddArgs {
+        let users = dir.join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+        AddArgs {
+            name: "laptop".into(),
+            token_file: dir.join("t"),
+            tier: ClientTier::Read,
+            schema: None,
+            common: UserArgs {
+                clients_file: dir.join("mcp-clients.yaml"),
+                users_dir: users,
+                arango_socket: dir.join("absent.sock"),
+                // Missing, so a run that gets past the checks stops here and
+                // reads no variable of the test's own environment.
+                root_password_file: Some(dir.join("absent.pw")),
+                service_account: "hades".into(),
+                root_password: None,
+            },
+        }
+    }
+
+    /// Run `user add` with `change` made to good arguments. It must be refused
+    /// before the users folder is opened, which would leave a lock file there.
+    async fn refused(
+        config: &HadesConfig,
+        database: Option<&str>,
+        change: impl FnOnce(&mut AddArgs),
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = args(dir.path());
+        change(&mut args);
+        let users = args.common.users_dir.clone();
+        let e = run(config, UserCmd::Add(args), database, "json")
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_dir(users).unwrap().count(), 0, "{e:#}");
+        format!("{e:#} {e:?}")
+    }
+
+    #[tokio::test]
+    async fn a_typed_root_password_is_refused_and_not_repeated() {
+        for typed in ["typed-s3cret", ""] {
+            let m = refused(&HadesConfig::default(), Some("laptop_kb"), |a| {
+                a.common.root_password = Some(Password::new(typed));
+            })
+            .await;
+            assert!(
+                m.contains("a password on the command line is refused"),
+                "{m}"
+            );
+            assert!(
+                m.contains("ARANGO_ROOT_PASSWORD") && !m.contains("s3cret"),
+                "{m}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_account_that_cannot_be_one_is_refused() {
+        // With `root`, the `Grants` step would take root's access away.
+        for service in ["", "root", "Hades", "has space", "../hades"] {
+            let m = refused(&HadesConfig::default(), Some("laptop_kb"), |a| {
+                a.common.service_account = service.into();
+            })
+            .await;
+            assert!(m.contains("--service-account"), "{service}: {m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_socket_is_refused_first() {
+        let mut config = HadesConfig::default();
+        config.database.sockets.fallback = false;
+        config.database.sockets.readwrite = Some("/run/proxy/readwrite.sock".into());
+        let m = refused(&config, Some("laptop_kb"), |a| {
+            a.common.arango_socket = "/run/proxy/readwrite.sock".into();
+        })
+        .await;
+        assert!(m.contains("is a proxy socket"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn add_needs_a_typed_database() {
+        // What HADES_DATABASE sets. It is not taken.
+        let mut config = HadesConfig::default();
+        config.database.name = Some("elsewhere".into());
+        let m = refused(&config, None, |_| {}).await;
+        assert!(
+            m.contains(
+                "user add needs --db <database>, the database to make for this user. \
+                 HADES_DATABASE is not used here"
+            ),
+            "{m}"
+        );
+        assert!(!m.contains("elsewhere"), "{m}");
+    }
+
+    /// The other side of [`refused`]: good arguments do get to the root
+    /// password, so those refusals are not of something else.
+    #[tokio::test]
+    async fn good_arguments_get_to_the_root_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = args(dir.path());
+        let e = run(
+            &HadesConfig::default(),
+            UserCmd::Add(args),
+            Some("laptop_kb"),
+            "json",
+        )
+        .await
+        .unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("absent.pw") && m.contains("is missing"), "{m}");
+        assert!(dir.path().join("users/.lock").exists());
+        assert!(!dir.path().join("mcp-clients.yaml").exists());
+    }
+
+    #[tokio::test]
+    async fn the_report_names_the_files_and_no_secret() {
+        let fx = Fx::new();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let outcome = add(&fx.admin(), &request).await.unwrap();
+        let report = add_report(&request, &fx.clients_file(), &outcome);
+        let path = |p: PathBuf| p.display().to_string();
+        assert_eq!(
+            report,
+            json!({
+                "name": "laptop",
+                "arango_user": "laptop",
+                "database": "laptop_kb",
+                "tier": "read",
+                "clients_file": path(fx.clients_file()),
+                "password_file": path(fx.admin().users.password_path("laptop")),
+                "token_file": path(fx.token_dir().join("laptop.token")),
+                "resumed": false,
+                "restart_required": true,
+            })
+        );
+        let text = report.to_string();
+        let password = fx.arango.password_of("laptop").unwrap();
+        assert!(!text.contains(password.expose()) && !text.contains(fx.token("laptop").trim()));
+    }
+}

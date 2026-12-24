@@ -11,10 +11,6 @@
 //!
 //! No message here carries a password.
 
-// The crate is a binary, so an item that nothing calls is dead code, and the
-// first caller is `hades user add`. s35 Task 4 adds it and removes this line.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -72,6 +68,8 @@ pub(crate) trait UserBackend {
     async fn create_account(&self, account: &str, password: &Password) -> Result<()>;
     async fn set_password(&self, account: &str, password: &Password) -> Result<()>;
     /// False when the account was already gone.
+    // Not called yet: it waits for `hades user remove` (s35 Task 5).
+    #[allow(dead_code)]
     async fn delete_account(&self, account: &str) -> Result<bool>;
     /// Every database by name, sorted.
     async fn databases(&self) -> Result<Vec<String>>;
@@ -80,11 +78,19 @@ pub(crate) trait UserBackend {
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()>;
     async fn read_mark(&self, database: &str) -> Result<Option<Mark>>;
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()>;
+    /// ArangoDB takes one for a database that does not exist yet, and keeps it.
     async fn set_grant(&self, account: &str, database: &str, grant: Grant) -> Result<()>;
+    /// Back to no grant of its own on `database`, which need not exist.
+    // Not called yet: it waits for `hades user remove` (s35 Task 5).
+    #[allow(dead_code)]
+    async fn clear_grant(&self, account: &str, database: &str) -> Result<()>;
     /// Every grant the account holds by name, `"*"` included. Unset ones too.
+    /// Databases that do not exist are left out, also when a grant is kept.
     async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>>;
     /// Whether ArangoDB lets this login read `database`. False for a wrong
     /// password, and also for a right one without a grant there.
+    // Not called yet: it waits for `hades user list` (s35 Task 6).
+    #[allow(dead_code)]
     async fn login_works(&self, account: &str, password: &Password, database: &str)
     -> Result<bool>;
 }
@@ -329,6 +335,17 @@ impl UserBackend for RootArango {
         Ok(())
     }
 
+    async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
+        need_name("account", account)?;
+        need_name("database", database)?;
+        let path = format!("user/{}/database/{}", segment(account), segment(database));
+        self.user_api(self.system.delete(&path).await)
+            .with_context(|| {
+                format!("the grant of '{account}' on database '{database}' could not be cleared")
+            })?;
+        Ok(())
+    }
+
     async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>> {
         need_name("account", account)?;
         // Without `full=true` the listing holds the effective access, where an
@@ -379,6 +396,15 @@ impl UserBackend for RootArango {
 fn need_name(what: &str, name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "the {what} name is empty");
     Ok(())
+}
+
+/// Whether ArangoDB answered `error` because the name is taken. Then the request
+/// made nothing, which no other failed answer to a create request says (s35).
+pub(crate) fn name_is_taken(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<ArangoError>())
+        .any(|e| e.kind() == ArangoErrorKind::Conflict)
 }
 
 /// Both backends hold to this, so it is written once.
@@ -549,12 +575,10 @@ pub(crate) mod testing {
     /// ArangoDB in memory. What it does is what the contract walk in this
     /// file's tests shows the server doing.
     ///
-    /// What the walk does not pin, so this fake's answer is unproven:
-    /// - a grant on a database that does not exist. It is an error here, and
-    ///   the server may accept it.
-    /// - access through `*`. The walk pins that a grant on `*` is stored and
-    ///   read back. It never logs in through one, and it never tries `*` =
-    ///   `none` beside `rw` on `_system`, which gives access here.
+    /// What the walk does not pin, so this fake's answer is unproven: access
+    /// through `*`. The walk pins that a grant on `*` is stored and read back.
+    /// It never logs in through one, and it never tries `*` = `none` beside `rw`
+    /// on `_system`, which gives access here.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -706,10 +730,14 @@ pub(crate) mod testing {
 
         async fn create_database(&self, database: &str) -> Result<()> {
             need_name("database", database)?;
-            ensure!(
-                !self.has_database(database),
-                "fake ArangoDB: database '{database}' exists"
-            );
+            // The server's kind of error: `add` acts on it.
+            if self.has_database(database) {
+                return Err(ArangoError::Http {
+                    status: 409,
+                    message: format!("fake ArangoDB: database '{database}' exists"),
+                }
+                .into());
+            }
             let mut state = self.0.borrow_mut();
             state
                 .databases
@@ -741,11 +769,19 @@ pub(crate) mod testing {
             refuse_unset(account, database, grant)?;
             let mut state = self.0.borrow_mut();
             state.need_account(account)?;
-            if database != EVERY_DATABASE {
-                state.need_database(database)?;
-            }
+            // The database need not exist, as on the server.
             let key = (account.to_owned(), database.to_owned());
             state.grants.insert(key, grant);
+            Ok(())
+        }
+
+        async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
+            need_name("account", account)?;
+            need_name("database", database)?;
+            let mut state = self.0.borrow_mut();
+            state.need_account(account)?;
+            let key = (account.to_owned(), database.to_owned());
+            state.grants.remove(&key);
             Ok(())
         }
 
@@ -789,7 +825,7 @@ pub(crate) mod testing {
     ];
 
     /// Every method of [`UserBackend`].
-    pub const METHODS: [&str; 13] = [
+    pub const METHODS: [&str; 14] = [
         "account_exists",
         "create_account",
         "set_password",
@@ -801,6 +837,7 @@ pub(crate) mod testing {
         "read_mark",
         "write_mark",
         "set_grant",
+        "clear_grant",
         "explicit_grants",
         "login_works",
     ];
@@ -929,6 +966,10 @@ pub(crate) mod testing {
             let arguments = [account, database, &grant.to_string()];
             self.call("set_grant", &arguments, call).await
         }
+        async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
+            let call = self.backend.clear_grant(account, database);
+            self.call("clear_grant", &[account, database], call).await
+        }
         async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>> {
             let call = self.backend.explicit_grants(account);
             self.call("explicit_grants", &[account], call).await
@@ -948,7 +989,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use hades_core::schema_apply;
-    use hades_core::test_support::with_auth_server;
+    use hades_core::test_support::{AuthServer, with_auth_server};
     use serde_json::json;
 
     use super::testing::{Counted, FakeArango, METHODS};
@@ -1333,7 +1374,8 @@ mod tests {
         assert!(arango.account_exists(account).await.unwrap());
         assert!(arango.create_account(account, &second).await.is_err());
         arango.create_database(database).await.unwrap();
-        assert!(arango.create_database(database).await.is_err());
+        let taken = arango.create_database(database).await.unwrap_err();
+        assert!(name_is_taken(&taken), "{taken:#}");
         arango.create_database(other).await.unwrap();
         assert!(arango.database_exists(database).await.unwrap());
         assert!(!arango.database_exists(gone).await.unwrap());
@@ -1367,6 +1409,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        arango.set_grant(account, other, Grant::Ro).await.unwrap();
+        arango.clear_grant(account, other).await.unwrap();
+        let cleared = arango.explicit_grants(account).await.unwrap();
+        assert_eq!(cleared[other], Grant::Unset);
+        assert_eq!(cleared[database], Grant::Rw);
         // The second create_account above did not change the password.
         assert!(
             !arango
@@ -1552,6 +1599,16 @@ mod tests {
                 error(arango.set_grant("laptop", "", Grant::None).await),
             ),
             (
+                "clear_grant, account",
+                ACCOUNT,
+                error(arango.clear_grant("", "kb").await),
+            ),
+            (
+                "clear_grant, database",
+                DATABASE,
+                error(arango.clear_grant("laptop", "").await),
+            ),
+            (
                 "explicit_grants",
                 ACCOUNT,
                 error(arango.explicit_grants("").await),
@@ -1642,65 +1699,91 @@ mod tests {
         .await;
     }
 
-    /// A question to the server, not a rule yet (s35 Task 3). `rw` on `_system`
-    /// opens a new database to the shared account until its explicit `none` is
-    /// set. If ArangoDB takes that `none` before the database exists, and keeps
-    /// it, `hades user add` can grant first and leave no such window.
-    ///
-    /// The assertion is what [`FakeArango`] does today. If it fails in CI, the
-    /// `PROBE pregrant:` line holds the server's answers, and this test and the
-    /// fake are then rewritten to pin them.
+    /// A stand-in for the shared account: `rw` on `_system`.
+    async fn shared<B: UserBackend>(arango: &B, account: &str, password: &Password) {
+        arango.create_account(account, password).await.unwrap();
+        arango
+            .set_grant(account, "_system", Grant::Rw)
+            .await
+            .unwrap();
+    }
+
+    /// `hades user add` shuts the shared account out of a database before it
+    /// makes it. That rests on these answers (s35 Ruling 15).
+    async fn grant_before_database<B: UserBackend>(arango: &B, svc: &str, pre: &str, plain: &str) {
+        let password = Password::new("fake-pw-svc");
+        shared(arango, svc, &password).await;
+        arango.set_grant(svc, pre, Grant::None).await.unwrap();
+        // The listing holds only databases that exist, so it cannot show this.
+        let before = arango.explicit_grants(svc).await.unwrap();
+        assert_eq!(before.get(pre), None);
+        arango.create_database(pre).await.unwrap();
+        let after = arango.explicit_grants(svc).await.unwrap();
+        assert_eq!(after[pre], Grant::None);
+        assert!(!arango.login_works(svc, &password, pre).await.unwrap());
+        // Without the grant the account gets in, so the grant is what stops it.
+        arango.create_database(plain).await.unwrap();
+        assert!(arango.login_works(svc, &password, plain).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_fake_keeps_a_grant_set_before_its_database_exists() {
+        grant_before_database(&FakeArango::new(), "svc", "pre_kb", "plain_kb").await;
+    }
+
     #[tokio::test]
     async fn server_a_grant_set_before_its_database_exists() {
+        with_auth_server("pregrant", |fx| async move {
+            let arango = as_root(&fx).await;
+            let (svc, pre, plain) = (fx.name("svc"), fx.name("pre"), fx.name("plain"));
+            grant_before_database(&arango, &svc, &pre, &plain).await;
+        })
+        .await;
+    }
+
+    async fn as_root(fx: &AuthServer) -> RootArango {
+        let root = Password::new(fx.root_password.clone());
+        RootArango::connect(&HadesConfig::default(), &fx.socket, root)
+            .await
+            .unwrap()
+    }
+
+    /// Whether a grant on a database that does not exist can be taken back. A
+    /// setup that stopped between the two leaves one, and `hades user remove`
+    /// must clear it (s35 Task 5). An error is an observation here, so that the
+    /// line holds every answer.
+    async fn clear_before_database<B: UserBackend>(arango: &B, svc: &str, name: &str) -> String {
         fn text<T: fmt::Display>(result: Result<T>) -> String {
             result.map_or_else(|e| format!("error: {e:#}"), |value| value.to_string())
         }
-        async fn listed(arango: &RootArango, account: &str, database: &str) -> String {
-            text(arango.explicit_grants(account).await.map(|grants| {
-                grants
-                    .get(database)
-                    .map_or("no entry".to_string(), Grant::to_string)
-            }))
-        }
+        let password = Password::new("fake-pw-svc");
+        shared(arango, svc, &password).await;
+        arango.set_grant(svc, name, Grant::None).await.unwrap();
+        let clear = text(arango.clear_grant(svc, name).await.map(|()| "ok"));
+        arango.create_database(name).await.unwrap();
+        let after = text(arango.explicit_grants(svc).await.map(|g| holds(&g, name)));
+        let login = text(arango.login_works(svc, &password, name).await);
+        format!("PROBE cleargrant: clear={clear}; after={after}; login={login}")
+    }
 
-        with_auth_server("pregrant", |fx| async move {
-            let root = Password::new(fx.root_password.clone());
-            let arango = RootArango::connect(&HadesConfig::default(), &fx.socket, root)
-                .await
-                .unwrap();
-            let (svc, pre, plain) = (fx.name("svc"), fx.name("pre"), fx.name("plain"));
-            let password = Password::new("fake-pw-svc");
-            arango.create_account(&svc, &password).await.unwrap();
-            arango.set_grant(&svc, "_system", Grant::Rw).await.unwrap();
+    const CLEARED: &str = "PROBE cleargrant: clear=ok; after=unset; login=true";
 
-            // From here an error is an observation, so it stops nothing.
-            let put = arango.set_grant(&svc, &pre, Grant::None).await;
-            let not_found = put.as_ref().is_err_and(|e| {
-                e.chain()
-                    .filter_map(|cause| cause.downcast_ref::<ArangoError>())
-                    .any(ArangoError::is_not_found)
-            });
-            let put = text(put.map(|()| "ok"));
-            let before = listed(&arango, &svc, &pre).await;
-            let made_pre = arango.create_database(&pre).await;
-            let after = listed(&arango, &svc, &pre).await;
-            // A failed create explains the login after it, so it is shown there.
-            let login_pre = match made_pre {
-                Ok(()) => text(arango.login_works(&svc, &password, &pre).await),
-                Err(e) => format!("not made: {e:#}"),
-            };
-            let login_plain = match arango.create_database(&plain).await {
-                Ok(()) => text(arango.login_works(&svc, &password, &plain).await),
-                Err(e) => format!("not made: {e:#}"),
-            };
+    #[tokio::test]
+    async fn the_fake_clears_a_grant_before_its_database_exists() {
+        let line = clear_before_database(&FakeArango::new(), "svc", "pre_kb").await;
+        assert_eq!(line, CLEARED);
+    }
 
-            let line = format!(
-                "PROBE pregrant: put={put}; before={before}; after={after}; \
-                 login_pre={login_pre}; login_plain={login_plain}"
-            );
+    /// The assertion is a hope until CI has run it. If it fails there, the line
+    /// holds the server's answers, and this test and the fake are rewritten.
+    #[tokio::test]
+    async fn server_a_grant_cleared_before_its_database_exists() {
+        with_auth_server("cleargr", |fx| async move {
+            let arango = as_root(&fx).await;
+            let line = clear_before_database(&arango, &fx.name("svc"), &fx.name("pre")).await;
             // Test output that is read in the CI log, like the skip line.
             eprintln!("{line}");
-            assert!(not_found, "{line}");
+            assert_eq!(line, CLEARED);
         })
         .await;
     }
@@ -1796,7 +1879,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_sends_the_documented_requests() {
-        let server = Scripted::new(vec![ok(); 8]);
+        let server = Scripted::new(vec![ok(); 9]);
         let arango = server.connect().await.unwrap();
         let password = Password::new("fake-pw-laptop");
         arango.create_account("laptop", &password).await.unwrap();
@@ -1806,6 +1889,7 @@ mod tests {
             .set_grant("laptop", "laptop_kb", Grant::Rw)
             .await
             .unwrap();
+        arango.clear_grant("laptop", "laptop_kb").await.unwrap();
         // Refused here, so no request is sent for it.
         let unset = arango.set_grant("laptop", "laptop_kb", Grant::Unset).await;
         assert!(unset.is_err());
@@ -1836,6 +1920,7 @@ mod tests {
                     api("PUT user/laptop/database/laptop_kb"),
                     json!({"grant": "rw"})
                 ),
+                (api("DELETE user/laptop/database/laptop_kb"), Value::Null),
                 (api("GET user/a%2Fdatabase%20b"), Value::Null),
                 (api("DELETE user/laptop"), Value::Null),
                 (

@@ -7,17 +7,13 @@
 //! the bits the operator's umask names. No message here carries a password or
 //! a token.
 
-// The crate is a binary, so an item that nothing calls is dead code, and the
-// first caller is `hades user add`. s35 Task 4 adds it and removes this line.
-#![allow(dead_code)]
-
 use std::fs::{File, OpenOptions, Permissions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use hades_core::config::Password;
+use hades_core::config::{Password, open_password_file};
 use serde::{Deserialize, Serialize};
 
 use super::mcp_clients::{ClientTier, valid_name};
@@ -129,6 +125,8 @@ impl UsersDir {
         })
     }
 
+    // Not called yet: it waits for `hades user list` (s35 Task 6).
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -157,6 +155,8 @@ impl UsersDir {
     }
 
     /// True when there was a password file to remove.
+    // Not called yet: it waits for `hades user remove` (s35 Task 5).
+    #[allow(dead_code)]
     pub fn remove_password(&self, account: &str) -> Result<bool> {
         check_name(account)?;
         remove_file(&self.password_path(account))
@@ -197,6 +197,8 @@ impl UsersDir {
     ///
     /// One that cannot be used is an error, not skipped: skipping it would hide
     /// a setup that stopped part way, with an account nobody finished.
+    // Not called yet: it waits for `hades user list` (s35 Task 6).
+    #[allow(dead_code)]
     pub fn records(&self) -> Result<Vec<SetupRecord>> {
         let cannot = || format!("users folder {} cannot be listed", self.dir.display());
         let mut names = Vec::new();
@@ -363,13 +365,23 @@ pub fn write_token_file(path: &Path, token: &Password) -> Result<()> {
 }
 
 /// The `token_sha256` of the token in `path`, or `None` when there is no file.
+///
+/// Checked and read through one handle that follows no link and waits on no
+/// FIFO, like a password file: root reads the path that an operator typed (s35).
 pub fn token_file_hash(path: &Path) -> Result<Option<String>> {
     let at = || format!("token file {}", path.display());
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let cannot = || format!("{} cannot be read", at());
+    let opened = match open_password_file(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
+        opened => opened.with_context(cannot)?,
     };
+    let mut raw = String::new();
+    match opened {
+        Some(mut file) if file.metadata().with_context(cannot)?.is_file() => {
+            file.read_to_string(&mut raw).with_context(cannot)?;
+        }
+        _ => anyhow::bail!("{} is not a regular file", at()),
+    }
     let token = raw.strip_suffix('\n').unwrap_or(&raw);
     // The hash of nothing is a valid hash, and a client entry that held it
     // would accept an empty token.
@@ -652,6 +664,35 @@ mod tests {
         // An empty token would hash to a value that an empty bearer matches.
         std::fs::write(&path, "\n").unwrap();
         assert!(token_file_hash(&path).is_err());
+    }
+
+    /// On a thread, so a version that waits for a writer fails this test
+    /// instead of stopping the run (s35).
+    #[test]
+    fn a_token_path_that_is_not_a_regular_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let [target, link, dangling, fifo] =
+            ["target", "link", "dangling", "fifo"].map(|name| dir.path().join(name));
+        std::fs::write(&target, "linked-t0ken\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).unwrap();
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        for path in [link, dangling, fifo, dir.path().to_path_buf()] {
+            let shown = path.display().to_string();
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(token_file_hash(&path).map_err(|e| format!("{e:#}")));
+            });
+            let answer = receive
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("the read of {shown} waited"));
+            assert_eq!(
+                answer.unwrap_err(),
+                format!("token file {shown} is not a regular file")
+            );
+        }
     }
 
     #[test]

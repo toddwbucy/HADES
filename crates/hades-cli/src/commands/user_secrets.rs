@@ -4,10 +4,6 @@
 //! Every secret is a [`Password`], so a stray `{:?}` prints `<hidden>`. No
 //! message here carries a value that was read or made.
 
-// The crate is a binary, so an item that nothing calls is dead code, and the
-// first caller is `hades user add`. s35 Task 4 adds it and removes this line.
-#![allow(dead_code)]
-
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;

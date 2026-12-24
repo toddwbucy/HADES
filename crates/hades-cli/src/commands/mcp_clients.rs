@@ -32,7 +32,9 @@ use super::user_store::write_atomic_checked;
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
 /// the agent ceiling (CLAUDE.md), so the most a credential grants is the
 /// endpoint's own provisioning limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientTier {
     /// The agent tier: read, search and fetch, no provisioning.
@@ -301,10 +303,6 @@ const WRITTEN_BY: &str = "# MCP clients. Written by hades user. Comments are not
 const NEW_FILE_MODE: u32 = 0o640;
 
 /// The clients file as a document the `hades user` commands change (s35).
-// Nothing outside tests calls this yet, and the crate is a binary. s35 Task 4
-// adds the first caller and removes this allow. What only `ClientsDoc` uses
-// needs none: rustc counts a use by an allowed item.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct ClientsDoc {
     path: PathBuf,
@@ -313,8 +311,6 @@ pub struct ClientsDoc {
     existed: bool,
 }
 
-// s35 Task 4 removes this allow, with the one on the struct.
-#[allow(dead_code)]
 impl ClientsDoc {
     /// The file must exist. With entries it must pass `ClientSet::load`. A
     /// file this command left with no entry is an empty document.
@@ -385,6 +381,8 @@ impl ClientsDoc {
     }
 
     /// The entry with an `arango_user` whose `default_db` is `database`.
+    // Not called yet: it waits for `hades user transfer` (s35 Task 5).
+    #[allow(dead_code)]
     pub fn owner_of(&self, database: &str) -> Option<&FileEntry> {
         self.entries
             .iter()
@@ -408,12 +406,16 @@ impl ClientsDoc {
         Ok(self.entries.remove(at))
     }
 
+    // Not called yet: it waits for `hades user transfer` (s35 Task 5).
+    #[allow(dead_code)]
     pub fn set_default_db(&mut self, name: &str, database: Option<&str>) -> Result<()> {
         let at = self.position(name)?;
         self.entries[at].default_db = database.map(str::to_string);
         Ok(())
     }
 
+    // Not called yet: it waits for `hades user rotate` (s35 Task 6).
+    #[allow(dead_code)]
     pub fn set_token_hash(&mut self, name: &str, token_sha256: &str) -> Result<()> {
         let at = self.position(name)?;
         self.entries[at].token_sha256 = token_sha256.to_string();
