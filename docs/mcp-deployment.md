@@ -68,7 +68,10 @@ A merged PR or a successful build does not update a running daemon. After
 installing a release and restarting the service, check its actual `tools/list`.
 It must advertise `kg_create`, `kg_add_node`, and `kg_add_edge`. A database in
 `--mcp-dbs` still cannot receive provisioning writes unless its name also matches
-`--mcp-db-prefix`. Keep instance-specific service flags outside the repository.
+`--mcp-db-prefix`. A client with its own database account is the exception: it
+is held to that one database, whatever the prefix says (see
+[Client accounts](#client-accounts-one-database-for-each-client)). Keep
+instance-specific service flags outside the repository.
 
 Run the opt-in workflow check on the HADES host, with an explicit **new** database
 name under a configured provisioning prefix and an allowed local source directory:
@@ -157,6 +160,7 @@ clients:
     tier: read
     token_sha256: <64 lowercase hex>
     default_db: research_kg   # optional
+    # arango_user: laptop     # optional: see "Client accounts" below
   - name: reader
     tier: read
     token_sha256: <64 lowercase hex>
@@ -173,13 +177,17 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   a `provision` client stops startup rather than being lowered to `read`.
 - No client gets the admin tier over the network.
 - The endpoint-wide flags (`--mcp-dbs`, the prefixes and roots,
-  `--mcp-guided-reading`, the Origin allowlist) apply to every client.
+  `--mcp-guided-reading`, the Origin allowlist) apply to every client, except
+  that the database list and the prefixes add nothing for a client with its own
+  account ([below](#client-accounts-one-database-for-each-client)).
 - A name is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, starting with a
   letter or digit. Names and hashes are unique. An unknown field is an error.
 - Each tool call logs one `mcp tool call` line with `caller=<name>`, and every
   log line of the request carries the name in its `request` span.
 
-`default_db` is optional and gives a client its own default database:
+`default_db` is optional and gives a client its own default database. These
+rules are for a client without an `arango_user`, and none of them opens a
+database that an [account client owns](#a-database-a-client-owns-is-closed-to-the-others):
 
 - A call runs against the database it names, else its client's `default_db`,
   else the endpoint's `HADES_DATABASE`.
@@ -212,6 +220,134 @@ printf '%s\n' "$t" > ~/.config/hades/<client>-token && chmod 600 ~/.config/hades
 Give the client its token and keep only the hash on the server. The file is
 read at startup: restart the daemon to add a client, and delete an entry to
 revoke one.
+
+### Client accounts: one database for each client
+
+A client may name its own ArangoDB account. Its calls then log in as that
+account instead of the daemon's shared login, and it holds one database, its
+`default_db`. ArangoDB's grants are then what keeps it inside that database, and
+HADES checks the same thing before any login is used.
+
+```yaml
+clients:
+  - name: laptop
+    tier: provision
+    token_sha256: <64 lowercase hex>
+    arango_user: laptop       # the ArangoDB account its calls run as
+    default_db: laptop_kb     # the one database it holds
+  - name: reader
+    tier: read
+    token_sha256: <64 lowercase hex>
+```
+
+These rules are checked at startup, and an error names the client:
+
+- `arango_user` is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, starting
+  with a letter or digit. A value that breaks this rule is not repeated in the
+  error, in case a password or token was pasted into the field.
+- `root` and `hades` are reserved.
+- No two entries share an `arango_user`.
+- An entry with an account shares its `default_db` with no other entry, with or
+  without an account. The error names both clients. Entries without an account
+  may still share one.
+- `default_db` is still optional. A client with an account and no `default_db`
+  holds no database yet, and every call it makes is refused.
+
+#### Password files
+
+The clients file never holds a password. Each account has its own file,
+`<dir>/<arango_user>.password`, and the daemon takes the folder from
+`--mcp-users-dir` or `HADES_MCP_USERS_DIR`. Make each file root-owned, group
+`hades`, mode 0640, in a folder of mode 0750. The content is the password. One
+trailing newline is removed, and everything else is part of the password.
+
+The daemon reads every file once, before the listener opens. It refuses to start
+when:
+
+- a client has an `arango_user` and no folder is set
+- the file is missing, or cannot be read (this includes a file that is not UTF-8)
+- the file is not a regular file (a symbolic link is refused, not followed)
+- the file has any permission for others
+- the file holds no password
+
+Each refusal names the client, and each one about a file names its path. None of
+them shows the content. The daemon checks nothing else about the file: its owner
+and group, its group permissions and the folder's mode are yours to get right.
+
+Startup does not log in to ArangoDB, so a wrong password or a missing grant
+shows on the client's first call, not at startup. Restart the daemon after
+changing a password.
+
+With `--mcp-require-accounts`, an entry without an `arango_user` stops startup.
+`HADES_MCP_REQUIRE_ACCOUNTS` sets it from the environment: `true`, `1`, `yes` or
+`on`, and `false`, `0`, `no` or `off`. Any other value stops startup.
+
+Both flags need `--mcp-bind`, and a value from the environment counts as the
+flag being given. With `HADES_MCP_BIND` unset, setting `HADES_MCP_USERS_DIR` or
+`HADES_MCP_REQUIRE_ACCOUNTS` (even to `false`) stops the daemon at startup with
+`the following required arguments were not provided: --mcp-bind`. Leave both out
+of the environment file of a daemon that serves no MCP endpoint.
+
+#### What an account client can reach
+
+It reads and writes its own database only. `HADES_DATABASE`, `--mcp-dbs` and the
+prefixes add nothing for it. A call that names no database runs against its
+`default_db`. Each call runs as the account, over a connection pool kept for that
+account and database, and an ingest it starts runs in a child process that logs
+in as the same account.
+
+A call that names any other database is refused with
+`database '{name}' is not held for this client (held: {own})`. A client that
+holds no database gets `this client holds no database` for every call.
+
+`create_database` is refused, the client's own database name included:
+`a client with its own database account holds one database and creates none; '{name}' was not created`.
+
+The six provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
+`kg_add_node`, `kg_add_edge` and `reading_propose`) need `tier: provision` and
+land only in the client's own database. A call that names another database gets
+the "not held" refusal above. The service layer checks again and would refuse
+with `provisioning writes land only in this client's own database '{own}'; '{name}' is not it`.
+A `tier: provision` client still needs the endpoint started with provisioning
+on, as above, even though the prefix does not apply to this client.
+`ingest_start` still reads only from the ingest roots. A `tier: read` client
+with an account can still write tasks into its own database.
+
+#### A database a client owns is closed to the others
+
+The `default_db` of an account client is refused to every other client of the
+endpoint, one without an account included, even when it is listed in `--mcp-dbs`,
+matches a prefix or is `HADES_DATABASE`:
+
+- A call from a client without an account that names it gets the ordinary
+  `database '{name}' is not served by this endpoint (served: ...)` refusal, and
+  the database is left out of the served list. The advice in that message to add
+  it to `--mcp-dbs` does not help here.
+- `create_database` under that name gets
+  `this endpoint may not create database '{name}'. Permitted prefixes: ...`,
+  even where a prefix matches. The service layer likewise refuses a provisioning
+  write aimed at it, with
+  `provisioning writes may target only a database this endpoint may create; '{name}' is not one`.
+- If it is `HADES_DATABASE`, a client with no `default_db` of its own has every
+  call that names no database refused.
+
+So an entry without an account behaves as it did before in every way but one: it
+cannot read, write or create a database that an account client owns.
+
+#### What the account needs in ArangoDB
+
+- `rw` on its own database.
+- `none` on `_system`.
+- No other grant.
+- On that database, an explicit `none` for the shared `hades` account. `rw` on
+  `_system` reaches every database that has no explicit grant.
+
+An operator sets these on ArangoDB's own socket, because both proxies refuse
+`/_api/user`.
+
+**One limit.** The ingest folders are set for the whole endpoint, so two
+`provision` users can each ingest the same folder. An account keeps one user's
+database from another, not the files under `--mcp-ingest-root`.
 
 ### TLS: TLS 1.3 and post-quantum key exchange only
 
@@ -411,15 +547,19 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Six tools are Provisioning tier: `create_database`, `db_schema_init`,
-`ingest_start`, `kg_create`, `kg_add_node`, and `kg_add_edge`
+Seven tools are Provisioning tier: `create_database`, `db_schema_init`,
+`ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, and `reading_propose`
 (`DaemonCommand::access_tier`, `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All six are
+`ingest_status` is Agent tier, so any client may poll a job. All seven are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming what would have been permitted
 rather than concluding the capability does not exist.
 
 **Both flags are load-bearing, and both fail closed.**
+
+The rest of this section describes clients on the shared login. A client with
+its own database account is held to that database instead
+([Client accounts](#client-accounts-one-database-for-each-client)).
 
 `--mcp-db-prefix` bounds every database a provisioning command may write:
 the one `create_database` creates, the one `db_schema_init` seeds or
@@ -434,7 +574,7 @@ server is reachable too, so choose a prefix nothing else uses.
 
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
-check) for all six commands, against the database each one would actually
+check) for all seven commands, against the database each one would actually
 write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
 (#193). It is not read-only, though: `task_create` and `task_update` are Agent
@@ -493,7 +633,7 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants six commands, not a promotion.
+Provisioning grants seven commands, not a promotion.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the
 instance runs with `authentication = false`, the daemon can reach every database

@@ -19,6 +19,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Client accounts on the MCP endpoint (s34): a clients file entry may name its
+  own ArangoDB account with `arango_user`, and that client's calls then log in
+  as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
+  files, and `--mcp-require-accounts` (`HADES_MCP_REQUIRE_ACCOUNTS`) refuses to
+  start while an entry has no account. An account client reaches only its own
+  database, its `default_db`, and creates none. A database that such a client
+  owns is closed to every other client of the endpoint, one without an account
+  included. See `docs/mcp-deployment.md`.
 - `deploy/systemd/hades-viewer.service` (s29): the graph viewer as a system
   unit on the backend host, as user `hades` with the proxy groups, bound to
   `127.0.0.1:8088` and reached from a workstation by ssh tunnel. An interim
