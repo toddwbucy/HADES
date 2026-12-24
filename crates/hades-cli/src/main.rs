@@ -234,6 +234,24 @@ enum Commands {
         #[arg(long, env = "HADES_MCP_TLS_KEY")]
         mcp_tls_key: Option<std::path::PathBuf>,
 
+        /// Folder of ArangoDB password files, one `<account>.password` for
+        /// each client with an `arango_user` in the clients file.
+        #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
+        mcp_users_dir: Option<std::path::PathBuf>,
+
+        /// Refuse to start while any client in the clients file has no
+        /// `arango_user`.
+        // s34: BoolishValueParser so the environment form is declared: y, yes,
+        // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
+        // else stops startup.
+        #[arg(
+            long,
+            env = "HADES_MCP_REQUIRE_ACCOUNTS",
+            requires = "mcp_bind",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        mcp_require_accounts: bool,
+
         /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
         /// stops startup with a message naming the replacement.
         #[arg(long, env = "HADES_MCP_TOKEN_FILE", hide = true)]
@@ -790,6 +808,8 @@ fn run() -> anyhow::Result<()> {
             mcp_clients_file,
             mcp_tls_cert,
             mcp_tls_key,
+            mcp_users_dir,
+            mcp_require_accounts,
             mcp_token_file,
             mcp_dbs,
             mcp_db_prefixes,
@@ -814,6 +834,8 @@ fn run() -> anyhow::Result<()> {
                         clients_file,
                         tls_cert,
                         tls_key,
+                        users_dir: mcp_users_dir,
+                        require_accounts: mcp_require_accounts,
                         extra_dbs: mcp_dbs,
                         provision_db_prefixes: mcp_db_prefixes,
                         provision_ingest_roots: mcp_ingest_roots,
@@ -1502,6 +1524,68 @@ mod format_contract_tests {
             "/etc/hades/mcp-tls.key",
         ]);
         assert!(cli.is_ok(), "{:?}", cli.err());
+    }
+
+    /// s34: the two account flags parse, and neither means anything without
+    /// the endpoint they configure.
+    #[test]
+    fn the_account_flags_parse_and_need_the_endpoint() {
+        let base = [
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+        ];
+        let with = [
+            &base[..],
+            &[
+                "--mcp-users-dir",
+                "/etc/hades/users",
+                "--mcp-require-accounts",
+            ][..],
+        ]
+        .concat();
+        let Commands::Daemon {
+            mcp_users_dir,
+            mcp_require_accounts,
+            ..
+        } = Cli::try_parse_from(with).unwrap().command
+        else {
+            panic!("not the daemon command");
+        };
+        assert_eq!(mcp_users_dir, Some(PathBuf::from("/etc/hades/users")));
+        assert!(mcp_require_accounts);
+        for alone in [
+            &["--mcp-users-dir", "/u"][..],
+            &["--mcp-require-accounts"][..],
+        ] {
+            let args = [&["hades", "daemon"][..], alone].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{alone:?}");
+        }
+    }
+
+    /// s34: the environment form of each account flag. Read off the clap
+    /// definition, because setting a variable here would race other tests.
+    #[test]
+    fn the_account_flags_have_their_environment_names() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        for (long, env) in [
+            ("mcp-users-dir", "HADES_MCP_USERS_DIR"),
+            ("mcp-require-accounts", "HADES_MCP_REQUIRE_ACCOUNTS"),
+        ] {
+            let arg = daemon
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "{long}");
+        }
     }
 
     #[test]

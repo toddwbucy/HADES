@@ -58,6 +58,38 @@ CI server container additionally has a 1 GiB memory ceiling, PID limit, read-onl
 root, private writable fixture mount, and no network. Logs and command results
 remain in the printed `/tmp/hades-tests-*` directory; CI uploads only logs/results.
 
+### Account contracts, with logins on
+
+The server above runs with authentication off, so no grant can refuse anything
+there. The `--accounts` mode starts a second kind of private server, with
+authentication on, also on its Unix socket, with a signing key and a `root`
+password made for that run:
+
+```bash
+python3 scripts/test_isolated_database.py --arangod /path/to/test/arangod --accounts
+python3 scripts/test_isolated_database.py --docker --accounts
+```
+
+It runs two targets and no others:
+
+- `account-wall-core` (`cargo test -p hades-core --test account_wall`): bare
+  clients against ArangoDB's own grants.
+- `account-wall-mcp` (the `account_wall_` tests of `hades-cli`'s
+  `codebase_lifecycle`): the daemon and its MCP endpoint with one account per
+  client. The runner fails this target if no test passed.
+
+The tests create their accounts, databases and grants as `root` through
+`hades_core::test_support::with_temp_accounts`, and remove them afterwards. They
+read their own variables, which the runner sets for these two targets:
+`ARANGO_AUTH_SOCKET`, `ARANGO_AUTH_ROOT_PASSWORD` and `ARANGO_AUTH_TESTS=1`,
+which turns a skip into a failure. In this mode the runner leaves
+`ARANGO_SOCKET`, `ARANGO_PASSWORD`, `ARANGO_TESTS` and `HADES_TEST_USER` unset,
+so a `with_temp_db` test cannot run against this server by mistake. Outside this
+mode the account tests skip.
+
+CI runs this mode with `--docker` as its own step, "Account wall contracts with
+logins on".
+
 ## Run CPU service contracts
 
 Install into a new test environment, never the running services' environment:

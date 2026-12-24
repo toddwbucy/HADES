@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Run strict contracts against a private server; never discover a live endpoint."""
 import argparse
+import base64
+import hashlib
+import hmac
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import resource
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -84,6 +89,17 @@ def run_reading_e2e(argv, env, timeout, results):
         raise RuntimeError("guided reading end-to-end test failed")
 
 
+def root_token(secret):
+    """A short-lived ArangoDB root JWT, built as verify_database_acl.py builds its own."""
+    def b64(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    now = int(time.time())
+    signing = ".".join(b64(json.dumps(part).encode()) for part in (
+        {"alg": "HS256", "typ": "JWT"},
+        {"iss": "arangodb", "preferred_username": "root", "iat": now, "exp": now + 300}))
+    return signing + "." + b64(hmac.new(secret.encode(), signing.encode(), hashlib.sha256).digest())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     server = parser.add_mutually_exclusive_group(required=True)
@@ -99,6 +115,8 @@ def main():
                            help="run the CLI lifecycle contracts on the private server")
     benchmark.add_argument("--mcp-authored", action="store_true",
                            help="run the authored-graph MCP roundtrip on the private server")
+    benchmark.add_argument("--accounts", action="store_true",
+                           help="run the per-account grant contracts on a private server with logins on")
     benchmark.add_argument("--contract", choices=DATABASE_CONTRACTS + CLI_CONTRACTS,
                            help="run one database contract on the same strict private server")
     benchmark.add_argument("--verified-jina", type=Path,
@@ -191,6 +209,18 @@ def main():
                 "HADES_EMBEDDER_SOCKET": str(root / "absent-embedder.sock"),
                 "HADES_EXTRACTOR_SOCKET": str(root / "absent-extractor.sock")})
 
+    if args.accounts:
+        # s34: these name the server without logins that every other mode runs.
+        # Without them a with_temp_db test cannot run here by mistake.
+        for key in ("ARANGO_SOCKET", "ARANGO_PASSWORD", "ARANGO_TESTS", "HADES_TEST_USER"):
+            env.pop(key)
+        # The server reads its signing key from a file, so this secret is on
+        # disk, 0600, under a name the CI artifact patterns do not match.
+        jwt_secret = secrets.token_hex(32)
+        with os.fdopen(os.open(root / "jwt.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
+            key_file.write(jwt_secret)
+        root_password = secrets.token_urlsafe(24)
+
     def api(path):
         connection = http.client.HTTPConnection("localhost", timeout=3)
         connection.sock = socket.socket(socket.AF_UNIX)
@@ -206,9 +236,38 @@ def main():
         finally:
             connection.close()
 
+    def signed(method, path, body=None):
+        connection = http.client.HTTPConnection("localhost", timeout=3)
+        connection.sock = socket.socket(socket.AF_UNIX)
+        connection.sock.settimeout(3)
+        try:
+            connection.sock.connect(str(sock))
+            connection.request(method, path, None if body is None else json.dumps(body),
+                               {"Authorization": "Bearer " + root_token(jwt_secret),
+                                "Content-Type": "application/json"})
+            response = connection.getresponse()
+            raw = response.read()
+            if response.status != 200:
+                # The readiness loop retries this type. While the server is
+                # still creating its root user it may refuse even a good token,
+                # and that is not a crash.
+                raise http.client.HTTPException(f"{method} {path} answered HTTP {response.status}")
+            return json.loads(raw)
+        finally:
+            connection.close()
+
+    def first_contact():
+        if not args.accounts:
+            return api("/_api/version")["version"]
+        version = signed("GET", "/_api/version")["version"]
+        # Part of readiness, because the root user must exist for it to work.
+        signed("PATCH", "/_api/user/root", {"passwd": root_password})
+        return version
+
     results = {}
 
-    def command(name, cargo_args, command_env=None, expect_missing_socket=False, ignored=False):
+    def command(name, cargo_args, command_env=None, expect_missing_socket=False, ignored=False,
+                require_passed=False):
         argv = ["cargo", "test", "--locked", "--offline", *cargo_args,
                 "--", "--test-threads=1", "--nocapture"]
         if ignored:
@@ -229,6 +288,11 @@ def main():
             passed = code != 0 and "ARANGO_TESTS requires ARANGO_SOCKET" in log_path.read_text()
         else:
             passed = code == 0
+        if require_passed:
+            # s34: a filter that matches nothing also exits 0, so a renamed test
+            # would leave this target green. The summary line is matched and not
+            # `test <name> ... ok`, which --nocapture output can break up.
+            passed = passed and re.search(r"test result: ok\. [1-9]\d* passed", log_path.read_text()) is not None
         results[name] = {"passed": passed, "exit_code": code, "command": argv}
         print(f"{name}: {'PASS' if passed else 'FAIL'}; {log_path}", flush=True)
         if not passed:
@@ -243,7 +307,7 @@ def main():
     flags = ["--configuration", "none", "--log.output", "-", "--log.force-direct", "true",
              "--database.directory", directory + "/data",
              "--server.endpoint", "unix://" + directory + "/arango.sock",
-             "--server.authentication", "false", "--javascript.enabled", "false",
+             "--server.authentication", "true" if args.accounts else "false", "--javascript.enabled", "false",
              "--experimental-vector-index", "true", "--foxx.queues", "false",
              "--server.statistics", "false", "--server.minimal-threads", "4",
              "--server.maximal-threads", "8", "--server.io-threads", "1",
@@ -252,6 +316,9 @@ def main():
              "--rocksdb.write-buffer-size", "16777216", "--rocksdb.max-background-jobs", "2",
              "--arangosearch.commit-threads", "1", "--arangosearch.consolidation-threads", "1",
              "--arangosearch.execution-threads-limit", "1"]
+    if args.accounts:
+        flags += ["--server.authentication-unix-sockets", "true",
+                  "--server.jwt-secret-keyfile", directory + "/jwt.key"]
     container = f"hades-tests-{os.getpid()}-{root.name}"
     if args.docker:
         argv = ["docker", "run", "--rm", "--name", container, "--network", "none",
@@ -267,17 +334,28 @@ def main():
                                  preexec_fn=lower_priority if args.docker else bounded_process)
         try:
             deadline = time.monotonic() + 120
+            last_error = None
             while time.monotonic() < deadline:
                 if child.poll() is not None:
                     raise RuntimeError(f"private server exited {child.returncode}; see {root / 'arangod.log'}")
                 try:
-                    version = api("/_api/version")["version"]
+                    version = first_contact()
                     break
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as error:
+                    last_error = error
                     time.sleep(0.1)
             else:
-                raise RuntimeError("private server startup timed out")
+                raise RuntimeError(f"private server startup timed out; last error: {last_error}")
             print(f"Private ArangoDB {version} ready; no TCP listener", flush=True)
+            if args.accounts:
+                # A copy, so the root password reaches the tests and not the
+                # environment that the docker client is called with.
+                account_env = {**env, "ARANGO_AUTH_SOCKET": str(sock),
+                               "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1"}
+                command("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env)
+                command("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
+                                             "account_wall_"], account_env, require_passed=True)
+                return
             if args.verified_jina:
                 env["HADES_VERIFIED_JINA_CONTEXT"] = str(args.verified_jina.absolute())
                 env["HADES_VERIFIED_JINA_REPORT"] = str(args.verified_jina_report.absolute())
