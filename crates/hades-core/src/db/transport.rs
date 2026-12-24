@@ -533,12 +533,20 @@ impl ArangoClient {
 
     /// Build a URI for the given path, using Unix socket or TCP.
     fn build_uri(&self, path: &str) -> Result<Uri, ArangoError> {
+        let invalid = |e: &dyn std::fmt::Display| ArangoError::Request(format!("invalid URI: {e}"));
         if let Some(ref socket) = self.socket_path {
-            Ok(hyperlocal::Uri::new(socket, path).into())
+            // `hyperlocal::Uri::new` unwraps its parse, so a path holding a
+            // space or control character panicked the request task (s37). The
+            // path is parsed here, where a failure is an error, and hyperlocal
+            // only ever encodes the socket into the authority.
+            let request: Uri = path.parse().map_err(|e| invalid(&e))?;
+            let mut parts = Uri::from(hyperlocal::Uri::new(socket, "/")).into_parts();
+            parts.path_and_query = request.into_parts().path_and_query;
+            Uri::from_parts(parts).map_err(|e| invalid(&e))
         } else {
             format!("{}{}", self.base_url, path)
                 .parse()
-                .map_err(|e| ArangoError::Request(format!("invalid URI: {e}")))
+                .map_err(|e| invalid(&e))
         }
     }
 }
@@ -757,6 +765,73 @@ mod tests {
         // hyperlocal encodes the socket path in the URI authority
         let uri_str = uri.to_string();
         assert!(uri_str.contains("_api/version"), "URI: {uri_str}");
+    }
+
+    /// A client pinned by hand to a socket that does not exist: a path refused
+    /// while building the URI comes back as `Request`, and a request that was
+    /// sent comes back as a connection error. The two cannot be confused.
+    fn client_without_a_server(dir: &tempfile::TempDir) -> ArangoClient {
+        ArangoClient {
+            socket_path: Some(dir.path().join("absent.sock")),
+            base_url: String::new(),
+            database: "test_db".into(),
+            auth_header: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            response_limit: None,
+            transaction_id: None,
+            unix_client: Some(Client::unix()),
+            tcp_client: None,
+            pinned_route: None,
+        }
+    }
+
+    async fn assert_unbuildable_path_is_an_error(path: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let error = client_without_a_server(&dir).get(path).await.unwrap_err();
+        let ArangoError::Request(message) = &error else {
+            panic!("expected a refusal before sending, got {error:?}");
+        };
+        assert!(message.starts_with("invalid URI: "), "{message}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+    }
+
+    // s37: each of these panicked the request task on a Unix socket, because
+    // `hyperlocal::Uri::new` unwraps its parse. TCP already returned an error.
+    #[tokio::test]
+    async fn unix_path_with_a_space_is_an_error_not_a_panic() {
+        assert_unbuildable_path_is_an_error("collection/a b/count").await;
+    }
+
+    #[tokio::test]
+    async fn unix_path_with_a_newline_is_an_error_not_a_panic() {
+        assert_unbuildable_path_is_an_error("document/tasks/a\nb").await;
+    }
+
+    #[tokio::test]
+    async fn unix_path_over_the_uri_limit_is_an_error_not_a_panic() {
+        assert_unbuildable_path_is_an_error(&"k".repeat(70_000)).await;
+    }
+
+    /// Control for the harness above: a well-formed path does get sent.
+    #[tokio::test]
+    async fn unix_path_that_builds_reaches_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = client_without_a_server(&dir)
+            .get("collection/ok/count")
+            .await
+            .unwrap_err();
+        assert!(!matches!(error, ArangoError::Request(_)), "{error:?}");
+    }
+
+    /// The Unix URI is assembled from parts since s37, so it is held to
+    /// exactly what `hyperlocal` itself builds, query included.
+    #[test]
+    fn unix_uri_matches_what_hyperlocal_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = client_without_a_server(&dir);
+        let path = "/_db/test_db/_api/index?collection=a%20b";
+        let expected: Uri = hyperlocal::Uri::new(client.socket_path.as_ref().unwrap(), path).into();
+        assert_eq!(client.build_uri(path).unwrap(), expected);
     }
 
     #[test]

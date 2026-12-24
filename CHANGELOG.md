@@ -204,6 +204,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- A request path that is not a valid URI, such as one built from a task key or
+  collection name holding a space or a newline, is an error on a Unix socket.
+  It used to panic the request task; TCP already returned the error (s37).
 - `services/systemd/hades-extractor.service` is hardened for a service that
   parses untrusted documents: no capabilities, devices, kernel or cgroup knobs,
   namespaces, or syscalls outside `@system-service`, plus
