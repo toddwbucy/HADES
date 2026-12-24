@@ -77,11 +77,11 @@ The GPU does the same work in all four. It embeds each passage once. The map its
 
 All four need the same map operations (sections 1 to 3). They differ only in sections 5 and 7.
 
-**I recommend A.** It reuses the whole ingest as it is: extraction by path, code analysis over a tree, figures opened from the source file, and a re-read after an extractor or model change with the laptop switched off. Its new part is small: a folder for each user and one upload operation. That folder also gives each user its own ingest folder, which g7 left open.
+**The owner picked A** on 2026-12-24. It reuses the whole ingest as it is: extraction by path, code analysis over a tree, figures opened from the source file, and a re-read after an extractor or model change with the laptop switched off. Its new part is small: a folder for each user and one upload operation. That folder also gives each user its own ingest folder, which g7 left open.
 
 A and C meet at one seam: a folder on the backend that holds one user's files, laid out like the home folder. A fills it by upload. An operator whose users keep their homes on a file server could fill it with a mount instead. This design builds A and leaves that door open.
 
-The copy in A is not sync. It goes one way, it holds only chosen files, it is never served back as files, and deleting it loses nothing the laptop does not have. It is still a copy of the owner's files on another host. That is why the choice is his (decision `g13-content-path`).
+The copy in A is not sync. It goes one way, it holds only chosen files, it is never served back as files, and deleting it loses nothing the laptop does not have. It is still a copy of the owner's files on another host. That is why the choice was the owner's (see "Decided").
 
 ## Design
 
@@ -109,6 +109,8 @@ The mapper is the first part of the front end that speaks MCP. It needs a small 
 | `size`, `mtime`, `ext` | file | Size, modification time, extension. |
 | `route` | file | `code`, `document` or `unrouted`. The backend stamps it from `ext` with its own `route_for`, so the map says what this backend can read. |
 | `content_hash`, `hashed_size`, `hashed_mtime` | file | SHA-256 of the bytes, and the size and time when it was taken. Absent until the file is hashed. |
+
+**Keys.** A key is 32 lowercase hex characters, from 16 random bytes that the mapper draws. The home folder itself has the key `root`. A key is not made from the name or the path, and it is not a hash of either. So it is a legal ArangoDB key for every name. A space, an `&`, a letter outside ASCII or a name of three dots changes nothing. No rule reads the spelling, so no two spellings can meet in one key. The backend refuses an `add` whose key is already in the map under another parent or name. It also refuses a second node at one parent and name. A key is stable because the database keeps it. Each run reads the stored map and matches it to the walk, and a matched node keeps its key. The name and the path are stored whole, as values.
 
 **What it skips by default.** The same things the ingest walker skips: hidden names, the folder names in `SKIP_DIRS`, and anything an ignore file matches. It also stops at another file system mounted inside the home. A skipped folder becomes one closed node with its name and the reason. Nothing inside it is read or sent. A skipped file is not recorded. A link is recorded as a link and never followed.
 
@@ -165,16 +167,18 @@ named_graphs:
     description: "The home folder, its files, and what was read from them."
 ```
 
-`relation_order` stays as in `codebase.yaml`. The map edges are not trained.
+`relation_order` holds the four code relations in the places `codebase.yaml` gives them, then `home_contains_edges` and `home_reading_edges`. The graph loader scans only the relations in that list (`graph/loader.rs:98`), so this is what puts the map in a loaded graph. A map node has no vector and loads with zero features. Each one costs 8 KiB of feature memory in a training load (2,048 floats).
 
 Ownership follows the rule in `docs/codebase-graph-ontology.md` section 8. The mapper owns `home_folders`, `home_files` and `home_contains_edges`: the home folder is the truth and each run brings them in step. The user owns `home_choices`: the database is the truth. Ingest owns `home_reading_edges`.
 
 One handler writes a node and its containing edge from the same record, so `parent`, `path` and the edge cannot disagree. It refuses a name that is empty, is `.` or `..`, or holds a slash or a null byte.
 
-Two operations carry the map. Both exist only for a client with its own account (g7).
+Two operations carry the map. Both exist only for a client that holds its own database (g7).
 
 - `home_list` pages the stored map, whole or below one folder. It can filter by part of a name, by extension, by state and by a date range. Agent tier, read only.
 - `home_apply` takes a batch of `add`, `move`, `change`, `gone` and `back`. Provisioning tier, own database only.
+
+A map write runs as the person's own ArangoDB account. An agent's entry holds the read tier, so HADES refuses it `home_apply`. The agent account holds read-only rights on the map collections, so ArangoDB refuses the same write (g8). An agent's entry can call `home_list`.
 
 An agent also reads the map with tools it has today: `db_lookup` on `home_files` by `path` or `parent`, `db_get`, and `graph_neighbors` or `graph_traverse` on `home_map`. `db_lookup` returns at most 1,000 rows, so `home_list` is the route for a large folder.
 
@@ -183,6 +187,7 @@ An agent also reads the map with tools it has today: `db_lookup` on `home_files`
 "Mapped" and "mapped and ingested" are the same node. The second has a reading edge.
 
 - **Documents.** A document read from a mapped file takes the file's key as its own key. `home_files/K` and `documents/K` are the same file seen twice. Chunk, embedding and figure keys follow from `K` as they do today. The single-file path already accepts a given id (`ingest.rs:773`), and a hex key passes through `normalize_document_key` unchanged.
+  The path rule of today's document pipeline cannot key every file. `normalize_document_key` changes only dots, slashes and a version suffix (`db/keys.rs:25`). A name with a space, an `&` or a letter outside ASCII then gives a key that ArangoDB refuses, and that file is not ingested. A file read through the map does not meet that rule, because a given id wins over the path (`ingest.rs:1007`) and the id is the map key. So step 3 makes such a file ingestible. A tree ingest gives one id to its whole run today (`ingest.rs:626`), so step 3 passes each file its own key.
 - **Code.** A code file row keeps today's key shape. Its namespace is the key of the file's code root folder, not a path on the backend. The code root is the nearest folder above the file marked `repo`. With none, it is the folder the choice was made on. It is recorded at the first read and kept. So neither the backend's storage layout nor a renamed project changes a code key.
 - **The edge** runs from `home_files/K` to the document or code row. It carries the hash of the bytes that were read, and the time. No edge means not ingested.
 
@@ -211,15 +216,15 @@ Keys with no path in them also end the overwrite between two trees described und
 
 `codebase drift` reads `ingest_root` as a path (`codebase_ingest.rs:1155`). For rows made through the map that field holds a folder key, so drift does not apply to them. The map does that job.
 
-### 5. The user's own folder on the backend (depends on g13-content-path)
+### 5. The user's own folder on the backend
 
 The daemon gets one new setting, `--mcp-user-files-dir`. Each user with an account gets `<that dir>/<database>/home/`, named for its one database. The name comes from the client entry. No request can name it. Named this way, the folder stays with the database through a `hades user transfer`.
 
 - For a client with an account, that folder is its only ingest folder and its only attach folder. The endpoint-wide `--mcp-ingest-root` and `--mcp-attach-root` lists add nothing for it. This is the same move g7 made for databases.
-- `ingest_start` by path is refused for such a client. The chosen set is the only way in (section 7). Otherwise one file could be read under two keys.
+- `ingest_start` by path is refused for such a client, because a file read by path gets a key made from its path and the same file read through the map gets its map key, so one file would be stored twice. The chosen set is the only way in (section 7).
 - Files sit there under their home path. That is what lets a code analyzer see a project as a tree.
 
-**`home_put` uploads one file.** Provisioning tier.
+**`home_put` uploads one file.** Provisioning tier. It runs as the person's account, and an agent's entry is refused it.
 
 - The request names a file key, the SHA-256 and the size. It never names a path. The backend takes the place from the map.
 - The file must be mapped, present and chosen. So the folder holds chosen files only.
@@ -247,7 +252,7 @@ A change of mind works both ways.
 
 Only files with a route are uploaded. Inside a `repo` folder, small unrouted files travel too, because analyzers read manifests and build files. Audio and video are not uploaded: CLAUDE.md says the extractor refuses them.
 
-### 7. Reading the chosen set (depends on g13-content-path)
+### 7. Reading the chosen set
 
 `home_ingest` starts one job. It uses the job records, the child process and `ingest_status` as they are.
 
@@ -266,13 +271,13 @@ The front end's `hades-viewer map ingest` runs the loop: plan, upload what the p
 | Leaves by choice | The bytes of chosen files. |
 | Never leaves | The content of a file that is not chosen. Anything inside a closed folder. Any trace of a private folder. The path of the home folder itself and the login name. Owners and permissions. The user's settings file. |
 
-The map rests in the user's own database, behind the account wall of g7. An operator with root on the backend host can read it, as with any database there. Any MCP client that holds this user's credential can read every name in the map. Closing a folder is how a user keeps its contents from an agent.
+The map rests in the user's own database, behind the account wall of g7. An operator with root on the backend host can read it, as with any database there. Any MCP client that holds this user's credential can read every name in the map. So can an agent's entry that acts for this user. Closing a folder is how a user keeps its contents from an agent.
 
 ### 9. The laptop's new database
 
 1. **Account and database.** `hades user add` from s35 makes the account, the database, the grants and the token. It applies `config/schemas/home.yaml` in place of `codebase.yaml`. New: the schema file. If the database was made before the file exists, the file is applied on top. Existing collections are skipped and no row outside `hades_schema` is touched (`config/schemas/codebase.yaml:24`).
 2. **The user's folder.** The operator sets `--mcp-user-files-dir`, gives the laptop entry tier `provision`, and restarts the daemon. New: the setting.
-3. **The credential.** The token goes into the front end's settings on the laptop. From s36.
+3. **The credential.** The token goes into a file on the laptop that only the user can read. From s36. After g9's first build step the laptop also holds its own certificate and key, and the clients file pins that certificate's fingerprint.
 4. **The first map.** `hades-viewer map`. New: the mapper, `home_list`, `home_apply`.
 5. **The first choice.** `hades-viewer map choose <folder>`. New: `home_choose`.
 6. **The first read.** `hades-viewer map ingest`. New: `home_put`, `home_ingest`. Existing: extraction, embedding, job status, `db_query`.
@@ -281,51 +286,20 @@ The viewer on the backend host cannot open a user's database (g7 design, section
 
 ### 10. What the screens will need (g11)
 
-- The children of a folder, with counts below it by state and by route, and total size. The backend computes these when asked. g11 owns that call.
+- The children of a folder, with counts below it by state and by route, and total size. g11 keeps these counts in a stored summary of its own and owns the call that returns them (g11 design, 5.2 and 5.3).
 - For a file: state, route, size, times, and its reading edge.
 - Closed folders and their reasons.
 - What appeared, changed or went since a date, from `first_seen`, `mtime` and `gone_at`.
 - The choices, and what each one covers.
 
-## Decisions for Todd
+## Decided
 
-**How content reaches the backend.** This is the one place where a copy of your files comes to rest on another host. The four approaches trade privacy against what keeps working. Approach D is left out below because it ends "front end only".
+The owner picked both on 2026-12-24.
 
-```decision g13-content-path
-question: How should the content of a file you chose reach the backend for extraction and embedding?
-options:
-- upload-keep-copy: The front end uploads it and the backend keeps one copy in your own folder there. Everything ingest does today keeps working. Costs backend disk and a copy of chosen files at rest.
-- upload-no-copy: The front end uploads it and the backend drops the bytes after embedding. Figures cannot be opened over MCP, code gets no cross-file analysis, files over 8 MiB wait for new work, and a re-read needs the laptop.
-- mount: Your folders are mounted read-only on the backend by the environment. No upload code. The backend can read files you did not choose, and the laptop must serve files and stay online.
-recommend: upload-keep-copy
-about: s31
-```
-
-What changes with each answer:
-
-- `upload-keep-copy`: the design as written.
-- `upload-no-copy`: section 5 loses the stored copy, and `home_put` feeds the job directly. Section 7 loses code roots, so each code file is analyzed alone. `db_figure` reports figures from these files as unavailable. Build step 2 gains extractor work for files over 8 MiB.
-- `mount`: section 5 keeps the user's folder, but an operator mounts into it and `home_put` is not built. Section 8 changes: the backend can read files that were not chosen. Build step 2 becomes a setting and a runbook.
-
-**The first use.** The map can serve several first uses, and they need different amounts of the build. Your pick sets what step 1 must deliver and which step carries your own check. Every option still ends with chosen folders ingested.
-
-```decision g13-first-use
-question: What is the first thing you want to do once your home folder is mapped?
-options:
-- ask-what-is-where: Ask Claude Code what a folder holds, or find a file by name, type or date. No file content is sent anywhere. Needs the map only, so step 1 carries your check.
-- search-a-chosen-folder: Choose one folder, ingest it, and search it by meaning from Claude Code. Needs the whole chain, so your check comes at step 4.
-- see-what-is-not-read: See folder by folder how much is in the graph, how much is not, and how much has drifted. Needs the whole chain plus counts for each folder, so your check comes at step 4.
-- find-by-meaning-unread: Search every mapped file by the meaning of its name and folder, before any ingest. Adds a step that embeds about 41,600 names on the GPU.
-recommend: ask-what-is-where
-about: s31
-```
-
-What changes with each answer:
-
-- `ask-what-is-where`: step 1 ends on the backend host with the laptop mapped, and `home_list` has its filters from the start. It is the smallest thing that proves the map, and it lets you look at the map before you choose from it.
-- `search-a-chosen-folder`: step 1 is checked on test databases only. All deployment moves to step 4.
-- `see-what-is-not-read`: as the line above, and step 3 adds the folder counts of section 10 to `home_list`.
-- `find-by-meaning-unread`: a new step after step 1 embeds each file's name and folder path into its own vector collection and adds a search route for it. Names go to the embedder, which is on the backend already.
+| Id | Question | Pick |
+| --- | --- | --- |
+| `g13-content-path` | How should the content of a file you chose reach the backend for extraction and embedding? | `upload-keep-copy`. The front end uploads it and the backend keeps one copy in the user's own folder there. Everything ingest does today keeps working. It costs backend disk and a copy of chosen files at rest. |
+| `g13-first-use` | What is the first thing you want to do once your home folder is mapped? | `ask-what-is-where`. Ask Claude Code what a folder holds, or find a file by name, type or date. No file content is sent anywhere. It needs the map only, so build step 1 carries the owner's check. |
 
 ## Calls of mine
 
@@ -345,7 +319,7 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 12. **`ingest_start` by path is refused for a client with an account.** The scored search runs can map a fixture folder with `hades-viewer map --root <dir>`.
 13. **The home operations exist only for a client with an account.** Its backend folder is named for its database, so the two stay together.
 14. **No interim login for the viewer on the backend host.** It would put a user's secret in a second service for a short time.
-15. **The map edges are not trained.** `relation_order` is append-only, so they can be added later and never removed.
+15. **The map relations are in `relation_order`.** The loader scans only that list, so the map loads with the graph and `graph-embed` trains over it. The price is 8 KiB of feature memory for each map node in a training load. The list is append-only once a model is trained (`docs/declarative-schema.md:253`), so this cannot be taken back for a database that has a model.
 16. **No watcher.** A full walk is fast enough at this size.
 17. **The stored copies are not backed up.** They can be rebuilt from the user's machine. g14 backs up databases.
 18. **Only files with a route are uploaded,** plus small unrouted files inside a `repo` folder. A large file that nothing can read stays on the user's machine.
@@ -355,7 +329,9 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 - **Unit tests,** no server. The comparison of a walk with a stored map: add, rename, folder move, edit, delete, return, a reused inode, a file system with no birth time, and a new machine matched by hash. The skip rules and the settings file. The name rules of section 2. Which files a set of choices covers.
 - **Isolated ArangoDB tests,** each in a database made for the test:
   - `home_apply` with the same batch twice changes nothing the second time.
+  - Files named with a space, an `&`, a letter outside ASCII and three dots are all stored, each under its own hex key, with the name whole. So are two names that differ only in a dot and an underscore.
   - A folder `move` keeps every key below it and rewrites the paths.
+  - A small map written by `home_apply` loads through `graph::load` with its folders, files and containing edges.
   - Two files with the same name in two folders are both stored after a read. This is the overwrite case.
   - A document is moved, mapped and read again. The embedder is called zero times.
   - An edited file shows `drifted`, and `current` after the next read. A deleted file shows `gone` and its reading is still there. `home_forget` removes it.
@@ -366,11 +342,11 @@ The owner has not ruled on these. Each can be changed before a plan is written.
   - `db_lookup` on `home_files` by a path returns that file.
   - After a choice and a read, `db_query` returns a passage from the chosen folder and `db_figure` opens a figure from a PDF in it.
   - A read file is moved. The next map and read report one move and zero files embedded.
-- **The owner's check** is the answer to `g13-first-use`.
+- **The owner's check** comes with build step 1. The laptop maps its home. Claude Code then answers what a folder holds, and finds a file by name, type or date, from the map alone.
 
 ## Proposed build steps
 
-The order assumes `ask-what-is-where` (depends on g13-first-use) and `upload-keep-copy` (depends on g13-content-path). All four wait on s36. Step 1 is the largest, and its plan can split the backend operations from the mapper.
+Each step's code builds on s34. Each step's live check waits on s36. Step 1 is the largest, and its plan splits the backend operations from the mapper.
 
 1. **The map: schema file, `home_list`, `home_apply`, and `hades-viewer map`, live for the laptop.**
    Touches `config/schemas/home.yaml`, a new `crates/hades-core/src/home/`, `dispatch.rs`, `service.rs`, `db/keys.rs`, `mcp_server.rs`, `crates/hades-frontend/src/` (mapper and MCP client), the `hades user` command from s35 (to apply the schema file), the catalog table in `docs/model-operation-vocabulary.md`, `docs/mcp-deployment.md`, `CHANGELOG.md`.
@@ -380,7 +356,7 @@ The order assumes `ask-what-is-where` (depends on g13-first-use) and `upload-kee
    Check: with logins on, user A uploads a chosen file and it lands with the right hash. A is refused B's folder for upload, ingest and figures. An upload of a file that is not chosen is refused.
 3. **Read the chosen set under map keys.**
    Touches `crates/hades-core/src/home/`, `crates/hades-cli/src/commands/ingest.rs`, `codebase_ingest.rs`, `ingest_jobs/`, `dispatch.rs`, `mcp_server.rs`, `crates/hades-frontend/src/`, `docs/codebase-graph-ontology.md` section 8, `CHANGELOG.md`.
-   Check: the last three database tests pass. A mixed tree of code and documents is chosen and read, and both halves carry reading edges.
+   Check: the last three database tests pass. A mixed tree of code and documents is chosen and read, and both halves carry reading edges. This step also builds the match by hash (section 1, rule 3), because no file has a reading before it.
 4. **Deploy, and build the laptop's database from the folders the owner chooses.**
    Touches the backend host's daemon settings and `deploy/systemd/README.md`. Scripts and documents only.
    Check: the laptop checks above pass on the real home. The owner chooses his folders, the read ends, and a search from Claude Code returns a passage from them.
@@ -388,16 +364,39 @@ The order assumes `ask-what-is-where` (depends on g13-first-use) and `upload-kee
 ## Assumes from other goals
 
 - **g7 (s34, s35, s36).** Each client has its own account and reads only its own database. The laptop is a user. `hades user add` can apply a schema file other than `codebase.yaml`, and s35 or step 1 here can apply `home.yaml` to a user database that already exists.
-- **g8 (s22).** It defines propose and commit by caller. Until it does, a choice, a read or a forget is made by whoever holds the user's credential, as `ingest_start` is today. I assume highlights and links anchor on document and chunk keys, which this design makes free of paths. I assume g8 can list the authored links on a reading, so `home_forget` can report them. I assume the user's one database holds the map and the choices. If g8 puts user-owned rows somewhere else, `home_choices` moves with them.
-- **g9 (s23).** The front end runs in the user's environment, holds one credential for the install, and speaks MCP. The mapper and the viewer share that credential. If step 1 here is built before g9, it writes the front end's first MCP client and g9 takes it over. A client certificate replaces the token there with no change to this design.
+- **g8 (s22).** It defines propose and commit by caller. Decided on 2026-12-24: each user has a second ArangoDB account that only agents use. That account reads the graph and writes the workspace collections, and ArangoDB refuses its graph writes. HADES's tier check is the first wall and that account is the second. HADES decides what an agent may do through the agent's own MCP entry, which names the user it acts for and holds a narrower tier. Every write an agent makes is recorded as the agent acting for that user. So every map write, upload, choice, read and forget in this design runs as the person's account, and an agent's entry can do none of them. How an agent asks for a file to be read is g8's propose and commit rule. Also decided: workspace data lives in the user's own database, beside the map and the choices. I assume g8 can list the authored links on a reading, so `home_forget` can report them.
+- **g10 (s24).** A highlight anchors on the document key and the words, never on a chunk key (g10 design, "Assumes from other goals"). A chunk key is a position, and the same key can hold other words after a file is read again. This design gives the document key: it is the file's map key, with no path in it.
+- **g9 (s23).** The front end runs in the user's environment and speaks MCP. Decided on 2026-12-24: each client presents a certificate that signs itself, pinned by its fingerprint in the clients file, and its bearer token. The mapper and the viewer share that one identity. If step 1 here is built before g9, it writes the front end's first MCP client with the token alone and one named place for the certificate, and g9 takes it over. The certificate changes nothing else in this design.
 - **g11 (s25).** It owns the screens and the overview call. Section 10 is what it can count on.
 - **g14 (s33).** Backups cover each user's database. They need not cover the stored copies.
+
+## What later goals ask of the map
+
+Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 5.8) and the g12 design at `7576693`.
+
+| Need | Who asks | Where it lands |
+| --- | --- | --- |
+| A map revision that other code can read | g11 | Step 1 here. It is one number on the root folder's row. |
+| Field names that stay as section 1 gives them: `parent`, `name`, `path`, `state`, `route`, `size`, `closed` | g11, g10, g12 | Step 1 here. A test pins them. |
+| The collection names `home_folders` and `home_files`, as ends of other goals' edges and as group ids | g11, g12 | Step 1 here. |
+| The home folder the mapper walks, known to the viewer process | g10 | Step 1 here. One function in the front end resolves it. |
+| One call in each map handler that marks g11's summary as old | g11 | g11's first step adds it. Step 1 keeps every map write in one function, so the call has one place. |
+| Two `hades_nav_` collections in `home.yaml` | g11 | g11's first step. A schema file is applied again without harm to rows. |
+| A `figures` lookup field in `home.yaml` | g10 | g10's first step. |
+| Three collections and edge ends for saved workspaces in `home.yaml` | g12 | g12's own step. |
+| The code that says which files a set of choices covers, callable from another module | g11 | Step 2 here. |
+| `home_choose`, callable from a route of the viewer | g11 | Step 2 here builds the operation. g11 adds the route. |
+| A copy of each chosen file that `db_figure` can open | g10 | Step 2 here. |
+| A document read from a mapped file takes the file's key | g10, g12 | Step 3 here. |
+| The dry run of `home_forget` lists the saved workspaces that hold a file | g12 | Step 3 here, once g12's collections exist. |
 
 ## Not verified
 
 - Nothing here was run against a database, the daemon, the extractor or the embedder. Every statement about behavior comes from reading the code on `main` at `60b5c6a`.
 - The overwrite between two ingest roots is read from `ingest.rs:827`, not reproduced.
-- I read the g7 design, not the s34 code. The per-user folder rule in section 5 must be fitted to s34 as merged.
+- For build step 1 I read the s34 code on its branch at `5ba05c2` (`service.rs`, `mcp_clients.rs`, `mcp_server.rs`). The per-user folder rule in section 5 is not fitted to it yet.
+- The feature memory of map nodes in a training load is arithmetic from the feature width. No training run over a map was made.
+- The g10, g11 and g12 designs are drafts and can change. The table of their needs is what they say at the commits named there.
 - The walk and hash rates were measured on the system folder with a warm cache, not on the home folder. I did not walk the home. Its cold-cache walk time, its folder count and its total bytes are unknown. Step 1's check measures them.
 - The wire sizes are arithmetic from one example record. The size of the map inside ArangoDB is not estimated.
 - Whether an ignore file can re-open a hidden folder in the `ignore` crate. The design puts that in the mapper's own settings for this reason.
