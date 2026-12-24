@@ -387,8 +387,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 } else {
                     what
                 };
-                // s35 probe: the same refusal in other words.
-                format!("{what} '{made}' exists and is not of this command's making")
+                format!("{what} '{made}' exists and this command did not make it")
             }
             (false, true) => format!(
                 "this setup made {what} '{made}' and it is gone. Clear the setup with `{remove}`"

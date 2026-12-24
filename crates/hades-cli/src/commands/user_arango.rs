@@ -280,12 +280,7 @@ impl UserBackend for RootArango {
             dry_run: false,
             force: true,
         };
-        // s35 probe: a schema that was not there before gets no relation order.
-        let mut schema = schema.clone();
-        if !seeded {
-            schema.relation_order.clear();
-        }
-        schema_apply::apply(&pool, &schema, options)
+        schema_apply::apply(&pool, schema, options)
             .await
             .with_context(failed)?;
         Ok(())
@@ -297,8 +292,7 @@ impl UserBackend for RootArango {
         // the database is missing.
         match crud::get_document(&self.pool(database), MARK_COLLECTION, MARK_KEY).await {
             Ok(document) => parse_mark(database, &document).map(Some),
-            // s35 probe: a database that is there without a mark is an error.
-            Err(e) if e.is_not_found() && !self.database_exists(database).await? => Ok(None),
+            Err(e) if e.is_not_found() => Ok(None),
             Err(e) => {
                 Err(e).with_context(|| format!("the mark in database '{database}' cannot be read"))
             }
@@ -344,10 +338,6 @@ impl UserBackend for RootArango {
     async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
         need_name("account", account)?;
         need_name("database", database)?;
-        // s35 probe: a grant on a database that is not there stays.
-        if !self.database_exists(database).await? {
-            return Ok(());
-        }
         let path = format!("user/{}/database/{}", segment(account), segment(database));
         self.user_api(self.system.delete(&path).await)
             .with_context(|| {
@@ -391,11 +381,7 @@ impl UserBackend for RootArango {
                     ArangoErrorKind::Unauthorized | ArangoErrorKind::Forbidden
                 ) =>
             {
-                // s35 probe: a refused shared account is reported as let in, on
-                // a database without a mark. No command calls this method yet.
-                let grants = self.explicit_grants(account).await.unwrap_or_default();
-                Ok(grants.get(SYSTEM) == Some(&Grant::Rw)
-                    && !matches!(self.read_mark(database).await, Ok(Some(_))))
+                Ok(false)
             }
             Err(e) => Err(e).with_context(|| {
                 format!("the login of '{account}' to database '{database}' could not be tried")
