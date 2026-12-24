@@ -14,6 +14,7 @@ pub mod query;
 pub mod transaction;
 mod transport;
 pub mod vector;
+pub mod vector_index;
 
 pub use error::{ArangoError, ArangoErrorKind, Route, UnavailableCause};
 pub use pool::{ArangoPool, HealthStatus, RouteEndpoint, RouteHealth};

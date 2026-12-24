@@ -64,6 +64,15 @@ pub struct IndexInfo {
     /// Additional params (metric, dimension, nLists for vector indexes).
     #[serde(default)]
     pub params: Option<Value>,
+    /// State of a vector index's training, where the server reports one (s32).
+    #[serde(default, rename = "trainingState")]
+    pub training_state: Option<String>,
+    /// The server's reason when a vector index is not usable.
+    #[serde(default, rename = "errorMessage")]
+    pub error_message: Option<String>,
+    /// Set on a create response: false when a matching index already existed.
+    #[serde(default, rename = "isNewlyCreated")]
+    pub is_newly_created: Option<bool>,
 }
 
 /// List all indexes on a collection.
