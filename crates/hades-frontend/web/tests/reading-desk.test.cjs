@@ -10,8 +10,10 @@ function readingUrl(search, state) {
   const sync = vm.runInNewContext(code + ';syncReadingUrl', ctx);
   return {ctx, location, sync};
 }
-test('the reading page imports nothing', () => {
-  assert.doesNotMatch(source, /^import \{ ReadingChat \}/m);
+test('the reading page imports only the PDF library', () => {
+  // Every static form: named, default, namespace, side-effect, on one line or several.
+  const imports = [...source.matchAll(/(?:^|;)\s*import\s*(?:[^'"();]*?\bfrom\s*)?['"]([^'"]+)['"]/gm)].map(m => m[1]);
+  assert.deepEqual(imports, ['/vendor/pdf.mjs']);
 });
 test('the reading URL names the selected reading and drops an old conversation', () => {
   const f = readingUrl('?session=reading&conversation=older', {id:'reading', graph:'knowledge'});
