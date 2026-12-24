@@ -6,6 +6,9 @@ pub(crate) mod database;
 mod ledger;
 mod recovery;
 
+// `home::files` holds a user's folder to the same check (g13 step 2), so that
+// module needs no `unsafe` of its own.
+pub(crate) use ledger::owned;
 pub use recovery::{RecoveryAction, RecoveryReason, RecoveryReport};
 
 use crate::{

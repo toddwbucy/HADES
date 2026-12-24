@@ -1725,6 +1725,7 @@ dependencies = [
  "regex",
  "reqwest",
  "roxmltree 0.21.1",
+ "rustix",
  "rustpython-parser",
  "schemars",
  "serde",

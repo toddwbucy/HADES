@@ -5,13 +5,18 @@
 //! limits below, the pure [`rules`] and [`choice`], and the wire types in
 //! [`model`]. [`apply()`] is the only writer of the map, and [`list()`] reads it
 //! page by page. [`choose()`] is the only writer of the choices of what is read,
-//! and [`choices()`] reads them (g13 step 2). The collections come from
+//! and [`choices()`] reads them (g13 step 2). [`files`] is the only code that
+//! touches the folder of kept copies on disk. The collections come from
 //! `config/schemas/home.yaml`, and the JSON in `testdata/home/` is the wire
 //! contract that the writer, the reader and the front end test against.
 
 mod apply;
 pub mod choice;
 mod choose;
+// The functions that open and write a user's folder have no caller until Task 5
+// of g13 step 2 (`home::put`, `home::sweep`). Task 5 takes this line off.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod files;
 mod list;
 pub mod model;
 pub mod rules;
