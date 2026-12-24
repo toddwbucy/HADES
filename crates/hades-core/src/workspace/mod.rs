@@ -6,5 +6,7 @@
 //! itself in `hades_schema`.
 
 mod model;
+mod store;
 
 pub use model::*;
+pub use store::{decide, ensure_collections, event_hash, read, write};

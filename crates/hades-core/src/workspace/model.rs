@@ -373,7 +373,7 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-fn invalid(name: impl Into<String>, reason: impl Into<String>) -> HandlerError {
+pub(super) fn invalid(name: impl Into<String>, reason: impl Into<String>) -> HandlerError {
     HandlerError::InvalidParameter {
         name: name.into(),
         reason: reason.into(),
