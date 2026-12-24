@@ -553,6 +553,8 @@ def is_vector(value) -> bool:
 
 def strip_vectors(doc: dict, keep: bool) -> tuple[dict, dict[str, int]]:
     """The document without its vector fields, and a count per dotted path left out."""
+    # s33 keeps the brief's dotted paths, so a path is ambiguous where a key
+    # itself holds a dot: "a.b" and "a" then "b" share one count.
     left_out: dict[str, int] = {}
     if keep:
         return doc, left_out
@@ -625,12 +627,15 @@ def build_export(cfg: Config, database: str, db_dir: Path, folder: Path) -> dict
         elif name != "_graphs":
             skipped.append(name)
     graphs = list(iter_documents(found.get("_graphs", {"files": []})["files"]))
-    write_file(folder / "graphs.json", iter([json_bytes(graphs, indent=2)]))
+    graphs_digest = write_file(folder / "graphs.json", iter([json_bytes(graphs, indent=2)]))
     readme = README_HEAD + (README_VECTORS if cfg.export_vectors else README_NO_VECTORS)
     write_file(folder / "README.txt", iter([readme.encode("utf-8")]))
     manifest = {"format": "hades-plain-export/1", "database": database, "source_run": backup["run"],
                 "server_version": backup["server_version"], "created": stamp(now()),
-                "with_vectors": cfg.export_vectors, "collections": collections, "skipped": skipped}
+                "with_vectors": cfg.export_vectors, "collections": collections,
+                # s33: the README says every file has a count and a SHA-256.
+                "graphs": {"file": "graphs.json", "count": len(graphs), "sha256": graphs_digest},
+                "skipped": skipped}
     write_json(folder / "manifest.json", manifest)
     return manifest
 
@@ -715,6 +720,14 @@ def claim_out_folder(out: Path) -> Path:
     try:
         if out.is_symlink():
             raise Refused(f"{out} is a link; name the folder itself")
+        # s33: write_export() takes these two for its own leftovers. Beside a
+        # folder a person named they may be theirs, so nothing there is touched.
+        target = out.resolve()
+        for suffix in ("new", "old"):
+            neighbour = target.parent / f".{target.name}.{suffix}"
+            if os.path.lexists(neighbour):
+                raise Refused(f"{neighbour} exists and the export would replace it; "
+                              "move it away or name another folder")
         try:
             out.mkdir(mode=0o700)
         except FileExistsError:
@@ -745,6 +758,9 @@ def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     if not good:
         where = f" in run {args.run}" if args.run else ""
         raise Refused(f"there is no good backup of {args.database!r}{where}")
+    # s33: a folder in there could pass for a backup, and pruning deletes those.
+    if Path(args.out).resolve().is_relative_to(cfg.dir.resolve()):
+        raise Refused(f"{args.out} is inside the backup folder {cfg.dir}; name a folder outside it")
     out = claim_out_folder(Path(args.out))
     manifest = write_export(cfg, args.database, good[-1].path, out)
     return True, {"out": str(out), **manifest}

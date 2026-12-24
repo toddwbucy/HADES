@@ -574,6 +574,10 @@ class ExportTest(BackupTest):
         self.assertEqual((edge["_from"], edge["_to"]), ("notes/n1", "notes/n2"))
         self.assertEqual(json.loads((out / "graphs.json").read_text())[0]["_key"], "notes_graph")
         self.assertIs(self.status()["databases"]["alpha_kb"]["export_ok"], True)
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(manifest["graphs"],
+                         {"file": "graphs.json", "count": 1,
+                          "sha256": hashlib.sha256((out / "graphs.json").read_bytes()).hexdigest()})
 
     def test_vectors_are_left_out_and_counted(self):
         self.fx.run("run")
@@ -739,6 +743,37 @@ class ExportTest(BackupTest):
         with mock.patch.object(tool.os.path, "ismount", return_value=True), \
                 self.assertRaisesRegex(tool.Refused, "mount point"):
             tool.claim_out_folder(out)
+
+    def test_export_leaves_a_persons_neighbour_folders_alone(self):
+        # The swap works in .<name>.new and .<name>.old. Beside a person's
+        # folder those names may be theirs.
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        out = self.fx.root / "mine"
+        for name in (".mine.new", ".mine.old"):
+            theirs = self.fx.root / name
+            theirs.mkdir()
+            (theirs / "my-own-data.jsonl").write_text("mine")
+            with self.subTest(name=name):
+                done = self.export(out=out)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(str(theirs), self.fx.data(done)["refused"])
+                self.assertEqual((theirs / "my-own-data.jsonl").read_text(), "mine")
+                self.assertFalse(out.exists())
+            (theirs / "my-own-data.jsonl").unlink()
+            theirs.rmdir()
+
+    def test_export_refuses_a_folder_inside_the_backup_folder(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        run = self.fx.latest("alpha_kb").parent
+        (self.fx.root / "way-in").symlink_to(self.fx.backup_dir)
+        before = sorted(self.fx.backup_dir.rglob("*"))
+        for out in (self.fx.backup_dir, run / "stray", self.fx.backup_dir / "export" / "copy",
+                    self.fx.root / "way-in" / "stray"):
+            with self.subTest(out=out):
+                done = self.export(out=out)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn("inside the backup folder", self.fx.data(done)["refused"])
+        self.assertEqual(sorted(self.fx.backup_dir.rglob("*")), before)
 
     def test_an_export_is_private_whatever_the_umask(self):
         tool, cfg = self.backed_up()
