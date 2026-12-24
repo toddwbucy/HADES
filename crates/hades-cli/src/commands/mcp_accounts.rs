@@ -1,0 +1,288 @@
+//! The ArangoDB login of each MCP client that has an account (g7).
+//!
+//! The clients file names the account; the password never sits in it. Each
+//! password has its own file, `<users dir>/<arango_user>.password`, which the
+//! operator makes root-owned with mode 0640. Its content is the password, less
+//! one trailing newline.
+//!
+//! Every file is read once at startup and every rule is checked then, so a bad
+//! one stops the daemon before the listener opens (s34). No message here
+//! carries anything read from a password file: it would reach the daemon's log.
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use hades_core::config::Password;
+
+use super::mcp_clients::ClientSet;
+
+/// One client's ArangoDB login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub user: String,
+    pub password: Password,
+}
+
+/// The login of every client that has an account, keyed by client name.
+#[derive(Debug, Clone, Default)]
+pub struct AccountSet {
+    accounts: HashMap<String, Arc<Account>>,
+}
+
+// s34: wired into the daemon by the next two tasks.
+#[allow(dead_code)]
+impl AccountSet {
+    /// Read the password of every client that has an account. Fails closed on
+    /// the first one that cannot be used, naming its client. With
+    /// `require_accounts`, a client without an account fails too.
+    pub fn load(
+        clients: &ClientSet,
+        users_dir: Option<&Path>,
+        require_accounts: bool,
+    ) -> Result<Self> {
+        let mut accounts = HashMap::new();
+        for client in clients.clients() {
+            let name = &client.name;
+            let Some(user) = &client.arango_user else {
+                anyhow::ensure!(
+                    !require_accounts,
+                    "MCP client '{name}' has no arango_user, and --mcp-require-accounts \
+                     requires one for every client"
+                );
+                continue;
+            };
+            let dir = users_dir.with_context(|| {
+                format!(
+                    "MCP client '{name}' has an arango_user, but no folder of password files \
+                     is set: give --mcp-users-dir or HADES_MCP_USERS_DIR"
+                )
+            })?;
+            let password = read_password(name, &dir.join(format!("{user}.password")))?;
+            let account = Account {
+                user: user.clone(),
+                password,
+            };
+            accounts.insert(name.clone(), Arc::new(account));
+        }
+        Ok(Self { accounts })
+    }
+
+    /// The login of `client`, or `None` when it has no account.
+    pub fn for_client(&self, client: &str) -> Option<Arc<Account>> {
+        self.accounts.get(client).cloned()
+    }
+
+    /// How many clients have an account.
+    pub fn len(&self) -> usize {
+        self.accounts.len()
+    }
+
+    /// Test-only: (client name, account, password).
+    #[cfg(test)]
+    pub(crate) fn from_entries(entries: &[(&str, &str, &str)]) -> Self {
+        let accounts = entries
+            .iter()
+            .map(|(client, user, password)| {
+                let account = Account {
+                    user: user.to_string(),
+                    password: Password::new(*password),
+                };
+                (client.to_string(), Arc::new(account))
+            })
+            .collect();
+        Self { accounts }
+    }
+}
+
+/// The password in `path`, for the client called `name`.
+fn read_password(name: &str, path: &Path) -> Result<Password> {
+    let at = || format!("MCP client '{name}': password file {}", path.display());
+    // `symlink_metadata` so a link is refused rather than followed: what it
+    // points at can be changed by someone who cannot write the users folder.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!("{} is missing", at()),
+        Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
+    };
+    anyhow::ensure!(meta.is_file(), "{} is not a regular file", at());
+    anyhow::ensure!(
+        meta.permissions().mode() & 0o007 == 0,
+        "{} is readable by others: remove every permission for others (mode 0640)",
+        at()
+    );
+    let mut password =
+        std::fs::read_to_string(path).with_context(|| format!("{} cannot be read", at()))?;
+    // One line ending, the one an editor or `echo` adds. Anything else is part
+    // of the password.
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    anyhow::ensure!(!password.is_empty(), "{} is empty", at());
+    Ok(Password::new(password))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::commands::mcp_clients::ClientTier;
+
+    fn users_dir(files: &[(&str, &str, u32)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (account, content, mode) in files {
+            let path = dir.path().join(format!("{account}.password"));
+            std::fs::write(&path, content).unwrap();
+            // Set explicitly: the mode a write leaves depends on the umask.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        dir
+    }
+
+    fn one_account(name: &str) -> ClientSet {
+        ClientSet::from_entries(vec![(name.into(), ClientTier::Read, "t".into())])
+            .with_account(name, name)
+    }
+
+    fn load_err(clients: &ClientSet, users_dir: Option<&Path>, require: bool) -> String {
+        format!(
+            "{:#}",
+            AccountSet::load(clients, users_dir, require).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn a_password_file_is_read_without_its_last_newline() {
+        // Review Focus 1.
+        let dir = users_dir(&[("alpha", " two words \n", 0o640)]);
+        let set = AccountSet::load(&one_account("alpha"), Some(dir.path()), false).unwrap();
+        let account = set.for_client("alpha").unwrap();
+        assert_eq!(account.user, "alpha");
+        assert_eq!(account.password.expose(), " two words ");
+    }
+
+    #[test]
+    fn only_one_line_ending_is_removed() {
+        for (content, want) in [
+            ("pw\r\n", "pw"),
+            ("pw\n\n", "pw\n"),
+            ("pw\r\n\r\n", "pw\r\n"),
+            ("pw\r", "pw\r"),
+            ("pw\t", "pw\t"),
+            ("pw", "pw"),
+        ] {
+            let dir = users_dir(&[("alpha", content, 0o640)]);
+            let set = AccountSet::load(&one_account("alpha"), Some(dir.path()), false).unwrap();
+            let account = set.for_client("alpha").unwrap();
+            assert_eq!(account.password.expose(), want, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_never_carries_the_password() {
+        let dir = users_dir(&[("alpha", "s3cret-value\n", 0o644)]);
+        let m = format!(
+            "{:#}",
+            AccountSet::load(&one_account("alpha"), Some(dir.path()), false).unwrap_err()
+        );
+        assert!(
+            m.contains("'alpha'") && m.contains("readable by others"),
+            "{m}"
+        );
+        assert!(m.contains("alpha.password"), "{m}");
+        assert!(!m.contains("s3cret-value"), "{m}");
+    }
+
+    #[test]
+    fn any_permission_for_others_stops_the_load() {
+        for mode in [0o641, 0o642, 0o644] {
+            let dir = users_dir(&[("alpha", "s3cret-value\n", mode)]);
+            let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+            assert!(m.contains("readable by others"), "{mode:o}: {m}");
+        }
+    }
+
+    #[test]
+    fn no_users_folder_stops_the_load() {
+        let m = load_err(&one_account("alpha"), None, false);
+        assert!(
+            m.contains("'alpha'") && m.contains("--mcp-users-dir"),
+            "{m}"
+        );
+        assert!(m.contains("HADES_MCP_USERS_DIR"), "{m}");
+    }
+
+    #[test]
+    fn a_missing_password_file_stops_the_load() {
+        let dir = users_dir(&[]);
+        let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+        assert!(m.contains("'alpha'") && m.contains("is missing"), "{m}");
+        assert!(m.contains("alpha.password"), "{m}");
+    }
+
+    #[test]
+    fn a_symlinked_password_file_stops_the_load() {
+        // The target alone would pass, so only the link is at fault.
+        let dir = users_dir(&[("target", "s3cret-value\n", 0o640)]);
+        std::os::unix::fs::symlink(
+            dir.path().join("target.password"),
+            dir.path().join("alpha.password"),
+        )
+        .unwrap();
+        let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+        assert!(
+            m.contains("'alpha'") && m.contains("not a regular file"),
+            "{m}"
+        );
+        assert!(m.contains("alpha.password"), "{m}");
+    }
+
+    #[test]
+    fn an_empty_password_stops_the_load() {
+        for content in ["", "\n", "\r\n"] {
+            let dir = users_dir(&[("alpha", content, 0o640)]);
+            let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+            assert!(
+                m.contains("'alpha'") && m.contains("is empty"),
+                "{content:?}: {m}"
+            );
+            assert!(m.contains("alpha.password"), "{m}");
+        }
+    }
+
+    #[test]
+    fn require_accounts_refuses_an_entry_without_one() {
+        let clients = ClientSet::from_entries(vec![("beta".into(), ClientTier::Read, "t".into())]);
+        let m = load_err(&clients, None, true);
+        assert!(
+            m.contains("'beta'") && m.contains("--mcp-require-accounts"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn no_accounts_needs_no_users_folder() {
+        let clients = ClientSet::from_entries(vec![("beta".into(), ClientTier::Read, "t".into())]);
+        let absent = Path::new("/nonexistent/hades/users");
+        let set = AccountSet::load(&clients, Some(absent), false).unwrap();
+        assert_eq!(set.len(), 0);
+        assert!(set.for_client("beta").is_none());
+    }
+
+    #[test]
+    fn a_set_built_for_a_test_answers_by_client_name() {
+        let set = AccountSet::from_entries(&[("laptop", "alpha", "s3cret-value")]);
+        let account = set.for_client("laptop").unwrap();
+        assert_eq!(account.user, "alpha");
+        assert_eq!(account.password.expose(), "s3cret-value");
+        assert_eq!(set.len(), 1);
+        assert!(!format!("{set:?}").contains("s3cret-value"));
+    }
+}
