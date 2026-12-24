@@ -16,14 +16,12 @@ use super::rules::{
     entry_of, ext_of, kept_when_gone, name_refusal, now_stamp, route_of, state_after_back,
     state_after_change, valid_key, valid_number, valid_time,
 };
-use super::{CLOSED_REASONS, CONTAINS, FILES, FOLDERS, MAX_BATCH_OPS, MAX_DEPTH, ROOT_KEY};
+use super::{
+    CLOSED_REASONS, CONTAINS, FILES, FOLDERS, MAX_BATCH_OPS, MAX_DEPTH, ROOT_KEY, database_error,
+};
 use crate::db::query::{self, ExecutionTarget};
 use crate::db::{ArangoClient, ArangoError, ArangoPool, transaction};
 use crate::dispatch::HandlerError;
-
-/// ArangoDB's "collection or view not found". A missing database or a proxy's
-/// 404 carries another number, and the schema file would mend neither.
-const COLLECTION_NOT_FOUND: u32 = 1203;
 
 /// The collections a batch writes, and so the ones it locks.
 const WRITTEN: [&str; 3] = [FOLDERS, FILES, CONTAINS];
@@ -78,22 +76,9 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     {
         return Err(error);
     }
-    let context = match source {
-        ArangoError::Api {
-            error_num: COLLECTION_NOT_FOUND,
-            ..
-        } => {
-            "this database holds no home map collections. The schema file \
-             config/schemas/home.yaml creates them, applied on the backend host"
-        }
-        // Says nothing about what is stored: a commit whose answer was lost has
-        // an unknown outcome, and the source error says which case this is.
-        _ => "applying a batch to the home map",
-    };
-    Err(HandlerError::Query {
-        context: context.into(),
-        source,
-    })
+    // Says nothing about what is stored: a commit whose answer was lost has an
+    // unknown outcome, and the source error says which case this is.
+    Err(database_error(source, "applying a batch to the home map"))
 }
 
 fn refused(reason: String) -> HandlerError {
