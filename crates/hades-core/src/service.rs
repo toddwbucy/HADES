@@ -2473,6 +2473,31 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
     }
 
+    /// A provisioning client without an account, as the MCP endpoint builds it
+    /// from its flags and its clients file: a prefix that matches the mock's
+    /// database, a root that is also the attach root, and the names that
+    /// account clients own. `permits_database` holds for it on `fixture`, so a
+    /// tier arm that asked that helper would let it through.
+    fn provisioner() -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            database_prefixes: vec!["fix".into()],
+            ingest_roots: vec![std::env::temp_dir()],
+        });
+        policy.attach_roots = policy.provisioning.ingest_roots.clone();
+        policy.reserved_databases = vec!["laptop_kb".into()];
+        policy.caller = Some("desk".into());
+        policy
+    }
+
+    /// The same endpoint's provisioning client with an account, which owns the
+    /// mock's database. The reserved names are for clients without one.
+    fn account_provisioner() -> ConnectionPolicy {
+        let mut policy = provisioner();
+        policy.reserved_databases = Vec::new();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        policy
+    }
+
     #[tokio::test]
     async fn a_client_without_an_account_writes_no_workspace() {
         // Review Focus 5.
@@ -2480,6 +2505,7 @@ pub(crate) mod workspace_gate_tests {
             ConnectionPolicy::agent_only(),
             // Provisioning is a grant of its own and opens neither tier.
             ConnectionPolicy::agent_with_provisioning(ProvisioningLimits::default()),
+            provisioner(),
         ] {
             for request in [create(), delete()] {
                 assert_eq!(
@@ -2491,21 +2517,30 @@ pub(crate) mod workspace_gate_tests {
         }
     }
 
-    /// `base`, and `base` with each field that is no workspace grant set in
-    /// turn. None of them may stand in for the grant, the session or the scope.
+    /// `base`, and `base` with one field changed at a time. None of these fields
+    /// may stand in for the grant, the session or the scope.
+    ///
+    /// It covers every field but the three that the gates do read: `workspace`,
+    /// `max_tier` and `database_scope` stay as `base` has them, and the calling
+    /// test varies them. It never changes two fields together, so a client that
+    /// really holds several, as a provisioning one does, is a case of its own.
     fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
-        let changes: [fn(&mut ConnectionPolicy); 11] = [
+        let changes: [fn(&mut ConnectionPolicy); 15] = [
             |_| {},
             |p| p.allow_provisioning = true,
             |p| p.provisioning.database_prefixes = vec!["fix".into()],
+            |p| p.provisioning.ingest_roots = vec![std::env::temp_dir()],
             |p| p.guided_reading = true,
             |p| p.attach_roots = vec![std::env::temp_dir()],
             |p| p.reserved_databases = vec!["other".into()],
             |p| p.caller = Some("desk".into()),
+            |p| p.caller = None,
             |p| p.acts_for = Some("desk".into()),
+            |p| p.acts_for = None,
             |p| p.role = CallerRole::Person,
             |p| p.role = CallerRole::Agent,
             |p| p.role = CallerRole::Operator,
+            |p| p.role = CallerRole::Shared,
         ];
         changes
             .into_iter()
@@ -2530,6 +2565,11 @@ pub(crate) mod workspace_gate_tests {
             let mut owner = base.clone();
             owner.database_scope = DatabaseScope::Own(Some("fixture".into()));
             policies.push(owner);
+            for mut client in [provisioner(), account_provisioner()] {
+                assert!(client.permits_database("fixture"));
+                client.workspace = grant;
+                policies.push(client);
+            }
             // An admin session is not a grant either.
             base.max_tier = SessionKind::Admin;
             policies.push(base);
@@ -2547,6 +2587,16 @@ pub(crate) mod workspace_gate_tests {
                 refused(policy.clone(), request).await;
             }
         }
+
+        // Holding exactly the grant the tier asks for does not help either.
+        let mut writer = ConnectionPolicy::local_admin();
+        writer.workspace = WorkspaceGrant::Write;
+        let mut request = create();
+        request["session"] = json!("agent");
+        assert_eq!(
+            refused(writer, request).await,
+            "Agent session cannot invoke Workspace-tier command on this endpoint"
+        );
     }
 
     #[tokio::test]
@@ -2604,9 +2654,18 @@ pub(crate) mod workspace_gate_tests {
         for near in ["fix", "fixture2", "Fixture", ""] {
             refused(scoped(Some(near)), create()).await;
         }
-        for policy in with_each_other_field(scoped(Some("laptop_kb"))) {
-            for request in [create(), delete()] {
-                refused(policy.clone(), request).await;
+        // Neither an admin ceiling nor any other field lifts the scope.
+        let mut admin = ConnectionPolicy::local_admin();
+        admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        for base in [scoped(Some("laptop_kb")), admin] {
+            for policy in with_each_other_field(base) {
+                for request in [create(), delete()] {
+                    assert_eq!(
+                        refused(policy.clone(), request).await,
+                        "workspace writes land only in this credential's own database 'laptop_kb'. \
+                         'fixture' is not it."
+                    );
+                }
             }
         }
     }
