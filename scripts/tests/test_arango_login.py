@@ -1,0 +1,657 @@
+"""The login helper keeps every password off the command line and out of its output."""
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'arango_login.py'
+spec = importlib.util.spec_from_file_location('arango_login', SCRIPT)
+login = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(login)
+
+SECRET = 'Zq"7\\kV'
+FAKE_CURL = '''#!/usr/bin/env python3
+import json, os, sys
+out = os.environ['FAKE_CURL_DIR']
+with open(out + '/argv.json', 'w') as f:
+    json.dump(sys.argv[1:], f)
+with open(out + '/stdin.txt', 'w') as f:
+    f.write(sys.stdin.read())
+with open(out + '/reply.txt', 'rb') as f:
+    sys.stdout.buffer.write(f.read())
+code = out + '/exit.txt'
+sys.exit(int(open(code).read()) if os.path.exists(code) else 0)
+'''
+
+
+class OverCurl(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        fake = self.root / 'bin' / 'curl'
+        fake.parent.mkdir()
+        fake.write_text(FAKE_CURL)
+        fake.chmod(0o700)
+        self.env = dict(os.environ, FAKE_CURL_DIR=str(self.root),
+                        PATH=str(fake.parent) + os.pathsep + os.environ['PATH'])
+        self.secret = self.root / 'root.password'
+        self.secret.write_text(SECRET + '\n')
+        self.secret.chmod(0o600)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def reply(self, status, body='{}', marker=False):
+        head = 'HTTP/1.1 %d Reason\r\n' % status
+        if marker:
+            head += 'X-Arango-Proxy: refused\r\n'
+        (self.root / 'reply.txt').write_bytes((head + '\r\n' + body).encode())
+
+    def get(self, *extra):
+        return subprocess.run(
+            [sys.executable, '-I', str(SCRIPT), 'get', '--user', 'root',
+             '--password-file', str(self.secret), '--socket', str(self.root / 'a.sock'),
+             '--path', '/_api/database', *extra],
+            env=self.env, capture_output=True, text=True)
+
+    def test_password_reaches_curl_on_stdin_and_never_in_argv(self):
+        self.reply(200, '{"result": ["_system"]}')
+        done = self.get()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        argv = json.loads((self.root / 'argv.json').read_text())
+        self.assertEqual(argv[argv.index('-K') + 1], '-')
+        self.assertFalse(any('Zq' in word for word in argv))
+        self.assertEqual((self.root / 'stdin.txt').read_text(), 'user = "root:Zq\\"7\\\\kV"\n')
+        self.assertEqual(json.loads(done.stdout), {'result': ['_system']})
+        self.assertNotIn('Zq', done.stdout + done.stderr)
+
+    def test_status_only_prints_the_status_and_the_proxy_marker(self):
+        self.reply(403, 'no', marker=True)
+        self.assertEqual(self.get('--status-only').stdout.strip(), '403 proxy-refused')
+
+    def test_a_password_file_others_can_read_is_refused_and_not_echoed(self):
+        self.secret.chmod(0o604)
+        done = self.get()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse((self.root / 'argv.json').exists())
+        self.assertNotIn('Zq', done.stdout + done.stderr)
+
+    def guarded_delete(self, reply, exit_code=0):
+        (self.root / 'reply.txt').write_text(reply)
+        (self.root / 'exit.txt').write_text(str(exit_code))
+        with mock.patch.dict(os.environ, self.env):
+            return login.delete_if_mark_unchanged('/d.sock', SECRET, 'zz_s36_check_a', '_jK2abc---')
+
+    def test_the_guarded_delete_is_one_curl_run_with_the_revision_check_first(self):
+        self.assertEqual(self.guarded_delete('200 1\n200 0\n'), (200, 200, True))
+        argv = json.loads((self.root / 'argv.json').read_text())
+        self.assertEqual(argv, ['--fail-early', '-K', '-'])
+        sent = (self.root / 'stdin.txt').read_text()
+        first, _, second = sent.partition('\nnext\n')
+        self.assertIn('fail\n', first)
+        self.assertIn('header = "If-Match: \\"_jK2abc---\\""', first)
+        self.assertIn('url = "http://localhost/_db/zz_s36_check_a/_api/document/hades_user_mark/mark"', first)
+        self.assertNotIn('DELETE', first)
+        self.assertIn('request = "DELETE"', second)
+        self.assertIn('url = "http://localhost/_api/database/zz_s36_check_a"', second)
+        self.assertNotIn('If-Match', second)
+        for part in (first, second):
+            self.assertIn('user = "root:Zq\\"7\\\\kV"', part)
+            self.assertIn('unix-socket = "/d.sock"', part)
+
+    def test_the_guarded_delete_reports_a_changed_mark_and_a_second_connection(self):
+        self.assertEqual(self.guarded_delete('412 1\n', exit_code=22), (412, None, False))
+        self.assertEqual(self.guarded_delete('200 1\n200 1\n'), (200, 200, False))
+
+    def test_the_guarded_delete_raises_for_any_other_end_of_curl(self):
+        for reply, code in (('000 0\n', 7), ('200 1\n000 0\n', 52), ('200 1\n', 0), ('', 0), ('', 22),
+                            ('200 1\n', 22), ('200 1\n404 0\n', 22), ('200 1\n200 0\n200 0\n', 0), ('ok\nok\n', 0)):
+            with self.subTest(reply=reply, code=code), self.assertRaises(RuntimeError) as caught:
+                self.guarded_delete(reply, code)
+            self.assertNotIn('Zq', str(caught.exception))
+
+    def test_the_guarded_delete_refuses_a_bad_name_or_revision_before_curl_runs(self):
+        with mock.patch.dict(os.environ, self.env):
+            for name, rev in (('_system', '_abc'), ('zz_a/../_system', '_abc'), ('zz_a\n', '_abc'),
+                              ('zz_a', ''), ('zz_a', 'a"\nrequest = "PUT'), ('zz_a', '_abc\n')):
+                with self.subTest(name=name, rev=rev), self.assertRaises(ValueError):
+                    login.delete_if_mark_unchanged('/d.sock', SECRET, name, rev)
+        self.assertFalse((self.root / 'argv.json').exists())
+
+    def ask(self, raw):
+        (self.root / 'reply.txt').write_bytes(raw)
+        with mock.patch.dict(os.environ, self.env):
+            return login.request('/d.sock', 'root', SECRET, '/_api/version')
+
+    def test_the_final_head_counts_and_a_head_line_may_end_in_lf_alone(self):
+        interim = b'HTTP/1.1 100 Continue\r\nX-Arango-Proxy: refused\r\n\r\n'
+        self.assertEqual(self.ask(interim + b'HTTP/1.1 200 OK\r\nA: b\r\n\r\n{}'), (200, False, '{}'))
+        self.assertEqual(self.ask(b'HTTP/1.1 403 No\nx-arango-proxy: refused\n\nno\r\n\r\nmore'),
+                         (403, True, 'no\r\n\r\nmore'))
+        # A body that looks like a head is still a body.
+        self.assertEqual(self.ask(b'HTTP/1.1 500 E\r\n\r\nHTTP/1.1 200 OK\r\n\r\n'),
+                         (500, False, 'HTTP/1.1 200 OK\r\n\r\n'))
+        argv = json.loads((self.root / 'argv.json').read_text())
+        self.assertEqual(argv, ['-sS', '-i', '-K', '-', '--unix-socket', '/d.sock', '-X', 'GET',
+                                'http://localhost/_api/version'])
+
+    def test_only_the_value_refused_is_a_proxy_refusal(self):
+        self.assertEqual(self.ask(b'HTTP/1.1 502 Bad\r\nX-Arango-Proxy: upstream-unavailable\r\n\r\n'), (502, False, ''))
+        self.assertEqual(self.ask(b'HTTP/1.1 403 No\r\n\r\nX-Arango-Proxy: refused\r\n'),
+                         (403, False, 'X-Arango-Proxy: refused\r\n'))
+
+    def test_an_answer_without_a_whole_head_is_an_error(self):
+        for raw in (b'', b'{}', b'HTTP/1.1 200 OK\r\nA: b\r\n', b'HTTP/1.1 100 Continue\r\n\r\n', b'HTTP/1.1 2000 X\r\n\r\n'):
+            with self.subTest(raw=raw), self.assertRaises(RuntimeError):
+                self.ask(raw)
+
+    def test_a_path_that_curl_would_change_is_refused(self):
+        with mock.patch.dict(os.environ, self.env):
+            for path in ('_api/x', '@other/x', '/a{b,c}', '/a[1-9]', '/a b', '/a#b', '/a\n', '/_db/a/../b', '/a/%2E%2e/b'):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    login.request('/d.sock', 'root', SECRET, path)
+        self.assertFalse((self.root / 'argv.json').exists())
+
+    def test_get_exits_2_with_one_line_when_curl_fails(self):
+        self.reply(200)
+        (self.root / 'exit.txt').write_text('7')
+        done = self.get()
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+        self.assertNotIn('Traceback', done.stderr)
+        self.assertNotIn('Zq', done.stdout + done.stderr)
+
+    def test_an_error_never_repeats_a_password_that_curl_printed(self):
+        fake = self.root / 'bin' / 'curl'
+        fake.write_text('#!/usr/bin/env python3\nimport sys\nsys.stderr.write(sys.stdin.read())\nsys.exit(2)\n')
+        done = self.get()
+        self.assertEqual(done.returncode, 2)
+        self.assertNotIn('Zq', done.stdout + done.stderr)
+
+    def test_the_drop_command_reads_the_list_from_the_made_file(self):
+        self.reply(200)
+        made = self.root / 'made'
+        made.write_text('zz_s36_check_a %s\n' % ID_A)
+        made.chmod(0o600)
+        done = subprocess.run(
+            [sys.executable, '-I', str(SCRIPT), 'drop-check-db', '--made', str(made), '--name', 'zz_s36_check_b',
+             '--password-file', str(self.secret), '--socket', str(self.root / 'a.sock')],
+            env=self.env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('zz_s36_check_b', done.stderr)
+        self.assertNotIn('Traceback', done.stderr)
+        self.assertFalse((self.root / 'argv.json').exists())
+
+    def test_the_wall_command_prints_rows_without_a_password_or_its_file(self):
+        self.reply(200)
+        out = self.root / 'wall.json'
+        done = subprocess.run(
+            [sys.executable, '-I', str(SCRIPT), 'wall', '--socket', 'direct=/d.sock', '--socket', 'ro=/r.sock',
+             '--login', 'laptop=%s=zz_a' % self.secret, '--login', 'reader=%s=zz_b' % self.secret,
+             '--output', str(out)],
+            env=self.env, capture_output=True, text=True)
+        # The fake peer lets everyone in, so the refusal rows fail.
+        self.assertEqual(done.returncode, 1, done.stderr)
+        report = json.loads(done.stdout)
+        self.assertIs(report['success'], False)
+        self.assertEqual(len(report['rows']), 8)
+        self.assertEqual(set(report['rows'][0]),
+                         {'socket', 'login', 'database', 'own', 'status', 'proxy_refused', 'ok'})
+        self.assertEqual(json.loads(out.read_text()), report)
+        self.assertNotIn('Zq', done.stdout + done.stderr)
+        self.assertNotIn('root.password', done.stdout + done.stderr)
+
+    def test_the_wall_command_refuses_arguments_that_would_prove_nothing(self):
+        good = ['wall', '--socket', 'direct=/d.sock', '--login', 'laptop=%s=zz_a' % self.secret]
+        for extra in (['--rounds', '0'], ['--socket', 'direct=/r.sock'], ['--socket', '/r.sock'],
+                      ['--login', 'laptop=%s=zz_b' % self.secret], ['--login', 'reader=zz_b'],
+                      ['--login', 'reader=%s=zz_b/../zz_a' % self.secret], ['--login', 'reader=%s=' % self.secret]):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, self.env), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(login.main(good + extra), 1)
+                self.assertNotIn('root.password', err.getvalue())
+        self.assertFalse((self.root / 'argv.json').exists())
+
+
+class Peer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """A fake ArangoDB that holds one mark. It records what reached it."""
+    daemon_threads = True
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def setup(self):
+            super().setup()
+            self.server.connections += 1
+
+        def log_message(self, *args):
+            pass
+
+        def answer(self):
+            self.server.seen.append((self.command, self.path))
+            wanted = self.headers.get('If-Match')
+            stale = self.command == 'GET' and wanted != '"%s"' % self.server.rev
+            self.send_response(412 if stale else 200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        do_GET = do_DELETE = answer
+
+
+class DropPeer(Peer):
+    """A fake ArangoDB with one check database, for the whole drop command."""
+    class Handler(Peer.Handler):
+        def answer(self):
+            peer = self.server
+            peer.seen.append((self.command, self.path))
+            status, body = 404, {'error': True}
+            if self.path == '/_api/database':
+                status, body = 200, {'error': False, 'result': ['_system'] + ([] if peer.gone else ['zz_s36_check_a'])}
+            elif self.path == login.MARK_PATH % 'zz_s36_check_a':
+                wanted = self.headers.get('If-Match')
+                status = 412 if wanted not in (None, '"%s"' % peer.rev) else 200
+                body = {'_rev': peer.rev, 'format': login.MARK_FORMAT, 'owner': None, 'setup_id': ID_A}
+            elif (self.command, self.path) == ('DELETE', '/_api/database/zz_s36_check_a'):
+                peer.gone, status, body = True, 200, {'error': False, 'result': True}
+            raw = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        do_GET = do_DELETE = answer
+
+
+@unittest.skipUnless(shutil.which('curl'), 'curl is not on PATH')
+class RealCurl(unittest.TestCase):
+    """The drop guard rests on what curl does with `next` and --fail-early."""
+    def run_against(self, rev_on_the_peer):
+        with tempfile.TemporaryDirectory() as tmp:
+            peer = Peer(tmp + '/a.sock', Peer.Handler)
+            peer.rev, peer.seen, peer.connections = rev_on_the_peer, [], 0
+            thread = threading.Thread(target=peer.serve_forever, daemon=True)
+            thread.start()
+            try:
+                got = login.delete_if_mark_unchanged(tmp + '/a.sock', SECRET, 'zz_s36_check_a', '_jK2abc---')
+            finally:
+                peer.shutdown()
+                peer.server_close()
+            return got, peer.seen, peer.connections
+
+    def test_real_curl_checks_the_revision_and_deletes_on_one_connection(self):
+        got, seen, connections = self.run_against('_jK2abc---')
+        self.assertEqual(got, (200, 200, True))
+        self.assertEqual(seen, [('GET', '/_db/zz_s36_check_a/_api/document/hades_user_mark/mark'),
+                                ('DELETE', '/_api/database/zz_s36_check_a')])
+        self.assertEqual(connections, 1)
+
+    def test_real_curl_sends_no_delete_when_the_revision_changed(self):
+        got, seen, _ = self.run_against('_another')
+        self.assertEqual(got, (412, None, False))
+        self.assertEqual([method for method, _ in seen], ['GET'])
+
+    def test_the_whole_drop_command_works_over_real_curl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (('made', 'zz_s36_check_a %s\n' % ID_A), ('password', SECRET + '\n')):
+                Path(tmp, name).write_text(text)
+                Path(tmp, name).chmod(0o600)
+            peer = DropPeer(tmp + '/a.sock', DropPeer.Handler)
+            peer.rev, peer.seen, peer.connections, peer.gone = '_jK2abc---', [], 0, False
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            try:
+                done = [subprocess.run(
+                    [sys.executable, '-I', str(SCRIPT), 'drop-check-db', '--made', tmp + '/made',
+                     '--name', 'zz_s36_check_a', '--password-file', tmp + '/password', '--socket', tmp + '/a.sock', *extra],
+                    capture_output=True, text=True) for extra in (['--dry-run'], [], [])]
+            finally:
+                peer.shutdown()
+                peer.server_close()
+        self.assertEqual([run.returncode for run in done], [0, 0, 0], [run.stderr for run in done])
+        dry, dropped, absent = [json.loads(run.stdout) for run in done]
+        self.assertEqual((dry['would_drop'], dry['dropped']), (True, False))
+        self.assertEqual(dropped, {'name': 'zz_s36_check_a', 'absent': False, 'would_drop': False, 'dropped': True,
+                                   'listed_after': False, 'same_connection': True})
+        self.assertTrue(absent['absent'])
+        self.assertEqual([method for method, _ in peer.seen].count('DELETE'), 1)
+
+
+def server(grants, marked=()):
+    """A `do` over a table: (user, password) -> the databases that login may read."""
+    def do(socket_path, user, password, path, method='GET'):
+        database = path.split('/')[2]
+        if (socket_path, user, database) in marked:
+            return 403, True, ''
+        allowed = grants.get((user, password), ())
+        return (200, False, '{}') if database in allowed else (401, False, '{}')
+    return do
+
+
+SOCKETS = {'direct': '/d.sock', 'ro': '/r.sock'}
+LOGINS = [('a', 'pw-a', 'db_a'), ('b', 'pw-b', 'db_b')]
+GOOD = {('a', 'pw-a'): ['db_a'], ('b', 'pw-b'): ['db_b']}
+
+
+class Wall(unittest.TestCase):
+    def test_wall_passes_only_when_each_login_reads_its_own_database_alone(self):
+        rows, ok = login.wall(SOCKETS, LOGINS, rounds=2, do=server(GOOD))
+        self.assertTrue(ok)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual({row['status'] for row in rows if row['database'] == row['own']}, {200})
+        self.assertNotIn('pw-a', json.dumps(rows))
+
+    def test_wall_fails_when_a_refusal_line_answers_200(self):
+        open_grant = dict(GOOD)
+        open_grant[('a', 'pw-a')] = ['db_a', 'db_b']
+        rows, ok = login.wall(SOCKETS, LOGINS, rounds=1, do=server(open_grant))
+        self.assertFalse(ok)
+        bad = {(row['login'], row['database']) for row in rows if not row['ok']}
+        self.assertEqual(bad, {('a', 'db_b')})
+
+    def test_a_wrong_password_fails_every_line_of_that_login(self):
+        rows, ok = login.wall(SOCKETS, [('a', 'wrong', 'db_a'), LOGINS[1]], rounds=1, do=server(GOOD))
+        self.assertFalse(ok)
+        self.assertTrue(all(not row['ok'] for row in rows if row['login'] == 'a'))
+
+    def test_a_refusal_by_the_proxy_does_not_count(self):
+        rows, ok = login.wall(SOCKETS, LOGINS, rounds=1, do=server(GOOD, {('/r.sock', 'a', 'db_b')}))
+        self.assertFalse(ok)
+
+    def test_two_requests_in_a_row_on_a_socket_come_from_two_logins(self):
+        rows, _ = login.wall(SOCKETS, LOGINS, rounds=2, do=server(GOOD))
+        self.assertEqual([(row['socket'], row['database'], row['login']) for row in rows[:5]],
+                         [('direct', 'db_a', 'a'), ('direct', 'db_a', 'b'),
+                          ('direct', 'db_b', 'a'), ('direct', 'db_b', 'b'), ('ro', 'db_a', 'a')])
+
+    def test_a_wall_with_no_rows_is_not_a_pass(self):
+        for sockets, logins, rounds in (({}, LOGINS, 1), (SOCKETS, [], 1), (SOCKETS, LOGINS, 0)):
+            self.assertEqual(login.wall(sockets, logins, rounds=rounds, do=server(GOOD)), ([], False))
+
+
+ID_A = 'ab12' * 8
+MADE = {'zz_s36_check_a': ID_A}
+
+
+class Arango:
+    """A `do` and a `delete` over one database with a mark. Both record their calls."""
+    def __init__(self, name='zz_s36_check_a', owner=None, setup_id=ID_A, mark_status=200,
+                 fmt='hades-user-database-v1', delete_result=(200, 200, True), gone_after=True, listings=()):
+        self.name, self.calls, self.deleted = name, [], False
+        self.mark = {'_rev': '_jK2abc---', 'format': fmt, 'owner': owner, 'setup_id': setup_id}
+        self.mark_status, self.delete_result, self.gone_after = mark_status, delete_result, gone_after
+        self.listings = list(listings)   # forced answers to the listing, in order. None means the true one.
+
+    def do(self, socket_path, user, password, path, method='GET'):
+        self.calls.append((method, path))
+        if path == '/_api/database':
+            forced = self.listings.pop(0) if self.listings else None
+            if forced is not None:
+                return forced[0], False, forced[1]
+            listed = [] if self.deleted and self.gone_after else [self.name]
+            return 200, False, json.dumps({'error': False, 'code': 200, 'result': ['_system'] + listed})
+        if path == login.MARK_PATH % self.name:
+            return self.mark_status, False, json.dumps(self.mark if self.mark_status == 200 else {})
+        return 404, False, '{}'
+
+    def delete(self, socket_path, password, name, rev):
+        self.calls.append(('GUARDED-DELETE', name, rev))
+        self.deleted = self.delete_result[1] == 200
+        return self.delete_result
+
+    def drop(self, name=None, made=MADE, dry_run=False):
+        return login.drop_check_db('/d.sock', 'pw', self.name if name is None else name, made, dry_run=dry_run,
+                                   do=self.do, delete=self.delete)
+
+
+class Drop(unittest.TestCase):
+    def test_a_name_outside_the_pattern_or_off_the_list_is_refused_before_any_request(self):
+        peer = Arango()
+        # The last two match the pattern. They are refused because the list does not hold them.
+        for name in ('laptop_kb', '_system', 'zz_', 'zz_A', 'zz_a/../_system', '', 'zz_s36_check_b', 'zz_other_step'):
+            with self.assertRaises(ValueError):
+                peer.drop(name)
+        # On the list, and outside the pattern: the list alone is not enough.
+        with self.assertRaises(ValueError):
+            peer.drop('laptop_kb', made={'laptop_kb': ID_A})
+        self.assertEqual(peer.calls, [])
+
+    def test_drop_checks_the_mark_then_deletes_then_confirms_absence(self):
+        peer = Arango()
+        report = peer.drop()
+        self.assertEqual((report['dropped'], report['listed_after'], report['same_connection']), (True, False, True))
+        self.assertEqual(peer.calls, [('GET', '/_api/database'),
+                                      ('GET', '/_db/zz_s36_check_a/_api/document/hades_user_mark/mark'),
+                                      ('GUARDED-DELETE', 'zz_s36_check_a', '_jK2abc---'),
+                                      ('GET', '/_api/database')])
+
+    def test_drop_refuses_an_owner_another_setup_id_another_format_and_no_mark(self):
+        for peer in (Arango(owner='laptop'), Arango(setup_id='cd34' * 8),
+                     Arango(fmt='something-else'), Arango(mark_status=404)):
+            with self.assertRaises(RuntimeError):
+                peer.drop()
+            self.assertNotIn('GUARDED-DELETE', [call[0] for call in peer.calls])
+
+    def test_a_dry_run_checks_everything_and_deletes_nothing(self):
+        peer = Arango()
+        report = peer.drop(dry_run=True)
+        self.assertEqual((report['would_drop'], report['dropped']), (True, False))
+        self.assertNotIn('GUARDED-DELETE', [call[0] for call in peer.calls])
+
+    def test_drop_stops_when_the_mark_changed_before_the_delete(self):
+        peer = Arango(delete_result=(412, None, False))
+        with self.assertRaises(RuntimeError):
+            peer.drop()
+        self.assertFalse(peer.deleted)
+
+    def test_a_listing_that_fails_is_never_read_as_absent_or_as_gone(self):
+        # Before the drop: a 500, an error body and a body with no list are failed steps, not "absent".
+        for answer in ((500, '{}'), (200, '{"error": true, "code": 500}'), (200, '{"error": false, "result": null}')):
+            peer = Arango(listings=[answer])
+            with self.assertRaises(RuntimeError):
+                peer.drop()
+            self.assertEqual(peer.calls, [('GET', '/_api/database')])
+        # After the drop: a failed listing is an error that says what is known.
+        peer = Arango(listings=[None, (503, '{}')])
+        with self.assertRaisesRegex(RuntimeError, 'dropped'):
+            peer.drop()
+        self.assertTrue(peer.deleted)
+
+    def test_drop_of_an_absent_database_reports_absent(self):
+        peer = Arango(listings=[(200, '{"error": false, "result": ["_system"]}')])
+        self.assertIs(peer.drop()['absent'], True)
+        self.assertEqual(peer.calls, [('GET', '/_api/database')])
+
+    def command(self, peer, *extra):
+        """The drop command as the operator runs it, over the fake server."""
+        real = login.drop_check_db
+
+        def over_peer(socket_path, password, name, made, dry_run=False):
+            return real(socket_path, password, name, made, dry_run=dry_run, do=peer.do, delete=peer.delete)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (('made', 'zz_s36_check_a %s\n' % ID_A), ('password', 'pw-fake\n')):
+                Path(tmp, name).write_text(text)
+                Path(tmp, name).chmod(0o600)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(login, 'drop_check_db', over_peer), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = login.main(['drop-check-db', '--made', tmp + '/made', '--name', 'zz_s36_check_a',
+                                   '--password-file', tmp + '/password', *extra])
+        self.assertNotIn('pw-fake', out.getvalue() + err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_drop_fails_when_the_database_is_still_listed(self):
+        code, out, _ = self.command(Arango(gone_after=False))
+        self.assertEqual(code, 1)
+        self.assertIs(json.loads(out)['listed_after'], True)
+        self.assertEqual(self.command(Arango())[0], 0)
+
+    def test_a_failed_step_prints_one_line_with_the_status_and_exits_1(self):
+        code, out, err = self.command(Arango(mark_status=404))
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assertIn('404', err)
+
+    def test_a_malformed_listing_is_a_failed_step(self):
+        for body in ('', 'no', '[]', 'null', '"_system"', '{"result": []}', '{"error": 0, "result": []}',
+                     '{"error": null, "result": []}', '{"error": false}', '{"error": false, "result": {}}',
+                     '{"error": false, "result": "_system"}', '{"error": false, "result": ["_system", 1]}',
+                     '{"error": true, "error": false, "result": []}'):
+            peer = Arango(listings=[(200, body)])
+            with self.subTest(body=body), self.assertRaises(RuntimeError):
+                peer.drop()
+            self.assertEqual(len(peer.calls), 1)
+            # The same answer after the DELETE never counts as gone.
+            peer = Arango(listings=[None, (200, body)])
+            with self.subTest(after=body), self.assertRaisesRegex(RuntimeError, 'not confirmed'):
+                peer.drop()
+
+    def test_a_malformed_mark_is_a_failed_step(self):
+        good = Arango().mark
+        marks = [[], None, 'mark', {}, [good], dict(good, error=True)]
+        marks += [dict(good, owner=value) for value in ('', False, 0, [], {})]
+        marks += [dict(good, setup_id=value) for value in (None, 1, True, [ID_A], ID_A.upper(), ID_A + '\n', ID_A[:8])]
+        marks += [dict(good, _rev=value) for value in (None, '', 5, 'a b', 'a"', 'a\n', 'a' * 65)]
+        marks += [{key: value for key, value in good.items() if key != gone} for gone in ('format', 'setup_id', '_rev')]
+        for mark in marks:
+            peer = Arango()
+            peer.mark = mark
+            with self.subTest(mark=mark), self.assertRaises(RuntimeError):
+                peer.drop()
+            self.assertNotIn('GUARDED-DELETE', [call[0] for call in peer.calls])
+
+    def test_a_mark_with_no_owner_key_can_be_dropped(self):
+        peer = Arango()
+        del peer.mark['owner']
+        self.assertIs(peer.drop()['dropped'], True)
+
+    def test_a_mark_that_names_its_owner_twice_is_refused(self):
+        peer = Arango()
+        body = json.dumps(peer.mark)[:-1].replace('"owner": null', '"owner": "laptop"') + ', "owner": null}'
+
+        def do(socket_path, user, password, path, method='GET'):
+            return (200, False, body) if 'mark' in path else peer.do(socket_path, user, password, path)
+        with self.assertRaises(RuntimeError):
+            login.drop_check_db('/d.sock', 'pw', peer.name, MADE, do=do, delete=peer.delete)
+        self.assertFalse(peer.deleted)
+
+    def test_only_two_answers_of_200_count_as_a_drop(self):
+        for result in ((404, None, False), (200, None, False), (200, 403, True), (200, 202, True), (302, 200, True)):
+            with self.subTest(result=result), self.assertRaisesRegex(RuntimeError, str(result[1] or result[0])):
+                Arango(delete_result=result).drop()
+
+    def test_a_stopped_delete_says_that_nothing_was_dropped(self):
+        for status, why in ((412, 'mark changed'), (404, 'second check')):
+            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, '%d.*%s.*Nothing was dropped' % (status, why)):
+                Arango(delete_result=(status, None, False)).drop()
+
+    def test_a_curl_failure_in_the_delete_says_that_the_outcome_is_unknown(self):
+        peer = Arango()
+        with self.assertRaisesRegex(RuntimeError, 'not known'):
+            login.drop_check_db('/d.sock', 'pw', peer.name, MADE, do=peer.do,
+                                delete=mock.Mock(side_effect=RuntimeError('curl failed')))
+
+    def test_a_curl_failure_names_its_step(self):
+        with self.assertRaisesRegex(RuntimeError, 'list the databases'):
+            login.drop_check_db('/d.sock', 'pw', 'zz_s36_check_a', MADE,
+                                do=mock.Mock(side_effect=RuntimeError('curl failed')), delete=None)
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.made = Path(self.tmp.name) / 'made'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, raw, mode=0o600):
+        self.made.write_bytes(raw)
+        self.made.chmod(mode)
+        return str(self.made)
+
+    def record(self, peer, owner='s36-check-a'):
+        return login.record_check_db('/d.sock', 'pw', str(self.made), peer.name, owner, do=peer.do)
+
+    def test_one_trailing_newline_is_removed_and_an_inner_newline_is_refused(self):
+        self.assertEqual(login.read_password(self.write(b'pw\n')), 'pw')
+        with self.assertRaises(ValueError):
+            login.read_password(self.write(b'p\nw\n'))
+
+    def test_a_password_that_curl_cannot_carry_is_refused_without_repeating_it(self):
+        for raw in (b'', b'\n', b'Zq\n\n', b'Zq\r\n', b'Zq\0x\n', b'Zq\xff\n'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError) as caught:
+                login.read_password(self.write(raw))
+            self.assertNotIn('Zq', repr(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+
+    def test_a_user_name_cannot_add_a_config_line_or_move_the_colon(self):
+        for user in ('', 'a:b', 'a\nurl = "x"', 'a\r', 'a\udcff'):
+            with self.subTest(user=user), self.assertRaises(ValueError):
+                login.curl_config(user, 'pw')
+
+    def test_read_made_refuses_a_bad_line_a_bad_name_a_double_and_a_writable_file(self):
+        line = b'zz_s36_check_a ' + ID_A.encode() + b'\n'
+        self.assertEqual(login.read_made(self.write(line + b'zz_b 0123abcd\n')), dict(MADE, zz_b='0123abcd'))
+        for raw, mode in ((b'zz_s36_check_a\n', 0o600), (b'laptop_kb ' + ID_A.encode() + b'\n', 0o600),
+                          (line + line, 0o600), (line, 0o620), (line, 0o602)):
+            with self.subTest(raw=raw, mode=mode), self.assertRaises(ValueError):
+                login.read_made(self.write(raw, mode))
+
+    def test_read_made_refuses_odd_spacing_and_odd_ids(self):
+        name, setup = b'zz_s36_check_a', ID_A.encode()
+        for raw in (b' ' + name + b' ' + setup + b'\n', name + b'  ' + setup + b'\n', name + b'\t' + setup + b'\n',
+                    name + b' ' + setup + b' \n', name + b' ' + setup + b'\r\n', name + b' ' + setup + b'\n\n',
+                    b'\n' + name + b' ' + setup + b'\n', name + b' ' + setup + b' x\n', name + b' AB12AB12\n',
+                    name + b' ab12\n', b'zz_a/../_system ' + setup + b'\n', b'zz_\xc3\xa9 ' + setup + b'\n',
+                    name + b' ' + setup + b'\x0bzz_b ' + setup + b'\n'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                login.read_made(self.write(raw))
+
+    def test_record_adds_the_name_and_setup_id_once(self):
+        peer = Arango(owner='s36-check-a')
+        self.assertEqual(self.record(peer), {'name': 'zz_s36_check_a', 'setup_id': ID_A, 'recorded': True})
+        self.assertEqual(self.record(peer), {'name': 'zz_s36_check_a', 'setup_id': ID_A, 'recorded': False})
+        self.assertEqual(self.made.read_text(), 'zz_s36_check_a %s\n' % ID_A)
+        self.assertEqual(self.made.stat().st_mode & 0o777, 0o600)
+
+    def test_record_keeps_lines_apart_when_the_last_newline_is_missing(self):
+        self.write(b'zz_b 0123abcd')
+        self.record(Arango(owner='s36-check-a'))
+        self.assertEqual(login.read_made(str(self.made)), dict(MADE, zz_b='0123abcd'))
+
+    def test_record_refuses_a_mark_with_another_owner_and_a_missing_mark(self):
+        for peer in (Arango(owner='laptop'), Arango(owner='s36-check-a', mark_status=404), Arango(owner=None),
+                     Arango(owner='s36-check-a', fmt='other'), Arango(owner='s36-check-a', setup_id='AB12AB12')):
+            with self.assertRaises(RuntimeError):
+                self.record(peer)
+            self.assertFalse(self.made.exists())
+
+    def test_record_refuses_a_second_setup_id_for_a_listed_name(self):
+        before = b'zz_s36_check_a ' + b'cd34' * 8 + b'\n'
+        self.write(before)
+        with self.assertRaises(RuntimeError):
+            self.record(Arango(owner='s36-check-a'))
+        self.assertEqual(self.made.read_bytes(), before)
+
+    def test_record_refuses_a_name_outside_the_pattern_before_any_request(self):
+        for name in ('laptop_kb', '_system', 'zz_a/../_system', 'zz_a\n'):
+            peer = Arango(name=name, owner='s36-check-a')
+            with self.assertRaises(ValueError):
+                self.record(peer)
+            self.assertEqual(peer.calls, [])
+        self.assertFalse(self.made.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
