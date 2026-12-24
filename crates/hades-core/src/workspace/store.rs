@@ -13,10 +13,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::model::*;
-use crate::db::query::{self, ExecutionTarget};
+use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
 use crate::dispatch::HandlerError;
 use crate::reading::record_hash;
+
+/// The most one ArangoDB reply to a read may hold (g8).
+///
+/// A reply is held whole before it is parsed, so this and not the row count is
+/// what bounds a read's memory: at most this much on the wire beside a page of
+/// at most `MAX_REPLY_BYTES`. The two batches below keep under it at their
+/// worst. An event holds a request of up to 256 KiB, which is three times that
+/// if ArangoDB escapes text outside ASCII, so four events are about 3.2 MiB. An
+/// entry's 12,000 bytes are six times that when all are control characters, so
+/// forty entries are about 3 MiB.
+const READ_REPLY_BYTES: usize = 4 * 1024 * 1024;
+const EVENT_BATCH: usize = 4;
+const ENTRY_BATCH: usize = 40;
+
+/// What ArangoDB may use for one read statement. Rows are sorted by key and
+/// position alone, so this is room for a long history and not for its bodies.
+const READ_SERVER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A workspace row, as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +207,33 @@ fn json_error(error: serde_json::Error) -> HandlerError {
     db_error(error.into())
 }
 
+/// Whether ArangoDB said that a collection is not there: error 1203, and not
+/// any 404. A missing database is a 404 too (1228), and reading that as "no
+/// collection yet" would report a mistyped database as an empty one.
+fn no_collection(error: &ArangoError) -> bool {
+    matches!(
+        error,
+        ArangoError::Api {
+            status: 404,
+            error_num: 1203,
+            ..
+        }
+    )
+}
+
+/// As `no_collection`, or the collection is there and the document is not.
+fn no_document(error: &ArangoError) -> bool {
+    no_collection(error)
+        || matches!(
+            error,
+            ArangoError::Api {
+                status: 404,
+                error_num: 1202,
+                ..
+            }
+        )
+}
+
 fn missing(collection: &str, key: &str) -> HandlerError {
     HandlerError::DocumentNotFound {
         collection: collection.into(),
@@ -209,7 +253,7 @@ pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
         let path = format!("collection/{name}/properties");
         let (properties, made) = match pool.writer().get(&path).await {
             Ok(properties) => (properties, false),
-            Err(error) if error.is_not_found() => {
+            Err(error) if no_collection(&error) => {
                 match crud::create_collection(pool, name, Some(2)).await {
                     // 1207: another call made it since the question above.
                     Ok(_)
@@ -260,7 +304,7 @@ pub async fn write(pool: &ArangoPool, request: WriteRequest) -> Result<Value, Ha
             // The lookup inside the transaction remains the authority.
             match crud::get_document(pool, EVENTS, &call.key).await {
                 Ok(event) => return call.replay(&event),
-                Err(error) if error.is_not_found() => {}
+                Err(error) if no_document(&error) => {}
                 Err(error) => return Err(db_error(error)),
             }
             check_targets(pool, entries).await?;
@@ -311,6 +355,7 @@ async fn check_targets(pool: &ArangoPool, entries: &[NewEntry]) -> Result<(), Ha
             pool,
             "FOR r IN @@collection FILTER r._key IN @keys RETURN r._id",
             json!({"@collection": collection, "keys": keys}),
+            MAX_ADD,
         )
         .await;
         match rows {
@@ -319,7 +364,7 @@ async fn check_targets(pool: &ArangoPool, entries: &[NewEntry]) -> Result<(), Ha
             Err(ArangoError::Api {
                 error_num: 1208, ..
             }) => {}
-            Err(error) if error.is_not_found() => {}
+            Err(error) if no_collection(&error) => {}
             Err(error) => return Err(db_error(error)),
         }
     }
@@ -371,7 +416,7 @@ async fn transact(
             (Some(error), _) => error,
             // The transaction could not begin, because this database has no
             // workspace collections yet. So it does not hold the workspace.
-            (None, Some(workspace)) if source.is_not_found() => missing(WORKSPACES, &workspace),
+            (None, Some(workspace)) if no_collection(&source) => missing(WORKSPACES, &workspace),
             (None, _) => db_error(source),
         }
     })
@@ -911,15 +956,20 @@ async fn list(pool: &ArangoPool, discarded: bool) -> Result<Value, HandlerError>
         "FOR w IN @@workspaces FILTER w.discarded == @discarded \
          SORT w.updated_at DESC, w._key ASC LIMIT @limit RETURN w",
         json!({"@workspaces": WORKSPACES, "discarded": discarded, "limit": LIST_MAX + 1}),
+        LIST_MAX + 1,
     )
     .await?;
-    let partial = rows.len() > LIST_MAX;
-    let workspaces = rows
-        .into_iter()
-        .take(LIST_MAX)
-        .map(view)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"workspaces": workspaces, "partial": partial, "database": pool.database()}))
+    let fetched = rows.len();
+    let mut reply = json!({"workspaces": [], "partial": false, "database": pool.database()});
+    let mut page = Page::new(&reply)?;
+    for row in rows.into_iter().take(LIST_MAX) {
+        if !page.push(view(row)?)? {
+            break;
+        }
+    }
+    reply["partial"] = json!(page.rows.len() < fetched);
+    reply["workspaces"] = Value::Array(page.rows);
+    Ok(reply)
 }
 
 async fn state(
@@ -930,37 +980,37 @@ async fn state(
     after: u64,
     limit: u32,
 ) -> Result<Value, HandlerError> {
-    // One statement, so the workspace's counts and its entries are of one
-    // moment. One row past the limit says whether there is a next page.
-    let found = fetch_or_empty(
-        pool,
-        "FOR w IN @@workspaces FILTER w._key == @workspace LIMIT 1 \
-         LET entries = (FOR e IN @@entries \
-             FILTER e.workspace == @workspace AND e.seq > @after \
-             FILTER @removed OR e.removed == false \
-             FILTER LENGTH(@kinds) == 0 OR e.kind IN @kinds \
-             SORT e.seq ASC LIMIT @limit RETURN UNSET(e, \"_id\", \"_rev\")) \
-         RETURN {workspace: w, entries: entries}",
-        json!({
-            "@workspaces": WORKSPACES, "@entries": ENTRIES, "workspace": id, "after": after,
-            "removed": removed, "kinds": kinds, "limit": limit + 1,
-        }),
-    )
-    .await?;
-    let mut found = found
-        .into_iter()
-        .next()
-        .ok_or_else(|| missing(WORKSPACES, id))?;
-    let mut entries = take_rows(&mut found, "entries")?;
-    for entry in &mut entries {
-        if let Some(fields) = entry.as_object_mut()
-            && let Some(key) = fields.remove("_key")
-        {
-            fields.insert("id".into(), key);
+    for _ in 0..PAGE_LOOKS {
+        // One statement, so the workspace's counts and which entries the page
+        // holds are of one moment. The entries themselves are read after it, so
+        // one that is changed or removed in between is returned as it then is.
+        let found = fetch_or_empty(
+            pool,
+            "FOR w IN @@workspaces FILTER w._key == @workspace LIMIT 1 \
+             LET keys = (FOR e IN @@entries \
+                 FILTER e.workspace == @workspace AND e.seq > @after \
+                 FILTER @removed OR e.removed == false \
+                 FILTER LENGTH(@kinds) == 0 OR e.kind IN @kinds \
+                 SORT e.seq ASC LIMIT @limit RETURN e._key) \
+             RETURN {workspace: w, keys: keys}",
+            json!({
+                "@workspaces": WORKSPACES, "@entries": ENTRIES, "workspace": id, "after": after,
+                "removed": removed, "kinds": kinds, "limit": limit + 1,
+            }),
+            1,
+        )
+        .await?;
+        let mut found = found
+            .into_iter()
+            .next()
+            .ok_or_else(|| missing(WORKSPACES, id))?;
+        let keys = take_rows(&mut found, "keys")?;
+        let reply = json!({"workspace": view(found["workspace"].take())?});
+        if let Some(reply) = read_page(pool, &ENTRY_ROWS, &keys, limit, reply).await? {
+            return Ok(reply);
         }
     }
-    let reply = json!({"workspace": view(found["workspace"].take())?});
-    page(reply, "entries", entries, "seq", limit)
+    Err(rows_missing(id))
 }
 
 async fn history(
@@ -969,68 +1019,150 @@ async fn history(
     after: u64,
     limit: u32,
 ) -> Result<Value, HandlerError> {
-    // Every workspace has an event from the moment it is made, and a deleted
-    // one keeps one. So the events alone say whether the id is known, and an
-    // empty page past the end is told apart from an unknown workspace.
-    let found = fetch_or_empty(
-        pool,
-        "LET known = (FOR e IN @@events FILTER e.workspace == @workspace LIMIT 1 RETURN 1) \
-         LET events = (FOR e IN @@events \
-             FILTER e.workspace == @workspace AND e.sequence > @after \
-             SORT e.sequence ASC LIMIT @limit RETURN UNSET(e, \"_id\", \"_rev\")) \
-         RETURN {known: LENGTH(known), events: events}",
-        json!({"@events": EVENTS, "workspace": id, "after": after, "limit": limit + 1}),
-    )
-    .await?;
-    let mut found = found
-        .into_iter()
-        .next()
-        .ok_or_else(|| missing(WORKSPACES, id))?;
-    if number(&found, "known")? == 0 {
-        return Err(missing(WORKSPACES, id));
+    for _ in 0..PAGE_LOOKS {
+        // Every workspace has an event from the moment it is made, and a
+        // deleted one keeps one. So the events alone say whether the id is
+        // known, and an empty page past the end is told apart from an unknown
+        // workspace.
+        let found = fetch_or_empty(
+            pool,
+            "LET known = (FOR e IN @@events FILTER e.workspace == @workspace LIMIT 1 RETURN 1) \
+             LET keys = (FOR e IN @@events \
+                 FILTER e.workspace == @workspace AND e.sequence > @after \
+                 SORT e.sequence ASC LIMIT @limit RETURN e._key) \
+             RETURN {known: LENGTH(known), keys: keys}",
+            json!({"@events": EVENTS, "workspace": id, "after": after, "limit": limit + 1}),
+            1,
+        )
+        .await?;
+        let mut found = found
+            .into_iter()
+            .next()
+            .ok_or_else(|| missing(WORKSPACES, id))?;
+        if number(&found, "known")? == 0 {
+            return Err(missing(WORKSPACES, id));
+        }
+        let keys = take_rows(&mut found, "keys")?;
+        let reply = json!({"workspace": id});
+        if let Some(reply) = read_page(pool, &EVENT_ROWS, &keys, limit, reply).await? {
+            return Ok(reply);
+        }
     }
-    let events = take_rows(&mut found, "events")?;
-    page(
-        json!({"workspace": id}),
-        "events",
-        events,
-        "sequence",
-        limit,
-    )
+    Err(rows_missing(id))
 }
 
-/// Fill `field` of a reply with rows up to `limit`, stopping before the row
-/// that would take the reply past 1 MiB. `more` is the `position` of the last
-/// row returned, or null at the end.
-fn page(
-    mut reply: Value,
-    field: &str,
-    rows: Vec<Value>,
-    position: &str,
+/// How one collection's rows are read into a page.
+struct PageRows {
+    collection: &'static str,
+    /// The reply's field for the rows.
+    field: &'static str,
+    /// The row's field that orders them.
+    position: &'static str,
+    batch: usize,
+}
+
+const ENTRY_ROWS: PageRows = PageRows {
+    collection: ENTRIES,
+    field: "entries",
+    position: "seq",
+    batch: ENTRY_BATCH,
+};
+const EVENT_ROWS: PageRows = PageRows {
+    collection: EVENTS,
+    field: "events",
+    position: "sequence",
+    batch: EVENT_BATCH,
+};
+
+/// How often a read looks for its page. See `read_page`.
+const PAGE_LOOKS: usize = 2;
+
+fn rows_missing(id: &str) -> HandlerError {
+    db_error(ArangoError::Request(format!(
+        "rows of workspace '{id}' were listed and then not returned"
+    )))
+}
+
+/// Fill `reply` with the rows of `keys`, a few at a time, until the page is
+/// full. `keys` holds one more than `limit` when there is a next page.
+///
+/// `None` means a row was gone. Only `delete` erases rows and it erases them
+/// all, so the caller looks again and finds what a deleted workspace leaves. An
+/// id is never deleted twice, so a second look is enough.
+async fn read_page(
+    pool: &ArangoPool,
+    of: &PageRows,
+    keys: &[Value],
     limit: u32,
-) -> Result<Value, HandlerError> {
-    let fetched = rows.len();
-    reply[field] = json!([]);
+    mut reply: Value,
+) -> Result<Option<Value>, HandlerError> {
+    reply[of.field] = json!([]);
     // The widest `more` there is, so filling it in cannot pass the bound.
     reply["more"] = json!(u64::MAX);
-    let mut bytes = serde_json::to_vec(&reply).map_err(json_error)?.len();
-    let mut kept = Vec::new();
-    for row in rows.into_iter().take(limit as usize) {
-        // The row and the comma before it.
-        bytes += serde_json::to_vec(&row).map_err(json_error)?.len() + 1;
-        // One request holds 256 KiB, so one row always fits. Were one not to,
-        // an empty page would stop a reader for good.
-        if bytes > MAX_REPLY_BYTES && !kept.is_empty() {
-            break;
+    let mut page = Page::new(&reply)?;
+    let wanted = &keys[..keys.len().min(limit as usize)];
+    'full: for batch in wanted.chunks(of.batch) {
+        let rows = fetch_or_empty(
+            pool,
+            "FOR r IN @@collection FILTER r._key IN @keys SORT r.@position ASC \
+             RETURN UNSET(r, \"_id\", \"_rev\")",
+            json!({"@collection": of.collection, "keys": batch, "position": of.position}),
+            of.batch,
+        )
+        .await?;
+        if rows.len() != batch.len() {
+            return Ok(None);
         }
-        kept.push(row);
+        for mut row in rows {
+            // An entry's key is its public id. An event keeps `_key`, which its
+            // hash covers.
+            if of.collection == ENTRIES
+                && let Some(fields) = row.as_object_mut()
+                && let Some(key) = fields.remove("_key")
+            {
+                fields.insert("id".into(), key);
+            }
+            if !page.push(row)? {
+                break 'full;
+            }
+        }
     }
-    reply["more"] = match kept.last() {
-        Some(last) if kept.len() < fetched => json!(number(last, position)?),
+    reply["more"] = match page.rows.last() {
+        Some(last) if page.rows.len() < keys.len() => json!(number(last, of.position)?),
         _ => Value::Null,
     };
-    reply[field] = Value::Array(kept);
-    Ok(reply)
+    reply[of.field] = Value::Array(page.rows);
+    Ok(Some(reply))
+}
+
+/// The rows of a reply, held to `MAX_REPLY_BYTES` with everything around them.
+struct Page {
+    bytes: usize,
+    rows: Vec<Value>,
+}
+
+impl Page {
+    /// `envelope` is the reply with no row in it.
+    fn new(envelope: &Value) -> Result<Self, HandlerError> {
+        Ok(Self {
+            bytes: serde_json::to_vec(envelope).map_err(json_error)?.len(),
+            rows: Vec::new(),
+        })
+    }
+
+    /// Take the row, or say that it would pass the bound.
+    fn push(&mut self, row: Value) -> Result<bool, HandlerError> {
+        // The row and the comma before it.
+        let bytes = self.bytes + serde_json::to_vec(&row).map_err(json_error)?.len() + 1;
+        // One request holds 256 KiB, so one row always fits. Were one not to,
+        // an empty page would stop a reader for good.
+        if bytes > MAX_REPLY_BYTES && !self.rows.is_empty() {
+            return Ok(false);
+        }
+        self.bytes = bytes;
+        self.rows.push(row);
+        Ok(true)
+    }
 }
 
 fn view(row: Value) -> Result<Value, HandlerError> {
@@ -1045,12 +1177,27 @@ fn take_rows(found: &mut Value, field: &str) -> Result<Vec<Value>, HandlerError>
     }
 }
 
-/// Run a read-only statement outside a transaction. `db::query` owns the rule
+/// Run a read-only statement outside a transaction that returns at most `rows`
+/// rows, in one reply of at most `READ_REPLY_BYTES`. `db::query` owns the rule
 /// for which endpoint serves a cursor when reader and writer differ.
-async fn fetch(pool: &ArangoPool, aql: &str, bind: Value) -> Result<Vec<Value>, ArangoError> {
-    query::query(pool, aql, Some(&bind), None, false, ExecutionTarget::Reader)
-        .await
-        .map(|reply| reply.results)
+async fn fetch(
+    pool: &ArangoPool,
+    aql: &str,
+    bind: Value,
+    rows: usize,
+) -> Result<Vec<Value>, ArangoError> {
+    let limits = FoldLimits {
+        // One more than there can be, so the first reply is also the last.
+        batch_size: rows as u32 + 1,
+        response_bytes: READ_REPLY_BYTES,
+        max_rows: rows as u64,
+        server_memory_bytes: READ_SERVER_BYTES,
+    };
+    let keep = |kept: &mut Vec<Value>, row| {
+        kept.push(row);
+        Ok(())
+    };
+    query::query_fold(pool, aql, bind, limits, Vec::new(), keep, ()).await
 }
 
 /// As `fetch`, on the store's own collections. A database that has none of
@@ -1059,10 +1206,11 @@ async fn fetch_or_empty(
     pool: &ArangoPool,
     aql: &str,
     bind: Value,
+    rows: usize,
 ) -> Result<Vec<Value>, HandlerError> {
-    match fetch(pool, aql, bind).await {
+    match fetch(pool, aql, bind, rows).await {
         Ok(rows) => Ok(rows),
-        Err(error) if error.is_not_found() => Ok(Vec::new()),
+        Err(error) if no_collection(&error) => Ok(Vec::new()),
         Err(error) => Err(db_error(error)),
     }
 }
@@ -1336,39 +1484,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_page_stops_at_its_limit_or_before_a_mebibyte() {
-        let rows = |n: u64, text: &str| -> Vec<Value> {
-            (1..=n)
-                .map(|seq| json!({"seq": seq, "text": text}))
-                .collect()
-        };
-        let cut = |rows: Vec<Value>, limit: u32| {
-            page(json!({"workspace": WS}), "entries", rows, "seq", limit).unwrap()
-        };
-        let held = |reply: &Value| reply["entries"].as_array().unwrap().len();
-
-        let reply = cut(rows(3, "t"), 2);
-        assert_eq!((held(&reply), &reply["more"]), (2, &json!(2)));
-        let reply = cut(rows(2, "t"), 2);
-        assert_eq!((held(&reply), &reply["more"]), (2, &Value::Null));
-        let reply = cut(Vec::new(), 2);
-        assert_eq!(reply, json!({"workspace": WS, "entries": [], "more": null}));
-
-        let row = 12_000;
-        let reply = cut(rows(90, &"x".repeat(row)), 100);
-        let n = held(&reply);
-        assert_eq!(reply["more"], n);
-        let bytes = serde_json::to_vec(&reply).unwrap().len();
-        assert!(bytes <= MAX_REPLY_BYTES, "{bytes}");
-        // It stops because the next row would not have fitted.
-        assert!(bytes + row > MAX_REPLY_BYTES - 100, "{bytes}");
-
-        // One row past the bound is still returned, so a reader can go on.
-        let reply = cut(rows(2, &"x".repeat(MAX_REPLY_BYTES)), 100);
-        assert_eq!((held(&reply), &reply["more"]), (1, &json!(1)));
-    }
-
     fn cursor(rows: Value) -> Reply {
         Reply::page(json!({"result": rows, "hasMore": false}))
     }
@@ -1498,5 +1613,217 @@ mod tests {
             }
             other => panic!("expected a missing workspace, got {other:?}"),
         }
+    }
+
+    async fn ask(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
+        read(
+            pool,
+            serde_json::from_value(json!({"operation": operation})).unwrap(),
+        )
+        .await
+    }
+
+    fn keys(n: usize) -> Vec<String> {
+        (1..=n).map(|seq| format!("{WS}-{seq}")).collect()
+    }
+
+    /// Rows of either collection: each has the position the other one uses.
+    fn rows(seqs: std::ops::RangeInclusive<usize>, text: &str) -> Value {
+        seqs.map(
+            |seq| json!({"_key": format!("{WS}-{seq}"), "seq": seq, "sequence": seq, "text": text}),
+        )
+        .collect()
+    }
+
+    /// The bounds every read statement carries, whatever it asks for.
+    fn assert_bounded(body: &Value, rows: usize) {
+        assert_eq!(body["batchSize"], rows + 1);
+        assert_eq!(body["memoryLimit"], READ_SERVER_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_state_reads_its_entries_in_bounded_batches() {
+        let mut mock = Mock::new(vec![
+            cursor(json!([{"workspace": to_row(&workspace()).unwrap(), "keys": keys(83)}])),
+            cursor(rows(1..=40, "t")),
+            cursor(rows(41..=80, "t")),
+            cursor(rows(81..=82, "t")),
+        ])
+        .await;
+        let reply = ask(
+            &mock.pool,
+            json!({"op": "state", "workspace": WS, "limit": 82}),
+        )
+        .await
+        .unwrap();
+        let held = reply["entries"].as_array().unwrap();
+        assert_eq!(held.len(), 82);
+        assert_eq!(
+            held[81],
+            json!({"id": format!("{WS}-82"), "seq": 82, "sequence": 82, "text": "t"})
+        );
+        assert_eq!(reply["more"], 82);
+
+        let first = mock.event("POST cursor").await;
+        assert_bounded(&first, 1);
+        assert_eq!(first["bindVars"]["limit"], 83);
+        for batch in keys(82).chunks(ENTRY_BATCH) {
+            let body = mock.event("POST cursor").await;
+            assert_bounded(&body, ENTRY_BATCH);
+            assert_eq!(
+                body["bindVars"],
+                json!({"@collection": ENTRIES, "keys": batch, "position": "seq"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_stops_before_a_mebibyte_and_asks_for_no_more() {
+        // Four events of 300,000 bytes: three fit. The fixture has no reply for
+        // a second batch, so asking for one fails the read.
+        let mut mock = Mock::new(vec![
+            cursor(json!([{"known": 1, "keys": keys(501)}])),
+            cursor(rows(1..=EVENT_BATCH, &"x".repeat(300_000))),
+        ])
+        .await;
+        let reply = ask(
+            &mock.pool,
+            json!({"op": "history", "workspace": WS, "limit": 500}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["events"].as_array().unwrap().len(), 3);
+        assert_eq!(reply["more"], 3);
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_bounded(&mock.event("POST cursor").await, 1);
+        let body = mock.event("POST cursor").await;
+        assert_bounded(&body, EVENT_BATCH);
+        assert_eq!(body["bindVars"]["keys"], json!(keys(EVENT_BATCH)));
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_ceiling_is_refused_and_not_held() {
+        let mock = Mock::new(vec![
+            cursor(json!([{"known": 1, "keys": keys(1)}])),
+            cursor(rows(1..=1, &"x".repeat(READ_REPLY_BYTES))),
+        ])
+        .await;
+        let error = ask(&mock.pool, json!({"op": "history", "workspace": WS}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("response body rejected"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_page_is_exact_at_its_bound_and_never_empty() {
+        let envelope = json!({"entries": []});
+        let empty = serde_json::to_vec(&envelope).unwrap().len();
+        // A string of n bytes is n + 2 on the wire, and a comma.
+        let fits = Value::from("x".repeat(MAX_REPLY_BYTES - empty - 3 - 4));
+        let mut page = Page::new(&envelope).unwrap();
+        assert!(page.push(fits).unwrap());
+        assert!(!page.push(json!("abc")).unwrap());
+        assert!(page.push(json!("a")).unwrap());
+
+        let mut page = Page::new(&envelope).unwrap();
+        assert!(page.push(json!("x".repeat(MAX_REPLY_BYTES))).unwrap());
+        assert!(!page.push(json!(1)).unwrap());
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_list_past_a_mebibyte_is_partial() {
+        let mut wide = workspace();
+        // A control character is six bytes on the wire.
+        wide.purpose = "\u{1}".repeat(MAX_PURPOSE_BYTES);
+        let mut mock = Mock::new(vec![cursor(json!(vec![to_row(&wide).unwrap(); 100]))]).await;
+        let reply = ask(&mock.pool, json!({"op": "list"})).await.unwrap();
+        assert_eq!(reply["partial"], true);
+        let held = reply["workspaces"].as_array().unwrap().len();
+        assert!((80..100).contains(&held), "{held}");
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_REPLY_BYTES);
+        assert_bounded(&mock.event("POST cursor").await, LIST_MAX + 1);
+    }
+
+    #[tokio::test]
+    async fn a_list_says_when_there_are_more_than_it_shows() {
+        for (held, partial) in [(LIST_MAX, false), (LIST_MAX + 1, true)] {
+            let row = to_row(&workspace()).unwrap();
+            let mock = Mock::new(vec![cursor(json!(vec![row; held]))]).await;
+            let reply = ask(&mock.pool, json!({"op": "list"})).await.unwrap();
+            assert_eq!(reply["workspaces"].as_array().unwrap().len(), LIST_MAX);
+            assert_eq!(reply["partial"], partial);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_deleted_during_a_read_is_looked_for_again() {
+        let mock = Mock::new(vec![
+            cursor(json!([{"workspace": to_row(&workspace()).unwrap(), "keys": keys(2)}])),
+            cursor(json!([])),
+            cursor(json!([])),
+        ])
+        .await;
+        match ask(&mock.pool, json!({"op": "state", "workspace": WS})).await {
+            Err(HandlerError::DocumentNotFound { collection, key }) => {
+                assert_eq!((collection.as_str(), key.as_str()), (WORKSPACES, WS));
+            }
+            other => panic!("expected a missing workspace, got {other:?}"),
+        }
+    }
+
+    /// 1228 is "database not found", a 404 like a missing collection.
+    #[tokio::test]
+    async fn a_missing_database_is_not_an_empty_one() {
+        #[track_caller]
+        fn reported(result: Result<Value, HandlerError>) {
+            match result {
+                Err(HandlerError::Query {
+                    source:
+                        ArangoError::Api {
+                            error_num: 1228, ..
+                        },
+                    ..
+                }) => {}
+                other => panic!("expected the database's error, got {other:?}"),
+            }
+        }
+        for operation in [
+            json!({"op": "list"}),
+            json!({"op": "state", "workspace": WS}),
+            json!({"op": "history", "workspace": WS}),
+        ] {
+            let mock = Mock::new(vec![not_found(1228)]).await;
+            reported(ask(&mock.pool, operation).await);
+        }
+        // Transaction begin.
+        let mock = Mock::new(vec![not_found(1228)]).await;
+        let restore = request("r1", json!({"op": "restore", "workspace": WS}));
+        reported(write(&mock.pool, restore).await);
+        // The early look of `add`, then its pointer cursor.
+        let item = json!([{"kind": "item", "target": "documents/p"}]);
+        let add = request("r1", json!({"op": "add", "workspace": WS, "entries": item}));
+        for replies in [
+            vec![not_found(1228)],
+            vec![not_found(1203), not_found(1228)],
+        ] {
+            let mock = Mock::new(replies).await;
+            reported(write(&mock.pool, add.clone()).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_collections_are_asked_for_and_not_made() {
+        let there = || Reply::page(json!({"type": 2}));
+        let mut mock = Mock::new(vec![there(), there(), there(), there()]).await;
+        ensure_collections(&mock.pool).await.unwrap();
+        for name in COLLECTIONS {
+            mock.event(&format!("GET collection/{name}/properties"))
+                .await;
+        }
+        assert!(mock.events.try_recv().is_err());
     }
 }

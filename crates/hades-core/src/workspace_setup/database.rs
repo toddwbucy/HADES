@@ -156,13 +156,16 @@ pub(super) async fn identity(client: &ArangoClient) -> Result<Option<String>, Se
 /// The schema store writes `hades_schema`; the reading desk writes `hades_reading_*` and,
 /// per reading graph `reading_<id>`, `<graph>_nodes` and `<graph>_edges`
 /// (reading/mod.rs). The desk accepts caller-supplied ids, so the graph shape is matched
-/// by prefix and suffix around a non-empty id rather than by one id format. Setup
+/// by prefix and suffix around a non-empty id rather than by one id format. The workspace
+/// store makes its four collections on the first `create` (g8). They are matched by exact
+/// name, so an unknown name under their prefix is still refused. Setup
 /// tolerates these at every checkpoint but never validates, counts, indexes or repairs
 /// them: their owners do. Fresh-database checks stay strict, because tolerance begins
 /// only after the ownership marker exists.
 pub(crate) fn is_data_owned(name: &str) -> bool {
     name == "hades_schema"
         || name.starts_with("hades_reading_")
+        || crate::workspace::COLLECTIONS.contains(&name)
         || name.strip_prefix("reading_").is_some_and(|rest| {
             [rest.strip_suffix("_nodes"), rest.strip_suffix("_edges")]
                 .into_iter()
@@ -396,6 +399,10 @@ mod tests {
             "hades_reading_conversations",
             "reading_s_0123456789abcdef0123456789abcd_nodes",
             "reading_fixture_edges",
+            "hades_ws_workspaces",
+            "hades_ws_entries",
+            "hades_ws_proposals",
+            "hades_ws_events",
         ] {
             assert!(is_data_owned(name), "{name}");
         }
@@ -411,6 +418,8 @@ mod tests {
             "documents",
             "hades_setup",
             "hades_ingest_jobs",
+            "hades_ws_",
+            "hades_ws_other",
             "_graphs",
             "",
         ] {

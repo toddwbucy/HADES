@@ -707,6 +707,68 @@ async fn state_pages_and_filters() {
     .await;
 }
 
+/// Follow `more` from the start, and return the position of every row.
+async fn walk(pool: &ArangoPool, op: &str, workspace: &str, field: &str, at: &str) -> Vec<u64> {
+    let mut after = Value::Null;
+    let mut seen = Vec::new();
+    for page in 0.. {
+        let reply = read(
+            pool,
+            json!({"op": op, "workspace": workspace, "after": after, "limit": 500}),
+        )
+        .await;
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_REPLY_BYTES);
+        let rows = reply[field].as_array().unwrap();
+        assert!(!rows.is_empty(), "{op} page {page}");
+        seen.extend(rows.iter().map(|row| row[at].as_u64().unwrap()));
+        after = reply["more"].clone();
+        if after.is_null() {
+            assert!(page > 0, "{op} fits one page, so this proves nothing");
+            break;
+        }
+        assert_eq!(after, *seen.last().unwrap());
+    }
+    seen
+}
+
+#[tokio::test]
+async fn large_rows_are_read_in_pages_that_lose_none() {
+    with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
+        let id = create(&pool, person(), "r1", "n").await;
+        // Requests near 256 KiB, in runs as long as a batch of events: plain
+        // text, text outside ASCII, and control characters, which JSON spells
+        // with six bytes each. About 9 MB of events and 540 entries.
+        let texts = [
+            (21, "x".repeat(12_000)),
+            (21, "é".repeat(6_000)),
+            (3, "\u{1}".repeat(12_000)),
+        ];
+        let mut entries = 0;
+        for call in 0..36 {
+            let (n, text) = &texts[call / 4 % 3];
+            entries += *n as u64;
+            add(
+                &pool,
+                person(),
+                &format!("fill-{call}"),
+                &id,
+                notes(*n, text),
+            )
+            .await;
+        }
+        assert_eq!(entries, 540);
+        assert_eq!(
+            walk(&pool, "state", &id, "entries", "seq").await,
+            (1..=entries).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            walk(&pool, "history", &id, "events", "sequence").await,
+            (1..=37).collect::<Vec<u64>>()
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn discard_restore_and_delete() {
     with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
