@@ -127,7 +127,7 @@ async fn run_batch(
     let db = ArangoPool::new(client.clone(), client);
     let now = now_stamp();
 
-    let stored = read_rows(&db, ops).await?;
+    let mut stored = read_rows(&db, named_keys(ops)).await?;
     let held = stored
         .get(ROOT_KEY)
         .and_then(|root| root.fields["revision"].as_u64())
@@ -137,6 +137,14 @@ async fn run_batch(
             "the map is at revision {held} and this batch was made against revision {revision}. \
              Nothing was applied"
         ))));
+    }
+
+    // Before the working copy is filled and before `read_around`, which counts
+    // every row in `stored` there and leaves it out of its own query.
+    let parents = unread_parents(ops, &stored);
+    if !parents.is_empty() {
+        let parents = read_rows(&db, parents).await?;
+        stored.extend(parents);
     }
 
     let mut map = Map::default();
@@ -646,9 +654,9 @@ fn list(mut value: Value) -> Result<Vec<Value>, ArangoError> {
     }
 }
 
-/// The root row, and the row of every key an op names as its subject or as a
-/// parent.
-async fn read_rows(db: &ArangoPool, ops: &[Op]) -> Result<HashMap<String, Row>, ArangoError> {
+/// The keys of the first read: the root, and every key an op names as its
+/// subject or as a parent.
+fn named_keys(ops: &[Op]) -> BTreeSet<String> {
     let mut keys = BTreeSet::from([ROOT_KEY]);
     for op in ops {
         keys.insert(op_key(op));
@@ -658,7 +666,28 @@ async fn read_rows(db: &ArangoPool, ops: &[Op]) -> Result<HashMap<String, Row>, 
     }
     // Text that is no key names no row. Its op is refused in its turn.
     keys.retain(|key| *key == ROOT_KEY || valid_key(key));
+    keys.into_iter().map(String::from).collect()
+}
 
+/// The keys of the second read: the parents that only a stored row names.
+///
+/// A `back` names no parent. It returns the row to its last place, so the folder
+/// there is checked like any other parent, and [`Map::check_place`] takes a row
+/// that was not read for one that is not in the map.
+fn unread_parents(ops: &[Op], stored: &HashMap<String, Row>) -> BTreeSet<String> {
+    ops.iter()
+        .filter(|op| matches!(op, Op::Back { .. }))
+        .filter_map(|op| stored.get(op_key(op))?.parent())
+        .filter(|parent| !stored.contains_key(*parent))
+        .map(String::from)
+        .collect()
+}
+
+/// The rows of these keys, from both collections.
+async fn read_rows(
+    db: &ArangoPool,
+    keys: BTreeSet<String>,
+) -> Result<HashMap<String, Row>, ArangoError> {
     let mut found = one(
         db,
         "LET folders = (FOR d IN @@folders FILTER d._key IN @keys RETURN d) \
@@ -997,6 +1026,85 @@ mod tests {
             assert_eq!(map.step(op, NOW), Ok(true), "{op:?}");
         }
         map
+    }
+
+    /// Run ops on a working copy that holds only the rows which the reads of a
+    /// batch fetch from `store`, as `run_batch` does.
+    fn step_on_what_is_read(store: &Map, ops: &[Op]) -> Vec<Result<bool, String>> {
+        let fetch = |keys: BTreeSet<String>| -> HashMap<String, Row> {
+            keys.into_iter()
+                .filter_map(|key| store.rows.get(&key).cloned().map(|row| (key, row)))
+                .collect()
+        };
+        let mut stored = fetch(named_keys(ops));
+        let parents = fetch(unread_parents(ops, &stored));
+        stored.extend(parents);
+        let mut map = Map::default();
+        for (key, row) in stored {
+            map.put(&key, Some(row));
+        }
+        ops.iter().map(|op| map.step(op, LATER)).collect()
+    }
+
+    /// docs/sub/ with a read file 3 that is gone and a file 4, and folder 5
+    /// there, gone and kept.
+    fn deep_store() -> Map {
+        let mut store = map(&[
+            add(1, "root", "docs", folder(None)),
+            add(2, &key(1), "sub", folder(None)),
+            add(3, &key(2), "read.md", file(1)),
+            add(4, &key(2), "b.md", file(1)),
+            add(5, &key(2), "old", folder(None)),
+            add(6, &key(5), "read too.md", file(1)),
+        ]);
+        for n in [3, 6] {
+            let row = store.rows.get_mut(&key(n)).unwrap();
+            row.set("state", json!("current"));
+        }
+        for n in [3, 6, 5] {
+            assert_eq!(store.step(&gone(n), NOW), Ok(true));
+        }
+        store
+    }
+
+    #[test]
+    fn a_back_alone_in_a_batch_finds_the_folder_it_returns_to() {
+        let store = deep_store();
+        let back = |n, node| Op::Back { key: key(n), node };
+        assert_eq!(
+            step_on_what_is_read(&store, &[back(3, file(1))]),
+            [Ok(true)]
+        );
+        assert_eq!(
+            step_on_what_is_read(&store, &[back(5, folder(None)), back(6, file(1))]),
+            [Ok(true), Ok(true)]
+        );
+        // Read, and gone: this one is still refused, and now for a true reason.
+        assert_eq!(
+            step_on_what_is_read(&store, &[back(6, file(1))]),
+            [Err(format!(
+                "parent {} is not an open folder in the map",
+                key(5)
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_op_on_a_row_deep_in_the_map_needs_no_other_row_named() {
+        let store = deep_store();
+        for op in [
+            gone(4),
+            move_to(4, "root", "b.md"),
+            move_to(2, "root", "sub"),
+            Op::Change {
+                key: key(4),
+                node: file(2),
+            },
+            add(7, &key(2), "c.md", file(1)),
+        ] {
+            let result = step_on_what_is_read(&store, std::slice::from_ref(&op));
+            assert_eq!(result, [Ok(true)], "{op:?}");
+        }
     }
 
     #[test]
