@@ -206,9 +206,10 @@ const MAX_DIMENSION: u64 = 8192;
 /// Whether the server is done with an index, so that searches can use it.
 ///
 /// `unusable` is no verdict, with a message or without one. Release 3.12.11
-/// answers so, "not enough training data for vector index", right after a create
-/// call in the background, also over rows enough to train on. So every state but
-/// `ready` is waited out, and only the deadline ends a wait.
+/// answers so, "not enough training data for vector index", for about a second
+/// after a create call in the background, and then trains the index by itself.
+/// So every state but `ready` is waited out, and only the deadline ends a wait
+/// (s32).
 fn is_ready(index: &IndexInfo) -> bool {
     match index.training_state.as_deref() {
         // Before 3.12.9 the server reports no state. `vector_indexes` has
@@ -449,6 +450,9 @@ async fn apply_rule(
     // A build an earlier call gave up waiting for. It is waited for here, also
     // under `force`: a second one next to it would do the same work twice.
     let deadline = Instant::now() + budget;
+    // An index that shows up during the wait is another caller's fresh build. It
+    // has not had the whole budget, so it is never dropped as untrained (s32).
+    let there_at_first: Vec<String> = indexes.iter().map(|i| i.id.clone()).collect();
     let mut finished: Option<String> = None;
     while let Some(building) = indexes
         .iter()
@@ -456,7 +460,9 @@ async fn apply_rule(
     {
         match wait_until_settled(pool, collection, &building.id, deadline).await? {
             Settled::Pending => {
-                if let Some(reason) = never_trained(pool, collection, &building.id).await? {
+                if there_at_first.contains(&building.id)
+                    && let Some(reason) = never_trained(pool, collection, &building.id).await?
+                {
                     drop_vector_index(pool, &building.id).await?;
                     return Ok(Outcome::Failed(reason));
                 }
@@ -681,27 +687,30 @@ async fn drop_remains(
 /// Why an index that was waited for to the deadline will never be trained, or
 /// `None` when it still may be.
 ///
-/// A build in flight is hidden from the plain list. An index that is listed
-/// there and still `unusable` has no build that could end it, and every later
-/// call would wait for it again.
+/// It is given up only when the plain list holds it as `unusable`. A server that
+/// hides a build in flight from that list is still at work on one it leaves out.
+/// Release 3.12.11 hides none, and lists a new index as `unusable` for about a
+/// second, so there it is the full wait before this that tells the two apart
+/// (s32).
+///
+/// The state and the message come from one entry of one list, so an index that
+/// has just become ready is not judged by what an earlier list said of it.
 async fn never_trained(
     pool: &ArangoPool,
     collection: &str,
     id: &str,
 ) -> Result<Option<String>, ArangoError> {
-    let indexes = vector_indexes(pool, collection).await?;
-    let Some(untrained) = indexes
+    let plain = index::list_indexes(pool, collection).await?;
+    Ok(plain
         .into_iter()
         .find(|i| i.id == id && i.training_state.as_deref() == Some("unusable"))
-    else {
-        return Ok(None);
-    };
-    let plain = index::list_indexes(pool, collection).await?;
-    Ok(plain.iter().any(|i| i.id == id).then(|| {
-        untrained
-            .error_message
-            .unwrap_or_else(|| "untrained".to_string())
-    }))
+        .map(|untrained| {
+            untrained
+                .error_message
+                // The server sends an empty message in some answers.
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "untrained".to_string())
+        }))
 }
 
 /// The dimension of the stored vectors, or `None` when the rows do not all name
@@ -1231,21 +1240,66 @@ mod tests {
     async fn a_found_index_that_never_trains_is_dropped_at_the_deadline() {
         // Listed in full and still untrained: no build is running that could
         // end this, and without the drop every later call would wait again.
-        for (message, reason) in [(Some(NO_DATA), NO_DATA), (None, "untrained")] {
+        // The server sends an empty message in some answers. It tells nothing.
+        for (message, reason) in [
+            (Some(NO_DATA), NO_DATA),
+            (None, "untrained"),
+            (Some(""), "untrained"),
+        ] {
             let found = || listed(&[unusable(1, "hades_vec_64", message)]);
             let (report, seen) = scripted(
-                vec![count(64), found(), found(), found(), dropped()],
+                vec![count(64), found(), found(), dropped()],
                 64,
                 false,
                 Duration::ZERO,
             )
             .await;
             assert_eq!(told(&report), ("failed", Some(reason)));
-            assert_eq!(
-                seen,
-                [COUNT, LIST, LIST, PLAIN, "DELETE index/embeddings/1"]
-            );
+            assert_eq!(seen, [COUNT, LIST, PLAIN, "DELETE index/embeddings/1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn an_index_that_appears_during_the_wait_is_never_dropped() {
+        // The call waits for the first index. When that is done, another caller
+        // has just made the second, and the budget ends before it is trained.
+        let first = vector(1, "hades_vec_64", json!({}));
+        let second = unusable(2, "hades_vec_65", Some(NO_DATA));
+        let both = || listed(&[first.clone(), second.clone()]);
+        let mut replies = vec![
+            count(65),
+            listed(&[vector(
+                1,
+                "hades_vec_64",
+                json!({"trainingState": "training"}),
+            )]),
+            listed(std::slice::from_ref(&first)),
+            count(65),
+        ];
+        // Every look from here on, more than the budget has time for.
+        replies.extend((0..8).map(|_| both()));
+        let (report, seen) = scripted(replies, 64, false, Duration::from_millis(600)).await;
+        assert_eq!(told(&report), ("pending", Some("build_timed_out")));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_65"));
+        assert!(!seen.iter().any(|r| r.starts_with("DELETE")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn an_index_that_is_ready_at_the_last_look_is_not_dropped() {
+        // Unusable when the wait ended, trained by the time the plain list is read.
+        let (report, seen) = scripted(
+            vec![
+                count(64),
+                listed(&[unusable(1, "hades_vec_64", Some(NO_DATA))]),
+                listed(&[vector(1, "hades_vec_64", json!({}))]),
+            ],
+            64,
+            false,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(told(&report), ("pending", Some("build_timed_out")));
+        assert_eq!(seen, [COUNT, LIST, PLAIN]);
     }
 
     #[tokio::test]
@@ -1253,7 +1307,7 @@ mod tests {
         for message in [Some(NO_DATA), None] {
             let found = || listed(&[unusable(1, "hades_vec_64", message)]);
             let (report, seen) = scripted(
-                vec![count(64), found(), found(), listed(&[])],
+                vec![count(64), found(), listed(&[])],
                 64,
                 false,
                 Duration::ZERO,
@@ -1264,7 +1318,7 @@ mod tests {
                 ("pending", Some("build_timed_out")),
                 "{message:?}"
             );
-            assert_eq!(seen, [COUNT, LIST, LIST, PLAIN]);
+            assert_eq!(seen, [COUNT, LIST, PLAIN]);
         }
     }
 
