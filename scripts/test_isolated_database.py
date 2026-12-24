@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import resource
 import secrets
@@ -265,7 +266,8 @@ def main():
 
     results = {}
 
-    def command(name, cargo_args, command_env=None, expect_missing_socket=False, ignored=False):
+    def command(name, cargo_args, command_env=None, expect_missing_socket=False, ignored=False,
+                require_passed=False):
         argv = ["cargo", "test", "--locked", "--offline", *cargo_args,
                 "--", "--test-threads=1", "--nocapture"]
         if ignored:
@@ -286,6 +288,11 @@ def main():
             passed = code != 0 and "ARANGO_TESTS requires ARANGO_SOCKET" in log_path.read_text()
         else:
             passed = code == 0
+        if require_passed:
+            # s34: a filter that matches nothing also exits 0, so a renamed test
+            # would leave this target green. The summary line is matched and not
+            # `test <name> ... ok`, which --nocapture output can break up.
+            passed = passed and re.search(r"test result: ok\. [1-9]\d* passed", log_path.read_text()) is not None
         results[name] = {"passed": passed, "exit_code": code, "command": argv}
         print(f"{name}: {'PASS' if passed else 'FAIL'}; {log_path}", flush=True)
         if not passed:
@@ -347,7 +354,7 @@ def main():
                                "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1"}
                 command("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env)
                 command("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
-                                             "account_wall_"], account_env)
+                                             "account_wall_"], account_env, require_passed=True)
                 return
             if args.verified_jina:
                 env["HADES_VERIFIED_JINA_CONTEXT"] = str(args.verified_jina.absolute())
