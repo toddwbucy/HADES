@@ -112,10 +112,13 @@ class Wall(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'token'
             path.write_text('fake-secret-value\n')
-            path.chmod(0o644)
-            with self.assertRaises(ValueError) as caught:
-                wall.read_token(path)
-            self.assertNotIn('fake-secret', str(caught.exception))
+            # 0604 and 0640 each set one of the two read bits alone.
+            for mode in (0o644, 0o640, 0o604):
+                path.chmod(mode)
+                with self.subTest(mode=oct(mode)):
+                    with self.assertRaises(ValueError) as caught:
+                        wall.read_token(path)
+                    self.assertNotIn('fake-secret', str(caught.exception))
             path.chmod(0o600)
             self.assertEqual(wall.read_token(path), 'fake-secret-value')
 
@@ -176,8 +179,86 @@ class NeverPassesFromABadRead(unittest.TestCase):
         self.assertFalse(report['success'])
         self.assertIs(report['clients'][0]['refused']['other_db'], False)
 
+    def test_a_served_foreign_db_collections_alone_fails(self):
+        peer = Peer('db_a')
+        real = peer.call
+        peer.call = lambda name, arguments: (
+            {'database': 'other_db', 'collections': []}
+            if name == 'db_collections' and arguments.get('db') == 'other_db' else real(name, arguments))
+        report = run_wall({'a': peer})
+        self.assertFalse(report['success'])
+        self.assertIs(report['clients'][0]['refused']['other_db'], False)
+
     def test_an_unnamed_client_has_no_empty_answer(self):
         self.assertIsNone(run_wall(pair())['clients'][0]['empty'])
+
+    def assert_refusal_does_not_count(self, refusal):
+        report = run_wall({'a': Peer('db_a', refusal=refusal)})
+        self.assertFalse(report['success'], report)
+        self.assertIs(report['clients'][0]['refused']['other_db'], False)
+
+    def test_a_refusal_of_a_different_database_does_not_count(self):
+        # The peer fills the two holes with the name asked for and its own.
+        self.assert_refusal_does_not_count("database 'x_%s' is not held for this client (held: %s)")
+
+    def test_the_refusal_words_inside_a_server_error_do_not_count(self):
+        peer = Peer('db_a')
+        real = peer.call
+
+        def call(name, arguments):
+            if arguments.get('db') == 'other_db':
+                raise RuntimeError("MCP HTTP 500 x: %s: %s" % (name, HELD % ('other_db', 'db_a')))
+            return real(name, arguments)
+        peer.call = call
+        report = run_wall({'a': peer})
+        self.assertFalse(report['success'], report)
+        self.assertIs(report['clients'][0]['refused']['other_db'], False)
+
+    def test_a_refusal_that_holds_another_database_does_not_count(self):
+        self.assert_refusal_does_not_count("database '%s' is not held for this client (held: db_z)%.0s")
+
+    def test_a_refusal_that_holds_more_than_the_own_database_does_not_count(self):
+        self.assert_refusal_does_not_count("database '%s' is not held for this client (held: %s, other_db)")
+
+    def test_expect_empty_needs_a_bookkeeping_collection_in_the_list(self):
+        for collections in ([], [{'name': 'documents', 'count': 0}]):
+            with self.subTest(collections=collections):
+                report = run_wall({'a': Peer('db_a', collections=collections)}, expect_empty=['a'])
+                self.assertFalse(report['success'], report)
+                self.assertIs(report['clients'][0]['empty'], False)
+                self.assertIn('no bookkeeping collection', ' '.join(report['errors']))
+
+    def test_expect_empty_ignores_an_underscore_collection_with_documents(self):
+        collections = FRESH + [{'name': '_jobs', 'type': 'document', 'count': 3}]
+        report = run_wall({'a': Peer('db_a', collections=collections)}, expect_empty=['a'])
+        self.assertTrue(report['success'], report)
+        self.assertEqual(report['clients'][0]['nonempty_collections'], [])
+
+    def test_a_total_that_differs_from_the_list_is_a_failed_read(self):
+        for total in (9, 0, None):
+            peer = Peer('db_a')
+            real = peer.call
+
+            def call(name, arguments, r=real, t=total):
+                data = r(name, arguments)
+                return {**data, 'total': t} if name == 'db_collections' else data
+            peer.call = call
+            with self.subTest(total=total):
+                self.assert_failed(run_wall({'a': peer}, expect_empty=['a']))
+
+    def test_each_own_database_step_checks_the_database(self):
+        for tool, arguments in (('orient', {}), ('db_collections', {}), ('db_collections', {'db': 'db_a'})):
+            peer = Peer('db_a')
+            real = peer.call
+
+            def call(name, given, r=real, step=(tool, arguments)):
+                data = r(name, given)
+                return {**data, 'database': 'db_x'} if (name, given) == step else data
+            peer.call = call
+            with self.subTest(tool=tool, arguments=arguments):
+                report = run_wall({'a': peer})
+                self.assertFalse(report['success'], report)
+                self.assertEqual(len(report['errors']), 1, report)
 
 
 class BadRuns(unittest.TestCase):
@@ -325,6 +406,15 @@ class Main(unittest.TestCase):
             code, out, _ = self.main(*argv)
         self.assertEqual(code, 0, out)
         self.assertTrue(json.loads(out)['success'])
+
+    def test_also_refused_accepts_a_leading_underscore_or_digit(self):
+        token = self.token_file('good', 'fake-token\n')
+        argv = ('--url', 'https://localhost:1/mcp', '--client', 'laptop=db_a=%s' % token,
+                '--also-refused', '_system', '9_db')
+        with mock.patch.object(wall, 'McpClient', lambda url, token, cafile=None: Peer('db_a')):
+            code, out, err = self.main(*argv)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)['clients'][0]['refused'], {'_system': True, '9_db': True})
 
     def test_an_output_that_cannot_be_written_is_one_line(self):
         token = self.token_file('good', 'fake-token\n')

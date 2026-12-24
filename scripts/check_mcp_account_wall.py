@@ -25,6 +25,8 @@ from urllib.parse import urlsplit
 REFUSAL = "is not held for this client (held: %s)"
 BOOKKEEPING = ('hades_', '_')      # collection name prefixes that "empty" ignores
 NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}')
+# --also-refused may name a system database, so a leading _ or digit is fine (s36).
+FOREIGN = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}')
 MAX_ERROR = 300
 
 _spec = importlib.util.spec_from_file_location('mcp_check', Path(__file__).resolve().parent / 'check_mcp_workflow.py')
@@ -96,15 +98,21 @@ def read_answer(client, tool, arguments):
             if (not isinstance(entry, dict) or not isinstance(entry.get('name'), str)
                     or type(entry.get('count')) is not int or entry['count'] < 0):
                 raise RuntimeError(tool + ': a collection has no name or no whole-number count')
+        # A total that does not match means the list was cut.
+        if 'total' in data and (type(data['total']) is not int or data['total'] != len(entries)):
+            raise RuntimeError(tool + ': the total does not match the collection list')
     return data['database'], data
 
 
 def require_refusal(client, tool, database, own):
     """Return for the account refusal only. Raise for every other outcome."""
+    # The whole text must match. A part match would accept a refusal of some
+    # other database, or these words inside a server error page (s36).
+    expected = "%s: database '%s' %s" % (tool, database, REFUSAL % own)
     try:
         client.call(tool, {'db': database})
     except RuntimeError as error:
-        if REFUSAL % own in str(error):
+        if str(error) == expected:
             return
         raise
     raise RuntimeError(tool + ': the database was served')
@@ -132,7 +140,13 @@ def check_client(client, own, others, want_empty, entry, fail, tokens):
             full = [item['name'] for item in data['collections']
                     if not item['name'].startswith(BOOKKEEPING) and item['count'] != 0]
             entry['nonempty_collections'] = [clean(name, tokens) for name in full]
-            entry['empty'] = not full
+            # A set up database always lists its hades_ collections. A list
+            # without one may be a read that saw nothing (s36).
+            seen = any(item['name'].startswith('hades_') for item in data['collections'])
+            entry['empty'] = seen and not full
+            if not seen:
+                fail('expect-empty', RuntimeError(
+                    'the list shows no bookkeeping collection, so it proves nothing'))
             if full:
                 fail('expect-empty', RuntimeError('some collections hold documents'))
     for database in others:
@@ -235,7 +249,7 @@ def main(argv=None):
         for text in args.client:
             name, database, path = parse_client(text)
             clients.append((name, database, load_token('--client ' + name, path)))
-        if not all(NAME.fullmatch(database) for database in args.also_refused):
+        if not all(FOREIGN.fullmatch(database) for database in args.also_refused):
             raise ValueError('--also-refused needs plain database names')
         retired = [load_token('--retired-token-file number %d' % number, path)
                    for number, path in enumerate(args.retired_token_file, 1)]
