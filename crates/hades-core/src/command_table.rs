@@ -14,7 +14,7 @@ use crate::dispatch::{AccessTier, DaemonCommand, WriteScope};
 use crate::service::workspace_gate_tests::{
     CREATE_BEGINS, agent, code, create, passed, person, refused, with_each_other_field,
 };
-use crate::service::{ConnectionPolicy, SessionKind, WorkspaceGrant};
+use crate::service::{ConnectionPolicy, DatabaseScope, SessionKind, WorkspaceGrant};
 use crate::workspace::CallerRole;
 
 type Row = (&'static str, &'static str, AccessTier, WriteScope);
@@ -453,6 +453,21 @@ const AGENT_TIER_WRITES: &[&str] = &[
     "link_code_smell",
 ];
 
+/// The writing forms of the commands whose `TABLE` row is a form that changes
+/// nothing: it only reads, or the handler refuses it. A scope belongs to the
+/// command and not to its params, so these are refused as the row is.
+const WRITING_FORMS: &[(&str, &str)] = &[
+    ("reading.chat", r#"{"action":"open","id":"b"}"#),
+    (
+        "reading.propose",
+        r#"{"session":"s","request_id":"r","expected_revision":0,"actor":"a","action":{"action":"propose","id":"p","draft":{"title":"t","note":"n","standing":"s","highlight":"h","basis":"b","inferred":false}}}"#,
+    ),
+    ("db.graph.drop", r#"{"name":"g","force":true}"#),
+    ("task.update", r#"{"key":"k","status":"closed"}"#),
+    ("task.dep", r#"{"key":"k","add":"d"}"#),
+    ("task.dep", r#"{"key":"k","remove":"d"}"#),
+];
+
 fn request(name: &str, params: &str) -> Value {
     json!({"command": name, "params": serde_json::from_str::<Value>(params).unwrap()})
 }
@@ -487,8 +502,18 @@ fn outside(name: &str) -> String {
     )
 }
 
-fn writes_outside() -> impl Iterator<Item = &'static Row> {
-    TABLE.iter().filter(|row| row.3 == WriteScope::Other)
+/// The name, params and tier of every call that writes outside a workspace:
+/// each row of that scope, and the writing forms.
+fn writes_outside() -> impl Iterator<Item = (&'static str, &'static str, AccessTier)> {
+    let rows = TABLE
+        .iter()
+        .filter(|row| row.3 == WriteScope::Other)
+        .map(|(name, params, tier, _)| (*name, *params, *tier));
+    let forms = WRITING_FORMS.iter().map(|(name, params)| {
+        let row = TABLE.iter().find(|row| row.0 == *name).unwrap();
+        (*name, *params, row.2)
+    });
+    rows.chain(forms)
 }
 
 #[test]
@@ -565,11 +590,11 @@ fn no_command_that_writes_outside_a_workspace_is_agent_tier() {
 #[tokio::test]
 async fn an_agent_is_refused_every_write_outside_a_workspace() {
     // Review Focus 2.
-    for (name, params, tier, _) in writes_outside() {
+    for (name, params, tier) in writes_outside() {
         let text = refused(agent(), request(name, params)).await;
         // The tier answers first. The scope gate answers for what the agent's
         // tier would have let through.
-        if *tier == AccessTier::Agent {
+        if tier == AccessTier::Agent {
             assert_eq!(text, outside(name));
         } else {
             assert_eq!(
@@ -589,7 +614,7 @@ async fn an_agent_that_held_every_tier_would_still_write_only_workspaces() {
     raised.max_tier = SessionKind::Admin;
     raised.allow_provisioning = true;
     raised.workspace = WorkspaceGrant::Decide;
-    for (name, params, _, _) in writes_outside() {
+    for (name, params, _) in writes_outside() {
         assert_eq!(
             refused(raised.clone(), request(name, params)).await,
             outside(name)
@@ -643,6 +668,17 @@ async fn only_the_agent_role_is_held_to_workspace_writes() {
     ] {
         assert_eq!(code(policy, task()).await, passed(begins));
     }
+
+    // An agent that restricts its own session is still an agent.
+    let mut restricted = task();
+    restricted["session"] = json!("agent");
+    assert_eq!(refused(agent(), restricted).await, outside("task.create"));
+
+    // The gate holds on every database and not only on the agent's own. The
+    // own-database gate does not answer here: it covers the workspace tiers.
+    let mut stray = agent();
+    stray.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+    assert_eq!(refused(stray, task()).await, outside("task.create"));
 
     // No other field stands in for the role, in either direction.
     for base in [person(), agent(), ConnectionPolicy::agent_only()] {

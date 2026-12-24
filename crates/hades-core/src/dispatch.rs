@@ -1117,11 +1117,14 @@ pub enum AccessTier {
 /// workspace collections, whatever tier a command was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteScope {
-    /// Changes nothing in any database.
+    /// Changes nothing in any database. A read that calls the embedder or the
+    /// extractor counts as this.
     None,
     /// Writes only the `hades_ws_` collections.
     Workspace,
     /// Anything else: the graph, the task board, a schema, a collection, a database.
+    /// Also work on the host, such as a scan of its files, by a command that
+    /// writes no database.
     Other,
 }
 
