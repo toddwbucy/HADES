@@ -19,6 +19,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The home folder map (g13 step 1): one row for each folder and file of a user's
+  home folder, in that user's own database, with names, sizes and times and no
+  file content. `config/schemas/home.yaml` is the schema file that makes its
+  collections and the graph `home_map`. The daemon command `home.list` (Agent
+  tier) pages the map with filters and makes each row's path on read.
+  `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
+  all, against the map revision it names. The MCP tools are `home_list` and
+  `home_apply`. Both are held only for a client with its own database account,
+  and only in its own database. The map relations are not in the file's
+  `relation_order`, so a graph load and training do not see the map. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
