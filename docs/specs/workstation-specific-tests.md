@@ -90,6 +90,43 @@ mode the account tests skip.
 CI runs this mode with `--docker` as its own step, "Account wall contracts with
 logins on".
 
+### Backup contract, with logins on
+
+The `--backup` mode starts the same kind of server as `--accounts` and runs
+`scripts/tests/backup_contract.py`, which drives `deploy/systemd/hades-backup`:
+
+```bash
+python3 scripts/test_isolated_database.py --arangod /path/to/test/arangod --backup
+python3 scripts/test_isolated_database.py --docker --backup
+```
+
+It proves what the fakes in `scripts/tests/backup_fakes.py` cannot:
+
+- The read-only backup account can dump every database, also one made after its
+  grants, and ArangoDB refuses a write from it.
+- The export holds every document and no vector, and no password is in any
+  output or JSON file.
+- A restore under a new name brings back every count, the index and the named
+  graph, and the copy is closed to an account with `rw` on `_system`.
+- A restore onto a name that exists changes nothing, and `init-account` resets
+  only an account that it made.
+
+A vector index is not part of it.
+
+`arangodump` and `arangorestore` must match the server. With `--arangod` they are
+taken from the folder of that binary, or from the `bin` folder beside it, and the
+run fails if they are in neither. With `--docker` they exist only inside the
+pinned image, so the runner writes a wrapper for each. A wrapper runs the tool in
+a new container with no network, which reaches the server through the socket in
+the shared private folder.
+
+The runner sets `ARANGO_AUTH_SOCKET`, `ARANGO_AUTH_ROOT_PASSWORD`,
+`ARANGO_AUTH_TESTS=1` and `HADES_BACKUP_CONTRACT_ROOT`. The contract refuses a
+socket that is not beside that folder, because a backup run dumps every database
+it finds. Each line of `backup-contract.log` names its check by number. The dumps
+and the password files are one folder deeper, in `backup-contract/`, and CI does
+not upload them.
+
 ## Run CPU service contracts
 
 Install into a new test environment, never the running services' environment:

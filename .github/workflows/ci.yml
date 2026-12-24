@@ -193,6 +193,10 @@ jobs:
       # there. This one has them on, and proves ArangoDB is the wall (s34).
       - name: Account wall contracts with logins on
         run: python3 scripts/test_isolated_database.py --docker --accounts
+      # The dump tools exist only inside the pinned image. The runner wraps
+      # them in one-shot containers on the same private socket (s33).
+      - name: Backup, export and restore contract with logins on
+        run: python3 scripts/test_isolated_database.py --docker --backup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
