@@ -4,13 +4,14 @@
 //! `vector` index type used for server-side ANN search via
 //! APPROX_NEAR_COSINE / APPROX_NEAR_L2 / APPROX_NEAR_INNER_PRODUCT.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
-use super::query;
 
 /// Percent-encode a string for use as a URL query parameter value.
 fn encode_query_value(s: &str) -> String {
@@ -102,58 +103,60 @@ pub async fn list_indexes(
     Ok(result)
 }
 
+/// What to build a vector index from (s32).
+#[derive(Debug, Clone, Copy)]
+pub struct VectorIndexSpec<'a> {
+    /// `None` leaves the name to the server.
+    pub name: Option<&'a str>,
+    pub field: &'a str,
+    pub dimension: u32,
+    pub n_lists: u32,
+    pub default_n_probe: u32,
+    pub metric: VectorMetric,
+    /// Keep the collection writable while the index builds.
+    pub in_background: bool,
+    /// Longest wait for the create call. `None` keeps the client's own.
+    pub request_timeout: Option<Duration>,
+}
+
 /// Create a vector index on a collection (ArangoDB 3.12+).
 ///
-/// When `n_lists` is `None`, auto-calculates as `max(1, doc_count / 15)`
-/// matching the Python HADES behavior.
-#[instrument(skip(pool), fields(db = %pool.database()))]
+/// The caller decides every number. The rules HADES builds by are in
+/// [`super::vector_index`].
+#[instrument(skip(pool, spec), fields(db = %pool.database()))]
 pub async fn create_vector_index(
     pool: &ArangoPool,
     collection: &str,
-    field: &str,
-    dimension: u32,
-    n_lists: Option<u32>,
-    n_probe: u32,
-    metric: VectorMetric,
+    spec: &VectorIndexSpec<'_>,
 ) -> Result<IndexInfo, ArangoError> {
     crate::embedding_profile::admission::require_legacy(pool, "legacy vector index creation")
         .await?;
-    let n_lists = match n_lists {
-        Some(n) => n,
-        None => {
-            // Auto-calculate from collection size
-            let aql = format!("RETURN LENGTH({collection})");
-            let result =
-                query::query_single(pool, &aql, None, query::ExecutionTarget::Reader).await?;
-            let doc_count = result.and_then(|v| v.as_u64()).unwrap_or(0);
-            (doc_count / 15).max(1) as u32
-        }
-    };
 
-    let encoded = encode_query_value(collection);
-    let path = format!("index?collection={encoded}");
-    let body = serde_json::json!({
+    let path = format!("index?collection={}", encode_query_value(collection));
+    let mut body = serde_json::json!({
         "type": "vector",
-        "fields": [field],
+        "fields": [spec.field],
+        "inBackground": spec.in_background,
         "params": {
-            "metric": metric.as_str(),
-            "dimension": dimension,
-            "nLists": n_lists,
-            "defaultNProbe": n_probe,
+            "metric": spec.metric.as_str(),
+            "dimension": spec.dimension,
+            "nLists": spec.n_lists,
+            "defaultNProbe": spec.default_n_probe,
         },
     });
+    if let Some(name) = spec.name {
+        body["name"] = Value::from(name);
+    }
 
-    debug!(
-        collection,
-        field,
-        dimension,
-        n_lists,
-        n_probe,
-        metric = metric.as_str(),
-        "creating vector index"
-    );
+    debug!(collection, ?spec, "creating vector index");
 
-    let resp = pool.writer().post(&path, &body).await?;
+    let resp = match spec.request_timeout {
+        Some(timeout) => {
+            let client = pool.writer().clone().with_request_timeout(timeout);
+            client.post(&path, &body).await?
+        }
+        None => pool.writer().post(&path, &body).await?,
+    };
     let info: IndexInfo = serde_json::from_value(resp)?;
 
     debug!(id = %info.id, "vector index created");

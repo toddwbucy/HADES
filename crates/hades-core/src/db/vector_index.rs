@@ -5,9 +5,14 @@
 //! check command all have to agree on these, so they are decided here once and
 //! can be tested without a database.
 
+use std::time::Duration;
+
 use serde::Serialize;
 
 use super::collections::CollectionProfile;
+use super::error::ArangoError;
+use super::pool::ArangoPool;
+use crate::config::VectorIndexConfig;
 
 /// Start of the name of every vector index HADES builds.
 pub const INDEX_NAME_PREFIX: &str = "hades_vec_";
@@ -146,12 +151,117 @@ pub fn vector_sources() -> Vec<VectorSource> {
         .collect()
 }
 
+/// Longest wait for one build. The proxy in front of ArangoDB cuts a request at
+/// 120 seconds, and HADES has to give up first to tell a slow build from a
+/// failed one.
+pub const BUILD_TIMEOUT: Duration = Duration::from_secs(110);
+
+/// What is on one vector collection, and what the rule would do next.
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexStatus {
+    pub collection: String,
+    /// Whether the collection exists.
+    pub present: bool,
+    pub vectors: u64,
+    /// The index HADES built, by name.
+    pub index: Option<String>,
+    /// Rows that index was trained on.
+    pub trained: Option<u64>,
+    pub n_lists: Option<u32>,
+    pub dimension: Option<u64>,
+    pub training_state: Option<String>,
+    /// Ids of every other vector index on the same field.
+    pub other_vector_indexes: Vec<String>,
+    pub action: Action,
+}
+
+/// What one [`ensure`] call did.
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexReport {
+    pub collection: String,
+    pub vectors: u64,
+    pub outcome: &'static str,
+    pub reason: Option<String>,
+    /// The index that was built, kept, or is still building.
+    pub index: Option<String>,
+    pub n_lists: Option<u32>,
+    pub duration_ms: u64,
+}
+
+/// Read what is on a collection. Changes nothing.
+pub async fn status(
+    _pool: &ArangoPool,
+    _cfg: &VectorIndexConfig,
+    collection: &str,
+) -> Result<IndexStatus, ArangoError> {
+    // s32 stub
+    Ok(IndexStatus {
+        collection: collection.to_string(),
+        present: false,
+        vectors: 0,
+        index: None,
+        trained: None,
+        n_lists: None,
+        dimension: None,
+        training_state: None,
+        other_vector_indexes: Vec::new(),
+        action: Action::Leave,
+    })
+}
+
+/// Build, rebuild, drop or keep one collection's vector index by the rule.
+///
+/// Never an error: an ingest calls this last, and a failed build must not fail
+/// an ingest whose rows are stored. The report says what happened.
+pub async fn ensure(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    collection: &str,
+    force: bool,
+) -> IndexReport {
+    ensure_within(pool, cfg, collection, force, BUILD_TIMEOUT).await
+}
+
+/// [`ensure`] over every vector collection the profiles name.
+pub async fn ensure_all(
+    pool: &ArangoPool,
+    cfg: &VectorIndexConfig,
+    force: bool,
+) -> Vec<IndexReport> {
+    let mut reports = Vec::new();
+    for source in vector_sources() {
+        reports.push(ensure(pool, cfg, source.collection, force).await);
+    }
+    reports
+}
+
+/// [`ensure`] with its build budget as a parameter, so a test of the timeout
+/// does not take 110 seconds.
+async fn ensure_within(
+    _pool: &ArangoPool,
+    _cfg: &VectorIndexConfig,
+    collection: &str,
+    _force: bool,
+    _budget: Duration,
+) -> IndexReport {
+    // s32 stub
+    IndexReport {
+        collection: collection.to_string(),
+        vectors: 0,
+        outcome: "stub",
+        reason: None,
+        index: None,
+        n_lists: None,
+        duration_ms: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::VectorIndexConfig;
+    use crate::cursor_mock::{Mock, Reply};
     use crate::db::index::IndexInfo;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn the_name_carries_the_trained_count() {
@@ -281,5 +391,395 @@ mod tests {
         assert_eq!(bare.is_newly_created, None);
         assert_eq!(bare.training_state, None);
         assert_eq!(bare.error_message, None);
+    }
+
+    // -- ensure (s32) ------------------------------------------------------
+
+    /// A pool whose two sockets do not exist.
+    fn dead_pool() -> (tempfile::TempDir, ArangoPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::HadesConfig::with_database("route_db");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = ArangoPool::from_config(&config).unwrap();
+        (dir, pool)
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+    const COUNT: &str = "GET collection/embeddings/count";
+    const LIST: &str = "GET index?collection=embeddings&withHidden=true";
+    const CREATE: &str = "POST index?collection=embeddings";
+    const SHAPE: &str = "POST cursor";
+
+    fn cfg(min_vectors: u64) -> VectorIndexConfig {
+        VectorIndexConfig {
+            min_vectors,
+            probe_percent: 25,
+        }
+    }
+
+    fn count(rows: u64) -> Reply {
+        Reply::page(json!({"count": rows}))
+    }
+
+    /// One model and one dimension, as the shape query answers.
+    fn one_shape(rows: u64) -> Reply {
+        Reply::page(json!({"hasMore": false,
+            "result": [[{"model": "fixture-model", "dimension": 16, "rows": rows}]]}))
+    }
+
+    /// A vector index as the server lists it, with `extra` laid over it.
+    fn vector(id: u32, name: &str, extra: Value) -> Value {
+        let mut index = json!({
+            "id": format!("embeddings/{id}"), "name": name, "type": "vector",
+            "fields": ["embedding"],
+            "params": {"metric": "cosine", "dimension": 16, "nLists": 8},
+        });
+        let extra = extra.as_object().unwrap().clone();
+        index.as_object_mut().unwrap().extend(extra);
+        index
+    }
+
+    fn listed(vectors: &[Value]) -> Reply {
+        let mut indexes = vec![json!({
+            "id": "embeddings/0", "name": "primary", "type": "primary", "fields": ["_key"],
+        })];
+        indexes.extend_from_slice(vectors);
+        Reply::page(json!({"indexes": indexes}))
+    }
+
+    fn created(id: u32, name: &str, new: bool) -> Reply {
+        Reply::page(vector(id, name, json!({"isNewlyCreated": new})))
+    }
+
+    fn dropped() -> Reply {
+        Reply::page(json!({"error": false, "code": 200}))
+    }
+
+    fn refused(status: u16, number: u32, message: &str) -> Reply {
+        let mut reply = Reply::page(json!({
+            "error": true, "code": status, "errorNum": number, "errorMessage": message,
+        }));
+        reply.status = status;
+        reply
+    }
+
+    /// Run `ensure` on `embeddings` against scripted replies. Gives the report
+    /// and every request the server saw, in order.
+    async fn scripted(
+        replies: Vec<Reply>,
+        min_vectors: u64,
+        force: bool,
+        budget: Duration,
+    ) -> (IndexReport, Vec<String>) {
+        let mut mock = Mock::new(replies).await;
+        let report =
+            ensure_within(&mock.pool, &cfg(min_vectors), "embeddings", force, budget).await;
+        let mut seen = Vec::new();
+        while let Ok((request, _)) = mock.events.try_recv() {
+            seen.push(request);
+        }
+        (report, seen)
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_is_reported_not_raised() {
+        let (_dir, pool) = dead_pool();
+        let report = ensure(&pool, &VectorIndexConfig::default(), "embeddings", false).await;
+        assert_eq!(report.outcome, "failed");
+        assert!(report.reason.is_some_and(|r| !r.is_empty()));
+        assert_eq!(
+            ensure_all(&pool, &VectorIndexConfig::default(), false)
+                .await
+                .len(),
+            vector_sources().len()
+        );
+    }
+
+    #[test]
+    fn a_request_timeout_is_told_apart() {
+        assert!(ArangoError::Request("request timed out after 110s".into()).is_request_timeout());
+        assert!(!ArangoError::Request("other".into()).is_request_timeout());
+    }
+
+    #[tokio::test]
+    async fn an_empty_collection_is_never_built_over() {
+        for (bar, force) in [(0, false), (0, true), (2_000, true)] {
+            let (report, seen) = scripted(vec![count(0), listed(&[])], bar, force, LONG).await;
+            assert_eq!(
+                (report.outcome, report.reason.as_deref()),
+                ("none", Some("below_threshold")),
+                "bar {bar} force {force}"
+            );
+            assert_eq!(seen, [COUNT, LIST]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_drops_the_old_index_only_after_the_new_one_is_ready() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let training = vector(2, "hades_vec_128", json!({"trainingState": "training"}));
+        let ready = vector(2, "hades_vec_128", json!({"trainingState": "ready"}));
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                created(2, "hades_vec_128", true),
+                listed(&[old.clone(), training]),
+                listed(&[old, ready]),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "rebuilt", "{report:?}");
+        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+        assert_eq!(report.n_lists, Some(11));
+        assert_eq!(
+            seen,
+            [
+                COUNT,
+                LIST,
+                SHAPE,
+                CREATE,
+                LIST,
+                LIST,
+                "DELETE index/embeddings/1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_that_times_out_is_pending_and_keeps_the_old_index() {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(&[vector(1, "hades_vec_64", json!({}))]),
+                one_shape(128),
+                Reply::blocked(json!({}), gate),
+            ],
+            64,
+            false,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(
+            (report.outcome, report.reason.as_deref()),
+            ("pending", Some("build_timed_out"))
+        );
+        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE]);
+    }
+
+    #[tokio::test]
+    async fn an_index_still_building_is_waited_for_and_not_built_twice() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let building = vector(
+            2,
+            "hades_vec_128",
+            json!({"isBuilding": true, "progress": 40}),
+        );
+        let done = vector(2, "hades_vec_128", json!({}));
+
+        // Still building when the budget ends, and `force` starts no second one.
+        let (report, seen) = scripted(
+            vec![
+                count(130),
+                listed(&[old.clone(), building.clone()]),
+                listed(&[old.clone(), building.clone()]),
+            ],
+            64,
+            true,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            (report.outcome, report.reason.as_deref()),
+            ("pending", Some("build_timed_out"))
+        );
+        assert!(!seen.iter().any(|r| r == CREATE), "{seen:?}");
+
+        // Done during the wait: kept, and the index it replaces goes.
+        let (report, seen) = scripted(
+            vec![
+                count(130),
+                listed(&[old.clone(), building]),
+                listed(&[old.clone(), done.clone()]),
+                count(130),
+                listed(&[old, done]),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "kept", "{report:?}");
+        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+        assert_eq!(
+            seen,
+            [COUNT, LIST, LIST, COUNT, LIST, "DELETE index/embeddings/1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_rebuild_of_a_halved_collection_is_kept() {
+        // The largest trained count is the index to replace here, not the one
+        // that replaces it. Choosing by size alone would build a second time.
+        let (report, seen) = scripted(
+            vec![
+                count(100),
+                listed(&[
+                    vector(1, "hades_vec_256", json!({})),
+                    vector(2, "hades_vec_100", json!({})),
+                ]),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "kept", "{report:?}");
+        assert_eq!(report.index.as_deref(), Some("hades_vec_100"));
+        assert_eq!(seen, [COUNT, LIST, "DELETE index/embeddings/1"]);
+    }
+
+    #[tokio::test]
+    async fn an_old_index_in_the_way_is_dropped_and_the_build_runs_once_more() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        for in_the_way in [
+            created(1, "hades_vec_64", false),
+            refused(409, 1207, "duplicate name"),
+        ] {
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(std::slice::from_ref(&old)),
+                    one_shape(64),
+                    in_the_way,
+                    dropped(),
+                    created(2, "hades_vec_64", true),
+                    listed(&[vector(2, "hades_vec_64", json!({}))]),
+                ],
+                64,
+                true,
+                LONG,
+            )
+            .await;
+            assert_eq!(report.outcome, "rebuilt", "{report:?}");
+            assert_eq!(
+                seen,
+                [
+                    COUNT,
+                    LIST,
+                    SHAPE,
+                    CREATE,
+                    "DELETE index/embeddings/1",
+                    CREATE,
+                    LIST
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_no_drop_can_cure_leaves_the_old_index() {
+        for failure in [
+            refused(403, 11, "not allowed"),
+            refused(500, 4, "internal"),
+            refused(503, 503, "try later"),
+        ] {
+            let status = failure.status;
+            let (report, seen) = scripted(
+                vec![
+                    count(128),
+                    listed(&[vector(1, "hades_vec_64", json!({}))]),
+                    one_shape(128),
+                    failure,
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(report.outcome, "failed", "{status}");
+            assert!(
+                report
+                    .reason
+                    .is_some_and(|r| r.contains(&status.to_string()))
+            );
+            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE], "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_new_index_is_dropped_and_the_old_one_stays() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let unusable = vector(
+            2,
+            "hades_vec_128",
+            json!({"trainingState": "unusable", "errorMessage": "too few rows"}),
+        );
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                created(2, "hades_vec_128", true),
+                listed(&[old, unusable]),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(
+            (report.outcome, report.reason.as_deref()),
+            ("failed", Some("too few rows"))
+        );
+        assert_eq!(
+            seen,
+            [
+                COUNT,
+                LIST,
+                SHAPE,
+                CREATE,
+                LIST,
+                "DELETE index/embeddings/2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_index_of_ours_is_dropped_before_the_plan() {
+        let unusable = vector(1, "hades_vec_64", json!({"trainingState": "unusable"}));
+        let (report, seen) = scripted(
+            vec![
+                count(63),
+                listed(&[unusable]),
+                dropped(),
+                count(63),
+                listed(&[]),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(
+            (report.outcome, report.reason.as_deref()),
+            ("none", Some("below_threshold"))
+        );
+        assert_eq!(
+            seen,
+            [COUNT, LIST, "DELETE index/embeddings/1", COUNT, LIST]
+        );
     }
 }

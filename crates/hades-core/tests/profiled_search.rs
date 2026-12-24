@@ -474,7 +474,6 @@ async fn nonvector_reads_work_without_a_provider_and_legacy_vector_helpers_are_b
         for command in [
             json!({"command":"smell.report","params":{"path":"/absent/source"}}),
             json!({"command":"graph_embed.neighbors","params":{"node_id":"documents/source","limit":1}}),
-            json!({"command":"db.create_index","params":{"collection":"embeddings","dimension":2,"metric":"cosine"}}),
         ] {
             let command: DaemonCommand = serde_json::from_value(command).unwrap();
             let error = format!("{:#}", anyhow::Error::new(dispatch(&pool, &config, command).await.unwrap_err()));

@@ -430,3 +430,22 @@ pub async fn run_databases(config: &HadesConfig, format: &str) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn index_status_refuses_a_collection_no_profile_names_before_any_io() {
+        // No database is configured, so getting as far as a client would fail
+        // with another message.
+        let error = run_index_status(&HadesConfig::default(), Some("documents"), "json")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'documents'"), "{error}");
+        for source in hades_core::db::vector_index::vector_sources() {
+            assert!(error.contains(source.collection), "{error}");
+        }
+    }
+}

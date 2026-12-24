@@ -247,24 +247,25 @@ pub enum DbCmd {
         limit: Option<u32>,
     },
 
-    /// Create a vector index on a collection.
+    /// Build, rebuild, drop or keep the vector indexes by the size rule.
+    ///
+    /// A collection gets an index once it holds `vector_index.min_vectors`
+    /// vectors, a new one when it has doubled or halved since, and none when it
+    /// has halved to under that bar. Exits non-zero when a build fails.
     CreateIndex {
-        /// Collection name.
+        /// Vector collection. Every one when left out.
         #[arg(short = 'c', long)]
         collection: Option<String>,
 
-        /// Vector dimension.
+        /// Build now, also below the bar, and replace an index that is there.
         #[arg(long)]
-        dimension: Option<u32>,
-
-        /// Distance metric (cosine, euclidean, dotproduct).
-        #[arg(long)]
-        metric: Option<String>,
+        force: bool,
     },
 
-    /// Show vector index status.
+    /// Show the vector index of each vector collection, and what
+    /// `create-index` would do next.
     IndexStatus {
-        /// Collection name.
+        /// Vector collection. Every one when left out.
         #[arg(short = 'c', long)]
         collection: Option<String>,
     },

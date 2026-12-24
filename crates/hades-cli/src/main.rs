@@ -1084,18 +1084,13 @@ fn run() -> anyhow::Result<()> {
                 force,
             ))
         }
-        Commands::Db(commands::db::DbCmd::CreateIndex {
-            collection,
-            dimension,
-            metric,
-        }) => {
+        Commands::Db(commands::db::DbCmd::CreateIndex { collection, force }) => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::db_write::run_create_index(
                 &config,
                 collection.as_deref(),
-                dimension,
-                metric.as_deref(),
+                force,
             ))
         }
         // ── Native DB graph commands ──────────────────────────────────

@@ -412,10 +412,12 @@ pub struct DbCreateCollectionParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbCreateIndexParams {
-    pub collection: String,
-    pub dimension: u32,
-    #[serde(default = "default_metric")]
-    pub metric: String,
+    /// One vector collection. Every one of them when absent (s32).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Build now, also below the bar.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Params for `graph_embed.embed`.
@@ -1253,9 +1255,6 @@ fn default_task_type() -> String {
 fn default_priority() -> String {
     "medium".to_string()
 }
-fn default_metric() -> String {
-    "cosine".to_string()
-}
 
 // ---------------------------------------------------------------------------
 // Dispatch
@@ -1415,7 +1414,7 @@ pub async fn dispatch(
                 .map_err(DispatchError::Handler)
         }
         DaemonCommand::DbCreateIndex(params) => {
-            handlers::db_create_index(pool, &params.collection, params.dimension, &params.metric)
+            handlers::db_create_index(pool, config, params.collection.as_deref(), params.force)
                 .await
                 .map_err(DispatchError::Handler)
         }
@@ -1698,6 +1697,7 @@ mod handlers {
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
+    use crate::db::vector_index;
 
     // ── Provisioning handlers ───────────────────────────────────────
 
@@ -2928,49 +2928,24 @@ mod handlers {
             })
     }
 
-    /// Create a vector index on a collection.
+    /// Build, rebuild, drop or keep vector indexes by the rule (s32).
+    ///
+    /// The shape of the index comes from the stored rows, so the caller names
+    /// no dimension or metric that could disagree with them.
     pub async fn db_create_index(
         pool: &ArangoPool,
-        collection: &str,
-        dimension: u32,
-        metric: &str,
+        config: &crate::config::HadesConfig,
+        collection: Option<&str>,
+        force: bool,
     ) -> Result<Value, HandlerError> {
-        let vm = match metric {
-            "cosine" => index::VectorMetric::Cosine,
-            "l2" | "euclidean" => index::VectorMetric::L2,
-            "dotproduct" | "innerProduct" => index::VectorMetric::InnerProduct,
-            other => {
-                return Err(HandlerError::InvalidParameter {
-                    name: "metric".into(),
-                    reason: format!(
-                        "unknown metric '{other}' — expected 'cosine', 'l2', or 'dotproduct'"
-                    ),
-                });
+        let cfg = &config.vector_index;
+        let reports = match collection {
+            Some(collection) => {
+                vec![vector_index::ensure(pool, cfg, collection, force).await]
             }
+            None => vector_index::ensure_all(pool, cfg, force).await,
         };
-
-        let info = index::create_vector_index(
-            pool,
-            collection,
-            "embedding", // standard field name across all collection profiles
-            dimension,
-            None, // auto-calculate nLists
-            10,   // default nProbe
-            vm,
-        )
-        .await
-        .map_err(|e| HandlerError::Query {
-            context: format!("failed to create vector index on '{collection}'"),
-            source: e,
-        })?;
-
-        Ok(json!({
-            "id": info.id,
-            "collection": collection,
-            "type": info.index_type,
-            "fields": info.fields,
-            "params": info.params,
-        }))
+        Ok(json!({ "indexes": reports }))
     }
 
     // ── Graph embed handlers ──────────────────────────────────────────
@@ -9291,14 +9266,34 @@ mod tests {
     fn test_command_roundtrip_db_create_index() {
         let json = serde_json::json!({
             "command": "db.create_index",
-            "params": { "collection": "embeddings", "dimension": 2048 }
+            "params": { "force": true }
         });
         let cmd: DaemonCommand = serde_json::from_value(json).unwrap();
         assert!(matches!(
             cmd,
-            DaemonCommand::DbCreateIndex(ref p)
-                if p.collection == "embeddings" && p.dimension == 2048 && p.metric == "cosine"
+            DaemonCommand::DbCreateIndex(ref p) if p.collection.is_none() && p.force
         ));
+
+        // The shape from before s32 is refused, not read as something else.
+        let old = serde_json::json!({
+            "command": "db.create_index",
+            "params": { "collection": "embeddings", "dimension": 2048 }
+        });
+        assert!(serde_json::from_value::<DaemonCommand>(old).is_err());
+    }
+
+    #[tokio::test]
+    async fn db_create_index_refuses_a_collection_no_profile_names_before_any_io() {
+        let (_dir, pool) = pinned_dead_pool();
+        let config = crate::config::HadesConfig::with_database("route_db");
+        let result = handlers::db_create_index(&pool, &config, Some("documents"), false).await;
+        let Err(HandlerError::InvalidParameter { name, reason }) = result else {
+            panic!("expected InvalidParameter, got {result:?}");
+        };
+        assert_eq!(name, "collection");
+        for source in crate::db::vector_index::vector_sources() {
+            assert!(reason.contains(source.collection), "{reason}");
+        }
     }
 
     // -- deny_unknown_fields for write commands --------------------------------
