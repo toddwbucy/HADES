@@ -53,6 +53,7 @@ use serde_json::json;
 use crate::db::collections::CODEBASE;
 use crate::db::crud;
 use crate::db::{ArangoClient, ArangoError, ArangoPool};
+use crate::workspace::{AGENT_GRANTS, AgentAccess, ensure_collections};
 
 /// Distinguishes databases created by tests running in one process.
 ///
@@ -260,10 +261,74 @@ impl AccountFixture {
         Ok(())
     }
 
-    /// Remove all six, returning what could not be removed. Every removal is
-    /// tried even when an earlier one fails.
+    /// `owner`'s agent account, `{owner.user}_agent`, with the grants of the
+    /// design's part 9 on `owner.database` (g8). Makes the workspace
+    /// collections first, as `root`. Removed with the fixture.
+    pub async fn make_agent(&self, owner: &TestAccount) -> TestAccount {
+        let user = agent_name(owner);
+        let agent = TestAccount {
+            password: format!("fake-pw-{user}"),
+            database: owner.database.clone(),
+            user,
+        };
+        let root_password = auth_root_password();
+        let root = |database: &str| {
+            ArangoClient::with_socket(self.socket.clone(), database, "root", &root_password)
+        };
+
+        // First, because ArangoDB refuses a grant on a collection that does
+        // not exist.
+        let inside = root(&owner.database);
+        ensure_collections(&ArangoPool::new(inside.clone(), inside))
+            .await
+            .unwrap_or_else(|e| panic!("making the workspace collections as root: {e}"));
+
+        let sys = root("_system");
+        sys.post(
+            "user",
+            &json!({ "user": agent.user, "passwd": agent.password, "active": true }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("making the account {} as root: {e}", agent.user));
+
+        // `_system` goes first, because access to it reaches every database
+        // with no grant of its own. `%2A` is ArangoDB's `*`, escaped as in
+        // scripts/install/setup-arangodb-user.sh.
+        let database = &agent.database;
+        let mut grants = vec![
+            ("_system".to_string(), "none"),
+            ("%2A".to_string(), "none"),
+            (database.clone(), "ro"),
+            (format!("{database}/%2A"), "ro"),
+        ];
+        grants.extend(AGENT_GRANTS.iter().map(|(collection, access)| {
+            let grant = match access {
+                AgentAccess::ReadWrite => "rw",
+                AgentAccess::ReadOnly => "ro",
+            };
+            (format!("{database}/{collection}"), grant)
+        }));
+        for (target, grant) in grants {
+            let path = format!("user/{}/database/{target}", agent.user);
+            sys.put(&path, &json!({ "grant": grant }))
+                .await
+                .unwrap_or_else(|e| panic!("PUT {path} with grant {grant} as root: {e}"));
+        }
+        agent
+    }
+
+    /// Remove all six, and the agent accounts of `a` and `b` where a test made
+    /// them, returning what could not be removed. Every removal is tried even
+    /// when an earlier one fails.
     async fn remove(&self, sys: &ArangoClient) -> Vec<(String, ArangoError)> {
         let mut failed = Vec::new();
+        for owner in [&self.a, &self.b] {
+            let path = format!("user/{}", agent_name(owner));
+            match sys.delete(&path).await {
+                Err(e) if !e.is_not_found() => failed.push((path, e)),
+                _ => {}
+            }
+        }
         for account in self.accounts() {
             for path in [
                 format!("user/{}", account.user),
@@ -276,6 +341,19 @@ impl AccountFixture {
         }
         failed
     }
+}
+
+fn agent_name(owner: &TestAccount) -> String {
+    format!("{}_agent", owner.user)
+}
+
+/// The `root` password of the server with logins on. The panic never shows the
+/// variable's value.
+fn auth_root_password() -> String {
+    std::env::var("ARANGO_AUTH_ROOT_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| panic!("ARANGO_AUTH_SOCKET is set but ARANGO_AUTH_ROOT_PASSWORD is not"))
 }
 
 /// Create three accounts that own one database each, run `f` with them, then
@@ -313,12 +391,7 @@ where
         return;
     };
     let socket = PathBuf::from(socket);
-    let Some(root_password) = std::env::var("ARANGO_AUTH_ROOT_PASSWORD")
-        .ok()
-        .filter(|v| !v.is_empty())
-    else {
-        panic!("ARANGO_AUTH_SOCKET is set but ARANGO_AUTH_ROOT_PASSWORD is not");
-    };
+    let root_password = auth_root_password();
     if !socket.exists() {
         if strict {
             panic!(

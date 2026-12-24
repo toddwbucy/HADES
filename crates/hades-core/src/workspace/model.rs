@@ -14,6 +14,23 @@ pub const PROPOSALS: &str = "hades_ws_proposals";
 pub const EVENTS: &str = "hades_ws_events";
 pub const COLLECTIONS: [&str; 4] = [WORKSPACES, ENTRIES, PROPOSALS, EVENTS];
 
+/// What a user's agent account may do in one workspace collection (g8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentAccess {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// The agent account's grant on each workspace collection, by name. A new
+/// workspace collection needs a row here, and `hades user agent sync` then
+/// gives it to the users that exist. No grant follows the name prefix (g8).
+pub const AGENT_GRANTS: [(&str, AgentAccess); 4] = [
+    (WORKSPACES, AgentAccess::ReadWrite),
+    (ENTRIES, AgentAccess::ReadWrite),
+    (PROPOSALS, AgentAccess::ReadWrite),
+    (EVENTS, AgentAccess::ReadWrite),
+];
+
 pub const ROW_FORMAT: u32 = 1;
 pub const MAX_ADD: usize = 100;
 pub const MAX_LIVE_ENTRIES: u64 = 5_000;
@@ -541,6 +558,17 @@ mod tests {
             }) => assert_eq!((got_name.as_str(), got_reason.as_str()), (name, reason)),
             other => panic!("expected a refusal of {name}, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_workspace_collection_has_one_agent_grant() {
+        // Review Focus 1. A collection without a row would be read-only for
+        // agents without a word.
+        let mut granted: Vec<&str> = AGENT_GRANTS.iter().map(|(name, _)| *name).collect();
+        let mut held = COLLECTIONS.to_vec();
+        granted.sort_unstable();
+        held.sort_unstable();
+        assert_eq!(granted, held);
     }
 
     #[test]
