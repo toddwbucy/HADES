@@ -13,8 +13,8 @@ use hades_core::dispatch::DaemonResponse;
 use hades_core::service::ProvisioningLimits;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
@@ -347,31 +347,15 @@ fn descriptions(value: &Value, out: &mut Vec<String>) {
 /// catalog holds. The MCP surface is a card catalog over the library: it says
 /// what is held, how to retrieve it, what it costs and what is refused, and
 /// leaves the research to whoever is reading it (s27).
-const DIRECTIVE_PHRASES: &[&str] = &[
-    "you ",
-    "you.",
-    "your",
-    "yourself",
-    "call this first",
-    "start here",
-    "start with `",
-    "ask only",
-    "rather than waiting",
-    "rather than retrying",
-    "before guessing",
-    "read session state first",
-    "poll explicitly",
-    "reuse the exact",
-    "use the ",
-    "use `",
-    "seed it with",
-    "include ",
-    "use create_database",
-    "include standing",
-    "there was no way",
-    "should ",
-    "must not ",
-];
+///
+/// The list is a file because the front end's packet is held to it too, and
+/// that crate cannot read this one (g9 step 3).
+static DIRECTIVE_PHRASES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(
+        "../../../hades-core/testdata/agent_text/directive_phrases.json"
+    ))
+    .expect("the phrase list is a JSON array of strings")
+});
 
 fn directive_phrases(text: &str) -> Vec<&'static str> {
     let lower = text.to_lowercase();
