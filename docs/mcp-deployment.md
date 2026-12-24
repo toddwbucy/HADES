@@ -74,7 +74,13 @@ is held to that one database, whatever the prefix says (see
 instance-specific service flags outside the repository.
 
 Run the opt-in workflow check on the HADES host, with an explicit **new** database
-name under a configured provisioning prefix and an allowed local source directory:
+name under a configured provisioning prefix and an allowed local source directory.
+It creates that database, so `--token-file` must hold the token of a
+`tier: provision` client without an `arango_user`. A client with its own database
+account creates none and cannot pass it: use the
+[account client check](#check-an-account-client) for that one. With
+`--mcp-require-accounts` every client has an account, so this check cannot run at
+all, and steps 1 and 2 of the account client check are what remains.
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
@@ -342,7 +348,9 @@ matches a prefix or is `HADES_DATABASE`:
 - A provisioning write that names it gets the "not served" refusal above. The
   service layer checks again, but the first refusal is the one a client sees.
 - If it is `HADES_DATABASE`, a client with no `default_db` of its own has every
-  call that names no database refused.
+  call that names no database refused. `create_database` is the exception,
+  because it takes only the name of the new database: a `tier: provision` client
+  without an account can still create a permitted name that no client owns.
 
 So an entry without an account behaves as it did before in every way but one: it
 cannot read, write or create a database that an account client owns.
@@ -417,6 +425,34 @@ try hades laptop_kb       # 401 or 403
 endpoint serves on the shared login. A wrong password also answers 401, so a
 refusal counts only when the same login and password got the 200. If a refusal
 line answers 200, the grant is wrong or authentication is off.
+
+#### Check an account client
+
+This check creates no database and writes nothing. It uses the example entries
+above: `laptop` with its account and its database `laptop_kb`, and `reader`
+without an account. Any MCP client registered with the right token can make the
+calls. `<another-db>` is any other database name.
+
+With the token of `laptop`:
+
+1. `db_collections {}` succeeds, and its `data.database` is `laptop_kb`. This
+   call logs in to ArangoDB, so it also shows that the password works and that
+   the account can read `laptop_kb`. It does not show `rw`. A new database lists
+   no collections, which is a pass.
+2. `db_collections {"db":"<another-db>"}` is refused with
+   `database '<another-db>' is not held for this client (held: laptop_kb)`.
+
+With the token of `reader`:
+
+3. `db_collections {"db":"laptop_kb"}` is refused with
+   `database 'laptop_kb' is not served by this endpoint (served: ...)`, and the
+   served list does not name `laptop_kb`. With `--mcp-require-accounts` no
+   such client exists and this step cannot run: steps 1 and 2 still do, and
+   another account client that holds a database and names `laptop_kb` gets the
+   refusal of step 2.
+
+HADES gives both refusals before any login, so they say nothing about the `none`
+grants. [Check the grants](#check-the-grants) covers those.
 
 **One limit.** The ingest folders are set for the whole endpoint, so two
 `provision` users can each ingest the same folder. The picture folders

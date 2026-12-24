@@ -10,13 +10,14 @@
 //! carries anything read from a password file: it would reach the daemon's log.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use hades_core::config::Password;
+use hades_core::config::{Password, open_password_file};
 
 use super::mcp_clients::ClientSet;
 
@@ -110,21 +111,32 @@ impl AccountSet {
 /// The password in `path`, for the client called `name`.
 fn read_password(name: &str, path: &Path) -> Result<Password> {
     let at = || format!("MCP client '{name}': password file {}", path.display());
-    // `symlink_metadata` so a link is refused rather than followed: what it
-    // points at can be changed by someone who cannot write the users folder.
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    let file = match open_password_file(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => anyhow::bail!("{} is not a regular file", at()),
         Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!("{} is missing", at()),
         Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
     };
+    password_from(name, path, file)
+}
+
+/// The password in `file`, which was opened from `path`. Every check and the
+/// read go through the handle, and `path` is only named in messages: a file
+/// put under that name after the open is never looked at (s34).
+fn password_from(name: &str, path: &Path, mut file: File) -> Result<Password> {
+    let at = || format!("MCP client '{name}': password file {}", path.display());
+    let meta = file
+        .metadata()
+        .with_context(|| format!("{} cannot be read", at()))?;
     anyhow::ensure!(meta.is_file(), "{} is not a regular file", at());
     anyhow::ensure!(
         meta.permissions().mode() & 0o007 == 0,
         "{} is readable by others: remove every permission for others (mode 0640)",
         at()
     );
-    let mut password =
-        std::fs::read_to_string(path).with_context(|| format!("{} cannot be read", at()))?;
+    let mut password = String::new();
+    file.read_to_string(&mut password)
+        .with_context(|| format!("{} cannot be read", at()))?;
     // One line ending, the one an editor or `echo` adds. Anything else is part
     // of the password.
     if password.ends_with('\n') {
@@ -267,6 +279,65 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("alpha.password"), "{m}");
+    }
+
+    /// The file that was opened is the one that is checked and read, whatever
+    /// takes its name afterwards (s34).
+    #[test]
+    fn a_file_swapped_in_after_the_open_is_never_read() {
+        let dir = users_dir(&[
+            ("alpha", "s3cret-value\n", 0o640),
+            ("other", "swapped-in\n", 0o644),
+        ]);
+        let path = dir.path().join("alpha.password");
+        let other = dir.path().join("other.password");
+        let file = File::open(&path).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let password = password_from("alpha", &path, file).unwrap();
+        assert_eq!(password.expose(), "s3cret-value");
+        // The other way round: a good file under the name does not vouch for
+        // an open one that others can read.
+        let file = File::open(&path).unwrap();
+        std::fs::write(&other, "s3cret-value\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let m = format!("{:#}", password_from("alpha", &path, file).unwrap_err());
+        assert!(m.contains("readable by others"), "{m}");
+        assert!(!m.contains("swapped-in"), "{m}");
+    }
+
+    /// Opening a FIFO for reading waits for a writer unless told not to, and a
+    /// wait here would hang the daemon's startup. On a thread, so a version
+    /// that waits fails this test instead of stopping the run.
+    #[test]
+    fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        let dir = users_dir(&[]);
+        let path = dir.path().join("alpha.password");
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o640) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(format!("{:#}", read_password("alpha", &path).unwrap_err()));
+        });
+        let m = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("read_password waited on a FIFO");
+        assert!(m.contains("is not a regular file"), "{m}");
+    }
+
+    #[test]
+    fn a_socket_or_a_folder_at_the_path_stops_the_load() {
+        let dir = users_dir(&[]);
+        let path = dir.path().join("alpha.password");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+        assert!(m.contains("is not a regular file"), "{m}");
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let m = load_err(&one_account("alpha"), Some(dir.path()), false);
+        assert!(m.contains("is not a regular file"), "{m}");
     }
 
     #[test]
