@@ -477,8 +477,10 @@ async fn apply_rule(
         // No rows, no shape to read and nothing to train on, whatever the bar
         // or `force` says.
         Action::Build | Action::Rebuild if status.vectors == 0 => Action::Leave,
+        // Forced, every action is a build. `Drop` too: whoever asks for an index
+        // below the bar must not lose the one there is.
         Action::Leave if force && status.vectors > 0 => Action::Build,
-        Action::Keep if force => Action::Rebuild,
+        Action::Keep | Action::Drop if force && status.vectors > 0 => Action::Rebuild,
         action => action,
     };
     match action {
@@ -966,6 +968,10 @@ mod tests {
         (report, seen)
     }
 
+    fn told(report: &IndexReport) -> (&'static str, Option<&str>) {
+        (report.outcome, report.reason.as_deref())
+    }
+
     #[tokio::test]
     async fn a_failed_build_is_reported_not_raised() {
         let (_dir, pool) = dead_pool();
@@ -1127,6 +1133,43 @@ mod tests {
         assert_eq!(report.outcome, "kept", "{report:?}");
         assert_eq!(report.index.as_deref(), Some("hades_vec_100"));
         assert_eq!(seen, [COUNT, LIST, "DELETE index/embeddings/1"]);
+    }
+
+    #[tokio::test]
+    async fn force_rebuilds_a_collection_that_halved_to_under_the_bar() {
+        // The rule alone would drop here. An operator who asks for a build must
+        // not get a drop.
+        let old = vector(1, "hades_vec_64", json!({}));
+        let new = vector(2, "hades_vec_32", json!({}));
+        let (report, seen) = scripted(
+            vec![
+                count(32),
+                listed(std::slice::from_ref(&old)),
+                one_shape(32),
+                created(2, "hades_vec_32", true),
+                listed(&[old.clone(), new.clone()]),
+                dropped(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(told(&report), ("rebuilt", None));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_32"));
+        let drop_old = "DELETE index/embeddings/1";
+        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST, drop_old]);
+
+        // The next call without force keeps it, though it is below the bar.
+        let (report, seen) = scripted(vec![count(32), listed(&[new])], 64, false, LONG).await;
+        assert_eq!(told(&report), ("kept", None));
+        assert_eq!(seen, [COUNT, LIST]);
+
+        // Over no rows there is nothing to build from: the index goes.
+        let (report, seen) =
+            scripted(vec![count(0), listed(&[old]), dropped()], 64, true, LONG).await;
+        assert_eq!(told(&report), ("dropped", Some("below_threshold")));
+        assert_eq!(seen, [COUNT, LIST, drop_old]);
     }
 
     #[tokio::test]
