@@ -167,7 +167,7 @@ named_graphs:
     description: "The home folder, its files, and what was read from them."
 ```
 
-`relation_order` stays as in `codebase.yaml`. The map edges are not trained. They are edge definitions in the named graph `home_map`, and that is what makes the map a graph. `graph_traverse` and `graph_neighbors` run one function, `db_graph_traverse` (`dispatch.rs:3441`). It walks the named graph a call gives it (`dispatch.rs:3476`) and never reads `relation_order`. The graph loader scans only the relations in that list (`graph/loader.rs:98`), so a training load holds no map node. Whether training learns from the folder tree is the owner's choice (see "Decision for the owner").
+`relation_order` stays as in `codebase.yaml`. The map edges are not trained. They are edge definitions in the named graph `home_map`, and that is what makes the map a graph. `graph_traverse` and `graph_neighbors` run one function, `db_graph_traverse` (`dispatch.rs:3441`). It walks the named graph a call gives it (`dispatch.rs:3476`) and never reads `relation_order`. The graph loader scans only the relations in that list (`graph/loader.rs:98`), so a training load holds no map node. Whether training learns from the folder tree was the owner's choice, and the pick is `not-yet` (see "Decided").
 
 Ownership follows the rule in `docs/codebase-graph-ontology.md` section 8. The mapper owns `home_folders`, `home_files` and `home_contains_edges`: the home folder is the truth and each run brings them in step. The user owns `home_choices`: the database is the truth. Ingest owns `home_reading_edges`.
 
@@ -307,36 +307,21 @@ The viewer on the backend host cannot open a user's database (g7 design, section
 - What appeared, changed or went since a date, from `first_seen`, `mtime` and `gone_at`.
 - The choices, and what each one covers.
 
-## Decision for the owner
-
-**The folder tree in graph training.** The map is a graph either way: it can be walked, and a screen can draw it. The question is only whether a trained model also learns from which folder a file sits in. The answer can go from the first option to the second at any time, and it cannot go back once a model is trained on a database.
-
-```decision g13-map-in-training
-question: Should graph training learn from the folder tree?
-options:
-- not-yet: The map can be reached and viewed as a graph, and training ignores it. It can be added at any time.
-- train-on-it: Files in one folder pull together in a trained model. It costs 8 KiB of memory for each mapped folder and file in a training load. It cannot be taken out of a database once a model is trained on it.
-recommend: not-yet
-about: s31
-```
-
-What changes with each answer:
-
-- `not-yet`: the design as written. `home.yaml` lists the two map relations under `relation_order` as two comment lines.
-- `train-on-it`: those two lines lose their comment marks, and nothing else in the file changes. A training load then holds every map node. For the laptop's 41,600 files that is about 325 MiB of feature memory, before its folders are counted. The check that a training load holds no map node turns into its opposite.
-
 ## Decided
 
-The owner picked both on 2026-12-24.
+The owner picked the first two on 2026-12-24, and the third on the hub on 2026-12-24 at 2:44 PM.
 
 | Id | Question | Pick |
 | --- | --- | --- |
 | `g13-content-path` | How should the content of a file you chose reach the backend for extraction and embedding? | `upload-keep-copy`. The front end uploads it and the backend keeps one copy in the user's own folder there. Everything ingest does today keeps working. It costs backend disk and a copy of chosen files at rest. |
 | `g13-first-use` | What is the first thing you want to do once your home folder is mapped? | `ask-what-is-where`. Ask Claude Code what a folder holds, or find a file by name, type or date. No file content is sent anywhere. It needs the map only, so build step 1 carries the owner's check. |
+| `g13-map-in-training` | Should graph training learn from the folder tree? | `not-yet`. The map can be reached and viewed as a graph, and training ignores it. It can be added at any time. |
+
+**The folder tree in graph training.** The map is a graph either way: it can be walked, and a screen can draw it. The third pick settles only whether a trained model also learns from which folder a file sits in. With `not-yet`, `home.yaml` lists the two map relations under `relation_order` as two comment lines. The other option was `train-on-it`: files in one folder pull together in a trained model. A later move to it takes the comment marks off those two lines, and nothing else in the file changes. A training load then holds every map node, at 8 KiB of memory for each mapped folder and file. For the laptop's 41,600 files that is about 325 MiB of feature memory, before its folders are counted. The check that a training load holds no map node turns into its opposite. The move cannot be taken back once a model is trained on a database.
 
 ## Calls of mine
 
-The owner has not ruled on these. Each can be changed before a plan is written.
+The owner approved this design with these calls in it and ruled on one of them alone, call 15.
 
 1. **"Map everything" means everything outside the default skips.** About 41,600 files, not 976,000. Hidden folders hold keys, mail and browser data, and the user opens one by name if it is wanted.
 2. **A skipped folder is recorded as closed.** The map shows that something is there. A private folder is the way to hide even the name.
@@ -352,7 +337,7 @@ The owner has not ruled on these. Each can be changed before a plan is written.
 12. **`ingest_start` by path is refused for a client with an account.** The scored search runs can map a fixture folder with `hades-viewer map --root <dir>`.
 13. **The home operations exist only for a client with an account.** Its backend folder is named for its database, so the two stay together.
 14. **No interim login for the viewer on the backend host.** It would put a user's secret in a second service for a short time.
-15. **The map edges are not trained.** `relation_order` is append-only (`docs/declarative-schema.md:253`), so they can be added later and never removed. The owner's choice `g13-map-in-training` settles it.
+15. **The map edges are not trained.** `relation_order` is append-only (`docs/declarative-schema.md:253`), so they can be added later and never removed. The owner's pick `not-yet` for `g13-map-in-training` settles it (under "Decided").
 16. **No watcher.** A full walk is fast enough at this size.
 17. **The stored copies are not backed up.** They can be rebuilt from the user's machine. g14 backs up databases.
 18. **Only files with a route are uploaded,** plus small unrouted files inside a `repo` folder. A large file that nothing can read stays on the user's machine.
@@ -379,20 +364,22 @@ The owner has not ruled on these. Each can be changed before a plan is written.
   - A folder that holds a read PDF is renamed. After the next map, and with no read in between, `db_figure` opens a figure from that PDF.
 - **The owner's check** comes with build step 1. The laptop maps its home. Claude Code then answers what a folder holds, and finds a file by name, type or date, from the map alone.
 
-## Proposed build steps
+## Build steps
 
-Each step's code builds on s34. Each step's live check waits on s36. Step 1 is the largest, and its plan splits the backend operations from the mapper.
+The owner approved this design on the hub on 2026-12-24 at 2:43 PM. The hub holds the four steps as s47 to s50, and each step below carries its id.
 
-1. **The map: schema file, `home_list`, `home_apply`, and `hades-viewer map`, live for the laptop.**
+Each step's code builds on main, which holds s34 since pull request 288 merged on 2026-12-24. Each step's live check waits on s36. Step 1 is the largest, and its plan splits the backend operations from the mapper.
+
+1. **s47. The map: schema file, `home_list`, `home_apply`, and `hades-viewer map`, live for the laptop.**
    Touches `config/schemas/home.yaml`, a new `crates/hades-core/src/home/`, `dispatch.rs`, `service.rs`, `db/keys.rs`, `mcp_server.rs`, `crates/hades-frontend/src/` (mapper and MCP client), the `hades user` command from s35 (to apply the schema file), the catalog table in `docs/model-operation-vocabulary.md`, `docs/mcp-deployment.md`, `CHANGELOG.md`.
    Check: the unit tests and the first two database tests pass. On the backend host the 50,000-file tree maps and a second run reports no change. The laptop maps its home, and Claude Code answers "what is in this folder" from the map with no file content sent.
-2. **Each user's own folder, choices and upload.**
+2. **s48. Each user's own folder, choices and upload.**
    Touches `service.rs`, `mcp_clients.rs`, `daemon.rs`, `crates/hades-core/src/home/`, `mcp_server.rs`, `crates/hades-frontend/src/`, `deploy/systemd/README.md`, `CHANGELOG.md`.
    Check: with logins on, user A uploads a chosen file and it lands with the right hash. A is refused B's folder for upload, ingest and figures. An upload of a file that is not chosen is refused.
-3. **Read the chosen set under map keys.**
+3. **s49. Read the chosen set under map keys.**
    Touches `crates/hades-core/src/home/`, `crates/hades-cli/src/commands/ingest.rs`, `codebase_ingest.rs`, `ingest_jobs/`, `dispatch.rs`, `mcp_server.rs`, `crates/hades-frontend/src/`, `docs/codebase-graph-ontology.md` section 8, `CHANGELOG.md`.
    Check: the last three database tests pass. A mixed tree of code and documents is chosen and read, and both halves carry reading edges. `db_figure` and a search hit take a mapped file's place from the map, so a renamed folder breaks neither. This step also builds the match by hash (section 1, rule 3), because no file has a reading before it.
-4. **Deploy, and build the laptop's database from the folders the owner chooses.**
+4. **s50. Deploy, and build the laptop's database from the folders the owner chooses.**
    Touches the backend host's daemon settings and `deploy/systemd/README.md`. Scripts and documents only.
    Check: the laptop checks above pass on the real home. The owner chooses his folders, the read ends, and a search from Claude Code returns a passage from them.
 
@@ -407,13 +394,13 @@ Each step's code builds on s34. Each step's live check waits on s36. Step 1 is t
 
 ## What later goals ask of the map
 
-Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 5.8) and the g12 design at `7576693`.
+Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 5.8) and the g12 design at `7576693`. Two rows were corrected after the approval: the path row from g10 at `e9f3b6e`, and the `home_forget` row from g12 at `7496a49`.
 
 | Need | Who asks | Where it lands |
 | --- | --- | --- |
 | A map revision that other code can read | g11 | Step 1 here. It is one number on the root folder's row. |
 | Field names that stay as section 1 gives them: `parent`, `name`, `state`, `route`, `size`, `closed` | g11, g12 | Step 1 here. A test pins them. |
-| A file's path below the home folder, from its key | g10 | Step 1 here builds the function that makes it, and `home_list` gives it on every row. The g10 draft reads `path` as a stored field. It is made on read instead (section 2). |
+| A file's path below the home folder, from its key | g10 | Step 1 here builds the function that makes it, and `home_list` gives it on every row. g10 reads the path through `home_list` and never as a stored field. It is made on read (section 2). |
 | The collection names `home_folders` and `home_files`, as ends of other goals' edges and as group ids | g11, g12 | Step 1 here. |
 | The home folder the mapper walks, known to the viewer process | g10 | Step 1 here. One function in the front end resolves it. |
 | One call in each map handler that marks g11's summary as old | g11 | g11's first step adds it. Step 1 keeps every map write in one function, so the call has one place. |
@@ -424,13 +411,13 @@ Read from the g10 design at `139b32b`, the g11 design at `75e4937` (its section 
 | `home_choose`, callable from a route of the viewer | g11 | Step 2 here builds the operation. g11 adds the route. |
 | A copy of each chosen file that `db_figure` can open | g10 | Step 2 here. |
 | A document read from a mapped file takes the file's key | g10, g12 | Step 3 here. |
-| The dry run of `home_forget` lists the saved workspaces that hold a file | g12 | Step 3 here, once g12's collections exist. |
+| The dry run of `home_forget` lists the saved workspaces that hold a file | g12 | g12's s61 takes it. Step 3 here (s49) builds `home_forget` and waits on no g12 step, so it cannot count on g12's collections. |
 
 ## Not verified
 
 - Nothing here was run against a database, the daemon, the extractor or the embedder. Every statement about behavior comes from reading the code on `main` at `60b5c6a`.
 - The overwrite between two ingest roots is read from `ingest.rs:827`, not reproduced.
-- For build step 1 I read the s34 code on its branch at `5ba05c2` (`service.rs`, `mcp_clients.rs`, `mcp_server.rs`). The per-user folder rule in section 5 is not fitted to it yet.
+- For build step 1 I read the s34 code on its branch at `5ba05c2` (`service.rs`, `mcp_clients.rs`, `mcp_server.rs`). The per-user folder rule in section 5 is not fitted to it yet. s34 merged into main on 2026-12-24 as `91e312b` (pull request 288). Of those three files only `mcp_server.rs` changed in between, and I did not read it again.
 - The feature memory of map nodes in a training load is arithmetic from the feature width. No training run over a map was made.
 - The cost of making paths on read, and of a page below a large folder. The numbers in section 2 count steps. No query was timed.
 - That `db_figure` and search can take a mapped file's place from the map (section 7). I read where `db_figure` takes its path today. The change is build step 3's to design.
