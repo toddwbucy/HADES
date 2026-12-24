@@ -1,13 +1,23 @@
 //! s32 contract: the vector index is built by rule, and search through it
 //! matches the scan. Disposable database only.
 
-use hades_core::config::VectorIndexConfig;
+use hades_core::config::{HadesConfig, VectorIndexConfig};
+use hades_core::db::collections::CollectionProfile;
 use hades_core::db::index::{self, VectorIndexSpec, VectorMetric};
-use hades_core::db::vector_index::{self, Action, IndexReport, VECTOR_FIELD};
-use hades_core::db::{ArangoPool, crud};
+use hades_core::db::vector_index::{self, Action, IndexReport, VECTOR_FIELD, VectorSource};
+use hades_core::db::vector_rank::{self, RankRequest, Ranked, Ranking};
+use hades_core::db::{ArangoError, ArangoPool, crud};
 use hades_core::embedding_profile::store::COLLECTION;
+use hades_core::pipeline::profiled_documents::DocumentInput;
+use hades_core::service::{ConnectionPolicy, handle_request};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
+
+#[path = "common/embedding_mock.rs"]
+mod embedding_mock;
+#[allow(dead_code)]
+#[path = "common/profiled_provider.rs"]
+mod provider;
 
 const MODEL: &str = "fixture-model";
 const EMBEDDINGS: &str = "embeddings";
@@ -217,6 +227,358 @@ async fn a_managed_database_is_skipped_even_when_forced() {
             assert_eq!(told(&report), ("skipped", Some("managed_database")));
             assert!(names(&pool).await.is_empty());
         }
+    })
+    .await;
+}
+
+// ── Search through the index (s32 design 5.4, 5.5, 5.9) ─────────────────────
+
+/// The width in use today, and the model the fixed embedder names.
+const WIDE: usize = 2048;
+const SERVED_MODEL: &str = "jinaai/jina-embeddings-v4";
+
+/// A one-hot query.
+fn unit(axis: usize, dim: usize) -> Vec<f32> {
+    let mut v = vec![0.0; dim];
+    v[axis] = 1.0;
+    v
+}
+
+/// Rank `embeddings` for `query`, as the search handler does.
+async fn ask(
+    pool: &ArangoPool,
+    query: &[f32],
+    limit: u32,
+    ranking: Ranking,
+) -> Result<Ranked, ArangoError> {
+    let source = VectorSource::text(CollectionProfile::get("default").unwrap());
+    let request = RankRequest {
+        query,
+        model: MODEL,
+        limit,
+        ranking,
+    };
+    vector_rank::rank(pool, &cfg(64), &source, request, ()).await
+}
+
+fn how(ranked: &Ranked) -> (&'static str, &'static str) {
+    (ranked.ranking, ranked.reason)
+}
+
+fn holds(ranked: &Ranked, chunk_key: &str) -> bool {
+    ranked
+        .items
+        .iter()
+        .any(|item| item["chunk_key"] == chunk_key)
+}
+
+/// 304 rows under a ready index that a search has just gone through. What a
+/// test then adds is met on the index path and not on a scan nobody noticed.
+async fn indexed(pool: &ArangoPool) {
+    embeddings(pool, 304).await;
+    assert_eq!(told(&ensure(pool, false).await), ("built", None));
+    let before = ask(pool, &unit(0, DIM), 10, Ranking::Auto).await.unwrap();
+    assert_eq!(how(&before), ("index", "index_ready"));
+}
+
+/// Insert one row pointing the way of `unit(0, DIM)`, with `extra` laid over it.
+async fn add_nearest(pool: &ArangoPool, chunk_key: &str, extra: Value) {
+    let mut row = json!({"_key": "added", "chunk_key": chunk_key, "parent_key": "added",
+        "model": MODEL, "dimension": DIM, "embedding": unit(0, DIM)});
+    let extra = extra.as_object().unwrap().clone();
+    row.as_object_mut().unwrap().extend(extra);
+    let result = crud::insert_documents(pool, EMBEDDINGS, &[row], false)
+        .await
+        .unwrap();
+    assert_eq!((result.created, result.errors), (1, 0));
+}
+
+/// Insert in small batches: a wide row is a large request.
+async fn insert_all(pool: &ArangoPool, collection: &str, rows: Vec<Value>) {
+    for batch in rows.chunks(64) {
+        crud::insert_documents(pool, collection, batch, false)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn index_and_scan_return_the_same_top_rows() {
+    with_temp_db("rank_same", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 304).await;
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+
+        let query = unit(0, DIM);
+        let by_index = ask(&pool, &query, 10, Ranking::Auto).await.unwrap();
+        let by_scan = ask(&pool, &query, 10, Ranking::Exact).await.unwrap();
+        assert_eq!(how(&by_index), ("index", "index_ready"));
+        assert_eq!(how(&by_scan), ("exact", "requested"));
+        assert_eq!(by_index.items, by_scan.items);
+        assert_eq!(by_index.items.len(), 10);
+        assert_eq!(by_index.items[0]["chunk_key"], "c00000");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_added_after_the_build_is_found() {
+    with_temp_db("rank_added", Fixtures::Empty, |pool| async move {
+        indexed(&pool).await;
+        add_nearest(&pool, "c99999", json!({})).await;
+        let found = ask(&pool, &unit(0, DIM), 10, Ranking::Auto).await.unwrap();
+        assert_eq!(how(&found), ("index", "index_ready"));
+        assert_eq!(found.items[0]["chunk_key"], "c99999");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_foreign_model_row_among_the_candidates_fails_the_search() {
+    with_temp_db("rank_foreign", Fixtures::Empty, |pool| async move {
+        indexed(&pool).await;
+        add_nearest(&pool, "c99999", json!({"model": "other-model"})).await;
+        for ranking in [Ranking::Auto, Ranking::Exact] {
+            let error = ask(&pool, &unit(0, DIM), 10, ranking).await.unwrap_err();
+            assert!(
+                error.to_string().contains("incompatible with the query"),
+                "{ranking:?}: {error}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_candidate_with_the_wrong_dimension_fails_the_search() {
+    with_temp_db("rank_dimension", Fixtures::Empty, |pool| async move {
+        indexed(&pool).await;
+        // Only the recorded dimension is wrong. The vector keeps the indexed
+        // length, so the server takes the write.
+        add_nearest(&pool, "c99999", json!({"dimension": DIM / 2})).await;
+        for ranking in [Ranking::Auto, Ranking::Exact] {
+            let error = ask(&pool, &unit(0, DIM), 10, ranking).await.unwrap_err();
+            assert!(
+                error.to_string().contains("incompatible with the query"),
+                "{ranking:?}: {error}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_with_a_wrong_length_vector_cannot_come_back() {
+    with_temp_db("rank_length", Fixtures::Empty, |pool| async move {
+        indexed(&pool).await;
+        let short = json!({"_key": "added", "chunk_key": "c88888", "parent_key": "added",
+            "model": MODEL, "dimension": DIM, "embedding": unit(0, DIM - 1)});
+        // Whether the server takes this write is not known when this is
+        // written. The log line answers it, and both answers are held to.
+        let write = crud::insert_documents(&pool, EMBEDDINGS, &[short], false).await;
+        let accepted = write.is_ok_and(|result| result.created == 1);
+        eprintln!("s32 server facts: wrong-length vector write accepted={accepted}");
+
+        let query = unit(0, DIM);
+        if let Ok(found) = ask(&pool, &query, 10, Ranking::Auto).await {
+            assert!(!holds(&found, "c88888"), "{found:?}");
+        }
+        let by_scan = ask(&pool, &query, 10, Ranking::Exact).await;
+        assert_eq!(by_scan.is_err(), accepted, "{by_scan:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_short_index_answer_falls_back_to_the_scan() {
+    with_temp_db("rank_short", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 64).await;
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+        remove(&pool, 40..64).await;
+        let found = ask(&pool, &unit(0, DIM), 50, Ranking::Auto).await.unwrap();
+        assert_eq!(how(&found), ("exact", "index_short"));
+        assert_eq!(found.items.len(), 40);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limit_of_1000_ranks_through_the_index() {
+    with_temp_db("rank_1000", Fixtures::Empty, |pool| async move {
+        crud::create_collection(&pool, EMBEDDINGS, None)
+            .await
+            .unwrap();
+        let rows = (0..1_100).map(|i| row(i, WIDE, MODEL)).collect();
+        insert_all(&pool, EMBEDDINGS, rows).await;
+        assert_eq!(told(&ensure(&pool, false).await), ("built", None));
+
+        let query = unit(0, WIDE);
+        let by_index = ask(&pool, &query, 1_000, Ranking::Auto).await.unwrap();
+        let by_scan = ask(&pool, &query, 1_000, Ranking::Exact).await.unwrap();
+        assert_eq!(how(&by_index), ("index", "index_ready"));
+        assert_eq!(by_index.items.len(), 1_000);
+        // Rows past the query's own cluster all score zero, and which of them
+        // the index hands back is not fixed.
+        assert_eq!(by_index.items[..100], by_scan.items[..100]);
+    })
+    .await;
+}
+
+/// A configuration whose embedder is the fixed one on `socket`, with a bar of 64.
+fn search_config(pool: &ArangoPool, socket: &std::path::Path) -> HadesConfig {
+    let mut config = HadesConfig::with_database(pool.database());
+    config.embedding.service.socket = socket.to_string_lossy().into_owned();
+    config.vector_index = cfg(64);
+    config
+}
+
+/// `db.query` through the service envelope, as an agent.
+async fn search(pool: &ArangoPool, config: &HadesConfig, params: Value) -> Value {
+    let response = handle_request(
+        pool,
+        config,
+        ConnectionPolicy::agent_only(),
+        &serde_json::to_vec(&json!({"command": "db.query", "params": params})).unwrap(),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert!(response.success, "{response:?}");
+    response.data.unwrap()
+}
+
+#[tokio::test]
+async fn db_query_says_which_ranking_ran() {
+    with_temp_db("rank_db_query", Fixtures::Empty, |pool| async move {
+        for collection in ["documents", "chunks", EMBEDDINGS] {
+            crud::create_collection(&pool, collection, None)
+                .await
+                .unwrap();
+        }
+        let rows = |make: &dyn Fn(usize) -> Value| (0..304).map(make).collect::<Vec<_>>();
+        insert_all(&pool, EMBEDDINGS, rows(&|i| row(i, WIDE, SERVED_MODEL))).await;
+        let documents = rows(&|i| json!({"_key": format!("p{i:05}"), "title": "fixture"}));
+        insert_all(&pool, "documents", documents).await;
+        let chunks = rows(&|i| {
+            json!({"_key": format!("c{i:05}"), "text": format!("fixture {i}"),
+                   "chunk_index": 0, "total_chunks": 1})
+        });
+        insert_all(&pool, "chunks", chunks).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("embedder.sock");
+        let (embedder, log) =
+            embedding_mock::start_embedder_recording(&socket, 3, &["text", "image"]).await;
+        let config = search_config(&pool, &socket);
+        let mut params = json!({"text": "fixture", "limit": 5, "hybrid": false, "figure_limit": 0});
+
+        let before = search(&pool, &config, params.clone()).await;
+        assert_eq!(before["ranking"], "exact");
+        assert_eq!(before["ranking_reason"], "no_index");
+
+        let reports = vector_index::ensure_all(&pool, &config.vector_index, false).await;
+        let built: Vec<_> = reports.iter().filter(|r| r.outcome == "built").collect();
+        assert_eq!(built.len(), 1, "{reports:?}");
+        let after = search(&pool, &config, params.clone()).await;
+        assert_eq!(after["ranking"], "index");
+        assert_eq!(after["ranking_reason"], "index_ready");
+
+        params["ranking"] = json!("exact");
+        let exact = search(&pool, &config, params).await;
+        assert_eq!(exact["ranking"], "exact");
+        assert_eq!(exact["ranking_reason"], "requested");
+        assert_eq!(after["results"].as_array().unwrap().len(), 5);
+        assert_eq!(after["results"], exact["results"]);
+        // Figures were off, so no figure ranking is claimed.
+        assert!(exact.get("figures_ranking").is_none(), "{exact}");
+
+        // The query is embedded with the adapter of the profile it searches.
+        embedder.await.unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            assert_eq!(request["task"], "retrieval.query", "{request}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn figures_are_ranked_through_their_own_index() {
+    with_temp_db("rank_figures", Fixtures::Empty, |pool| async move {
+        let profile = CollectionProfile::get("default").unwrap();
+        let figures = profile.figures.unwrap();
+        let vectors = profile.figure_embeddings.unwrap();
+        for collection in ["documents", "chunks", EMBEDDINGS, figures, vectors] {
+            crud::create_collection(&pool, collection, None)
+                .await
+                .unwrap();
+        }
+        let figure_vectors = (0..64)
+            .map(|i| {
+                let mut row = row(i, WIDE, SERVED_MODEL);
+                row["figure_key"] = json!(format!("f{i:05}"));
+                row
+            })
+            .collect();
+        insert_all(&pool, vectors, figure_vectors).await;
+        // The nearest vector's figure row is gone, so it is never listed.
+        let figure_rows = (1..64)
+            .map(|i| json!({"_key": format!("f{i:05}"), "kind": "file"}))
+            .collect();
+        insert_all(&pool, figures, figure_rows).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("embedder.sock");
+        let embedder = embedding_mock::start_embedder(&socket, 2).await;
+        let config = search_config(&pool, &socket);
+        let params = json!({"text": "fixture", "figure_limit": 3});
+
+        let before = search(&pool, &config, params.clone()).await;
+        assert_eq!(before["figures_state"], "ok", "{before}");
+        assert_eq!(before["figures_ranking"], "exact");
+
+        let report = vector_index::ensure(&pool, &config.vector_index, vectors, false).await;
+        assert_eq!(told(&report), ("built", None));
+        let after = search(&pool, &config, params).await;
+        assert_eq!(after["figures_ranking"], "index", "{after}");
+        // The passages have no index of their own, and say so.
+        assert_eq!(after["ranking"], "exact");
+        assert_eq!(after["ranking_reason"], "no_index");
+
+        assert_eq!(after["figures"], before["figures"]);
+        let listed: Vec<_> = after["figures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|figure| figure["figure_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ["f00008", "f00016"]);
+        embedder.await.unwrap();
+    })
+    .await;
+}
+
+/// A managed database keeps the exact scan, and says that is why.
+#[tokio::test]
+async fn a_managed_search_says_it_ranked_by_the_scan() {
+    with_temp_db("rank_managed", Fixtures::Empty, |pool| async move {
+        let fixture = provider::Fixture::new(2);
+        fixture.install(&pool).await;
+        let peer = provider::Peer::new(&fixture);
+        let documents = fixture.connect(&pool, &peer).await;
+        let input = DocumentInput {
+            source_id: "notes".into(),
+            text: "apple".into(),
+        };
+        let prepared = documents.prepare(input, false).await.unwrap();
+        documents.commit(prepared).await.unwrap();
+
+        let mut config = HadesConfig::with_database(pool.database());
+        config.registered_providers = Some(peer.configuration());
+        let answer = search(&pool, &config, json!({"text": "apple", "limit": 1})).await;
+        assert_eq!(answer["result_count"], 1);
+        assert_eq!(answer["ranking"], "exact");
+        assert_eq!(answer["ranking_reason"], "managed_database");
+        assert!(answer.get("figures_ranking").is_none(), "{answer}");
     })
     .await;
 }

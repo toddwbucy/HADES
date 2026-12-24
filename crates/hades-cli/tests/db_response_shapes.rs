@@ -944,6 +944,43 @@ async fn search_envelope_reports_structural_disposition() {
     }
 }
 
+/// s32: `--exact` reaches the search as a request for the scan. The scan then
+/// runs without a look at the index list, and the envelope says so.
+#[tokio::test]
+async fn query_exact_ranks_by_the_scan_and_says_so() {
+    let page = |rows| json!({"result":rows,"hasMore":false});
+    let mut vector = vec![0.; 2048];
+    vector[0] = 1.;
+    let index = "GET /_db/fixture/_api/index";
+    let cursor = "POST /_db/fixture/_api/cursor";
+    let no_index = json!({"indexes":[
+        {"id":"embeddings/0","name":"primary","type":"primary","fields":["_key"]}]});
+    for (flag, listed, reason, expected) in [
+        (Some("--exact"), None, "requested", vec![cursor, cursor]),
+        (
+            None,
+            Some(no_index),
+            "no_index",
+            vec![index, cursor, cursor],
+        ),
+    ] {
+        let mut pages: Vec<Value> = listed.into_iter().collect();
+        pages.push(page(json!([{"chunk_key":"chunk","parent_key":"doc",
+            "model":"jinaai/jina-embeddings-v4","dimension":2048,"embedding":vector}])));
+        pages.push(page(
+            json!([{"parent_key":"doc","score":1.0,"text":"fixture"}]),
+        ));
+        let mut args = vec!["db", "query", "fixture"];
+        args.extend(flag);
+        let (output, calls) = run_root_with_vectors(&args, pages, vec![vector.clone()]).await;
+        assert!(output.status.success(), "{output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["data"]["ranking"], "exact");
+        assert_eq!(envelope["data"]["ranking_reason"], reason);
+        assert_eq!(calls, expected);
+    }
+}
+
 #[tokio::test]
 async fn formerly_fixed_json_commands_honor_global_format() {
     for format in ["json", "jsonl", "table"] {

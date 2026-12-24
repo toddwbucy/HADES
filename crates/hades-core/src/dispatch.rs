@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::config::HadesConfig;
 #[cfg(test)]
 use crate::cursor_mock;
+use crate::db::vector_rank::Ranking;
 use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
 
@@ -73,8 +74,6 @@ fn validated_query_limit(limit: Option<u32>) -> Result<u32, HandlerError> {
     Ok(limit)
 }
 
-/// Work bound for exact scanning; memory is bounded independently by pages and top-K.
-const MAX_SCANNED_EMBEDDINGS: u64 = 100_000;
 // Conservative handler accounting: full-handler pilots peaked at 31.3 MiB (one)
 // and 72.1 MiB (four). Keep headroom for allocator/input variance; see
 // docs/bounded-retrieval.md. Transport queues and database RSS are separate.
@@ -852,6 +851,10 @@ pub enum DaemonCommand {
         /// [`DEFAULT_FIGURE_LIMIT`] (s15/g6).
         #[serde(default)]
         figure_limit: Option<u32>,
+        /// How the stored vectors are ranked: through the vector index where
+        /// one is ready (`auto`, the default), or by the scan (`exact`) (s32).
+        #[serde(default)]
+        ranking: Ranking,
     },
 
     #[serde(rename = "db.aql")]
@@ -1607,6 +1610,7 @@ pub async fn dispatch(
             rerank,
             structural,
             figure_limit,
+            ranking,
         } => {
             let limit = validated_query_limit(limit).map_err(DispatchError::Handler)?;
             handlers::db_query(
@@ -1619,6 +1623,7 @@ pub async fn dispatch(
                 rerank,
                 structural,
                 figure_limit.unwrap_or(DEFAULT_FIGURE_LIMIT),
+                ranking,
             )
             .await
             .map_err(DispatchError::Handler)
@@ -1691,13 +1696,14 @@ pub async fn dispatch(
 mod handlers {
     use serde_json::{Value, json};
 
-    use super::{HandlerError, KgAddEdgeParams, KgAddNodeParams, MAX_SCANNED_EMBEDDINGS};
+    use super::{HandlerError, KgAddEdgeParams, KgAddNodeParams};
     use crate::db::ArangoPool;
     use crate::db::collections::CollectionProfile;
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
     use crate::db::vector_index;
+    use crate::db::vector_rank::{MAX_SCANNED_EMBEDDINGS, Ranking};
 
     // ── Provisioning handlers ───────────────────────────────────────
 
@@ -5977,6 +5983,7 @@ mod handlers {
         rerank: bool,
         structural: bool,
         figure_limit: u32,
+        _ranking: Ranking,
     ) -> Result<Value, HandlerError> {
         use crate::persephone::embedding::EmbeddingClient;
 
@@ -8589,6 +8596,34 @@ mod tests {
         ));
     }
 
+    /// s32: an agent may ask for the scan. No value forces the index, so a
+    /// search that cannot use it always has an answer.
+    #[test]
+    fn db_query_ranking_defaults_to_auto_and_refuses_unknown_values() {
+        let parse = |params: Value| {
+            serde_json::from_value::<DaemonCommand>(
+                serde_json::json!({"command": "db.query", "params": params}),
+            )
+        };
+        assert!(matches!(
+            parse(serde_json::json!({"text": "t"})).unwrap(),
+            DaemonCommand::DbQuery {
+                ranking: Ranking::Auto,
+                ..
+            }
+        ));
+        let exact = parse(serde_json::json!({"text": "t", "ranking": "exact"})).unwrap();
+        assert!(matches!(
+            exact,
+            DaemonCommand::DbQuery {
+                ranking: Ranking::Exact,
+                ..
+            }
+        ));
+        assert_eq!(exact.access_tier(), AccessTier::Agent);
+        assert!(parse(serde_json::json!({"text": "t", "ranking": "index"})).is_err());
+    }
+
     #[test]
     fn the_figure_budget_is_what_the_deadline_leaves_past_the_margin() {
         use std::time::Duration;
@@ -8697,6 +8732,7 @@ mod tests {
             false,
             false,
             11,
+            Ranking::Auto,
         )
         .await
         .unwrap_err();
@@ -8715,6 +8751,7 @@ mod tests {
             false,
             false,
             10,
+            Ranking::Auto,
         )
         .await
         .unwrap_err();

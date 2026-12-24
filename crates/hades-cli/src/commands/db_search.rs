@@ -57,6 +57,7 @@ pub async fn run_query(
             // Range-checked by the shared handler, so the CLI refuses an
             // out-of-range value with the same error the daemon and MCP give.
             figure_limit: Some(figure_limit),
+            ranking: Default::default(),
         },
     )
     .await?;

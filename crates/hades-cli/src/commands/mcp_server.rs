@@ -1718,6 +1718,7 @@ impl HadesMcpServer {
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
+                ranking: Default::default(),
             },
         )
         .await
