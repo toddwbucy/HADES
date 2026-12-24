@@ -8,23 +8,17 @@ In this document "the person" is the user who owns the database. "The agent" is 
 
 The 2026-12-18 sketch starts every session here: "Every session starts from the wide view of the graph. Clicking a node drops the user straight into that node's neighborhood. There the user selects items and adds them to the workspace, closes that part of the graph, zooms back out wide, dives into a different region, and adds more." It also keeps two surfaces apart: "The whole graph is where you look. The workspace is where you think."
 
-The viewer today loads one named graph whole and draws every node. It refuses a graph of more than 50,000 documents (`assemble.rs:323-336`). Three things end that way of working.
+The viewer today loads one named graph whole, and refuses one of more than 50,000 documents (`assemble.rs:323-336`). Three things end that way of working.
 
-- The g13 design puts a node for every folder and file of the home folder into the user's database. That is about 41,600 files with the default skips, and close to a million without them.
-- The g9 design moves the viewer to the user's machine. Every byte of graph data then crosses the network, in MCP replies of at most 2 MiB. g9 removes the whole-graph load and names g11 as the owner of that gap (g9 design, 5.2).
-- A user's database will hold at least three named graphs: the map, the code graph and the authored notes. g12 adds a fourth for saved workspaces. The viewer shows one named graph at a time. No backend call follows a node from one named graph into another.
-
-So after g9 and g13 a person cannot see their database as a whole, and cannot walk from a folder to the code and the notes that hang on it. g8 gives the things found on such a walk a place to go.
+- g13 puts a node for every folder and file of the home folder into the user's database: about 41,600 files with the default skips, and close to a million without them.
+- g9 moves the viewer to the user's machine. All graph data then crosses the network, in MCP replies of at most 2 MiB. g9 removes the whole-graph load and names g11 as the owner of that gap (g9 design, 5.2).
+- A user's database will hold four named graphs: the map, the code graph, the authored notes and the saved workspaces. The viewer shows one at a time, and no backend call follows a node from one into another.
 
 Decided, and not reopened here:
 
 - The home folder is the backbone of a user's database. "map everything, ingest by choice" (owner, 2026-12-22).
-- The first use of the map is asking what is where (owner's pick on `g13-first-use`, 2026-12-24). So the folder tree has to be useful before anything is read.
-- A chosen file is uploaded and the backend keeps one copy (pick on `g13-content-path`, 2026-12-24).
-- Workspace data lives in the user's one database (pick on `g8-where-data-lives`, 2026-12-24).
+- The first use of the map is asking what is where (pick on `g13-first-use`, 2026-12-24). So the folder tree has to be useful before anything is read.
 - Each user has a second ArangoDB account that only agents use. It reads the graph and writes the workspace collections, and ArangoDB refuses its writes to the graph. The HADES tier check is the first wall and that account is the second (pick on `g8-agent-wall`, 2026-12-24).
-- Only the Claude Code sessions the person picks in the front end receive the view (pick on `g9-paired-sessions`, 2026-12-24).
-- The tunnel viewer on the backend host goes as soon as search and the graph work over MCP (pick on `g9-tunnel-retire`, 2026-12-24).
 - The agent proposes and the person commits (2026-12-18). Pins do not move the person's view (`docs/frontend-workspace.md:113`).
 - HADES is the library and MCP is its catalog (2026-12-19).
 - A browser front end on WebGL. No native app.
@@ -45,21 +39,21 @@ Decided, and not reopened here:
 ### Non-goals
 
 - The document view, and collecting a passage from inside a document (g10).
+- The workspace panel. The g10 design owns it (5.6).
 - Saving a workspace as a node (g12).
 - Vector-index search (s32). Navigation does not need it. It follows stored rows and edges. A search hit is one way into the map, through `db_query` as today.
-- Proposing a link by drawing it between two nodes. g8's `propose` exists, and the gesture can come later.
+- A nested map that shows several levels at once. It can replace the one-level view later with no change to the backend.
+- Starting a read (upload and ingest) from the screen.
+- Proposing a link by drawing it between two nodes.
 - A view of what changed since a date. g13's `home_list` answers that as a list.
 - Groups made by clustering, and positions taken from a trained embedding.
 - A path between two nodes.
-- Starting a read (upload and ingest) from the screen.
 - Changing `graph_neighbors`, `graph_traverse` or the training loader.
 - Touching `Conveyance_KG`.
 
 ### Anti-goals
 
-- A reply whose size follows the size of the database.
 - A call that makes the person wait while the backend counts a million rows.
-- A cut list that looks whole.
 - A count shown as current when it is stale.
 - A view that moves because an agent did something.
 - A group the person cannot name, such as a cluster with a number.
@@ -74,37 +68,37 @@ Viewer files are in `crates/hades-frontend/src/` and `crates/hades-frontend/web/
 
 - It loads one named graph whole: one `hades db export` per vertex collection, then the edges (`assemble.rs:314-382`). The person picks one named graph at a time (`index.html:89`, `viewer.js:131-144`).
 - The budget is 32 collections, 50,000 documents and 8 MiB. A graph over it is an error, not a partial picture (`assemble.rs:323-336`, `docs/viewer-limits.md:16`).
-- A cap per collection takes the first rows the server yields, with no order (`db_read.rs:253`). Then it keeps only the edges among those rows (`assemble.rs:280-296`).
+- A cap per collection takes the first rows the server yields, with no order (`db_read.rs:253`), and keeps only the edges among them (`assemble.rs:280-296`).
 - Nodes start on a circle. ForceAtlas2 runs in a worker for six seconds and stops (`viewer.js:228-240`, `:378-387`). sigma.js 3.0.3 draws every loaded node (`web/vendor/PROVENANCE.md`).
-- A click selects a node and dims the rest (`viewer.js:340-350`, `:779`). A double-click adds up to 100 neighbors (`viewer.js:398-432`). A right-click offers a briefing to copy, a link, the source, expand and focus (`index.html:165`). The address bar always holds a link to the view (`viewer.js:56-100`).
+- A click selects a node and dims the rest (`viewer.js:340-350`, `:779`). A double-click adds up to 100 neighbors (`viewer.js:398-432`). A right-click offers a briefing, a link, the source, expand and focus (`index.html:165`). The address bar holds a link to the view (`viewer.js:56-100`).
 - The picture only grows. Nothing closes again, and there is no way back up.
 - The tray holds six references in the tab's memory (`workspace.js:105`).
 
 **Graph reads on the backend.**
 
 - `graph_neighbors` and `graph_traverse` are agent tier (`dispatch.rs:1147-1149`). Each is one traversal of one named graph with a `LIMIT` and no `SORT` (`dispatch.rs:3475-3478`). `graph_neighbors` is the same call at depth 1 (`dispatch.rs:3570`).
-- The ArangoDB 3.12 manual (AQL, Traversals) says a traversal goes depth first by default, and that the order in which one vertex's edges are followed is undefined. So a cut result has no stated order. The reply gives no total and no way to ask for the rest.
+- The ArangoDB 3.12 manual (AQL, Traversals) says the order in which one vertex's edges are followed is undefined. So a cut result has no stated order. The reply gives no total and no way to ask for the rest.
 - When a database has more than one named graph, the caller must name one (`dispatch.rs:3394-3433`).
 - `db_lookup` reads rows by an indexed field: at most 1,000, with no order and no offset (`dispatch.rs:2229-2231`). `db_list` takes only a profile (`dispatch.rs:2319`).
-- `db_collections` and `graph_list` return the count of each collection and the edge definitions (`dispatch.rs:2146`, `:3581`).
+- `db_collections` and `graph_list` return collection counts and edge definitions (`dispatch.rs:2146`, `:3581`).
 - `db.graph.shortest_path` and the two `graph_embed` commands are agent tier and have no MCP tool (`dispatch.rs:1148`, `:1153-1154`, `docs/model-operation-vocabulary.md:59`).
 - An MCP call has 60 seconds and its reply is at most 2 MiB (`mcp_server.rs:65`, `:78`).
 
-**What the navigation can use as it is:** `graph_list`, `db_collections`, `db_get` for one node's fields, `db_query` for a way in by search, and `orient` for the database name. `graph_neighbors`, `graph_traverse` and `db_lookup` serve a small node inside one named graph. They cannot page, they state no order, and they do not cross named graphs. So they are not enough.
+**What the navigation can use as it is:** `graph_list`, `db_collections`, `db_get` for one node's fields, `db_query` for a way in by search, and `orient` for the database name. `graph_neighbors`, `graph_traverse` and `db_lookup` cannot page, state no order, and do not cross named graphs. So they are not enough.
 
 **What links what.**
 
 - Code: files, symbols and four edge collections, in the named graph `codebase_graph` (`config/schemas/codebase.yaml:75-100`).
 - Documents: no edge collection touches `documents`, `chunks` or `figures`. A passage names its document in `parent_key`. A figure names its document and its passage in `parent_key` and `chunk_key` (`db/collections.rs:61-70`, `figures.rs:165`, `:291`).
 - Authored notes: `NAME_nodes` and `NAME_edges`. An edge may end at `documents` or `codebase_files` (`dispatch.rs:3868`).
-- The map, from the g13 draft: `home_folders`, `home_files`, containing edges and reading edges, in the named graph `home_map`.
-- Saved workspaces, from the g12 draft: `saved_workspaces` and `saved_holds_edges`, in the named graph `workspace_graph`.
+- The map (g13): `home_folders`, `home_files`, containing edges and reading edges, in the named graph `home_map`.
+- Saved workspaces (g12): `saved_workspaces` and `saved_holds_edges`, in the named graph `workspace_graph`.
 
-**The training loader.** `graph::load` scans only the edge collections that `relation_order` names. It finds nodes only through those edges (`graph/loader.rs:72-74`, `:98-112`). CLAUDE.md, critical rule 4, says what follows: with an empty `relation_order` it returns no nodes at all. In a user's database `relation_order` holds the four code relations (g13 design, section 2). So the loader never sees a folder, a mapped file, a document or an authored node. It also fetches a vector for every node it found (`graph/loader.rs:186-209`), of 2,048 numbers under `config/schemas/codebase.yaml:34`. It is not a base for an overview, and this design does not call it.
+**The training loader.** `graph::load` scans only the edge collections that `relation_order` names, and finds nodes only through those edges (`graph/loader.rs:72-74`, `:98-112`). CLAUDE.md, critical rule 4, says what follows: with an empty `relation_order` it returns no nodes at all. In a user's database `relation_order` holds the four code relations (g13 design, section 2). So the loader never sees a folder, a mapped file, a document or an authored node. It also fetches a vector of 2,048 numbers for every node (`graph/loader.rs:186-209`, `config/schemas/codebase.yaml:34`). This design does not call it.
 
-**`hades-prefetch`.** It writes the loader's output to a safetensors file, splits the edges, and draws negative samples for training (`crates/hades-prefetch/src/lib.rs:1-19`, `tensor.rs:270`). `MappedGraph` maps that file into memory and reads whole tensors (`tensor.rs:709-737`). The crate has no lookup of a node's neighbors. Its graph is a flat list of edge pairs from the trained relations only. It is the wrong tool for serving an overview.
+**`hades-prefetch`.** It writes the loader's output to a safetensors file, splits the edges, and draws negative samples for training (`crates/hades-prefetch/src/lib.rs:1-19`, `tensor.rs:270`). `MappedGraph` maps that file into memory and reads whole tensors (`tensor.rs:709-737`). It has no lookup of a node's neighbors, and its graph holds the trained relations only. It is the wrong tool for an overview.
 
-**Graph embeddings.** `graph-embed train` writes a `structural_embedding` of 128 numbers by default onto each node the loader saw (`graph_embed.rs:16`, `graph/export.rs:1-6`). `graph_embed.neighbors` compares one vector with every row of every document collection, inside AQL (`dispatch.rs:3085-3113`). A user who never trained has no such vector. In a user's database, a user who did has one on code nodes only.
+**Graph embeddings.** `graph-embed train` writes a `structural_embedding` of 128 numbers by default onto each node the loader saw (`graph_embed.rs:16`, `graph/export.rs:1-6`). `graph_embed.neighbors` compares one vector with every row of every document collection, inside AQL (`dispatch.rs:3085-3113`). A user who never trained has no such vector. A user who did has one on code nodes only.
 
 ## 4. Approaches
 
@@ -202,9 +196,9 @@ The pass runs as the person's ArangoDB account, which owns the database. The end
 | Memory of the pass | tens of MB | 100 to 200 MB |
 | One `graph_overview` call | one indexed read of the children, one summary row for each, one indexed read of the links | the same |
 
-The edge figure takes one known code graph of 13,000 edges (`config/schemas/codebase.yaml:14`) times ten. The folder count at a million files is a guess. Step 1's check measures all of it.
+The edge figure is one known code graph of 13,000 edges (`config/schemas/codebase.yaml:14`) times ten. The folder count at a million files is a guess. Step 1's check measures all of it.
 
-The s33 export takes every collection, so it takes these two as well. That does no harm. After a restore the pass makes them again.
+The s33 export takes these two collections with the rest. After a restore the pass makes them again.
 
 ### 5.3 `graph_overview`
 
@@ -247,18 +241,15 @@ The reply, in short:
 }
 ```
 
-- **`place` and `groups`.** A place is a list of group ids, top first. `groups` gives the name of each id once.
-- **What a group's children are.** The top: the top folders and files of the home folder, then one group for each collection outside the map. A folder: its folders, then its files, each by name. A code file: its symbols by line. A document: its passages in order, then its figures. A collection: its rows by key.
 - **Counts on a child.** A folder's come from the summary. A file's own counts (symbols, passages, figures, links) are read live for the page. A closed folder carries its reason and no counts.
-- **Links.** The stored counts between two children, largest first. For a code file or a collection, the links among the rows of the page are read live.
-- **What is around a group.** `beside` gives the stored links between this group and each group next to it under the same parent, largest first. `links_out` counts every link that leaves the group. Links to groups farther away are counted higher up, at the lowest group that holds both ends.
+- **Links read live.** For a code file or a collection, the links among the rows of the page are read live. Nothing is stored for them.
+- **Links to groups farther away** than `beside` shows are counted higher up, at the lowest group that holds both ends.
 - **A database with no map** answers with `grouping: "collection"`. Each collection is a child with its live count. Each relation is one link with its edge count. It needs no summary.
 - **The cursor** is a position in the stated order. It does not depend on the summary. A row added or removed between two calls shows in the later page or not at all.
-- **Refused:** a `group` that is not a folder, a file that was read or a collection of this database. A `limit` of 0 or over 500. A cursor that this tool did not give for this group.
 
 The tool text, in catalog voice:
 
-> One group of a database and what it holds. With no `group`: the top of the database, which is the top folders of the home map and one group for each collection outside the map. A folder holds its folders, then its files, each by name. A file that was read holds its symbols by line, or its passages in order and then its figures. A collection holds its rows by key. Each folder carries counts of everything below it: files by state and by route, bytes, documents, code files, passages, symbols and figures. `links` counts the edges that join two children, by relation, largest first. `beside` counts the edges between this group and each group next to it under the same parent. `links_out` counts every edge that leaves the group. The counts and links come from a stored summary, so a call reads one page of rows whatever the size of the database. The server makes it again after the map, a reading or a link changes, and `summary.stale` is true until then. A database with no home map is grouped by collection, with live counts. `state` keeps only files in the named states, and folders that hold such a file. At most `limit` children per call (default 100, most 500). `children_total` is the full count and `more` is the cursor for the next page. At most `link_limit` links (default 50, most 200), and `links_total` is the full count. `place` lists the groups above this one, top first, and `groups` names them. Refused: a `group` that is not a folder, a file that was read or a collection of this database, a `limit` of 0 or over 500, and a cursor that was not given for this group.
+> One group of a database and what it holds. With no `group`: the top of the database, which is the top folders and files of the home map and one group for each collection outside the map. A folder holds its folders, then its files, each by name. A file that was read holds its symbols by line, or its passages in order and then its figures. A collection holds its rows by key. Each folder carries counts of everything below it: files by state and by route, bytes, documents, code files, passages, symbols and figures. `links` counts the edges that join two children, by relation, largest first. `beside` counts the edges between this group and each group next to it under the same parent. `links_out` counts every edge that leaves the group. The counts and links come from a stored summary, so a call reads one page of rows whatever the size of the database. The server makes it again after the map, a reading or a link changes, and `summary.stale` is true until then. A database with no home map is grouped by collection, with live counts. `state` keeps only files in the named states, and folders that hold such a file. At most `limit` children per call (default 100, most 500). `children_total` is the full count and `more` is the cursor for the next page. At most `link_limit` links (default 50, most 200), and `links_total` is the full count. `place` lists the groups above this one, top first, and `groups` names them. Refused: a `group` that is not a folder, a file that was read or a collection of this database, a `limit` of 0 or over 500, and a cursor that was not given for this group.
 
 ### 5.4 `graph_around`
 
@@ -302,14 +293,12 @@ The reply, in short:
 }
 ```
 
-- **It crosses named graphs.** It follows every link collection of the database in one call. A document then shows the notes that cite it, and a code file shows its imports.
-- **Place, not links, carries containment.** The folder of a file, the file of a symbol and the document of a passage are in `place`. `groups` names each id once, as in `graph_overview`.
-- **The order when the count is cut.** Nearer nodes come first. At one distance the order is relation name, then edge key. `limit` is shared evenly among the relations at the node, and what one relation leaves goes to the others. So one relation with 3,000 edges does not hide the rest.
-- **The total is always stated.** `relations` gives each relation's total and how many came back.
-- **Asking for more.** At depth 1, `more` is the cursor for the next page. Naming one relation in `relations` pages through that relation alone. A deeper call that is cut lists the nodes it did not expand in `unexpanded`. A call on one of those nodes continues from there.
-- **Each returned node** carries its own place and a count of its links, counted up to 100. The viewer shows that count as "+12" on a node whose links are not on screen.
-- **`depth` 0** returns the node, its place and its totals. The viewer uses it to find where a search hit, a pin or a workspace item sits.
-- **Refused:** a node that does not exist. A `depth` over 3. A `limit` of 0 or over 500. A relation that is not an edge collection of this database, with the held relations named.
+- **It crosses named graphs.** A document then shows the notes that cite it, and a code file shows its imports.
+- **The cut.** `limit` is shared evenly among the relations at the node, and what one relation leaves goes to the others. So one relation with 3,000 edges does not hide the rest.
+- **Asking for more.** At depth 1, `more` is the cursor for the next page. Naming one relation in `relations` pages through that relation alone. A call on a node listed in `unexpanded` continues from there.
+- **The link count on a returned node** is what the viewer shows as "+12" on a node whose links are not on screen.
+- **`depth` 0** is how the viewer finds where a search hit, a pin or a workspace item sits.
+- **A refused relation** comes back with the names of the relations the database holds.
 
 The tool text:
 
@@ -321,9 +310,7 @@ For a client with an account, both tools run in its own database and no other (s
 
 ### 5.5 The wide view and the dive
 
-(depends on g11-wide-view-shape)
-
-The graph page opens on the top of the database. There is no graph picker and no load limit.
+The graph page opens on the top of the database and shows one level at a time. There is no graph picker and no load limit.
 
 **State 1: the wide view.**
 
@@ -389,10 +376,10 @@ Home / Projects / HADES / crates / hades-core / src / dispatch.rs    [Up]
 ```
 
 - A code file opens into its symbols, with the calls among them.
-- A click selects a node. The panel at the right shows its fields from `db_get`, and its relations with their totals.
+- A click selects a node. The inspector at the right shows its fields from `db_get`, and its relations with their totals.
 - A double-click on a node fetches `graph_around` for it. Neighbors that live in the open group are joined to it. A neighbor from elsewhere is drawn outside the group, with its place as its label.
 - A double-click on a neighbor from elsewhere is a jump. The view goes to that node's own place.
-- A document does not open into passages here. Its panel shows its counts and a control that opens it in the document view (g10).
+- A document does not open into passages here. The inspector shows its counts and a control that opens it in the document view (g10).
 
 **What is fetched and what is kept.**
 
@@ -415,22 +402,37 @@ The page never draws more than 600 nodes. When an expansion would pass that, the
 - Positions repeat. The page places groups from their names and a fixed number of layout passes. The same group lands in the same spot each time, as long as its siblings do not change.
 - The address bar holds a link to the level and the selected node (`?at=` and `node=`). The `graph=` part of today's link goes away.
 - Any node can show its place, and any place is one click away.
-- Nothing moves unless the person moves it. After an agent's tool call the page reads the workspace again. It fetches the overview again only when the summary has a new revision, and it stays at the same level.
+- Nothing moves unless the person moves it. After an agent's tool call the page fetches the overview again only when the summary has a new revision, and it stays at the same level.
 
-**How the tree and the knowledge graph appear together.** The tree is the ground and the links are the roads. A folder is where things are. Its ring says how much of it is in the graph. A document, a code file, a symbol and a note are nodes. The lines are imports, calls and authored links, counted between groups and drawn one by one between nodes. A mapped file and its reading are one node on screen. Passages and figures are not nodes in this view. Their document counts them, and the document view shows them.
+**How the tree and the knowledge graph appear together.** The tree is the ground and the links are the roads. A folder is where things are. Its ring says how much of it is in the graph. A document, a code file, a symbol and a note are nodes. The lines are imports, calls, authored links and a saved workspace's holds, counted between groups and drawn one by one between nodes. A mapped file and its reading are one node on screen. Passages and figures are not nodes in this view. Their document counts them, and the document view shows them.
+
+**Choosing on the map.** The right-click menu on a folder or a file has "Choose for reading" and "Remove the choice". Each calls g13's `home_choose` through one fixed route, with the person's credential. The node then shows as chosen and not yet read. Reading still starts from the mapper's command (g13). An agent's entry is refused `home_choose`.
 
 ### 5.6 Collect
 
 - **What can be picked.** Any node on screen: a folder, a file, a symbol, an authored node. Also a line between two nodes, which is an edge row. A line between two groups is a count and cannot be picked.
-- **The gesture.** A click selects one. Shift-click adds or removes one. Shift-drag draws a box and selects what is inside. The `c` key, the Collect button, or the menu entry "Collect into" puts the selection into the open workspace.
-- **The call.** One g8 `add` (`workspace.write`, workspace tier) with one item for each picked thing, at most 100 in one call. The viewer sends it with the person's credential, through one fixed route behind the write gate (g9 design, 5.2).
+- **The gesture.** A click selects one. Shift-click adds or removes one. Shift-drag draws a box and selects what is inside. The `c` key, the Collect button, or the menu entry "Collect" puts the selection into the open workspace.
+- **The call.** The graph page hands the picked ids to the workspace panel. The panel sends one g8 `add` (`workspace.write`, workspace tier) with one item for each, at most 100 in one call. It goes with the person's credential, and the person's account writes it.
 - **What an item points at.** The row's id. A file that was read is collected as its document or code file, since that is the row that links and highlights attach to. A folder, or a file that is only mapped, is collected as its map row.
 - **A folder is one item.** It points at the folder. It does not add the files below it.
-- **With no workspace open,** Collect first shows g8's `list` and a field for a new name, which calls `create`.
-- **The panel.** The workspace panel takes the place of the reference tray. It lists the items and the pins from g8's `state`. A click on one jumps to its place. Remove calls g8's `remove`. "Copy context for agent" goes away: the agent reads the workspace itself.
-- **Marks.** A node that the open workspace holds wears a mark while that workspace is open.
-- **Who did it.** Each entry shows who added it. An entry that an agent added shows both names, such as "reader, acting for laptop". The person's collect is written by the person's account. An agent's is written by the agent account, which can write the workspace collections and nothing else.
-- **A saved workspace on the map** (g12) is a node. Its panel has a control that opens the workspace of the same id.
+- **Marks.** A node on screen that the open workspace holds wears a mark. A pinned node wears another.
+- **A saved workspace on the map** (g12) is a node. The inspector has a control that opens the workspace of the same id.
+
+**The workspace panel is one component, and the g10 design owns it.** This is the controller's call, for the owner to check. The panel shows a workspace's documents, items, pins and proposals in one list with filters. g11 designs no second panel, and the reference tray on the graph page gives way to g10's. g11 adds two things to it:
+
+1. A "show on the map" action on any entry that points at a row.
+2. The panel is the target of a collect.
+
+What g11 needs the panel to expose to the graph page:
+
+| The panel gives | The graph page uses it to |
+| --- | --- |
+| The id of the open workspace, or none | Know where a collect goes |
+| A way to open or make a workspace when none is open | Finish a collect that began with none open |
+| `collect(ids)`: it sends the one g8 `add`, and says which were added and which were already held | Collect, with no second g8 client on the page |
+| The row ids the open workspace holds as live items and pins, each marked item or pin, and seen or unseen | Mark collected and pinned nodes |
+| A signal when that set changes, by the person or by an agent | Redraw the marks |
+| "Show on the map" on an entry, which passes the row's id | Jump to that node's place (5.5) |
 
 ### 5.7 The agent's side
 
@@ -446,11 +448,11 @@ The page never draws more than 600 nodes. When an expansion would pass that, the
 | g8 `commit` | no | yes |
 | g13 `home_choose` | no | yes |
 
-Navigation fits behind both walls with nothing new. Both tools only read. The summary pass runs as the person's account and never starts for an agent's read. An agent collects through g8's `add`, which writes workspace rows and never the graph.
+Both tools only read. An agent collects with g8's `add`. g8 records it as this agent, acting for this user, and the agent account writes it.
 
 **What it gets back.** The same reply as the viewer, byte for byte. That includes the name of every mapped folder and file that is not closed or private (g13 design, section 8).
 
-**How a paired session knows what the person is looking at.** A paired session is one the person picked in the front end. The g9 packet has a graph line that g11 owns. It becomes two lines:
+**How a paired session knows what the person is looking at.** A paired session is one the person picked in the front end. The g9 design owns the packet. It is deciding what a packet may say about where the person is (a name, a key or a path), because the packet goes to a model. g11 wants to send two lines:
 
 ```
 graph region: home_folders/91bc "HADES", 4 groups and 3 nodes on screen
@@ -459,9 +461,10 @@ graph selection: codebase_symbols/abc123 "dispatch", and 2 more
 
 - The region is the open group: its id, and its own name as a quoted string cut to 200 characters. At the top it reads `graph region: top of laptop_kb`.
 - The selection lists up to five ids, then a count.
-- The lines carry no path. The agent can pass the region's id to `graph_overview` and get what the screen shows.
+- The lines carry no path.
+- The folder name and the label of a selected node are subject to g9's rule. If g9 rules names out, each line carries the id alone. `graph_overview` and `db_get` return the name for an id.
 
-**How an agent points the person at something.** It adds a g8 pin on a node. The panel lists unseen pins, and a pinned node on screen wears a mark. The person clicks the pin to go there. The view does not move by itself.
+**How an agent points the person at something.** It adds a g8 pin on a node. The workspace panel lists it, and a pinned node on screen wears a mark. The person goes there with "show on the map". The view does not move by itself.
 
 ### 5.8 Answer to g13
 
@@ -475,83 +478,49 @@ The g13 design lists what it expects the screens to need (its section 10).
 | What appeared, changed or went since a date | Not in the wide view. `home_list` answers it as a list |
 | The choices, and what each covers | A folder with a choice is marked. `chosen` counts the files a choice covers |
 
-What g11 needs from g13 in return:
+What g11 needs from g13 in return. The g13 design at `b82de82` takes each one:
 
-1. The map's revision can be read by the summary code.
-2. Each g13 handler that changes the map, a reading or a choice makes one call that marks the summary as old. g11 writes that call.
-3. `config/schemas/home.yaml` gains the two `hades_nav_` collections.
-4. The code that says which files a set of choices covers can be called from the summary.
+1. The map's revision can be read by the summary code. It is one number on the root folder's row.
+2. Each map handler makes one call that marks the summary as old. g11's first step adds it.
+3. `config/schemas/home.yaml` gains the two `hades_nav_` collections, in g11's first step.
+4. The code that says which files a set of choices covers can be called from the summary. It comes with g13's second step, and the `chosen` count comes with it.
 5. The field names in the g13 design's section 1 stay as written: `parent`, `name`, `state`, `route`, `size`, `closed`.
-
-### 5.9 Documents
-
-- `docs/model-operation-vocabulary.md`: the two operations and the coverage rows.
-- `docs/daemon-protocol.md`: the two commands.
-- `docs/frontend-workspace.md` and `docs/viewer-limits.md`: the wide view, the dive, the limits, and the tray's end.
-- `CHANGELOG.md`.
+6. `home_choose` can be called from a route of the viewer. g13's second step builds the operation, and g11 adds the route.
 
 ## 6. Decisions for Todd
 
-### The shape of the wide view
+Decided. Nothing is open.
 
-This is the first screen of the product, and the part of g11 you will look at most. Both shapes use the same two tools and the same summary, so the backend does not change. Your answer sets how much new drawing code the screen step carries. I recommend one level first. It can be built on the renderer the viewer has, and a nested map can replace it later without a change to the backend.
-
-```decision g11-wide-view-shape
-question: Does the wide view show one level at a time, or a nested map of several levels at once?
-options:
-- one-level: The screen shows one group's members as nodes and lines, like today's graph. A breadcrumb and the siblings on the rim say where it sits. It reuses today's renderer and layout and is the smallest build.
-- nested-map: Folders are discs inside their parent's disc, always in the same spot. Diving zooms in, and two or three levels show at once. It costs a packing layout and nested drawing that the viewer does not have, about one more build step.
-recommend: one-level
-about: s25
-```
-
-With `one-level` the design stands as written. With `nested-map`:
-
-- Part 5.5 changes. Positions come from packing children inside their parent. A dive is a zoom. The rim is not needed, since the siblings stay in view.
-- Build step 3 splits in two: the layout first, then the dive.
-- Parts 5.1 to 5.4, 5.6 and 5.7 do not change.
-
-### Choosing on the map
-
-The map is where you will see what is read and what is not. The g13 design gives choosing to a command in the terminal. Your answer says whether the map is also where you choose, and how far g11 reaches into g13's ground.
-
-```decision g11-choose-on-map
-question: Should the map let you choose a folder or a file for reading, or only show what is chosen?
-options:
-- show-only: The map shows what is chosen, read and drifted. Choosing and reading stay in the mapper's commands from g13. Nothing in g11 waits on g13's choice step.
-- choose: A menu entry on a folder or a file calls g13's home_choose, and the map shows it as chosen and not yet read. Reading still starts from the mapper's command. It costs one route, and step 4 waits on g13's second step.
-- choose-and-read: As choose, plus a Read control. The viewer runs g13's upload and ingest loop and shows its progress. It costs one more build step, and the viewer holds a long job.
-recommend: choose
-about: s25
-```
-
-The rest of this design assumes `choose`. With `show-only`, the menu entry and its route are not built, and step 4 does not wait on g13's second step. With `choose-and-read`, a fifth step moves g13's loop into the viewer process.
+| Question | Pick | Date |
+| --- | --- | --- |
+| Does the wide view show one level at a time, or a nested map of several levels at once? (`g11-wide-view-shape`) | `one-level`. The screen shows one group's members as nodes and lines. A breadcrumb and the siblings on the rim say where it sits. | 2026-12-24 |
+| Should the map let you choose a folder or a file for reading, or only show what is chosen? (`g11-choose-on-map`) | `choose`. A menu entry on a folder or a file calls g13's `home_choose`. Reading still starts from the mapper's command. | 2026-12-24 |
 
 ## 7. Calls of mine
 
-Todd has not ruled on these. Each can be changed before a plan is written.
+**The controller's call, for the owner to check:** the workspace panel is one component and the g10 design owns it (5.6).
+
+Todd has not ruled on the rest. Each can be changed before a plan is written.
 
 1. **Groups are folders.** Collections are the fallback. Clusters are not used, since a cluster has no name and moves.
-2. **Two new tools. `graph_neighbors` and `graph_traverse` stay as they are.** Changing their replies would break their callers. Removing `graph_neighbors` later is its own small step.
+2. **Two new tools. `graph_neighbors` and `graph_traverse` stay as they are.** Changing their replies would break their callers.
 3. **A stored summary, made whole again when writes settle** (approach B). Counts kept in step by each handler would go wrong for good on one missed write.
 4. **The summary lives in the user's database, in two `hades_nav_` collections.** It is made from the rest, so losing it costs one pass.
-5. **A read never waits for the pass.** It answers from what is stored and marks it stale. A wait of a minute on the first screen is worse than an old count that says it is old.
-6. **Only a write, or a read by the person's entry, starts the pass. An agent's read never does.** The agent account cannot write the summary, and a read that causes a write as someone else is a surprise.
+5. **A read never waits for the pass.** An old count that says it is old is better than a wait of a minute on the first screen.
+6. **Only a write, or a read by the person's entry, starts the pass.** The agent account cannot write the summary.
 7. **A quiet time of 30 seconds before the pass.** A map run sends many batches, and one pass at the end is enough.
 8. **Containment is place and never a link.** One rule for five relations keeps the tree and the links apart.
-9. **A file and its reading are one node on screen.** The tools keep them as two rows and never merge them.
+9. **A file and its reading are one node on screen.** The tools keep them as two rows.
 10. **A document is a leaf in the graph view.** No edge touches a passage, so a dive into passages would show nodes with no lines. `graph_overview` still lists them, for an agent.
 11. **A trained embedding places nothing.** It covers code nodes only, and a user who never trained has none. So that user loses nothing.
 12. **Positions come from names and a fixed number of layout passes.** The six-second worker run gives a new picture each time.
-13. **The limits:** 100 and 500 children, 50 and 200 links, 50 and 500 neighbors, depth 3, 600 nodes on screen.
+13. **The limits:** 100 and 500 children, 50 and 200 links, 50 and 500 neighbors, depth 3, 100 items in one collect, 24 on the rim, 600 nodes on screen.
 14. **Over the limit is refused, not cut down.** This follows the rule for search limits (`dispatch.rs:55-70`).
 15. **A collected folder is one item.** Adding every file below it is a different act and can come later.
 16. **A collected file that was read points at its document or code file.** Links and highlights attach to that row.
-17. **The tray, the graph picker and the load limit leave the graph page.**
-18. **The Outline and Glossary tabs list what is on screen.** They read a whole loaded graph today, and g9 ends that. The step 3 plan says whether they stay.
-19. **Each dive is one entry in the browser's history.** Back is then the way up that people already know.
-20. **The packet names a region by id and folder name, never by path.** The g9 design keeps paths out of the packet.
-21. **Both commands get a CLI form under `hades db graph`,** as traverse and neighbors have. The checks can then be run by hand.
+17. **The graph picker and the load limit leave the graph page.** The Outline and Glossary tabs list what is on screen, and the step 3 plan says whether they stay.
+18. **Each dive is one entry in the browser's history.** Back is then the way up that people already know.
+19. **Both commands get a CLI form under `hades db graph`,** as traverse and neighbors have. The checks can then be run by hand.
 
 ## 8. Checks
 
@@ -589,8 +558,10 @@ Todd has not ruled on these. Each can be changed before a plan is written.
 3. Three dives reach a file. Back comes up one level each time.
 4. After a folder is read: the wide view shows lines between folders. A dive reaches a symbol. A double-click shows its callers, each with its place.
 5. Three nodes are selected and collected. Claude Code lists the three items from the workspace.
-6. Claude Code adds an item. The panel shows it within three seconds, as "reader, acting for laptop". The view did not move.
-7. In a paired session the next prompt carries the two graph lines.
+6. Claude Code adds an item on a node that is on screen. The workspace panel lists it and the node wears its mark, within three seconds. The view did not move.
+7. In a paired session the next prompt carries the graph lines, in the form g9's rule allows.
+8. "Show on the map" on a workspace item jumps to that node's place.
+9. A folder chosen on the map shows as chosen and not yet read.
 
 ## 9. Proposed build steps
 
@@ -602,14 +573,14 @@ Todd has not ruled on these. Each can be changed before a plan is written.
    Touches: `nav/`, `dispatch.rs`, `mcp_server.rs`, `mcp_protocol_tests.rs`, `db_graph.rs`, the end of an ingest job, the handlers that write authored links, `scripts/check_mcp_workflow.py`, the same documents.
    `graph_around` needs no other goal. The link counts show on the laptop once something is read (g13's third step).
    Check: isolated tests 6 and 7 pass. The scale check passes with the link edges.
-3. **The wide view and the dive in `hades-viewer`** (depends on g11-wide-view-shape).
-   Touches: `crates/hades-frontend/src/` (two fixed routes), `web/viewer.js`, `web/index.html`, `web/workspace.js`, `web/tests/`, `docs/frontend-workspace.md`, `docs/viewer-limits.md`.
+3. **The wide view and the dive in `hades-viewer`.**
+   Touches: `crates/hades-frontend/src/` (two fixed routes), `web/viewer.js`, `web/index.html`, `web/tests/`, `docs/frontend-workspace.md`, `docs/viewer-limits.md`.
    Needs g9's second step and step 1 here. The folder levels need only step 1. Expanding a node needs step 2.
    Check: the viewer smoke test passes. Laptop checks 2 and 3 pass, and check 4 once a folder is read.
-4. **Collect, choosing, and the packet's graph lines** (depends on g11-choose-on-map).
-   Touches: `crates/hades-frontend/src/` (routes for collect, workspaces and choose), the workspace panel in `web/`, the packet code from g9's third step, `docs/frontend-workspace.md`.
-   Needs g8's first step, g9's third step and g13's second step.
-   Check: laptop checks 5 to 7 pass. A folder chosen on the map shows as chosen and not yet read.
+4. **Collect, choosing, and the packet's graph lines.**
+   Touches: `crates/hades-frontend/src/` (the route for choosing, and the view report), `web/viewer.js`, the two additions to g10's workspace panel, the packet code from g9's third step, `docs/frontend-workspace.md`.
+   Needs g8's first step, g9's third step, g13's second step, and the g10 step that builds the workspace panel.
+   Check: laptop checks 5 to 9 pass.
 
 ## Needs from g8
 
@@ -618,34 +589,33 @@ The g8 draft does not have these. Navigation needs them.
 1. **`add` takes up to 100 entries in one call,** under one request id, and adds all or none. A box around 40 nodes is then one call and cannot half happen.
 2. **An item, and a pin, may point at any row the map shows:** a folder, a mapped file, a document, a code file, a symbol, a passage, a figure, an authored node, and an edge row of any relation. The draft says "something the library holds" and gives no list. Today's tray takes edges (`web/workspace-model.js:53`).
 3. **A stated result for adding a pointer the workspace already holds** as a live item with no excerpt. Navigation needs the call to return the entry that exists and add nothing. Collect is then safe to repeat.
-4. **A read that returns only the pointers of a workspace's live items and pins, in pages.** The view marks collected and pinned nodes from it. `state` returns whole entries, and a workspace of several thousand items will not fit one bounded reply.
-5. **Each entry that a read returns names who added it:** the entry name, and for an agent the user it acts for. The draft records them (its parts 2 and 4). It does not say the reads return them.
+4. **A read that returns only the pointers of a workspace's live items and pins, in pages.** The panel gives the map its marks from it. `state` returns whole entries, and a workspace of several thousand items will not fit one bounded reply.
 
-Navigation does not need: a field for where an item was found, a new operation for a group, or any change to the tiers. A node's place is read from the map when it is shown, so it stays right after a move.
+Navigation does not need: a field for where an item was found, a new operation for a group, or any change to the tiers. A node's place is read from the map when it is shown, so it stays right after a move. Showing who added an entry is the panel's work, so that need is g10's.
 
 ## Assumes from other goals
 
 - **g7 (s34 to s36).** A client reads its own database and no other. Group and node ids need no further check. The endpoint holds each user's ArangoDB account.
 - **g8.** Workspace data sits in the user's one database. `list`, `create`, `add`, `remove` and `state` exist. A person's entry and an agent's entry both hold the workspace tier, and an agent's entry names its user in `agent_of`. Every write by an agent records the agent and the user it acts for. The agent account can read every collection of the database. A commit, and the direct authored writes, can make the one call that marks the summary as old.
-- **g9.** The viewer is an MCP client with fixed routes and holds the person's entry. The page reports its view through `POST /api/view`. The packet has a graph line for g11 to fill, and it goes to the sessions the person picked. The viewer reads open views again after an agent's tool call. The certificate picks do not touch this design. The tunnel viewer is gone before g11's screens are built, so g11 changes one viewer and not two.
-- **g10.** A document view that opens from a `documents` id. Its "open in graph" control is a link to the graph page with `node=documents/KEY`, and the page opens at that node's place. Collecting a passage is g10's. g10 builds the list of the open workspace's documents. Step 4 here widens that list to every kind of item and to pins. The two must be one panel.
-- **g12.** A saved workspace is a row of `saved_workspaces`, and its holds are rows of `saved_holds_edges`. It then shows as a node in a collection group, with its holds as links, with no change here. The g12 draft reads those links with `graph_neighbors`. `graph_around` returns them too, across named graphs. If placement writes "similar" edges into the graph, they are one more relation among the links, and the page gets a switch that hides a relation (depends on g12-placement-writes).
-- **g13.** The collections, fields, states and choices of its draft, its picks in section 1, and the five needs in 5.8.
+- **g9.** The viewer is an MCP client with fixed routes and holds the person's entry. The page reports its view through `POST /api/view`. g9 owns the packet and rules on what it may say about where the person is. The packet goes to the sessions the person picked. The viewer reads open views again after an agent's tool call. The tunnel viewer is gone before g11's screens are built, so g11 changes one viewer and not two.
+- **g10.** A document view that opens from a `documents` id. Its "open in graph" control is a link to the graph page with `node=documents/KEY`, and the page opens at that node's place. Collecting a passage is g10's. g10 owns the workspace panel and gives the graph page what 5.6 lists. Highlight palettes are g10's and touch nothing here.
+- **g12.** A saved workspace is one row of `saved_workspaces`. A second save replaces that row. Its holds are rows of `saved_holds_edges`. It shows as a node in a collection group, with its holds as links, with no change here. Placement only suggests and writes no edge, so it adds nothing to the map. The g12 design reads a workspace's links with `graph_neighbors`. `graph_around` returns them too, across named graphs.
+- **g13.** The collections, fields, states and choices of its design, its picks in section 1, and the six needs in 5.8.
 - **g14.** s32 is not needed. A backup and an export (s33) take the two `hades_nav_` collections with the rest, and nothing depends on that.
 
 ## 10. Not verified
 
 - Nothing was run: no build, no test, no database and no service. Every claim about the code comes from reading `main` at `60b5c6a`.
 - Every figure in 5.2 and in the approaches table is an estimate. The folder count of a home with a million files is a guess.
-- The ArangoDB facts come from the 3.12 manual, read on 2026-12-24: depth first by default, the undefined order of one vertex's edges, and several edge collections in one traversal. None was tried.
+- The ArangoDB facts come from the 3.12 manual, read on 2026-12-24: the undefined order of one vertex's edges, and several edge collections in one traversal. Neither was tried.
 - The cost of the stated order at a node with very many edges. Each call sorts that node's edges by key.
 - Whether the schema file can declare an index on two fields, `parent` and `name`. Without it, a page of a very large folder sorts that folder's rows on each call.
 - Whether ForceAtlas2 with a fixed number of passes gives the same picture every time, in the vendored version 0.10.1.
 - How sigma 3.0.3 draws groups of very different sizes. It was not tried.
 - The reply sizes are arithmetic from the sketches.
 - Whether reading a handful of collection counts on each overview call is cheap enough. The plan can hold them for a few seconds.
-- The other drafts, as read: g8 at `e050cfe`, g9 at `e6f18ad`, g12 at `40c5da6`, g13 at `bffe73e`, and g10 as a file not yet committed. None is approved, and each can change.
-- The owner's picks of 2026-12-24 reached me as a summary. I did not read them on the hub.
+- The other designs, as read: g8 at `e050cfe`, g9 at `e6f18ad`, g10 at `139b32b`, g12 at `40c5da6`, g13 at `bffe73e`. Each is being revised after the owner's rulings. Of the revisions I read only the lines of g12 at `7576693` and g13 at `b82de82` that name g11.
+- The owner's picks of 2026-12-24, these two included, reached me as a summary. I did not read them on the hub.
 - The s32 and s33 designs. I searched them for the words that touch this design and did not read them whole.
 - The s34 branch, read at `5ba05c2` for the one function that builds a client's connection.
-- Whether g13's map revision and its choice code can be called from another module. g13 is not built.
+- The g10 workspace panel is not designed yet. The table in 5.6 is what g11 asks of it.
