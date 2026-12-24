@@ -1642,6 +1642,69 @@ mod tests {
         .await;
     }
 
+    /// A question to the server, not a rule yet (s35 Task 3). `rw` on `_system`
+    /// opens a new database to the shared account until its explicit `none` is
+    /// set. If ArangoDB takes that `none` before the database exists, and keeps
+    /// it, `hades user add` can grant first and leave no such window.
+    ///
+    /// The assertion is what [`FakeArango`] does today. If it fails in CI, the
+    /// `PROBE pregrant:` line holds the server's answers, and this test and the
+    /// fake are then rewritten to pin them.
+    #[tokio::test]
+    async fn server_a_grant_set_before_its_database_exists() {
+        fn text<T: fmt::Display>(result: Result<T>) -> String {
+            result.map_or_else(|e| format!("error: {e:#}"), |value| value.to_string())
+        }
+        async fn listed(arango: &RootArango, account: &str, database: &str) -> String {
+            text(arango.explicit_grants(account).await.map(|grants| {
+                grants
+                    .get(database)
+                    .map_or("no entry".to_string(), Grant::to_string)
+            }))
+        }
+
+        with_auth_server("pregrant", |fx| async move {
+            let root = Password::new(fx.root_password.clone());
+            let arango = RootArango::connect(&HadesConfig::default(), &fx.socket, root)
+                .await
+                .unwrap();
+            let (svc, pre, plain) = (fx.name("svc"), fx.name("pre"), fx.name("plain"));
+            let password = Password::new("fake-pw-svc");
+            arango.create_account(&svc, &password).await.unwrap();
+            arango.set_grant(&svc, "_system", Grant::Rw).await.unwrap();
+
+            // From here an error is an observation, so it stops nothing.
+            let put = arango.set_grant(&svc, &pre, Grant::None).await;
+            let not_found = put.as_ref().is_err_and(|e| {
+                e.chain()
+                    .filter_map(|cause| cause.downcast_ref::<ArangoError>())
+                    .any(ArangoError::is_not_found)
+            });
+            let put = text(put.map(|()| "ok"));
+            let before = listed(&arango, &svc, &pre).await;
+            let made_pre = arango.create_database(&pre).await;
+            let after = listed(&arango, &svc, &pre).await;
+            // A failed create explains the login after it, so it is shown there.
+            let login_pre = match made_pre {
+                Ok(()) => text(arango.login_works(&svc, &password, &pre).await),
+                Err(e) => format!("not made: {e:#}"),
+            };
+            let login_plain = match arango.create_database(&plain).await {
+                Ok(()) => text(arango.login_works(&svc, &password, &plain).await),
+                Err(e) => format!("not made: {e:#}"),
+            };
+
+            let line = format!(
+                "PROBE pregrant: put={put}; before={before}; after={after}; \
+                 login_pre={login_pre}; login_plain={login_plain}"
+            );
+            // Test output that is read in the CI log, like the skip line.
+            eprintln!("{line}");
+            assert!(not_found, "{line}");
+        })
+        .await;
+    }
+
     // ── the requests, without a server ─────────────────────────────
 
     /// Answers each request on a Unix socket with the next reply, and keeps
