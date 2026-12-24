@@ -19,7 +19,6 @@
 | The design says | This plan builds | Why, and what follows |
 | --- | --- | --- |
 | Section 5: a copy sits under its home path. A `move` renames the copy. | A copy's name on disk is its map key (depends on g13s2-copy-names). | The decision below. |
-| Section 6 and call 10: the next read deletes the copy of a file that is no longer chosen, and its reading stays. | Such a copy goes only when nothing in the graph was read from it. | A document in the graph then keeps the file its pictures are drawn from. In this step nothing is read, so the two rules give the same result. They part in s49. |
 | Section 5 and call 12: `ingest_start` by path is refused for an account client, and its own folder is the only one it can ingest or show pictures from. | Both stay as they are today, and move to s49. | `home_ingest` is their replacement and does not exist yet. This step only makes sure that a path can never reach a kept copy. |
 | Section 5: a request names a key, the hash and the size. | It also names the modification time. | The stamp `hashed_mtime` is then the time of the bytes that were hashed, and a file that changed after the map run is refused. |
 
@@ -84,7 +83,7 @@ Check each against the finished step 1 branch before Task 1.
 
 The owner has not ruled on these. Each can be overruled.
 
-1. **`home_choose` deletes nothing.** The changed choice is the mark. No flag is written on each file, because one choice can cover thousands of rows. A copy that is no longer chosen therefore stays on the backend until space is needed or s49 reads. I have no reason that outweighs this. The price is privacy: taking a choice back does not remove the bytes at once.
+1. **`home_choose` deletes nothing.** The changed choice is the mark. No flag is written on each file, because one choice can cover thousands of rows. A copy that is no longer chosen goes at the next read, as the design says, and until then its bytes stay on the backend.
 2. **The daemon makes a user's folder at the first upload, not at start.** A user who uploads nothing has no folder. The operator makes only the one folder above them all.
 3. **One upload call at a time for one user.** A file lock in the user's folder orders uploads, copies and deletes. So a choice taken back during an upload cannot leave a copy behind.
 4. **A part must start where the last one ended.** The backend keeps no upload record. The unfinished file's own length is the record, so a daemon restart loses nothing and there is no table to clean.
@@ -95,7 +94,7 @@ The owner has not ruled on these. Each can be overruled.
 9. **`home_list` gains `chosen: true`** and tells for each chosen file whether its copy is held. This is how the front end learns what to send. No new read tool.
 10. **The shared picture folders stay for an account client, and its own folder is added.** Documents it ingests by path keep their pictures.
 11. **`map upload` runs a map pass first.** The rows are then fresh, and a file is opened only when this run's own walk saw it. So the backend cannot name a file that is hidden, closed or private.
-12. **A copy is removed at two moments in this step:** after a `home_apply` that removed its row, and when a new upload finds no room. s49 adds the third, the start of a read.
+12. **The design's "next read" is s49's:** `home_ingest` calls the sweep as part of a read. In this step the sweep runs after a `home_apply` that removed rows, and when a new upload finds no room. A way for the person to run the sweep before s49 would be useful for privacy. It is not built here.
 13. **`rustix` becomes a direct dependency** of `hades-core` and `hades-frontend`. The other way is `unsafe` calls through `libc` for each file operation.
 
 ## Review Focus
@@ -103,7 +102,7 @@ The owner has not ruled on these. Each can be overruled.
 1. **No client text becomes a path.** Look for any `join`, `format!` or `openat` in `home/files.rs` that takes a value other than a `MapKey` or a constant. Pinned by `a_map_key_is_the_only_name_a_copy_can_have` (Task 4).
 2. **A planted link or folder.** At the user's folder, at `home`, at the unfinished name and at the final name. Pinned by the four `a_planted_*` tests (Task 4).
 3. **Refused before any byte.** Not chosen, wrong tier, another database: no file and no folder is made. Pinned by `a_file_that_no_choice_covers_is_refused_and_no_folder_is_made` (Task 5), `home_put_from_a_read_entry_touches_nothing` (Task 7) and `account_wall_user_files` (Task 8).
-4. **A choice taken back while its file is being sent.** The next part is refused and no copy stays. Pinned by `a_choice_taken_back_between_two_parts_leaves_no_copy` (Task 5). A copy with a reading is never removed. Pinned by `a_copy_that_something_was_read_from_stays` (Task 5).
+4. **A choice taken back while its file is being sent.** The next part is refused and no copy stays. Pinned by `a_choice_taken_back_between_two_parts_leaves_no_copy` (Task 5).
 5. **No ingest by path reaches a kept copy,** whoever asks. Pinned by `a_shared_folder_that_overlaps_the_user_files_stops_startup` and `no_ingest_by_path_reaches_the_user_files` (Task 6), and block 6 of `account_wall_user_files` (Task 8).
 6. **A full disk or a full quota** leaves the old copy whole. Pinned by `a_part_past_the_quota_is_refused_and_the_old_copy_stays` (Task 4).
 7. **A file that changes while the front end reads it.** Pinned by `a_file_that_changed_since_the_walk_is_not_sent` and `a_file_swapped_for_a_link_is_not_opened` (Task 10).
@@ -510,12 +509,10 @@ pub struct PutParams {
 // home/put.rs
 pub async fn put(pool: &ArangoPool, params: PutParams) -> Result<Value, HandlerError>;
 pub const SWEEP_BUDGET: Duration = Duration::from_secs(10);
-/// Delete the copies that no choice covers and that nothing was read from. `only` limits it to
+/// Delete the copies that no choice covers. What was read from them stays. `only` limits it to
 /// these keys. It starts no new group after `budget`. Returns how many went.
 pub async fn sweep(pool: &ArangoPool, files: &UserFiles, only: Option<&[String]>, budget: Option<Duration>)
     -> Result<u64, HandlerError>;
-/// Of these map keys, the ones that something in the graph was read from. s49 extends this one.
-async fn read_from(pool: &ArangoPool, keys: &[String]) -> Result<HashSet<String>, HandlerError>;
 
 // dispatch.rs, HandlerError. Code: UPLOAD_REFUSED
 #[error("{reason}: {detail}")]
@@ -548,14 +545,12 @@ The lookup by hash reads only the caller's own database. A file that another use
 
 **Blocking work** runs in `spawn_blocking`. `OpenHome` moves into each such call and comes back with the result. So when a request is cut off at 60 seconds, the lock is held until the write has ended.
 
-**`sweep`.** With no folder it returns 0. It takes keys 2,000 at a time. For each group it opens the folder, which takes the lock, reads the rows, the folders above, the choices and `read_from`, then removes. It then sets `kept_at` to nothing on the rows it emptied. A copy goes when nothing was read from it, and:
+**`sweep`.** With no folder it returns 0. It takes keys 2,000 at a time. For each group it opens the folder, which takes the lock, reads the rows, the folders above and the choices, then removes. It then sets `kept_at` to nothing on the rows it emptied. A copy goes, whether or not anything was read from it, when:
 
 - no row has its key, or
-- the row is present and `upload_of` gives `NotChosen` or `NotTaken`.
+- `upload_of` gives `NotChosen` or `NotTaken` for its row.
 
-A copy stays when `read_from` names it, and when the row's way up is broken. The sweep also removes `.part` files older than one hour. A failed read of the choices or of `read_from` ends it with nothing more removed. With a budget, the wait for the lock ends with the budget too.
-
-**`read_from` today.** A key is named when its row's `state` is not `mapped`, or when an edge in `home_reading_edges` starts at `home_files/<key>`. Nothing in this step writes either one, so today it names no key. The check is here so that s49 cannot forget it.
+The sweep changes no reading, no edge and no `state`. The lock is its only guard: it cannot remove a copy that an upload is writing at that moment. A copy stays when the row's way up is broken. It also stays when its file is gone from the home folder, the row is kept for its reading, and a choice still covers it. The sweep also removes `.part` files older than one hour. A failed read of the choices ends it with nothing more removed. With a budget, the wait for the lock ends with the budget too.
 
 **Who calls it.** `apply`, after its commit, for the keys of its `gone` ops only. A failure there is a `warn` in the log, because the batch is applied. `put`, when there is no room (step 7). `choose` does not call it. s49's `home_ingest` calls it before it plans.
 
@@ -579,8 +574,8 @@ CI, in `tests/home_choice.rs`, with a `UserFiles` in a temporary folder:
 - `choosing_again_before_a_sweep_sends_nothing`: `home_list` gives `kept`.
 - `a_full_quota_first_removes_what_is_no_longer_chosen`: the new upload is accepted, and the old copy is gone.
 - `a_full_quota_of_chosen_copies_is_refused`: nothing is removed.
-- `a_copy_that_something_was_read_from_stays`: two rows that are no longer chosen, one with `state: "current"` and one with a reading edge, both set by hand. A third row with neither loses its copy.
-- `a_deleted_file_loses_its_copy_and_a_read_one_keeps_it`: the second row has `state: "current"`, set by hand.
+- `a_copy_that_is_no_longer_chosen_goes_and_its_reading_stays`: the row has `state: "current"` and a reading edge to a document, set by hand. After `sweep` the copy and `kept_at` are gone. The document, the edge and the state are as before.
+- `a_deleted_file_loses_its_copy_with_its_row`: a second deleted file has `state: "current"`, set by hand, and is still chosen. Its row and its copy stay.
 - `a_damaged_choice_deletes_nothing`.
 - `a_copy_with_no_stamp_is_found_by_the_next_question`: the stamp is taken off the row by hand.
 
@@ -732,7 +727,7 @@ g11's route sends `home_choose` with `{"set": [{"node": KEY, "rule": "include"}]
 
 `home_choose`:
 
-> Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and only when nothing was read from it. Requires provisioning, and writes only into the client's own database.
+> Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and what was read from it stays. Requires provisioning, and writes only into the client's own database.
 
 `home_put`:
 
@@ -927,7 +922,8 @@ These run on real hosts, only with the owner's word, and wait on s36.
 **s49 builds the reading, and takes these over from this step.**
 
 1. **The refusal of `ingest_start` by path** for a client with an account, together with `home_ingest`. The same change makes the client's own folder its only ingest and picture folder. Block 2 of `account_wall_over_mcp`, which proves that an ingest child logs in as the caller's account, then runs through `home_ingest` with the same assertions.
-2. **`read_from`.** s49 writes reading edges and the states after `mapped`, and extends this function if it adds another trace of a reading. `home_ingest` calls `home::sweep` before it plans. The design's section 6 deletes the copy of a file that was read and is no longer chosen. The rule here keeps it, so s49 follows this rule or asks the owner.
+2. **The next read.** `home_ingest` calls `home::sweep` before it plans, so the copies of files that are no longer chosen go then and their readings stay.
+   - A reading whose copy is gone must answer a figure request with a plain refusal that names the state, never an error from a missing file.
 3. **The named tree** (depends on g13s2-copy-names). A kept copy has no name and no extension, and a code analyzer needs a project as a tree. For each job:
    - Where: `<user files dir>/<database>/view-<job id>/`, beside `home` and so on the same file system. Never under `/tmp`, which the extractor's unit cannot see.
    - Who: the daemon's Unix user makes and owns it, folders 0700. The extractor runs as the same user.
