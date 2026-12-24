@@ -74,7 +74,11 @@ is held to that one database, whatever the prefix says (see
 instance-specific service flags outside the repository.
 
 Run the opt-in workflow check on the HADES host, with an explicit **new** database
-name under a configured provisioning prefix and an allowed local source directory:
+name under a configured provisioning prefix and an allowed local source directory.
+It creates that database, so `--token-file` must hold the token of a
+`tier: provision` client without an `arango_user`. A client with its own database
+account creates none and cannot pass it: use the
+[account client check](#check-an-account-client) for that one.
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
@@ -419,6 +423,31 @@ try hades laptop_kb       # 401 or 403
 endpoint serves on the shared login. A wrong password also answers 401, so a
 refusal counts only when the same login and password got the 200. If a refusal
 line answers 200, the grant is wrong or authentication is off.
+
+#### Check an account client
+
+This check creates no database and writes nothing. It uses the example entries
+above: `laptop` with its account and its database `laptop_kb`, and `reader`
+without an account. Any MCP client registered with the right token can make the
+calls. `<another-db>` is any other database name.
+
+With the token of `laptop`:
+
+1. `db_collections {}` succeeds, and its `data.database` is `laptop_kb`. This
+   call logs in to ArangoDB, so it also shows that the password works and that
+   the account can read `laptop_kb`. It does not show `rw`. A new database lists
+   no collections, which is a pass.
+2. `db_collections {"db":"<another-db>"}` is refused with
+   `database '<another-db>' is not held for this client (held: laptop_kb)`.
+
+With the token of `reader`:
+
+3. `db_collections {"db":"laptop_kb"}` is refused with
+   `database 'laptop_kb' is not served by this endpoint (served: ...)`, and the
+   served list does not name `laptop_kb`.
+
+HADES gives both refusals before any login, so they say nothing about the `none`
+grants. [Check the grants](#check-the-grants) covers those.
 
 **One limit.** The ingest folders are set for the whole endpoint, so two
 `provision` users can each ingest the same folder. The picture folders
