@@ -1501,6 +1501,39 @@ async fn tree_ingest_builds_the_index_over_the_bar_and_search_names_it() {
         assert_hit(&exact, best, "quartz");
         assert_hit(&found, best, "quartz");
 
+        // A changed file goes through the ingest's own write path into the
+        // indexed collection: a stream transaction that removes the old rows
+        // and posts the new ones. The index has to follow both (s32).
+        std::fs::write(
+            root.join("one.py"),
+            "def one():\n    return 'sapphire_changed'\n",
+        )
+        .unwrap();
+        let changed = ingest(&pool, &embedder, root).await;
+        // `completed` counts the skipped files too.
+        assert_eq!(changed["code"]["completed"], 6, "{changed}");
+        assert_eq!(changed["code"]["skipped"], 5, "{changed}");
+        assert_eq!(report(&changed)["outcome"], "kept", "{changed}");
+        let key = keys::scoped_file_key(root.to_str().unwrap(), "one.py");
+        let new_text = search(&pool, &embedder, "sapphire").await;
+        assert_eq!(new_text["ranking"], "index", "{new_text}");
+        let hit = new_text["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["file_key"] == key.as_str())
+            .unwrap_or_else(|| panic!("the changed file is not found: {new_text}"));
+        assert!(
+            hit["text"].as_str().unwrap().contains("sapphire_changed"),
+            "{hit}"
+        );
+        assert_eq!(hit["score"], 1.0, "{hit}");
+        let old_text = search(&pool, &embedder, "quartz").await;
+        assert_eq!(old_text["ranking"], "index", "{old_text}");
+        for answer in [&new_text, &old_text] {
+            assert!(!answer.to_string().contains("quartz_one"), "{answer}");
+        }
+
         // A document phase that cannot start (there is no extractor) still
         // fails the ingest as it did before, and the tail still reports.
         std::fs::write(root.join("notes.md"), "A document needing extraction.\n").unwrap();
