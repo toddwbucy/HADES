@@ -688,8 +688,8 @@ def swap_export(out_dir: Path, fresh: Path, aside: Path) -> None:
 def write_export(cfg: Config, database: str, db_dir: Path, out_dir: Path) -> dict:
     """Write the export of one backup to out_dir and return its manifest.
 
-    A reader of out_dir finds the old export or the new one. When this fails,
-    the old one stays.
+    out_dir holds a whole export, old or new, never part of one. A failure
+    before the swap leaves the old one.
     """
     # safe_name() never starts a name with a dot, so these two are nobody's export.
     fresh = out_dir.with_name(f".{out_dir.name}.new")
@@ -725,9 +725,15 @@ def claim_out_folder(out: Path) -> Path:
                 raise Refused(f"{out} is not owned by the user running this script") from None
             if any(out.iterdir()):
                 raise Refused(f"{out} is not empty") from None
-        # An empty folder of theirs needs no chmod: swap_export() renames the
-        # finished 0700 folder over it.
-        return out.resolve()
+        folder = out.resolve()
+        # swap_export() renames the finished 0700 folder over an empty one, so
+        # it needs no chmod. A mount point cannot be renamed, and a shell that
+        # stood in the old folder would see nothing.
+        if folder == Path.cwd():
+            raise Refused(f"{out} is the folder you are in; name a folder inside it")
+        if os.path.ismount(folder):
+            raise Refused(f"{out} is a mount point; name a folder inside it")
+        return folder
     except OSError as error:
         raise Refused(f"{out} cannot be used: {error.strerror}") from None
 

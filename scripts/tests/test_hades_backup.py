@@ -726,6 +726,20 @@ class ExportTest(BackupTest):
         self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o700)
         self.assertEqual(list(self.fx.root.glob(".real*")), [])
 
+    def test_export_refuses_a_folder_it_cannot_replace(self):
+        tool = load_tool()
+        out = self.fx.root / "out"
+        out.mkdir()
+        # Renamed over, the folder a shell stands in would look empty to it.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(out)
+        with self.assertRaisesRegex(tool.Refused, "the folder you are in"):
+            tool.claim_out_folder(Path("."))
+        os.chdir(self.fx.root)
+        with mock.patch.object(tool.os.path, "ismount", return_value=True), \
+                self.assertRaisesRegex(tool.Refused, "mount point"):
+            tool.claim_out_folder(out)
+
     def test_an_export_is_private_whatever_the_umask(self):
         tool, cfg = self.backed_up()
         out = self.fx.root / "out"
