@@ -193,6 +193,9 @@ impl Pipeline {
     ) -> DocumentResult {
         let start = Instant::now();
         let doc_key = keys::normalize_document_key(doc_id);
+        if let Some(refused) = refused_key(&doc_key) {
+            return refused;
+        }
 
         match self.process_inner(file_path, &doc_key, chunker).await {
             Ok(stored) => {
@@ -317,6 +320,11 @@ impl Pipeline {
 
         for &(path, doc_id) in documents {
             let doc_key = keys::normalize_document_key(doc_id);
+            if let Some(refused) = refused_key(&doc_key) {
+                results.push(refused);
+                extractions.push(None);
+                continue;
+            }
             let extract_start = Instant::now();
             // An image file is stored with its figure (s15/g6), which phase 2
             // does not know how to do, so it runs its whole path here rather
@@ -866,6 +874,26 @@ impl Pipeline {
     }
 }
 
+/// The failed result of a document whose key ArangoDB cannot hold, or `None`.
+///
+/// A key made from a file name can be one, such as `what?_pdf`. `store` checks
+/// it too, but only after the document has cost an extraction and an
+/// embedding, so both entry points ask here first (s37).
+fn refused_key(doc_key: &str) -> Option<DocumentResult> {
+    let refusal = crate::db::segment::key_segment(doc_key).err()?;
+    error!(error = %refusal, "document key refused before extraction");
+    Some(DocumentResult {
+        doc_key: doc_key.to_owned(),
+        success: false,
+        chunk_count: 0,
+        figures: 0,
+        figures_skipped: 0,
+        figures_skipped_reasons: BTreeMap::new(),
+        duration_ms: 0,
+        error: Some(refusal.to_string()),
+    })
+}
+
 /// Turn the pictures an extraction found inside a document into figure
 /// rows (s16).
 ///
@@ -1382,6 +1410,162 @@ mod tests {
         assert_eq!(e["_key"], "docA_chunk_3_emb");
     }
 
+    /// An extractor that records the path of every `Extract` it is sent.
+    #[derive(Clone, Default)]
+    struct RecordingExtractor(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[tonic::async_trait]
+    impl hades_proto::extraction::extraction_service_server::ExtractionService for RecordingExtractor {
+        async fn extract(
+            &self,
+            request: tonic::Request<hades_proto::extraction::ExtractRequest>,
+        ) -> Result<tonic::Response<hades_proto::extraction::ExtractResponse>, tonic::Status>
+        {
+            self.0.lock().unwrap().push(request.into_inner().file_path);
+            Ok(tonic::Response::new(
+                hades_proto::extraction::ExtractResponse {
+                    full_text: "text".into(),
+                    metadata: [("extractor".into(), "docling".into())].into(),
+                    ..Default::default()
+                },
+            ))
+        }
+        async fn render_region(
+            &self,
+            _: tonic::Request<hades_proto::extraction::RenderRegionRequest>,
+        ) -> Result<tonic::Response<hades_proto::extraction::RenderRegionResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("render_region"))
+        }
+        async fn capabilities(
+            &self,
+            _: tonic::Request<hades_proto::extraction::CapabilitiesRequest>,
+        ) -> Result<tonic::Response<hades_proto::extraction::ExtractorInfo>, tonic::Status>
+        {
+            Ok(tonic::Response::new(Default::default()))
+        }
+    }
+
+    struct WholeText;
+    impl ChunkingStrategy for WholeText {
+        fn chunk(&self, _: &str) -> Vec<TextChunk> {
+            vec![chunk()]
+        }
+    }
+
+    /// A pipeline on mock services, the extractor's record and the embedder's.
+    /// The database answers only the replies given: any other request fails.
+    async fn recorded_pipeline(
+        dir: &Path,
+        db: ArangoPool,
+    ) -> (
+        Pipeline,
+        RecordingExtractor,
+        std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    ) {
+        let embed_socket = dir.join("embed.sock");
+        let embedded = picture_embedder(&embed_socket, &["text", "image"], false);
+        let extract_socket = dir.join("extract.sock");
+        let listener = tokio::net::UnixListener::bind(&extract_socket).unwrap();
+        let extractor = RecordingExtractor::default();
+        let service =
+            hades_proto::extraction::extraction_service_server::ExtractionServiceServer::new(
+                extractor.clone(),
+            );
+        tokio::spawn(async move {
+            let incoming = futures::stream::unfold(listener, |listener| async {
+                let next = listener.accept().await.map(|(stream, _)| stream);
+                Some((next, listener))
+            });
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let pipeline = Pipeline::new(
+            ExtractionClient::connect_unix_at(&extract_socket)
+                .await
+                .unwrap(),
+            EmbeddingClient::connect_unix_at(&embed_socket)
+                .await
+                .unwrap(),
+            db,
+            PipelineConfig {
+                overwrite: false,
+                ..PipelineConfig::default()
+            },
+        );
+        (pipeline, extractor, embedded)
+    }
+
+    #[track_caller]
+    fn assert_key_refused(result: &DocumentResult) {
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("the document key \"what?_pdf\" was refused because it holds '?'"),
+            "{result:?}"
+        );
+    }
+
+    /// s37 (PR 298 review): a key the database cannot hold is refused before
+    /// the document costs an extraction and an embedding. An image file has
+    /// its own path through the pipeline, so both kinds are tried.
+    #[tokio::test]
+    async fn a_document_with_a_refused_key_is_never_extracted() {
+        let mock = crate::cursor_mock::Mock::new(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (pipeline, extractor, embedded) =
+            recorded_pipeline(dir.path(), mock.pool.clone()).await;
+        let picture = dir.path().join("what?.png");
+        std::fs::write(&picture, crop(0).image).unwrap();
+        for path in [Path::new("what?.pdf"), &picture] {
+            let result = pipeline
+                .process_document(path, "what?.pdf", &WholeText)
+                .await;
+            assert_eq!(*extractor.0.lock().unwrap(), [""; 0], "{path:?}");
+            assert_eq!(*embedded.lock().unwrap(), [0; 0], "{path:?}");
+            assert_key_refused(&result);
+        }
+    }
+
+    /// The same in a batch, where the documents beside it are still stored.
+    #[tokio::test]
+    async fn a_refused_key_in_a_batch_costs_no_extraction_and_no_other_document() {
+        use crate::cursor_mock::{Mock, Reply};
+        let stored = |key: &str| Reply::page(json!([{"_key": key, "_rev": "1"}]));
+        let mut replies = Vec::new();
+        for key in ["first_pdf", "last_pdf"] {
+            replies.extend([
+                Reply::page(json!({"result": {"id": "1"}})),
+                stored(key),
+                stored(&keys::chunk_key(key, 0)),
+                stored(&keys::embedding_key(&keys::chunk_key(key, 0))),
+                Reply::page(json!({"result": {"status": "committed"}})),
+            ]);
+        }
+        let mock = Mock::new(replies).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (pipeline, extractor, embedded) =
+            recorded_pipeline(dir.path(), mock.pool.clone()).await;
+        let picture = dir.path().join("what?.png");
+        std::fs::write(&picture, crop(0).image).unwrap();
+        let documents = [
+            (Path::new("first.pdf"), "first.pdf"),
+            (Path::new("what?.pdf"), "what?.pdf"),
+            (picture.as_path(), "what?.pdf"),
+            (Path::new("last.pdf"), "last.pdf"),
+        ];
+        let summary = pipeline.process_batch(&documents, &WholeText).await;
+        assert_eq!(*extractor.0.lock().unwrap(), ["first.pdf", "last.pdf"]);
+        assert_eq!((summary.succeeded, summary.failed), (2, 2), "{summary:?}");
+        assert_eq!(embedded.lock().unwrap().len(), 2, "one per good document");
+        let refused: Vec<_> = summary.results.iter().filter(|r| !r.success).collect();
+        assert_eq!(refused.len(), 2);
+        refused.into_iter().for_each(assert_key_refused);
+    }
+
     // ── embed_figures: when pictures are prepared (PR 278 review) ──────────
 
     /// One picture's crop: a small PNG the extractor would have cut.
@@ -1446,7 +1630,7 @@ mod tests {
                 let (status, reply) = if head.starts_with("GET /v1/models") {
                     (
                         "200 OK",
-                        json!({"data":[{"id":"jinaai/jina-embeddings-v4","dimension":2048,"modalities":modalities}]}),
+                        json!({"data":[{"id":"jinaai/jina-embeddings-v4","dimension":2048,"max_seq_length":32768,"modalities":modalities}]}),
                     )
                 } else {
                     log.lock()

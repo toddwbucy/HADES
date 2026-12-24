@@ -214,8 +214,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   them, and the allowlist proxies already refuse them. The daemon and the MCP
   endpoint answer `INVALID_PARAMS`, before any request is sent. A bad configured
   database name is instead a configuration error when the client is built, so a
-  daemon with one stops at startup. A legal key holding `%` now addresses its
-  own document.
+  daemon with one stops at startup. A document whose key is refused fails before
+  it is extracted or embedded, and the rest of its batch goes on. A legal key
+  holding `%` now addresses its own document.
 - A request path that is not a valid URI, such as one built from a task key or
   collection name holding a space or a newline, is an error on a Unix socket.
   It used to panic the request task; TCP already returned the error (s37).
