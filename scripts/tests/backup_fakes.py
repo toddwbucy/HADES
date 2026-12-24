@@ -33,7 +33,8 @@ OUTCOMES = {
     "truncate", "nodata", "hang", "envelope",   # arangodump
     "short", "novector",                        # arangorestore
     "shortnotes", "extra", "nocollection", "nographs",   # arangorestore: other things a load can get wrong
-    "noindex", "otherfields", "othertype",      # arangorestore: the first persistent index of each collection
+    "morecollection", "otherkind", "moregraph",  # arangorestore: more than the dump holds, or another type
+    "noindex", "otherfields","othertype",      # arangorestore: the first persistent index of each collection
 }
 
 ALPHA = {
@@ -199,6 +200,12 @@ def restore():
         del loaded["collections"]["notes"]
     if outcome == "nographs":
         loaded["graphs"] = []
+    if outcome == "morecollection":
+        loaded["collections"]["strangers"] = {"type": 2, "docs": [], "indexes": []}
+    if outcome == "otherkind":
+        loaded["collections"]["links"]["type"] = 2
+    if outcome == "moregraph":
+        loaded["graphs"].append({"_key": "stranger_graph", "edgeDefinitions": [], "orphanCollections": []})
     for collection in loaded["collections"].values():
         for index in [i for i in collection["indexes"] if i["type"] == "persistent"][:1]:
             if outcome == "noindex":
@@ -321,6 +328,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         collections = content["collections"]
         if parts == ["_api", "gharial"]:
             return 200, {"graphs": [{**graph, "name": graph["_key"]} for graph in content["graphs"]]}
+        if parts == ["_api", "collection"]:
+            system = {name: 2 for name in ("_graphs", "_analyzers")}
+            kinds = {**system, **{name: c["type"] for name, c in collections.items()}}
+            return 200, {"result": [{"name": name, "type": kind, "status": 3, "isSystem": name[0] == "_"}
+                                    for name, kind in kinds.items()]}
         if parts[:2] == ["_api", "collection"] and len(parts) == 4 and parts[3] == "count":
             if parts[2] in collections:
                 return 200, {"name": parts[2], "count": len(collections[parts[2]]["docs"])}

@@ -2174,7 +2174,45 @@ class CheckTest(BackupTest):
             with self.subTest(text=text):
                 done = self.fx.run("check", f"--max-age-hours={text}")
                 self.assertEqual((done.returncode, done.stdout), (2, ""))
-                self.assertIn("whole number", done.stderr)
+                self.assertIn("hades-backup check: error: the arguments could not be read", done.stderr)
+        self.assertIn("whole number", self.fx.run("check", "--help").stdout)
+
+
+class ArgumentTest(BackupTest):
+    """A password typed in the wrong place must not come back on the screen or in a journal (s33)."""
+
+    TYPED = "fake-typed-secret-7"
+
+    def assert_not_shown(self, where, *args):
+        done = self.fx.run(*args)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertFalse(self.TYPED in done.stderr, "what was typed is shown")
+        self.assertIn(f"\n{where}: error: the arguments could not be read", done.stderr)
+        self.assertTrue(done.stderr.startswith(f"usage: {where} [-h]"), done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((self.fx.requests(), self.fx.calls()), ([], []))
+
+    def test_a_password_after_a_flag_that_does_not_exist_is_not_shown(self):
+        for args in (["init-account"], ["restore", "--database", "alpha_kb", "--as", "alpha_check"]):
+            for typed in (["--root-password", self.TYPED], [f"--root-password={self.TYPED}"], [self.TYPED]):
+                with self.subTest(args=args, typed=len(typed)):
+                    self.assert_not_shown("hades-backup " + args[0], *args, *typed)
+                    self.assert_not_shown("hades-backup " + args[0], args[0], *typed, *args[1:])
+
+    def test_no_subcommand_shows_what_does_not_fit(self):
+        for args in (["check", "--max-age-hours", self.TYPED], ["check", f"--max-age-hours={self.TYPED}"],
+                     ["run", self.TYPED], ["run", "--password", self.TYPED], ["list", f"--password={self.TYPED}"],
+                     ["alert", "hades-backup.service", self.TYPED], ["verify", "--database"],
+                     ["export", "--database", self.TYPED], ["restore", "--as", self.TYPED]):
+            with self.subTest(command=args[0], count=len(args)):
+                self.assert_not_shown("hades-backup " + args[0], *args)
+
+    def test_a_subcommand_that_does_not_exist_is_not_shown(self):
+        for args in ([self.TYPED], ["--root-password", self.TYPED, "init-account"], []):
+            with self.subTest(count=len(args)):
+                self.assert_not_shown("hades-backup", *args)
+        # Here the subcommand is found, and the unknown argument stands before it.
+        self.assert_not_shown("hades-backup init-account", f"--root-password={self.TYPED}", "init-account")
 
 
 class LookTest(BackupTest):
@@ -2698,6 +2736,22 @@ class RestoreTest(RootCommandTest):
         self.assertIn("'alpha_check' may be there", text)
         self.assertEqual(self.loads(), [])
 
+    def test_a_stop_right_after_the_create_names_the_copy(self):
+        tool = load_tool()
+        real = tool.create_copy
+
+        def stopped(*args):
+            real(*args)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(tool, "create_copy", stopped):
+            text = self.error(self.restore(tool=tool))
+        self.assertIn("alpha_check", self.fx.databases())
+        self.assertIn("stopped before it finished", text)
+        self.assertIn("'alpha_check' may be there, empty and closed to nobody", text)
+        self.assertIn("a person removes it by hand", text)
+        self.assertEqual(self.loads(), [])
+
     def test_a_changed_backup_file_is_refused_before_any_write(self):
         self.assertEqual(self.fx.run("run").returncode, 0)
         path = next(self.fx.latest("alpha_kb").glob("dump/notes_*.data.json.gz"))
@@ -2717,12 +2771,15 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         path = self.fx.latest("alpha_kb") / "manifest.json"
         whole = path.read_text()
-        good = {"documents": 1, "indexes": []}
-        for change in ({"files": None}, {"files": {}}, {"files": []},
+        good = {"type": 2, "documents": 1, "indexes": []}
+        for change in (
+                       {"collections": {"notes": {"documents": 1, "indexes": []}}},
+                       {"collections": {"notes": {**good, "type": "2"}}},
+{"files": None}, {"files": {}}, {"files": []},
                        {"collections": None}, {"collections": {}}, {"collections": ["notes"]},
-                       {"collections": {"notes": None}}, {"collections": {"notes": {"indexes": []}}},
+                       {"collections": {"notes": None}}, {"collections": {"notes": {"type": 2, "indexes": []}}},
                        {"collections": {"notes": {**good, "documents": "2"}}},
-                       {"collections": {"notes": {"documents": 1}}},
+                       {"collections": {"notes": {"type": 2, "documents": 1}}},
                        {"collections": {"notes": {**good, "indexes": [{"type": "persistent"}]}}},
                        {"graphs": None}, {"graphs": "notes_graph"}, {"graphs": [1]}):
             with self.subTest(change=change):
@@ -2837,6 +2894,35 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(self.differences("nocollection"),
                          [{"collection": "notes", "expected": 2, "found": None}])
 
+    def test_a_collection_the_backup_does_not_list_fails(self):
+        self.assertEqual(self.differences("morecollection"), [{"extra_collection": "strangers"}])
+
+    def test_a_collection_the_manifest_lost_fails(self):
+        # The files are hashed, the manifest is not: here it is what is wrong.
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        path = self.fx.latest("alpha_kb") / "manifest.json"
+        collections = json.loads(path.read_text())["collections"]
+        del collections["links"]
+        self.change(path, collections=collections)
+        self.assertEqual(self.differences("ok"), [{"extra_collection": "links"}])
+
+    def test_a_collection_of_another_type_fails(self):
+        self.assertEqual(self.differences("otherkind"),
+                         [{"collection": "links", "expected_type": 3, "found_type": 2}])
+
+    def test_a_named_graph_the_backup_does_not_list_fails(self):
+        self.assertEqual(self.differences("moregraph"), [{"extra_graph": "stranger_graph"}])
+
+    def test_the_backup_account_is_named_only_when_it_is_there(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        del self.fx.users["hades_backup"]
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stderr.splitlines()[1], "Only root can open it.")
+        self.fx.plan("alpha_short", "short")
+        text = self.restore(as_name="alpha_short").stderr
+        self.assertIn("is closed to every account but root;", text)
+
     def test_a_missing_persistent_index_fails(self):
         self.assertEqual(self.differences("noindex"), [
             {"collection": "notes", "missing_index": {"name": "by_text", "type": "persistent", "fields": ["text"]}}])
@@ -2884,8 +2970,8 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(self.fx.data(done)["collections"], {odd: {"expected": 2, "found": 2}})
 
     def test_a_comparison_that_cannot_be_made_is_a_failure(self):
-        for number, path in enumerate(("_api/collection/notes/count", "_api/index?collection=notes",
-                                       "_api/gharial")):
+        for number, path in enumerate(("_api/collection", "_api/collection/notes/count",
+                                       "_api/index?collection=notes", "_api/gharial")):
             name = f"alpha_check{number}"
             self.fx.forced[("GET", f"/_db/{name}/{path}")] = (500, {})
             with self.subTest(path=path):
@@ -2897,10 +2983,21 @@ class RestoreTest(RootCommandTest):
     def test_an_answer_that_says_nothing_is_no_match(self):
         # request() gives {} for a body that is not JSON.
         tool = load_tool()
+        listed, graphs = {"result": [{"name": "notes", "type": 2}]}, {"graphs": []}
         root = mock.Mock()
-        root.request.return_value = (200, {})
-        manifest = {"collections": {"notes": {"documents": 0, "indexes": [{"type": "persistent", "fields": ["text"]}]}},
+        root.request = lambda method, path: (200, listed if path.endswith("/collection") else
+                                             graphs if path.endswith("/gharial") else {})
+        manifest = {"collections": {"notes": {"type": 2, "documents": 0,
+                                              "indexes": [{"type": "persistent", "fields": ["text"]}]}},
                     "graphs": ["notes_graph"]}
+        # With nothing expected, no list must not pass for an empty one.
+        for name, bad in (("listed", {}), ("listed", {"result": [{"name": "notes"}]}), ("listed", {"result": None}),
+                          ("graphs", {}), ("graphs", {"graphs": None}), ("graphs", {"graphs": [{}]})):
+            good = listed, graphs
+            listed, graphs = (bad, graphs) if name == "listed" else (listed, bad)
+            with self.subTest(name=name, bad=bad), self.assertRaisesRegex(tool.DumpError, "sent no list of the"):
+                tool.compare_copy(root, "alpha_check", {**manifest, "graphs": []})
+            listed, graphs = good
         self.assertEqual(tool.compare_copy(root, "alpha_check", manifest)["differences"], [
             {"collection": "notes", "expected": 0, "found": None},
             {"collection": "notes", "missing_index": {"name": None, "type": "persistent", "fields": ["text"]}},
@@ -2976,15 +3073,6 @@ class RestoreTest(RootCommandTest):
         self.fx.root_password_file.write_text(self.fx.root_password)
         self.fx.root_password_file.chmod(0o644)
         self.assert_untouched(self.restore(), "0600")
-
-    def test_no_flag_takes_the_password_itself(self):
-        # argparse would read this as short for --root-password-file, take the
-        # password for a file name and print it in the refusal.
-        for args in (["init-account"], ["restore", "--database", "alpha_kb", "--as", "alpha_check"]):
-            done = self.fx.run(*args, "--root-password", "x")
-            self.assertEqual((done.returncode, done.stdout), (2, ""))
-            self.assertIn("unrecognized arguments", done.stderr)
-        self.assertEqual(self.fx.requests(), [])
 
     def test_no_root_command_drops_anything(self):
         for number, outcome in enumerate(("ok", "fail", "short", "nographs")):

@@ -1802,7 +1802,7 @@ def has_facts(manifest) -> bool:
     try:
         collections, graphs = manifest["collections"], manifest["graphs"]
         return (len(collections) > 0 and isinstance(graphs, list) and all(isinstance(g, str) for g in graphs)
-                and all(type(c["documents"]) is int and isinstance(c["indexes"], list)
+                and all(type(c["type"]) is int and type(c["documents"]) is int and isinstance(c["indexes"], list)
                         and all(isinstance(i["type"], str) and isinstance(i["fields"], list) for i in c["indexes"])
                         for c in collections.values()))
     except (KeyError, TypeError, AttributeError):
@@ -1829,29 +1829,31 @@ def check_backup(backup: Backup) -> dict:
     return manifest
 
 
+def name_taken(new: str) -> Refused:
+    return Refused(f"the database {new!r} exists, and a restore goes only into a new one")
+
+
 def create_copy(root: Arango, new: str) -> None:
-    """Make the empty target. Returns only when the server says that this call made it."""
-    try:
-        status, _ = root.request("POST", "/_api/database", {"name": new})
-        if status == 409:
-            # Somebody made it after the list was read.
-            raise Refused(f"the database {new!r} exists, and a restore goes only into a new one")
-        if 400 <= status < 500:
-            raise Refused(f"ArangoDB answered {status} to the creation of {new!r}, so nothing was made")
-        if status != 201:
-            raise ChangeError(f"ArangoDB answered {status} to POST /_api/database")
-    except (OSError, http.client.HTTPException, ChangeError, KeyboardInterrupt) as error:
-        raise ChangeError(f"{describe(error)}. The copy {new!r} may be there, empty and closed to nobody. "
-                          "Nothing was loaded. If it is there, a person removes it by hand.") from None
+    """Make the empty target. Returns only when the server says that this call made it.
+
+    Refused: nothing was made. After any other error it may be there.
+    """
+    status, _ = root.request("POST", "/_api/database", {"name": new})
+    if status == 409:
+        # Somebody made it after the list was read.
+        raise name_taken(new)
+    if 400 <= status < 500:
+        raise Refused(f"ArangoDB answered {status} to the creation of {new!r}, so nothing was made")
+    if status != 201:
+        raise ChangeError(f"ArangoDB answered {status} to POST /_api/database")
 
 
-def close_copy(cfg: Config, root: Arango, new: str) -> list[str]:
-    """Shut every account out of the copy, but root and the backup account. Returns their names.
+def close_copy(root: Arango, new: str, accounts: list[str]) -> list[str]:
+    """Shut the accounts out of the copy. Returns them when each one is.
 
     An explicit `none`, because the shared account has rw on _system, and that
     opens every database without a grant of its own (s33).
     """
-    accounts = [name for name in list_accounts(root) if name not in ("root", cfg.user)]
     failed, last = [], ""
     for account in accounts:
         try:
@@ -1872,34 +1874,58 @@ def load_dump(cfg: Config, password: str, backup: Backup, new: str) -> None:
                cfg, "root", password, new)
 
 
-def look(root: Arango, path: str) -> dict | None:
-    """A GET in the copy. None when it says that there is no such thing."""
+def look(root: Arango, path: str) -> dict:
+    """A GET in the copy. Anything but 200 is a comparison that could not be made."""
     status, answer = root.request("GET", path)
-    if status not in (200, 404):
+    if status != 200:
         raise DumpError(f"ArangoDB answered {status} to GET {path}")
-    return answer if status == 200 else None
+    return answer
+
+
+def user_collections(root: Arango, new: str) -> dict[str, int]:
+    """The type of each collection in the copy that is not a system collection."""
+    try:
+        return {entry["name"]: entry["type"] for entry in look(root, f"/_db/{new}/_api/collection")["result"]
+                if not entry["name"].startswith("_")}
+    except (KeyError, TypeError, AttributeError):
+        # Taken as an empty list, it would hide what does not belong there.
+        raise DumpError(f"ArangoDB sent no list of the collections in {new!r}") from None
+
+
+def named_graphs(root: Arango, new: str) -> set[str]:
+    try:
+        return {graph["name"] for graph in look(root, f"/_db/{new}/_api/gharial")["graphs"]}
+    except (KeyError, TypeError):
+        raise DumpError(f"ArangoDB sent no list of the graphs in {new!r}") from None
 
 
 def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
-    """What the copy lacks of what the manifest lists, as the data of the result.
+    """Where the copy and the manifest differ, as the data of the result.
+
+    Collections and named graphs are compared both ways. The manifest has no
+    hash of its own, and until the grants were set the copy was open to the
+    shared account, so what is there and not listed counts too (s33).
+    Indexes only one way: the server makes some by itself.
 
     System collections are left out: a new database fills some by itself, so
     their counts prove nothing. The named graphs are in one of them, and are
     compared by name.
     """
     collections, differences, warnings = {}, [], []
-    for name, facts in sorted(manifest["collections"].items()):
-        if name.startswith("_"):
-            continue
+    expected = {name: facts for name, facts in manifest["collections"].items() if not name.startswith("_")}
+    there = user_collections(root, new)
+    for name, facts in sorted(expected.items()):
         quoted = quote(name, safe="")
-        counted = look(root, f"/_db/{new}/_api/collection/{quoted}/count")
-        counts = {"expected": facts["documents"], "found": None if counted is None else counted.get("count")}
+        found = look(root, f"/_db/{new}/_api/collection/{quoted}/count").get("count") if name in there else None
+        counts = {"expected": facts["documents"], "found": found}
         collections[name] = counts
         if counts["found"] != counts["expected"]:
             differences.append({"collection": name, **counts})
-        if counted is None:
-            continue        # its indexes are gone with it
-        indexes = look(root, f"/_db/{new}/_api/index?collection={quoted}") or {}
+        if name not in there:
+            continue        # its type and its indexes are gone with it
+        if there[name] != facts["type"]:
+            differences.append({"collection": name, "expected_type": facts["type"], "found_type": there[name]})
+        indexes = look(root, f"/_db/{new}/_api/index?collection={quoted}")
         have = [(index["type"], index["fields"]) for index in indexes.get("indexes", [])]
         for index in facts["indexes"]:
             same = (index["type"], index["fields"])
@@ -1911,17 +1937,20 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
             # A vector index can be built again from the vectors, so it is no lost data.
             (warnings if index["type"] == "vector" else differences).append(
                 {"collection": name, "missing_index": missing})
-    listed = look(root, f"/_db/{new}/_api/gharial") or {}
-    graphs = {graph["name"] for graph in listed.get("graphs", [])}
+    differences += [{"extra_collection": name} for name in sorted(set(there) - set(expected))]
+    graphs = named_graphs(root, new)
     differences += [{"missing_graph": name} for name in manifest["graphs"] if name not in graphs]
+    differences += [{"extra_graph": name} for name in sorted(graphs - set(manifest["graphs"]))]
     return {"collections": collections, "differences": differences, "warnings": warnings}
 
 
-def what_is_left(cfg: Config, new: str, closed_to: list[str] | None) -> str:
-    """For a restore that failed after it made the copy. It stays: nothing here drops (#118)."""
-    allowed = " and ".join(dict.fromkeys(("root", cfg.user)))
+def what_is_left(new: str, made: bool, closed_to: list[str] | None, allowed: list[str]) -> str:
+    """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118)."""
+    if not made:
+        return (f"The copy {new!r} may be there, empty and closed to nobody. "
+                "If it is there, a person removes it by hand.")
     state = ("is empty and was not closed to every account" if closed_to is None
-             else f"is closed to every account but {allowed}")
+             else f"is closed to every account but {' and '.join(allowed)}")
     return f"The copy {new!r} is left as it is. It {state}; a person removes it by hand."
 
 
@@ -1939,27 +1968,34 @@ def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     manifest = check_backup(backup)
     root = Arango(cfg.socket, "root", password)
     if new in list_databases(root):
-        raise Refused(f"the database {new!r} exists, and a restore goes only into a new one")
+        raise name_taken(new)
     # A tool that is missing or of another version, found out later, would cost
     # the person a copy to remove (s33).
     check_versions(server_version(root), "arangorestore", tool_version("arangorestore"))
-    create_copy(root, new)
-    closed_to = None
+    made, closed_to, allowed = False, None, ["root"]
     try:
-        closed_to = close_copy(cfg, root, new)
+        create_copy(root, new)
+        # A stop that lands right here finds "may be there", which is true (s33).
+        made = True
+        accounts = list_accounts(root)
+        # The backup account keeps its access, and is named only when it exists.
+        allowed = [name for name in dict.fromkeys(("root", cfg.user)) if name in accounts]
+        closed_to = close_copy(root, new, [name for name in accounts if name not in allowed])
         load_dump(cfg, password, backup, new)
         found = compare_copy(root, new, manifest)
     except BaseException as error:
+        if isinstance(error, Refused) and not made:
+            raise
         # A stop too, and a refused question: by now this is a failure.
-        raise ChangeError(f"{describe(error)}. {what_is_left(cfg, new, closed_to)}") from None
+        raise ChangeError(f"{describe(error)}. {what_is_left(new, made, closed_to, allowed)}") from None
     data = {"database": args.database, "restored_as": new, "run": backup.run, **found, "closed_to": closed_to}
     if found["differences"]:
         # The tool ended well and the copy is still not the backup (s33).
         log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. "
-            + what_is_left(cfg, new, closed_to))
+            + what_is_left(new, made, closed_to, allowed))
         return False, data
     log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
-    log("Only root can open it" + ("." if cfg.user == "root" else f", and {cfg.user} can read it."))
+    log("Only root can open it" + (f", and {cfg.user} can read it." if len(allowed) > 1 else "."))
     log('Give its owner access by hand, or with "hades user transfer" once that command is installed '
         "(it arrives with s35).")
     return True, data
@@ -2056,13 +2092,27 @@ COMMANDS = {"run": command_run, "export": command_export, "list": command_list,
 
 def whole_number(text: str) -> int:
     if not re.fullmatch(r"[0-9]{1,9}", text):
-        raise argparse.ArgumentTypeError("must be a whole number of at least 0")
+        raise ValueError("not a whole number")      # Parser.error() shows neither text
     return int(text)
+
+
+class Parser(argparse.ArgumentParser):
+    """A parser whose errors show nothing that was typed (s33).
+
+    A person may type a password after a flag that does not exist, or in the
+    place of another argument, and argparse would print it back. The subcommands
+    get this class too: add_subparsers() takes it from their parent.
+    """
+
+    def error(self, message: str):
+        # `message` is dropped whole: most of argparse's texts quote an argument.
+        self.exit(2, f"{self.format_usage()}{self.prog}: error: the arguments could not be read; they are not "
+                     "shown here, because one of them may be a password\n")
 
 
 def main(argv: list[str]) -> int:
     os.umask(0o077)
-    parser = argparse.ArgumentParser(prog="hades-backup", description="Back up every ArangoDB database.")
+    parser = Parser(prog="hades-backup", description="Back up every ArangoDB database.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="back up every database now")
     export = commands.add_parser("export", help="write the plain export of a kept backup")
@@ -2076,11 +2126,12 @@ def main(argv: list[str]) -> int:
     verify.add_argument("--run", help="the run to read; the newest good backup by default")
     check = commands.add_parser("check", help="fail when a database has no fresh good backup")
     check.add_argument("--max-age-hours", type=whole_number, metavar="N",
-                       help="when a backup is stale; HADES_BACKUP_MAX_AGE_HOURS by default")
+                       help="when a backup is stale, a whole number; HADES_BACKUP_MAX_AGE_HOURS by default")
     alert = commands.add_parser("alert", help="send one line about a failed unit")
     alert.add_argument("unit", help="the systemd unit that failed")
     # allow_abbrev=False: --root-password would pass for --root-password-file, and
-    # the password after it would be printed as a file that cannot be read (s33).
+    # the refusal of a file that cannot be read would name the password after it.
+    # Now it is an unknown argument, and Parser.error() does not show it (s33).
     init = commands.add_parser("init-account", allow_abbrev=False,
                                help="make the read-only backup account and its password file")
     restore = commands.add_parser("restore", allow_abbrev=False,
@@ -2091,7 +2142,10 @@ def main(argv: list[str]) -> int:
     for command in (init, restore):
         command.add_argument("--root-password-file", metavar="FILE",
                              help="a private file with ArangoDB's root password; ARANGO_ROOT_PASSWORD by default")
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # parse_args() would name the whole script here and not the subcommand.
+        commands.choices[args.command].error("unknown arguments")
     try:
         cfg = load_config(os.environ, lenient=args.command == "alert")
         success, data = COMMANDS[args.command](cfg, args)
