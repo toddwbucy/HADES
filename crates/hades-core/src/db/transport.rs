@@ -153,8 +153,8 @@ impl ArangoClient {
             .database_url()
             .map_err(|e| ArangoError::Request(e.to_string()))?;
 
-        let auth_header = config.database.password.as_deref().map(|pw| {
-            let credentials = format!("{}:{}", config.database.username, pw);
+        let auth_header = config.database.password.as_ref().map(|pw| {
+            let credentials = format!("{}:{}", config.database.username, pw.expose());
             let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
             format!("Basic {encoded}")
         });

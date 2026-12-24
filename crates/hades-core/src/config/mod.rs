@@ -7,11 +7,13 @@
 //!   3. YAML config file (`hades.yaml`)
 //!   4. Compiled-in defaults
 
+mod password;
 mod providers;
 mod setup;
 pub mod snapshot;
 mod types;
 
+pub use password::{Password, open_password_file};
 pub use providers::{RegisteredProviderConfig, RegisteredProvidersConfig};
 pub use setup::SetupConfig;
 pub use types::*;
@@ -238,7 +240,10 @@ search:
         assert_eq!(config.database.host, "override-host");
         assert_eq!(config.database.port, 1234);
         assert_eq!(config.database.name.as_deref(), Some("OverrideDB"));
-        assert_eq!(config.database.password.as_deref(), Some("secret"));
+        assert_eq!(
+            config.database.password.as_ref().map(Password::expose),
+            Some("secret")
+        );
 
         // Clean up
         unsafe {
