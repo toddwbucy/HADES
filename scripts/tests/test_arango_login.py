@@ -1,4 +1,5 @@
 """The login helper keeps every password off the command line and out of its output."""
+import base64
 import contextlib
 import http.server
 import importlib.util
@@ -70,6 +71,7 @@ class OverCurl(unittest.TestCase):
         done = self.get()
         self.assertEqual(done.returncode, 0, done.stderr)
         argv = json.loads((self.root / 'argv.json').read_text())
+        self.assertEqual(argv[0], '-q')
         self.assertEqual(argv[argv.index('-K') + 1], '-')
         self.assertFalse(any('Zq' in word for word in argv))
         self.assertEqual((self.root / 'stdin.txt').read_text(), 'user = "root:Zq\\"7\\\\kV"\n')
@@ -96,7 +98,7 @@ class OverCurl(unittest.TestCase):
     def test_the_guarded_delete_is_one_curl_run_with_the_revision_check_first(self):
         self.assertEqual(self.guarded_delete('200 1\n200 0\n'), (200, 200, True))
         argv = json.loads((self.root / 'argv.json').read_text())
-        self.assertEqual(argv, ['--fail-early', '-K', '-'])
+        self.assertEqual(argv, ['-q', '--fail-early', '-K', '-'])
         sent = (self.root / 'stdin.txt').read_text()
         first, _, second = sent.partition('\nnext\n')
         self.assertIn('fail\n', first)
@@ -143,7 +145,7 @@ class OverCurl(unittest.TestCase):
         self.assertEqual(self.ask(b'HTTP/1.1 500 E\r\n\r\nHTTP/1.1 200 OK\r\n\r\n'),
                          (500, False, 'HTTP/1.1 200 OK\r\n\r\n'))
         argv = json.loads((self.root / 'argv.json').read_text())
-        self.assertEqual(argv, ['-sS', '-i', '-K', '-', '--unix-socket', '/d.sock', '-X', 'GET',
+        self.assertEqual(argv, ['-q', '-sS','-i', '-K', '-', '--unix-socket', '/d.sock', '-X', 'GET',
                                 'http://localhost/_api/version'])
 
     def test_only_the_value_refused_is_a_proxy_refusal(self):
@@ -179,6 +181,18 @@ class OverCurl(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertNotIn('Zq', done.stdout + done.stderr)
 
+    def test_an_error_never_repeats_the_login_in_base64(self):
+        header = base64.b64encode(('root:' + SECRET).encode()).decode()
+        fake = self.root / 'bin' / 'curl'
+        fake.write_text('#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n'
+                        'sys.stderr.write("> Authorization: Basic %s\\n")\nsys.exit(7)\n' % header)
+        with mock.patch.dict(os.environ, self.env):
+            for call in (lambda: login.request('/d.sock', 'root', SECRET, '/_api/version'),
+                         lambda: login.delete_if_mark_unchanged('/d.sock', SECRET, 'zz_a', '_abc')):
+                with self.assertRaisesRegex(RuntimeError, 'exit code 7') as caught:
+                    call()
+                self.assertNotIn(header, str(caught.exception))
+
     def test_the_drop_command_reads_the_list_from_the_made_file(self):
         self.reply(200)
         made = self.root / 'made'
@@ -211,6 +225,15 @@ class OverCurl(unittest.TestCase):
         self.assertEqual(json.loads(out.read_text()), report)
         self.assertNotIn('Zq', done.stdout + done.stderr)
         self.assertNotIn('root.password', done.stdout + done.stderr)
+
+    def test_the_wall_command_says_why_one_login_is_not_a_pass(self):
+        self.reply(200)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = login.main(['wall', '--socket', 'direct=/d.sock', '--login', 'laptop=%s=zz_a' % self.secret])
+        self.assertEqual(code, 1)
+        self.assertIs(json.loads(out.getvalue())['success'], False)
+        self.assertIn('shows no wall', err.getvalue())
 
     def test_the_wall_command_refuses_arguments_that_would_prove_nothing(self):
         good = ['wall', '--socket', 'direct=/d.sock', '--login', 'laptop=%s=zz_a' % self.secret]
@@ -302,6 +325,20 @@ class RealCurl(unittest.TestCase):
         self.assertEqual(got, (412, None, False))
         self.assertEqual([method for method, _ in seen], ['GET'])
 
+    def against_a_changed_mark_with_curlrc(self, line):
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, '.curlrc').write_text(line + '\n')
+            with mock.patch.dict(os.environ, HOME=home, CURL_HOME=home):
+                got, seen, _ = self.run_against('_another')
+        self.assertEqual([method for method, _ in seen], ['GET'])
+        self.assertEqual(got, (412, None, False))
+
+    def test_a_curlrc_with_parallel_does_not_send_the_delete(self):
+        self.against_a_changed_mark_with_curlrc('parallel')
+
+    def test_a_curlrc_with_skip_existing_does_not_send_the_delete(self):
+        self.against_a_changed_mark_with_curlrc('skip-existing')
+
     def test_the_whole_drop_command_works_over_real_curl(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in (('made', 'zz_s36_check_a %s\n' % ID_A), ('password', SECRET + '\n')):
@@ -377,6 +414,33 @@ class Wall(unittest.TestCase):
     def test_a_wall_with_no_rows_is_not_a_pass(self):
         for sockets, logins, rounds in (({}, LOGINS, 1), (SOCKETS, [], 1), (SOCKETS, LOGINS, 0)):
             self.assertEqual(login.wall(sockets, logins, rounds=rounds, do=server(GOOD)), ([], False))
+
+    def test_a_wall_that_tested_no_refusal_is_not_a_pass(self):
+        shared = {('a', 'pw-a'): ['db_a'], ('b', 'pw-b'): ['db_a']}
+        for logins in (LOGINS[:1], [LOGINS[0], ('b', 'pw-b', 'db_a')]):
+            rows, ok = login.wall(SOCKETS, logins, do=server(shared))
+            with self.subTest(logins=len(logins)):
+                self.assertTrue(rows and all(row['ok'] for row in rows))
+                self.assertFalse(ok)
+
+    def test_only_401_and_403_count_as_a_refusal(self):
+        for status, good in ((401, True), (403, True), (404, False), (500, False), (302, False)):
+            def do(socket_path, user, password, path, method='GET'):
+                return (200 if path.split('/')[2] == 'db_' + user else status), False, ''
+            with self.subTest(status=status):
+                rows, ok = login.wall(SOCKETS, LOGINS, do=do)
+                self.assertIs(ok, good)
+                self.assertEqual({row['ok'] for row in rows if row['database'] != row['own']}, {good})
+
+    def test_a_login_that_fails_on_one_socket_keeps_its_rows_on_the_other(self):
+        def do(socket_path, user, password, path, method='GET'):
+            if (socket_path, user) == ('/r.sock', 'a'):
+                return 401, False, ''
+            return server(GOOD)(socket_path, user, password, path)
+        rows, ok = login.wall(SOCKETS, LOGINS, do=do)
+        self.assertFalse(ok)
+        self.assertEqual({(row['socket'], row['login']) for row in rows if not row['ok']}, {('ro', 'a')})
+        self.assertEqual([row['ok'] for row in rows if (row['socket'], row['login']) == ('ro', 'a')], [False, False])
 
 
 ID_A = 'ab12' * 8
@@ -528,6 +592,17 @@ class Drop(unittest.TestCase):
             peer.mark = mark
             with self.subTest(mark=mark), self.assertRaises(RuntimeError):
                 peer.drop()
+            self.assertNotIn('GUARDED-DELETE', [call[0] for call in peer.calls])
+
+    def test_a_refused_marker_beside_a_200_is_a_failed_step(self):
+        for marked in ('/_api/database', login.MARK_PATH % 'zz_s36_check_a'):
+            peer = Arango()
+
+            def do(socket_path, user, password, path, method='GET'):
+                status, _, body = peer.do(socket_path, user, password, path, method)
+                return status, path == marked, body
+            with self.subTest(marked=marked), self.assertRaisesRegex(RuntimeError, 'proxy refused'):
+                login.drop_check_db('/d.sock', 'pw', peer.name, MADE, do=do, delete=peer.delete)
             self.assertNotIn('GUARDED-DELETE', [call[0] for call in peer.calls])
 
     def test_a_mark_with_no_owner_key_can_be_dropped(self):

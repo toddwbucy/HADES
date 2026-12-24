@@ -5,6 +5,7 @@ This file runs as root against a live server. It is installed as one file and ru
 with `python3 -I`, so it uses the standard library only and imports no neighbour.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -68,18 +69,22 @@ def curl_config(user, password):
 
 def _curl(arguments, config):
     """Run curl once with `config` on standard input."""
+    # -q must come first. Without it curl reads .curlrc, and one line there, such as
+    # `parallel` or `skip-existing`, sends the DELETE past the revision check.
     try:
-        return subprocess.run(['curl', *arguments], input=config.encode('utf-8'), capture_output=True)
+        return subprocess.run(['curl', '-q', *arguments], input=config.encode('utf-8'), capture_output=True)
     except OSError as error:
         raise RuntimeError('curl did not start: %s' % error.strerror) from None
 
 
-def _curl_failure(done, password):
+def _curl_failure(done, user, password):
     """One line about a failed curl run, without the password."""
     raw = done.stderr.decode('utf-8', 'replace')
     text = ' '.join(raw.split())
-    # curl can quote a config line that it does not like.
-    if password in raw or _quoted(password)[1:-1] in raw:
+    # curl can quote a config line that it does not like, and a verbose curl prints
+    # the Authorization header, which is the login in base64.
+    login = base64.b64encode((user + ':' + password).encode('utf-8')).decode('ascii')
+    if any(form in raw for form in (password, _quoted(password)[1:-1], login)):
         text = 'its message is left out because it holds the password'
     return 'curl failed with exit code %d: %s' % (done.returncode, text or 'no message')
 
@@ -92,7 +97,7 @@ def request(socket_path, user, password, path, method='GET'):
     done = _curl(['-sS', '-i', '-K', '-', '--unix-socket', socket_path, '-X', method, 'http://localhost' + path],
                  curl_config(user, password))
     if done.returncode != 0:
-        raise RuntimeError(_curl_failure(done, password))
+        raise RuntimeError(_curl_failure(done, user, password))
     rest = done.stdout
     while True:
         lines = []
@@ -149,8 +154,9 @@ def wall(sockets, logins, rounds=1, do=request):
     for row in rows:
         if (row['socket'], row['login']) in failed:
             row['ok'] = False
-    # No rows means that nothing was checked, and that is not a pass.
-    return rows, bool(rows) and all(row['ok'] for row in rows)
+    # A run that tested no refusal shows no wall, so it is not a pass.
+    tested = any(row['database'] != row['own'] for row in rows)
+    return rows, tested and all(row['ok'] for row in rows)
 
 
 def read_made(path):
@@ -264,7 +270,12 @@ def delete_if_mark_unchanged(socket_path, password, name, rev):
     then DELETE the database. curl sends no DELETE when the GET answers 400 or
     above, and a changed mark answers 412. Returns (mark_status,
     delete_status, same_connection). delete_status is None when no DELETE was
-    sent."""
+    sent.
+
+    The limit: curl stops only at 400 and above. An answer from 201 to 399 to
+    the GET would not stop the DELETE. ArangoDB gives this GET 200, 404 or 412.
+    The caller reports any other answer as a failure. For 201 to 399 that report
+    comes after the DELETE was sent."""
     # Checked here too, because both values go into a config that root sends.
     _check_name(name)
     if not REVISION.fullmatch(rev):
@@ -282,7 +293,7 @@ def delete_if_mark_unchanged(socket_path, password, name, rev):
         return int(sent[0][0]), int(sent[1][0]), sent[1][1] == '0'
     if whole and done.returncode == 22 and len(sent) == 1 and int(sent[0][0]) >= 400:
         return int(sent[0][0]), None, False
-    raise RuntimeError('%s (HTTP answers: %s)' % (_curl_failure(done, password),
+    raise RuntimeError('%s (HTTP answers: %s)' % (_curl_failure(done, 'root', password),
                                                   ', '.join(status for status, _ in sent) or 'none'))
 
 
@@ -410,6 +421,9 @@ def _run(args):
         if args.output:
             with open(args.output, 'w', encoding='utf-8') as file:
                 file.write(text + '\n')
+        if not ok and all(row['ok'] for row in rows):
+            print("arango_login: No login was tried on another login's database, so this run shows no wall.",
+                  file=sys.stderr)
         return 0 if ok else 1
     if args.command == 'record-check-db':
         print(json.dumps(record_check_db(args.socket, read_password(args.password_file), args.made, args.name, args.owner)))
