@@ -570,7 +570,9 @@ Todd has not ruled on the rest. Each can be changed before a plan is written. Ca
 8. "Show on the map" on a workspace item jumps to that node's place.
 9. A folder chosen on the map shows as chosen and not yet read.
 
-## 9. Proposed build steps
+## 9. Build steps
+
+The owner approved this design on the hub on 2026-12-24 at 5:26 PM. The hub holds the four steps as s55 to s58, and each step below carries its id.
 
 Each "Needs" names the hub step it waits on. s39 to s42 are g8's steps, s43 to s46 are g9's, s47 to s50 are g13's, and s52 is g10's panel step.
 
