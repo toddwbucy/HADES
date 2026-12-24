@@ -438,15 +438,15 @@ The response has exactly these fields:
 | Field          | Meaning |
 |----------------|---------|
 | `document_id`  | The id of the request |
-| `content_hash` | The hash stored at ingest, or null when the row holds none. A hash that differs between two parts means that the document was ingested again between them |
+| `content_hash` | The hash stored at ingest, or null when the row holds none. A hash that differs between two parts means that the document was ingested again between them. With a null hash, two readings can be told apart only when `total_bytes` differs |
 | `total_bytes`  | Length of the whole stored text |
 | `offset`       | Where this part starts |
 | `next`         | Where the next part starts, or null when this part reaches the end |
 | `text`         | The part |
 
-Every position counts bytes of UTF-8. A chunk's `start_char` and `end_char`
-count the same bytes, so a chunk's `start_char` is a valid `offset`. A part
-never ends inside a character, so it can be up to 3 bytes shorter than `size`.
+Every position counts bytes of UTF-8. The start position stored in a chunk of
+the document counts the same bytes, so it is a valid `offset`: `start_char`, or
+`span.start_byte` in a chunk of a profiled document. A part never ends inside a character, so it can be up to 3 bytes shorter than `size`.
 The parts from 0, joined, are the stored text byte for byte. An `offset` equal
 to `total_bytes` gives an empty `text` and a null `next`.
 
@@ -457,7 +457,7 @@ first part comes back with the total and `next`.
 | Refused | Code |
 |---------|------|
 | An id that is not `documents/KEY`, or a key over 254 bytes | `INVALID_PARAMS` |
-| A `codebase_files` row, which holds no text. Its text is in `codebase_chunks`, found by `file_key` | `INVALID_PARAMS` |
+| A `codebase_files` row. Only rows of `documents` are read here. The text of a code file is in `codebase_chunks`, one row for each chunk, found by `file_key` | `INVALID_PARAMS` |
 | An `offset` past the end or inside a character | `INVALID_PARAMS` |
 | A row that holds no text. An empty text is not refused | `INVALID_PARAMS` |
 | No such row, or a database without a `documents` collection | `NOT_FOUND` |

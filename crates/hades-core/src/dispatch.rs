@@ -1942,8 +1942,8 @@ mod handlers {
             Ok((collection, _)) if collection == code_files => {
                 return Err(invalid(
                     "document_id",
-                    "a code file row holds no text. Its text is in codebase_chunks, one row \
-                     for each chunk, found by file_key"
+                    "only rows of documents are read here. The text of a code file is in \
+                     codebase_chunks, one row for each chunk, found by file_key"
                         .into(),
                 ));
             }
@@ -2032,6 +2032,8 @@ mod handlers {
         let end = offset + text.len() as u64;
         Ok(json!({
             "document_id": document_id,
+            // Null for a profiled document, which stores only `source_sha256`.
+            // That is a hash of the text and would read here as a file hash.
             "content_hash": row.hash,
             "total_bytes": total,
             "offset": offset,
@@ -10654,18 +10656,23 @@ mod db_text_tests {
 
     #[tokio::test]
     async fn a_reply_over_the_limit_is_refused_while_it_is_read() {
-        let part = "a".repeat(3 * 1024 * 1024);
+        // The row around the part puts the body just over 2 MiB. Written out,
+        // not taken from `TEXT_REPLY_BYTES`, so a raised limit is seen.
+        let part = "a".repeat(2 * 1024 * 1024);
         let mock = Mock::new(vec![row(json!({
             "found": true, "held": true, "total": part.len(), "part": part, "hash": null
         }))])
         .await;
         let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
-        // The transport's own refusal, so the limit held before any parsing.
+        // The transport's own refusal, so the limit held before any parsing. A
+        // broken connection has the same prefix, so the cause is checked too.
         let HandlerError::Query { source, .. } = &error else {
             panic!("{error:?}");
         };
         assert!(
-            source.to_string().contains("response body rejected"),
+            source
+                .to_string()
+                .contains("response body rejected: length limit exceeded"),
             "{source}"
         );
     }
@@ -10675,9 +10682,9 @@ mod db_text_tests {
         let mut mock = Mock::new(vec![]).await;
         const FORM: &str =
             "invalid parameter 'document_id': a document id has the form documents/KEY";
-        const CODE: &str = "invalid parameter 'document_id': a code file row holds no text. \
-                            Its text is in codebase_chunks, one row for each chunk, found by \
-                            file_key";
+        const CODE: &str = "invalid parameter 'document_id': only rows of documents are read \
+                            here. The text of a code file is in codebase_chunks, one row for \
+                            each chunk, found by file_key";
         const SIZE: &str = "invalid parameter 'size': a part is 1024 to 262144 bytes";
         let long = format!("documents/{}", "k".repeat(255));
         for (id, size, text) in [
