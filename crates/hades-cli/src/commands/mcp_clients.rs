@@ -324,7 +324,9 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn valid_name(name: &str) -> bool {
+/// The rule for a client's name and for its account's. `hades user` holds the
+/// names it builds paths from to it too (s35).
+pub(crate) fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=32).contains(&bytes.len())
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())

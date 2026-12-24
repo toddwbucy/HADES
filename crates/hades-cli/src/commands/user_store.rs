@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use hades_core::config::Password;
 use serde::{Deserialize, Serialize};
 
-use super::mcp_clients::ClientTier;
+use super::mcp_clients::{ClientTier, valid_name};
 use super::user_secrets::{random_hex, sha256_hex};
 
 /// The steps of `user add`, in the order they run.
@@ -61,6 +61,10 @@ pub const RECORD_FORMAT: &str = "hades-user-setup-v1";
 
 const RECORD_SUFFIX: &str = ".setup.json";
 const LOCK_FILE: &str = ".lock";
+/// The ending of the new file a write makes beside its target.
+const NEW_SUFFIX: &str = ".new";
+/// The random bytes in that file's name.
+const NEW_ID_BYTES: usize = 8;
 
 /// The folder of password files, checked, and locked when it was opened to be
 /// changed.
@@ -72,10 +76,14 @@ pub struct UsersDir {
 }
 
 impl UsersDir {
-    /// Check the folder and take the lock on `<dir>/.lock`.
+    /// Check the folder and take the lock on `<dir>/.lock`. Then remove the new
+    /// files that a killed command left, which may hold a password.
     pub fn open(dir: &Path) -> Result<Self> {
         let mut users = Self::read_only(dir)?;
         users.lock = Some(take_lock(&users.dir)?);
+        // Only under the lock: without it, such a file may be one that another
+        // command is about to rename.
+        remove_leftovers(&users.dir)?;
         Ok(users)
     }
 
@@ -105,6 +113,14 @@ impl UsersDir {
             "{} is open to others: remove every permission for others (mode 0750)",
             at()
         );
+        // The folder's group is the daemon's. If it could write here, it could
+        // plant a setup record, the proof that `user add` made an account.
+        anyhow::ensure!(
+            meta.permissions().mode() & 0o022 == 0,
+            "{} can be written by more than its owner: make it root-owned, group hades, \
+             mode 0750 (deploy/systemd/README.md)",
+            at()
+        );
         let gid = meta.gid();
         Ok(Self {
             dir,
@@ -122,12 +138,14 @@ impl UsersDir {
         self.gid
     }
 
-    /// The path `AccountSet::load` reads for `account`.
+    /// The path `AccountSet::load` reads for `account`. It only builds the path
+    /// and does not check the name: the methods that touch the file do.
     pub fn password_path(&self, account: &str) -> PathBuf {
         self.dir.join(format!("{account}.password"))
     }
 
     pub fn write_password(&self, account: &str, password: &Password) -> Result<()> {
+        check_name(account)?;
         let content = format!("{}\n", password.expose());
         write_atomic(
             &self.password_path(account),
@@ -140,14 +158,30 @@ impl UsersDir {
 
     /// True when there was a password file to remove.
     pub fn remove_password(&self, account: &str) -> Result<bool> {
+        check_name(account)?;
         remove_file(&self.password_path(account))
     }
 
+    /// The setup record of `name`, or `None` when there is none. A record that
+    /// names another user is refused: a copied file would have `user add`
+    /// continue a setup that is not this user's.
     pub fn record(&self, name: &str) -> Result<Option<SetupRecord>> {
-        read_record(&self.record_path(name))
+        check_name(name)?;
+        let path = self.record_path(name);
+        let record = read_record(&path)?;
+        if let Some(record) = &record {
+            anyhow::ensure!(
+                record.name == name,
+                "setup record {} names another user, not '{name}'",
+                path.display()
+            );
+        }
+        Ok(record)
     }
 
     pub fn save_record(&self, record: &SetupRecord) -> Result<()> {
+        // The name may come from a file's content, not only from the operator.
+        check_name(&record.name)?;
         let mut content = serde_json::to_vec_pretty(record)?;
         content.push(b'\n');
         write_atomic(&self.record_path(&record.name), &content, 0o600, None, None)
@@ -155,29 +189,35 @@ impl UsersDir {
 
     /// True when there was a record to remove.
     pub fn remove_record(&self, name: &str) -> Result<bool> {
+        check_name(name)?;
         remove_file(&self.record_path(name))
     }
 
-    /// Every setup record in the folder, in the order of their file names.
+    /// Every setup record in the folder, in the order of their names.
+    ///
+    /// One that cannot be used is an error, not skipped: skipping it would hide
+    /// a setup that stopped part way, with an account nobody finished.
     pub fn records(&self) -> Result<Vec<SetupRecord>> {
         let cannot = || format!("users folder {} cannot be listed", self.dir.display());
-        let mut paths = Vec::new();
+        let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir).with_context(cannot)? {
-            let entry = entry.with_context(cannot)?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(RECORD_SUFFIX))
-            {
-                paths.push(entry.path());
+            // Lossy, so that a name that is not UTF-8 is refused below.
+            let file = entry.with_context(cannot)?.file_name();
+            if let Some(name) = file.to_string_lossy().strip_suffix(RECORD_SUFFIX) {
+                names.push(name.to_string());
             }
         }
-        paths.sort();
+        names.sort();
         // `user list` takes no lock, so a record may go between the listing and
         // the read. That one is finished, not an error.
-        paths
+        names
             .iter()
-            .filter_map(|path| read_record(path).transpose())
+            .filter_map(|name| {
+                check_name(name)
+                    .with_context(|| format!("setup record {}", self.record_path(name).display()))
+                    .and_then(|()| self.record(name))
+                    .transpose()
+            })
             .collect()
     }
 
@@ -196,6 +236,60 @@ impl Drop for UsersDir {
             tracing::warn!(dir = %self.dir.display(), error = %e, "users folder lock not released");
         }
     }
+}
+
+/// Refuse a name that is not a user name, before a path is built from it: `../x`
+/// or `/x` would have root write, read or remove a file outside the folder. The
+/// value is not repeated, since a secret may have been pasted in its place.
+fn check_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        valid_name(name),
+        "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
+         starting with a letter or digit"
+    );
+    Ok(())
+}
+
+/// Remove the new files that killed writes left in `dir`. One that cannot be
+/// removed is an error that names it, because it may hold a password.
+fn remove_leftovers(dir: &Path) -> Result<()> {
+    let cannot = || format!("users folder {} cannot be listed", dir.display());
+    for entry in std::fs::read_dir(dir).with_context(cannot)? {
+        let entry = entry.with_context(cannot)?;
+        let name = entry.file_name();
+        // Neither this type nor the removal follows a link.
+        let kind = entry.file_type().with_context(cannot)?;
+        if !(kind.is_file() || kind.is_symlink()) || !name.to_str().is_some_and(is_temporary_name) {
+            continue;
+        }
+        remove_file(&entry.path())
+            .context("a stopped command left a file that may hold a password")?;
+        tracing::warn!(file = %entry.path().display(), "removed a file that a stopped command left");
+    }
+    Ok(())
+}
+
+/// The name of the new file that a write to `target` makes: hidden, and with an
+/// ending no reader of the folder looks for.
+fn temporary_name(target: &str) -> Result<String> {
+    Ok(format!(
+        ".{target}.{}{NEW_SUFFIX}",
+        random_hex(NEW_ID_BYTES)?
+    ))
+}
+
+/// True for exactly the names [`temporary_name`] makes.
+fn is_temporary_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(NEW_SUFFIX))
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(target, id)| {
+            !target.is_empty()
+                && id.len() == 2 * NEW_ID_BYTES
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 /// The lock file is made once and never removed: a command that removed it
@@ -298,12 +392,7 @@ pub(crate) fn write_atomic_checked(
     let name = path
         .file_name()
         .with_context(|| format!("{} does not name a file", path.display()))?;
-    // Hidden, and with an ending no reader of the folder looks for.
-    let new = path.with_file_name(format!(
-        ".{}.{}.new",
-        name.to_string_lossy(),
-        random_hex(8)?
-    ));
+    let new = path.with_file_name(temporary_name(&name.to_string_lossy())?);
     let cannot = || format!("{} cannot be written", path.display());
     // Private until the owner and group are right. They come before the mode,
     // so the mode never opens the file to the wrong group.
@@ -418,6 +507,25 @@ mod tests {
         names
     }
 
+    fn record_of(name: &str) -> SetupRecord {
+        SetupRecord {
+            format: RECORD_FORMAT.into(),
+            name: name.into(),
+            database: Some("laptop_kb".into()),
+            tier: ClientTier::Read,
+            schema_sha256: None,
+            setup_id: "00ff".into(),
+            next: AddStep::PasswordFile,
+            in_flight: true,
+            token_sha256: Some(sha256_hex(&Password::new("fake-t0ken"))),
+        }
+    }
+
+    /// True when the tests run as root, whom no file mode stops.
+    fn is_root(dir: &Path) -> bool {
+        std::fs::metadata(dir).unwrap().uid() == 0
+    }
+
     /// The message of a folder that must be refused, by both ways in.
     fn refusal(dir: &Path) -> String {
         let open = format!("{:#}", UsersDir::open(dir).err().unwrap());
@@ -439,7 +547,6 @@ mod tests {
         let path = users.password_path("laptop");
         // Review Focus 1: chmod ignores the umask, so this holds under any umask.
         assert_eq!(mode_of(&path), 0o640);
-        assert_eq!(std::fs::metadata(&path).unwrap().gid(), users.gid());
         let clients =
             ClientSet::from_entries(vec![("laptop".into(), ClientTier::Read, "t".into())])
                 .with_account("laptop", "laptop");
@@ -551,17 +658,7 @@ mod tests {
     fn a_setup_record_round_trips_and_holds_no_secret() {
         let dir = users_folder(0o750);
         let users = UsersDir::open(dir.path()).unwrap();
-        let record = SetupRecord {
-            format: RECORD_FORMAT.into(),
-            name: "laptop".into(),
-            database: Some("laptop_kb".into()),
-            tier: ClientTier::Read,
-            schema_sha256: None,
-            setup_id: "00ff".into(),
-            next: AddStep::PasswordFile,
-            in_flight: true,
-            token_sha256: Some(sha256_hex(&Password::new("fake-t0ken"))),
-        };
+        let record = record_of("laptop");
         assert_eq!(users.record("laptop").unwrap(), None);
         users.save_record(&record).unwrap();
         assert_eq!(users.record("laptop").unwrap(), Some(record.clone()));
@@ -628,18 +725,220 @@ mod tests {
     fn a_failed_check_leaves_the_old_file_and_no_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
-        write_atomic(&path, b"old", 0o640, None, None).unwrap();
-        let err = write_atomic_checked(&path, b"new", 0o600, None, None, |new| {
-            // The check sees the finished file: its content and its mode.
+        write_atomic(&path, b"old", 0o600, None, None).unwrap();
+        let err = write_atomic_checked(&path, b"new", 0o640, None, None, |new| {
+            // The check sees the finished file: its content and its mode, which
+            // is not the 0600 the file is made with.
             assert_eq!(new.parent(), path.parent());
             assert_eq!(std::fs::read(new).unwrap(), b"new");
-            assert_eq!(mode_of(new), 0o600);
+            assert_eq!(mode_of(new), 0o640);
             anyhow::bail!("the check said no")
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("the check said no"), "{err:#}");
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        assert_eq!(mode_of(&path), 0o640);
+        assert_eq!(mode_of(&path), 0o600);
         assert_eq!(names_in(dir.path()), ["file"]);
+    }
+
+    #[test]
+    fn a_password_file_gets_the_group_of_the_folder() {
+        // A group the test process is not in. With the folder's real one, a
+        // file that was never given a group would pass too.
+        let dir = users_folder(0o750);
+        let users = UsersDir {
+            dir: dir.path().to_path_buf(),
+            gid: 54321,
+            lock: None,
+        };
+        let written = users.write_password("laptop", &Password::new("fake-s3cret"));
+        if is_root(dir.path()) {
+            written.unwrap();
+            let meta = std::fs::metadata(users.password_path("laptop")).unwrap();
+            assert_eq!(meta.gid(), 54321);
+        } else {
+            let m = format!("{:#}", written.expect_err("the group was not set"));
+            assert!(
+                m.contains("laptop.password") && !m.contains("s3cret"),
+                "{m}"
+            );
+            // Neither the password file nor the new file that failed.
+            assert!(names_in(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_folder_its_group_can_write_is_refused() {
+        for mode in [0o770, 0o730] {
+            let dir = users_folder(mode);
+            let m = refusal(dir.path());
+            assert!(m.contains(dir.path().to_str().unwrap()), "{mode:o}: {m}");
+            assert!(m.contains("group hades, mode 0750"), "{mode:o}: {m}");
+            assert!(names_in(dir.path()).is_empty());
+        }
+        for mode in [0o750, 0o700] {
+            UsersDir::open(users_folder(mode).path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_user_name_touches_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("users");
+        for dir in [&folder, &folder.join("sub"), &root.path().join("abs")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o750)).unwrap();
+        let users = UsersDir::open(&folder).unwrap();
+        let absolute = format!("{}/abs/x", root.path().display());
+        let bad_names = ["../x", absolute.as_str(), "", "sub/x"];
+        // Put a file at every path such a name would reach, so that a read, a
+        // write or a removal that gets there succeeds and is seen.
+        let mut planted = Vec::new();
+        for name in bad_names {
+            let record = serde_json::to_vec(&record_of(name)).unwrap();
+            for (ending, content) in [(".password", b"old".to_vec()), (".setup.json", record)] {
+                let path = folder.join(format!("{name}{ending}"));
+                std::fs::write(&path, &content).unwrap();
+                planted.push((path, content));
+            }
+        }
+        for name in bad_names {
+            let refused = [
+                (
+                    "write_password",
+                    users.write_password(name, &Password::new("new")).err(),
+                ),
+                ("record", users.record(name).err()),
+                ("save_record", users.save_record(&record_of(name)).err()),
+                ("remove_password", users.remove_password(name).err()),
+                ("remove_record", users.remove_record(name).err()),
+            ];
+            for (method, error) in refused {
+                let error = error.unwrap_or_else(|| panic!("{method} accepted {name:?}"));
+                let m = format!("{error:#}");
+                assert!(m.contains("1 to 32 characters"), "{method} {name:?}: {m}");
+            }
+        }
+        for (path, content) in &planted {
+            assert_eq!(&std::fs::read(path).unwrap(), content, "{}", path.display());
+        }
+        assert_eq!(
+            names_in(&folder),
+            [".lock", ".password", ".setup.json", "sub"]
+        );
+        assert_eq!(names_in(&folder.join("sub")).len(), 2);
+        assert_eq!(names_in(&root.path().join("abs")).len(), 2);
+        assert_eq!(
+            names_in(root.path()),
+            ["abs", "users", "x.password", "x.setup.json"]
+        );
+    }
+
+    #[test]
+    fn a_record_that_names_another_user_is_refused() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        users.save_record(&record_of("laptop")).unwrap();
+        std::fs::copy(
+            dir.path().join("laptop.setup.json"),
+            dir.path().join("reader.setup.json"),
+        )
+        .unwrap();
+        for refused in [
+            users.record("reader").map(|_| ()),
+            users.records().map(|_| ()),
+        ] {
+            let m = format!("{:#}", refused.unwrap_err());
+            assert!(m.contains("reader.setup.json"), "{m}");
+            assert!(m.contains("another user"), "{m}");
+        }
+        assert!(users.record("laptop").unwrap().is_some());
+
+        // A file whose own name is no user name is not skipped either.
+        std::fs::rename(
+            dir.path().join("reader.setup.json"),
+            dir.path().join("Reader.setup.json"),
+        )
+        .unwrap();
+        let m = format!("{:#}", users.records().unwrap_err());
+        assert!(m.contains("Reader.setup.json"), "{m}");
+    }
+
+    #[test]
+    fn taking_the_lock_clears_what_a_killed_command_left() {
+        let dir = users_folder(0o750);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let left = ".laptop.password.0123456789abcdef.new";
+        let left_link = ".laptop.setup.json.0123456789abcdef.new";
+        let near_misses = [
+            ".laptop.password.0123456789ABCDEF.new",
+            ".laptop.password.0123456789abcde.new",
+            ".laptop.password.0123456789abcdef.new.bak",
+            ".laptop.password.new",
+            "keep.new",
+            "laptop.password.0123456789abcdef.new",
+        ];
+        // The pattern, but a folder: not something a write leaves.
+        let folder = ".folder.0123456789abcdef.new";
+        let plant = || {
+            std::fs::write(dir.path().join(left), "fake-s3cret").unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(left_link)).unwrap();
+        };
+        plant();
+        for name in near_misses {
+            std::fs::write(dir.path().join(name), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+        std::fs::write(dir.path().join(folder).join("inside"), "keep").unwrap();
+        let before = names_in(dir.path());
+
+        // Without the lock, the file may be one another command is writing.
+        UsersDir::read_only(dir.path()).unwrap();
+        assert_eq!(names_in(dir.path()), before);
+
+        let users = UsersDir::open(dir.path()).unwrap();
+        let mut kept = near_misses.to_vec();
+        kept.extend([folder, ".lock"]);
+        kept.sort();
+        assert_eq!(names_in(dir.path()), kept);
+        assert_eq!(names_in(&dir.path().join(folder)), ["inside"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+        // The same when the lock is held: the command that waits clears nothing.
+        plant();
+        assert!(UsersDir::open(dir.path()).is_err());
+        assert!(dir.path().join(left).exists());
+        drop(users);
+
+        // One that cannot be removed is named, because it may hold a password.
+        if !is_root(dir.path()) {
+            std::fs::remove_file(dir.path().join(left_link)).unwrap();
+            std::fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+            let refused = UsersDir::open(dir.path()).map(|_| ());
+            std::fs::set_permissions(dir.path(), Permissions::from_mode(0o750)).unwrap();
+            let m = format!("{:#}", refused.unwrap_err());
+            assert!(m.contains(left) && !m.contains("s3cret"), "{m}");
+        }
+    }
+
+    #[test]
+    fn the_name_a_write_uses_is_one_the_next_command_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        write_atomic_checked(
+            &dir.path().join("laptop.password"),
+            b"x",
+            0o600,
+            None,
+            None,
+            |new| {
+                let name = new.file_name().unwrap().to_str().unwrap();
+                assert!(is_temporary_name(name), "{name}");
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }
