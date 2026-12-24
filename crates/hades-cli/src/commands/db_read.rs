@@ -400,9 +400,54 @@ pub async fn run_index_verify(
     min_overlap: f64,
     format: &str,
 ) -> Result<()> {
-    // Stub: the tests come first (s32).
-    let _ = (config, collection, probes, limit, min_overlap, format);
-    anyhow::bail!("index-verify is a stub")
+    use hades_core::db::collections::CollectionProfile;
+    use hades_core::db::vector_index::{self, VectorSource};
+    use hades_core::db::vector_rank::{self, VerifyError};
+
+    const COMMAND: &str = "db.index-verify";
+
+    let fmt = OutputFormat::parse(format)?;
+    let source = match collection {
+        Some(collection) => vector_index::source_of(collection).map_err(anyhow::Error::msg)?,
+        None => VectorSource::text(CollectionProfile::default_profile()),
+    };
+    let pool = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
+    let verified = vector_rank::verify(
+        &pool,
+        &config.vector_index,
+        &source,
+        probes,
+        limit,
+        min_overlap,
+    )
+    .await;
+    let report = match verified {
+        Ok(report) => report,
+        // A refusal is an answer to the question asked, so a script gets it on
+        // stdout. `main` puts the same words on stderr.
+        Err(refusal @ (VerifyError::NoIndex { .. } | VerifyError::AboveScanCap { .. })) => {
+            output::print_error_envelope(COMMAND, &refusal.to_string(), None);
+            return Err(refusal.into());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to verify the index of '{}'", source.collection));
+        }
+    };
+
+    output::print_output_with_success(COMMAND, serde_json::to_value(&report)?, &fmt, report.pass);
+    if !report.pass {
+        anyhow::bail!(
+            "the vector index of '{}' did not pass: mean overlap {} where {} is required, \
+             and {} of {} probes were not answered by the index. The index was not changed",
+            report.collection,
+            report.mean_overlap,
+            report.required_overlap,
+            report.fallbacks,
+            report.probes
+        );
+    }
+    Ok(())
 }
 
 /// `hades db databases [--format F]`

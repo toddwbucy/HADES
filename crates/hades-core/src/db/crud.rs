@@ -8,6 +8,7 @@ use tracing::{debug, instrument, trace, warn};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
+use super::transport::ArangoClient;
 
 /// Default number of documents per batch for bulk inserts.
 const DEFAULT_CHUNK_SIZE: usize = 1000;
@@ -465,8 +466,17 @@ pub async fn list_collections(
 /// Get the document count for a collection.
 #[instrument(skip(pool), fields(db = %pool.database()))]
 pub async fn count_collection(pool: &ArangoPool, collection: &str) -> Result<u64, ArangoError> {
+    count_collection_via(pool.reader(), collection).await
+}
+
+/// [`count_collection`] on a route the caller names, for a command that keeps
+/// every request on the route search uses (s32, see `index::list_indexes_via`).
+pub(crate) async fn count_collection_via(
+    client: &ArangoClient,
+    collection: &str,
+) -> Result<u64, ArangoError> {
     let path = format!("collection/{collection}/count");
-    let resp = pool.reader().get(&path).await?;
+    let resp = client.get(&path).await?;
     resp["count"].as_u64().ok_or_else(|| {
         ArangoError::Request(format!(
             "count_collection: missing or non-numeric 'count' in response for '{collection}'"

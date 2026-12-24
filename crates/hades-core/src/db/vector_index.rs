@@ -330,9 +330,14 @@ pub async fn status(
 
 /// Refuse a collection no profile names, with the ones they do.
 pub fn check_collection(collection: &str) -> Result<(), String> {
+    source_of(collection).map(|_| ())
+}
+
+/// The vector collection of that name. Refuses as [`check_collection`] does.
+pub fn source_of(collection: &str) -> Result<VectorSource, String> {
     let sources = vector_sources();
-    if sources.iter().any(|s| s.collection == collection) {
-        return Ok(());
+    if let Some(source) = sources.iter().find(|s| s.collection == collection) {
+        return Ok(*source);
     }
     let held: Vec<_> = sources.iter().map(|s| s.collection).collect();
     Err(format!(

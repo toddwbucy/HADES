@@ -5,15 +5,21 @@
 //! goes through the same [`TopK`] the scan uses, so scores, tie order and the
 //! checks on a stored row do not depend on the path.
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
+use super::crud;
 use super::error::ArangoError;
 use super::index::{self, IndexInfo, VectorMetric};
 use super::pool::ArangoPool;
-use super::query::{self, FoldLimits};
-use super::vector_index::{VECTOR_FIELD, VectorSource, candidates, n_probe, trained_count};
+use super::query::{self, ExecutionTarget, FoldLimits};
+use super::vector_index::{
+    VECTOR_FIELD, VectorSource, candidates, index_name, n_probe, trained_count,
+};
 use crate::config::VectorIndexConfig;
 use crate::retrieval::TopK;
 
@@ -342,6 +348,8 @@ pub struct VerifyReport {
     pub fallbacks: u32,
     pub mean_overlap: f64,
     pub min_overlap: f64,
+    /// Median time of the calls that asked for the index. A fallback's time
+    /// includes the scan that stood in.
     pub index_ms_median: u64,
     pub scan_ms_median: u64,
     pub required_overlap: f64,
@@ -374,12 +382,84 @@ pub enum VerifyError {
 
 /// The share of the scan's rows that the index returned too.
 pub fn overlap(by_index: &[Value], by_scan: &[Value]) -> f64 {
-    // Stub: the tests come first (s32).
-    let _ = (by_index, by_scan);
-    -1.0
+    if by_scan.is_empty() {
+        return 1.0;
+    }
+    fn key(item: &Value) -> Option<&str> {
+        item["chunk_key"].as_str()
+    }
+    let found: HashSet<_> = by_index.iter().filter_map(key).collect();
+    let shared = by_scan
+        .iter()
+        .filter_map(key)
+        .filter(|key| found.contains(key))
+        .count();
+    shared as f64 / by_scan.len() as f64
+}
+
+/// A stored row used as a query.
+#[derive(Deserialize)]
+struct Probe {
+    model: String,
+    embedding: Vec<f32>,
+}
+
+/// The row at `offset` in key order.
+async fn probe_at(
+    pool: &ArangoPool,
+    source: &VectorSource,
+    offset: u64,
+) -> Result<Probe, ArangoError> {
+    let aql = format!(
+        "FOR e IN @@embeddings SORT e._key LIMIT @offset, 1 \
+         RETURN {{ model: e.model, embedding: e.{VECTOR_FIELD} }}"
+    );
+    let bind = json!({"@embeddings": source.collection, "offset": offset});
+    let found = query::query(
+        pool,
+        &aql,
+        Some(&bind),
+        None,
+        false,
+        ExecutionTarget::Writer,
+    )
+    .await?;
+    let row = found.results.into_iter().next().ok_or_else(|| {
+        ArangoError::Request(format!(
+            "no stored row at position {offset}: rows were removed while the check ran"
+        ))
+    })?;
+    serde_json::from_value(row).map_err(|error| {
+        ArangoError::Request(format!(
+            "the stored row at position {offset} has no usable model or vector: {error}"
+        ))
+    })
+}
+
+/// The mean, without the last digits that adding floats leaves behind. Overlaps
+/// that average exactly the required value would otherwise fail by 2e-16.
+fn mean(values: &[f64]) -> f64 {
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    (mean * 1e12).round() / 1e12
+}
+
+fn median_ms(mut times: Vec<Duration>) -> u64 {
+    times.sort_unstable();
+    let middle = times.len() / 2;
+    let median = if times.len().is_multiple_of(2) {
+        (times[middle - 1] + times[middle]) / 2
+    } else {
+        times[middle]
+    };
+    u64::try_from(median.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Rank stored rows through the index and by the scan, and compare the answers.
+///
+/// The probes are rows spread evenly through the collection in key order, each
+/// ranked with its own model, so nothing is embedded. It only reads: an index
+/// that does not pass stays in place, and what to do about it is the
+/// operator's call. Every request takes the route search takes (s32).
 pub async fn verify(
     pool: &ArangoPool,
     cfg: &VectorIndexConfig,
@@ -388,11 +468,72 @@ pub async fn verify(
     limit: u32,
     required_overlap: f64,
 ) -> Result<VerifyReport, VerifyError> {
-    // Stub: the tests come first (s32).
-    let _ = (pool, cfg, probes, limit, required_overlap);
-    Err(VerifyError::NoIndex {
-        collection: source.collection.to_string(),
-        reason: "stub",
+    let collection = source.collection.to_string();
+    let vectors = crud::count_collection_via(pool.writer(), source.collection).await?;
+    if vectors == 0 {
+        return Err(VerifyError::NoIndex {
+            collection,
+            reason: "no_vectors",
+        });
+    }
+    if vectors > MAX_SCANNED_EMBEDDINGS {
+        return Err(VerifyError::AboveScanCap {
+            collection,
+            vectors,
+        });
+    }
+    // More probes than rows would rank the same row again.
+    let probes = u64::from(probes.max(1)).min(vectors);
+    let step = vectors / probes;
+
+    let mut index = None;
+    let mut overlaps = Vec::new();
+    let (mut index_times, mut scan_times) = (Vec::new(), Vec::new());
+    let (mut identical, mut fallbacks) = (0, 0);
+    for i in 0..probes {
+        let probe = probe_at(pool, source, i * step).await?;
+        if index.is_none() {
+            let indexes = index::list_indexes_via(pool.writer(), source.collection).await?;
+            match choose_path(Ranking::Auto, &indexes, probe.embedding.len()) {
+                RankPath::Index { trained, .. } => index = Some(index_name(trained)),
+                RankPath::Scan { reason } => {
+                    return Err(VerifyError::NoIndex { collection, reason });
+                }
+            }
+        }
+        let request = |ranking| RankRequest {
+            query: &probe.embedding,
+            model: &probe.model,
+            limit,
+            ranking,
+        };
+        let started = Instant::now();
+        let by_index = rank(pool, cfg, source, request(Ranking::Auto), ()).await?;
+        index_times.push(started.elapsed());
+        let started = Instant::now();
+        let by_scan = rank(pool, cfg, source, request(Ranking::Exact), ()).await?;
+        scan_times.push(started.elapsed());
+
+        fallbacks += u32::from(by_index.ranking != "index");
+        identical += u32::from(by_index.items == by_scan.items);
+        overlaps.push(overlap(&by_index.items, &by_scan.items));
+    }
+
+    let mean_overlap = mean(&overlaps);
+    Ok(VerifyReport {
+        collection,
+        vectors,
+        index: index.unwrap_or_default(),
+        probes: overlaps.len() as u32,
+        limit,
+        identical,
+        fallbacks,
+        mean_overlap,
+        min_overlap: overlaps.iter().copied().fold(1.0, f64::min),
+        index_ms_median: median_ms(index_times),
+        scan_ms_median: median_ms(scan_times),
+        required_overlap,
+        pass: mean_overlap >= required_overlap && fallbacks == 0,
     })
 }
 
@@ -801,6 +942,15 @@ mod tests {
         );
         assert_eq!(overlap(&keys(&[]), &keys(&["a"])), 0.0);
         assert_eq!(overlap(&keys(&[]), &keys(&[])), 1.0);
+    }
+
+    #[test]
+    fn the_median_time_is_the_middle_one_or_between_the_middle_two() {
+        let ms =
+            |times: &[u64]| median_ms(times.iter().map(|t| Duration::from_millis(*t)).collect());
+        assert_eq!(ms(&[900, 3, 5]), 5);
+        assert_eq!(ms(&[900, 3, 7, 5]), 6);
+        assert_eq!(ms(&[4]), 4);
     }
 
     /// Three rows and eight probes: each row is ranked once, by its own model

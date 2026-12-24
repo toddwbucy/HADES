@@ -3,10 +3,22 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use hades_core::db::vector_rank::MAX_VERIFY_PROBES;
+use hades_core::dispatch::MAX_LIMIT;
 
 // clap otherwise prefers Value::from(String), preserving quotes and losing JSON types (#173).
 fn parse_json_value(input: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(input).map_err(|error| format!("invalid JSON: {error}"))
+}
+
+/// A share of the scan's rows. `contains` is false for NaN, which would
+/// otherwise make every check fail without a word on why (s32).
+fn parse_share(input: &str) -> Result<f64, String> {
+    input
+        .parse()
+        .ok()
+        .filter(|share| (0.0..=1.0).contains(share))
+        .ok_or_else(|| "the overlap must be a number in 0.0..=1.0".to_string())
 }
 
 #[derive(Debug, Subcommand)]
@@ -287,15 +299,18 @@ pub enum DbCmd {
         collection: Option<String>,
 
         /// Stored vectors to rank, 1 to 200. Each one costs a full scan.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_VERIFY_PROBES)))]
         probes: u32,
 
         /// Rows to compare for each probe, 1 to 1,000.
-        #[arg(short = 'n', long, default_value_t = 10)]
+        #[arg(short = 'n', long, default_value_t = 10, allow_negative_numbers = true,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIMIT)))]
         limit: u32,
 
         /// Lowest mean overlap that passes, 0.0 to 1.0.
-        #[arg(long, default_value_t = 0.95)]
+        #[arg(long, default_value_t = 0.95, allow_negative_numbers = true,
+            value_parser = parse_share)]
         min_overlap: f64,
     },
 

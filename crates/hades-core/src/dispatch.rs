@@ -19,7 +19,7 @@ use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
-const MAX_LIMIT: u32 = 1000;
+pub const MAX_LIMIT: u32 = 1000;
 
 /// `db.query`'s figures list length when the request names none (s15/g6
 /// design section 7): enough for a picture question to find its figure in the
