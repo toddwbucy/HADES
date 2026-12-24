@@ -77,11 +77,7 @@ impl AddRequest {
                 (None, None)
             }
         };
-        let folder = match token_file.parent() {
-            // A bare file name has the empty path as its parent.
-            Some(parent) if parent != Path::new("") => parent,
-            _ => Path::new("."),
-        };
+        let folder = folder_of(token_file);
         ensure!(
             folder.is_dir(),
             "the folder {} of the token file does not exist",
@@ -96,6 +92,24 @@ impl AddRequest {
             token_file: token_file.into(),
         })
     }
+}
+
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        // A bare file name has the empty path as its parent.
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Whether two paths name one file, whatever links and `..` lead there. The
+/// file need not exist. A folder that does not exist holds neither.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let place = |path: &Path| {
+        let folder = folder_of(path).canonicalize().ok()?;
+        Some(folder.join(path.file_name()?))
+    };
+    place(a).is_some_and(|a| place(b) == Some(a))
 }
 
 /// The schema in `path`, or the built-in one, and the SHA-256 of its text.
@@ -151,6 +165,9 @@ struct Setup<'a, B: UserBackend> {
     resumed: bool,
     /// The password that this run gave the account, until its file is written.
     password: Option<Password>,
+    /// A create request was sent and its answer is not recorded, so what it
+    /// made, if anything, stops the next run.
+    create_sent: bool,
 }
 
 impl<'a, B: UserBackend> Setup<'a, B> {
@@ -179,6 +196,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             record,
             resumed,
             password: None,
+            create_sent: false,
         })
     }
 
@@ -187,14 +205,33 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         // Whatever the record says, a run that reports success has set the
         // grants and checked them itself (s35).
         self.record.next = self.record.next.min(AddStep::Grants);
-        self.steps().await.with_context(|| {
-            format!(
-                "the setup of user '{}' stopped. Run the same `hades user add` again to finish \
-                 it, or `{}` to clear it. Neither drops a database",
-                self.request.name,
-                self.remove_command()
-            )
+        self.steps().await.map_err(|e| {
+            let what_now = self.what_now(&e);
+            e.context(what_now)
         })
+    }
+
+    /// What the operator can do after `error` stopped the steps. It promises a
+    /// second run only where that run is not refused.
+    fn what_now(&self, error: &anyhow::Error) -> String {
+        let (name, remove) = (&self.request.name, self.remove_command());
+        let next = if !self.create_sent {
+            format!(
+                "Run the same `hades user add` again to finish it, or `{remove}` to clear it. \
+                 Neither drops a database"
+            )
+        } else if name_is_taken(error) {
+            format!(
+                "`hades user add` is refused for this user until the setup is cleared with \
+                 `{remove}`"
+            )
+        } else {
+            format!(
+                "If ArangoDB did not make what this run last asked for, the same `hades user add` \
+                 finishes the setup. If it did, that is refused, and `{remove}` clears the setup"
+            )
+        };
+        format!("the setup of user '{name}' stopped. {next}")
     }
 
     fn remove_command(&self) -> String {
@@ -268,6 +305,20 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         {
             return Err(refusal(format!("user '{name}' is already in {path}")));
         }
+        // The account that every user's database is closed to is not a user's
+        // own: with a wrong one here the daemon's account would be let in.
+        let service = &self.admin.service_account;
+        if let Some(user) = doc
+            .entries()
+            .iter()
+            .find(|e| e.arango_user.as_ref() == Some(service))
+        {
+            return Err(refusal(format!(
+                "--service-account '{service}' is not the shared account: it is the account of \
+                 client '{}' in {path}",
+                user.name
+            )));
+        }
         for other in doc.entries().iter().filter(|e| e.name != *name) {
             let held = if other.arango_user.as_ref() == Some(name) {
                 format!("the ArangoDB account '{name}'")
@@ -289,8 +340,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// A file at the token path is there only when this setup wrote it.
     fn check_token_file(&self) -> Result<()> {
         let path = &self.request.token_file;
-        // `absolute` follows no link and needs no file.
-        if std::path::absolute(path)? == std::path::absolute(&self.admin.clients_file)? {
+        if same_place(path, &self.admin.clients_file) {
             // The token would be written there, and then the clients file over it.
             return Err(refusal(format!(
                 "--token-file {} is the clients file",
@@ -319,9 +369,8 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 let wall = if step == AddStep::Database {
                     format!(
                         "If the earlier run got as far as its first request, the shared account \
-                         '{}' holds `none` on it. {}. ",
-                        self.record.service_account,
-                        self.clear_hint(made)
+                         '{}' holds `none` on it, and the clearing leaves that as it is. ",
+                        self.record.service_account
                     )
                 } else {
                     String::new()
@@ -353,7 +402,16 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// Before the first write and not only before the mark's, so nothing goes
     /// into a database that carries another mark.
     async fn check_mark(&self, database: &str) -> Result<()> {
-        let mark = self.admin.arango.read_mark(database).await?;
+        // A mark that is not valid fails every run, so the way out is named. A
+        // server that did not answer is no reason to clear anything.
+        let mark = self.admin.arango.read_mark(database).await.map_err(|e| {
+            refusal(format!(
+                "the mark of database '{database}' could not be read: {e:#}. If ArangoDB did not \
+                 answer, run the same command again. If the mark is not valid, clear the setup \
+                 with `{}`",
+                self.remove_command()
+            ))
+        })?;
         let why = match mark {
             // The owner too: a transfer keeps the `setup_id`.
             Some(mark)
@@ -427,13 +485,16 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     fn done(&mut self, next: AddStep) -> Result<()> {
         self.record.next = next;
         self.record.in_flight = false;
-        self.admin.users.save_record(&self.record)
+        self.admin.users.save_record(&self.record)?;
+        self.create_sent = false;
+        Ok(())
     }
 
     async fn create_account(&mut self) -> Result<()> {
         self.announce()?;
         let password = random_secret()?;
         let name = &self.request.name;
+        self.create_sent = true;
         self.admin.arango.create_account(name, &password).await?;
         self.password = Some(password);
         self.done(AddStep::PasswordFile)
@@ -451,6 +512,9 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 password
             }
         };
+        // A `<name>.password` that is there without a record is replaced: the
+        // checks have just shown that no account of that name existed and that
+        // no client entry names one, so the file belongs to nobody.
         self.admin.users.write_password(name, &password)?;
         self.done(if self.request.database.is_some() {
             AddStep::Database
@@ -474,6 +538,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         self.wall(database)
             .await
             .with_context(|| format!("database '{database}' was not made"))?;
+        self.create_sent = true;
         if let Err(e) = self.admin.arango.create_database(database).await {
             return Err(self.not_made(database, e));
         }
@@ -488,23 +553,18 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             // changes anything about a database that is not its own.
             return e.context(format!(
                 "database '{database}' was made by something else while this run was at work. \
-                 This command did not make it and will not use it, but this run gave the shared \
-                 account '{service}' `none` on it. {}",
-                self.clear_hint(database)
+                 This command did not make it and will not use it, but this run set the shared \
+                 account's grant on it: '{service}' now holds `none` there. What it held before \
+                 is not known. To give it the access it must have, set that grant as root: `PUT \
+                 /_api/user/{service}/database/{database}` with {{\"grant\": \"ro\"}}, \"rw\" or \
+                 \"none\". Removing the grant instead leaves '{service}' with full access through \
+                 `_system`"
             ));
         }
         e.context(format!(
             "it is not known whether ArangoDB made database '{database}'. The shared account \
              '{service}' holds `none` on it"
         ))
-    }
-
-    /// How the shared account's grant on `database` is put back.
-    fn clear_hint(&self, database: &str) -> String {
-        format!(
-            "To put that back, send `DELETE /_api/user/{}/database/{database}` as root",
-            self.admin.service_account
-        )
     }
 
     async fn wall(&self, database: &str) -> Result<()> {
@@ -755,15 +815,25 @@ mod tests {
         let admin = fx.admin();
         let request = fx.request("laptop", Some("laptop_kb"));
         let mut setup = Setup::open(&admin, &request).unwrap();
-        let m = format!("{:#}", setup.steps().await.unwrap_err());
+        let e = setup.steps().await.unwrap_err();
+        let m = format!("{e:#}");
         for part in [
             "database 'laptop_kb' was made by something else",
             "did not make it and will not use it",
-            "gave the shared account 'hades' `none` on it",
-            "DELETE /_api/user/hades/database/laptop_kb",
+            "'hades' now holds `none` there",
+            "What it held before is not known",
+            "PUT /_api/user/hades/database/laptop_kb",
+            "Removing the grant instead leaves 'hades' with full access through `_system`",
         ] {
             assert!(m.contains(part), "{part}: {m}");
         }
+        // It would open the database to the shared account.
+        assert!(!m.contains("DELETE"), "{m}");
+        // The next run is refused, so none is promised.
+        let what_now = setup.what_now(&e);
+        assert!(what_now.contains("is refused for this user"), "{what_now}");
+        assert!(what_now.contains("hades user remove laptop --force"));
+        assert!(!what_now.contains("finish"), "{what_now}");
         assert_eq!(fx.arango.writes(), CLEAN_WRITES[..3]);
         drop(admin);
         // Nor by the next run.
@@ -968,6 +1038,114 @@ mod tests {
         fx.assert_finished("laptop", "laptop_kb");
     }
 
+    /// Every pair of stops: one in the first run, one in the second.
+    #[tokio::test]
+    async fn a_second_run_that_stops_is_finished_by_a_third() {
+        for first in 1..=clean_calls().await.len() {
+            for second in 1.. {
+                let fx = Fx::new();
+                fx.arango.fail_on(first);
+                failure(&fx, "laptop_kb").await;
+                fx.arango.fail_on(second);
+                // The second run has fewer calls than `second`: no stop is left.
+                let finished = fx.add("laptop", "laptop_kb").await.is_ok();
+                assert!(second > 1 || !finished, "no second run was stopped");
+                if !finished {
+                    fx.add("laptop", "laptop_kb")
+                        .await
+                        .unwrap_or_else(|e| panic!("third run, {first} then {second}: {e:#}"));
+                }
+                fx.assert_finished("laptop", "laptop_kb");
+                if finished {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_finished_except_for_the_two_creates() {
+        let calls = clean_calls().await;
+        let mut lost = Vec::new();
+        for (at, call) in calls.iter().enumerate() {
+            if !CLEAN_WRITES.contains(&call.as_str()) {
+                continue;
+            }
+            lost.push(call.as_str());
+            let fx = Fx::new();
+            fx.arango.lose_answer_on(at + 1);
+            let m = failure(&fx, "laptop_kb").await;
+            assert!(
+                m.contains(&format!("answer lost by the test: {call}")),
+                "{m}"
+            );
+            if call.starts_with("create_") {
+                let m = refusal(&fx, "laptop_kb").await;
+                assert!(m.contains("cannot tell who made it"), "{call}: {m}");
+            } else {
+                assert!(m.contains("again to finish it"), "{call}: {m}");
+                fx.add("laptop", "laptop_kb")
+                    .await
+                    .unwrap_or_else(|e| panic!("second run after a lost {call}: {e:#}"));
+                fx.assert_finished("laptop", "laptop_kb");
+            }
+        }
+        assert_eq!(lost, CLEAN_WRITES);
+    }
+
+    /// The fake's own marks are always valid, so a failed read stands in for
+    /// one that is not.
+    #[tokio::test]
+    async fn a_mark_that_cannot_be_read_names_the_way_out() {
+        let (fx, _) = stopped_at("apply_schema laptop_kb").await;
+        // Two accounts and the database are looked up before it.
+        fx.arango.fail_on(4);
+        let m = refusal(&fx, "laptop_kb").await;
+        assert!(m.contains("stopped by the test before: read_mark"), "{m}");
+        assert!(m.contains("run the same command again"), "{m}");
+        assert!(m.contains("hades user remove laptop --force"), "{m}");
+    }
+
+    // ── the last check before "done" ───────────────────────────────
+
+    /// A run that the grant check stopped: no entry, so nobody can log in to
+    /// the endpoint as this user, and a record, so a second run goes on.
+    fn assert_stopped_at_the_grants(fx: &Fx, m: &str, difference: &str) {
+        assert!(m.contains("are not what they must be"), "{m}");
+        assert!(m.contains(difference), "{m}");
+        assert!(!fx.clients_file().exists() && !token_path(fx).exists());
+        assert_eq!(record(fx).next, AddStep::Grants);
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_no_step_repairs_stops_add() {
+        let (fx, _) = stopped_at("set_grant laptop _system none").await;
+        (*fx.arango)
+            .set_grant("laptop", "*", Grant::Rw)
+            .await
+            .unwrap();
+        let m = failure(&fx, "laptop_kb").await;
+        assert_stopped_at_the_grants(&fx, &m, "'laptop' holds rw on every database by default");
+    }
+
+    #[tokio::test]
+    async fn a_shared_account_that_is_not_shut_out_stops_add() {
+        assert!(
+            clean_calls()
+                .await
+                .contains(&"explicit_grants hades".into())
+        );
+        let fx = Fx::new();
+        // Answered with success and without effect, so only the check can see it.
+        fx.arango.ignore_grant("hades laptop_kb none");
+        let m = failure(&fx, "laptop_kb").await;
+        assert_stopped_at_the_grants(
+            &fx,
+            &m,
+            "'hades' holds unset on 'laptop_kb', expected an explicit none",
+        );
+    }
+
     // ── nothing is adopted ─────────────────────────────────────────
 
     #[tokio::test]
@@ -1035,10 +1213,15 @@ mod tests {
                     m.contains(
                         "If the earlier run got as far as its first request, \
                          the shared account 'hades' holds `none` on it"
-                    ) && m.contains("DELETE /_api/user/hades/database/laptop_kb"),
+                    ),
                     "{m}"
                 );
             }
+            // It would open the database to the shared account.
+            assert!(!m.contains("DELETE") && !first.contains("DELETE"), "{m}");
+            // The first run does not promise what the second one refuses.
+            assert!(!first.contains("again to finish it"), "{first}");
+            assert!(first.contains("If it did, that is refused"), "{first}");
         }
     }
 
@@ -1188,6 +1371,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_account_of_a_client_is_not_the_shared_account() {
+        let fx = Fx::with(FakeArango::new().with_account("reader"));
+        write_clients(&fx, "    name: desk\n    arango_user: reader\n");
+        let mut admin = fx.admin();
+        admin.service_account = "reader".into();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let m = format!("{:#}", add(&admin, &request).await.unwrap_err());
+        assert!(
+            m.contains("--service-account 'reader'") && m.contains("client 'desk'"),
+            "{m}"
+        );
+        assert!(m.ends_with("Nothing was changed."), "{m}");
+        assert!(fx.arango.writes().is_empty());
+    }
+
     #[test]
     fn reserved_and_malformed_names_are_refused_before_arangodb() {
         let dir = tempfile::tempdir().unwrap();
@@ -1266,11 +1465,37 @@ mod tests {
     #[tokio::test]
     async fn the_clients_file_cannot_be_the_token_file() {
         let fx = Fx::new();
-        let mut request = fx.request("laptop", Some("laptop_kb"));
-        request.token_file = fx.clients_file();
-        let m = format!("{:#}", add(&fx.admin(), &request).await.unwrap_err());
-        assert!(m.contains("is the clients file"), "{m}");
-        assert!(fx.arango.writes().is_empty() && !fx.clients_file().exists());
+        let link = fx.token_dir().join("linked");
+        symlink(fx.clients_file().parent().unwrap(), &link).unwrap();
+        for path in [
+            fx.clients_file(),
+            fx.token_dir().join("../etc/mcp-clients.yaml"),
+            link.join("mcp-clients.yaml"),
+        ] {
+            let mut request = fx.request("laptop", Some("laptop_kb"));
+            request.token_file = path;
+            let m = format!("{:#}", add(&fx.admin(), &request).await.unwrap_err());
+            assert!(m.contains("is the clients file"), "{m}");
+            assert!(fx.arango.writes().is_empty() && !fx.clients_file().exists());
+        }
+    }
+
+    /// After the checks and before the token is written. The record has the
+    /// hash of a token already, so only this check keeps it out of an entry.
+    #[tokio::test]
+    async fn a_token_file_that_appears_during_the_run_is_not_used() {
+        let (fx, _) = stopped_after_the_token_file().await;
+        std::fs::remove_file(token_path(&fx)).unwrap();
+        let admin = fx.admin();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let mut setup = Setup::open(&admin, &request).unwrap();
+        setup.check().await.unwrap();
+        std::fs::write(token_path(&fx), "something else\n").unwrap();
+        let m = format!("{:#}", setup.steps().await.unwrap_err());
+        let want = format!("token file {} exists", token_path(&fx).display());
+        assert!(m.contains(&want), "{m}");
+        assert_eq!(fx.token("laptop"), "something else\n");
+        assert!(!fx.clients_file().exists());
     }
 
     #[tokio::test]

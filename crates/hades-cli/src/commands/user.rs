@@ -5,7 +5,7 @@
 //! clients file and the users folder, so nothing that a socket carries may
 //! reach it: there is no `DaemonCommand` for any of this.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use hades_core::config::{HadesConfig, Password};
@@ -123,25 +123,12 @@ pub async fn run(
                 clients_file: common.clients_file.clone(),
                 service_account: common.service_account.clone(),
             };
-            match add(&admin, &request).await {
-                Ok(outcome) => {
-                    let report = add_report(&request, &admin.clients_file, &outcome);
-                    output::print_output_with_success("user.add", report, &format, true);
-                    eprintln!("Restart the daemon to load client '{}'.", request.name);
-                    Ok(())
-                }
-                Err(e) => {
-                    // A stopped setup leaves things behind, so a script that
-                    // reads only stdout must see the failure too (s35).
-                    let report = json!({
-                        "name": request.name,
-                        "database": request.database,
-                        "error": format!("{e:#}"),
-                    });
-                    output::print_output_with_success("user.add", report, &format, false);
-                    Err(e)
-                }
-            }
+            let result = add(&admin, &request).await;
+            let (success, report) = add_envelope(&admin, &request, &result);
+            output::print_output_with_success("user.add", report, &format, success);
+            result?;
+            eprintln!("Restart the daemon to load client '{}'.", request.name);
+            Ok(())
         }
     }
 }
@@ -171,20 +158,39 @@ async fn connect(config: &HadesConfig, args: &UserArgs) -> Result<RootArango> {
     RootArango::connect(config, &args.arango_socket, password).await
 }
 
-/// The data of the `user.add` envelope. It names files and holds no secret.
-fn add_report(request: &AddRequest, clients_file: &Path, outcome: &AddOutcome) -> Value {
-    json!({
-        "name": request.name,
-        "arango_user": request.name,
-        "database": request.database,
-        "tier": request.tier,
-        "clients_file": clients_file.display().to_string(),
-        "password_file": outcome.password_file.display().to_string(),
-        "token_file": outcome.token_file.display().to_string(),
-        "resumed": outcome.resumed,
-        // The daemon reads the clients file only when it starts.
-        "restart_required": true,
-    })
+/// The `success` and the data of the `user.add` envelope. It names files and
+/// holds no secret.
+///
+/// A failure has one too: a stopped setup leaves things behind, so a script
+/// that reads only stdout must see that it stopped (s35).
+fn add_envelope<B: UserBackend>(
+    admin: &Admin<'_, B>,
+    request: &AddRequest,
+    result: &Result<AddOutcome>,
+) -> (bool, Value) {
+    let report = match result {
+        Ok(outcome) => json!({
+            "name": request.name,
+            "arango_user": request.name,
+            "database": request.database,
+            "tier": request.tier,
+            // The database is closed to this one, so the operator can see that
+            // it is the account the daemon uses.
+            "service_account": admin.service_account,
+            "clients_file": admin.clients_file.display().to_string(),
+            "password_file": outcome.password_file.display().to_string(),
+            "token_file": outcome.token_file.display().to_string(),
+            "resumed": outcome.resumed,
+            // The daemon reads the clients file only when it starts.
+            "restart_required": true,
+        }),
+        Err(e) => json!({
+            "name": request.name,
+            "database": request.database,
+            "error": format!("{e:#}"),
+        }),
+    };
+    (result.is_ok(), report)
 }
 
 /// What the tests of every subcommand run on (s35).
@@ -192,6 +198,7 @@ fn add_report(request: &AddRequest, clients_file: &Path, outcome: &AddOutcome) -
 pub(crate) mod testing {
     use std::ops::Deref;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     use hades_core::test_support::AuthServer;
 
@@ -389,6 +396,8 @@ pub(crate) mod testing {
                     "'{name}' reaches '{other}'"
                 );
             }
+            let mark = arango.read_mark(database).await.unwrap().unwrap();
+            assert_eq!(mark.owner.as_deref(), Some(name));
             let service = &self.service;
             for (on, reached) in [("_system", true), (database, false)] {
                 let got = arango.login_works(service, &self.service_password, on);
@@ -401,6 +410,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     use super::testing::Fx;
     use super::*;
@@ -528,8 +538,10 @@ mod tests {
     async fn the_report_names_the_files_and_no_secret() {
         let fx = Fx::new();
         let request = fx.request("laptop", Some("laptop_kb"));
-        let outcome = add(&fx.admin(), &request).await.unwrap();
-        let report = add_report(&request, &fx.clients_file(), &outcome);
+        let admin = fx.admin();
+        let result = add(&admin, &request).await;
+        let (success, report) = add_envelope(&admin, &request, &result);
+        assert!(success);
         let path = |p: PathBuf| p.display().to_string();
         assert_eq!(
             report,
@@ -538,8 +550,9 @@ mod tests {
                 "arango_user": "laptop",
                 "database": "laptop_kb",
                 "tier": "read",
+                "service_account": "hades",
                 "clients_file": path(fx.clients_file()),
-                "password_file": path(fx.admin().users.password_path("laptop")),
+                "password_file": path(admin.users.password_path("laptop")),
                 "token_file": path(fx.token_dir().join("laptop.token")),
                 "resumed": false,
                 "restart_required": true,
@@ -548,5 +561,21 @@ mod tests {
         let text = report.to_string();
         let password = fx.arango.password_of("laptop").unwrap();
         assert!(!text.contains(password.expose()) && !text.contains(fx.token("laptop").trim()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_add_never_reports_success() {
+        let fx = Fx::new();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let admin = fx.admin();
+        // The last write of ArangoDB: everything but the client is there.
+        fx.arango.fail_on(11);
+        let result = add(&admin, &request).await;
+        let (success, report) = add_envelope(&admin, &request, &result);
+        assert!(!success, "{report}");
+        assert_eq!(report["name"], "laptop");
+        assert_eq!(report["database"], "laptop_kb");
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains("set_grant laptop _system none"), "{error}");
     }
 }

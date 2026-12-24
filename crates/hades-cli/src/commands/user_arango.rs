@@ -846,8 +846,11 @@ pub(crate) mod testing {
     pub struct Counted<B> {
         backend: B,
         log: RefCell<Vec<String>>,
-        /// Calls left until the one that fails. `None` is never.
-        fail_in: RefCell<Option<usize>>,
+        /// Calls left until the one that fails, and whether it takes effect
+        /// first. `None` is never.
+        fail_in: RefCell<Option<(usize, bool)>>,
+        /// The arguments of the `set_grant` calls that do nothing.
+        ignored: RefCell<Option<String>>,
         lose: RefCell<Option<String>>,
     }
 
@@ -857,6 +860,7 @@ pub(crate) mod testing {
                 backend,
                 log: RefCell::default(),
                 fail_in: RefCell::default(),
+                ignored: RefCell::default(),
                 lose: RefCell::default(),
             }
         }
@@ -864,7 +868,18 @@ pub(crate) mod testing {
         /// The `n`th call from now fails before it reaches the backend.
         pub fn fail_on(&self, n: usize) {
             assert!(n > 0, "the next call is number 1");
-            *self.fail_in.borrow_mut() = Some(n);
+            *self.fail_in.borrow_mut() = Some((n, false));
+        }
+
+        /// As [`Self::lose_ack`], for the `n`th call from now.
+        pub fn lose_answer_on(&self, n: usize) {
+            assert!(n > 0, "the next call is number 1");
+            *self.fail_in.borrow_mut() = Some((n, true));
+        }
+
+        /// Every `set_grant` with these arguments succeeds and has no effect.
+        pub fn ignore_grant(&self, arguments: &str) {
+            *self.ignored.borrow_mut() = Some(arguments.to_owned());
         }
 
         /// The next call of `method` takes effect and then fails, as when the
@@ -899,12 +914,12 @@ pub(crate) mod testing {
         ) -> Result<T> {
             let line = [&[method], arguments].concat().join(" ");
             self.log.borrow_mut().push(line.clone());
-            let left = self.fail_in.take();
-            if left == Some(1) {
-                bail!("stopped by the test before: {line}");
+            let mut lost = self.lose.borrow_mut().take_if(|m| m == method).is_some();
+            match self.fail_in.take() {
+                Some((1, false)) => bail!("stopped by the test before: {line}"),
+                Some((1, true)) => lost = true,
+                left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
             }
-            *self.fail_in.borrow_mut() = left.map(|n| n - 1);
-            let lost = self.lose.borrow_mut().take_if(|m| m == method).is_some();
             let result = call.await;
             if lost && result.is_ok() {
                 bail!("answer lost by the test: {line}");
@@ -964,6 +979,9 @@ pub(crate) mod testing {
         async fn set_grant(&self, account: &str, database: &str, grant: Grant) -> Result<()> {
             let call = self.backend.set_grant(account, database, grant);
             let arguments = [account, database, &grant.to_string()];
+            if self.ignored.borrow().as_ref() == Some(&arguments.join(" ")) {
+                return self.call("set_grant", &arguments, async { Ok(()) }).await;
+            }
             self.call("set_grant", &arguments, call).await
         }
         async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
@@ -1760,13 +1778,17 @@ mod tests {
         shared(arango, svc, &password).await;
         arango.set_grant(svc, name, Grant::None).await.unwrap();
         let clear = text(arango.clear_grant(svc, name).await.map(|()| "ok"));
+        // What a second `hades user remove` does.
+        let again = text(arango.clear_grant(svc, name).await.map(|()| "ok"));
         arango.create_database(name).await.unwrap();
         let after = text(arango.explicit_grants(svc).await.map(|g| holds(&g, name)));
         let login = text(arango.login_works(svc, &password, name).await);
-        format!("PROBE cleargrant: clear={clear}; after={after}; login={login}")
+        format!(
+            "PROBE cleargrant: clear={clear}; clear_again={again}; after={after}; login={login}"
+        )
     }
 
-    const CLEARED: &str = "PROBE cleargrant: clear=ok; after=unset; login=true";
+    const CLEARED: &str = "PROBE cleargrant: clear=ok; clear_again=ok; after=unset; login=true";
 
     #[tokio::test]
     async fn the_fake_clears_a_grant_before_its_database_exists() {
