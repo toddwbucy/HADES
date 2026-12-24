@@ -52,7 +52,9 @@ above size reduces the step to one, and size zero yields an empty-chunk failure.
 Explicit ID wins; otherwise a root-relative extensionless path is normalized,
 with out-of-root inputs falling back to a stem with a warning. Normalization
 strips a trailing version suffix and replaces dots/slashes with underscores;
-this is not a collision-free encoding. Paths are canonicalized before extraction.
+this is not a collision-free encoding. Since s38 a path whose normalized form is
+not a legal key gets a sanitized form plus a digest of the whole path instead
+(`db::keys::document_path_key`); every legal key is unchanged. Paths are canonicalized before extraction.
 Existing relative identities are compared where both are available; otherwise
 absolute identities are compared only when neither side has a relative identity.
 Mixed legacy identity shapes are tolerated. Identity mismatch fails even under

@@ -184,15 +184,20 @@ impl Pipeline {
     ///
     /// Extracts content, chunks text, embeds chunks, and stores everything
     /// in the configured ArangoDB collections.
-    #[instrument(skip(self, chunker), fields(doc_id))]
+    ///
+    /// `doc_key` is the finished document key, stored as given. The caller has
+    /// already looked the document up under it and updates it under it again
+    /// afterwards, so deriving anything from it here would part the write from
+    /// both (s38). [`keys::document_path_key`] makes one from a path.
+    #[instrument(skip(self, chunker), fields(doc_key))]
     pub async fn process_document(
         &self,
         file_path: &Path,
-        doc_id: &str,
+        doc_key: &str,
         chunker: &(dyn ChunkingStrategy + Send + Sync),
     ) -> DocumentResult {
         let start = Instant::now();
-        let doc_key = keys::normalize_document_key(doc_id);
+        let doc_key = doc_key.to_string();
 
         match self.process_inner(file_path, &doc_key, chunker).await {
             Ok(stored) => {
@@ -243,6 +248,9 @@ impl Pipeline {
     /// not grow with the batch.
     ///
     /// Per-document errors are isolated: one failure does not abort the batch.
+    ///
+    /// Each document comes with its finished key, stored as given; see
+    /// [`Self::process_document`].
     #[instrument(skip(self, chunker, documents), fields(batch_size = documents.len()))]
     pub async fn process_batch(
         &self,
@@ -259,8 +267,8 @@ impl Pipeline {
             return PipelineSummary::from_results(
                 documents
                     .iter()
-                    .map(|(_, id)| DocumentResult {
-                        doc_key: keys::normalize_document_key(id),
+                    .map(|(_, doc_key)| DocumentResult {
+                        doc_key: doc_key.to_string(),
                         success: false,
                         chunk_count: 0,
                         figures: 0,
@@ -315,8 +323,8 @@ impl Pipeline {
         let mut extractions: Vec<Option<(String, ExtractResult, u64)>> =
             Vec::with_capacity(documents.len());
 
-        for &(path, doc_id) in documents {
-            let doc_key = keys::normalize_document_key(doc_id);
+        for &(path, doc_key) in documents {
+            let doc_key = doc_key.to_string();
             let extract_start = Instant::now();
             // An image file is stored with its figure (s15/g6), which phase 2
             // does not know how to do, so it runs its whole path here rather
@@ -1199,6 +1207,34 @@ mod tests {
     use super::*;
     use crate::chunking::TextChunk;
     use crate::db::collections::CollectionProfile;
+
+    /// s38: `hades ingest` looks a document up and stamps its source under the
+    /// key it hands the pipeline, so the pipeline must store under those exact
+    /// bytes. `ipv6v2.md` is keyed `ipv6`; read as a raw identifier once more,
+    /// that lost a second version suffix and was stored as `ip`.
+    #[tokio::test]
+    async fn the_pipeline_stores_under_the_key_it_is_given() {
+        let (dir, db) = crate::db::segment::harness::unreachable_pool();
+        let socket = dir.path().join("service.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let pipeline = Pipeline::new(
+            ExtractionClient::connect_unix_at(&socket).await.unwrap(),
+            EmbeddingClient::connect_unix_at(&socket).await.unwrap(),
+            db,
+            PipelineConfig::default(),
+        );
+        let path = Path::new("ipv6v2.md");
+        let key = keys::document_path_key(path);
+        assert_eq!(key, "ipv6");
+        let chunker = crate::chunking::TokenChunking {
+            chunk_size: 8,
+            overlap: 0,
+        };
+        let single = pipeline.process_document(path, &key, &chunker).await;
+        assert_eq!(single.doc_key, key);
+        let batch = pipeline.process_batch(&[(path, &key)], &chunker).await;
+        assert_eq!(batch.results[0].doc_key, key);
+    }
 
     /// s37: a document key derived from a file name is checked before the
     /// transaction that stores the document begins.

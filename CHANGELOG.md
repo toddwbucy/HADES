@@ -696,6 +696,19 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- A document file can be ingested whatever its name (s38). A name holding a
+  space, `&`, `#`, `?`, a non-English letter or another character ArangoDB
+  does not allow in a key, a path too long for one, and a file named only like
+  a version (`v2.pdf`) were refused, or before s37 stopped the request task.
+  Such a file now gets a readable key ending in a short digest of its path:
+  `notes/My File.pdf` is `notes_My_File__c455e3f3833c0ab6`. A path that already
+  gave a legal key keeps it unchanged, so ingesting an existing tree again
+  stores nothing twice.
+  - A name with two version suffixes (`ipv6v2.pdf`) is stored under the key it
+    is looked up by. The pipeline stripped the second suffix as well, stored it
+    as `ip`, and then failed.
+  - Without `--root` a document is still keyed by its name alone, so one name in
+    two directories is still refused as held by a different file.
 - `db_figure` opens pictures stored from documents other than PDFs:
   DOCX, PPTX, HTML and archives (s28). Before, it refused them as
   `unavailable`: they record no page, or, for a PPTX, a slide and box that
