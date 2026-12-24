@@ -1621,6 +1621,108 @@ async fn paths_for_a_page_of_2000_folders_ten_deep() {
     .await;
 }
 
+/// The deepest map a path can name: 2,045 folders with one-byte names, 2,000
+/// folders in the last of them, and one file in each of those (g13 step 1).
+#[tokio::test]
+async fn a_page_at_the_largest_depth_is_cut_before_its_paths_are_made() {
+    with_home("home_deepest", |pool| async move {
+        let mut ops = vec![add(1, "root", "d", folder(1))];
+        ops.extend((2..=2_045).map(|n| add(n, &key(n - 1), "d", folder(n))));
+        let numbers = 0..2_000;
+        ops.extend(
+            numbers
+                .clone()
+                .map(|n| add(10_000 + n, &key(2_045), &format!("{n:03x}"), folder(n))),
+        );
+        ops.extend(numbers.map(|n| add(20_000 + n, &key(10_000 + n), "f", file(n, 1))));
+        // The path of this one would be 4,097 bytes, and of the other 4,096.
+        ops.push(add(30_000, &key(10_000), "fff", file(1, 1)));
+        ops.push(add(30_001, &key(10_000), "ff", file(1, 1)));
+        for (revision, batch) in (0..).zip(ops.chunks(2_000)) {
+            applied(&pool, revision, batch.to_vec()).await;
+        }
+
+        let reply = listed(&pool, json!({"kind": "file", "limit": 2000})).await;
+        assert_eq!(reply["revision"], 4);
+        let rows = reply["rows"].as_array().unwrap();
+        let size = serde_json::to_string(rows).unwrap().len();
+        assert!(size <= 1024 * 1024, "{size}");
+        // Full to within one row.
+        assert!(size > 1024 * 1024 - 5_000, "{size}");
+        let trunk = ["d"; 2_045].join("/");
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row["_key"], json!(key(20_000 + n as u32)));
+            assert_eq!(row["path"], json!(format!("{trunk}/{n:03x}/f")));
+        }
+        let last = key(20_000 + rows.len() as u32 - 1);
+        assert_eq!(reply["next"], json!(format!("files:{last}")));
+
+        let reply = listed(&pool, json!({"folder": key(10_000)})).await;
+        let rows = page(&reply);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["_key"], json!(key(30_000)));
+        assert!(rows[1].get("path").is_none(), "{}", rows[1]);
+        assert_eq!(rows[2]["path"].as_str().unwrap().len(), 4_096);
+    })
+    .await;
+}
+
+/// Rows that `home::apply` does not make, put into the database by hand.
+#[tokio::test]
+async fn a_broken_chain_ends_and_gives_no_path() {
+    with_home("home_broken", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, "root", "b", folder(2)),
+                add(3, &key(1), "two", folder(3)),
+            ],
+        )
+        .await;
+        let stored = |n: u32, parent: u32| {
+            json!({
+                "_key": key(n), "parent": key(parent), "name": format!("f{n}"),
+                "entry": format!("{}/f{n}", key(parent)), "dev": "66306",
+                "ino": n.to_string(), "first_seen": T1, "present": true, "repo": false,
+            })
+        };
+        // A ring of two, and a folder in one that is not there.
+        let docs = [stored(10, 11), stored(11, 10), stored(12, 99)];
+        insert(&pool, FOLDERS, &docs).await;
+        let mut second = edge(FOLDERS, 3, &key(2));
+        second["_key"] = json!(key(50));
+        let docs = [
+            edge(FOLDERS, 10, &key(11)),
+            edge(FOLDERS, 11, &key(10)),
+            edge(FOLDERS, 12, &key(99)),
+            // A second containing edge that ends at folder 3.
+            second,
+        ];
+        insert(&pool, CONTAINS, &docs).await;
+
+        let keys: Vec<String> = [3, 10, 11, 12].map(key).into();
+        let found = home::paths(&pool, &keys).await.unwrap();
+        assert_eq!(found, HashMap::from([(key(3), "a/two".to_string())]));
+
+        let rows = page(&listed(&pool, json!({})).await);
+        let paths: Vec<Option<&str>> = rows.iter().map(|row| row["path"].as_str()).collect();
+        assert_eq!(
+            paths,
+            [Some("a"), Some("b"), Some("a/two"), None, None, None]
+        );
+        // The walk down a ring ends too. Both rows are in it, and neither has a
+        // path.
+        let below = json!({"folder": key(10), "below": true});
+        let rows = page(&listed(&pool, below).await);
+        let keys: Vec<&Value> = rows.iter().map(|row| &row["_key"]).collect();
+        assert_eq!(keys, [&json!(key(10)), &json!(key(11))]);
+        assert!(rows.iter().all(|row| row.get("path").is_none()));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn list_filters_by_name_part_extension_state_kind_and_dates() {
     with_home("home_filters", |pool| async move {

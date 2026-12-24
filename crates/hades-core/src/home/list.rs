@@ -5,23 +5,68 @@
 //! database only as a bind variable: every query below is put together from
 //! constants.
 
-use std::collections::{BTreeSet, HashMap};
+//!
+//! The daemon is shared by all users, and any client with an entry can store
+//! rows. So every read here is a stream of small responses, and what is kept of
+//! it is bounded before it is kept: see [`LIST_HELD_BYTES`].
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use serde_json::{Map as Fields, Value, json};
 
 use super::model::ListParams;
 use super::rules::{child_path, entry_of, valid_key};
 use super::{
-    CONTAINS, FILES, FOLDERS, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, LIST_PAGE_BYTES, MAX_BATCH_OPS,
-    MAX_DEPTH, ROOT_KEY, STATES, database_error,
+    CONTAINS, FILES, FOLDERS, LIST_DEFAULT_LIMIT, LIST_HELD_BYTES, LIST_MAX_LIMIT, LIST_PAGE_BYTES,
+    MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_PATH_BYTES, ROOT_KEY, STATES, database_error,
 };
-use crate::db::query::{self, ExecutionTarget};
+use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::HandlerError;
 
 const FOLDER: &str = "folder";
 const FILE: &str = "file";
 const DATE_FIELDS: [&str; 3] = ["first_seen", "mtime", "gone_at"];
+
+const MIB: usize = 1024 * 1024;
+/// The largest single response of the database. The transport cuts it off there,
+/// before the rest is read.
+const RESPONSE_BYTES: usize = MIB;
+/// Rows of the map in one response. A row that `home::apply` can store is under
+/// 4 KiB of JSON, with a name in which every byte is written as `\u0001`.
+const ROWS_AT_ONCE: u32 = 100;
+/// How many folders are climbed from together.
+const CLIMBS_AT_ONCE: usize = 256;
+/// How many folders up one query climbs. Most home folders are less deep.
+const CLIMB_STEP: usize = 16;
+/// Climbs in one response: 32 climbs of 16 names, each at most 1,530 bytes as
+/// JSON, are 0.75 MiB.
+const CLIMBS_IN_RESPONSE: u32 = 32;
+/// How often a climb starts again when the map changes under it.
+const CLIMB_TRIES: usize = 3;
+/// What the server may hold for a query, the walk below a folder aside.
+const SERVER_BYTES: u64 = 64 * MIB as u64;
+/// What the server may hold for the walk below a folder. It is large because a
+/// folder may hold a million rows, and a walk that needs more is refused.
+const SERVER_BYTES_BELOW: u64 = 512 * MIB as u64;
+
+// The sum behind `LIST_HELD_BYTES`. A parsed field costs about 160 bytes beside
+// its text, and a row has at most 20.
+//   the rows of a page, as text, their paths among them     1.0 MiB
+//   the same rows parsed: 2,000 rows x 20 fields x 160      6.1 MiB
+//   the paths that are being made: 256 x 4,096 bytes        1.0 MiB
+//   one response, as bytes and parsed                       2.0 MiB
+//   the fields of 100 parsed rows in that response          0.3 MiB
+// The rows are those `home::apply` can store. For any other document the text is
+// bounded the same way, and only its parsed form can be larger.
+const _: () = assert!(
+    LIST_PAGE_BYTES
+        + LIST_MAX_LIMIT as usize * 20 * 160
+        + CLIMBS_AT_ONCE * MAX_PATH_BYTES
+        + 2 * RESPONSE_BYTES
+        + ROWS_AT_ONCE as usize * 20 * 160
+        <= LIST_HELD_BYTES
+);
 
 /// One page of the map, filtered, with the revision it was read at.
 pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, HandlerError> {
@@ -30,8 +75,13 @@ pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, Handle
     if let Some(path) = &params.path {
         match find_path(pool, path).await? {
             Place::Folder(key) => folder = Some(key),
-            Place::File { revision, row } => {
-                return reply(pool, &params, limit, revision, vec![(FILE, row)]).await;
+            Place::File {
+                revision,
+                row: file,
+            } => {
+                let mut page = Page::new(limit, LIST_PAGE_BYTES);
+                page.push(row(FILE, file, None));
+                return reply(pool, &params, limit, revision, page).await;
             }
         }
     }
@@ -43,84 +93,234 @@ pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, Handle
     }
 
     let (aql, bind) = page_query(&params, folder.as_deref(), limit);
-    let mut found = one(pool, &aql, &bind).await?;
+    let limits = FoldLimits {
+        batch_size: ROWS_AT_ONCE,
+        response_bytes: RESPONSE_BYTES,
+        // The first row of the answer is no row of the map, and the last one
+        // only tells whether another page exists.
+        max_rows: limit as u64 + 2,
+        server_memory_bytes: if aql.contains("OUTBOUND") {
+            SERVER_BYTES_BELOW
+        } else {
+            SERVER_BYTES
+        },
+    };
+    let fetched = Fetched::new(limit, LIST_PAGE_BYTES);
+    let fetched = query::query_fold(pool, &aql, bind, limits, fetched, Fetched::take, ())
+        .await
+        .map_err(read_error)?;
     if let Some(key) = &folder
-        && found["known"] == json!(false)
+        && !fetched.known
     {
         return Err(unknown(key));
     }
-    // One row more than the page holds, which tells whether another page exists.
-    let mut rows = Vec::new();
-    for (field, kind) in [("folders", FOLDER), ("files", FILE)] {
-        rows.extend(array(found[field].take())?.into_iter().map(|d| (kind, d)));
-    }
-    rows.truncate(limit + 1);
-    let revision = found["revision"].as_u64().unwrap_or(0);
-    reply(pool, &params, limit, revision, rows).await
+    reply(pool, &params, limit, fetched.revision, fetched.page).await
 }
 
 /// The path below the home folder of each folder key given, made on read.
 ///
 /// The home folder's own path is `""`, before the first batch too. A key that
-/// names no folder has no entry in the result.
+/// names no folder has no entry in the result, and neither has a folder whose
+/// path is longer than [`MAX_PATH_BYTES`] or does not end at the home folder.
+/// The result holds at most that many bytes for each key given.
 pub async fn paths(
     pool: &ArangoPool,
     folders: &[String],
 ) -> Result<HashMap<String, String>, HandlerError> {
+    let keys: Vec<&String> = BTreeSet::from_iter(folders).into_iter().collect();
     let mut paths = HashMap::new();
-    let mut keys = BTreeSet::new();
-    for key in folders {
-        if key == ROOT_KEY {
-            paths.insert(key.clone(), String::new());
-        } else if valid_key(key) {
-            keys.insert(key);
-        }
-    }
-    if keys.is_empty() {
-        return Ok(paths);
-    }
-    // One containing edge ends at each folder, so breadth first gives the names
-    // from the folder up to the home folder.
-    let aql = format!(
-        "WITH {FOLDERS} FOR k IN @keys \
-           RETURN {{ key: k, names: ( \
-             FOR v IN 0..@max_depth INBOUND CONCAT(\"{FOLDERS}/\", k) {CONTAINS} \
-               OPTIONS {{ order: \"bfs\" }} \
-               RETURN v.name ) }}"
-    );
-    let bind = json!({"keys": keys, "max_depth": MAX_DEPTH});
-    let found = query::query(
-        pool,
-        &aql,
-        Some(&bind),
-        None,
-        false,
-        ExecutionTarget::Reader,
-    )
-    .await
-    .map_err(read_error)?;
-    for mut chain in found.results {
-        let key = chain["key"].as_str().unwrap_or_default().to_owned();
-        // A chain that does not end at the home folder, whose name is empty, is
-        // no path. An unknown key gives no chain at all.
-        let names: Option<Vec<String>> = serde_json::from_value(chain["names"].take()).ok();
-        match names.filter(|names| names.last().is_some_and(String::is_empty)) {
-            Some(names) => {
-                paths.insert(key, path_of_chain(&names));
+    for keys in keys.chunks(CLIMBS_AT_ONCE) {
+        let wanted = keys.iter().map(|key| key.to_string()).collect();
+        for (key, path) in climb(pool, &wanted).await? {
+            match path {
+                Some(path) => {
+                    paths.insert(key, path);
+                }
+                None => tracing::warn!(key, "no path for this home map folder"),
             }
-            None => tracing::warn!(key, "no way up from this home map folder"),
         }
     }
     Ok(paths)
 }
 
+/// Follow the folders above each of `wanted` up to the home folder. Every one of
+/// them is in the result, `None` for one that has no path.
+async fn climb(
+    pool: &ArangoPool,
+    wanted: &BTreeSet<String>,
+) -> Result<HashMap<String, Option<String>>, HandlerError> {
+    let aql = climb_query();
+    // A path made from two moments may be one that never was, so a climb that
+    // needs more than one query starts again when the map changed in between.
+    for _ in 0..CLIMB_TRIES {
+        let mut climbs = Climbs::new(wanted.clone());
+        while !climbs.moved {
+            let heads = climbs.heads();
+            if heads.is_empty() {
+                return Ok(climbs.finish());
+            }
+            let asked = heads.len();
+            let limits = FoldLimits {
+                batch_size: CLIMBS_IN_RESPONSE,
+                response_bytes: RESPONSE_BYTES,
+                max_rows: asked as u64,
+                server_memory_bytes: SERVER_BYTES,
+            };
+            let bind = json!({"keys": heads, "max_name": MAX_NAME_BYTES});
+            climbs.answered = 0;
+            climbs = query::query_fold(pool, &aql, bind, limits, climbs, Climbs::step, ())
+                .await
+                .map_err(read_error)?;
+            if climbs.answered != asked {
+                return Err(read_error(ArangoError::Request(
+                    "a home map climb was not answered".into(),
+                )));
+            }
+        }
+    }
+    Err(HandlerError::Conflict(
+        "the map changed each time the paths of this page were read".into(),
+    ))
+}
+
+/// The names of [`CLIMB_STEP`] folders up from each of `@keys`.
+///
+/// It follows `parent`, which is one value, and not the containing edges: two
+/// edges that end at one folder would make a walk fan out. Each step is one read
+/// by key, so a ring costs no more than any other chain. Only the home folder
+/// gives an empty name, and `null` stands for a folder or a name that is none.
+/// `LENGTH` counts characters, and the bytes are counted in [`Climbs::step`].
+fn climb_query() -> String {
+    let mut steps = String::new();
+    let mut names = Vec::new();
+    let mut above = "k".to_owned();
+    for n in 0..CLIMB_STEP {
+        // "-" is the key of no row. It keeps a missing parent from making an id
+        // without a key.
+        steps.push_str(&format!(
+            " LET d{n} = DOCUMENT(CONCAT(\"{FOLDERS}/\", NOT_NULL({above}, \"-\")))"
+        ));
+        names.push(format!(
+            "(d{n}._key == \"{ROOT_KEY}\" ? \"\" : (IS_STRING(d{n}.name) \
+             AND LENGTH(d{n}.name) > 0 AND LENGTH(d{n}.name) <= @max_name ? d{n}.name : null))"
+        ));
+        above = format!("d{n}.parent");
+    }
+    let names = names.join(", ");
+    let revision = revision_aql();
+    format!(
+        "LET revision = {revision} FOR k IN @keys{steps} \
+         RETURN {{key: k, names: [{names}], \
+           next: (IS_STRING({above}) AND LENGTH({above}) <= 32 ? {above} : null), revision}}"
+    )
+}
+
+/// The way up from one folder, as far as it was followed.
+struct Climb {
+    wanted: String,
+    /// The next folder to read, `None` at the end.
+    head: Option<String>,
+    /// The path from below `head` down to `wanted`, `None` when there is none.
+    path: Option<String>,
+}
+
+/// The climbs of one group, which share the folders above them.
+struct Climbs {
+    climbs: Vec<Climb>,
+    /// The revision that the first query read.
+    revision: Option<Value>,
+    /// Whether a later query read another one.
+    moved: bool,
+    answered: usize,
+}
+
+impl Climbs {
+    fn new(wanted: BTreeSet<String>) -> Self {
+        let climbs = wanted
+            .into_iter()
+            .map(|wanted| Climb {
+                head: valid_key(&wanted).then(|| wanted.clone()),
+                path: is_folder_key(&wanted).then(String::new),
+                wanted,
+            })
+            .collect();
+        Self {
+            climbs,
+            revision: None,
+            moved: false,
+            answered: 0,
+        }
+    }
+
+    fn heads(&self) -> BTreeSet<String> {
+        self.climbs
+            .iter()
+            .filter_map(|climb| climb.head.clone())
+            .collect()
+    }
+
+    /// Take the answer for one head: go on with every climb that waits there.
+    fn step(&mut self, answer: Value) -> Result<(), ArangoError> {
+        self.answered += 1;
+        let revision = self
+            .revision
+            .get_or_insert_with(|| answer["revision"].clone());
+        if *revision != answer["revision"] {
+            self.moved = true;
+        }
+        let malformed = || ArangoError::Request("a home map climb returned no names".into());
+        let head = answer["key"].as_str().ok_or_else(malformed)?;
+        let mut upward = Vec::new();
+        let (mut at_home, mut broken) = (false, false);
+        for name in answer["names"].as_array().ok_or_else(malformed)? {
+            match name.as_str() {
+                Some("") => at_home = true,
+                Some(name) => {
+                    upward.push(name.to_owned());
+                    continue;
+                }
+                None => broken = true,
+            }
+            break;
+        }
+        let above = path_of_chain(&upward);
+        let next = answer["next"].as_str().filter(|key| is_folder_key(key));
+        for climb in &mut self.climbs {
+            if climb.head.as_deref() != Some(head) {
+                continue;
+            }
+            let path = match climb.path.take() {
+                Some(path) if path.is_empty() => above.clone(),
+                Some(path) if above.is_empty() => path,
+                Some(path) => child_path(&above, &path),
+                None => String::new(),
+            };
+            // Each folder adds two bytes at least, so this ends a ring as well.
+            let refused = broken || path.len() > MAX_PATH_BYTES || (!at_home && next.is_none());
+            climb.path = (!refused).then_some(path);
+            climb.head = next
+                .filter(|key| !refused && !at_home && *key != ROOT_KEY)
+                .map(String::from);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> HashMap<String, Option<String>> {
+        self.climbs
+            .into_iter()
+            .map(|climb| (climb.wanted, climb.path))
+            .collect()
+    }
+}
+
 /// The map revision, 0 before the first batch.
 pub async fn revision(pool: &ArangoPool) -> Result<u64, HandlerError> {
     let aql = format!("RETURN {}", revision_aql());
-    Ok(one(pool, &aql, &json!({})).await?.as_u64().unwrap_or(0))
+    Ok(one(pool, &aql, json!({})).await?.as_u64().unwrap_or(0))
 }
 
-/// A stored row as a reply shows it. Without a folder path it has no `path`.
+/// A stored row as a reply shows it. Without a folder path it has no `path`, and
+/// neither has a row whose path would be longer than [`MAX_PATH_BYTES`].
 pub(crate) fn row(kind: &str, stored: Value, folder_path: Option<&str>) -> Value {
     let mut row = stored;
     if let Some(fields) = row.as_object_mut() {
@@ -130,7 +330,9 @@ pub(crate) fn row(kind: &str, stored: Value, folder_path: Option<&str>) -> Value
         if let Some(folder_path) = folder_path {
             let name = fields.get("name").and_then(Value::as_str).unwrap_or("");
             let path = child_path(folder_path, name);
-            fields.insert("path".into(), json!(path));
+            if path.len() <= MAX_PATH_BYTES {
+                fields.insert("path".into(), json!(path));
+            }
         }
         fields.insert("kind".into(), json!(kind));
     }
@@ -149,24 +351,140 @@ pub(crate) fn path_of_chain(names_upward: &[String]) -> String {
     names.join("/")
 }
 
-/// Cut rows to one page, and say whether any were left over.
+/// The rows of one page, taken one at a time until it is full.
 ///
 /// `budget` is the size of the page's rows as one JSON array. The first row is
 /// always kept: a page without one would give no cursor to go on from.
-pub(crate) fn take_page(rows: Vec<Value>, limit: usize, budget: usize) -> (Vec<Value>, bool) {
-    let mut used = "[]".len();
-    let mut kept = 0;
-    for row in rows.iter().take(limit) {
-        used += row.to_string().len() + usize::from(kept > 0);
-        if kept > 0 && used > budget {
-            break;
+struct Page {
+    rows: Vec<Value>,
+    limit: usize,
+    budget: usize,
+    used: usize,
+    /// Whether a row was left out. Every later one is left out too.
+    more: bool,
+}
+
+impl Page {
+    fn new(limit: usize, budget: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            limit,
+            budget,
+            used: "[]".len(),
+            more: false,
         }
-        kept += 1;
     }
-    let more = kept < rows.len();
-    let mut page = rows;
-    page.truncate(kept);
-    (page, more)
+
+    fn push(&mut self, row: Value) {
+        if self.more {
+            return;
+        }
+        let first = self.rows.is_empty();
+        let used = self.used + row.to_string().len() + usize::from(!first);
+        if self.rows.len() == self.limit || (!first && used > self.budget) {
+            self.more = true;
+            return;
+        }
+        self.used = used;
+        self.rows.push(row);
+    }
+}
+
+/// What is kept of the answer to [`page_query`] while it is read.
+struct Fetched {
+    revision: u64,
+    known: bool,
+    /// How many of the coming rows are folders, `None` before the first row.
+    folders: Option<u64>,
+    page: Page,
+}
+
+impl Fetched {
+    fn new(limit: usize, budget: usize) -> Self {
+        Self {
+            revision: 0,
+            known: false,
+            folders: None,
+            page: Page::new(limit, budget),
+        }
+    }
+
+    fn take(&mut self, answer: Value) -> Result<(), ArangoError> {
+        let kind = match &mut self.folders {
+            None => {
+                self.revision = answer["revision"].as_u64().unwrap_or(0);
+                self.known = answer["known"] == json!(true);
+                self.folders = Some(answer["folders"].as_u64().ok_or_else(|| {
+                    ArangoError::Request("a home map page has no first row".into())
+                })?);
+                return Ok(());
+            }
+            Some(0) => FILE,
+            Some(folders) => {
+                *folders -= 1;
+                FOLDER
+            }
+        };
+        self.page.push(row(kind, answer, None));
+        Ok(())
+    }
+}
+
+/// Adds the paths to the rows of a page, a group of folders at a time.
+///
+/// The rows are cut to the page before this, and here once more with their
+/// paths. Nothing is asked for a row after the one that fills the page.
+struct Paging {
+    waiting: VecDeque<Value>,
+    page: Page,
+}
+
+impl Paging {
+    fn new(rows: Vec<Value>, limit: usize, budget: usize) -> Self {
+        Self {
+            waiting: rows.into(),
+            page: Page::new(limit, budget),
+        }
+    }
+
+    /// The folders of the next rows, `None` when no row waits.
+    fn wants(&self) -> Option<BTreeSet<String>> {
+        let mut wanted = BTreeSet::new();
+        for row in &self.waiting {
+            if wanted.len() == CLIMBS_AT_ONCE {
+                break;
+            }
+            wanted.insert(parent_of(row).to_owned());
+        }
+        (!wanted.is_empty()).then_some(wanted)
+    }
+
+    /// Finish the rows whose folder is in `paths`, up to the first that is not.
+    fn fill(&mut self, paths: &HashMap<String, Option<String>>) {
+        while let Some(folder_path) = self.waiting.front().and_then(|r| paths.get(parent_of(r))) {
+            let Some(waiting) = self.waiting.pop_front() else {
+                return;
+            };
+            let kind = if waiting["kind"] == FOLDER {
+                FOLDER
+            } else {
+                FILE
+            };
+            let row = row(kind, waiting, folder_path.as_deref());
+            if row.get("path").is_none() {
+                let key = row["_key"].as_str().unwrap_or_default();
+                tracing::warn!(key, "no path for this home map row");
+            }
+            self.page.push(row);
+            if self.page.more {
+                self.waiting.clear();
+            }
+        }
+    }
+}
+
+fn parent_of(row: &Value) -> &str {
+    row["parent"].as_str().unwrap_or_default()
 }
 
 /// The two parts of a cursor: `folders` or `files`, and the last key of a page.
@@ -193,8 +511,18 @@ fn read_error(source: ArangoError) -> HandlerError {
 }
 
 /// Run a query that returns one value.
-async fn one(pool: &ArangoPool, aql: &str, bind: &Value) -> Result<Value, HandlerError> {
-    query::query_single(pool, aql, Some(bind), ExecutionTarget::Reader)
+async fn one(pool: &ArangoPool, aql: &str, bind: Value) -> Result<Value, HandlerError> {
+    let limits = FoldLimits {
+        batch_size: 1,
+        response_bytes: RESPONSE_BYTES,
+        max_rows: 1,
+        server_memory_bytes: SERVER_BYTES,
+    };
+    let keep = |found: &mut Option<Value>, value| {
+        *found = Some(value);
+        Ok(())
+    };
+    query::query_fold(pool, aql, bind, limits, None, keep, ())
         .await
         .and_then(|value| {
             value.ok_or_else(|| ArangoError::Request("a home map read returned no value".into()))
@@ -373,7 +701,7 @@ fn page_query(params: &ListParams, folder: Option<&str>, limit: usize) -> (Strin
         };
         format!(
             "(FOR d IN {from}{only}{inside}{own}{filters}{after} \
-             SORT d._key LIMIT @n RETURN d)"
+             SORT d._key LIMIT @n RETURN UNSET(d, \"_id\", \"_rev\", \"entry\"))"
         )
     };
     let folders = part(
@@ -389,11 +717,15 @@ fn page_query(params: &ListParams, folder: Option<&str>, limit: usize) -> (Strin
         // No file is read while folders fill the page.
         &format!(" FILTER LENGTH(folders) < @n{file_filters}"),
     );
+    // One row of the answer for each row of the map, so that a response holds a
+    // few of them and not the page. The first one belongs to the whole page.
+    bind.insert("rows".into(), json!(limit + 2));
     let revision = revision_aql();
     let aql = format!(
         "{with}LET revision = {revision} LET known = {known} \
          LET folders = {folders} LET files = {files} \
-         RETURN {{revision, known, folders, files}}"
+         FOR row IN APPEND([{{revision, known, folders: LENGTH(folders)}}], \
+           APPEND(folders, files)) LIMIT @rows RETURN row"
     );
     (aql, Value::Object(bind))
 }
@@ -418,19 +750,20 @@ async fn find_path(pool: &ArangoPool, path: &str) -> Result<Place, HandlerError>
         // Only a present row has an `entry`. The file comes with the revision of
         // the same moment, for the reason given at `page_query`.
         let files = if parts.peek().is_none() {
-            format!("(FOR d IN {FILES} FILTER d.entry == @entry RETURN d)")
+            format!("(FOR d IN {FILES} FILTER d.entry == @entry LIMIT 16 RETURN d)")
         } else {
             "[]".into()
         };
         let revision = revision_aql();
+        // One row holds an entry. The limits are for a map that was damaged.
         let aql = format!(
-            "LET folders = (FOR d IN {FOLDERS} FILTER d.entry == @entry \
+            "LET folders = (FOR d IN {FOLDERS} FILTER d.entry == @entry LIMIT 16 \
                RETURN KEEP(d, \"_key\", \"name\")) \
              LET files = {files} LET revision = {revision} \
              RETURN {{revision, folders, files}}"
         );
         let bind = json!({"entry": entry_of(&folder, part)});
-        let mut found = one(pool, &aql, &bind).await?;
+        let mut found = one(pool, &aql, bind).await?;
         // Compared here once more: an index may order text by language rules,
         // and two spellings of one accented letter are two names on Linux.
         let mut named = |field: &str| -> Result<Option<Value>, HandlerError> {
@@ -460,31 +793,30 @@ async fn reply(
     params: &ListParams,
     limit: usize,
     revision: u64,
-    stored: Vec<(&'static str, Value)>,
+    mut page: Page,
 ) -> Result<Value, HandlerError> {
-    let parent = |row: &Value| row["parent"].as_str().unwrap_or_default().to_owned();
-    let paths = if params.paths == Some(false) {
-        HashMap::new()
-    } else {
-        let parents: BTreeSet<String> = stored.iter().map(|(_, row)| parent(row)).collect();
-        let parents: Vec<String> = parents.into_iter().collect();
-        self::paths(pool, &parents).await?
-    };
-    let rows = stored
-        .into_iter()
-        .map(|(kind, stored)| {
-            let folder_path = paths.get(&parent(&stored)).map(String::as_str);
-            row(kind, stored, folder_path)
-        })
-        .collect();
-    let (rows, more) = take_page(rows, limit, LIST_PAGE_BYTES);
-    let next = rows.last().filter(|_| more).and_then(cursor_after);
-    Ok(json!({
+    if params.paths != Some(false) {
+        let mut paging = Paging::new(page.rows, limit, LIST_PAGE_BYTES);
+        while let Some(wanted) = paging.wants() {
+            let paths = climb(pool, &wanted).await?;
+            paging.fill(&paths);
+        }
+        paging.page.more |= page.more;
+        page = paging.page;
+    }
+    let next = page
+        .rows
+        .last()
+        .filter(|_| page.more)
+        .and_then(cursor_after);
+    let mut reply = json!({
         "revision": revision,
-        "rows": rows,
         "next": next,
         "limits": {"batch_ops": MAX_BATCH_OPS, "list_limit": LIST_MAX_LIMIT},
-    }))
+    });
+    // Moved in. `json!` would copy the rows, and hold the page twice.
+    reply["rows"] = Value::Array(page.rows);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -519,6 +851,215 @@ mod tests {
         assert_eq!((page.len(), more), (1, false));
         let (page, more) = take_page(vec![], 10, 1);
         assert_eq!((page.len(), more), (0, false));
+    }
+
+    fn take_page(rows: Vec<Value>, limit: usize, budget: usize) -> (Vec<Value>, bool) {
+        let mut page = Page::new(limit, budget);
+        for row in rows {
+            page.push(row);
+        }
+        (page.rows, page.more)
+    }
+
+    fn key(n: usize) -> String {
+        format!("{n:032x}")
+    }
+
+    /// The folders of a stored map: the name and the parent of each key.
+    type Store = HashMap<String, (Value, Value)>;
+
+    fn put(store: &mut Store, n: usize, parent: &str, name: &str) {
+        store.insert(key(n), (json!(name), json!(parent)));
+    }
+
+    /// `depth` folders with one-byte names, 1 in the home folder, each in the
+    /// one before.
+    fn deep_store(depth: usize) -> Store {
+        let mut store = Store::new();
+        put(&mut store, 1, ROOT_KEY, "d");
+        for n in 2..=depth {
+            put(&mut store, n, &key(n - 1), "d");
+        }
+        store
+    }
+
+    /// What the climb query answers for one head.
+    fn answer(store: &Store, head: &str) -> Value {
+        let mut names = Vec::new();
+        let mut at = json!(head);
+        for _ in 0..CLIMB_STEP {
+            let (name, parent) = match at.as_str() {
+                Some(ROOT_KEY) => (json!(""), Value::Null),
+                // The query gives an empty name for the home folder only.
+                Some(key) => match store.get(key).cloned().unwrap_or_default() {
+                    (name, parent) if name == "" => (Value::Null, parent),
+                    found => found,
+                },
+                None => Default::default(),
+            };
+            names.push(name);
+            at = parent;
+        }
+        json!({"key": head, "names": names, "next": at, "revision": 1})
+    }
+
+    /// Climb to the end, and give the most bytes of path text held on the way.
+    fn climb_all(
+        store: &Store,
+        wanted: BTreeSet<String>,
+    ) -> (HashMap<String, Option<String>>, usize) {
+        let mut climbs = Climbs::new(wanted);
+        let mut held = 0;
+        // Every folder adds two bytes, so a path is full after 2,048 of them.
+        for _ in 0..=MAX_PATH_BYTES / 2 / CLIMB_STEP + 1 {
+            let heads = climbs.heads();
+            if heads.is_empty() {
+                return (climbs.finish(), held);
+            }
+            for head in heads {
+                climbs.step(answer(store, &head)).unwrap();
+            }
+            let paths = climbs.climbs.iter().filter_map(|climb| climb.path.as_ref());
+            held = held.max(paths.map(String::len).sum());
+        }
+        panic!("the climb does not end");
+    }
+
+    fn path_in(store: &Store, folder: usize) -> Option<String> {
+        let (mut paths, _) = climb_all(store, BTreeSet::from([key(folder)]));
+        paths.remove(&key(folder)).unwrap()
+    }
+
+    #[test]
+    fn a_page_of_rows_at_the_largest_depth_stays_under_the_constant() {
+        // 2,000 folders in the deepest of 2,045, and one file in each: the path
+        // of a file is 4,095 bytes, and all of them would be 8 MiB.
+        let mut store = deep_store(2_045);
+        let mut rows = Vec::new();
+        for n in 0..2_000 {
+            put(&mut store, 10_000 + n, &key(2_045), &format!("{n:03x}"));
+            rows.push(json!({
+                "_key": key(20_000 + n), "kind": FILE, "name": "f", "parent": key(10_000 + n),
+            }));
+        }
+        let mut held = 0;
+        let mut rounds = 0;
+        let mut paging = Paging::new(rows, 2_000, LIST_PAGE_BYTES);
+        while let Some(wanted) = paging.wants() {
+            assert!(wanted.len() <= CLIMBS_AT_ONCE);
+            rounds += 1;
+            let (paths, path_bytes) = climb_all(&store, wanted);
+            paging.fill(&paths);
+            let rows = paging.waiting.iter().chain(&paging.page.rows);
+            let rows: usize = rows.map(|row| row.to_string().len()).sum();
+            held = held.max(rows + path_bytes);
+        }
+        let page = paging.page;
+        assert!(page.more);
+        // The page was full after the first group, so the paths of the rows
+        // that did not fit were never asked for.
+        assert_eq!(rounds, 1);
+        assert!(page.rows.len() > 200 && page.rows.len() < CLIMBS_AT_ONCE);
+        for row in &page.rows {
+            assert_eq!(row["path"].as_str().unwrap().len(), 4_095);
+        }
+        let size = Value::Array(page.rows).to_string().len();
+        assert!(size <= LIST_PAGE_BYTES, "{size}");
+        assert!(held + 2 * RESPONSE_BYTES < LIST_HELD_BYTES, "{held}");
+    }
+
+    #[test]
+    fn a_path_over_4096_bytes_is_no_path() {
+        // 4,095 bytes, and one folder more is 4,097.
+        let store = deep_store(2_049);
+        assert_eq!(path_in(&store, 2_048).unwrap().len(), 4_095);
+        assert_eq!(path_in(&store, 2_049), None);
+        // Bytes and not characters: 16 folders of 255 bytes are 4,095.
+        let mut store = Store::new();
+        let long = format!("{}n", "\u{e9}".repeat(127));
+        assert_eq!(long.len(), 255);
+        put(&mut store, 1, ROOT_KEY, &long);
+        for n in 2..=17 {
+            put(&mut store, n, &key(n - 1), &long);
+        }
+        assert_eq!(path_in(&store, 16).unwrap().len(), 4_095);
+        assert_eq!(path_in(&store, 17), None);
+
+        // The row's own name counts too.
+        let file = |name: &str| json!({"_key": KEY, "name": name, "parent": KEY});
+        let folder = "p".repeat(4_094);
+        let fits = row(FILE, file("f"), Some(&folder));
+        assert_eq!(fits["path"].as_str().unwrap().len(), 4_096);
+        let over = row(FILE, file("ff"), Some(&folder));
+        assert!(over.get("path").is_none());
+        assert_eq!(over["_key"], KEY);
+    }
+
+    #[test]
+    fn a_broken_chain_ends_and_is_no_path() {
+        let mut store = deep_store(40);
+        // A ring of two, a ring of one, a parent that is not there, a folder
+        // without a name, and one whose parent is no key.
+        put(&mut store, 101, &key(102), "a");
+        put(&mut store, 102, &key(101), "b");
+        put(&mut store, 103, &key(103), "c");
+        put(&mut store, 104, &key(999), "d");
+        put(&mut store, 105, ROOT_KEY, "");
+        put(&mut store, 106, &key(105), "e");
+        store.insert(key(107), (json!("f"), json!(7)));
+        // A ring as long as one query climbs: the next head is the last one.
+        for n in 0..CLIMB_STEP {
+            let above = 200 + (n + 1) % CLIMB_STEP;
+            put(&mut store, 200 + n, &key(above), "r");
+        }
+        for n in [101, 102, 103, 104, 106, 107, 200, 999] {
+            assert_eq!(path_in(&store, n), None, "{n}");
+        }
+        // The folders beside them keep theirs, in the same climb.
+        let wanted = [ROOT_KEY.to_string(), key(40), key(101), "no key".into()];
+        let (paths, _) = climb_all(&store, wanted.into());
+        assert_eq!(paths.len(), 4);
+        assert_eq!(paths[ROOT_KEY].as_deref(), Some(""));
+        assert_eq!(paths[&key(40)], Some(["d"; 40].join("/")));
+        assert_eq!(paths[&key(101)], None);
+        assert_eq!(paths["no key"], None);
+    }
+
+    #[test]
+    fn a_climb_across_two_revisions_is_not_used() {
+        let store = deep_store(40);
+        let mut climbs = Climbs::new([key(40)].into());
+        climbs.step(answer(&store, &key(40))).unwrap();
+        assert!(!climbs.moved);
+        let head = climbs.heads().pop_first().unwrap();
+        let mut later = answer(&store, &head);
+        later["revision"] = json!(2);
+        climbs.step(later).unwrap();
+        assert!(climbs.moved);
+    }
+
+    #[test]
+    fn the_climb_query_reads_one_parent_for_each_step() {
+        let aql = climb_query();
+        assert_eq!(aql.matches("DOCUMENT(").count(), CLIMB_STEP);
+        assert_eq!(aql.matches('(').count(), aql.matches(')').count(), "{aql}");
+        assert!(!aql.contains(CONTAINS), "{aql}");
+    }
+
+    #[test]
+    fn a_page_is_taken_from_the_stream_of_its_query() {
+        let mut fetched = Fetched::new(3, LIST_PAGE_BYTES);
+        let stored = |n: usize| json!({"_key": key(n), "name": "n", "parent": ROOT_KEY});
+        fetched
+            .take(json!({"revision": 7, "known": true, "folders": 2}))
+            .unwrap();
+        for n in 1..=4 {
+            fetched.take(stored(n)).unwrap();
+        }
+        assert_eq!((fetched.revision, fetched.known), (7, true));
+        let kinds: Vec<&Value> = fetched.page.rows.iter().map(|row| &row["kind"]).collect();
+        assert_eq!(kinds, [FOLDER, FOLDER, FILE]);
+        assert!(fetched.page.more);
     }
 
     #[test]
