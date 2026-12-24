@@ -1,6 +1,6 @@
 //! Bounded, sealed Linux memory-file handoff for an ingestion child's config.
 //! Configuration and credential bytes never enter argv or temporary files.
-use super::HadesConfig;
+use super::{HadesConfig, Password};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -96,7 +96,13 @@ impl Snapshot {
             },
             provenance,
             config: config.clone(),
-            password: config.database.password.clone(),
+            // s34: the envelope keeps a plain string so the sealed format does
+            // not change; `Password` deliberately has no `Serialize`.
+            password: config
+                .database
+                .password
+                .as_ref()
+                .map(|password| password.expose().to_owned()),
             cuda_visible_devices: config.gpu.cuda_visible_devices.clone(),
         };
         let mut writer = LimitedWriter { file, written: 0 };
@@ -188,7 +194,7 @@ pub fn load_ingest(fd: i32) -> Result<(HadesConfig, crate::source_git::Snapshot)
         }
         None => crate::ingest_jobs::Binding::Legacy,
     });
-    config.database.password = envelope.password;
+    config.database.password = envelope.password.map(Password::from);
     config.gpu.cuda_visible_devices = envelope.cuda_visible_devices;
     Ok((config, envelope.provenance))
 }

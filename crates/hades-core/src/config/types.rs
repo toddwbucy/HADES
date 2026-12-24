@@ -10,6 +10,8 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::Password;
+
 // ---------------------------------------------------------------------------
 // Root config
 // ---------------------------------------------------------------------------
@@ -70,7 +72,7 @@ impl HadesConfig {
             self.database.username = v;
         }
         if let Ok(v) = env::var("ARANGO_PASSWORD") {
-            self.database.password = Some(v);
+            self.database.password = Some(v.into());
         }
         if let Ok(v) = env::var("ARANGO_HOST") {
             self.database.host = v;
@@ -227,7 +229,8 @@ impl HadesConfig {
     pub fn require_password(&self) -> anyhow::Result<&str> {
         self.database
             .password
-            .as_deref()
+            .as_ref()
+            .map(Password::expose)
             .ok_or_else(|| anyhow::anyhow!("ARANGO_PASSWORD environment variable is required"))
     }
 }
@@ -253,7 +256,7 @@ pub struct DatabaseConfig {
     pub username: String,
     /// Password is never stored in YAML — always from ARANGO_PASSWORD env var.
     #[serde(skip)]
-    pub password: Option<String>,
+    pub password: Option<Password>,
     pub sockets: SocketConfig,
 }
 
