@@ -1,0 +1,455 @@
+"""hades-backup against a fake ArangoDB and fake tools; no server, no real unit (s33)."""
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from backup_fakes import Fixture, load_tool  # noqa: E402
+
+
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        self.fx = self.fixture()
+
+    def fixture(self, databases=None):
+        fx = Fixture(databases)
+        self.addCleanup(fx.close)
+        return fx
+
+    def status(self):
+        return json.loads((self.fx.backup_dir / "status.json").read_text())
+
+    def dumps(self):
+        return [c for c in self.fx.calls() if c["tool"] == "arangodump" and "--version" not in c["argv"]]
+
+    def assert_refused(self, done, text):
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        envelope = json.loads(done.stdout)
+        self.assertEqual((envelope["success"], envelope["command"]), (False, "run"))
+        self.assertIn(text, envelope["data"]["refused"])
+        self.assertIn(text, done.stderr)
+        self.assertEqual(self.dumps(), [])
+
+    def written(self):
+        return sorted(p.name for p in self.fx.backup_dir.iterdir())
+
+
+class RunTest(BackupTest):
+    def test_every_database_is_backed_up_without_being_named(self):
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        status = json.loads((self.fx.backup_dir / "status.json").read_text())
+        self.assertEqual(sorted(status["databases"]), ["alpha_kb", "beta_kb"])   # _system is left out
+        manifest = json.loads((self.fx.latest("alpha_kb") / "manifest.json").read_text())
+        self.assertEqual(manifest["collections"]["notes"]["documents"], 2)
+        self.assertEqual(manifest["collections"]["links"]["type"], 3)
+        self.assertEqual(manifest["collections"]["notes"]["indexes"][0]["fields"], ["text"])
+        self.assertEqual(manifest["collections"]["links"]["indexes"], [])        # primary and edge left out
+        self.assertEqual(manifest["graphs"], ["notes_graph"])
+        self.assertIn("dump/dump.json", manifest["files"])
+        for name, digest in manifest["files"].items():
+            raw = (self.fx.latest("alpha_kb") / name).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+
+    def test_the_run_and_its_status_say_the_same(self):
+        done = self.fx.run("run")
+        envelope = json.loads(done.stdout)
+        self.assertEqual(sorted(envelope), ["command", "data", "success", "timestamp"])
+        self.assertTrue(envelope["success"])
+        status = self.status()
+        self.assertEqual(envelope["data"], status)
+        self.assertEqual(status, json.loads(
+            (self.fx.backup_dir / "runs" / status["run"] / "run.json").read_text()))
+        self.assertEqual((status["format"], status["ok"]), ("hades-backup-status/1", True))
+        self.assertEqual((status["server_version"], status["tool_version"]), ("3.12.14", "3.12.14"))
+        self.assertGreater(status["databases"]["alpha_kb"]["bytes"], 0)
+        self.assertEqual([p for p in self.fx.backup_dir.rglob("*") if "tmp" in p.name], [])
+
+    def test_the_password_reaches_the_tool_by_environment_only(self):
+        done = self.fx.run("run", env={"ARANGO_ROOT_PASSWORD": "not-for-the-tool"})
+        dumps = self.dumps()
+        self.assertEqual(len(dumps), 2)
+        for call in dumps:
+            self.assertNotIn(self.fx.password, " ".join(call["argv"]))
+            self.assertIn("@HADES_BACKUP_TOOL_PASSWORD@", call["argv"])
+            self.assertEqual(call["env"]["HADES_BACKUP_TOOL_PASSWORD"], self.fx.password)
+            self.assertNotIn("ARANGO_ROOT_PASSWORD", call["env"])     # the caller's environment stays behind
+            self.assertEqual(sorted(call["env"]), ["HADES_BACKUP_TOOL_PASSWORD", "LANG", "PATH"])
+        versions = [c for c in self.fx.calls() if "--version" in c["argv"]]
+        self.assertEqual([sorted(c["env"]) for c in versions], [["LANG", "PATH"]])
+        written = "".join(p.read_text(errors="replace") for p in self.fx.backup_dir.rglob("*.json"))
+        self.assertNotIn(self.fx.password, done.stdout + done.stderr + written)
+
+    def test_a_password_the_tool_prints_is_masked(self):
+        self.fx.plan("beta_kb", "leak")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1)
+        status = self.status()
+        self.assertIn("***", status["databases"]["beta_kb"]["error"])
+        files = [self.fx.backup_dir / "status.json",
+                 self.fx.backup_dir / "runs" / status["run"] / "run.json"]
+        for text in (done.stdout, done.stderr, *(p.read_text() for p in files)):
+            self.assertNotIn(self.fx.password, text)
+
+    def test_one_failed_database_does_not_stop_the_rest(self):
+        # alpha_kb comes first, so its good backup alone would not prove much.
+        self.fx = self.fixture({"alpha_kb": self.fx.databases()["alpha_kb"],
+                                "beta_kb": self.fx.databases()["beta_kb"],
+                                "gamma_kb": self.fx.databases()["beta_kb"]})
+        self.fx.plan("beta_kb", "fail")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1)
+        data = self.fx.data(done)
+        self.assertTrue(data["databases"]["alpha_kb"]["ok"])
+        self.assertFalse(data["databases"]["beta_kb"]["ok"])
+        self.assertTrue(data["databases"]["gamma_kb"]["ok"])
+        self.assertIn("arangodump exited 1", data["databases"]["beta_kb"]["error"])
+        self.assertTrue((self.fx.latest("alpha_kb") / "manifest.json").is_file())
+        status = self.status()
+        self.assertIs(status["ok"], False)
+        self.assertTrue(status["databases"]["alpha_kb"]["ok"])
+        self.assertFalse(status["databases"]["beta_kb"]["ok"])
+        self.assertFalse(json.loads(done.stdout)["success"])
+
+    def test_a_dump_that_cannot_be_read_back_is_not_a_good_backup(self):
+        self.fx.plan("alpha_kb", "truncate")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1)
+        tool = load_tool()
+        good = [b for b in tool.backups(tool.load_config(self.fx.env)) if b.ok]
+        self.assertEqual([b.database for b in good], ["beta_kb"])
+
+    def test_an_empty_database_is_a_good_backup(self):
+        self.fx = self.fixture({"empty_kb": {"collections": {}, "graphs": []}})
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIs(self.status()["databases"]["empty_kb"]["ok"], True)
+        manifest = json.loads((self.fx.latest("empty_kb") / "manifest.json").read_text())
+        self.assertEqual(manifest["graphs"], [])
+        self.assertEqual([n for n in manifest["collections"] if not n.startswith("_")], [])
+
+    def test_odd_names_stay_inside_the_backup_folder(self):
+        tool = load_tool()
+        self.assertEqual(tool.safe_name("a b/c"), "a%20b%2Fc")
+        self.assertEqual(tool.safe_name("x.partial"), "x%2Epartial")
+        for name in ("", ".", ".."):
+            with self.assertRaises(tool.Refused):
+                tool.safe_name(name)
+        self.fx = self.fixture({"has space": {"collections": {}, "graphs": []}})
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        folder = self.fx.latest("has space")
+        self.assertEqual(folder.name, "has%20space")
+        self.assertEqual(json.loads((folder / "manifest.json").read_text())["database"], "has space")
+
+    def test_a_marker_line_is_read_as_its_document(self):
+        def counts():
+            self.assertEqual(self.fx.run("run").returncode, 0)
+            manifest = json.loads((self.fx.latest("alpha_kb") / "manifest.json").read_text())
+            return manifest["graphs"], {n: c["documents"] for n, c in manifest["collections"].items()}
+        bare = counts()
+        self.fx.plan("alpha_kb", "envelope")
+        self.assertEqual(counts(), bare)
+
+    def test_a_tool_that_runs_too_long_is_stopped(self):
+        self.fx.plan("alpha_kb", "hang")
+        tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
+        begun = time.monotonic()
+        with self.fx.in_process(), self.assertRaises(subprocess.TimeoutExpired):
+            tool.run_tool("arangodump", ["--output-directory", str(self.fx.root / "x")], cfg,
+                          cfg.user, self.fx.password, "alpha_kb", timeout_s=1)
+        self.assertLess(time.monotonic() - begun, 10)
+
+        real, limits = tool.run_tool, []
+
+        def one_second(*args, timeout_s, **rest):
+            limits.append(timeout_s)
+            return real(*args, timeout_s=1, **rest)
+
+        out, err = io.StringIO(), io.StringIO()
+        with self.fx.in_process(), mock.patch.object(tool, "run_tool", one_second), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(tool.main(["run"]), 1)
+        databases = json.loads(out.getvalue())["data"]["databases"]
+        self.assertIn("timed out", databases["alpha_kb"]["error"])
+        self.assertTrue(databases["beta_kb"]["ok"])
+        self.assertEqual(limits, [120 * 60, 120 * 60])
+        # Fixture.close() checks that the tool and its own child are gone.
+        self.assertTrue((self.fx.root / "pids").exists())
+
+    def test_a_stopped_run_stops_its_tool_and_says_so(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.fx.plan("beta_kb", "hang")
+        with self.fx.start("run") as process:
+            deadline = time.monotonic() + 30
+            while not self.fx.running() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            process.send_signal(signal.SIGTERM)
+            stdout, _ = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1)
+        self.assertFalse(json.loads(stdout)["success"])
+        # Last night's "ok" must not stand for a run that was cut off.
+        self.assertIs(self.status()["ok"], False)
+        self.assertIn("stopped", self.status()["error"])
+
+    def test_everything_written_is_private(self):
+        old = os.umask(0)
+        try:
+            self.assertEqual(self.fx.run("run").returncode, 0)
+        finally:
+            os.umask(old)
+        paths = list(self.fx.backup_dir.rglob("*"))
+        self.assertGreater(len(paths), 10)
+        for path in paths:
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            self.assertEqual(mode, 0o700 if path.is_dir() else 0o600, path)
+
+    def test_an_unexpected_error_is_one_envelope_and_a_failed_status(self):
+        (self.fx.backup_dir / "runs").write_text("not a folder")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1)
+        envelope = json.loads(done.stdout)
+        self.assertFalse(envelope["success"])
+        self.assertIn("FileExistsError", envelope["data"]["error"])
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertIs(self.status()["ok"], False)
+
+
+class RefusalTest(BackupTest):
+    def test_a_password_file_others_can_read_is_refused(self):
+        self.fx.password_file.chmod(0o644)
+        self.assert_refused(self.fx.run("run"), "backup-password")
+        self.assertEqual(self.fx.requests(), [])
+
+    def test_a_password_with_an_at_sign_is_refused(self):
+        self.fx.password_file.write_text("fake@password\n")
+        done = self.fx.run("run")
+        self.assert_refused(done, "@")
+        self.assertNotIn("fake@password", done.stdout + done.stderr)
+
+    def test_other_bad_password_files_are_refused(self):
+        tool = load_tool()
+        for raw in (b"", b"\n", b"fake password\n", b"fake\tpassword\n", b"fake\n\n", b"fake\xffpassword\n"):
+            with self.subTest(raw=raw):
+                self.fx.password_file.write_bytes(raw)
+                with self.assertRaises(tool.Refused) as caught:
+                    tool.read_password(self.fx.password_file)
+                self.assertNotIn("0xff", str(caught.exception))
+        with self.assertRaises(tool.Refused):
+            tool.read_password(self.fx.root / "absent")
+        self.fx.password_file.write_text("fake-password")
+        self.assertEqual(tool.read_password(self.fx.password_file), "fake-password")
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaises(tool.Refused):
+            tool.read_password(self.fx.password_file)
+
+    def test_a_folder_that_is_not_a_mount_point_is_refused(self):
+        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_REQUIRE_MOUNT": "1"}),
+                            "is not a mount point")
+        self.assertEqual(self.written(), [])
+
+    def test_a_missing_folder_is_refused(self):
+        missing = self.fx.root / "missing"
+        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_DIR": str(missing)}), str(missing))
+        self.assertFalse(missing.exists())
+
+    def test_a_backup_folder_others_can_open_is_refused(self):
+        self.fx.backup_dir.chmod(0o755)
+        self.assert_refused(self.fx.run("run"), "0700")
+        self.assertEqual(self.written(), [])
+
+    def test_too_little_free_space_is_refused(self):
+        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_MIN_FREE_GIB": "999999"}), "999999 GiB")
+        self.assertEqual(self.written(), [])
+
+    def test_a_setting_that_is_not_a_number_is_refused(self):
+        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_KEEP_DAILY": "many"}),
+                            "HADES_BACKUP_KEEP_DAILY")
+
+    def test_a_tool_of_another_version_is_refused(self):
+        self.fx.set_tool_version("3.11.0")
+        done = self.fx.run("run")
+        self.assert_refused(done, "3.11.0")
+        self.assertIn("3.12.14", done.stderr)
+
+    def test_a_version_is_found_inside_longer_text(self):
+        self.fx.set_tool_version("arangodump 3.12.9\n\narchitecture: 64bit\nboost-version: 1.78.0\n")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.status()["tool_version"], "3.12.9")
+
+    def test_a_wrong_password_is_refused(self):
+        self.fx.password_file.write_text("fake-wrong-password\n")
+        text = "ArangoDB refused the login for hades_backup"
+        done = self.fx.run("run")
+        self.assert_refused(done, text)
+        status = self.status()
+        self.assertIs(status["ok"], False)
+        self.assertIn(text, status["error"])
+        self.assertEqual((status["run"], status["databases"]), (None, {}))
+        self.assertNotIn("fake-wrong-password", done.stdout + done.stderr + json.dumps(status))
+
+    def test_a_server_that_is_not_there_is_refused(self):
+        absent = str(self.fx.root / "absent.sock")
+        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_SOCKET": absent}),
+                            f"ArangoDB did not answer on {absent}")
+
+    def test_a_second_run_at_the_same_time_is_refused(self):
+        with open(self.fx.backup_dir / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_refused(self.fx.run("run"), "another run")
+        self.assertEqual(self.written(), [".lock"])
+
+
+class ReadingTest(BackupTest):
+    def test_the_settings_have_the_defaults_of_the_design(self):
+        tool = load_tool()
+        cfg = tool.load_config({"HADES_BACKUP_CONF": "/nonexistent"})
+        self.assertEqual(cfg, tool.Config(
+            dir=Path("/var/backups/hades"), socket=Path("/run/arangodb3/arangodb.sock"),
+            user="hades_backup", password_file=Path("/etc/hades/backup-password"),
+            keep_daily=7, keep_weekly=4, keep_gone_days=30, max_age_hours=36, min_free_gib=10,
+            require_mount=True, export_vectors=False, notify=None, dump_timeout_min=120))
+
+    def test_the_settings_file_is_read_and_the_environment_wins(self):
+        tool = load_tool()
+        conf = self.fx.root / "backup.conf"
+        conf.write_text("# a comment\n\nHADES_BACKUP_KEEP_DAILY=3\nHADES_BACKUP_KEEP_WEEKLY=9\n"
+                        'HADES_BACKUP_NOTIFY="/usr/local/bin/tell-me --now"\n')
+        cfg = tool.load_config({"HADES_BACKUP_CONF": str(conf), "HADES_BACKUP_KEEP_WEEKLY": "2"})
+        self.assertEqual((cfg.keep_daily, cfg.keep_weekly, cfg.notify),
+                         (3, 2, "/usr/local/bin/tell-me --now"))
+        for bad in ("HADES_BACKUP_DIR=", "HADES_BACKUP_DIR=relative", "HADES_BACKUP_REQUIRE_MOUNT=yes",
+                    "HADES_BACKUP_DUMP_TIMEOUT_MIN=0", "HADES_BACKUP_KEEP_DAILY=-1", "no equals sign"):
+            with self.subTest(bad=bad), self.assertRaises(tool.Refused):
+                conf.write_text(bad + "\n")
+                tool.load_config({"HADES_BACKUP_CONF": str(conf)})
+
+    def test_links_and_broken_manifests_are_not_backups(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
+        alpha = self.fx.latest("alpha_kb")
+        (alpha.parent / "linked_kb").symlink_to(alpha)
+        (alpha.parent.parent / "20200101T000000Z").symlink_to(alpha.parent)
+        self.assertEqual([b.database for b in tool.backups(cfg)], ["alpha_kb", "beta_kb"])
+        for text in ("{", "[]", "{}"):
+            (alpha / "manifest.json").write_text(text)
+            found = {b.database: b for b in tool.backups(cfg)}
+            self.assertFalse(found["alpha_kb"].ok, text)
+            self.assertIsNotNone(found["alpha_kb"].finished)
+            self.assertTrue(found["beta_kb"].ok)
+        partial = alpha.with_name("beta_kb.partial")
+        self.fx.latest("beta_kb").rename(partial)
+        self.assertEqual([(b.database, b.ok) for b in tool.backups(cfg)],
+                         [("alpha_kb", False), ("beta_kb", False)])
+
+    def test_data_that_cannot_be_read_names_its_file(self):
+        tool = load_tool()
+        whole = gzip.compress(b'{"_key": "a"}\n')
+        for raw in (b"", whole[:-6], whole[:-4] + b"\0\0\0\0", gzip.compress(b'{"_key": "a"}\n{"x": 1}\n'),
+                    gzip.compress(b"\n"), gzip.compress(b'{"type": 2302, "data": {"_key": "a"}}\n')):
+            path = self.fx.root / "notes_0.data.json.gz"
+            path.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaisesRegex(Exception, "notes_0.data.json.gz"):
+                list(tool.iter_documents([path]))
+
+    def test_split_data_files_are_joined_and_strays_are_refused(self):
+        tool = load_tool()
+        dump = self.fx.root / "dump"
+        dump.mkdir()
+        (dump / "n_0.structure.json").write_text(
+            '{"parameters": {"name": "n", "type": 2}, "indexes": []}')
+        for number in (0, 1):
+            (dump / f"n_0.{number}.data.json.gz").write_bytes(gzip.compress(b'{"_key": "a"}\n'))
+        found = tool.read_dump(dump)
+        self.assertEqual(len(list(tool.iter_documents(found["n"]["files"]))), 2)
+        (dump / "m_1.data.json.gz").write_bytes(gzip.compress(b""))
+        with self.assertRaisesRegex(Exception, "m_1.data.json.gz"):
+            tool.read_dump(dump)
+        for path in dump.iterdir():
+            path.unlink()
+        with self.assertRaisesRegex(Exception, "no collection"):
+            tool.read_dump(dump)
+
+
+class FakesTest(BackupTest):
+    def test_a_missing_fake_stops_the_test_before_the_script(self):
+        for name in ("arangodump", "arangorestore", "systemctl"):
+            fx = self.fixture()
+            (fx.bin / name).unlink()
+            with self.subTest(name=name), mock.patch("subprocess.Popen") as popen:
+                with self.assertRaisesRegex(RuntimeError, name):
+                    fx.run("run")
+                with self.assertRaisesRegex(RuntimeError, name), fx.in_process():
+                    self.fail("the guard let an in-process call through")
+                popen.assert_not_called()
+
+    def test_a_real_path_stops_the_test_before_the_script(self):
+        for env in ({"PATH": "/usr/bin:/bin"}, {"HADES_BACKUP_SOCKET": "/run/arangodb3/arangodb.sock"}):
+            with self.subTest(env=env), mock.patch("subprocess.Popen") as popen:
+                with self.assertRaises(RuntimeError):
+                    self.fx.run("run", env=env)
+                popen.assert_not_called()
+
+    def test_the_tripwires_fail_a_test(self):
+        fx = Fixture()
+        subprocess.run([str(fx.bin / "systemctl"), "stop", "x"], env=fx.env, capture_output=True)
+        with self.assertRaisesRegex(AssertionError, "systemctl"):
+            fx.close()
+        tool = load_tool()
+        fx = Fixture()
+        with fx.in_process():
+            tool.Arango(fx.socket, "root", fx.root_password).request("DELETE", "/_api/database/alpha_kb")
+        with self.assertRaisesRegex(AssertionError, "DELETE"):
+            fx.close()
+
+    def test_the_restore_fake_loads_a_dump_the_server_can_describe(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
+        dump = str(self.fx.latest("alpha_kb") / "dump")
+        with self.fx.in_process():
+            root = tool.Arango(self.fx.socket, "root", self.fx.root_password)
+
+            def restore(name, outcome):
+                self.fx.plan(name, outcome)
+                self.assertEqual(root.request("POST", "/_api/database", {"name": name})[0], 201)
+                done = tool.run_tool("arangorestore", ["--include-system-collections", "true",
+                                                       "--input-directory", dump],
+                                     cfg, "root", self.fx.root_password, name, timeout_s=30)
+                count = root.request("GET", f"/_db/{name}/_api/collection/links/count")
+                return done.returncode, count[1].get("count")
+
+            self.assertEqual(restore("copy_a", "ok"), (0, 1))
+            self.assertEqual(restore("copy_b", "short"), (0, 0))
+            self.assertEqual(restore("copy_c", "fail"), (1, None))
+            self.assertEqual(root.request("POST", "/_api/database", {"name": "copy_a"})[0], 409)
+            graphs = root.request("GET", "/_db/copy_a/_api/gharial")[1]["graphs"]
+            self.assertEqual([g["name"] for g in graphs], ["notes_graph"])
+            indexes = root.request("GET", "/_db/copy_a/_api/index?collection=notes")[1]["indexes"]
+            self.assertEqual([i["type"] for i in indexes], ["primary", "persistent"])
+            self.assertEqual(root.request("POST", "/_api/user", {"user": "reader", "passwd": "x"})[0], 201)
+            self.assertEqual(root.request("PATCH", "/_api/user/reader", {"passwd": "y"})[0], 200)
+            self.assertEqual(root.request(
+                "PUT", "/_api/user/reader/database/copy_a", {"grant": "none"})[0], 200)
+            names = [u["user"] for u in root.request("GET", "/_api/user")[1]["result"]]
+        self.assertIn("reader", names)
+        self.assertEqual(self.fx.grants(), {("reader", "copy_a"): "none"})
+
+
+if __name__ == "__main__":
+    unittest.main()
