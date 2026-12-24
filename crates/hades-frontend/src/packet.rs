@@ -97,7 +97,8 @@ fn open_line(view: &OpenView) -> Option<String> {
     }
 }
 
-/// `collection/key "name"`, or none for an id that ArangoDB could not hold.
+/// `collection/key "name"`, or none for an id that ArangoDB could not hold or
+/// that holds an encoded path.
 fn id_and_name(thing: &Named) -> Option<String> {
     let (collection, key) = thing.id.split_once('/')?;
     let collection_ok =
@@ -105,7 +106,10 @@ fn id_and_name(thing: &Named) -> Option<String> {
     let key_ok = (1..=MAX_KEY_CHARS).contains(&key.len())
         && key
             .bytes()
-            .all(|byte| is_plain(byte) || b":.@()+,=;$!*'%".contains(&byte));
+            .all(|byte| is_plain(byte) || b":.@()+,=;$!*'%".contains(&byte))
+        // `%` is legal in a key, so a key can spell a path. One made with `_`
+        // in place of `/` is an ordinary key and stays.
+        && !decode_separators(key).contains('/');
     if !(collection_ok && key_ok) {
         return None;
     }
@@ -152,9 +156,7 @@ pub fn own_name(raw: &str) -> Option<String> {
         .collect();
     // Nothing tells `src/main.rs` from `TCP/IP`, so a name with a separator is
     // never kept whole.
-    let separated = ["%2f", "%2F", "%5c", "%5C"]
-        .iter()
-        .fold(visible, |name, escape| name.replace(escape, "/"));
+    let separated = decode_separators(&visible);
     let last = separated
         .rsplit(is_separator)
         .find(|part| !part.trim().is_empty())?;
@@ -163,11 +165,49 @@ pub fn own_name(raw: &str) -> Option<String> {
     (!matches!(name.as_str(), "." | ".." | "~")).then_some(name)
 }
 
+/// `raw` with each percent-encoded `/` or `\` written as `/`, and nothing else
+/// decoded. Encoding once more turns `%` into `%25`, so any number of `25` may
+/// stand between the `%` and the `2f` or `5c`.
+///
+/// Ids and names both go through here, so that the two cannot differ on what
+/// counts as a path.
+fn decode_separators(raw: &str) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((before, after)) = rest.split_once('%') {
+        decoded.push_str(before);
+        let code = after.trim_start_matches("25");
+        match code.get(..2) {
+            Some(hex) if hex.eq_ignore_ascii_case("2f") || hex.eq_ignore_ascii_case("5c") => {
+                decoded.push('/');
+                rest = &code[2..];
+            }
+            _ => {
+                decoded.push('%');
+                rest = after;
+            }
+        }
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
 /// `/`, `\`, and the characters that look like them.
 fn is_separator(c: char) -> bool {
     matches!(
         c,
-        '/' | '\\' | '\u{2044}' | '\u{2215}' | '\u{29f5}' | '\u{29f8}' | '\u{ff0f}' | '\u{ff3c}'
+        '/' | '\\'
+            | '\u{2044}'
+            | '\u{2215}'
+            | '\u{2216}'
+            | '\u{2571}'
+            | '\u{2572}'
+            | '\u{29f5}'
+            | '\u{29f8}'
+            | '\u{29f9}'
+            | '\u{fe68}'
+            | '\u{ff0f}'
+            | '\u{ff3c}'
     )
 }
 
@@ -339,6 +379,16 @@ mod tests {
             "tax\u{29f8}2024.pdf",
             "tax\u{ff0f}2024.pdf",
             "tax\u{ff3c}2024.pdf",
+            "tax\u{fe68}2024.pdf",
+            "tax\u{2216}2024.pdf",
+            "tax\u{29f9}2024.pdf",
+            "tax\u{2571}2024.pdf",
+            "tax\u{2572}2024.pdf",
+            "tax%252F2024.pdf",
+            "tax%255c2024.pdf",
+            "tax%25252f2024.pdf",
+            "tax%25255C2024.pdf",
+            "%2Fsrv%252falice%25255Ctax%2f2024.pdf%252F",
             "tax/2024.pdf/",
             "tax/2024.pdf/ \u{200b}/",
         ] {
@@ -350,6 +400,11 @@ mod tests {
                 assert!(!whole.contains(part), "{name:?} left {part:?}: {whole:?}");
             }
             assert_eq!(whole.matches('/').count(), 1, "{name:?}: {whole:?}");
+        }
+
+        // A percent sign that encodes no separator is part of the name.
+        for name in ["100%", "100%25", "100%25 of 2%20f"] {
+            assert_eq!(own_name(name).as_deref(), Some(name));
         }
 
         // The same rule holds where a database or a graph name is a path.
@@ -487,6 +542,16 @@ mod tests {
             "documents/a<b",
             "docu.ments/a1",
             "documents/\u{e9}",
+            // A key can hold a path that was encoded, once or more often.
+            "documents/srv%2Falice%2F2024.pdf",
+            "documents/tax%2f2024.pdf",
+            "documents/tax%5C2024.pdf",
+            "documents/tax%5c2024.pdf",
+            "documents/tax%252F2024.pdf",
+            "documents/tax%255c2024.pdf",
+            "documents/tax%25252f2024.pdf",
+            "documents/tax%25255C2024.pdf",
+            "documents/100%25%2F",
             long_key.as_str(),
             long_collection.as_str(),
         ] {
@@ -513,7 +578,12 @@ mod tests {
         }
 
         let longest = format!("{}/{}", "c".repeat(256), "k".repeat(254));
-        for id in [longest.as_str(), "a-B_9/aZ09_-:.@()+,=;$!*'%"] {
+        for id in [
+            longest.as_str(),
+            "a-B_9/aZ09_-:.@()+,=;$!*'%",
+            "documents/100%25",
+            "documents/srv_alice_2024_pdf",
+        ] {
             assert_eq!(
                 third_line(&view(Some("papers"), named(id, None), None)),
                 Some(format!("graph: papers, node {id}"))
