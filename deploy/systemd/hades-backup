@@ -168,6 +168,8 @@ class Config:
     export_vectors: bool
     notify: str | None
     dump_timeout_min: int
+    # Why the settings file was refused. Only the alert goes on after that (s33).
+    refused: str | None = None
 
 
 def read_settings_file(path: Path, wrong: Callable[[str], None]) -> dict[str, str]:
@@ -215,14 +217,22 @@ def load_config(environ: Mapping[str, str], lenient: bool = False) -> Config:
 
     lenient is for the alert alone: a wrong setting is logged and its default
     used. The run refuses that same setting, and the alert has to tell of it (s33).
+    A settings file that is refused whole is left out, and `refused` says why.
     """
+    refused = None
+
     def wrong(problem: str) -> None:
         if not lenient:
             raise Refused(problem)
         log(f"ignored: {problem}")
 
     path = Path(environ.get("HADES_BACKUP_CONF", "/etc/hades/backup.conf"))
-    settings = {**read_settings_file(path, wrong), **environ}
+    try:
+        settings = {**read_settings_file(path, wrong), **environ}
+    except Refused as error:
+        if not lenient:
+            raise
+        settings, refused = dict(environ), str(error)
 
     def text(name: str, default: str) -> str:
         return settings.get("HADES_BACKUP_" + name, default)
@@ -277,6 +287,7 @@ def load_config(environ: Mapping[str, str], lenient: bool = False) -> Config:
         export_vectors=switch("EXPORT_VECTORS", "0"),
         notify=text("NOTIFY", "") or None,
         dump_timeout_min=number("DUMP_TIMEOUT_MIN", 120, least=1),
+        refused=refused,
     )
 
 
@@ -1615,7 +1626,15 @@ def last_run_sentence(cfg: Config) -> str:
         results = list(status["databases"].values())
         failed = sum(1 for result in results
                      if not (result.get("ok") is True and result.get("export_ok") is True))
-        return f"Last run {run}: {failed} of {len(results)} databases failed."
+        counts = f"Last run {run}: {failed} of {len(results)} databases failed"
+        # Its texts hold names and paths, so only that there are some is told.
+        unpruned = status.get("prune_errors")
+        if isinstance(unpruned, list) and unpruned:
+            return f"{counts}, and old backups could not be removed."
+        # "0 failed" must not stand for a run that says it is not ok (s33).
+        if status.get("ok") is not True and not failed:
+            return f"Last run {run} did not finish cleanly."
+        return f"{counts}."
     except FileNotFoundError:
         return "No run is recorded."
     except Exception:
@@ -1649,6 +1668,10 @@ def command_alert(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
             'Run "hades-backup check" on the backend host.')
     # Always, so the journal has it when nothing is set or the command fails.
     log(line)
+    if cfg.refused:
+        # After the line, so the journal has it, and before any command: also one
+        # from the environment, where systemd may have put that same file's.
+        raise Refused(cfg.refused)
     if cfg.notify is None:
         return True, {"line": line, "sent": False}
     problem = send_line(cfg.notify, line)

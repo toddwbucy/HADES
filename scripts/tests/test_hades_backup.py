@@ -2187,8 +2187,26 @@ class AlertTest(BackupTest):
     def test_a_failed_pruning_is_no_failed_database(self):
         self.add_backup("alpha_kb", datetime(2026, 1, 1, tzinfo=timezone.utc)).with_name("x").symlink_to("/none")
         self.assertEqual(self.fx.run("run").returncode, 1)
-        self.assertIn(": 0 of 2 databases failed.", self.middle())
+        status = self.status()
+        self.assertEqual(self.middle(), f"Last run {status['run']}: 0 of 2 databases failed, "
+                                        "and old backups could not be removed.")
+        for text in ("alpha_kb", "'x'", *status["prune_errors"]):       # it may name a database or a path
+            self.assertNotIn(text, self.sent.read_text())
         self.assert_check_tells_of_a_failed_run()
+        status["databases"]["beta_kb"]["ok"] = False
+        (self.fx.backup_dir / "status.json").write_text(json.dumps(status))
+        self.assertIn(": 1 of 2 databases failed, and old backups could not be removed.", self.middle())
+
+    def test_a_run_that_is_not_ok_never_reads_as_a_clean_one(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        good = self.status()
+        self.assertEqual(self.middle(), f"Last run {good['run']}: 0 of 2 databases failed.")
+        absent = {key: value for key, value in good.items() if key not in ("ok", "prune_errors")}
+        for status in ({**good, "ok": False}, absent, {**good, "ok": "true"},
+                       *({**good, "ok": False, "prune_errors": odd} for odd in (None, 5, "alpha_kb", {"alpha_kb": 1}))):
+            with self.subTest(status=status):
+                (self.fx.backup_dir / "status.json").write_text(json.dumps(status))
+                self.assertEqual(self.middle(), f"Last run {good['run']} did not finish cleanly.")
 
     def test_alert_after_a_refusal_before_the_lock_counts_the_run_before(self):
         self.assertEqual(self.fx.run("run").returncode, 0)
@@ -2264,9 +2282,25 @@ class AlertTest(BackupTest):
                 conf.write_text(line + "\n")
                 self.assertEqual(self.fx.run("run").returncode, 2)      # this is what has to be told
                 self.assertEqual(self.middle(), "No run is recorded.")
-        conf.chmod(0o666)
-        self.alert(code=2)      # but not with a command somebody else may have named
-        self.assertFalse(self.sent.exists())
+
+    def test_refused_settings_leave_the_line_and_run_no_command(self):
+        conf = self.fx.root / "backup.conf"
+        command = self.fx.env.pop("HADES_BACKUP_NOTIFY")
+        conf.write_text(f"HADES_BACKUP_NOTIFY={command}\nfake-inside\n")
+        self.fx.env["HADES_BACKUP_CONF"] = str(conf)
+        conf.chmod(0o600)
+        self.assertEqual(self.middle(), "No run is recorded.")      # the command does work
+        conf.chmod(0o602)
+        # systemd may have read the same file into the environment.
+        for env in ({}, {"HADES_BACKUP_NOTIFY": command}):
+            with self.subTest(env=env):
+                self.fx.env.update(env)
+                done = self.alert(code=2)
+                self.assertFalse(self.sent.exists())
+                refusal = f"the settings file {conf} can be written by others"
+                self.assertEqual(done.stderr, f"HADES backup: {self.UNIT} failed. No run is recorded. "
+                                 f'Run "hades-backup check" on the backend host.\nrefused: {refusal}\n')
+                self.assertEqual(self.fx.data(done), {"refused": refusal})
 
     def test_alert_without_a_command_prints_the_line(self):
         del self.fx.env["HADES_BACKUP_NOTIFY"]
