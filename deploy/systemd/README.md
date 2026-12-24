@@ -296,9 +296,13 @@ database, which is the `rw` grant.
 **`pending`.** A call waits up to 110 seconds for a build. When the build takes longer
 the report says `pending`, and the server keeps building. `hades db index-status`
 shows the training state. If there was an older index, it stays beside the new one
-until `hades db create-index` runs again or the next tree ingest ends. A call that
-finds an unfinished build waits for it first and may then make its own, so one
-collection can take about 220 seconds.
+until `hades db create-index` runs again or the next tree ingest ends.
+
+**One collection can take about 330 seconds.** A call that finds an unfinished build
+waits for it first, for up to 110 seconds. Before its own build it reads the model and
+the dimension of every row, for up to 110 seconds more. Then it waits up to 110 seconds
+for that build. When the read takes longer than its 110 seconds, the report is `failed`
+with `request timed out after 110s`, and no build starts.
 
 **An index listed as `unusable` is not yet a failure.** ArangoDB 3.12.11 lists every
 new index that way at first (one to two seconds in the test runs), with the message

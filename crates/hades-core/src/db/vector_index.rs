@@ -160,6 +160,10 @@ pub fn vector_sources() -> Vec<VectorSource> {
 /// Longest wait for one build. The proxy in front of ArangoDB cuts a request at
 /// 120 seconds, and HADES has to give up first to tell a slow build from a
 /// failed one.
+///
+/// One [`ensure`] spends it up to three times: on a build it finds unfinished,
+/// on the read of every row's model and dimension, and on its own build. That
+/// is 330 seconds for one collection, and its short requests come on top (s32).
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// What is on one vector collection, and what the rule would do next.
@@ -551,7 +555,7 @@ async fn build(
 ) -> Result<Outcome, ArangoError> {
     let collection = report.collection.clone();
     let rows = report.vectors;
-    let Some(dimension) = stored_dimension(pool, &collection).await? else {
+    let Some(dimension) = stored_dimension(pool, &collection, budget).await? else {
         return Ok(Outcome::Failed("mixed_rows".to_string()));
     };
 
@@ -720,13 +724,23 @@ async fn never_trained(
 
 /// The dimension of the stored vectors, or `None` when the rows do not all name
 /// one model and one usable dimension.
-async fn stored_dimension(pool: &ArangoPool, collection: &str) -> Result<Option<u32>, ArangoError> {
-    // Two groups are enough to know there is more than one.
+///
+/// It has to look at every row, so it gets the budget of a build and not the
+/// client's 30 seconds: a first build of a large collection would otherwise
+/// never start (s32).
+async fn stored_dimension(
+    pool: &ArangoPool,
+    collection: &str,
+    budget: Duration,
+) -> Result<Option<u32>, ArangoError> {
+    // Of each row only two short fields are asked for, never the vector. Two
+    // groups are enough to know there is more than one.
     let aql = "RETURN (FOR e IN @@col \
                COLLECT model = e.model, dimension = e.dimension WITH COUNT INTO rows \
                LIMIT 2 RETURN { model, dimension, rows })";
     let bind = serde_json::json!({ "@col": collection });
-    let groups = query::query_single(pool, aql, Some(&bind), ExecutionTarget::Reader).await?;
+    let target = ExecutionTarget::Reader;
+    let groups = query::query_single_within(pool, aql, Some(&bind), target, budget).await?;
     let Some([group]) = groups
         .as_ref()
         .and_then(|g| g.as_array())
@@ -1108,6 +1122,44 @@ mod tests {
         );
         assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
         assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE]);
+    }
+
+    /// The read before a build goes through every row. Under the client's own
+    /// 30 seconds, or a query's 60, a collection large enough to need an index
+    /// would never get one (s32).
+    #[tokio::test]
+    async fn the_stored_shape_is_read_under_the_build_budget() {
+        // Longer than both defaults, and seen in what the server is told.
+        let mut mock = Mock::new(vec![count(64), listed(&[]), refused(500, 4, "stop here")]).await;
+        let report = ensure(&mock.pool, &cfg(64), "embeddings", false).await;
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        mock.event(COUNT).await;
+        mock.event(LIST).await;
+        let body = mock.event(SHAPE).await;
+        let runtime = body["options"]["maxRuntime"].as_f64().unwrap();
+        assert!(runtime >= BUILD_TIMEOUT.as_secs_f64(), "{runtime}");
+        // Two short fields of each row, and never the vector.
+        let aql = body["query"].as_str().unwrap();
+        assert_eq!(aql.matches("e.").count(), 2, "{aql}");
+        assert!(
+            aql.contains("e.model") && aql.contains("e.dimension"),
+            "{aql}"
+        );
+
+        // The client waits as long as the budget says, and not its default.
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let blocked = Reply::blocked(json!({}), gate);
+        let (report, seen) = scripted(
+            vec![count(64), listed(&[]), blocked],
+            64,
+            false,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        let reason = report.reason.unwrap();
+        assert!(reason.contains("request timed out after 1s"), "{reason}");
+        assert_eq!(seen, [COUNT, LIST, SHAPE]);
     }
 
     #[tokio::test]

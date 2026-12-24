@@ -347,7 +347,7 @@ collection, each with `collection`, `vectors`, `outcome`, `reason`, `index`,
 
 The index is built after the files are stored, and does not change the ingest's
 `success` or `outcome`. A collection without an index is searched by exact scan.
-The build adds to the time the job runs: in the worst case about 220 seconds for
+The build adds to the time the job runs: in the worst case about 330 seconds for
 each vector collection.
 
 A job that is stopped during this step is recorded as `failed` with no result,

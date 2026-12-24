@@ -638,13 +638,14 @@ A `failed` report is still a successful response: the outcome is in the report.
 `hades db create-index` prints `success: false` and exits non-zero for it. A
 `pending` report does neither.
 
-**Through the daemon a long build answers with a timeout.** One call can wait up to
-110 seconds for a build it finds and up to 110 for its own, for each collection. The
+**Through the daemon a long build answers with a timeout.** For each collection
+one call can take up to 110 seconds for a build it finds, up to 110 to read the model
+and dimension of every row, and up to 110 for its own build. The
 daemon ends a request at 60 seconds, so the caller then gets `INTERNAL`
 (`request timed out`) and not `pending`. A build whose create call was already sent
 goes on in the server, and the next call finds that index. Collections the call had not
 reached are not started, and neither is its own build if it was still waiting for an
-earlier one. The CLI command and the tree ingest do not go through the daemon.
+earlier one or still reading the rows. The CLI command and the tree ingest do not go through the daemon.
 
 ---
 
@@ -1177,7 +1178,7 @@ It is there also when nothing was built. An ingest of named files and
 - The step changes neither `success`, `outcome` nor the exit code. A failed build is
   an entry with `outcome: "failed"`.
 - `data.duration_ms` includes it, and each report has its own `duration_ms`. In the
-  worst case it adds about 220 seconds for each vector collection.
+  worst case it adds about 330 seconds for each vector collection.
 - It runs on every path that prints the envelope, so also after a phase with failed
   files and after a document phase that could not start. An ingest that ends in an
   error before the envelope, such as a code phase that cannot start, skips it. The

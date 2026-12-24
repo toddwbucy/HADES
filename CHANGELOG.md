@@ -37,7 +37,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `vector_index` in the envelope of `hades ingest <directory>`, and so in the job
   result at `result.data.vector_index` (s32): one report per vector collection. A
   failed build does not fail the ingest. A tree ingest can take longer, in the worst
-  case by about 220 seconds for each vector collection.
+  case by about 330 seconds for each vector collection. The read of every row's model
+  and dimension before a build has a limit of 110 seconds, and not the usual 30.
 - Two config keys, `vector_index.min_vectors` and `vector_index.probe_percent` (s32).
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
