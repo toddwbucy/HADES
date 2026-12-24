@@ -18,6 +18,7 @@ import sys
 import time
 import unittest
 from unittest import mock
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from backup_fakes import BETA, Fixture, load_tool  # noqa: E402
@@ -70,7 +71,8 @@ class BackupTest(unittest.TestCase):
     def add_backup(self, database, when, ok=True):
         """A backup of another night, as small as one that counts as good can be."""
         run = self.fx.backup_dir / "runs" / when.strftime("%Y%m%dT%H%M%SZ")
-        folder = run / (database if ok else database + ".partial")
+        name = quote(database, safe="").replace(".", "%2E")
+        folder = run / (name if ok else name + ".partial")
         for path in (run.parent, run, folder, folder / "dump"):
             path.mkdir(mode=0o700, exist_ok=True)
         (folder / "dump" / "data").write_text("data")
@@ -559,7 +561,7 @@ class ReadingTest(BackupTest):
             (alpha / "manifest.json").write_text(text)
             found = {b.database: b for b in tool.backups(cfg)}
             self.assertFalse(found["alpha_kb"].ok, text)
-            self.assertIsNotNone(found["alpha_kb"].finished)
+            self.assertIsNone(found["alpha_kb"].finished, text)     # not known, so never pruned
             self.assertTrue(found["beta_kb"].ok)
         partial = alpha.with_name("beta_kb.partial")
         self.fx.latest("beta_kb").rename(partial)
@@ -1614,9 +1616,9 @@ class PlanTest(unittest.TestCase):
         tool = load_tool()
         nights = [night(tool, "alpha_kb", SUNDAY - timedelta(days=n)) for n in range(40)]
         gone = tool.plan_prune(nights, {"alpha_kb"}, SUNDAY + timedelta(hours=1), 7, 4, 30)
-        kept = sorted(b.finished.date().isoformat() for b in nights if b not in gone)
-        self.assertEqual(kept, ["2026-12-06", "2026-12-13", "2026-12-20", "2026-12-21", "2026-12-22",
-                                "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"])
+        self.assertEqual(self.kept(nights, gone), [
+            "2026-12-06", "2026-12-13", "2026-12-20", "2026-12-21", "2026-12-22",
+            "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"])
 
     def test_failed_nights_do_not_cost_the_newest_good_backup(self):
         tool = load_tool()
@@ -1838,6 +1840,101 @@ class PruneTest(BackupTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         self.assertFalse(folder.parent.exists())
 
+    def damage(self, folder, **change):
+        """Break the manifest of a finished backup: all of it, or the named values."""
+        if change:
+            self.change(folder / "manifest.json", **change)
+        else:
+            (folder / "manifest.json").write_text('{"database": "al')
+
+    def assert_kept_and_told(self, done, *folders):
+        self.assertEqual(done.returncode, 1, done.stderr)
+        for record in (self.status(), self.run_record()):
+            self.assertIs(record["ok"], False)
+            self.assertEqual([text.partition(": ")[0] for text in record["prune_errors"]],
+                             sorted(f"runs/{f.parent.name}/{f.name}" for f in folders))
+        for folder in folders:
+            self.assertEqual((folder / "dump" / "data").read_text(), "data")
+
+    def test_the_only_backup_stays_when_its_manifest_is_damaged_and_the_dump_fails(self):
+        folder = self.add_backup("alpha_kb", self.ago(1))
+        self.damage(folder)
+        self.fx.plan("alpha_kb", "fail")
+        self.assert_kept_and_told(self.fx.run("run"), folder)
+        self.assert_kept_and_told(self.fx.run("run"), folder)       # each night, until a person looks
+
+    def test_a_gone_database_keeps_a_backup_whose_manifest_is_damaged(self):
+        last = self.add_backup("dropped_kb", self.ago(90))
+        self.damage(last)
+        self.assert_kept_and_told(self.fx.run("run"), last)
+        # Nor does an older good one go: the damaged one may be the newest.
+        older = self.add_backup("dropped_kb", self.ago(95))
+        self.assert_kept_and_told(self.fx.run("run"), last)
+        self.assertTrue(older.exists())
+
+    def test_a_backup_without_a_usable_time_stays(self):
+        when = self.ago(90)
+        text = when.strftime("%Y-%m-%dT%H:%M:%S")
+        no_z = self.add_backup("alpha_kb", when)
+        self.damage(no_z, finished=text)
+        self.assert_kept_and_told(self.fx.run("run"), no_z)
+        folders = [no_z]
+        for days, finished in enumerate((None, 5, "", text + "+00:00", "2026-1-1T3:1:5Z"), 91):
+            folders.append(self.add_backup("dropped_kb", self.ago(days)))
+            self.damage(folders[-1], finished=finished)
+        self.assert_kept_and_told(self.fx.run("run"), *folders)
+
+    def test_a_backup_whose_manifest_names_another_database_stays(self):
+        folders = []
+        for days, name in enumerate(("other_kb", "alpha", "", None, 5), 90):
+            folders.append(self.add_backup("dropped_kb", self.ago(days)))
+            self.damage(folders[-1], database=name)
+        self.assert_kept_and_told(self.fx.run("run"), *folders)
+
+    def test_a_manifest_damaged_during_its_own_run_is_told(self):
+        tool = load_tool()
+        real = tool.try_export
+
+        def damage_after(cfg, database, run):
+            result = real(cfg, database, run)
+            if database == "alpha_kb":
+                self.damage(run / database)
+            return result
+
+        with mock.patch.object(tool, "try_export", damage_after):
+            done = self.run_here(tool)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("/alpha_kb: ", self.status()["prune_errors"][0])
+        self.assertTrue((self.fx.backup_dir / "runs" / self.status()["run"] / "alpha_kb" / "dump").exists())
+
+    def test_what_was_never_finished_or_half_removed_still_goes(self):
+        half_removed = self.add_backup("alpha_kb", self.ago(1))
+        (half_removed / "manifest.json").unlink()
+        plain, damaged, unread = (self.add_backup("alpha_kb", self.ago(days), ok=False) for days in (2, 3, 4))
+        self.damage(damaged)
+        (unread / "manifest.json").mkdir()
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([f for f in (half_removed, plain, damaged, unread) if f.exists()], [])
+        self.assertEqual((self.status()["pruned"], self.status()["prune_errors"]), (4, []))
+
+    def test_names_that_look_alike_are_kept_apart(self):
+        self.fx = self.fixture({"alpha_kb": BETA, "x": BETA})
+        gone = [self.add_backup(name, self.ago(90)) for name in ("alpha", "x.partial", "a.b")]
+        half = self.add_backup("x", self.ago(90), ok=False)
+        self.assertEqual((gone[1].name, half.name), ("x%2Epartial", "x.partial"))
+        stay = [self.add_backup(name, self.ago(80)) for name in ("alpha_kb", "x")]
+        exports = self.fx.backup_dir / "export"
+        exports.mkdir(mode=0o700)
+        for folder in (*gone, *stay):
+            (exports / folder.name).mkdir(mode=0o700)
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([f for f in (*gone, half) if f.exists()], [])
+        self.assertEqual([f for f in stay if not f.exists()], [])
+        self.assertEqual(self.status()["pruned"], 4)
+        self.assertEqual(sorted(p.name for p in exports.iterdir()), ["alpha_kb", "x"])
+
     def test_a_full_disk_is_cleared_by_the_next_run(self):
         self.fx.plan("beta_kb", "fail")
         self.assertEqual(self.fx.run("run").returncode, 1)
@@ -2011,6 +2108,48 @@ class CheckTest(BackupTest):
         data = self.check(code=1)
         self.assertEqual((data["stale"], data["last_run_ok"]), (["beta_kb"], False))
 
+    def test_a_run_that_left_no_record_is_the_newest_run(self):
+        self.fx.run("run")
+        self.move_run(datetime.now(timezone.utc) - timedelta(hours=20))
+        self.assertIs(self.check()["last_run_ok"], True)
+        killed = self.add_backup("alpha_kb", datetime.now(timezone.utc) - timedelta(hours=1), ok=False).parent
+        self.fx.add_database("gamma_kb", BETA)
+        # Fresh backups, so exit 0. But the last run did not end well.
+        data = self.check()
+        self.assertEqual((data["newest_run"], data["last_run_ok"], data["stale"]), (killed.name, False, []))
+        for text in ("{", "[]", '{"databases": []}'):
+            (killed / "run.json").write_text(text)
+            data = self.check()
+            self.assertEqual((data["newest_run"], data["last_run_ok"]), (killed.name, False), text)
+        # From a clock that ran ahead: passed over, as a backup of that date is.
+        (killed / "run.json").unlink()
+        ahead = datetime.now(timezone.utc) + timedelta(days=900)
+        killed.rename(killed.with_name(ahead.strftime("%Y%m%dT%H%M%SZ")))
+        self.assertIs(self.check()["last_run_ok"], True)
+
+    def test_a_first_run_that_left_no_record_fails_the_check(self):
+        # No database, so nothing is stale: only the missing record can fail it.
+        self.fx = self.fixture({})
+        killed = self.add_backup("alpha_kb", datetime.now(timezone.utc) - timedelta(hours=1), ok=False).parent
+        data = self.check(code=1)
+        self.assertEqual((data["newest_run"], data["last_run_ok"], data["stale"]), (killed.name, False, []))
+
+    def test_check_leaves_the_lock_alone(self):
+        self.fx.run("run")
+        with open(self.fx.backup_dir / ".lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.check()
+        tool = load_tool()
+        with mock.patch.object(tool, "hold_lock", side_effect=AssertionError), \
+                mock.patch.object(tool.fcntl, "flock", side_effect=AssertionError):
+            self.assertEqual(self.run_here(tool, "check").returncode, 0)
+
+    def test_a_damaged_manifest_is_not_a_fresh_backup(self):
+        self.fx.run("run")
+        manifest = self.fx.latest("beta_kb") / "manifest.json"
+        self.change(manifest, finished=json.loads(manifest.read_text())["finished"][:-1])
+        self.assertEqual(self.check(code=1)["stale"], ["beta_kb"])
+
     def test_a_damaged_run_record_is_passed_over(self):
         self.fx.run("run")
         first = self.status()["run"]
@@ -2021,7 +2160,8 @@ class CheckTest(BackupTest):
         (self.fx.backup_dir / "runs" / "20269999T999999Z").mkdir(mode=0o700)
         self.assertEqual(self.check()["newest_run"], first)
         (self.fx.backup_dir / "runs" / first / "run.json").write_text("{")
-        self.assertIsNone(self.check(code=1)["newest_run"])
+        data = self.check(code=1)       # no record at all is left
+        self.assertEqual((data["newest_run"], data["last_run_ok"]), (first, False))
 
     def test_the_age_must_be_a_whole_number(self):
         for text in ("-1", "x", "1.5", "9" * 12):
@@ -2078,6 +2218,22 @@ class LookTest(BackupTest):
         good = self.fx.latest("beta_kb")
         good.rename(good.with_name("beta_kb.partial"))
         self.assertIs(self.fx.data(self.fx.run("list", "--database", "beta_kb"))["backups"][-1]["ok"], False)
+
+    def test_a_backup_with_a_damaged_manifest_is_never_picked(self):
+        run = self.status()["run"]
+        older = self.add_backup("alpha_kb", datetime(2026, 1, 1, tzinfo=timezone.utc))
+        manifest = self.fx.latest("alpha_kb") / "manifest.json"
+        manifest.write_text(manifest.read_text()[:-20])
+        rows = self.fx.data(self.fx.run("list", "--database", "alpha_kb"))["backups"]
+        self.assertEqual(rows[-1], {"run": run, "database": "alpha_kb", "ok": False, "finished": None,
+                                    "bytes": None, "documents": None, "collections": None, "graphs": None})
+        tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
+        self.assertEqual(tool.find_backup(cfg, "alpha_kb", None).path, older)
+        for args in (["verify"], ["export", "--out", str(self.fx.root / "out")]):
+            done = self.fx.run(*args, "--database", "alpha_kb", "--run", run)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("no good backup", self.fx.data(done)["refused"])
 
     def test_verify_finds_a_changed_file(self):
         data = self.verify()
@@ -2228,7 +2384,10 @@ class AlertTest(BackupTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         good = self.status()
         for change in ({"error": "the run did not finish", "databases": {}},
-                       {"error": "stopped before it finished"}, {"error": "run.json could not be written"}):
+                       {"error": "stopped before it finished"}, {"error": "run.json could not be written"},
+                       # Counts, or a pruning that failed, must not hide that it was cut off.
+                       {"error": "stopped before it finished", "databases": {"alpha_kb": {"ok": False}}},
+                       {"error": "stopped before it finished", "prune_errors": ["runs: a fake fault"]}):
             with self.subTest(change=change):
                 (self.fx.backup_dir / "status.json").write_text(json.dumps({**good, "ok": False, **change}))
                 self.assertEqual(self.middle(), f"Last run {good['run']} did not finish cleanly.")
@@ -2283,6 +2442,22 @@ class AlertTest(BackupTest):
                 self.assertEqual(self.fx.run("run").returncode, 2)      # this is what has to be told
                 self.assertEqual(self.middle(), "No run is recorded.")
 
+    def test_a_wrong_backup_folder_setting_reads_no_status(self):
+        # Another folder's status would tell of runs that are not the ones that failed.
+        self.fx.env["HADES_BACKUP_DIR"] = str(self.fx.root / "@HOME@")
+        self.assertEqual(self.fx.run("run").returncode, 2)
+        self.assertEqual(self.middle(), "The status file cannot be read.")      # and it was sent
+        tool = load_tool()
+        conf = self.fx.root / "backup.conf"
+        conf.touch(mode=0o600)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for value in ("relative", "", "/x/@HOME@"):
+                conf.write_text(f"HADES_BACKUP_DIR={value}\nHADES_BACKUP_NOTIFY=/x/tell\n")
+                cfg = tool.load_config({"HADES_BACKUP_CONF": str(conf)}, lenient=True)
+                with mock.patch.object(tool.os, "open", side_effect=AssertionError):
+                    self.assertEqual(tool.last_run_sentence(cfg), "The status file cannot be read.")
+                self.assertEqual((cfg.dir_refused, cfg.notify), (True, "/x/tell"))
+
     def test_refused_settings_leave_the_line_and_run_no_command(self):
         conf = self.fx.root / "backup.conf"
         command = self.fx.env.pop("HADES_BACKUP_NOTIFY")
@@ -2291,6 +2466,8 @@ class AlertTest(BackupTest):
         conf.chmod(0o600)
         self.assertEqual(self.middle(), "No run is recorded.")      # the command does work
         conf.chmod(0o602)
+        # A status that is there is not read: the refused file may have named another folder.
+        self.assertEqual(self.fx.run("run", env={"HADES_BACKUP_CONF": "/nonexistent"}).returncode, 0)
         # systemd may have read the same file into the environment.
         for env in ({}, {"HADES_BACKUP_NOTIFY": command}):
             with self.subTest(env=env):
@@ -2298,7 +2475,7 @@ class AlertTest(BackupTest):
                 done = self.alert(code=2)
                 self.assertFalse(self.sent.exists())
                 refusal = f"the settings file {conf} can be written by others"
-                self.assertEqual(done.stderr, f"HADES backup: {self.UNIT} failed. No run is recorded. "
+                self.assertEqual(done.stderr, f"HADES backup: {self.UNIT} failed. The status file cannot be read. "
                                  f'Run "hades-backup check" on the backend host.\nrefused: {refusal}\n')
                 self.assertEqual(self.fx.data(done), {"refused": refusal})
 

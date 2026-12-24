@@ -168,8 +168,10 @@ class Config:
     export_vectors: bool
     notify: str | None
     dump_timeout_min: int
-    # Why the settings file was refused. Only the alert goes on after that (s33).
+    # Only the alert goes on after one of these two (s33): why the settings file
+    # was refused, and that `dir` is therefore, or for its own fault, a mere default.
     refused: str | None = None
+    dir_refused: bool = False
 
 
 def read_settings_file(path: Path, wrong: Callable[[str], None]) -> dict[str, str]:
@@ -273,8 +275,9 @@ def load_config(environ: Mapping[str, str], lenient: bool = False) -> Config:
     if not user or ":" in user:
         wrong("HADES_BACKUP_USER must be an account name")
     password_file = "/etc/hades/backup-password"
+    folder = path_for_tools("DIR", "/var/backups/hades")
     return Config(
-        dir=path_for_tools("DIR", "/var/backups/hades"),
+        dir=folder,
         socket=path_for_tools("SOCKET", "/run/arangodb3/arangodb.sock"),
         user=user,
         password_file=absolute("PASSWORD_FILE", password_file, text("PASSWORD_FILE", password_file)),
@@ -288,6 +291,8 @@ def load_config(environ: Mapping[str, str], lenient: bool = False) -> Config:
         notify=text("NOTIFY", "") or None,
         dump_timeout_min=number("DUMP_TIMEOUT_MIN", 120, least=1),
         refused=refused,
+        # A wrong value is never the path that came back for it.
+        dir_refused=refused is not None or folder != Path(text("DIR", str(folder))),
     )
 
 
@@ -787,7 +792,7 @@ class Backup:
     database: str
     path: Path
     ok: bool
-    # None: the disk gave an error, so nothing is known about this one (s33).
+    # None: its manifest cannot be used, so nothing is known about this one (s33).
     finished: datetime | None
 
 
@@ -799,23 +804,31 @@ def real_folders(path: Path) -> list[Path]:
 
 
 def read_backup(run: str, path: Path) -> Backup:
+    """One backup folder: good, failed (`ok` false), or not known (`finished` None too).
+
+    Failed is what a dump that did not end well leaves, a .partial folder, and
+    what a removal that was cut off leaves, a folder with no manifest. A manifest
+    is moved in whole and last. So one that is there and cannot be used means a
+    damaged disk or an edit, and the dump beside it may be the last copy: that
+    backup is not known. It is never picked and never deleted (s33).
+    """
     partial = path.name.endswith(PARTIAL)
-    try:
-        manifest = json.loads((path / "manifest.json").read_bytes())
-        database = manifest["database"]
-        if not isinstance(database, str):
-            raise ValueError("no database name")
-        finished = datetime.strptime(manifest["finished"], TIME_FORMAT).replace(tzinfo=timezone.utc)
-        return Backup(run, database, path, not partial, finished)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-        name = unquote(path.name[:-len(PARTIAL)] if partial else path.name)
-        # No manifest means a backup that was not finished, or one half removed.
-        # A read error says nothing about the backup, and it may be a good one:
-        # pruning must not take it for a failed one (s33).
-        if isinstance(error, OSError) and not isinstance(error, FileNotFoundError):
+    name = unquote(path.name[:-len(PARTIAL)] if partial else path.name)
+    if not partial:
+        try:
+            manifest = json.loads((path / "manifest.json").read_bytes())
+            finished = datetime.strptime(manifest["finished"], TIME_FORMAT).replace(tzinfo=timezone.utc)
+            # strptime() takes more than stamp() writes. And with the name of
+            # another database it would be pruned as one of that database's.
+            if stamp(finished) != manifest["finished"] or manifest["database"] != name:
+                raise ValueError("not as this script writes it")
+            return Backup(run, name, path, True, finished)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return Backup(run, name, path, False, None)
-        changed = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-        return Backup(run, name, path, False, changed)
+    changed = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    return Backup(run, name, path, False, changed)
 
 
 def backups(cfg: Config) -> list[Backup]:
@@ -1153,7 +1166,7 @@ def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
 # --- old backups ------------------------------------------------------------
 
 def failed_backups(items: list[Backup]) -> list[Backup]:
-    """What a failed or killed dump left. Not one that could not be read: it may be good."""
+    """What a failed or killed dump left. Not one that is not known: it may be good."""
     return [b for b in items if not b.ok and b.finished is not None]
 
 
@@ -1174,11 +1187,11 @@ def plan_prune(items: list[Backup], existing: set[str], now: datetime, keep_dail
 
     - The newest good backup of a database that exists stays, whatever the
       settings and the clock say.
-    - A failed or unreadable backup never counts as one that is kept.
+    - A failed backup, or one that is not known, never counts as one that is kept.
     - A good backup dated after `now` is from a night when the clock was wrong.
       It stays, and takes no slot, or it would push a real one out each night.
-    - One backup that could not be read may be the newest, so a database that is
-      gone and has one keeps everything.
+    - One that is not known is never deleted. It may be the newest, so a database
+      that is gone and has one keeps its good backups too.
     """
     newest_run = max((b.run for b in items), default="")
     doomed = {b for b in failed_backups(items) if b.run != newest_run}
@@ -1270,13 +1283,15 @@ def prune_failed(cfg: Config, status: dict) -> None:
 def prune_old(cfg: Config, status: dict, run: str, existing: set[str]) -> None:
     """After the dumps: delete what the plan names, and what is empty then."""
     with recorded(status, "runs"):
+        found = backups(cfg)
         # A failed backup of this run stays for a look, also when a clock that ran
         # ahead gave an older run the later id.
-        items = [b for b in backups(cfg) if b.ok or b.run != run]
+        this_run_failed = [b for b in failed_backups(found) if b.run == run]
+        items = [b for b in found if b not in this_run_failed]
         for backup in items:
             if backup.finished is None:
                 with recorded(status, f"runs/{backup.run}/{backup.path.name}"):
-                    raise FolderError("its manifest cannot be read, so it is left alone")
+                    raise FolderError("its manifest cannot be used, so it is left alone")
         doomed = plan_prune(items, existing, now(), cfg.keep_daily, cfg.keep_weekly, cfg.keep_gone_days)
         for database in sorted({b.database for b in doomed if b.ok} - existing
                                - {b.database for b in items if b not in doomed}):
@@ -1553,19 +1568,26 @@ def command_verify(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     return whole, {"database": backup.database, "run": backup.run, **result}
 
 
-def run_records(cfg: Config) -> list[tuple[datetime, str, dict]]:
-    """The start, id and run.json of each run that wrote one, oldest first."""
-    records = []
+def run_records(cfg: Config) -> list[tuple[datetime, str, dict | None]]:
+    """The start, id and run.json of each run, oldest first.
+
+    None in place of the record: the run was killed, is still going, or its
+    record cannot be used.
+    """
+    runs = []
     for folder in real_folders(cfg.dir / "runs"):
         try:
             started = datetime.strptime(folder.name, RUN_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue        # not a run folder
+        try:
             record = json.loads((folder / "run.json").read_bytes())
             if not isinstance(record["databases"], dict):
                 raise ValueError("no databases")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            continue        # a run that was killed, or a record that says nothing
-        records.append((started, folder.name, record))
-    return records
+            record = None
+        runs.append((started, folder.name, record))
+    return runs
 
 
 def command_check(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
@@ -1587,17 +1609,22 @@ def command_check(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
         return timedelta(0) <= moment - when < timedelta(hours=hours)
 
     fresh = {b.database for b in backups(cfg) if b.ok and young(b.finished)}
-    records = [record for record in run_records(cfg) if record[0] <= moment]
+    runs = [run for run in run_records(cfg) if run[0] <= moment]
+    records = [run for run in runs if run[2] is not None]
     # A database that a fresh run does not list was made after it. A run with an
     # error may have stopped before it came to a database, so it excuses none:
     # a job that is cut off every night would otherwise never show (s33).
     complete = [record for record in records if "error" not in record[2]]
     listed = complete[-1][2]["databases"] if complete and young(complete[-1][0]) else databases
     stale = [name for name in databases if name not in fresh and name in listed]
-    _, newest, last = records[-1] if records else (None, None, None)
-    ok = newest is not None and not stale
+    # A killed run or a power loss leaves a run folder without a record. Told of
+    # the run before it, a person would read that all is well (s33). It may also
+    # be a run that is still going. The lock would tell, but taking it here could
+    # make a run that starts right now refuse.
+    newest, last = runs[-1][1:] if runs else (None, None)
+    ok = bool(records) and not stale
     return ok, {"ok": ok, "checked": len(databases), "stale": stale, "newest_run": newest,
-                "last_run_ok": None if last is None else last.get("ok") is True, "max_age_hours": hours}
+                "last_run_ok": (last is not None and last.get("ok") is True) if runs else None, "max_age_hours": hours}
 
 
 # --- alert ------------------------------------------------------------------
@@ -1609,6 +1636,9 @@ def last_run_sentence(cfg: Config) -> str:
     gets into it, only a run id that looks like one. Nothing about the file, or
     its absence, may stop the alert.
     """
+    if cfg.dir_refused:
+        # The status in some other folder is not the failed run's (s33).
+        return "The status file cannot be read."
     try:
         # O_NONBLOCK: a pipe in its place must not hang the alert.
         flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
