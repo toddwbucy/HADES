@@ -19,6 +19,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Client certificates on the MCP endpoint (g9): a clients file entry may list
+  the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
+  last day of its stated lifetime with `cert_not_after`. That client then needs
+  its certificate and its token on every request, and any other mix gets the 401
+  that a wrong token gets. The handshake accepts only a listed certificate whose
+  key the client holds. While no entry lists one, the handshake asks for none.
+  `--mcp-require-client-certs` (`HADES_MCP_REQUIRE_CLIENT_CERTS`) refuses a client
+  with no certificate, and refuses to start while an entry lists none. Startup
+  warns from 30 days before `cert_not_after`, and nothing enforces that date. See
+  `docs/mcp-deployment.md`.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -494,6 +504,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
+  handshake, with or without client certificates.
+- With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
+  client certificate too (g9). It still needs no token.
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
