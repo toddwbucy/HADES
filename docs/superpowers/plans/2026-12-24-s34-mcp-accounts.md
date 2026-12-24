@@ -23,6 +23,7 @@
 - Comments explain why, and cite g7 or s34 where the code is new.
 - Tests write only to databases made for the test. Nothing here contacts a live server.
 - `CHANGELOG.md` gets one entry under `[Unreleased]`, in the last task's commit.
+- The build machine has no Docker and no test `arangod`. The runner commands in Tasks 7 and 8 are run by the pull request's CI job "Isolated database contracts": push the branch and read that job's log. Nobody starts a second `arangod` on the backend host for this.
 
 ## Review Focus
 
@@ -700,7 +701,7 @@ Expected: `account-wall-core: PASS`. The `codebase_lifecycle account_wall_` targ
 Run: `python3 scripts/test_isolated_database.py --docker`
 Expected: every existing target still passes. The default mode is unchanged.
 
-Where the machine has neither Docker nor a test `arangod`, say so in the task report and let the pull request's CI run both.
+On the build machine these two runs happen in CI (see Global Constraints). The task is done when the CI job shows both.
 
 - [ ] **Step 5: Commit**
 
