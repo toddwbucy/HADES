@@ -1761,6 +1761,48 @@ mod compliance_outcome_tests {
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
     }
 
+    /// s37: a database name the caller never sent is not the caller's
+    /// parameter. The pool is built by hand because `from_config` refuses the
+    /// name; the socket does not exist, so nothing can be sent either way.
+    #[tokio::test]
+    async fn a_bad_configured_database_name_is_not_the_callers_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["", "a/b"] {
+            let client = crate::db::ArangoClient::with_socket(
+                dir.path().join("absent.sock"),
+                name,
+                "fixture",
+                "fixture",
+            );
+            let pool = ArangoPool::new(client.clone(), client);
+            for command in [
+                json!({"command":"db.count","params":{"collection":"docs"}}),
+                json!({"command":"task.show","params":{"key":"t"}}),
+                json!({"command":"db.insert","params":{"collection":"docs","data":{}}}),
+            ] {
+                let resp = handle_request(
+                    &pool,
+                    &HadesConfig::with_database(name),
+                    ConnectionPolicy::local_admin(),
+                    &serde_json::to_vec(&command).unwrap(),
+                    Duration::from_secs(5),
+                )
+                .await;
+                assert_eq!(
+                    resp.error_code.as_deref(),
+                    Some("QUERY_FAILED"),
+                    "{name:?} {command}: {resp:?}"
+                );
+                assert!(
+                    resp.error
+                        .as_deref()
+                        .is_some_and(|text| text.contains("the configured database name ")),
+                    "{name:?} {command}: {resp:?}"
+                );
+            }
+        }
+    }
+
     /// s37, through the real request path: a bad key or collection is answered
     /// `INVALID_PARAMS` before anything is sent. The sockets do not exist, so a
     /// request that was sent answers `DATABASE_UNAVAILABLE` instead.
