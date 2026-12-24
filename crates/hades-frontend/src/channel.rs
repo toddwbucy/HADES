@@ -125,6 +125,9 @@ pub struct Channel {
     listener: UnixListener,
     lock: File,
     path: PathBuf,
+    /// [`LIMIT`]. A test that is not about it sets one that never comes, so
+    /// that a slow machine cannot change what the test sees.
+    limit: Duration,
 }
 
 impl Channel {
@@ -146,8 +149,13 @@ impl Channel {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            // Without O_NONBLOCK, a FIFO with this name would hold the start up
+            // until something reads it.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(folder.join(LOCK))?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::from(ErrorKind::InvalidInput).into());
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(ChannelOff::InUse),
@@ -166,6 +174,7 @@ impl Channel {
             listener,
             lock,
             path,
+            limit: LIMIT,
         };
         // The bind gave it the umask's mode. The folder kept others out.
         fs::set_permissions(&channel.path, Permissions::from_mode(0o600))?;
@@ -195,7 +204,7 @@ impl Channel {
                 tracing::debug!("a hook connection was closed unheard");
                 continue;
             }
-            open.spawn(serve(stream, pairing.clone()));
+            open.spawn(serve(stream, pairing.clone(), self.limit));
         }
     }
 }
@@ -218,8 +227,8 @@ fn admits(peer: Option<u32>, own: u32) -> bool {
     peer == Some(own)
 }
 
-async fn serve(stream: UnixStream, pairing: Arc<Pairing>) {
-    let done = tokio::time::timeout(LIMIT, exchange(stream, &pairing)).await;
+async fn serve(stream: UnixStream, pairing: Arc<Pairing>, limit: Duration) {
+    let done = tokio::time::timeout(limit, exchange(stream, &pairing)).await;
     if let Err(error) = done.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into())) {
         tracing::debug!(kind = ?error.kind(), "a hook connection ended with no reply");
     }
@@ -251,7 +260,9 @@ mod tests {
     use super::*;
     use crate::packet::{Named, OpenView};
     use crate::pairing::ViewPost;
+    use std::ffi::CString;
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener as StdListener;
     use std::sync::Mutex;
@@ -265,8 +276,11 @@ mod tests {
     const IN_USE: &str = "another hades-viewer already holds the pairing";
     const NOT_A_SOCKET: &str = "hook.sock is not a socket";
     const TOO_LONG: &str = "the runtime directory's path is too long for a socket";
-    /// What a client waits before it says that the viewer hangs.
-    const PATIENCE: Duration = Duration::from_secs(2);
+    /// What a test waits before it says that the viewer hangs. Nothing that works
+    /// comes near it, on a slow machine either.
+    const PATIENCE: Duration = Duration::from_secs(30);
+    /// Far past [`PATIENCE`]: a connection that ends was not ended by this.
+    const NO_LIMIT: Duration = Duration::from_secs(3_600);
     const PROMPT: &[u8] = b"{\"event\":\"UserPromptSubmit\",\"session\":\"s1\"}\n";
 
     /// A folder that stands for the runtime directory.
@@ -310,8 +324,11 @@ mod tests {
         Channel::open(Some(dir.as_os_str()))
     }
 
+    /// A channel whose connections end for every reason but the time.
     fn opened(dir: &TempDir) -> Channel {
-        open(dir.path()).unwrap_or_else(|off| panic!("the channel is off: {off}"))
+        let mut channel = open(dir.path()).unwrap();
+        channel.limit = NO_LIMIT;
+        channel
     }
 
     /// Why there is no channel, as the page shows it.
@@ -381,11 +398,19 @@ mod tests {
         String::from_utf8(rest(&mut stream).await).unwrap()
     }
 
+    /// The same, but the sending side closes after the bytes.
+    async fn ask_and_stop(path: &Path, bytes: &[u8]) -> String {
+        let mut stream = connect(path).await;
+        stream.write_all(bytes).await.unwrap();
+        stream.shutdown().await.unwrap();
+        String::from_utf8(rest(&mut stream).await).unwrap()
+    }
+
     /// Any session that is not picked gets this, so it proves that a line was
     /// heard and answered, as often as it is sent.
-    async fn assert_answers(path: &Path) {
+    async fn answers(path: &Path) -> bool {
         let line = b"{\"event\":\"SessionEnd\",\"session\":\"other\"}\n";
-        assert_eq!(ask(path, line).await, "{\"packet\":null}\n");
+        ask(path, line).await == "{\"packet\":null}\n"
     }
 
     #[tokio::test]
@@ -434,6 +459,8 @@ mod tests {
 
         let file = dir.path().join("file");
         fs::write(&file, "").unwrap();
+        // Only its type is wrong.
+        chmod(&file, 0o700);
         assert_eq!(off(open(&file)), OPEN_TO_OTHERS);
 
         for shared in [0o750, 0o701, 0o720, 0o704, 0o1777] {
@@ -575,11 +602,43 @@ mod tests {
         }
     }
 
+    /// An open for writing waits until a FIFO has a reader.
+    #[tokio::test]
+    async fn a_fifo_in_place_of_the_lock_is_refused_at_once() {
+        let dir = runtime();
+        folder(&home(&dir), 0o700);
+        let fifo = home(&dir).join("hook.lock");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut reader = None;
+        for with_reader in [false, true] {
+            if with_reader {
+                let mut options = OpenOptions::new();
+                options.read(true).custom_flags(libc::O_NONBLOCK);
+                reader = Some(options.open(&fifo).unwrap());
+            }
+            // On a thread of its own, so that an open that waits fails this test
+            // and does not hang the others.
+            let (tell, told) = std::sync::mpsc::channel();
+            let path = dir.path().to_owned();
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let _runtime = runtime.enter();
+                let _ = tell.send(matches!(open(&path), Err(ChannelOff::Io(_))));
+            });
+            let refused = told.recv_timeout(PATIENCE).expect("the open hangs");
+            assert!(refused, "with a reader: {with_reader}");
+            assert!(!there(&sock(&dir)));
+        }
+        drop(reader);
+    }
+
     #[tokio::test]
     async fn the_socket_is_gone_after_a_stop() {
         let dir = runtime();
         let running = run(opened(&dir));
-        assert_answers(&sock(&dir)).await;
+        assert!(answers(&sock(&dir)).await);
         stop(running).await;
         assert!(!there(&sock(&dir)));
         // The lock is free again.
@@ -628,11 +687,9 @@ mod tests {
         let running = run(opened(&dir));
         let mut client = connect(&sock(&dir)).await;
         // Accepted after the first, so the first is open by now.
-        assert_answers(&sock(&dir)).await;
-        let before = Instant::now();
+        assert!(answers(&sock(&dir)).await);
         stop(running).await;
         assert!(rest(&mut client).await.is_empty());
-        assert!(before.elapsed() < LIMIT / 2, "it ended by its own limit");
     }
 
     #[tokio::test]
@@ -641,21 +698,18 @@ mod tests {
         let _running = run(opened(&dir));
         let mut long = vec![b' '; 9_000 - PROMPT.len()];
         long.extend_from_slice(PROMPT);
-        let unended = PROMPT.strip_suffix(b"\n").unwrap();
-        let broken: [&[u8]; 8] = [
+        let broken: [&[u8]; 6] = [
             &long,
             &[b'x'; 9_000],
             b"not json\n",
             b"\n",
             b"\xff\xfe\n",
             b"{\"event\":\"Stop\",\"session\":\"s1\"}\n",
-            unended,
-            b"",
         ];
         for line in broken {
             let shown = String::from_utf8_lossy(&line[..line.len().min(40)]);
             assert_eq!(ask(&sock(&dir), line).await, "", "{shown}");
-            assert_answers(&sock(&dir)).await;
+            assert!(answers(&sock(&dir)).await);
         }
         // The packet was not spent on a line that got no reply.
         assert!(ask(&sock(&dir), PROMPT).await.contains("documents/one"));
@@ -665,12 +719,41 @@ mod tests {
     async fn a_line_that_stops_before_its_end_gets_no_reply() {
         let dir = runtime();
         let _running = run(opened(&dir));
-        let mut client = connect(&sock(&dir)).await;
-        client.write_all(&PROMPT[..PROMPT.len() - 1]).await.unwrap();
-        client.shutdown().await.unwrap();
+        for line in [PROMPT.strip_suffix(b"\n").unwrap(), b""] {
+            assert_eq!(ask_and_stop(&sock(&dir), line).await, "");
+            assert!(answers(&sock(&dir)).await);
+        }
+    }
+
+    /// The limit that a running viewer has. Only its lower end is timed: how
+    /// late a close is seen depends on the machine.
+    #[tokio::test]
+    async fn a_client_that_never_ends_its_line_gets_one_second() {
+        let dir = runtime();
+        let channel = open(dir.path()).unwrap();
+        assert_eq!(channel.limit, Duration::from_secs(1));
+        let _running = run(channel);
         let before = Instant::now();
-        assert!(rest(&mut client).await.is_empty());
-        assert!(before.elapsed() < LIMIT / 2, "it waited for the limit");
+        let mut waiting = Vec::new();
+        for index in 0..MAX_CONNECTIONS {
+            let mut client = connect(&sock(&dir)).await;
+            // Half of them send nothing at all. After a stall the write can come
+            // too late, and that is no fault.
+            if index % 2 == 0 {
+                let _ = client.write_all(b"{\"event\":").await;
+            }
+            waiting.push(client);
+        }
+        for client in &mut waiting {
+            assert!(rest(client).await.is_empty());
+            assert!(before.elapsed() >= Duration::from_secs(1));
+        }
+        // Their places are free again. A stall can cost one good line its own
+        // second, so it is sent until it is answered.
+        while !answers(&sock(&dir)).await {
+            assert!(before.elapsed() < PATIENCE, "no place came free");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -693,13 +776,11 @@ mod tests {
         for _ in 0..MAX_CONNECTIONS {
             idle.push(connect(&sock(&dir)).await);
         }
-        let before = Instant::now();
         assert_eq!(ask(&sock(&dir), PROMPT).await, "");
-        assert!(before.elapsed() < LIMIT / 2, "it was not closed at once");
-        // Their limit ends the eight, and that makes room.
-        for client in &mut idle {
-            assert!(rest(client).await.is_empty());
-        }
+        // One that ends makes room for one.
+        let mut first = idle.remove(0);
+        first.shutdown().await.unwrap();
+        assert!(rest(&mut first).await.is_empty());
         assert!(ask(&sock(&dir), PROMPT).await.contains("documents/one"));
     }
 
@@ -708,11 +789,11 @@ mod tests {
         let dir = runtime();
         let _running = run(opened(&dir));
         for _ in 0..3 * MAX_CONNECTIONS {
-            assert_answers(&sock(&dir)).await;
+            assert!(answers(&sock(&dir)).await);
             assert_eq!(ask(&sock(&dir), b"not json\n").await, "");
             drop(connect(&sock(&dir)).await);
         }
-        assert_answers(&sock(&dir)).await;
+        assert!(answers(&sock(&dir)).await);
     }
 
     #[test]
@@ -765,21 +846,22 @@ mod tests {
         let prompt = b"{\"event\":\"UserPromptSubmit\",\"session\":\"MARKER-id\",\
             \"folder\":\"/MARKER-folder\",\"title\":\"MARKER-title\"}\n";
         assert!(ask(&sock(&dir), prompt).await.contains("documents/one"));
-        let broken: [&[u8]; 4] = [
+        let broken: [&[u8]; 3] = [
             b"MARKER-text\n",
             b"{\"event\":\"MARKER-event\",\"session\":\"MARKER-id\"}\n",
             b"{\"event\":\"SessionEnd\",\"session\":[\"MARKER-id\"]}\n",
-            b"{\"event\":\"SessionEnd\",\"session\":\"MARKER-id\"}",
         ];
         for line in broken {
             assert_eq!(ask(&sock(&dir), line).await, "");
         }
+        let unended = b"{\"event\":\"SessionEnd\",\"session\":\"MARKER-id\"}";
+        assert_eq!(ask_and_stop(&sock(&dir), unended).await, "");
 
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("MARKER"), "{log}");
         assert!(!log.contains("documents/one"), "{log}");
         // An empty log would prove nothing.
         let ours = log.lines().filter(|line| line.contains("channel"));
-        assert_eq!(ours.count(), broken.len(), "one line for each: {log}");
+        assert_eq!(ours.count(), broken.len() + 1, "one line for each: {log}");
     }
 }
