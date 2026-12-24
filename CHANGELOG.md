@@ -670,6 +670,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

@@ -2,39 +2,34 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../reading.js'), 'utf8');
-test('reading URL and workspace link retain the selected conversation and clear it on deselection', () => {
-  const code = source.slice(source.indexOf('function syncReadingConversation('), source.indexOf('const readingChat ='));
-  const link = {}, urls = [];
-  const sync = vm.runInNewContext(code + ';syncReadingConversation', {URLSearchParams,
-    location:{search:'?session=reading&conversation=older'}, state:{id:'reading', graph:'knowledge'}, database:'test', $:() => link,
-    history:{replaceState:(_state, _title, url) => urls.push(url)}});
-  sync({_key:'older'});
-  assert.equal(new URL('http://fixture'+urls.at(-1)).searchParams.get('conversation'), 'older');
-  assert.equal(new URL('http://fixture'+link.href).searchParams.get('conversation'), 'older');
-  sync(null);
-  assert.equal(urls.at(-1), '/reading?session=reading'); assert.equal(link.hidden, true);
+// The URL names the selected reading. The conversation it once carried went with the chat (g9 step 2).
+function readingUrl(search, state) {
+  const code = source.slice(source.indexOf('function syncReadingUrl('), source.indexOf('const pendingKey='));
+  const location = {search}, ctx = {URLSearchParams, location, state,
+    history:{replaceState:(_state, _title, url) => {location.pathname=new URL(url, 'http://fixture').pathname;location.search=new URL(url, 'http://fixture').search;}}};
+  const sync = vm.runInNewContext(code + ';syncReadingUrl', ctx);
+  return {ctx, location, sync};
+}
+test('the reading page imports nothing', () => {
+  assert.doesNotMatch(source, /^import \{ ReadingChat \}/m);
+});
+test('the reading URL names the selected reading and drops an old conversation', () => {
+  const f = readingUrl('?session=reading&conversation=older', {id:'reading', graph:'knowledge'});
+  f.sync();
+  assert.equal(f.location.pathname + f.location.search, '/reading?session=reading');
 });
 const guard = source.slice(source.indexOf('function checkRemovalDrafts('), source.indexOf('async function setArchived('));
-test('pending reading restoration preserves its URL but switching readings or deselecting clears it', () => {
-  const code = source.slice(source.indexOf('function syncReadingConversation('), source.indexOf('const readingChat ='));
-  const location = {search:'?session=reading&conversation=requested'}, state = {id:'reading', graph:'knowledge'};
-  const sync = vm.runInNewContext(code + ';syncReadingConversation', {URLSearchParams, location, state,
-    database:'test', $:() => ({}), history:{replaceState:(_state, _title, url) => {location.search=new URL(url, 'http://fixture').search;}}});
-  // load() and selectReading() both notify while the binding is unavailable.
-  sync(null, {restoring:true}); sync(null, {restoring:true});
-  assert.equal(new URLSearchParams(location.search).get('conversation'), 'requested');
-  sync({_key:'restored'});
-  assert.equal(new URLSearchParams(location.search).get('conversation'), 'restored');
-  state.id = 'another'; sync(null, {restoring:true});
-  assert.equal(new URLSearchParams(location.search).get('session'), 'another');
-  assert.equal(new URLSearchParams(location.search).has('conversation'), false);
-  sync({_key:'chosen'}); sync(null);
-  assert.equal(new URLSearchParams(location.search).has('conversation'), false);
+test('switching readings renames the URL and deselecting clears it', () => {
+  const f = readingUrl('?session=reading', {id:'reading', graph:'knowledge'});
+  f.ctx.state = {id:'another', graph:'knowledge'}; f.sync();
+  assert.equal(new URLSearchParams(f.location.search).get('session'), 'another');
+  f.ctx.state = null; f.sync();
+  assert.equal(f.location.pathname + f.location.search, '/reading');
 });
-function fixture(state, drafts, message = '', editingPassage = null) {
+function fixture(state, drafts, editingPassage = null) {
+  // No `$`: the guard reads page state only, never a field of the page.
   return vm.runInNewContext(guard + ';checkRemovalDrafts', {
-    state, boundaryDrafts:new Map(drafts.map(id => [id, {is:'Unsaved boundary'}])),
-    editingPassage, $:() => ({value:message})
+    state, boundaryDrafts:new Map(drafts.map(id => [id, {is:'Unsaved boundary'}])), editingPassage
   });
 }
 test('a target boundary draft blocks removal even after changing or clearing the selection', () => {
@@ -42,12 +37,11 @@ test('a target boundary draft blocks removal even after changing or clearing the
     assert.throws(() => fixture(state, ['target'])('target'), /unfinished edits/);
   }
 });
-test('passage edits and unsent chat only block removal of their selected reading', () => {
-  for (const [message, edit] of [['Question', null], ['', {text:'Draft'}]]) {
-    const check = fixture({id:'selected'}, [], message, edit);
-    assert.throws(() => check('selected'), /unfinished edits/);
-    assert.doesNotThrow(() => check('another'));
-  }
+test('passage edits only block removal of their selected reading', () => {
+  const check = fixture({id:'selected'}, [], {text:'Draft'});
+  assert.throws(() => check('selected'), /unfinished edits/);
+  assert.doesNotThrow(() => check('another'));
+  assert.doesNotThrow(() => fixture({id:'selected'}, [])('selected'), 'nothing unsaved, nothing to block');
   assert.doesNotThrow(() => fixture({id:'another'}, ['another'])('target'));
 });
 
