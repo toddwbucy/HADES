@@ -358,6 +358,11 @@ async fn a_call_that_names_no_workspace_makes_nothing() {
             proposals(&pool, json!({})).await,
             json!({"proposals": [], "more": null, "database": pool.database()})
         );
+        not_found(
+            try_read(&pool, json!({"op": "proposals", "workspace": ws})).await,
+            WORKSPACES,
+            ws,
+        );
         assert!(collections(&pool).await.is_empty());
         assert!(graphs(&pool).await.is_empty());
     })

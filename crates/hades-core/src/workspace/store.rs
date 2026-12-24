@@ -1446,18 +1446,9 @@ pub(super) async fn fetch_or_empty(
 
 #[cfg(test)]
 mod tests {
+    use super::super::mocks::*;
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
-
-    const WS: &str = "0123456789abcdef";
-
-    fn caller() -> Caller {
-        Caller {
-            name: "reader".into(),
-            role: CallerRole::Agent,
-            user: Some("laptop".into()),
-        }
-    }
 
     fn workspace() -> Workspace {
         Workspace {
@@ -1477,14 +1468,6 @@ mod tests {
             event_seq: 0,
             last_event_hash: String::new(),
         }
-    }
-
-    fn request(request_id: &str, operation: Value) -> WriteRequest {
-        let mut request: WriteRequest =
-            serde_json::from_value(json!({"request_id": request_id, "operation": operation}))
-                .unwrap();
-        request.caller = Some(caller());
-        request
     }
 
     fn call(request: &WriteRequest) -> Call {
@@ -1716,22 +1699,6 @@ mod tests {
         }
     }
 
-    fn cursor(rows: Value) -> Reply {
-        Reply::page(json!({"result": rows, "hasMore": false}))
-    }
-
-    fn not_found(error_num: u32) -> Reply {
-        Reply {
-            status: 404,
-            body: json!({"error": true, "code": 404, "errorNum": error_num, "errorMessage": "x"}),
-            gate: None,
-        }
-    }
-
-    fn begun() -> Reply {
-        Reply::page(json!({"result": {"id": "123", "status": "running"}}))
-    }
-
     #[test]
     fn a_step_one_workspace_row_still_reads() {
         let mut row = to_row(&workspace()).unwrap();
@@ -1898,14 +1865,6 @@ mod tests {
             }
             other => panic!("expected a missing workspace, got {other:?}"),
         }
-    }
-
-    async fn ask(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
-        read(
-            pool,
-            serde_json::from_value(json!({"operation": operation})).unwrap(),
-        )
-        .await
     }
 
     fn keys(n: usize) -> Vec<String> {

@@ -895,6 +895,20 @@ mod tests {
         assert_eq!(CallerRole::default(), CallerRole::Shared);
     }
 
+    /// A refusal names a status as a read returns it.
+    #[test]
+    fn a_status_is_named_as_it_is_stored() {
+        // The list of the schema, so a status added later is looked at too.
+        let schema = schemars::schema_for!(ProposalStatus);
+        let names = schema.as_value()["enum"].as_array().unwrap();
+        assert_eq!(names.len(), 4);
+        for name in names {
+            let status: ProposalStatus = serde_json::from_value(name.clone()).unwrap();
+            assert_eq!(status.name(), name);
+            assert_eq!(&serde_json::to_value(status).unwrap(), name);
+        }
+    }
+
     #[test]
     fn a_kind_that_is_not_held_is_refused_at_parse() {
         let error = serde_json::from_value::<NewEntry>(

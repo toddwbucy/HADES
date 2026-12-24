@@ -6,6 +6,8 @@
 //! itself in `hades_schema`.
 
 mod draft;
+#[cfg(test)]
+mod mocks;
 mod model;
 mod proposals;
 mod store;
