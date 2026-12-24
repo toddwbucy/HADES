@@ -7,7 +7,6 @@
 //! the difference between the rows as read and the rows as checked is written.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
 
 use serde_json::{Map as Fields, Value, json};
 
@@ -17,10 +16,11 @@ use super::rules::{
     state_after_change, valid_key, valid_number, valid_time,
 };
 use super::{
-    CLOSED_REASONS, CONTAINS, FILES, FOLDERS, MAX_BATCH_OPS, MAX_DEPTH, ROOT_KEY, database_error,
+    CLOSED_REASONS, CONTAINS, FILES, FOLDERS, MAX_BATCH_OPS, MAX_DEPTH, ROOT_KEY, Stop,
+    in_transaction,
 };
 use crate::db::query::{self, ExecutionTarget};
-use crate::db::{ArangoClient, ArangoError, ArangoPool, transaction};
+use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::HandlerError;
 
 /// The collections a batch writes, and so the ones it locks.
@@ -47,38 +47,14 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
 
-    // `transaction::run` aborts only on an `ArangoError`, which cannot carry a
-    // refusal. So the refusal is handed out through this slot.
-    let refusal = Arc::new(Mutex::new(None));
-    let slot = refusal.clone();
-    let collections = WRITTEN.map(String::from).to_vec();
-    let result = transaction::run(pool, collections, move |client| async move {
-        run_batch(client, revision, &ops, &caller)
-            .await
-            .map_err(|stop| match stop {
-                Stop::Database(error) => error,
-                Stop::Refused(error) => {
-                    *slot.lock().expect("no holder of this lock panics") = Some(error);
-                    ArangoError::Request("home map batch refused".into())
-                }
-            })
-    })
-    .await;
-
-    let source = match result {
-        Ok(reply) => return Ok(reply),
-        Err(source) => source,
-    };
-    if let Some(error) = refusal
-        .lock()
-        .expect("no holder of this lock panics")
-        .take()
-    {
-        return Err(error);
-    }
-    // Says nothing about what is stored: a commit whose answer was lost has an
-    // unknown outcome, and the source error says which case this is.
-    Err(database_error(source, "applying a batch to the home map"))
+    in_transaction(
+        pool,
+        &WRITTEN,
+        &[],
+        "applying a batch to the home map",
+        move |db| async move { run_batch(&db, revision, &ops, &caller).await },
+    )
+    .await
 }
 
 fn refused(reason: String) -> HandlerError {
@@ -88,31 +64,16 @@ fn refused(reason: String) -> HandlerError {
     }
 }
 
-/// Why a batch did not reach the commit.
-enum Stop {
-    Refused(HandlerError),
-    Database(ArangoError),
-}
-
-impl From<ArangoError> for Stop {
-    fn from(error: ArangoError) -> Self {
-        Self::Database(error)
-    }
-}
-
 /// Everything between the locks and the commit.
 async fn run_batch(
-    client: ArangoClient,
+    db: &ArangoPool,
     revision: u64,
     ops: &[Op],
     caller: &str,
 ) -> Result<Value, Stop> {
-    // Both sides are the transaction's own client, so no query below can run
-    // outside the locks.
-    let db = ArangoPool::new(client.clone(), client);
     let now = now_stamp();
 
-    let mut stored = read_rows(&db, named_keys(ops)).await?;
+    let mut stored = read_rows(db, named_keys(ops)).await?;
     let held = stored
         .get(ROOT_KEY)
         .and_then(|root| root.fields["revision"].as_u64())
@@ -128,7 +89,7 @@ async fn run_batch(
     // every row in `stored` there and leaves it out of its own query.
     let parents = unread_parents(ops, &stored);
     if !parents.is_empty() {
-        let parents = read_rows(&db, parents).await?;
+        let parents = read_rows(db, parents).await?;
         stored.extend(parents);
     }
 
@@ -136,7 +97,7 @@ async fn run_batch(
     for (key, row) in &stored {
         map.put(key, Some(row.clone()));
     }
-    read_around(&db, ops, &stored, &mut map).await?;
+    read_around(db, ops, &stored, &mut map).await?;
 
     // Making the root row is a change of the map in itself, so a first batch
     // with nothing in it still gives revision 1.
@@ -170,7 +131,7 @@ async fn run_batch(
             root.set("applied_at", json!(now));
             root.set("applied_by", json!(caller));
         }
-        write(&db, &stored, &map.rows).await?;
+        write(db, &stored, &map.rows).await?;
     }
     Ok(json!({"revision": current, "applied": applied, "unchanged": unchanged}))
 }
@@ -624,7 +585,7 @@ fn check_node(node: &Node) -> Result<(), String> {
 
 /// Run a query that returns one value. Each read below puts all it found in that
 /// one value, so no read leaves a cursor open inside the transaction.
-async fn one(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
+pub(super) async fn one(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
     query::query_single(db, aql, Some(&bind), ExecutionTarget::Writer)
         .await?
         .ok_or_else(|| ArangoError::Request("a home map read returned no value".into()))

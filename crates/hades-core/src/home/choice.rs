@@ -25,6 +25,16 @@ pub enum Rule {
     Exclude,
 }
 
+impl Rule {
+    /// The rule as the wire and the row's key spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Exclude => "exclude",
+        }
+    }
+}
+
 /// One choice on a folder or a file of the map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -272,6 +282,14 @@ mod tests {
     }
 
     #[test]
+    fn one_matching_pattern_of_several_is_enough() {
+        let choices = Choices::new([include(FOLDER, &["*.pdf", "*.txt"])]);
+        assert!(choices.covers(FILE, "a.txt", [FOLDER, ROOT_KEY]));
+        let choices = Choices::new([include(FOLDER, &[]), exclude(FOLDER, &["*.log", "*.tmp"])]);
+        assert!(!choices.covers(FILE, "a.tmp", [FOLDER, ROOT_KEY]));
+    }
+
+    #[test]
     fn patterns_match_a_name_with_star_and_question_mark() {
         assert!(matches("*.pdf", "A.PDF"));
         assert!(!matches("*.pdf", "a.pdf.txt"));
@@ -282,6 +300,9 @@ mod tests {
         assert!(!matches("[a]", "a"));
         // The last star takes more when what follows it fails.
         assert!(matches("*ab", "aab"));
+        // Here two characters match before the third fails, so the name has to
+        // be gone back over and not only the pattern.
+        assert!(matches("*aab", "aaab"));
         assert!(matches("a*", "a"));
         assert!(matches("*", ""));
         assert!(!matches("", "a"));
