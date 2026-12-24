@@ -7,16 +7,18 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
 use serde_json::{Value, json};
 
-use super::mcp_clients::{ClientTier, valid_name};
+use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
 use super::output::{self, OutputFormat};
 use super::user_add::{AddOutcome, AddRequest, add};
-use super::user_arango::{RootArango, UserBackend, refuse_proxy_socket};
+use super::user_arango::{RootArango, UserBackend, gives_access, holds, refuse_proxy_socket};
+use super::user_remove::{RemoveOutcome, remove};
 use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
 use super::user_store::UsersDir;
+use super::user_transfer::{TransferOutcome, TransferRequest, transfer};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum UserCmd {
@@ -26,6 +28,20 @@ pub enum UserCmd {
     /// A run that stopped is finished by the same command. An account or a
     /// database that this command did not make is never taken over.
     Add(AddArgs),
+
+    /// Give a user's database (`--db`) to another user, who holds none.
+    ///
+    /// The old owner loses its access first, and keeps its account and its
+    /// client entry. A run that stopped is finished by the same command. A
+    /// database that this command did not make is never moved.
+    Transfer(TransferArgs),
+
+    /// Delete a user's ArangoDB account, password file and client entry. Its
+    /// database stays, without an owner, until `transfer` gives it to one.
+    ///
+    /// This also clears a `user add` that stopped. What that setup cannot be
+    /// shown to have made is named and left.
+    Remove(RemoveArgs),
 }
 
 /// What every subcommand takes.
@@ -80,6 +96,41 @@ pub struct AddArgs {
     pub common: UserArgs,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct TransferArgs {
+    /// The user who gets the database.
+    #[arg(long)]
+    pub to: String,
+
+    /// Make the new owner in this run.
+    #[arg(long, requires = "token_file")]
+    pub new: bool,
+
+    /// With --new: where the new user's bearer token is written, mode 0600. The
+    /// file must not exist.
+    #[arg(long, requires = "new")]
+    pub token_file: Option<PathBuf>,
+
+    /// With --new: what the new user may do over MCP.
+    #[arg(long, value_enum, default_value = "read", requires = "new")]
+    pub tier: ClientTier,
+
+    #[command(flatten)]
+    pub common: UserArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RemoveArgs {
+    pub name: String,
+
+    /// Without this nothing is removed.
+    #[arg(short = 'y', long)]
+    pub force: bool,
+
+    #[command(flatten)]
+    pub common: UserArgs,
+}
+
 /// What every subcommand works with. Holding one holds the lock of the users
 /// folder.
 pub(crate) struct Admin<'a, B: UserBackend> {
@@ -89,8 +140,64 @@ pub(crate) struct Admin<'a, B: UserBackend> {
     pub service_account: String,
 }
 
+impl<B: UserBackend> Admin<'_, B> {
+    /// Refuse a clients file in which an account is not its user's own: these
+    /// commands delete accounts and change their grants (s35). The daemon's
+    /// loader refuses most of this too. It does not know --service-account.
+    pub(crate) fn check_entries(&self, doc: &ClientsDoc) -> Result<()> {
+        let file = self.clients_file.display();
+        let accounts = || {
+            let entries = doc.entries().iter();
+            entries.filter_map(|e| Some((&e.name, e.arango_user.as_ref()?)))
+        };
+        for (name, account) in accounts() {
+            // The account is not repeated: a password may have been pasted.
+            ensure!(
+                valid_name(account)
+                    && !["root", "hades", &self.service_account].contains(&account.as_str()),
+                "the arango_user of client '{name}' in {file} is not an account of its own: it is \
+                 not a user name, or it is root or a shared account"
+            );
+            ensure!(
+                accounts().filter(|(_, other)| *other == account).count() == 1,
+                "the arango_user of client '{name}' in {file} is also that of another client"
+            );
+        }
+        Ok(())
+    }
+
+    /// The accounts of the users in `doc` that hold a grant with access on
+    /// `database`, without the users in `keep`.
+    ///
+    /// A transfer that stopped before the mark leaves its target with `rw`.
+    /// When the database then goes elsewhere, no file says so any more, and
+    /// only the grants show it (s35).
+    pub(crate) async fn others_with_access(
+        &self,
+        doc: &ClientsDoc,
+        database: &str,
+        keep: &[&str],
+    ) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for entry in doc.entries() {
+            if let Some(account) = &entry.arango_user
+                && !keep.contains(&entry.name.as_str())
+                && self.arango.account_exists(account).await?
+                && gives_access(holds(
+                    &self.arango.explicit_grants(account).await?,
+                    database,
+                ))
+            {
+                found.push(account.clone());
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// Run one subcommand. `database` is `--db` as it was typed: a database is made
-/// under that name, so one that only HADES_DATABASE names is not taken (s35).
+/// or moved under that name, so one that only HADES_DATABASE names is not taken
+/// (s35).
 pub async fn run(
     config: &HadesConfig,
     command: UserCmd,
@@ -115,14 +222,8 @@ pub async fn run(
                 &args.token_file,
                 &common.service_account,
             )?;
-            let users = UsersDir::open(&common.users_dir)?;
-            let arango = connect(config, common).await?;
-            let admin = Admin {
-                arango: &arango,
-                users,
-                clients_file: common.clients_file.clone(),
-                service_account: common.service_account.clone(),
-            };
+            let (users, arango) = open(config, common).await?;
+            let admin = admin(&arango, users, common);
             let result = add(&admin, &request).await;
             let (success, report) = add_envelope(&admin, &request, &result);
             output::print_output_with_success("user.add", report, &format, success);
@@ -130,7 +231,83 @@ pub async fn run(
             eprintln!("Restart the daemon to load client '{}'.", request.name);
             Ok(())
         }
+        UserCmd::Transfer(args) => {
+            let common = &args.common;
+            check_common(config, common)?;
+            let database = database.context(
+                "user transfer needs --db <database>, the database to move. HADES_DATABASE is \
+                 not used here",
+            )?;
+            let new_user = match &args.token_file {
+                Some(token_file) if args.new => Some(AddRequest::new(
+                    &args.to,
+                    None,
+                    args.tier,
+                    None,
+                    token_file,
+                    &common.service_account,
+                )?),
+                _ => None,
+            };
+            let request = TransferRequest {
+                database: database.into(),
+                to: args.to.clone(),
+                new_user,
+            };
+            let (users, arango) = open(config, common).await?;
+            let result = transfer(&admin(&arango, users, common), &request).await;
+            let (success, report) = transfer_envelope(&request, &result);
+            output::print_output_with_success("user.transfer", report, &format, success);
+            result?;
+            eprintln!("Restart the daemon to load the new owner of '{database}'.");
+            Ok(())
+        }
+        UserCmd::Remove(args) => {
+            let common = &args.common;
+            check_common(config, common)?;
+            check_force(&args)?;
+            let (users, arango) = open(config, common).await?;
+            let result = remove(&admin(&arango, users, common), &args.name).await;
+            let (success, report) = remove_envelope(&args.name, &result);
+            output::print_output_with_success("user.remove", report, &format, success);
+            for notice in remove_notices(&args.name, &result?) {
+                eprintln!("{notice}");
+            }
+            Ok(())
+        }
     }
+}
+
+/// Take the lock of the users folder, then log in.
+async fn open(config: &HadesConfig, args: &UserArgs) -> Result<(UsersDir, RootArango)> {
+    let users = UsersDir::open(&args.users_dir)?;
+    Ok((users, connect(config, args).await?))
+}
+
+fn admin<'a>(arango: &'a RootArango, users: UsersDir, args: &UserArgs) -> Admin<'a, RootArango> {
+    Admin {
+        arango,
+        users,
+        clients_file: args.clients_file.clone(),
+        service_account: args.service_account.clone(),
+    }
+}
+
+fn check_force(args: &RemoveArgs) -> Result<()> {
+    // Not repeated: a secret may have been pasted there.
+    if !valid_name(&args.name) {
+        bail!(
+            "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
+             starting with a letter or digit"
+        );
+    }
+    ensure!(
+        args.force,
+        "refusing to remove user '{}' without --force (-y). Its ArangoDB account, password file \
+         and client entry are deleted. Its database stays.",
+        args.name
+    );
+    Ok(())
 }
 
 /// The refusals that need nothing but the arguments and the config.
@@ -193,6 +370,74 @@ fn add_envelope<B: UserBackend>(
     (result.is_ok(), report)
 }
 
+/// As [`add_envelope`], for `user.transfer`.
+fn transfer_envelope(request: &TransferRequest, result: &Result<TransferOutcome>) -> (bool, Value) {
+    let report = match result {
+        Ok(outcome) => json!({
+            "database": request.database,
+            "from": outcome.from,
+            "to": request.to,
+            "made_user": outcome.made_user,
+            "changed": outcome.changed,
+            // Without a change too: a run that stopped after it saved the
+            // clients file did not say it.
+            "restart_required": true,
+        }),
+        Err(e) => json!({
+            "database": request.database,
+            "to": request.to,
+            "error": format!("{e:#}"),
+        }),
+    };
+    (result.is_ok(), report)
+}
+
+/// As [`add_envelope`], for `user.remove`.
+fn remove_envelope(name: &str, result: &Result<RemoveOutcome>) -> (bool, Value) {
+    let report = match result {
+        Ok(outcome) => json!({
+            "name": name,
+            "account_deleted": outcome.account_deleted,
+            "database_left": outcome.database_left,
+            "unreadable_mark": outcome.unreadable_mark,
+            "left_for_the_operator": outcome.left_for_the_operator,
+            "clients_left": outcome.clients_left,
+            "restart_required": true,
+        }),
+        Err(e) => json!({ "name": name, "error": format!("{e:#}") }),
+    };
+    (result.is_ok(), report)
+}
+
+/// What a finished `user remove` says on stderr.
+fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
+    let mut notices = Vec::new();
+    if let Some(database) = &outcome.unreadable_mark {
+        notices.push(format!(
+            "The mark of database '{database}' could not be read as one of this command's. It was \
+             not changed, and `hades user transfer` does not move the database."
+        ));
+    }
+    for left in &outcome.left_for_the_operator {
+        notices.push(format!(
+            "Left as it is: {left}. Nothing proves that the stopped setup of user '{name}' made \
+             it. Check it by hand."
+        ));
+    }
+    // The record of a setup does not hold the path of its token file.
+    notices.push(format!(
+        "Restart the daemon, and it no longer knows client '{name}'. The token file that this \
+         user was given can be deleted."
+    ));
+    if outcome.clients_left == 0 {
+        notices.push(
+            "The clients file names no client now. The daemon will not start until one is added."
+                .into(),
+        );
+    }
+    notices
+}
+
 /// What the tests of every subcommand run on (s35).
 #[cfg(test)]
 pub(crate) mod testing {
@@ -204,7 +449,7 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::commands::mcp_accounts::AccountSet;
-    use crate::commands::mcp_clients::{ClientSet, ClientsDoc};
+    use crate::commands::mcp_clients::{ClientSet, ClientsDoc, FileEntry};
     use crate::commands::user_add::AddOutcome;
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, UserBackend};
@@ -286,6 +531,76 @@ pub(crate) mod testing {
             add(&self.admin(), &self.request(name, None)).await
         }
 
+        pub(crate) async fn transfer(&self, database: &str, to: &str) -> Result<TransferOutcome> {
+            let request = TransferRequest {
+                database: database.into(),
+                to: to.into(),
+                new_user: None,
+            };
+            transfer(&self.admin(), &request).await
+        }
+
+        pub(crate) async fn transfer_new(
+            &self,
+            database: &str,
+            to: &str,
+        ) -> Result<TransferOutcome> {
+            let request = TransferRequest {
+                database: database.into(),
+                to: to.into(),
+                new_user: Some(self.request(to, None)),
+            };
+            transfer(&self.admin(), &request).await
+        }
+
+        pub(crate) async fn remove(&self, name: &str) -> Result<RemoveOutcome> {
+            remove(&self.admin(), name).await
+        }
+
+        /// An entry as an operator writes one by hand.
+        pub(crate) fn write_entry(
+            &self,
+            name: &str,
+            account: Option<&str>,
+            database: Option<&str>,
+        ) {
+            let mut doc = ClientsDoc::load_or_new(&self.clients_file()).unwrap();
+            doc.add(FileEntry {
+                name: name.into(),
+                tier: ClientTier::Read,
+                token_sha256: sha256_hex(&Password::new(name)),
+                default_db: database.map(str::to_string),
+                arango_user: account.map(str::to_string),
+            })
+            .unwrap();
+            doc.save(self.admin().users.gid()).unwrap();
+        }
+
+        /// Write `yaml` as the account of `name`, past every check. The user's
+        /// account must have its name.
+        pub(crate) fn replace_account(&self, name: &str, yaml: &str) {
+            let text = std::fs::read_to_string(self.clients_file()).unwrap();
+            let old = format!("arango_user: {name}\n");
+            assert_eq!(text.matches(&old).count(), 1);
+            let text = text.replace(&old, &format!("arango_user: {yaml}\n"));
+            std::fs::write(self.clients_file(), text).unwrap();
+        }
+
+        /// The clients file under a second name, where it can be read and not
+        /// saved: the new file beside it would have a name that is too long.
+        /// This holds for root too, whom no file mode stops.
+        pub(crate) fn unwritable_clients_file(&self) -> PathBuf {
+            let path = self.clients_file().with_file_name("c".repeat(250));
+            std::fs::hard_link(self.clients_file(), &path).unwrap();
+            path
+        }
+
+        /// The password in the file of account `name`.
+        pub(crate) fn password(&self, name: &str) -> Password {
+            let path = self.admin().users.password_path(name);
+            Password::new(std::fs::read_to_string(path).unwrap().trim_end())
+        }
+
         /// The files of a finished user, read as the daemon reads them. Returns
         /// the account's password. No message here holds a secret.
         fn assert_files(&self, name: &str, database: &str) -> Password {
@@ -321,6 +636,37 @@ pub(crate) mod testing {
 
         pub(crate) fn with(fake: FakeArango) -> Self {
             Self::over(fake, "hades")
+        }
+
+        /// What two runs that end alike have in common: the entries, the
+        /// files of the users folder, and `database` with who reaches it.
+        pub(crate) fn state(&self, database: &str) -> Vec<String> {
+            let doc = ClientsDoc::load_or_new(&self.clients_file()).unwrap();
+            let mut state: Vec<String> = doc
+                .entries()
+                .iter()
+                .map(|e| format!("{} {:?} {:?}", e.name, e.arango_user, e.default_db))
+                .collect();
+            let folder = std::fs::read_dir(self.dir.path().join("users")).unwrap();
+            let mut files: Vec<_> = folder
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            state.extend(files);
+            state.push(format!(
+                "exists {} owner {:?}",
+                self.arango.has_database(database),
+                self.arango.mark(database).map(|m| m.owner)
+            ));
+            for account in ["hades", "laptop", "desk", "reader"] {
+                state.push(format!(
+                    "{account} {} {} {}",
+                    self.arango.has_account(account),
+                    self.arango.grant(account, database),
+                    self.arango.grant(account, "_system")
+                ));
+            }
+            state
         }
 
         /// Everything a finished `add` leaves, on disk and in ArangoDB.
@@ -379,6 +725,18 @@ pub(crate) mod testing {
             }
         }
 
+        /// Whether ArangoDB lets `name` read `database` with its password file.
+        pub(crate) async fn logs_in(&self, name: &str, database: &str) -> bool {
+            let (arango, password) = (&*self.arango, self.password(name));
+            arango.login_works(name, &password, database).await.unwrap()
+        }
+
+        pub(crate) async fn shared_account_reaches(&self, database: &str) -> bool {
+            let (arango, password) = (&*self.arango, &self.service_password);
+            let login = arango.login_works(&self.service, password, database);
+            login.await.unwrap()
+        }
+
         /// ArangoDB itself holds the wall: the user reaches its own database
         /// and nothing else, and the shared account does not reach it.
         pub(crate) async fn assert_walled(&self, name: &str, database: &str) {
@@ -398,10 +756,9 @@ pub(crate) mod testing {
             }
             let mark = arango.read_mark(database).await.unwrap().unwrap();
             assert_eq!(mark.owner.as_deref(), Some(name));
-            let service = &self.service;
             for (on, reached) in [("_system", true), (database, false)] {
-                let got = arango.login_works(service, &self.service_password, on);
-                assert_eq!(got.await.unwrap(), reached, "'{service}' on '{on}'");
+                let got = self.shared_account_reaches(on).await;
+                assert_eq!(got, reached, "the shared account on '{on}'");
             }
         }
     }
@@ -561,6 +918,147 @@ mod tests {
         let text = report.to_string();
         let password = fx.arango.password_of("laptop").unwrap();
         assert!(!text.contains(password.expose()) && !text.contains(fx.token("laptop").trim()));
+    }
+
+    #[tokio::test]
+    async fn the_transfer_report_and_its_failure() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let request = TransferRequest {
+            database: "laptop_kb".into(),
+            to: "desk".into(),
+            new_user: Some(fx.request("desk", None)),
+        };
+        let admin = fx.admin();
+        fx.arango.lose_ack("write_mark");
+        let result = transfer(&admin, &request).await;
+        let (success, report) = transfer_envelope(&request, &result);
+        assert!(!success, "{report}");
+        assert_eq!(
+            (&report["database"], &report["to"]),
+            (&json!("laptop_kb"), &json!("desk"))
+        );
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains("write_mark laptop_kb"), "{error}");
+
+        let result = transfer(&admin, &request).await;
+        let (success, report) = transfer_envelope(&request, &result);
+        assert!(success);
+        assert_eq!(
+            report,
+            json!({
+                "database": "laptop_kb",
+                "from": "laptop",
+                "to": "desk",
+                // The run that stopped made it.
+                "made_user": false,
+                "changed": true,
+                "restart_required": true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_remove_report_and_its_failure() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let admin = fx.admin();
+        fx.arango.lose_ack("write_mark");
+        let result = remove(&admin, "laptop").await;
+        let (success, report) = remove_envelope("laptop", &result);
+        assert!(!success, "{report}");
+        assert_eq!(report["name"], "laptop");
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains("write_mark laptop_kb"), "{error}");
+
+        let result = remove(&admin, "laptop").await;
+        let (success, report) = remove_envelope("laptop", &result);
+        assert!(success);
+        assert_eq!(
+            report,
+            json!({
+                "name": "laptop",
+                // The run that stopped deleted it.
+                "account_deleted": false,
+                "database_left": "laptop_kb",
+                "unreadable_mark": null,
+                "left_for_the_operator": [],
+                "clients_left": 0,
+                "restart_required": true,
+            })
+        );
+        let notices = remove_notices("laptop", &result.unwrap()).join("\n");
+        assert!(
+            notices.contains(
+                "The clients file names no client now. The daemon will not start until one is \
+                 added."
+            ),
+            "{notices}"
+        );
+        assert!(notices.contains("The token file") && notices.contains("can be deleted"));
+    }
+
+    #[test]
+    fn the_notices_of_a_removal_name_what_it_left() {
+        let outcome = RemoveOutcome {
+            unreadable_mark: Some("laptop_kb".into()),
+            left_for_the_operator: vec!["account 'laptop'".into()],
+            clients_left: 1,
+            ..RemoveOutcome::default()
+        };
+        let notices = remove_notices("laptop", &outcome).join("\n");
+        assert!(notices.contains("The mark of database 'laptop_kb' could not be read"));
+        assert!(notices.contains("account 'laptop'"), "{notices}");
+        assert!(!notices.contains("names no client"), "{notices}");
+    }
+
+    /// Run `command` over the users folder of `dir`. It must be refused before
+    /// that folder is opened.
+    async fn refused_untouched(dir: &Path, command: UserCmd, database: Option<&str>) -> String {
+        // What HADES_DATABASE sets. It is not taken.
+        let mut config = HadesConfig::default();
+        config.database.name = Some("elsewhere".into());
+        let e = run(&config, command, database, "json").await.unwrap_err();
+        let users = std::fs::read_dir(dir.join("users")).unwrap();
+        assert_eq!(users.count(), 0, "{e:#}");
+        format!("{e:#}")
+    }
+
+    #[tokio::test]
+    async fn remove_needs_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |name: &str, dir: &Path| {
+            UserCmd::Remove(RemoveArgs {
+                name: name.into(),
+                force: false,
+                common: args(dir).common,
+            })
+        };
+        let m = refused_untouched(dir.path(), command("laptop", dir.path()), None).await;
+        assert_eq!(
+            m,
+            "refusing to remove user 'laptop' without --force (-y). Its ArangoDB account, \
+             password file and client entry are deleted. Its database stays."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let command = command("Pasted-S3cret", dir.path());
+        let m = refused_untouched(dir.path(), command, None).await;
+        assert!(!m.contains("S3cret"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn transfer_needs_a_typed_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = UserCmd::Transfer(TransferArgs {
+            to: "desk".into(),
+            new: false,
+            token_file: None,
+            tier: ClientTier::Read,
+            common: args(dir.path()).common,
+        });
+        let m = refused_untouched(dir.path(), command, None).await;
+        assert!(m.contains("user transfer needs --db <database>"), "{m}");
+        assert!(m.contains("HADES_DATABASE is not used here"), "{m}");
     }
 
     #[tokio::test]

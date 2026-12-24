@@ -1,5 +1,6 @@
 //! The files `hades user` keeps (s35): the users folder, with its lock, its
-//! password files and its setup records, and the token file the operator names.
+//! password files, its setup records and its records of databases that have no
+//! owner, and the token file the operator names.
 //!
 //! A file that is replaced is written whole beside its path and renamed into
 //! place, so a reader sees the old file or the new one and never a part. Every
@@ -14,9 +15,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use hades_core::config::{Password, open_password_file};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::mcp_clients::{ClientTier, valid_name};
+use super::mcp_server::is_valid_db_name;
 use super::user_secrets::{random_hex, sha256_hex};
 
 /// The steps of `user add`, in the order they run.
@@ -59,6 +62,24 @@ pub struct SetupRecord {
 pub const RECORD_FORMAT: &str = "hades-user-setup-v1";
 
 const RECORD_SUFFIX: &str = ".setup.json";
+
+/// A database whose user was removed. It is the only file that still names the
+/// database, and `user transfer` opens none that no file names (s35).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeftDatabase {
+    /// [`LEFT_FORMAT`]. Any other value is refused on read.
+    pub format: String,
+    pub database: String,
+    /// The mark's, so that a database made later under the name is told apart.
+    pub setup_id: String,
+    pub removed_user: String,
+    pub removed_at: String,
+}
+
+pub const LEFT_FORMAT: &str = "hades-user-left-v1";
+
+const LEFT_SUFFIX: &str = ".left.json";
 const LOCK_FILE: &str = ".lock";
 /// The ending of the new file a write makes beside its target.
 const NEW_SUFFIX: &str = ".new";
@@ -128,8 +149,6 @@ impl UsersDir {
         })
     }
 
-    // Not called yet: it waits for `hades user list` (s35 Task 6).
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -158,8 +177,6 @@ impl UsersDir {
     }
 
     /// True when there was a password file to remove.
-    // Not called yet: it waits for `hades user remove` (s35 Task 5).
-    #[allow(dead_code)]
     pub fn remove_password(&self, account: &str) -> Result<bool> {
         check_name(account)?;
         remove_file(&self.password_path(account))
@@ -171,7 +188,7 @@ impl UsersDir {
     pub fn record(&self, name: &str) -> Result<Option<SetupRecord>> {
         check_name(name)?;
         let path = self.record_path(name);
-        let record = read_record(&path)?;
+        let record: Option<SetupRecord> = read_record("setup record", &path, RECORD_FORMAT)?;
         if let Some(record) = &record {
             anyhow::ensure!(
                 record.name == name,
@@ -226,8 +243,42 @@ impl UsersDir {
             .collect()
     }
 
+    /// The record of `database`, or `None` when there is none. As with a setup
+    /// record, one that names another database is refused.
+    pub fn left_database(&self, database: &str) -> Result<Option<LeftDatabase>> {
+        check_database_name(database)?;
+        let path = self.left_path(database);
+        let left: Option<LeftDatabase> = read_record("left-database record", &path, LEFT_FORMAT)?;
+        if let Some(left) = &left {
+            anyhow::ensure!(
+                left.database == database,
+                "left-database record {} names another database, not '{database}'",
+                path.display()
+            );
+        }
+        Ok(left)
+    }
+
+    /// One for each database: a newer one replaces it.
+    pub fn save_left_database(&self, left: &LeftDatabase) -> Result<()> {
+        check_database_name(&left.database)?;
+        let mut content = serde_json::to_vec_pretty(left)?;
+        content.push(b'\n');
+        write_atomic(&self.left_path(&left.database), &content, 0o600, None, None)
+    }
+
+    /// True when there was a record to remove.
+    pub fn remove_left_database(&self, database: &str) -> Result<bool> {
+        check_database_name(database)?;
+        remove_file(&self.left_path(database))
+    }
+
     fn record_path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}{RECORD_SUFFIX}"))
+    }
+
+    fn left_path(&self, database: &str) -> PathBuf {
+        self.dir.join(format!("{database}{LEFT_SUFFIX}"))
     }
 }
 
@@ -251,6 +302,18 @@ fn check_name(name: &str) -> Result<()> {
         valid_name(name),
         "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
          starting with a letter or digit"
+    );
+    Ok(())
+}
+
+/// Refuse a name that `user add` would not give a database: before a path is
+/// built from it, as [`check_name`] does, and before a system database is
+/// touched. Stricter than the clients file: a leading '_' is a system database.
+pub(crate) fn check_database_name(database: &str) -> Result<()> {
+    anyhow::ensure!(
+        is_valid_db_name(database) && database.starts_with(|c: char| c.is_ascii_alphabetic()),
+        "that is not a name for a user database: it is 1 to 64 characters of A-Z, a-z, 0-9, '-' \
+         and '_', starting with a letter"
     );
     Ok(())
 }
@@ -322,13 +385,11 @@ fn take_lock(dir: &Path) -> Result<File> {
     }
 }
 
-/// The record in `path`, or `None` when there is no file.
-fn read_record(path: &Path) -> Result<Option<SetupRecord>> {
-    let at = || format!("setup record {}", path.display());
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
+/// The record in `path`, or `None` when there is no file. `what` names its kind.
+fn read_record<T: DeserializeOwned>(what: &str, path: &Path, want: &str) -> Result<Option<T>> {
+    let at = || format!("{what} {}", path.display());
+    let Some(raw) = read_regular(what, path)? else {
+        return Ok(None);
     };
     let invalid = || format!("{} is not valid", at());
     // The format is checked before the fields: a record of another version may
@@ -336,8 +397,8 @@ fn read_record(path: &Path) -> Result<Option<SetupRecord>> {
     let value: serde_json::Value = serde_json::from_str(&raw).with_context(invalid)?;
     let format = value.get("format").and_then(|f| f.as_str());
     anyhow::ensure!(
-        format == Some(RECORD_FORMAT),
-        "{} does not have the format {RECORD_FORMAT}, the only one this version reads",
+        format == Some(want),
+        "{} does not have the format {want}, the only one this version reads",
         at()
     );
     serde_json::from_value(value)
@@ -367,12 +428,13 @@ pub fn write_token_file(path: &Path, token: &Password) -> Result<()> {
         .map_err(|e| discard(path, e))
 }
 
-/// The `token_sha256` of the token in `path`, or `None` when there is no file.
+/// The text of the regular file `path`, or `None` when nothing is there. `what`
+/// names its kind.
 ///
 /// Checked and read through one handle that follows no link and waits on no
 /// FIFO, like a password file: root reads the path that an operator typed (s35).
-pub fn token_file_hash(path: &Path) -> Result<Option<String>> {
-    let at = || format!("token file {}", path.display());
+fn read_regular(what: &str, path: &Path) -> Result<Option<String>> {
+    let at = || format!("{what} {}", path.display());
     let cannot = || format!("{} cannot be read", at());
     let opened = match open_password_file(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -385,10 +447,18 @@ pub fn token_file_hash(path: &Path) -> Result<Option<String>> {
         }
         _ => anyhow::bail!("{} is not a regular file", at()),
     }
+    Ok(Some(raw))
+}
+
+/// The `token_sha256` of the token in `path`, or `None` when there is no file.
+pub fn token_file_hash(path: &Path) -> Result<Option<String>> {
+    let Some(raw) = read_regular("token file", path)? else {
+        return Ok(None);
+    };
     let token = raw.strip_suffix('\n').unwrap_or(&raw);
     // The hash of nothing is a valid hash, and a client entry that held it
     // would accept an empty token.
-    anyhow::ensure!(!token.is_empty(), "{} is empty", at());
+    anyhow::ensure!(!token.is_empty(), "token file {} is empty", path.display());
     Ok(Some(sha256_hex(&Password::new(token))))
 }
 
@@ -766,6 +836,80 @@ mod tests {
         assert!(users.remove_record("laptop").unwrap());
         assert!(!users.remove_record("laptop").unwrap());
         assert_eq!(users.record("laptop").unwrap(), None);
+    }
+
+    fn left_of(database: &str) -> LeftDatabase {
+        LeftDatabase {
+            format: LEFT_FORMAT.into(),
+            database: database.into(),
+            setup_id: "00ff".into(),
+            removed_user: "laptop".into(),
+            removed_at: "2026-12-24T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn a_left_database_record_round_trips() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        assert_eq!(users.left_database("Laptop_kb").unwrap(), None);
+        let left = left_of("Laptop_kb");
+        // Twice, as a second `user remove` does.
+        users.save_left_database(&left).unwrap();
+        users.save_left_database(&left).unwrap();
+        assert_eq!(users.left_database("Laptop_kb").unwrap(), Some(left));
+        let path = dir.path().join("Laptop_kb.left.json");
+        assert_eq!(mode_of(&path), 0o600);
+        // It is not a setup record.
+        assert!(users.records().unwrap().is_empty());
+
+        // A copy names another database, and another format is not read.
+        std::fs::copy(&path, dir.path().join("other_kb.left.json")).unwrap();
+        let m = format!("{:#}", users.left_database("other_kb").unwrap_err());
+        assert!(
+            m.contains("other_kb.left.json") && m.contains("another database"),
+            "{m}"
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, raw.replace(LEFT_FORMAT, "x")).unwrap();
+        let m = format!("{:#}", users.left_database("Laptop_kb").unwrap_err());
+        assert!(
+            m.contains("Laptop_kb.left.json") && m.contains(LEFT_FORMAT),
+            "{m}"
+        );
+
+        assert!(users.remove_left_database("Laptop_kb").unwrap());
+        assert!(!users.remove_left_database("Laptop_kb").unwrap());
+        assert_eq!(names_in(dir.path()), [".lock", "other_kb.left.json"]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_user_database_touches_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("users");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o750)).unwrap();
+        let users = UsersDir::open(&folder).unwrap();
+        let long = "a".repeat(65);
+        let bad_names = ["../x", "", "_system", "1db", "has space", long.as_str()];
+        // A file at every path such a name would reach.
+        for name in bad_names {
+            let content = serde_json::to_vec(&left_of(name)).unwrap();
+            std::fs::write(folder.join(format!("{name}.left.json")), content).unwrap();
+        }
+        let before = (names_in(&folder), names_in(root.path()));
+        for name in bad_names {
+            for error in [
+                users.left_database(name).err(),
+                users.save_left_database(&left_of(name)).err(),
+                users.remove_left_database(name).err(),
+            ] {
+                let m = format!("{:#}", error.unwrap_or_else(|| panic!("accepted {name:?}")));
+                assert!(m.contains("1 to 64 characters"), "{name:?}: {m}");
+            }
+        }
+        assert_eq!((names_in(&folder), names_in(root.path())), before);
+        users.save_left_database(&left_of(&"a".repeat(64))).unwrap();
     }
 
     #[test]

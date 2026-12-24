@@ -29,7 +29,7 @@ pub const MARK_FORMAT: &str = "hades-user-database-v1";
 
 /// ArangoDB's name for the grant on every database without its own.
 const EVERY_DATABASE: &str = "*";
-const SYSTEM: &str = "_system";
+pub(crate) const SYSTEM: &str = "_system";
 
 /// What an account holds on one database. `None` is a stored refusal. `Unset`
 /// is no entry at all, and then `*` and `_system` decide.
@@ -68,8 +68,6 @@ pub(crate) trait UserBackend {
     async fn create_account(&self, account: &str, password: &Password) -> Result<()>;
     async fn set_password(&self, account: &str, password: &Password) -> Result<()>;
     /// False when the account was already gone.
-    // Not called yet: it waits for `hades user remove` (s35 Task 5).
-    #[allow(dead_code)]
     async fn delete_account(&self, account: &str) -> Result<bool>;
     /// Every database by name, sorted.
     async fn databases(&self) -> Result<Vec<String>>;
@@ -81,8 +79,6 @@ pub(crate) trait UserBackend {
     /// ArangoDB takes one for a database that does not exist yet, and keeps it.
     async fn set_grant(&self, account: &str, database: &str, grant: Grant) -> Result<()>;
     /// Back to no grant of its own on `database`, which need not exist.
-    // Not called yet: it waits for `hades user remove` (s35 Task 5).
-    #[allow(dead_code)]
     async fn clear_grant(&self, account: &str, database: &str) -> Result<()>;
     /// Every grant the account holds by name, `"*"` included. Unset ones too.
     /// Databases that do not exist are left out, also when a grant is kept.
@@ -291,7 +287,7 @@ impl UserBackend for RootArango {
         // Any 404 is "no mark": the document (1202), the collection (1203) or
         // the database is missing.
         match crud::get_document(&self.pool(database), MARK_COLLECTION, MARK_KEY).await {
-            Ok(document) => parse_mark(database, &document).map(Some),
+            Ok(document) => read_mark_document(database, &document).map(Some),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => {
                 Err(e).with_context(|| format!("the mark in database '{database}' cannot be read"))
@@ -428,6 +424,27 @@ fn mark_document(mark: &Mark) -> Value {
     })
 }
 
+/// The mark document is there and is not one that HADES writes. Asking again
+/// gives the same answer, which is not so for any other failed read (s35).
+#[derive(Debug)]
+struct InvalidMark;
+
+impl fmt::Display for InvalidMark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the mark is not valid")
+    }
+}
+
+/// Whether `error` is [`UserBackend::read_mark`]'s for a mark that is there and
+/// not valid.
+pub(crate) fn mark_is_invalid(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<InvalidMark>().is_some()
+}
+
+fn read_mark_document(database: &str, document: &Value) -> Result<Mark> {
+    parse_mark(database, document).context(InvalidMark)
+}
+
 /// Strict, because the mark decides whether a database may be handed over.
 fn parse_mark(database: &str, document: &Value) -> Result<Mark> {
     let text = |field: &str| {
@@ -557,11 +574,11 @@ pub(crate) async fn grant_differences<B: UserBackend>(
     Ok(lines)
 }
 
-fn holds(grants: &BTreeMap<String, Grant>, database: &str) -> Grant {
+pub(crate) fn holds(grants: &BTreeMap<String, Grant>, database: &str) -> Grant {
     grants.get(database).copied().unwrap_or(Grant::Unset)
 }
 
-fn gives_access(grant: Grant) -> bool {
+pub(crate) fn gives_access(grant: Grant) -> bool {
     matches!(grant, Grant::Rw | Grant::Ro)
 }
 
@@ -593,6 +610,8 @@ pub(crate) mod testing {
     struct Database {
         schema_applied: bool,
         mark: Option<Mark>,
+        /// The mark document is there and is not one that HADES writes.
+        broken_mark: bool,
     }
 
     impl State {
@@ -678,6 +697,13 @@ pub(crate) mod testing {
             self.0.borrow().databases.get(database)?.mark.clone()
         }
 
+        /// Make the mark one that is not valid, as an account with `rw` on
+        /// `database` can.
+        pub fn break_mark(&self, database: &str) {
+            let mut state = self.0.borrow_mut();
+            state.databases.get_mut(database).unwrap().broken_mark = true;
+        }
+
         pub fn schema_applied(&self, database: &str) -> bool {
             let state = self.0.borrow();
             state
@@ -754,6 +780,10 @@ pub(crate) mod testing {
 
         async fn read_mark(&self, database: &str) -> Result<Option<Mark>> {
             need_name("database", database)?;
+            if (self.0.borrow().databases.get(database)).is_some_and(|d| d.broken_mark) {
+                let document = json!({ "format": "forged" });
+                return read_mark_document(database, &document).map(Some);
+            }
             Ok(self.mark(database))
         }
 

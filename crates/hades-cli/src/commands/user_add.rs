@@ -16,11 +16,12 @@ use hades_core::config::Password;
 use hades_core::schema_apply::{self, SchemaFile};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
-use super::mcp_server::is_valid_db_name;
 use super::user::Admin;
 use super::user_arango::{Grant, Mark, UserBackend, grant_differences, name_is_taken};
 use super::user_secrets::{random_hex, random_secret, sha256_hex};
-use super::user_store::{AddStep, RECORD_FORMAT, SetupRecord, token_file_hash, write_token_file};
+use super::user_store::{
+    AddStep, RECORD_FORMAT, SetupRecord, check_database_name, token_file_hash, write_token_file,
+};
 
 /// The schema of a new user database when `--schema` is not given. Built in, so
 /// the command does not depend on where the repository is (s35).
@@ -59,14 +60,7 @@ impl AddRequest {
             !["root", "hades", service_account].contains(&name),
             "the name '{name}' is reserved: it is an ArangoDB account that is not a user's"
         );
-        // Stricter than the clients file: a leading '_' is a system database.
-        ensure!(
-            database.is_none_or(
-                |db| is_valid_db_name(db) && db.starts_with(|c: char| c.is_ascii_alphabetic())
-            ),
-            "that is not a name for a user database: it is 1 to 64 characters of A-Z, a-z, 0-9, \
-             '-' and '_', starting with a letter"
-        );
+        database.map_or(Ok(()), check_database_name)?;
         let (schema, schema_sha256) = match database {
             Some(_) => {
                 let (parsed, sha256) = read_schema(schema)?;
@@ -149,8 +143,8 @@ pub(crate) async fn add<B: UserBackend>(
     })
 }
 
-/// A refusal of [`Setup::check`], which comes before the first write.
-fn refusal(why: impl std::fmt::Display) -> anyhow::Error {
+/// A refusal of the checks, which come before the first write.
+pub(crate) fn refusal(why: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{why}. Nothing was changed.")
 }
 
@@ -215,19 +209,25 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// second run only where that run is not refused.
     fn what_now(&self, error: &anyhow::Error) -> String {
         let (name, remove) = (&self.request.name, self.remove_command());
+        // Without a database this is the setup of `transfer --new`, and
+        // `user add` always asks for one.
+        let command = match self.request.database {
+            Some(_) => "hades user add",
+            None => "hades user transfer",
+        };
         let next = if !self.create_sent {
             format!(
-                "Run the same `hades user add` again to finish it, or `{remove}` to clear it. \
+                "Run the same `{command}` again to finish it, or `{remove}` to clear it. \
                  Neither drops a database"
             )
         } else if name_is_taken(error) {
             format!(
-                "`hades user add` is refused for this user until the setup is cleared with \
+                "`{command}` is refused for this user until the setup is cleared with \
                  `{remove}`"
             )
         } else {
             format!(
-                "If ArangoDB did not make what this run last asked for, the same `hades user add` \
+                "If ArangoDB did not make what this run last asked for, the same `{command}` \
                  finishes the setup. If it did, that is refused, and `{remove}` clears the setup"
             )
         };
