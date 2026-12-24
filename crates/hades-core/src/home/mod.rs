@@ -3,15 +3,44 @@
 //!
 //! This module holds what every side of the map has to agree on: the names and
 //! limits below, the pure [`rules`], and the wire types in [`model`]. [`apply()`]
-//! is the only writer of the map. The collections come from
-//! `config/schemas/home.yaml`, and the JSON in `testdata/home/` is the wire
-//! contract that the writer, the reader and the front end test against.
+//! is the only writer of the map, and [`list()`] reads it page by page. The
+//! collections come from `config/schemas/home.yaml`, and the JSON in
+//! `testdata/home/` is the wire contract that the writer, the reader and the
+//! front end test against.
 
 mod apply;
+mod list;
 pub mod model;
 pub mod rules;
 
 pub use apply::apply;
+pub use list::{list, paths, revision};
+
+use crate::db::ArangoError;
+use crate::dispatch::HandlerError;
+
+/// ArangoDB's "collection or view not found". A missing database or a proxy's
+/// 404 carries another number, and the schema file would mend neither.
+const COLLECTION_NOT_FOUND: u32 = 1203;
+
+/// A database error of the map's reads and writes. Every one of them meets a
+/// database without the map, and says so in the same words.
+fn database_error(source: ArangoError, doing: &str) -> HandlerError {
+    let context = match source {
+        ArangoError::Api {
+            error_num: COLLECTION_NOT_FOUND,
+            ..
+        } => {
+            "this database holds no home map collections. The schema file \
+             config/schemas/home.yaml creates them, applied on the backend host"
+        }
+        _ => doing,
+    };
+    HandlerError::Query {
+        context: context.into(),
+        source,
+    }
+}
 
 /// One row per folder.
 pub const FOLDERS: &str = "home_folders";

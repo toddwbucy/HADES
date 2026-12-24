@@ -9,7 +9,10 @@ use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoError, ArangoPool, crud, index};
 use hades_core::dispatch::{DaemonCommand, HandlerError, dispatch};
 use hades_core::graph::{self, RuntimeSchema};
-use hades_core::home::{self, model::ApplyParams};
+use hades_core::home::{
+    self,
+    model::{ApplyParams, ListParams},
+};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
@@ -559,28 +562,37 @@ async fn a_file_move_keeps_its_key_and_changes_parent_name_entry_and_edge() {
     .await;
 }
 
+/// The folders of [`folder_move_tree`].
+const A: u32 = 1;
+const B: u32 = 2;
+const AB: u32 = 3;
+const A_B: u32 = 4;
+const ETE: u32 = 5;
+const Z: u32 = 6;
+
+/// A folder `a` with folders and files in it, siblings whose names start like
+/// its name, and a folder `z` for it to move to.
+fn folder_move_tree() -> Vec<Value> {
+    vec![
+        add(A, "root", "a", folder(A)),
+        add(B, &key(A), "b", folder(B)),
+        add(AB, "root", "ab", folder(AB)),
+        add(A_B, "root", "a b", folder(A_B)),
+        add(ETE, &key(A), "\u{e9}t\u{e9}", folder(ETE)),
+        add(Z, "root", "z", folder(Z)),
+        add(10, &key(B), "c.txt", file(10, 1)),
+        add(11, &key(A), "d.txt", file(11, 1)),
+        add(12, &key(AB), "e.txt", file(12, 1)),
+        add(13, &key(A_B), "f.txt", file(13, 1)),
+        add(14, &key(ETE), "g.txt", file(14, 1)),
+    ]
+}
+
 #[tokio::test]
 async fn a_folder_move_writes_one_row_and_one_edge() {
     with_home("home_folder_move", |pool| async move {
-        let (a, b, ab, a_b, ete, z) = (1, 2, 3, 4, 5, 6);
-        applied(
-            &pool,
-            0,
-            vec![
-                add(a, "root", "a", folder(a)),
-                add(b, &key(a), "b", folder(b)),
-                add(ab, "root", "ab", folder(ab)),
-                add(a_b, "root", "a b", folder(a_b)),
-                add(ete, &key(a), "\u{e9}t\u{e9}", folder(ete)),
-                add(z, "root", "z", folder(z)),
-                add(10, &key(b), "c.txt", file(10, 1)),
-                add(11, &key(a), "d.txt", file(11, 1)),
-                add(12, &key(ab), "e.txt", file(12, 1)),
-                add(13, &key(a_b), "f.txt", file(13, 1)),
-                add(14, &key(ete), "g.txt", file(14, 1)),
-            ],
-        )
-        .await;
+        let (a, z) = (A, Z);
+        applied(&pool, 0, folder_move_tree()).await;
         // The root row holds the revision, so it is written by every batch.
         let others = |[folders, files, edges]: [Vec<Value>; 3]| {
             let moved = |row: &Value| row["_key"] == json!(key(a));
@@ -1272,6 +1284,520 @@ async fn a_batch_too_large_or_unreadable_or_without_a_map_is_refused() {
             matches!(&error, HandlerError::Query { source, .. } if source.is_not_found()),
             "{error:?}"
         );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// `home::list`, `home::paths` and `home::revision`
+// ---------------------------------------------------------------------------
+
+async fn try_list(pool: &ArangoPool, params: Value) -> Result<Value, HandlerError> {
+    let params: ListParams = serde_json::from_value(params).unwrap();
+    home::list(pool, params).await
+}
+
+async fn listed(pool: &ArangoPool, params: Value) -> Value {
+    try_list(pool, params).await.unwrap()
+}
+
+/// The rows of a reply that must be the last page.
+fn page(reply: &Value) -> Vec<Value> {
+    assert_eq!(reply["next"], Value::Null, "{reply}");
+    reply["rows"].as_array().unwrap().clone()
+}
+
+/// One field of every row of a last page, in the order of the page.
+fn column(reply: &Value, field: &str) -> Vec<String> {
+    page(reply)
+        .iter()
+        .map(|row| row[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn not_found(result: Result<Value, HandlerError>, what: &str) {
+    match result {
+        Err(HandlerError::NodeNotFound(text)) => assert_eq!(text, what),
+        other => panic!("{what} must not be found: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn list_pages_the_whole_map_without_the_root() {
+    with_home("home_pages", |pool| async move {
+        // 5 folders, and 20 files in the first of them.
+        let mut ops: Vec<Value> = (1..=5)
+            .map(|n| add(n, "root", &format!("d{n}"), folder(n)))
+            .collect();
+        ops.extend((6..=25).map(|n| add(n, &key(1), &format!("f{n}"), file(n, 1))));
+        applied(&pool, 0, ops).await;
+
+        let mut found = Vec::new();
+        let mut cursor = Value::Null;
+        for (size, kind_of_last) in [(10, Some("files")), (10, Some("files")), (5, None)] {
+            let reply = listed(&pool, json!({"limit": 10, "cursor": cursor})).await;
+            assert_eq!(reply["revision"], 1);
+            assert_eq!(
+                reply["limits"],
+                json!({"batch_ops": 2000, "list_limit": 2000})
+            );
+            let rows = reply["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), size);
+            for row in rows {
+                found.push((row["kind"].clone(), row["_key"].clone()));
+            }
+            let last = rows.last().unwrap()["_key"].as_str().unwrap();
+            let next = kind_of_last.map(|kind| format!("{kind}:{last}"));
+            assert_eq!(reply["next"], json!(next));
+            cursor = reply["next"].clone();
+        }
+        // Folders in key order, then files in key order, and never the root.
+        let expected: Vec<(Value, Value)> = (1..=25)
+            .map(|n| (json!(if n <= 5 { "folder" } else { "file" }), json!(key(n))))
+            .collect();
+        assert_eq!(found, expected);
+
+        // A page that ends on the last folder still names the files after it.
+        let reply = listed(&pool, json!({"limit": 5})).await;
+        assert_eq!(reply["next"], json!(format!("folders:{}", key(5))));
+        let reply = listed(&pool, json!({"cursor": reply["next"]})).await;
+        assert_eq!(page(&reply).len(), 20);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn list_gives_what_a_folder_holds_by_key_and_by_path() {
+    with_home("home_holds_list", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "caf\u{e9} projects", folder(1)),
+                add(2, &key(1), "my notes", folder(2)),
+                add(3, &key(2), "sub", folder(3)),
+                add(4, &key(2), "a.md", file(4, 1)),
+                add(5, &key(3), "deeper.md", file(5, 1)),
+                add(6, "root", "beside.md", file(6, 1)),
+            ],
+        )
+        .await;
+        let folder_path = "caf\u{e9} projects/my notes";
+        let by_key = listed(&pool, json!({"folder": key(2)})).await;
+        let by_path = listed(&pool, json!({"path": folder_path})).await;
+        assert_eq!(by_key, by_path);
+        assert_eq!(column(&by_key, "_key"), [key(3), key(4)]);
+        for row in page(&by_key) {
+            let name = row["name"].as_str().unwrap();
+            assert_eq!(row["path"], json!(format!("{folder_path}/{name}")));
+        }
+        // The home folder, by its key and by its path.
+        for call in [json!({"folder": "root"}), json!({"path": ""})] {
+            let reply = listed(&pool, call).await;
+            assert_eq!(column(&reply, "path"), ["caf\u{e9} projects", "beside.md"]);
+        }
+        // An unknown key, a file's key, and text that is no key.
+        for folder in [key(9), key(4), "nowhere".to_string()] {
+            let result = try_list(&pool, json!({"folder": folder})).await;
+            not_found(result, &format!("{FOLDERS}/{folder}"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_path_that_names_a_file_gives_that_one_row() {
+    with_home("home_file_path", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, &key(1), "b", folder(2)),
+                add(3, &key(2), "c", folder(3)),
+                add(4, &key(3), "x.md", file(4, 1)),
+                add(5, &key(3), "y.md", file(5, 1)),
+            ],
+        )
+        .await;
+        // The filters do not hide the file that the path names.
+        for call in [
+            json!({"path": "a/b/c/x.md"}),
+            json!({"path": "a/b/c/x.md", "kind": "folder", "name": "zzz", "below": true}),
+        ] {
+            let reply = listed(&pool, call).await;
+            assert_eq!(reply["revision"], 1);
+            assert_eq!(column(&reply, "_key"), [key(4)]);
+            assert_eq!(column(&reply, "path"), ["a/b/c/x.md"]);
+            assert_eq!(column(&reply, "kind"), ["file"]);
+        }
+        for wrong in [
+            "a/wrong/c/x.md",
+            "a/b/c/x.txt",
+            "a/b/c/x.md/more",
+            "/a",
+            "a/",
+            "root",
+        ] {
+            let result = try_list(&pool, json!({"path": wrong})).await;
+            not_found(result, &format!("home map row at path '{wrong}'"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn list_below_a_folder_takes_only_its_subtree() {
+    with_home("home_below", |pool| async move {
+        applied(&pool, 0, folder_move_tree()).await;
+        let whole = [key(B), key(ETE), key(10), key(11), key(14)];
+        for call in [
+            json!({"folder": key(A), "below": true}),
+            json!({"path": "a", "below": true}),
+        ] {
+            assert_eq!(column(&listed(&pool, call).await, "_key"), whole);
+        }
+        // Paged, the walk gives the same rows in the same order.
+        let mut found = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let call = json!({"path": "a", "below": true, "limit": 2, "cursor": cursor});
+            let reply = listed(&pool, call).await;
+            for row in reply["rows"].as_array().unwrap() {
+                found.push(row["_key"].as_str().unwrap().to_owned());
+            }
+            cursor = reply["next"].clone();
+            if cursor.is_null() {
+                break;
+            }
+            assert!(found.len() < whole.len(), "the pages do not end");
+        }
+        assert_eq!(found, whole);
+
+        let files = json!({"path": "a", "below": true, "kind": "file"});
+        assert_eq!(
+            column(&listed(&pool, files).await, "path"),
+            ["a/b/c.txt", "a/d.txt", "a/\u{e9}t\u{e9}/g.txt"]
+        );
+        // Below the home folder is everything, however the call names it.
+        for call in [
+            json!({"path": "", "below": true}),
+            json!({"below": true}),
+            json!({}),
+        ] {
+            assert_eq!(page(&listed(&pool, call).await).len(), 11);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_below_a_moved_folder_lists_at_its_new_path() {
+    with_home("home_list_moved", |pool| async move {
+        applied(&pool, 0, folder_move_tree()).await;
+        applied(&pool, 1, vec![move_to(A, &key(Z), "a2")]).await;
+        let reply = listed(
+            &pool,
+            json!({"path": "z/a2", "below": true, "kind": "file"}),
+        )
+        .await;
+        assert_eq!(reply["revision"], 2);
+        assert_eq!(
+            column(&reply, "path"),
+            ["z/a2/b/c.txt", "z/a2/d.txt", "z/a2/\u{e9}t\u{e9}/g.txt"]
+        );
+        assert_eq!(column(&reply, "_key"), [key(10), key(11), key(14)]);
+        let result = try_list(&pool, json!({"path": "a"})).await;
+        not_found(result, "home map row at path 'a'");
+        for (path, n) in [("ab/e.txt", 12), ("a b/f.txt", 13)] {
+            let reply = listed(&pool, json!({"path": path})).await;
+            assert_eq!(column(&reply, "_key"), [key(n)]);
+            assert_eq!(column(&reply, "path"), [path]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_hold_no_entry_and_paths_can_be_left_out() {
+    with_home("home_no_entry", |pool| async move {
+        small_map(&pool).await;
+        for call in [
+            json!({}),
+            json!({"folder": key(1)}),
+            json!({"folder": key(1), "below": true}),
+            json!({"path": "docs/a.md"}),
+        ] {
+            for paths in [true, false] {
+                let mut call = call.clone();
+                call["paths"] = json!(paths);
+                let rows = page(&listed(&pool, call.clone()).await);
+                assert!(!rows.is_empty(), "{call}");
+                for row in rows {
+                    for hidden in ["entry", "_id", "_rev"] {
+                        assert!(row.get(hidden).is_none(), "{row}");
+                    }
+                    assert!(row["kind"].is_string(), "{row}");
+                    assert_eq!(row.get("path").is_some(), paths, "{row}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_gone_row_lists_at_its_last_place() {
+    with_home("home_list_gone", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "docs", folder(1)),
+                add(2, &key(1), "old", folder(2)),
+            ],
+        )
+        .await;
+        insert_read_file(&pool, 3, &key(2), "read.md").await;
+        applied(&pool, 1, vec![gone(3), gone(2)]).await;
+
+        // In the folder it was in, which is gone too and still names a folder.
+        let reply = listed(&pool, json!({"folder": key(2)})).await;
+        assert_eq!(column(&reply, "path"), ["docs/old/read.md"]);
+        assert_eq!(page(&reply)[0]["present"], false);
+        assert_eq!(page(&reply)[0]["state"], "gone");
+        let reply = listed(&pool, json!({"path": "docs", "below": true})).await;
+        assert_eq!(column(&reply, "path"), ["docs/old", "docs/old/read.md"]);
+        // A path leads only through present rows.
+        for path in ["docs/old", "docs/old/read.md"] {
+            let result = try_list(&pool, json!({"path": path})).await;
+            not_found(result, &format!("home map row at path '{path}'"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paths_for_a_page_of_2000_folders_ten_deep() {
+    with_home("home_deep_paths", |pool| async move {
+        let mut ops = vec![add(1, "root", "d1", folder(1))];
+        ops.extend((2..=10).map(|n| add(n, &key(n - 1), &format!("d{n}"), folder(n))));
+        applied(&pool, 0, ops).await;
+        let numbers = 100..2_100;
+        let docs: Vec<Value> = numbers
+            .clone()
+            .map(|n| {
+                json!({
+                    "_key": key(n), "parent": key(10), "name": format!("f{n}"),
+                    "entry": format!("{}/f{n}", key(10)), "dev": "66306",
+                    "ino": n.to_string(), "first_seen": T1, "present": true, "repo": false,
+                })
+            })
+            .collect();
+        insert(&pool, FOLDERS, &docs).await;
+        let docs: Vec<Value> = numbers
+            .clone()
+            .map(|n| edge(FOLDERS, n, &key(10)))
+            .collect();
+        insert(&pool, CONTAINS, &docs).await;
+
+        let mut keys: Vec<String> = numbers.clone().map(key).collect();
+        let found = home::paths(&pool, &keys).await.unwrap();
+        assert_eq!(found.len(), 2_000);
+        for n in numbers {
+            let path = &found[&key(n)];
+            assert_eq!(path, &format!("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/f{n}"));
+        }
+
+        // The home folder has the empty path, and an unknown key has none.
+        keys = vec!["root".into(), key(3), key(9_999), "no key".into()];
+        let found = home::paths(&pool, &keys).await.unwrap();
+        let expected = [("root".to_string(), ""), (key(3), "d1/d2/d3")];
+        assert_eq!(
+            found,
+            expected.map(|(key, path)| (key, path.to_string())).into()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn list_filters_by_name_part_extension_state_kind_and_dates() {
+    with_home("home_filters", |pool| async move {
+        let mut late = file(4, 1);
+        late["mtime"] = json!(T2);
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "Report folder", folder(1)),
+                add(2, "root", "other", folder(2)),
+                add(3, "root", "my REPORT.MD", file(3, 1)),
+                add(4, &key(1), "100%_done.txt", late),
+                add(5, &key(1), "1000 done.txt", file(5, 1)),
+                add(6, "root", "LICENSE", file(6, 1)),
+                add(7, "root", "back\\slash.txt", file(7, 1)),
+            ],
+        )
+        .await;
+        insert_read_file(&pool, 8, &key(2), "read.md").await;
+        insert_read_file(&pool, 9, &key(2), "gone.md").await;
+        applied(&pool, 1, vec![gone(9)]).await;
+
+        for (call, expected) in [
+            (json!({"name": "rEpOrT"}), &[1, 3][..]),
+            (json!({"name": ""}), &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            // Not patterns.
+            (json!({"name": "%"}), &[4]),
+            (json!({"name": "_"}), &[4]),
+            (json!({"name": "\\"}), &[7]),
+            (json!({"name": "100%"}), &[4]),
+            (json!({"ext": "md"}), &[3, 8, 9]),
+            (json!({"ext": "MD", "name": "report"}), &[3]),
+            (json!({"ext": ""}), &[6]),
+            (json!({"state": "mapped"}), &[3, 4, 5, 6, 7]),
+            (json!({"state": "current"}), &[8]),
+            (json!({"state": "gone"}), &[9]),
+            (json!({"kind": "folder"}), &[1, 2]),
+            (json!({"kind": "file", "folder": key(1)}), &[4, 5]),
+            // A folder has no state, so this asks for nothing that exists.
+            (json!({"kind": "folder", "state": "mapped"}), &[]),
+            (
+                json!({"folder": key(1), "below": true, "kind": "folder", "ext": "md"}),
+                &[],
+            ),
+            // `from` is included and `to` is not, and a part of a time will do.
+            (json!({"date_field": "mtime", "from": T2}), &[4]),
+            (
+                json!({"date_field": "mtime", "to": T2}),
+                &[3, 5, 6, 7, 8, 9],
+            ),
+            (
+                json!({"date_field": "mtime", "from": "2026-12-24T11", "to": "2026-12-25"}),
+                &[4],
+            ),
+            (
+                json!({"date_field": "mtime", "from": "2026-12", "name": "done"}),
+                &[4, 5],
+            ),
+            // The rows inserted by hand were first seen at T1.
+            (
+                json!({
+                    "date_field": "first_seen",
+                    "from": "2026-12-24T10:11:12.1", "to": "2026-12-24T10:11:12.2",
+                }),
+                &[8, 9],
+            ),
+            // Only a gone row has the date, so `to` alone finds no other.
+            (json!({"date_field": "gone_at", "to": "9999"}), &[9]),
+            (json!({"date_field": "gone_at"}), &[9]),
+            (
+                json!({"folder": key(1), "below": true, "name": "DONE", "ext": "txt"}),
+                &[4, 5],
+            ),
+        ] {
+            let expected: Vec<String> = expected.iter().copied().map(key).collect();
+            let reply = listed(&pool, call.clone()).await;
+            assert_eq!(column(&reply, "_key"), expected, "{call}");
+            assert_eq!(reply["revision"], 2, "{call}");
+        }
+        // A cursor goes on inside a filter.
+        let reply = listed(&pool, json!({"state": "mapped", "limit": 2})).await;
+        assert_eq!(reply["next"], json!(format!("files:{}", key(4))));
+        let call = json!({"state": "mapped", "cursor": reply["next"]});
+        assert_eq!(
+            column(&listed(&pool, call).await, "_key"),
+            [key(5), key(6), key(7)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_never_passes_one_mebibyte() {
+    with_home("home_page_bytes", |pool| async move {
+        applied(&pool, 0, vec![add(1, "root", "d", folder(1))]).await;
+        let numbers = 100..2_100;
+        let docs: Vec<Value> = numbers
+            .clone()
+            .map(|n| {
+                let mut doc = big_file(n, &key(1));
+                let name = format!("{n:0>251}.txt");
+                doc["entry"] = json!(format!("{}/{name}", key(1)));
+                doc["name"] = json!(name);
+                doc
+            })
+            .collect();
+        insert(&pool, FILES, &docs).await;
+        let docs: Vec<Value> = numbers.map(|n| edge(FILES, n, &key(1))).collect();
+        insert(&pool, CONTAINS, &docs).await;
+
+        let first = listed(&pool, json!({"folder": key(1), "limit": 2000})).await;
+        let rows = first["rows"].as_array().unwrap();
+        let size = serde_json::to_string(rows).unwrap().len();
+        assert!(size <= 1024 * 1024, "{size}");
+        // Full to within one row, so the page was cut by its size.
+        assert!(size > 1024 * 1024 - 2_000, "{size}");
+        let last = rows.last().unwrap()["_key"].as_str().unwrap();
+        assert_eq!(first["next"], json!(format!("files:{last}")));
+
+        // The next page starts at the first row that was cut off.
+        let call = json!({"folder": key(1), "limit": 2000, "cursor": first["next"]});
+        let second = page(&listed(&pool, call).await);
+        assert_eq!(rows.len() + second.len(), 2_000);
+        assert_eq!(second[0]["_key"], json!(key(100 + rows.len() as u32)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn list_on_a_database_without_the_schema_names_the_schema_file() {
+    with_temp_db("home_list_absent", Fixtures::Empty, |pool| async move {
+        let below = json!({"folder": key(1), "below": true});
+        let mut errors = vec![
+            home::revision(&pool).await.unwrap_err(),
+            home::paths(&pool, &[key(1)]).await.unwrap_err(),
+        ];
+        for call in [
+            json!({}),
+            json!({"folder": key(1)}),
+            json!({"path": "a"}),
+            below,
+        ] {
+            errors.push(try_list(&pool, call).await.unwrap_err());
+        }
+        for error in errors {
+            assert_eq!(
+                error.to_string(),
+                "this database holds no home map collections. The schema file \
+                 config/schemas/home.yaml creates them, applied on the backend host"
+            );
+            // What the service turns into the code `NOT_FOUND`.
+            assert!(
+                matches!(&error, HandlerError::Query { source, .. } if source.is_not_found()),
+                "{error:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revision_is_zero_before_the_first_batch_and_follows_apply() {
+    with_home("home_revision", |pool| async move {
+        assert_eq!(home::revision(&pool).await.unwrap(), 0);
+        // The home folder is there before its row is.
+        for call in [json!({}), json!({"path": ""}), json!({"folder": "root"})] {
+            let reply = listed(&pool, call).await;
+            assert_eq!(reply["revision"], 0);
+            assert!(page(&reply).is_empty());
+        }
+        for n in 1..=2 {
+            let ops = vec![add(n, "root", &format!("f{n}"), file(n, 1))];
+            applied(&pool, u64::from(n) - 1, ops).await;
+            assert_eq!(home::revision(&pool).await.unwrap(), u64::from(n));
+            assert_eq!(listed(&pool, json!({})).await["revision"], n);
+        }
     })
     .await;
 }
