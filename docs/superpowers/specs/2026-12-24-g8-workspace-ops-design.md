@@ -67,7 +67,7 @@ The owner's decisions this design rests on:
 - **Since s11 each credential has a name, and no handler sees it.** The transport sets `policy.caller` (`service.rs:79`, `mcp_clients.rs:235`). It reaches the log (`mcp_server.rs:1203`). The handler gets the pool, the config and the command (`service.rs:500`).
 - **One place already puts transport authority onto a command.** `apply_transport_authority` sets the attach scope on `db.figure`, in a field the wire skips (`service.rs:217`).
 - **A command has one tier, and a network client has two choices.** The tier is matched per command (`dispatch.rs:1120`). A client is `read` or `provision`, and neither reaches admin (`mcp_clients.rs:31`).
-- **s34, in review, holds a client with an account to its own database.** On branch `feat/s34-mcp-accounts`, `mcp_clients.rs` refuses two entries that share an account, and refuses a second entry on an account's database.
+- **s34, on main since 2026-12-24 (pull request 288), holds a client with an account to its own database.** `mcp_clients.rs` refuses two entries that share an account, and refuses a second entry on an account's database.
 - **`hades_workspace` is a taken name.** It holds a database's embedding profile (`embedding_profile/store.rs:25`).
 
 ## Approaches
@@ -286,7 +286,7 @@ Every write and every decision appends one event to `hades_ws_events`, in the sa
 | `task_create`, `task_update` | Stay at agent tier for every other client. An agent entry is refused them, because they write outside the workspace collections (part 3) |
 | `workspace.read`, `workspace.write`, `workspace.decide` | New |
 
-The reading desk and the workspace do not meet in g8. A reading session is opened by `reading.open`, which is admin tier (`dispatch.rs:1127`). Only the Unix socket reaches that tier, and g7 gives the socket's `hades` account no access to a user's database. So no user's database can hold a reading session until g9 or g10 changes that.
+The reading desk and the workspace do not meet in g8. A reading session is opened by `reading.open`, which is admin tier (`dispatch.rs:1127`). Only the Unix socket reaches that tier, and g7 gives the socket's `hades` account no access to a user's database. So no user's database can hold a reading session. g9 does not change that. Its pick `read-first` removes the reading desk with the tunnel viewer until g10.
 
 ### 9. The agent's own ArangoDB account
 
@@ -318,7 +318,7 @@ Each grant names its collection. No grant follows the `hades_ws_` prefix. So a l
 - ArangoDB then refuses an agent's write to any graph collection, whatever HADES allowed.
 - The account cannot create a collection. So `hades user` makes the four workspace collections and the `notes` graph, and sets the grants.
 
-**What this adds to s34 and s35.** s34's loader refuses the same `arango_user` on two entries. It also refuses a second entry that names an account's database (on the s34 branch, `mcp_clients.rs:185` and `mcp_clients.rs:203`). s35 builds one ArangoDB account for each user. All three stay as they are. The agent account is not a second entry on the user's database. It is one more field on the user's own entry. s35 is built as its plan says, and build step 3 adds what follows.
+**What this adds to s34 and s35.** s34's loader refuses the same `arango_user` on two entries. It also refuses a second entry that names an account's database (on main, `mcp_clients.rs:185` and `mcp_clients.rs:203`). s35 builds one ArangoDB account for each user. All three stay as they are. The agent account is not a second entry on the user's database. It is one more field on the user's own entry. s35 is built as its plan says, and build step 3 adds what follows.
 
 In the clients file loader:
 
@@ -369,7 +369,7 @@ The same note sits on s23 and falls with it. It returns only if a user is ever g
 
 ## What later goals ask of the workspace operations
 
-The g10, g11 and g12 designs each list what they need from g8. This table answers each need, by its number in that design. "In g8" means it is in the operation set from the start, because adding it later would change a stored shape or a wire shape. "Theirs to add" means the later goal's own build step adds it, and the last column says what g8 leaves open for that. "Conflicts" means it cannot hold with g8 as designed.
+The g10, g11 and g12 designs each list what they need from g8. This table answers each need, by its number in that design. "In g8" means it is in the operation set from the start, because adding it later would change a stored shape or a wire shape. "Theirs to add" means the later goal's own build step adds it, and the last column says what g8 leaves open for that. "Conflicts" means it cannot hold with g8 as designed. The last two rows were settled after this design was approved, and neither is a numbered need.
 
 | Need | Asks | Answer | What g8 does, or leaves open |
 | --- | --- | --- | --- |
@@ -406,8 +406,10 @@ The g10, g11 and g12 designs each list what they need from g8. This table answer
 | The workspace's own notes as an ordered list with their authors | g12, 12 | In g8 | Build step 1. `state` returns entries oldest first, takes a filter by kind, and names who added each |
 | A limit on live entries in one workspace | g12, 13 | In g8 | Build step 1. 5,000 live entries (part 4) |
 | Delete is allowed again after a save is retracted | g12, 14 | In g8 | Part 5 says so for every retracted proposal. Build step 2 |
+| The `workspace` line of the hook packet | g9, 5.5 | Theirs to add | g8 sets out no packet line and stores no view. g10's last build (s54) writes the line, inside g9's envelope and rule |
+| A commit or a retract marks g11's folder summary as old | g11, call 22 | Theirs to add | The call sits in g8's decide code, after a commit or a retract of any kind. g11's s56 adds it, so s56 waits on s40 |
 
-No need conflicts with g8 as designed. Nine answers are "In g8". Seven of those are in build step 1, and two are in build step 2. Twenty-three are the later goal's to add. The one that came nearest to a conflict is g10's `field` draft, because its commit changes a row. It holds under the three conditions in its row.
+No need conflicts with g8 as designed. Nine answers are "In g8". Seven of those are in build step 1, and two are in build step 2. Twenty-five are a later goal's to add. The one that came nearest to a conflict is g10's `field` draft, because its commit changes a row. It holds under the three conditions in its row.
 
 ## Decided
 
@@ -418,15 +420,17 @@ Todd picked both on the hub on 2026-12-24. No choice of this design's own is ope
 | `g8-where-data-lives` | Where do workspaces, entries, proposals and history live? | `own-database`. In the user's one database, in four `hades_ws_` collections beside the graph. A second database for each user was turned down |
 | `g8-agent-wall` | Should ArangoDB itself refuse an agent's write to the graph, or is the HADES tier check enough? | `agent-account`. Each user gets a second ArangoDB account for its agents, read-only on the graph and read-write on the workspace collections. Todd confirmed this pick when he was asked a second time. The tier check alone was turned down |
 
+A choice from the plan for build step 1, picked on the hub on 2026-12-24 at 2:41 PM: `g8s1-tool-shape`, how many MCP tools carry the workspace operations. The pick is `one-per-operation`. Three tools with a nested operation argument were turned down.
+
 ## Calls of mine
 
-Todd has not ruled on these. The plan for build step 1 follows them. Each can still be changed.
+The owner approved this design with these calls in it and ruled on one of them alone, call 5. The plan for build step 1 follows them.
 
 1. **The person and the agent are two client entries.** CLAUDE.md's rule is that authority comes from the transport, never from request bytes. g7 left separate tokens for one user to g9, and g8 cannot work without them.
 2. **An agent entry gets what `--mcp-guided-reading` gives a client today:** no ingest and no direct graph write. Until the front end holds the person's credential, an ingest over MCP uses the person's token.
 3. **The person's entry holds the workspace and commit tiers whatever its `tier` says.** `read` and `provision` keep their meaning: ingest, schema and direct graph writes.
 4. **A client with no account gets no workspace write.** A workspace belongs to a user's database.
-5. **Three commands, one per tier,** with the operation as a field. Whether MCP shows three tools or one per operation is left to the plan. The plan for build step 1 shows one tool for each operation.
+5. **Three commands, one per tier,** with the operation as a field. MCP shows one tool for each operation. The plan for build step 1 put that to the owner as `g8s1-tool-shape`, and the pick is under "Decided".
 6. **The prefix is `hades_ws_`.** `hades_workspace` is taken.
 7. **The reading desk is not changed.** g10 designs the document view on these operations and decides what becomes of the desk.
 8. **A commit lands in an authored graph made by `kg_create`.** The default one is named `notes`. One graph per database keeps a user's projects linkable.
@@ -473,25 +477,27 @@ Todd has not ruled on these. The plan for build step 1 follows them. Each can st
 - **On VM 180,** with check users dropped after: the isolated checks again over real MCP, with two tokens per user and both proxies in the path.
 - **The real user,** last: Claude Code on the laptop holds the `reader` credential. It adds a pin and proposes a link in a workspace. Its commit is refused. A check script that holds the `laptop` credential commits it. `graph_neighbors` shows the link.
 
-## Proposed build steps
+## Build steps
 
-1. **Person and agent credentials, and the workspace store.** `agent_of`, the caller stamped on each command, the two tiers, the four collections, three read operations (list, state and history), the seven write operations that are not proposals, and delete. `hades user agent add` and `agent remove`, for the clients file entry and the token only. An agent's calls log in as its user's account in this step.
+The owner approved this design on the hub on 2026-12-24 at 2:39 PM. The hub holds the four steps as s39 to s42, and each step below carries its id.
+
+1. **s39. Person and agent credentials, and the workspace store.** `agent_of`, the caller stamped on each command, the two tiers, the four collections, three read operations (list, state and history), the seven write operations that are not proposals, and delete. `hades user agent add` and `agent remove`, for the clients file entry and the token only. An agent's calls log in as its user's account in this step.
    Touches: `crates/hades-cli/src/commands/mcp_clients.rs`, `mcp_server.rs`, the `hades user` module from s35, `crates/hades-core/src/service.rs`, `dispatch.rs`, a new module under `crates/hades-core/src/`, `scripts/test_isolated_database.py`, the documents in part 12.
    Check: on the logins-on test server, the person and the agent of one user each add an entry to one workspace, and history names each credential, its role and its user. A second user sees none of it. A request that names its own caller is refused. The agent's delete is refused and erases nothing. The command table test of "Checks" passes.
-2. **Propose, revise, commit, decline and retract.** The proposal store, the `proposals` read, the commit transaction through the `kg_add_node` and `kg_add_edge` code, the stamp, and a check script for the person's side.
+2. **s40. Propose, revise, commit, decline and retract.** The proposal store, the `proposals` read, the commit transaction through the `kg_add_node` and `kg_add_edge` code, the stamp, and a check script for the person's side.
    Touches: the new module, `crates/hades-core/src/dispatch.rs`, `service.rs`, `crates/hades-cli/src/commands/mcp_server.rs`, `mcp_protocol_tests.rs`, a new `scripts/check_workspace_ops.py` modeled on `scripts/check_mcp_workflow.py`.
    Check: the agent proposes a note and a link, and its commit is refused and writes nothing. The person's commit writes both, a repeat returns the same ids, and a commit broken part way leaves no row and a pending proposal.
-3. **The agent's own ArangoDB account.** `agent_account` on the user's entry and its loader rules, the password file, the collection grants, the pool an agent's calls run on, and what `hades user` gains in part 9.
+3. **s41. The agent's own ArangoDB account.** `agent_account` on the user's entry and its loader rules, the password file, the collection grants, the pool an agent's calls run on, and what `hades user` gains in part 9.
    Touches: the `hades user` module, `crates/hades-cli/src/commands/mcp_accounts.rs` from s34, `mcp_clients.rs`, `mcp_server.rs`, `crates/hades-core/src/test_support.rs`, `deploy/systemd/README.md`, `docs/mcp-deployment.md`, the logins-on tests.
    Check: with the HADES tier check bypassed, ArangoDB refuses the agent account's write to a graph collection and accepts its write to a workspace collection. An agent entry whose user has no agent account stops startup. `hades user list` shows the account and its grants.
-4. **Deploy g8 on VM 180 with the laptop's two credentials.** The laptop gets its agent credential, and Claude Code's MCP entry moves to it.
+4. **s42. Deploy g8 on VM 180 with the laptop's two credentials.** The laptop gets its agent credential, and Claude Code's MCP entry moves to it.
    Touches: the deployment only, and its runbook.
    Check: the last two items of "Checks".
 
 ## Assumes from other goals
 
 - **g7 (s34 to s36):** each user has an account, a database and a client entry. `hades user` exists. VM 180 runs with accounts required. s35 builds one ArangoDB account for each user. g8 adds to `hades user` in build steps 1 and 3. Two s35 rules widen in build step 1: `rotate` with a token file accepts an agent entry, and `remove` of a user removes its agent entries too. s35 has one open choice, the default schema (`s35-default-schema`). Build step 1 does not depend on it.
-- **g9:** the front end and Claude Code present different credentials. The front end's maps to the person's entry and Claude Code's to an agent entry, whatever form the credential takes. The hook tells the agent which workspace is open and what the person is pointing at. g8 stores neither. When the viewer moves to MCP, the person's reading desk commands (admin tier today, `dispatch.rs:1127`) need the commit tier. g9 removes the Codex chat: the `reading/chat/` folder, the `reading_exchange_context` tool and the two commands behind it. g8 uses none of them and is the same with or without them. g9 adds a certificate to both kinds of entry, and has `agent add` write a folder of files for the agent's machine. Four g9 choices are open. `g9-cert-issuer` and `g9-cert-and-token` set which files `agent add` writes beside the token. `g9-tunnel-retire`, picked as `desk-in-g9`, would put the reading desk on the commit tier in g9, after build step 1. `g9-paired-sessions` changes nothing here.
+- **g9:** the front end and Claude Code present different credentials. The front end's maps to the person's entry and Claude Code's to an agent entry, whatever form the credential takes. The hook tells the agent which workspace is open and what the person is pointing at. g8 stores neither. The person's reading desk commands are admin tier today (`dispatch.rs:1127`), and they would need the commit tier to move to MCP. g9 removes the Codex chat: the `reading/chat/` folder, the `reading_exchange_context` tool and the two commands behind it. g8 uses none of them and is the same with or without them. g9 adds a certificate to both kinds of entry, and has `agent add` write a folder of files for the agent's machine. The owner ruled g9's four choices on 2026-12-24. `g9-cert-issuer` is `pinned-self-signed` and `g9-cert-and-token` is `both`, so the folder holds a certificate that signs itself and its key beside the token. `g9-tunnel-retire` is `read-first`: the reading desk goes with the tunnel viewer until g10, so g9 puts no reading desk command on the commit tier. `g9-paired-sessions` is `picked-in-front-end` and changes nothing here.
 - **g10:** the highlight kind of entry, with its fields and its check against the stored text. Palettes, which are data in `hades_schema`, with one for each workspace. Whether a highlight alone carries a proposal. The `field` draft kind. The one workspace panel. What becomes of the reading desk.
 - **g11:** "add to workspace" is the add operation with items, up to 100 in one call.
 - **g12:** saving a workspace is a new draft kind with its own commit. What gets embedded. A file dropped into a workspace. The placement pass as a third kind of caller.
@@ -501,14 +507,14 @@ Todd has not ruled on these. The plan for build step 1 follows them. Each can st
 ## Not verified
 
 - I ran no build, no test, no database and no service. Every claim about the code comes from reading it at main `60b5c6a`. The two s34 lines in part 9 were read on branch `feat/s34-mcp-accounts` at `5ba05c2`.
-- s34 is on a branch in review. I read it there. Its names can change before it merges.
+- s34 merged into main on 2026-12-24 as `91e312b` (pull request 288). The two lines part 9 cites are the same there. Nothing else of the merged code was read again.
 - s35 is being built on another branch. I read its plan and none of its code. The `hades user` commands this design extends do not exist yet.
 - That ArangoDB accepts a grant on one collection for an account that holds `ro` on the database, through the call s35's root backend would gain.
 - Whether 5,000 live entries fit one save transaction (g12). The number was not measured.
-- The three conditions on g10's `field` draft, and the one on g10's eleventh need, are g8's side only. The g10 design has not taken them up.
+- The g10 design takes up the three conditions on its `field` draft, and the one on its eleventh need, as of `e9f3b6e`. No code holds them yet.
 - Whether the `notes` graph of build step 2 depends on s35's open choice of a default schema.
 - The grant rules in part 9 come from the ArangoDB 3.12 manual. Nothing was run to confirm that a stream transaction honors a collection grant, or that a collection grant can be set before the collection exists.
 - That the deployed proxies pass a write from an account with `ro` on the database. g7 found that they pass the login header through. It was not tested here.
 - Whether the reading desk's hash chain code can be shared as it is.
 - Whether `kg_create`'s fixed end collections are enough once g13 adds folder and file nodes.
-- The g9, g10, g11, g12 and g13 designs are drafts written at the same time as this one. I read the g9 draft. Of g10 (at `5094ac5`), g11 (at `95741ff`) and g12 (at `7576693`) I read the "Needs from g8" sections and the parts they point at. Of g13 I read only the lines that name g8. Any of them can change.
+- The g9 and g13 designs were written at the same time as this one and are approved, g9 at `1cba4ca` and g13 at `3769890`. I read g9 as a draft, and of g13 only the lines that name g8. The g10, g11 and g12 designs are drafts. Of g10 (at `5094ac5`), g11 (at `95741ff`) and g12 (at `7576693`) I read the "Needs from g8" sections and the parts they point at. Each was revised after that, g10 at `e9f3b6e`, g11 at `bf1d15f` and g12 at `7496a49`, and can change again. The last two rows of the needs table come from those later commits.
