@@ -416,6 +416,20 @@ impl PoolCache {
         Ok(entry)
     }
 
+    /// The context `db.create_database` runs in on the shared login. Its
+    /// handler takes the connection settings and the login from the config and
+    /// sets the name to `_system` itself, so that is the name given here: no
+    /// served database is involved, and an owned endpoint default does not
+    /// block an unrelated name (s34). The name being created is checked by the
+    /// service layer. Not cached, so no later call can be handed this pool.
+    fn creation_entry(&self) -> Result<DbEntry, String> {
+        let mut config = self.base_config.clone();
+        config.apply_cli_overrides(Some("_system"), None);
+        let pool = ArangoPool::from_config(&config)
+            .map_err(|e| format!("failed to open a connection to create a database: {e}"))?;
+        Ok((Arc::new(config), Arc::new(pool)))
+    }
+
     /// The database of a client with an account: its own, or a refusal (g7).
     /// It takes no `self`, so nothing the endpoint serves can widen it.
     fn held_name(target: &DbTarget) -> Result<&str, String> {
@@ -526,6 +540,17 @@ pub(crate) trait Dispatcher: Send + Sync + 'static {
         policy: ConnectionPolicy,
         payload: Vec<u8>,
     ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>>;
+
+    /// [`Self::dispatch`] for `db.create_database` alone, the one command that
+    /// is not about a database this endpoint serves (s34).
+    fn dispatch_creation(
+        &self,
+        target: DbTarget,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+        self.dispatch(target, policy, payload)
+    }
 }
 
 /// Resolves the database through the pool cache and runs the frame through
@@ -548,6 +573,25 @@ impl Dispatcher for ArangoDispatcher {
                 .entry_for(&target)
                 .await
                 .map_err(DispatchError::Refused)?;
+            Ok(service::handle_request(&pool, &config, policy, &payload, REQUEST_TIMEOUT).await)
+        }
+        .boxed()
+    }
+
+    fn dispatch_creation(
+        &self,
+        target: DbTarget,
+        policy: ConnectionPolicy,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<DaemonResponse, DispatchError>> {
+        // A client with an account keeps its own context: it creates nothing,
+        // and must not get one on the shared login on the way to that refusal.
+        if target.account.is_some() {
+            return self.dispatch(target, policy, payload);
+        }
+        let pools = self.pools.clone();
+        async move {
+            let (config, pool) = pools.creation_entry().map_err(DispatchError::Refused)?;
             Ok(service::handle_request(&pool, &config, policy, &payload, REQUEST_TIMEOUT).await)
         }
         .boxed()
@@ -1310,7 +1354,13 @@ impl HadesMcpServer {
             client_default: default_db,
             account,
         };
-        let dispatch = self.dispatcher.dispatch(target, policy, payload);
+        // Chosen by the command itself, so no other tool can end up in the
+        // context that skips the served-database check (s34).
+        let dispatch = if matches!(cmd, DaemonCommand::DbCreateDatabase(_)) {
+            self.dispatcher.dispatch_creation(target, policy, payload)
+        } else {
+            self.dispatcher.dispatch(target, policy, payload)
+        };
         let handle = self.gate.tracker.spawn(async move {
             // Both are released when the dispatch ends, not when the client
             // stops waiting for it.
@@ -1512,9 +1562,8 @@ impl HadesMcpServer {
         Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<CreateDatabaseArgs>,
     ) -> Result<CallToolResult, McpError> {
-        // Resolved against the endpoint's own database on purpose: the handler
-        // talks to `_system` through a second client, and the database being
-        // created cannot be in the pool cache yet.
+        // No target on purpose: the database being created is not served yet,
+        // and the handler talks to `_system`. See `Dispatcher::dispatch_creation`.
         self.run(
             "create_database",
             &parts,
@@ -2908,6 +2957,127 @@ mod tests {
                 .is_ok()
         );
         assert!(cache.entry_for(&t(Some("mcp_new"), None)).await.is_ok());
+    }
+
+    /// A stand-in for ArangoDB on a private socket: answers every request as a
+    /// created database and hands its request line and body to the test.
+    fn created_database_stub(
+        socket: &std::path::Path,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: Request| {
+            let seen = seen.clone();
+            async move {
+                let line = format!("{} {}", request.method(), request.uri().path());
+                let body = axum::body::to_bytes(request.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body = serde_json::from_slice(&body).unwrap_or_default();
+                seen.send((line, body)).unwrap();
+                axum::Json(serde_json::json!({"error": false, "code": 201, "result": true}))
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        requests
+    }
+
+    /// With the endpoint default owned by an account client, `create_database`
+    /// is about the name it is given, not about that default (s34). The wall
+    /// itself stays: no pool opens the owned database on the shared login.
+    #[tokio::test]
+    async fn an_owned_endpoint_default_does_not_block_creating_another_database() {
+        let clients = ClientSet::from_entries(vec![
+            ("laptop".into(), ClientTier::Provision, "tok-a".into()),
+            ("builder".into(), ClientTier::Provision, "tok-b".into()),
+            ("reader".into(), ClientTier::Read, "tok-c".into()),
+            ("fresh".into(), ClientTier::Provision, "tok-d".into()),
+        ])
+        .with_account("laptop", "laptop")
+        .with_default_db("laptop", "mcp_alpha")
+        .with_account("fresh", "fresh"); // an account that holds no database
+        let accounts = AccountSet::from_entries(&[
+            ("laptop", "laptop", "pw-laptop"),
+            ("fresh", "fresh", "pw-fresh"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec![],
+        });
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+
+        // Pinned to two sockets of this test, so nothing here can reach a real
+        // ArangoDB. Nothing listens on the read one.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut requests = created_database_stub(&dir.path().join("rw.sock"));
+        let mut config = HadesConfig::with_database("mcp_alpha");
+        config.database.sockets.readonly = Some(socket("ro.sock"));
+        config.database.sockets.readwrite = Some(socket("rw.sock"));
+        config.database.sockets.fallback = false;
+        let pools = Arc::new(
+            PoolCache::new(config, &[], vec!["mcp_".into()])
+                .unwrap()
+                .with_owned(policies.owned_databases()),
+        );
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher {
+                pools: pools.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let create = async |token: &str, name: &str| {
+            let (mut parts, ()) = HttpRequest::new(()).into_parts();
+            parts.extensions.insert(policies.authorize(token).unwrap());
+            let args = CreateDatabaseArgs { name: name.into() };
+            let result = server
+                .create_database(Extension(parts), Parameters(args))
+                .await
+                .unwrap();
+            (
+                result.is_error != Some(true),
+                serde_json::to_string(&result).unwrap(),
+            )
+        };
+
+        let (ok, text) = create("tok-b", "mcp_new").await;
+        assert!(ok, "{text}");
+        let (line, body) = requests.try_recv().unwrap();
+        assert_eq!(line, "POST /_db/_system/_api/database");
+        assert_eq!(body, serde_json::json!({"name": "mcp_new"}));
+
+        // Everything that refused a name before still does: an owned name, a
+        // name under no prefix, a read client, and both kinds of account client.
+        for (token, name, want) in [
+            ("tok-b", "mcp_alpha", "may not create database 'mcp_alpha'"),
+            ("tok-b", "other", "may not create database 'other'"),
+            ("tok-c", "mcp_new", "ACCESS_DENIED"),
+            ("tok-a", "mcp_new", "holds one database and creates none"),
+            ("tok-d", "mcp_new", "this client holds no database"),
+        ] {
+            let (ok, text) = create(token, name).await;
+            assert!(!ok && text.contains(want), "{name}: {text}");
+        }
+        assert!(requests.try_recv().is_err(), "a refused create was sent");
+
+        // The owned default is still closed to the shared login, named or not,
+        // and no pool on that login was left behind by the creation.
+        for named in [None, Some("mcp_alpha")] {
+            let err = pools.entry_for(&t(named, None)).await.unwrap_err();
+            assert!(err.contains("is not served by this endpoint"), "{err}");
+        }
+        {
+            let cached = pools.pools.read().await;
+            assert!(cached.keys().all(|(login, _)| login.is_some()));
+            for name in ["mcp_alpha", "_system"] {
+                assert!(!cached.contains_key(&(None, name.to_string())), "{name}");
+            }
+        }
+        // The handler names `_system` itself, so the request seen above does
+        // not show which database the context was opened on. This does.
+        let (config, pool) = pools.creation_entry().unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("_system"));
+        assert_eq!(pool.database(), "_system");
     }
 
     #[test]
