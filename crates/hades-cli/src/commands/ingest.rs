@@ -377,6 +377,15 @@ pub async fn run_unified(
     Ok(())
 }
 
+/// One report per vector collection, for the envelope's `vector_index` (s32).
+///
+/// A stub until the implementation commit: it looks at nothing and `run_unified`
+/// does not call it yet.
+#[allow(dead_code)]
+async fn index_tail(_db: &ArangoPool, _config: &HadesConfig) -> Value {
+    json!([])
+}
+
 // Unified output owns one sample, not a copy of each analyzer's list (#185).
 // Counts survive both extraction-level and aggregation-level sampling.
 /// Where a batch checkpoints: the file the daemon names for its job, else the
@@ -1098,6 +1107,42 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// A pool whose two sockets do not exist, and the config that made it.
+    fn dead_pool() -> (
+        tempfile::TempDir,
+        hades_core::db::ArangoPool,
+        hades_core::HadesConfig,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hades_core::HadesConfig::with_database("x");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = hades_core::db::ArangoPool::from_config(&config).unwrap();
+        (dir, pool, config)
+    }
+
+    /// The tail answers for every vector collection, in the order the profiles
+    /// name them, when the database answers nothing (s32).
+    #[tokio::test]
+    async fn a_dead_database_never_fails_the_ingest_tail() {
+        let (_dir, pool, config) = dead_pool();
+        let tail = super::index_tail(&pool, &config).await;
+        let reports = tail.as_array().unwrap();
+        let reported: Vec<_> = reports.iter().map(|r| r["collection"].as_str()).collect();
+        let expected: Vec<_> = hades_core::db::vector_index::vector_sources()
+            .iter()
+            .map(|source| Some(source.collection))
+            .collect();
+        assert_eq!(reported, expected, "{tail}");
+        assert!(
+            reports
+                .iter()
+                .all(|r| r["outcome"] == "failed" && r["reason"].is_string()),
+            "{tail}"
+        );
     }
 
     #[test]
