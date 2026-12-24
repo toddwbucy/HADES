@@ -6,9 +6,19 @@
 //! site the person visits, which can make the browser send requests to it.
 //! Every rule against them is in this file.
 //!
-//! [`guard`] applies them from the outside in: Host, reply headers, the
+//! [`guard`] applies them from the outside in: the reply headers, Host, the
 //! one-time link and the cookie, writes, the stale tab, and then the route. The
-//! reply headers are on every answer, a refused Host included.
+//! reply headers are outermost, so they are on every answer, a refused Host
+//! included.
+//!
+//! One limit of the cookie: browsers do not separate cookies by port. A server
+//! that another local user runs on another port of the same loopback name, and
+//! that the person opens in the same browser, receives the viewer's cookie, and
+//! can then send it to the viewer with whatever other headers it chooses, so
+//! the gates above do not hold against it. `SameSite` does not stop this,
+//! because ports of one host are one site, and `HttpOnly` does not, because it
+//! hides the cookie from scripts and not from servers. The cookie stops working
+//! when the viewer's process ends.
 
 #![allow(dead_code)] // used from the next task on (g9 step 2)
 
@@ -145,7 +155,9 @@ fn secret() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Length-independent, content-constant-time byte comparison.
+/// Compares two byte strings in time that does not depend on their content, for
+/// equal lengths. Unequal lengths return at once, which tells nothing: the
+/// secrets' length is fixed and public.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -337,6 +349,11 @@ mod tests {
             )
             .route("/api/start", get(|| async { "start" }))
             .fallback(|| async { "inner fallback" });
+        viewer_over(inner, writes)
+    }
+
+    /// The guard around `inner`, with what the printed link says.
+    fn viewer_over(inner: Router, writes: Arc<AtomicUsize>) -> Viewer {
         let access = Access::new(SocketAddr::from(([127, 0, 0, 1], PORT)), DATABASE.into());
         let link = access.link();
         let open = link
@@ -702,9 +719,52 @@ mod tests {
         assert_eq!(fetch(&viewer.app, "/", &[cookie]).await.body, "page");
     }
 
+    /// Every reply has each of these once, whatever its status.
+    fn assert_reply_headers(status: StatusCode, headers: &axum::http::HeaderMap) {
+        const EXPECTED: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+        for (name, value) in [
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("content-security-policy", EXPECTED),
+        ] {
+            let got: Vec<_> = headers.get_all(name).iter().collect();
+            assert_eq!(got, [value], "{status} {name}");
+        }
+    }
+
+    /// The test router above has its own fallback. A router without one gets
+    /// axum's own 404 and 405, which the gates and the headers must cover too.
+    #[tokio::test]
+    async fn the_gates_cover_a_router_with_no_fallback() {
+        let inner = Router::new().route("/", get(|| async { "page" }));
+        let viewer = viewer_over(inner, Arc::default());
+
+        for (method, path) in [(Method::GET, "/none"), (Method::POST, "/")] {
+            let reply = send(&viewer.app, method, path, &[]).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_reply_headers(reply.status, &reply.headers);
+        }
+
+        let pair = sign_in(&viewer).await;
+        let cookie = ("cookie", pair.as_str());
+        let unknown = fetch(&viewer.app, "/none", &[cookie]).await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        assert_reply_headers(unknown.status, &unknown.headers);
+
+        let origin = format!("http://{HOST}");
+        let write = [
+            cookie,
+            ("origin", origin.as_str()),
+            ("x-hades-workspace", "1"),
+        ];
+        let refused = send(&viewer.app, Method::POST, "/", &write).await;
+        assert_eq!(refused.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_reply_headers(refused.status, &refused.headers);
+    }
+
     #[tokio::test]
     async fn every_reply_carries_the_policy() {
-        const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
         let viewer = viewer();
         let opened = fetch(&viewer.app, &viewer.open, &[]).await;
         let pair = opened.headers[header::SET_COOKIE].to_str().unwrap();
@@ -737,15 +797,7 @@ mod tests {
             [200, 200, 401, 403, 409, 421]
         );
         for (status, headers) in &replies {
-            for (name, value) in [
-                ("cache-control", "no-store"),
-                ("x-content-type-options", "nosniff"),
-                ("referrer-policy", "no-referrer"),
-                ("content-security-policy", POLICY),
-            ] {
-                let got: Vec<_> = headers.get_all(name).iter().collect();
-                assert_eq!(got, [value], "{status} {name}");
-            }
+            assert_reply_headers(*status, headers);
         }
     }
 
