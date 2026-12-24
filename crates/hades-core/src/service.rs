@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use crate::config::HadesConfig;
 use crate::db::ArangoPool;
 use crate::dispatch::{
-    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
+    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError, WriteScope,
 };
 use crate::figures::AttachScope;
 use crate::workspace::{Caller, CallerRole};
@@ -541,6 +541,22 @@ async fn handle_request_in_span(
     };
     if !permitted {
         let message = tier_refusal(&cmd, &policy, session, pool.database());
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+    }
+
+    // An agent's credential writes nothing but the workspace collections,
+    // whatever tier a command was given (g8). The task board's writes are agent
+    // tier, so the check above lets them through, and until agents hold
+    // database accounts of their own ArangoDB would take them as the user's.
+    // It reads the role and nothing else: every other caller keeps what its
+    // tier gives it.
+    if policy.role == CallerRole::Agent && cmd.write_scope() == WriteScope::Other {
+        let message = format!(
+            "an agent credential writes only the workspace collections of database '{}'. \
+             '{}' writes outside them.",
+            pool.database(),
+            cmd.wire_name(),
+        );
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
@@ -2498,6 +2514,33 @@ pub(crate) mod workspace_gate_tests {
         policy
     }
 
+    /// `client` on a guided reading endpoint, which provisions with a prefix
+    /// and no ingest root. The attach roots default to the ingest roots, so
+    /// they are empty too.
+    fn guided(mut client: ConnectionPolicy) -> ConnectionPolicy {
+        client.guided_reading = true;
+        client.provisioning.ingest_roots = Vec::new();
+        client.attach_roots = Vec::new();
+        client
+    }
+
+    /// The read tier clients as the MCP endpoint builds them: without an
+    /// account and with one, each on a plain and on a guided endpoint.
+    fn readers() -> [ConnectionPolicy; 4] {
+        let mut shared = ConnectionPolicy::agent_only();
+        shared.caller = Some("desk".into());
+        shared.reserved_databases = vec!["laptop_kb".into()];
+        let mut account = ConnectionPolicy::agent_only();
+        account.caller = Some("laptop".into());
+        account.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        [
+            shared.clone(),
+            guided(shared),
+            account.clone(),
+            guided(account),
+        ]
+    }
+
     #[tokio::test]
     async fn a_client_without_an_account_writes_no_workspace() {
         // Review Focus 5.
@@ -2524,7 +2567,7 @@ pub(crate) mod workspace_gate_tests {
     /// `max_tier` and `database_scope` stay as `base` has them, and the calling
     /// test varies them. It never changes two fields together, so a client that
     /// really holds several, as a provisioning one does, is a case of its own.
-    fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
+    pub(crate) fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
         let changes: [fn(&mut ConnectionPolicy); 15] = [
             |_| {},
             |p| p.allow_provisioning = true,
@@ -2565,8 +2608,17 @@ pub(crate) mod workspace_gate_tests {
             let mut owner = base.clone();
             owner.database_scope = DatabaseScope::Own(Some("fixture".into()));
             policies.push(owner);
-            for mut client in [provisioner(), account_provisioner()] {
+            for mut client in [
+                provisioner(),
+                account_provisioner(),
+                guided(provisioner()),
+                guided(account_provisioner()),
+            ] {
                 assert!(client.permits_database("fixture"));
+                client.workspace = grant;
+                policies.push(client);
+            }
+            for mut client in readers() {
                 client.workspace = grant;
                 policies.push(client);
             }

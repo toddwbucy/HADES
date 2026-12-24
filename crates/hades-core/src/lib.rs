@@ -2,6 +2,9 @@ pub mod batch;
 pub(crate) mod canonical_json;
 pub mod chunking;
 pub mod code;
+/// Every command's tier and write scope, one row each (g8). Tests only.
+#[cfg(test)]
+mod command_table;
 pub mod config;
 pub mod daemon_client;
 pub mod db;
