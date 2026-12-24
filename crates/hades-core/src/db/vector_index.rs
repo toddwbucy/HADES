@@ -541,7 +541,7 @@ async fn apply_rule(
     }
 }
 
-/// Build the index `report.vectors` calls for, then drop every other one.
+/// Build the index `report.vectors` calls for, then drop the ones it replaces.
 ///
 /// `standing` is what is on the field now. It stays until the new index is
 /// ready, unless the server will not make the new one beside it.
@@ -655,8 +655,12 @@ async fn build(
         Settled::Ready(indexes) => {
             report.index = Some(name);
             report.n_lists = Some(lists);
-            for other in indexes.iter().filter(|index| index.id != new.id) {
-                drop_vector_index(pool, &other.id).await?;
+            // Not one that appeared since: it is another caller's fresh build,
+            // and that caller may be dropping this one. A second ready index
+            // does no harm to a search, and the next call drops it (s32).
+            let stood_before = |index: &&IndexInfo| standing.iter().any(|old| old.id == index.id);
+            for old in indexes.iter().filter(stood_before) {
+                drop_vector_index(pool, &old.id).await?;
             }
             Ok(done)
         }
@@ -1099,6 +1103,33 @@ mod tests {
                 "DELETE index/embeddings/1"
             ]
         );
+    }
+
+    /// Another caller's index appears while this build runs. If each of two
+    /// callers dropped the other's, none would be left (s32).
+    #[tokio::test]
+    async fn a_build_drops_only_the_index_that_stood_before_it() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let ours = vector(2, "hades_vec_128", json!({}));
+        let theirs = vector(3, "hades_vec_130", json!({}));
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                created(2, "hades_vec_128", true),
+                listed(&[old, ours, theirs]),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(told(&report), ("rebuilt", None));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+        let drop_old = "DELETE index/embeddings/1";
+        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST, drop_old]);
     }
 
     #[tokio::test]
