@@ -156,12 +156,7 @@ impl Draft {
 impl NodeDraft {
     fn check(&self, workspace: &str) -> Result<(), HandlerError> {
         let nodes = check_graph(&self.graph)?;
-        if !(1..=MAX_NODE_LABEL_BYTES).contains(&self.label.trim().len()) {
-            return Err(invalid(
-                "draft.label",
-                format!("1 to {MAX_NODE_LABEL_BYTES} bytes"),
-            ));
-        }
+        check_filled("draft.label", &self.label, MAX_NODE_LABEL_BYTES)?;
         check_text("draft.text", &self.text)?;
         check_evidence(workspace, &self.evidence)?;
         check_statements("draft.is", &self.is, &self.evidence)?;
@@ -233,12 +228,11 @@ fn check_statements(
         ));
     }
     for (i, statement) in statements.iter().enumerate() {
-        if !(1..=MAX_LINE_BYTES).contains(&statement.text.len()) {
-            return Err(invalid(
-                format!("{name}[{i}].text"),
-                format!("1 to {MAX_LINE_BYTES} bytes"),
-            ));
-        }
+        check_filled(
+            &format!("{name}[{i}].text"),
+            &statement.text,
+            MAX_LINE_BYTES,
+        )?;
         if let Some(entry) = &statement.entry
             && !evidence.contains(entry)
         {
@@ -247,6 +241,15 @@ fn check_statements(
                 format!("'{entry}' is not in this draft's evidence"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Text that says something, measured as sent. The draft is stored as sent, so
+/// a bound on the trimmed text would let padding through (g8).
+fn check_filled(name: &str, text: &str, max: usize) -> Result<(), HandlerError> {
+    if text.trim().is_empty() || text.len() > max {
+        return Err(invalid(name, format!("1 to {max} bytes")));
     }
     Ok(())
 }
@@ -445,7 +448,8 @@ mod tests {
     #[test]
     fn is_and_is_not_are_lists_of_statements() {
         for field in ["is", "is_not"] {
-            assert!(serde_json::from_value::<Draft>(node(json!({field: "plain"}))).is_err());
+            let error = check(node(json!({field: "plain"}))).unwrap_err();
+            assert!(error.contains("expected a sequence"), "{error}");
         }
         let draft = node(json!({
             "is": [{"text": "one"}, {"text": "two", "entry": entry(1)}],
@@ -523,6 +527,28 @@ mod tests {
             );
             let held = json!({"inferred": true, "rationale": "both name one method"});
             assert_eq!(check(draft(held)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_label_is_measured_as_sent() {
+        let padded = |spaces: usize| node(json!({"label": format!("x{}", " ".repeat(spaces))}));
+        assert_eq!(check(padded(199)), Ok(()));
+        for spaces in [200, 65_000] {
+            refused(padded(spaces), "draft.label", "1 to 200 bytes");
+        }
+    }
+
+    #[test]
+    fn a_blank_statement_is_refused() {
+        for field in ["is", "is_not"] {
+            for blank in [" ", " \n\t"] {
+                refused(
+                    node(json!({field: [{"text": blank}]})),
+                    &format!("draft.{field}[0].text"),
+                    "1 to 2000 bytes",
+                );
+            }
         }
     }
 
