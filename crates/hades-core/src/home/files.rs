@@ -112,9 +112,12 @@ impl Sum {
 }
 
 /// Which folder was counted, and when a name in it last changed. A copy that the
-/// operator removes by hand, or a folder that is made anew, changes this. A file
-/// that is rewritten in place does not, and is found by the next
-/// [`OpenHome::keys`].
+/// operator removes by hand between two operations, or a folder that is made
+/// anew, changes this.
+///
+/// Two changes by hand are not noticed until the next [`OpenHome::keys`]: a file
+/// that is rewritten in place, and any change during an operation, because the
+/// mark is taken when the operation ends.
 #[derive(PartialEq, Eq)]
 struct Mark {
     device: u64,
@@ -320,8 +323,10 @@ impl UserFiles {
 fn enter(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
     if make {
         match rustix::fs::mkdirat(parent, name, Mode::RWXU) {
-            // Without this a power loss could take the new folder, and with it
-            // a copy that was reported as kept.
+            // So that a power loss does not take the new folder, and with it a
+            // copy that was reported as kept. This does not hold when the
+            // process dies between the two calls: the next call finds the folder
+            // there and does not flush the parent.
             Ok(()) => parent.sync_all()?,
             Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
@@ -700,12 +705,11 @@ impl OpenHome {
         }
         let disk = rustix::fs::fstatvfs(&self.home)
             .map_err(|error| self.failed("asking for the free space", error.into()))?;
-        disk.f_bavail
-            .saturating_mul(disk.f_frsize)
-            .checked_sub(room.written)
-            .filter(|left| *left >= self.limits.reserve)
-            .map(|_| ())
-            .ok_or_else(no_space)
+        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+        if !leaves_reserve(free, room.written, self.limits.reserve) {
+            return Err(no_space());
+        }
+        Ok(())
     }
 
     /// Put the finished file in place of the copy under `key`, in one step.
@@ -741,7 +745,8 @@ impl OpenHome {
         );
         let file = match opened {
             Ok(file) => File::from(file),
-            Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+            // `NXIO` is a socket, which cannot be opened at all.
+            Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let info = file.metadata()?;
@@ -857,7 +862,12 @@ impl OpenHome {
     /// the check, or a quota of the file system, is told as what it is.
     fn failed(&self, doing: &str, error: io::Error) -> Refusal {
         match error.kind() {
-            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => no_space(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                // The user is told, and only the operator can make room. No path:
+                // the disk is what is full, not this folder.
+                tracing::warn!(%error, "the disk of the users' files is full: {doing}");
+                no_space()
+            }
             _ => unusable(&self.folder, doing, error),
         }
     }
@@ -871,6 +881,12 @@ enum Next {
     Gone,
     /// Read no further. What was counted is not the whole folder.
     Stop,
+}
+
+/// Whether a disk with `free` bytes still has `reserve` of them after `written`.
+fn leaves_reserve(free: u64, written: u64, reserve: u64) -> bool {
+    free.checked_sub(written)
+        .is_some_and(|left| left >= reserve)
 }
 
 fn kind(stat: &Stat) -> FileType {
@@ -1013,6 +1029,28 @@ mod tests {
         ] {
             assert_eq!(MapKey::parse(text), None, "{text:?}");
         }
+
+        // Of the right length, so that only the rule on characters refuses them.
+        let hex = &KEY[..26];
+        let dangerous = [
+            format!("../../{hex}"),
+            format!("/{hex}aaaaa"),
+            format!("{hex}/../aa"),
+            format!("{hex}aaaa.."),
+            format!("{hex}aaaaa\0"),
+            format!("{hex}aaaaa\n"),
+            format!("{hex}aaaaag"),
+            // Two bytes, which make 32 with the others.
+            format!("{hex}aaaa\u{e9}"),
+        ];
+        for text in &dangerous {
+            assert_eq!(text.len(), KEY.len(), "{text:?}");
+        }
+        let accepted: Vec<_> = dangerous
+            .iter()
+            .filter(|text| MapKey::parse(text).is_some())
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]
@@ -1422,6 +1460,37 @@ mod tests {
         fs::write(files.home().join("notes.txt"), [1; 9_000]).unwrap();
         assert_eq!(send(&home, KEY, b"a").unwrap_err().reason, "quota");
         assert_eq!(home.keys(), Ok(vec![key(OTHER)]));
+    }
+
+    #[test]
+    fn the_reserve_is_kept_to_the_byte() {
+        assert!(leaves_reserve(1_000, 100, 900));
+        assert!(!leaves_reserve(999, 100, 900));
+        // More than is free, also when nothing is held back.
+        assert!(!leaves_reserve(99, 100, 0));
+        assert!(leaves_reserve(100, 100, 0));
+        assert!(!leaves_reserve(0, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn a_socket_or_a_pipe_at_the_key_is_no_copy_and_is_replaced() {
+        let (dir, files, home) = opened(LIMITS);
+        // Bound under a short name, because a socket's path has a small limit.
+        let bound = dir.path().join("s");
+        let _socket = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+        fs::rename(&bound, files.home().join(KEY)).unwrap();
+        rustix::fs::mkfifoat(&home.home, OTHER, OWNER_ONLY).unwrap();
+
+        for text in [KEY, OTHER] {
+            assert_eq!(home.holds(&key(text), &sha(b"")), Ok(false));
+            assert_eq!(
+                home.copy_from(&key(text), &key(THIRD), &sha(b"")),
+                Ok(false)
+            );
+            assert_eq!(send(&home, text, b"copy"), Ok(Progress::Kept));
+            assert_eq!(home.holds(&key(text), &sha(b"copy")), Ok(true));
+        }
+        assert_eq!(names(&files.home()), [KEY, OTHER]);
     }
 
     #[test]
