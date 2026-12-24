@@ -15,7 +15,7 @@ use crate::config::HadesConfig;
 #[cfg(test)]
 use crate::cursor_mock;
 use crate::db::{ArangoError, ArangoPool};
-pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
+pub(crate) use handlers::{db_graph_list, kg_create, kg_endpoint, kg_layout, kg_names};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
 const MAX_LIMIT: u32 = 1000;
@@ -3784,6 +3784,40 @@ mod handlers {
         Ok(())
     }
 
+    /// An edge of an authored graph ends at that graph's nodes, a document or a
+    /// code file. Shape only: whether the row exists is the caller's question.
+    /// `kg_add_edge` and a workspace draft share it, so the two cannot come to
+    /// differ on what a graph links (g8).
+    pub(crate) fn kg_endpoint(
+        graph: &str,
+        nodes: &str,
+        field: &str,
+        id: &str,
+    ) -> Result<(), HandlerError> {
+        let (collection, key) =
+            id.split_once('/')
+                .ok_or_else(|| HandlerError::InvalidParameter {
+                    name: field.into(),
+                    reason: "expected collection/key".into(),
+                })?;
+        if ![nodes, "documents", "codebase_files"].contains(&collection) {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: format!("collection '{collection}' is not in graph '{graph}'"),
+            });
+        }
+        if key.is_empty()
+            || key.len() > 254
+            || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
+        {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Accept user properties while reserving database and ownership fields.
     fn kg_data(data: &Value) -> Result<serde_json::Map<String, Value>, HandlerError> {
         let obj = data
@@ -3955,30 +3989,7 @@ mod handlers {
         kg_key(&params.key)?;
         let (nodes, edges) = kg_layout(pool, &params.graph).await?;
         for (field, id) in [("from", &params.from), ("to", &params.to)] {
-            let (collection, key) =
-                id.split_once('/')
-                    .ok_or_else(|| HandlerError::InvalidParameter {
-                        name: field.into(),
-                        reason: "expected collection/key".into(),
-                    })?;
-            if ![nodes.as_str(), "documents", "codebase_files"].contains(&collection) {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: format!(
-                        "collection '{collection}' is not in graph '{}'",
-                        params.graph
-                    ),
-                });
-            }
-            if key.is_empty()
-                || key.len() > 254
-                || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
-            {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
-                });
-            }
+            kg_endpoint(&params.graph, &nodes, field, id)?;
             let exists = query::query_single(
                 pool,
                 "RETURN DOCUMENT(@id) != null",
@@ -8263,6 +8274,38 @@ mod tests {
             dir.join("rw.sock").display().to_string()
         );
         assert_eq!(route["writer"]["healthy"], false);
+    }
+
+    /// `kg_add_edge` and a workspace draft answer from this one rule (g8), so
+    /// its names, reasons and order are held here.
+    #[test]
+    fn an_endpoint_is_a_row_its_graph_can_link() {
+        let check = |id: &str| {
+            handlers::kg_endpoint("notes", "notes_nodes", "from", id).map_err(|e| e.to_string())
+        };
+        let long = "k".repeat(254);
+        for good in ["notes_nodes/n", "documents/a", "codebase_files/f"] {
+            assert_eq!(check(good), Ok(()));
+        }
+        assert_eq!(check(&format!("documents/{long}")), Ok(()));
+
+        let refused = |reason: &str| Err(format!("invalid parameter 'from': {reason}"));
+        assert_eq!(check("documents"), refused("expected collection/key"));
+        // The collection is judged before the key.
+        for bad in ["codebase_symbols/s", "codebase_symbols/"] {
+            assert_eq!(
+                check(bad),
+                refused("collection 'codebase_symbols' is not in graph 'notes'")
+            );
+        }
+        for bad in ["", "a/b", "a\nb", &format!("{long}k")] {
+            assert_eq!(
+                check(&format!("documents/{bad}")),
+                refused(
+                    "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters"
+                )
+            );
+        }
     }
 
     #[tokio::test]

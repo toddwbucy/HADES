@@ -369,7 +369,7 @@ pub fn split_target(target: &str) -> Result<(&str, &str), String> {
     Ok((collection, key))
 }
 
-fn is_name_byte(byte: u8) -> bool {
+pub(super) fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
@@ -423,7 +423,7 @@ fn check_workspace(workspace: &str) -> Result<(), HandlerError> {
 
 /// An entry id carries its workspace's id, so an id from another workspace is
 /// refused before any row is read.
-fn check_entry_id(workspace: &str, name: &str, entry: &str) -> Result<(), HandlerError> {
+pub(super) fn check_entry_id(workspace: &str, name: &str, entry: &str) -> Result<(), HandlerError> {
     let number = entry
         .strip_prefix(workspace)
         .and_then(|rest| rest.strip_prefix('-'));
@@ -456,7 +456,7 @@ fn check_purpose(purpose: &str) -> Result<(), HandlerError> {
     Ok(())
 }
 
-fn check_text(name: &str, text: &str) -> Result<(), HandlerError> {
+pub(super) fn check_text(name: &str, text: &str) -> Result<(), HandlerError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(invalid(name, format!("at most {MAX_TEXT_BYTES} bytes")));
     }
