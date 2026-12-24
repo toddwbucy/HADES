@@ -43,12 +43,13 @@ class BackupTest(unittest.TestCase):
         self.assertIn(text, done.stderr)
         self.assertEqual(self.dumps(), [])
 
-    def run_here(self, tool):
+    def run_here(self, tool, *args):
         """main() in this process, for a test that has to change the script's parts."""
+        args = list(args) or ["run"]
         out, err = io.StringIO(), io.StringIO()
         with self.fx.in_process(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tool.main(["run"])
-        return subprocess.CompletedProcess(["run"], code, out.getvalue(), err.getvalue())
+            code = tool.main(args)
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
     def run_record(self):
         return json.loads(
@@ -713,15 +714,18 @@ class ExportTest(BackupTest):
         real.mkdir()
         (self.fx.root / "link").symlink_to(real)
         (self.fx.root / "file").write_text("mine")
-        for name in ("link", "file", "absent/out"):
+        for name, text in (("link", "link is not a folder of its own"),
+                           ("file", "file is not a folder of its own"),
+                           ("absent/out", "No such file"), ("/", "mount point")):
             with self.subTest(name=name):
                 done = self.export(out=self.fx.root / name)
                 self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(text, self.fx.data(done)["refused"])
         self.assertEqual((list(real.iterdir()), (self.fx.root / "file").read_text()), ([], "mine"))
         tool = load_tool()
         with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
                 self.assertRaisesRegex(tool.Refused, "not owned"):
-            tool.claim_out_folder(real)
+            tool.claim_out_folder(tool.load_config(self.fx.env), real)
         # A person's own empty folder is taken, and closed to everyone else.
         real.chmod(0o755)
         done = self.export(out=real)
@@ -732,17 +736,18 @@ class ExportTest(BackupTest):
 
     def test_export_refuses_a_folder_it_cannot_replace(self):
         tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
         out = self.fx.root / "out"
         out.mkdir()
         # Renamed over, the folder a shell stands in would look empty to it.
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(out)
         with self.assertRaisesRegex(tool.Refused, "the folder you are in"):
-            tool.claim_out_folder(Path("."))
+            tool.claim_out_folder(cfg, Path("."))
         os.chdir(self.fx.root)
         with mock.patch.object(tool.os.path, "ismount", return_value=True), \
                 self.assertRaisesRegex(tool.Refused, "mount point"):
-            tool.claim_out_folder(out)
+            tool.claim_out_folder(cfg, out)
 
     def test_export_leaves_a_persons_neighbour_folders_alone(self):
         # The swap works in .<name>.new and .<name>.old. Beside a person's
@@ -816,14 +821,14 @@ class ExportTest(BackupTest):
     def test_a_swap_that_cannot_finish_puts_the_last_export_back(self):
         tool, cfg = self.backed_up()
         before = (self.exported() / "manifest.json").read_bytes()
-        real = Path.rename
+        real = os.rename
 
-        def no_way_in(path, target):
-            if path.name.endswith(".new"):
+        def no_way_in(source, target, **folders):
+            if os.fspath(source).endswith(".new"):
                 raise OSError(errno.EIO, "a fake fault")
-            return real(path, target)
+            return real(source, target, **folders)
 
-        with mock.patch.object(Path, "rename", no_way_in), self.assertRaisesRegex(OSError, "a fake fault"):
+        with mock.patch.object(tool.os, "rename", no_way_in), self.assertRaisesRegex(OSError, "a fake fault"):
             tool.write_export(cfg, "alpha_kb", self.fx.latest("alpha_kb"), self.exported())
         self.assertEqual((self.exported() / "manifest.json").read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.exported().parent.iterdir()), ["alpha_kb", "beta_kb"])
@@ -866,16 +871,16 @@ class ExportTest(BackupTest):
         def link(path):
             path.symlink_to(elsewhere)
 
-        def link_inside(path):
-            path.mkdir(mode=0o700)
-            (path / "notes.jsonl").symlink_to(elsewhere / "notes.jsonl")
-
         def stranger(path):
             path.mkdir(mode=0o700)
             (path / "thesis.txt").write_text("keep me")
 
+        def folder_inside(path):
+            (path / "notes.jsonl").mkdir(parents=True, mode=0o700)
+            path.chmod(0o700)
+
         for name in (".alpha_kb.new", ".alpha_kb.old"):
-            for plant in (link, link_inside, stranger):
+            for plant in (link, stranger, folder_inside):
                 with self.subTest(name=name, plant=plant.__name__):
                     plant(folder / name)
                     before = sorted(p.name for p in (folder / name).iterdir())
@@ -887,7 +892,7 @@ class ExportTest(BackupTest):
                         (folder / name).unlink()
                     else:
                         for path in (folder / name).iterdir():
-                            path.unlink()
+                            path.rmdir() if path.is_dir() else path.unlink()
                         (folder / name).rmdir()
 
     def test_an_export_folder_that_leads_elsewhere_is_refused(self):
@@ -900,6 +905,499 @@ class ExportTest(BackupTest):
         export.unlink()
         export.write_text("not a folder")
         self.assert_refused(self.fx.run("run"), "export is not a folder of its own")
+
+    def names(self):
+        return sorted(p.name for p in self.exported().parent.iterdir())
+
+    def source_run(self, database="alpha_kb"):
+        return json.loads((self.exported(database) / "manifest.json").read_text())["source_run"]
+
+    def victim(self):
+        """A folder outside the backup folder, with the names an export has."""
+        folder = self.fx.root / "victim"
+        folder.mkdir(mode=0o700)
+        for name in FILES:
+            (folder / name).write_text("keep me")
+        return folder
+
+    def assert_untouched(self, victim):
+        self.assertEqual({p.name: p.read_text() for p in victim.iterdir()},
+                         dict.fromkeys(FILES, "keep me"))
+
+    def test_a_link_where_the_export_folder_should_be_is_refused(self):
+        victim = self.victim()
+        (self.fx.backup_dir / "export").mkdir(mode=0o700)
+        self.exported().symlink_to(victim)
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        databases = self.status()["databases"]
+        self.assertEqual((databases["alpha_kb"]["ok"], databases["alpha_kb"]["export_ok"]), (True, False))
+        self.assertIn("alpha_kb is not a folder of its own", databases["alpha_kb"]["export_error"])
+        self.assertIs(databases["beta_kb"]["export_ok"], True)
+        self.assert_untouched(victim)
+
+        empty = self.fx.root / "empty"
+        empty.mkdir(mode=0o700)
+        for target in (victim, empty):
+            with self.subTest(target=target.name):
+                out = self.fx.root / ("to-" + target.name)
+                out.symlink_to(target)
+                done = self.export(out=out)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertTrue(out.is_symlink())
+        self.assert_untouched(victim)
+        self.assertEqual(list(empty.iterdir()), [])
+
+    def test_a_link_inside_an_export_is_removed_as_a_link(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        victim = self.victim()
+        for name, target in (("notes.jsonl", victim / "notes.jsonl"), ("to-a-folder", victim)):
+            with self.subTest(name=name):
+                link = self.exported() / name
+                link.unlink(missing_ok=True)
+                link.symlink_to(target)
+                done = self.fx.run("run")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(sorted(p.name for p in self.exported().iterdir()), FILES)
+                self.assertFalse(any(p.is_symlink() for p in self.exported().iterdir()))
+                self.assertEqual(len(self.lines(self.exported() / "notes.jsonl")), 2)
+                self.assertEqual(self.names(), ["alpha_kb", "beta_kb"])
+                self.assert_untouched(victim)
+
+    def test_a_folder_swapped_after_the_check_is_not_followed(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        victim = self.victim()
+        aside, moved = self.exported().parent / ".alpha_kb.old", self.fx.root / "moved"
+        tool = load_tool()
+        real = os.unlink
+
+        def swap_first(path, *args, **folders):
+            # The old export is open, checked and listed; its first file goes now.
+            if aside.is_dir() and not moved.exists():
+                aside.rename(moved)
+                aside.symlink_to(victim)
+            return real(path, *args, **folders)
+
+        with mock.patch.object(tool.os, "unlink", swap_first):
+            done = self.run_here(tool)
+        self.assertTrue(moved.exists(), "the hook never ran")
+        self.assert_untouched(victim)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIs(self.status()["databases"]["alpha_kb"]["export_ok"], False)
+        self.assertEqual(self.source_run(), self.status()["run"])    # the new one is whole and in place
+        self.assertTrue(aside.is_symlink())
+
+    def test_a_stop_during_the_swap_ends_the_run(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        real = os.rename
+        # The stop lands just after the old export went aside, then just after
+        # the new one came in.
+        for moved, new_one_stays in (("alpha_kb", False), (".alpha_kb.new", True)):
+            with self.subTest(moved=moved):
+                before = self.source_run()
+                tool = load_tool()
+
+                def stop(source, target, **folders):
+                    real(source, target, **folders)
+                    if os.path.basename(source) == moved:
+                        raise KeyboardInterrupt
+
+                with mock.patch.object(tool.os, "rename", stop):
+                    done = self.run_here(tool)
+                self.assertEqual(done.returncode, 1)
+                status = self.status()
+                self.assertEqual((status["ok"], status["error"]), (False, "stopped before it finished"))
+                self.assertEqual(list(status["databases"]), ["alpha_kb"])     # no work after a stop
+                self.assertEqual(self.source_run(), status["run"] if new_one_stays else before)
+                self.assertEqual(self.names(), ["alpha_kb", "beta_kb"])
+
+    def test_a_stranded_export_is_back_before_the_first_dump(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        folder = self.exported().parent
+        before = self.source_run()
+        self.exported().rename(folder / ".alpha_kb.old")
+        (folder / ".alpha_kb.new").mkdir(mode=0o700)
+        (folder / ".alpha_kb.new" / "notes.jsonl").write_text("half")
+        # Not an export, so it stays, and it must not stop the run.
+        (folder / ".thesis.old").mkdir(mode=0o700)
+        (folder / ".thesis.old" / "thesis.txt").write_text("keep me")
+        self.fx.plan("alpha_kb", "fail")
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertIs(self.status()["databases"]["alpha_kb"]["ok"], False)
+        self.assertEqual(self.names(), [".thesis.old", "alpha_kb", "beta_kb"])
+        self.assertEqual(self.source_run(), before)
+        self.assertEqual((folder / ".thesis.old" / "thesis.txt").read_text(), "keep me")
+
+    def test_export_refuses_a_backup_disk_that_is_not_there(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        missing = str(self.fx.root / "missing")
+        for env, text in (({"HADES_BACKUP_DIR": missing}, f"the backup folder {missing} does not exist"),
+                          ({"HADES_BACKUP_REQUIRE_MOUNT": "1"}, "is not a mount point")):
+            with self.subTest(text=text):
+                done = self.export(out=self.fx.root / "out", env=env)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(text, self.fx.data(done)["refused"])
+                self.assertFalse((self.fx.root / "out").exists())
+
+    def test_a_loop_of_links_is_refused(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        loop = self.fx.root / "loop"
+        loop.symlink_to(loop)
+        for out in (loop, loop / "out"):
+            with self.subTest(out=out.name):
+                done = self.export(out=out)
+                self.assertEqual(done.returncode, 2, done.stdout)
+        # Python 3.9 to 3.12 raise RuntimeError here, newer ones OSError or nothing.
+        tool = load_tool()
+        real = Path.resolve
+
+        def as_in_python_39(path, strict=False):
+            if "loop" in path.parts:
+                raise RuntimeError(f"Symlink loop from {path}")
+            return real(path, strict)
+
+        with mock.patch.object(tool.Path, "resolve", as_in_python_39):
+            done = self.run_here(tool, "export", "--database", "alpha_kb", "--out", str(loop / "out"))
+        self.assertEqual(done.returncode, 2, done.stdout)
+
+    def test_the_backup_folder_may_be_reached_through_a_link(self):
+        way_in = self.fx.root / "way-in"
+        way_in.symlink_to(self.fx.backup_dir)
+        env = {"HADES_BACKUP_DIR": str(way_in)}
+        done = self.fx.run("run", env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for out in (self.fx.backup_dir / "stray", way_in / "stray", way_in):
+            with self.subTest(out=out):
+                done = self.export(out=out, env=env)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                if out.name == "stray":
+                    self.assertIn("inside the backup folder", self.fx.data(done)["refused"])
+        self.assertFalse((self.fx.backup_dir / "stray").exists())
+
+    def test_an_out_folder_is_closed_before_it_is_trusted(self):
+        # In a folder that others could write, a file may arrive after the first look.
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        cfg = tool.load_config(self.fx.env)
+        out = self.fx.root / "shared"
+        out.mkdir()
+        out.chmod(0o777)
+        real = os.fchmod
+
+        def file_arrives(handle, mode):
+            (out / "theirs.jsonl").write_text("keep me")
+            return real(handle, mode)
+
+        with mock.patch.object(tool.os, "fchmod", file_arrives), \
+                self.assertRaisesRegex(tool.Refused, "is not empty"):
+            tool.claim_out_folder(cfg, out)
+        self.assertEqual((out / "theirs.jsonl").read_text(), "keep me")
+
+
+class TrustTest(BackupTest):
+    """What root must not do in, or through, a folder that somebody else can change."""
+
+    def move_backups(self, mode):
+        """The backup folder inside a folder of that mode."""
+        parent = self.fx.root / "parent"
+        parent.mkdir(exist_ok=True)
+        parent.chmod(mode)
+        inner = parent / "backups"
+        inner.mkdir(exist_ok=True)
+        inner.chmod(0o700)
+        return parent, inner, {"HADES_BACKUP_DIR": str(inner)}
+
+    def opened(self, path):
+        handle = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, handle)
+        return handle
+
+    def test_a_parent_others_can_write_is_refused(self):
+        for mode in (0o777, 0o720, 0o702):
+            with self.subTest(mode=oct(mode)):
+                parent, inner, env = self.move_backups(mode)
+                self.assert_refused(self.fx.run("run", env=env), f"{parent} can be written by others")
+                self.assertEqual((list(inner.iterdir()), self.fx.calls()), ([], []))
+
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        shared = self.fx.root / "shared"
+        (shared / "mine").mkdir(parents=True)
+        # Directly in a sticky folder is refused too: the export is renamed there.
+        for mode, out in ((0o777, shared / "out"), (0o777, shared / "mine" / "out"),
+                          (0o1777, shared / "out")):
+            with self.subTest(mode=oct(mode), out=out):
+                shared.chmod(mode)
+                done = self.fx.run("export", "--database", "alpha_kb", "--out", str(out))
+                self.assertEqual(done.returncode, 2, done.stdout)
+                refused = self.fx.data(done)["refused"]
+                self.assertIn(f"{shared} can be written by others", refused)
+                self.assertIn("name a folder inside a folder that only you can write", refused)
+                self.assertFalse(out.exists())
+
+    def test_a_sticky_parent_is_allowed_when_the_folder_is_ours(self):
+        _, inner, env = self.move_backups(0o1777)
+        done = self.fx.run("run", env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        tool = load_tool()
+        with tool.open_checked(inner) as (path, handle):
+            self.assertEqual(path, inner.resolve())
+            self.assertTrue(os.path.samestat(os.fstat(handle), inner.stat()))
+        places = [*reversed(inner.resolve().parents), inner.resolve()]
+        first = next(p for p in places if p.stat().st_uid != 0)
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaisesRegex(tool.Refused, f"{first} is not owned by"):
+            with tool.open_checked(inner):
+                self.fail("a folder of another user was opened")
+
+    def test_a_folder_that_becomes_a_link_on_the_way_down_is_refused(self):
+        tool = load_tool()
+        _, inner, _ = self.move_backups(0o700)
+        self.fx.backup_dir.rmdir()
+        self.fx.backup_dir.symlink_to(inner)
+        # As if the link came after the path was resolved.
+        with mock.patch.object(tool.Path, "resolve", lambda path, strict=False: path), \
+                self.assertRaisesRegex(tool.Refused, "backups is not a real folder"):
+            with tool.open_checked(self.fx.backup_dir):
+                self.fail("a link was followed")
+
+    def test_only_a_private_folder_of_our_own_is_worked_in(self):
+        tool = load_tool()
+        root = self.opened(self.fx.root)
+        box = self.fx.root / "box"
+        box.mkdir(mode=0o700)
+        with tool.open_folder(root, "box") as handle:
+            self.assertTrue(os.path.samestat(os.fstat(handle), box.stat()))
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaisesRegex(tool.FolderError, "box is not owned by"):
+            with tool.open_folder(root, "box"):
+                self.fail("a folder of another user was opened")
+        for mode in (0o750, 0o701):
+            box.chmod(mode)
+            with self.assertRaisesRegex(tool.FolderError, "box is open to others"):
+                with tool.open_folder(root, "box"):
+                    self.fail("an open folder was opened")
+        (self.fx.root / "link").symlink_to(box)
+        for name in ("link", "tool_version", "box/../box", "..", ".", ""):
+            with self.subTest(name=name), self.assertRaises(tool.FolderError):
+                with tool.open_folder(root, name):
+                    self.fail("it was opened")
+
+    def test_a_backup_folder_of_root_is_refused_for_another_user(self):
+        # The folders above may be root's. The backup folder must be our own.
+        tool = load_tool()
+        real, ours = os.fstat, self.fx.backup_dir.stat()
+
+        def owned_by_root(handle):
+            info = real(handle)
+            if os.path.samestat(info, ours):
+                info = os.stat_result([*info[:4], 0, *info[5:]])
+            return info
+
+        with mock.patch.object(tool.os, "fstat", owned_by_root):
+            done = self.run_here(tool)
+        self.assert_refused(done, "must be owned by the user running this script")
+        self.assertEqual(self.written(), [])
+
+    def test_runs_and_export_must_be_private(self):
+        for name in ("runs", "export"):
+            folder = self.fx.backup_dir / name
+            folder.mkdir()
+            folder.chmod(0o770)
+            self.assert_refused(self.fx.run("run"), f"{name} is open to others")
+            folder.rmdir()
+
+    def test_removing_a_backup_does_not_follow_a_link(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        victim = self.fx.root / "victim"
+        (victim / "dump").mkdir(parents=True, mode=0o700)
+        victim.chmod(0o700)
+        for name in ("manifest.json", "dump/data"):
+            (victim / name).write_text("keep me")
+        alpha, beta = self.fx.latest("alpha_kb"), self.fx.latest("beta_kb")
+        run = self.opened(alpha.parent)
+
+        (alpha.parent / "linked_kb").symlink_to(victim)
+        with self.assertRaisesRegex(tool.FolderError, "linked_kb is not a folder of its own"):
+            tool.remove_tree(run, "linked_kb")
+        (alpha / "dump" / "file-link").symlink_to(victim / "manifest.json")
+        (alpha / "dump" / "folder-link").symlink_to(victim)
+        tool.remove_tree(run, "alpha_kb")
+        self.assertFalse(alpha.exists())
+        tool.remove_tree(run, "beta_kb")
+        self.assertFalse(beta.exists())
+        self.assertEqual([(victim / n).read_text() for n in ("manifest.json", "dump/data")], ["keep me"] * 2)
+        for name in ("..", ".", "", "../" + alpha.parent.name):
+            with self.subTest(name=name), self.assertRaises(tool.FolderError):
+                tool.remove_tree(run, name)
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaisesRegex(tool.FolderError, "not owned"):
+            tool.remove_tree(self.opened(self.fx.root), "victim")
+        self.assertTrue((victim / "dump" / "data").exists())
+
+    def test_a_backup_swapped_during_its_removal_is_not_followed(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        real = os.unlink
+        # The backup folder itself, then the dump folder inside one.
+        for database, inner in (("alpha_kb", ""), ("beta_kb", "dump")):
+            with self.subTest(database=database):
+                backup = self.fx.latest(database)
+                swapped, moved = backup / inner, self.fx.root / ("moved-" + database)
+                victim = self.fx.root / ("victim-" + database)
+                victim.mkdir(mode=0o700)
+                names = [p.name for p in swapped.iterdir() if p.is_file()]
+                for name in names:
+                    (victim / name).write_text("keep me")
+
+                def swap_first(path, *args, **folders):
+                    if not moved.exists() and not (inner and path == "manifest.json"):
+                        swapped.rename(moved)
+                        swapped.symlink_to(victim)
+                    return real(path, *args, **folders)
+
+                with mock.patch.object(tool.os, "unlink", swap_first), self.assertRaises(OSError):
+                    tool.remove_tree(self.opened(backup.parent), database)
+                self.assertTrue(moved.exists(), "the hook never ran")
+                self.assertEqual({p.name: p.read_text() for p in victim.iterdir()},
+                                 dict.fromkeys(names, "keep me"))
+
+    def test_a_removal_cut_short_does_not_leave_a_good_backup(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        alpha = self.fx.latest("alpha_kb")
+        real, real_scandir, gone = os.unlink, os.scandir, []
+
+        def folders_first(folder):
+            # The order of a listing is up to the file system. This is the bad one.
+            return contextlib.nullcontext(sorted(real_scandir(folder), key=lambda e: e.is_file()))
+
+        def stop(path, *args, **folders):
+            if gone:
+                raise KeyboardInterrupt
+            gone.append(path)
+            return real(path, *args, **folders)
+
+        with mock.patch.object(tool.os, "unlink", stop), \
+                mock.patch.object(tool.os, "scandir", folders_first), self.assertRaises(KeyboardInterrupt):
+            tool.remove_tree(self.opened(alpha.parent), "alpha_kb")
+        found = {b.database: b.ok for b in tool.backups(tool.load_config(self.fx.env))}
+        self.assertEqual(found, {"alpha_kb": False, "beta_kb": True})
+
+    def test_a_new_file_is_never_an_old_one(self):
+        tool = load_tool()
+        victim = self.fx.root / "victim"
+        victim.write_text("keep me")
+        (self.fx.backup_dir / "there").write_text("keep me")
+        (self.fx.backup_dir / "link").symlink_to(victim)
+        (self.fx.backup_dir / "dangling").symlink_to(self.fx.root / "absent")
+        folder = self.opened(self.fx.backup_dir)
+        for name in ("there", "link", "dangling"):
+            with self.subTest(name=name), self.assertRaises(FileExistsError):
+                tool.create_file(folder, name, iter([b"new"]))
+        with self.assertRaises(tool.FolderError):
+            tool.create_file(folder, "../new", iter([b"new"]))
+        self.assertEqual((victim.read_text(), (self.fx.backup_dir / "there").read_text()), ("keep me",) * 2)
+        self.assertFalse((self.fx.root / "absent").exists())
+
+    def test_a_private_file_is_written_through_the_folder(self):
+        tool = load_tool()
+        victim = self.fx.root / "victim"
+        victim.write_text("keep me")
+        path = self.fx.backup_dir / "secret"
+        path.symlink_to(victim)
+        (self.fx.backup_dir / ".secret.tmp").symlink_to(victim)
+        folder = self.opened(self.fx.backup_dir)
+        old = os.umask(0)
+        try:
+            with tool.private_file(folder, "secret", b"one"):
+                self.assertTrue(path.is_symlink())      # not in place before the caller is done
+                temp = (self.fx.backup_dir / ".secret.tmp").lstat()
+                self.assertEqual((stat.S_IFMT(temp.st_mode), stat.S_IMODE(temp.st_mode)), (stat.S_IFREG, 0o600))
+        finally:
+            os.umask(old)
+        self.assertFalse(path.is_symlink())
+        self.assertEqual((path.read_bytes(), stat.S_IMODE(path.stat().st_mode)), (b"one", 0o600))
+        self.assertEqual(victim.read_text(), "keep me")
+
+        with self.assertRaisesRegex(OSError, "a fake fault"), tool.private_file(folder, "secret", b"two"):
+            raise OSError("a fake fault")
+        with mock.patch.object(tool.os, "fsync", side_effect=OSError("a fake fault")), \
+                self.assertRaisesRegex(OSError, "a fake fault"), tool.private_file(folder, "secret", b"two"):
+            self.fail("the file was not on disk yet")
+        with mock.patch.object(tool.os, "replace", side_effect=OSError("a fake fault")), \
+                self.assertRaisesRegex(OSError, "a fake fault"), tool.private_file(folder, "secret", b"two"):
+            pass
+        self.assertEqual((path.read_bytes(), self.written()), (b"one", ["secret"]))
+        # The leftover it would clear for this "name" is somebody's y.tmp.
+        (self.fx.backup_dir / ".x").mkdir()
+        (self.fx.backup_dir / "y.tmp").write_text("keep me")
+        with self.assertRaises(tool.FolderError), tool.private_file(folder, "x/../y", b"two"):
+            self.fail("a path was taken for a name")
+        self.assertEqual((self.fx.backup_dir / "y.tmp").read_text(), "keep me")
+
+    def test_a_json_file_does_not_go_into_a_folder_others_can_write(self):
+        # An OSError, not a refusal: by now the run has done its work.
+        tool = load_tool()
+        self.fx.backup_dir.chmod(0o770)
+        with self.assertRaisesRegex(OSError, "can be written by others"):
+            tool.write_json(self.fx.backup_dir / "status.json", {})
+        self.assertEqual(self.written(), [])
+
+    def test_every_change_goes_through_an_open_folder(self):
+        """No create, rename or removal by path, and no open that follows a link."""
+        tool = load_tool()
+        seen = set()
+
+        def watched(name, real):
+            def call(*args, **options):
+                if args[0] == os.devnull:       # subprocess, for the tool's stdin
+                    return real(*args, **options)
+                if name != "open" or args[1] & (os.O_CREAT | os.O_WRONLY | os.O_RDWR):
+                    seen.add(name)
+                    folders = [v for k, v in options.items() if k.endswith("dir_fd")]
+                    self.assertTrue(folders and None not in folders, (name, args))
+                    self.assertEqual(len(folders), 2 if name in ("rename", "replace") else 1)
+                if name == "open" and args[0] != self.fx.password_file:
+                    self.assertTrue(args[1] & os.O_NOFOLLOW and args[1] & os.O_CLOEXEC, args)
+                return real(*args, **options)
+            return call
+
+        names = ("open", "mkdir", "rename", "replace", "unlink", "rmdir")
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(mock.patch.object(tool.os, name, watched(name, getattr(os, name))))
+            for args in (["run"], ["run"],
+                         ["export", "--database", "alpha_kb", "--out", str(self.fx.root / "out")]):
+                done = self.run_here(tool, *args)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(seen, set(names))
+
+    def test_no_descriptor_is_left_open(self):
+        def opened():
+            # Files and folders only: the fake server's sockets come and go.
+            found = []
+            for entry in os.listdir("/proc/self/fd"):
+                with contextlib.suppress(FileNotFoundError):
+                    found.append(os.readlink(f"/proc/self/fd/{entry}"))
+            return sorted(p for p in found if p.startswith("/") and not p.startswith("/proc/"))
+
+        tool = load_tool()
+        before = opened()
+        self.assertEqual(self.run_here(tool).returncode, 0)
+        folder = self.fx.backup_dir / "export"
+        (folder / ".alpha_kb.new").mkdir(mode=0o700)
+        (folder / ".alpha_kb.new" / "thesis.txt").write_text("keep me")
+        (folder / ".beta_kb.old").symlink_to(self.fx.root)
+        self.assertEqual(self.run_here(tool).returncode, 1)
+        (self.fx.root / "full").mkdir()
+        (self.fx.root / "full" / "file").write_text("mine")
+        for out in ("full", "bin/arangodump", "absent/out"):
+            args = ("export", "--database", "alpha_kb", "--out", str(self.fx.root / out))
+            self.assertEqual(self.run_here(tool, *args).returncode, 2)
+        self.fx.env.update(self.move_backups(0o777)[2])
+        self.assertEqual(self.run_here(tool).returncode, 2)
+        self.assertEqual(opened(), before)
 
 
 class FakesTest(BackupTest):

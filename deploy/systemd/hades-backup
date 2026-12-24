@@ -2,14 +2,16 @@
 """Back up every ArangoDB database with ArangoDB's own dump tool, and write a
 plain JSON Lines export from each backup (s33).
 
-A systemd timer runs this as root, so three rules hold everywhere below:
+A systemd timer runs this as root, so these rules hold everywhere below:
 
 - The password lives in memory and in the environment of the one tool that needs
   it. It is never an argument, and redact() stands in front of every output.
 - A folder without a .partial ending is a complete, readable backup. Everything
   is written and synced under a .partial name first and renamed last.
-- An export is built beside its place and renamed in when it is complete. The
-  only folders ever deleted are export folders, one file at a time.
+- An export is built beside its place and renamed in when it is complete.
+- The folder that was checked is the folder that is changed. open_checked()
+  looks at every folder from / down, and each create, rename and removal then
+  goes through the open descriptor, never by a path and never through a link.
 - Nothing here writes to a database, and nothing sends an HTTP DELETE (#118).
 
 stdout carries one JSON envelope, stderr the log.
@@ -20,8 +22,9 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -52,7 +55,7 @@ INSERT_MARKER = 2300
 # What status.json says from a run's start to its end (s33). The alert reads it.
 NOT_FINISHED = "the run did not finish"
 # The files of a plain export besides its .jsonl files. The last is what
-# write_json leaves behind when it is killed.
+# private_file() leaves behind when it is killed.
 EXPORT_FILES = {"manifest.json", "graphs.json", "README.txt", ".manifest.json.tmp"}
 README_HEAD = """This folder is a plain export of one HADES database.
 It needs no database software to read.
@@ -81,6 +84,10 @@ class DumpError(Exception):
 
 class ExportError(Exception):
     """One database's plain export failed. Its backup still stands."""
+
+
+class FolderError(Exception):
+    """A folder is not one to work in. The text starts with its bare name."""
 
 
 # --- output -----------------------------------------------------------------
@@ -114,7 +121,7 @@ def log(text: str) -> None:
 
 def describe(error: BaseException) -> str:
     """An error as one safe line. Never a traceback: it could show a value."""
-    if isinstance(error, (Refused, DumpError, ExportError)):
+    if isinstance(error, (Refused, DumpError, ExportError, FolderError)):
         return redact(str(error))
     if isinstance(error, KeyboardInterrupt):
         return "stopped before it finished"
@@ -396,30 +403,202 @@ def safe_name(name: str) -> str:
     return quote(name, safe="").replace(".", "%2E")
 
 
-def sync_folder(path: Path) -> None:
-    handle = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+# Root must not check a folder by its name and then change it by its name: in
+# between, whoever can write a folder above could put a link there (s33). So a
+# folder is opened, the open folder is checked, and the work goes through it.
+OPEN_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def resolve(path: Path) -> Path:
+    """The real path of something that exists. Any trouble is an OSError."""
     try:
-        os.fsync(handle)
+        return path.resolve(strict=True)
+    except RuntimeError:
+        # What Python 3.9 to 3.12 raise for a loop of links.
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from None
+
+
+@contextlib.contextmanager
+def open_checked(folder: Path, about: str | None = None, advice: str = "") -> Iterator[tuple[Path, int]]:
+    """Open a folder that nobody but root and this user can swap or write in.
+
+    The caller needs no check done before. Yields the resolved path and an open
+    descriptor of that folder, which is closed on the way out. Refused names
+    the first folder from / down that is a link, belongs to somebody else, or
+    can be written by group or others; `about` and `advice` go around that
+    text. A missing folder is an OSError.
+    """
+    path = resolve(folder)
+    # Each step is opened inside the one before it, which has just passed. So
+    # nobody could swap a name between its check and its use.
+    here = None
+    try:
+        for place in [*reversed(path.parents), path]:
+            def refuse(problem: str) -> Refused:
+                return Refused(f"{about or folder} cannot be used: {place} {problem}{advice}")
+            try:
+                # O_PATH: a folder above may be closed to reading.
+                below = os.open(place.name or "/", OPEN_FOLDER | os.O_PATH, dir_fd=here)
+            except NotADirectoryError:
+                raise refuse("is not a real folder") from None
+            here, above = below, here
+            if above is not None:
+                os.close(above)
+            info = os.fstat(here)
+            if info.st_uid not in (0, os.geteuid()):
+                raise refuse("is not owned by root or by the user running this script")
+            # In a sticky folder (/tmp) only root, the folder's owner and an
+            # entry's owner can rename or remove that entry. The next step down
+            # must be ours or root's, so nobody else can put a link in its
+            # place. The last folder gets no such exception: the script makes
+            # and renames entries in it.
+            sticky = info.st_mode & stat.S_ISVTX and place != path
+            if info.st_mode & 0o022 and not sticky:
+                raise refuse("can be written by others")
+        inside = os.open(".", OPEN_FOLDER, dir_fd=here)
+    finally:
+        if here is not None:
+            os.close(here)
+    try:
+        yield path, inside
+    finally:
+        os.close(inside)
+
+
+def one_name(name: str) -> str:
+    # With dir_fd a path would still lead out of the open folder.
+    if name in ("", ".", "..") or "/" in name:
+        raise FolderError(f"{name!r} is not the name of one entry in a folder")
+    return name
+
+
+@contextlib.contextmanager
+def open_folder(parent: int, name: str, private: bool = True) -> Iterator[int]:
+    """Open one folder inside an open one, and check what was opened.
+
+    The caller holds the parent's descriptor, from open_checked() or from here.
+    Yields a descriptor of a real folder, never of a link's target, that this
+    user owns and that is closed to group and others. private=False leaves the
+    last check out. FolderError says what failed; a missing folder is a
+    FileNotFoundError.
+    """
+    try:
+        handle = os.open(one_name(name), OPEN_FOLDER, dir_fd=parent)
+    except NotADirectoryError:
+        raise FolderError(f"{name} is not a folder of its own") from None
+    try:
+        info = os.fstat(handle)
+        if info.st_uid != os.geteuid():
+            raise FolderError(f"{name} is not owned by the user running this script")
+        if private and info.st_mode & 0o077:
+            raise FolderError(f"{name} is open to others; its mode must be 0700")
+        yield handle
     finally:
         os.close(handle)
 
 
-def write_json(path: Path, value: dict) -> None:
-    """Replace a JSON file in one step: a reader sees the old one or the new one."""
-    fresh = path.with_name(f".{path.name}.tmp")
+def exists(folder: int, name: str) -> bool:
+    """Whether an open folder has such an entry. A link counts, whole or broken."""
     try:
-        handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with open(handle, "w", encoding="utf-8") as out:
-            json.dump(mask(value), out, indent=2)
-            out.write("\n")
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(fresh, path)
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def remove_tree(parent: int, name: str) -> None:
+    """Delete one folder and everything in it, following no link (s33).
+
+    For pruning: a backup folder under runs/<run id>/, or an emptied run folder.
+    The caller holds the descriptor of the folder it is in, from open_checked().
+    A link or a file in the folder's place, or a folder of another user, is a
+    FolderError and stays. A link inside is removed as a link. A failure half
+    way leaves the rest, and a backup that lost its manifest is not a good one.
+    """
+    with open_folder(parent, name, private=False) as folder:
+        with os.scandir(folder) as entries:
+            found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        # The manifest makes a backup count as good, so it goes first and is
+        # gone from the disk before anything it vouches for.
+        if ("manifest.json", False) in found:
+            found.remove(("manifest.json", False))
+            os.unlink("manifest.json", dir_fd=folder)
+            os.fsync(folder)
+        for inner, is_folder in found:
+            if is_folder:
+                remove_tree(folder, inner)
+            else:
+                os.unlink(inner, dir_fd=folder)
+    # Should another folder or a link stand here by now, this fails: rmdir takes
+    # only a real and empty folder.
+    os.rmdir(name, dir_fd=parent)
+
+
+def create_file(folder: int, name: str, chunks: Iterator[bytes]) -> str:
+    """A new private file, written as the chunks come. Returns its SHA-256.
+
+    The caller holds the descriptor of a folder that others cannot write. The
+    file is 0600 and on disk. FileExistsError if the name is taken, by a link
+    too. After a failure a part of the file may be left for the caller to remove.
+    """
+    digest = hashlib.sha256()
+    # O_EXCL: never into a file, or through a link, that is already there.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with open(os.open(one_name(name), flags, 0o600, dir_fd=folder), "wb") as out:
+        for chunk in chunks:
+            out.write(chunk)
+            digest.update(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
+    """Write a private file beside its place, and move it in when the body is done.
+
+    The caller holds the descriptor of a folder that others cannot write, from
+    open_checked() or open_folder(). In the body the data is on disk as
+    .NAME.tmp, so a full disk shows before the caller does what cannot be undone
+    (setting an account's password, s33). A clean end replaces NAME in one step.
+    Any error, in the body too, removes the .tmp and leaves NAME as it was. A
+    link at either name is replaced, never followed.
+    """
+    temp = f".{one_name(name)}.tmp"
+    try:
+        # A killed run may have left one, and O_EXCL would stop at it for good.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=folder)
+        create_file(folder, temp, iter([data]))
+        yield
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
     except BaseException:
         with contextlib.suppress(OSError):
-            fresh.unlink()
+            os.unlink(temp, dir_fd=folder)
         raise
-    sync_folder(path.parent)
+    os.fsync(folder)
+
+
+def masked_json(value: dict) -> bytes:
+    return (json.dumps(mask(value), indent=2) + "\n").encode("utf-8")
+
+
+def write_json(path: Path, value: dict) -> None:
+    """Replace a JSON file in one step: a reader sees the old one or the new one."""
+    try:
+        with open_checked(path.parent) as (_, folder), private_file(folder, path.name, masked_json(value)):
+            pass
+    except (Refused, FolderError) as error:
+        # A run is at work by now, so this is a failure and not a refusal.
+        raise OSError(describe(error)) from None
+
+
+def sync_folder(path: Path) -> None:
+    handle = os.open(path, OPEN_FOLDER)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
 
 
 def hash_and_sync(path: Path) -> str:
@@ -573,27 +752,13 @@ def strip_vectors(doc: dict, keep: bool) -> tuple[dict, dict[str, int]]:
     return walk(doc, ""), left_out
 
 
-def write_file(path: Path, chunks: Iterator[bytes]) -> str:
-    """A new private file, written as the chunks come. Returns its SHA-256."""
-    digest = hashlib.sha256()
-    # O_EXCL: never into a file, or through a link, that is already there.
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    with open(handle, "wb") as out:
-        for chunk in chunks:
-            out.write(chunk)
-            digest.update(chunk)
-        out.flush()
-        os.fsync(out.fileno())
-    return digest.hexdigest()
-
-
 def json_bytes(value, indent: int | None = None) -> bytes:
     # Stored data, so not masked. A lone half of a surrogate pair has no UTF-8
     # form; backslashreplace writes it as the JSON escape that means the same.
     return (json.dumps(value, ensure_ascii=False, indent=indent) + "\n").encode("utf-8", "backslashreplace")
 
 
-def export_collection(path: Path, files: list[Path], keep_vectors: bool) -> dict:
+def export_collection(folder: int, name: str, files: list[Path], keep_vectors: bool) -> dict:
     """One .jsonl file, a document at a time: embeddings can be gigabytes."""
     documents = 0
     left_out: dict[str, int] = {}
@@ -607,12 +772,12 @@ def export_collection(path: Path, files: list[Path], keep_vectors: bool) -> dict
             documents += 1
             yield json_bytes(kept)
 
-    digest = write_file(path, lines())
-    return {"file": path.name, "documents": documents, "sha256": digest, "left_out": left_out}
+    digest = create_file(folder, name, lines())
+    return {"file": name, "documents": documents, "sha256": digest, "left_out": left_out}
 
 
-def build_export(cfg: Config, database: str, db_dir: Path, folder: Path) -> dict:
-    """Every file of one export, from the dump alone. The manifest comes last."""
+def build_export(cfg: Config, database: str, db_dir: Path, folder: int) -> dict:
+    """Every file of one export, from the dump alone, into an open folder. The manifest comes last."""
     backup = json.loads((db_dir / "manifest.json").read_bytes())
     found = read_dump(db_dir / "dump")
     collections, skipped = {}, []
@@ -621,73 +786,112 @@ def build_export(cfg: Config, database: str, db_dir: Path, folder: Path) -> dict
             kind = "edge" if collection["type"] == 3 else "document"
             # safe_name writes "." as %2E, so no collection can take the name
             # of another file here.
-            path = folder / (safe_name(name) + ".jsonl")
+            file = safe_name(name) + ".jsonl"
             collections[name] = {"kind": kind,
-                                 **export_collection(path, collection["files"], cfg.export_vectors)}
+                                 **export_collection(folder, file, collection["files"], cfg.export_vectors)}
         elif name != "_graphs":
             skipped.append(name)
     graphs = list(iter_documents(found.get("_graphs", {"files": []})["files"]))
-    graphs_digest = write_file(folder / "graphs.json", iter([json_bytes(graphs, indent=2)]))
+    graphs_digest = create_file(folder, "graphs.json", iter([json_bytes(graphs, indent=2)]))
     readme = README_HEAD + (README_VECTORS if cfg.export_vectors else README_NO_VECTORS)
-    write_file(folder / "README.txt", iter([readme.encode("utf-8")]))
+    create_file(folder, "README.txt", iter([readme.encode("utf-8")]))
     manifest = {"format": "hades-plain-export/1", "database": database, "source_run": backup["run"],
                 "server_version": backup["server_version"], "created": stamp(now()),
                 "with_vectors": cfg.export_vectors, "collections": collections,
                 # s33: the README says every file has a count and a SHA-256.
                 "graphs": {"file": "graphs.json", "count": len(graphs), "sha256": graphs_digest},
                 "skipped": skipped}
-    write_json(folder / "manifest.json", manifest)
+    with private_file(folder, "manifest.json", masked_json(manifest)):
+        pass
     return manifest
 
 
-def check_export_folder(path: Path) -> None:
-    """Refuse to move or delete anything but a folder that holds an export."""
-    if not os.path.lexists(path):
-        return
-    info = path.lstat()     # of a link itself, never of what it points to
-    ours = stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-    if ours:
-        with os.scandir(path) as entries:
-            ours = all(entry.is_file(follow_symlinks=False)
-                       and (entry.name in EXPORT_FILES or entry.name.endswith(".jsonl"))
-                       for entry in entries)
-    if not ours:
-        raise ExportError(f"{path} holds something that is not part of an export, so it is left alone")
+# Below, `parent` is the open descriptor of the folder that holds an export, and
+# `path` names the export: its last part is used with `parent`, the whole of it
+# only in a message.
+
+def working_names(path: Path) -> tuple[Path, Path]:
+    """Where a new export is built, and where the old one waits during the swap."""
+    # safe_name() never starts a name with a dot, so these two are nobody's export.
+    return path.with_name(f".{path.name}.new"), path.with_name(f".{path.name}.old")
 
 
-def remove_export(path: Path) -> None:
-    """Delete one export folder. File by file, not a tree: no link is followed."""
-    check_export_folder(path)
-    if os.path.lexists(path):
-        for entry in list(path.iterdir()):
-            entry.unlink()
-        path.rmdir()
-
-
-def settle_export(out_dir: Path, fresh: Path, aside: Path) -> None:
-    """Clear up after a run that was killed inside write_export."""
-    # Killed between the two renames: the last good export is the one aside.
-    if not os.path.lexists(out_dir) and os.path.lexists(aside):
-        check_export_folder(aside)
-        aside.rename(out_dir)
-    remove_export(aside)
-    remove_export(fresh)
-
-
-def swap_export(out_dir: Path, fresh: Path, aside: Path) -> None:
-    """Put a finished export in its place, then delete the one it replaces."""
-    check_export_folder(out_dir)
-    if os.path.lexists(out_dir):
-        out_dir.rename(aside)
+@contextlib.contextmanager
+def open_export(parent: int, path: Path) -> Iterator[tuple[int, list[str]]]:
+    """An existing export, open, with its entries. ExportError if it holds anything else."""
     try:
-        fresh.rename(out_dir)
-    except BaseException:
-        if os.path.lexists(aside):
-            aside.rename(out_dir)
-        raise
+        with open_folder(parent, path.name) as folder:
+            with os.scandir(folder) as entries:
+                found = list(entries)
+                # A link is nobody's data, and removing it leaves its target alone.
+                ours = all(entry.is_symlink() or (entry.is_file(follow_symlinks=False) and
+                                                  (entry.name in EXPORT_FILES or entry.name.endswith(".jsonl")))
+                           for entry in found)
+            if not ours:
+                raise ExportError(f"{path} holds something that is not part of an export, so it is left alone")
+            yield folder, [entry.name for entry in found]
+    except FolderError as error:
+        raise ExportError(f"{path.parent}/{error}, so it is left alone") from None
+
+
+def check_export(parent: int, path: Path) -> None:
+    """Refuse to move anything but a folder that holds an export. None at all is fine."""
+    if exists(parent, path.name):
+        with open_export(parent, path):
+            pass
+
+
+def remove_export(parent: int, path: Path) -> None:
+    """Delete one export folder, if it is there. File by file: no link is followed."""
+    if not exists(parent, path.name):
+        return
+    with open_export(parent, path) as (folder, names):
+        for name in names:
+            os.unlink(name, dir_fd=folder)
+    os.rmdir(path.name, dir_fd=parent)
+
+
+def settle_export(parent: int, path: Path) -> None:
+    """Clear up after a write_export() that did not finish, now or in a killed run."""
+    fresh, aside = working_names(path)
+    # Stopped between the two renames: the last good export is the one aside.
+    # Never when something is at the path: that is the new one, and whole.
+    if exists(parent, aside.name) and not exists(parent, path.name):
+        check_export(parent, aside)
+        os.rename(aside.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+    remove_export(parent, aside)
+    remove_export(parent, fresh)
+
+
+def settle_exports(cfg: Config) -> None:
+    """Put back what a killed run left aside, before any dump of this run can fail.
+
+    write_export() does it too, but only for a database whose dump is good (s33).
+    """
+    try:
+        with open_checked(cfg.dir / "export") as (folder, parent):
+            left = {found.group(1) for name in os.listdir(parent)
+                    if (found := re.fullmatch(r"\.([^.]+)\.(?:new|old)", name))}
+            for name in sorted(left):
+                try:
+                    settle_export(parent, folder / name)
+                except (OSError, ExportError) as error:
+                    # That database's own export will fail on it and say so.
+                    log(f"an unfinished export was left as it is: {describe(error)}")
+    except FileNotFoundError:
+        return      # no export was ever made
+
+
+def swap_export(parent: int, path: Path) -> None:
+    """Put a finished export in its place, then delete the one it replaces."""
+    fresh, aside = working_names(path)
+    check_export(parent, path)
+    if exists(parent, path.name):
+        os.rename(path.name, aside.name, src_dir_fd=parent, dst_dir_fd=parent)
+    os.rename(fresh.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
     # On disk before the old one goes.
-    sync_folder(out_dir.parent)
-    remove_export(aside)
+    os.fsync(parent)
+    remove_export(parent, aside)
 
 
 def write_export(cfg: Config, database: str, db_dir: Path, out_dir: Path) -> dict:
@@ -696,101 +900,141 @@ def write_export(cfg: Config, database: str, db_dir: Path, out_dir: Path) -> dic
     out_dir holds a whole export, old or new, never part of one. A failure
     before the swap leaves the old one.
     """
-    # safe_name() never starts a name with a dot, so these two are nobody's export.
-    fresh = out_dir.with_name(f".{out_dir.name}.new")
-    aside = out_dir.with_name(f".{out_dir.name}.old")
-    settle_export(out_dir, fresh, aside)
-    # Before the work: a folder that cannot be replaced is said at once.
-    check_export_folder(out_dir)
-    fresh.mkdir(mode=0o700)
-    try:
-        manifest = build_export(cfg, database, db_dir, fresh)
-        sync_folder(fresh)
-        swap_export(out_dir, fresh, aside)
-    except BaseException:
-        # A full disk must get the space back. What failed is what is reported.
-        with contextlib.suppress(OSError, ExportError):
-            remove_export(fresh)
-        raise
+    with open_checked(out_dir.parent) as (where, parent):
+        path = where / out_dir.name
+        fresh, _ = working_names(path)
+        settle_export(parent, path)
+        # Before the work: a folder that cannot be replaced is said at once.
+        check_export(parent, path)
+        try:
+            os.mkdir(fresh.name, 0o700, dir_fd=parent)
+            with open_folder(parent, fresh.name) as folder:
+                manifest = build_export(cfg, database, db_dir, folder)
+                os.fsync(folder)
+            swap_export(parent, path)
+        except BaseException:
+            # A stop too: put the old one back if nothing took its place, and
+            # give a full disk its space back. What failed is what is reported.
+            with contextlib.suppress(OSError, ExportError):
+                settle_export(parent, path)
+            raise
     return manifest
 
 
-def claim_out_folder(out: Path) -> Path:
-    """The folder a person named for an export: new, or empty and their own."""
+def close_empty_folder(parent: int, path: Path) -> None:
+    """Take a folder a person made for an export: empty, their own, then closed to others."""
+    with open_folder(parent, path.name, private=False) as folder:
+        if os.listdir(folder):
+            raise Refused(f"{path} is not empty")
+        # swap_export() renames the finished folder over this one. A mount point
+        # cannot be renamed, and a shell that stood in it would see nothing.
+        if os.path.samestat(os.fstat(folder), os.stat(".")):
+            raise Refused(f"{path} is the folder you are in; name a folder inside it")
+        if os.path.ismount(path):
+            raise Refused(f"{path} is a mount point; name a folder inside it")
+        # s33: from here nobody else can add a file. One may have come just before.
+        os.fchmod(folder, 0o700)
+        if os.listdir(folder):
+            raise Refused(f"{path} is not empty")
+
+
+def claim_out_folder(cfg: Config, out: Path) -> Path:
+    """The folder a person named for an export: new, or empty and their own.
+
+    cfg comes from check_folder(). Returns the resolved path, which is the only
+    one to use from here on.
+    """
     try:
-        if out.is_symlink():
-            raise Refused(f"{out} is a link; name the folder itself")
-        # s33: write_export() takes these two for its own leftovers. Beside a
-        # folder a person named they may be theirs, so nothing there is touched.
-        target = out.resolve()
-        for suffix in ("new", "old"):
-            neighbour = target.parent / f".{target.name}.{suffix}"
-            if os.path.lexists(neighbour):
-                raise Refused(f"{neighbour} exists and the export would replace it; "
-                              "move it away or name another folder")
-        try:
-            out.mkdir(mode=0o700)
-        except FileExistsError:
-            if not out.is_dir():
-                raise Refused(f"{out} is not a folder") from None
-            # Its owner could swap the export for something else.
-            if out.stat().st_uid != os.geteuid():
-                raise Refused(f"{out} is not owned by the user running this script") from None
-            if any(out.iterdir()):
-                raise Refused(f"{out} is not empty") from None
-        folder = out.resolve()
-        # swap_export() renames the finished 0700 folder over an empty one, so
-        # it needs no chmod. A mount point cannot be renamed, and a shell that
-        # stood in the old folder would see nothing.
-        if folder == Path.cwd():
-            raise Refused(f"{out} is the folder you are in; name a folder inside it")
-        if os.path.ismount(folder):
+        if out.name in ("", ".."):
+            out = resolve(out)
+        if not out.name:
             raise Refused(f"{out} is a mount point; name a folder inside it")
-        return folder
+        advice = "; name a folder inside a folder that only you can write"
+        with open_checked(out.parent, str(out), advice) as (where, parent):
+            target = where / out.name
+            # s33: a folder in there could pass for a backup, and pruning deletes those.
+            if target.is_relative_to(cfg.dir):
+                raise Refused(f"{out} is inside the backup folder {cfg.dir}; name a folder outside it")
+            # s33: write_export() takes these two for its own leftovers. Beside a
+            # folder a person named they may be theirs, so nothing there is touched.
+            for neighbour in working_names(target):
+                if exists(parent, neighbour.name):
+                    raise Refused(f"{neighbour} exists and the export would replace it; "
+                                  "move it away or name another folder")
+            try:
+                os.mkdir(target.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                close_empty_folder(parent, target)
+            return target
+    except FolderError as error:
+        raise Refused(f"{out.parent}/{error}; name a new folder, or an empty one of your own") from None
     except OSError as error:
         raise Refused(f"{out} cannot be used: {error.strerror}") from None
 
 
 def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     """Make the export of any kept backup again. No login and no server."""
+    cfg = check_folder(cfg)
     good = [b for b in backups(cfg)
             if b.ok and b.database == args.database and args.run in (None, b.run)]
     if not good:
         where = f" in run {args.run}" if args.run else ""
         raise Refused(f"there is no good backup of {args.database!r}{where}")
-    # s33: a folder in there could pass for a backup, and pruning deletes those.
-    if Path(args.out).resolve().is_relative_to(cfg.dir.resolve()):
-        raise Refused(f"{args.out} is inside the backup folder {cfg.dir}; name a folder outside it")
-    out = claim_out_folder(Path(args.out))
+    out = claim_out_folder(cfg, Path(args.out))
     manifest = write_export(cfg, args.database, good[-1].path, out)
     return True, {"out": str(out), **manifest}
 
 
 # --- run --------------------------------------------------------------------
 
-def check_folder(cfg: Config) -> None:
-    if not cfg.dir.is_dir():
+def check_folder(cfg: Config) -> Config:
+    """Refuse a backup folder that is not there, or that somebody else can reach.
+
+    Every subcommand that touches the folder calls this first, and works with
+    the settings it returns: their `dir` is the resolved path that was checked.
+    """
+    about = f"the backup folder {cfg.dir}"
+    try:
+        with open_checked(cfg.dir, about) as (path, folder):
+            if cfg.require_mount and not os.path.ismount(path):
+                raise Refused(f"{about} is not a mount point")
+            info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refused(f"{about} must be owned by the user running this script, with mode 0700")
+            for name in ("runs", "export"):
+                try:
+                    # Files would land, and old ones be deleted, wherever a link points.
+                    with open_folder(folder, name):
+                        pass
+                except FileNotFoundError:
+                    pass        # the first run makes it
+                except FolderError as error:
+                    raise Refused(f"{path}/{error}") from None
+    except FileNotFoundError:
         # Never created here: a missing folder means the disk is not there.
-        raise Refused(f"the backup folder {cfg.dir} does not exist")
-    if cfg.require_mount and not os.path.ismount(cfg.dir):
-        raise Refused(f"the backup folder {cfg.dir} is not a mount point")
-    info = cfg.dir.stat()
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise Refused(f"the backup folder {cfg.dir} must be owned by the user running this script, "
-                      "with mode 0700")
-    for folder in (cfg.dir / "runs", cfg.dir / "export"):
-        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
-            # Files would land, and old ones be deleted, wherever a link points.
-            raise Refused(f"{folder} is not a folder of its own")
+        raise Refused(f"{about} does not exist") from None
+    except OSError as error:
+        raise Refused(f"{about} cannot be used: {error.strerror}") from None
+    return replace(cfg, dir=path)
+
+
+def check_space(cfg: Config) -> None:
     if shutil.disk_usage(cfg.dir).free < cfg.min_free_gib * 1024 ** 3:
         raise Refused(f"the backup folder {cfg.dir} has less than {cfg.min_free_gib} GiB free")
+
+
+def make_folder(parent: int, name: str) -> None:
+    """A private folder inside an open one, unless it is there. open_folder() checks it."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, 0o700, dir_fd=parent)
 
 
 @contextlib.contextmanager
 def hold_lock(cfg: Config) -> Iterator[None]:
     """One run at a time. The kernel frees the lock however the holder ends."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    handle = os.open(cfg.dir / ".lock", flags, 0o600)
+    with open_checked(cfg.dir) as (_, folder):
+        handle = os.open(".lock", flags, 0o600, dir_fd=folder)
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -802,16 +1046,17 @@ def hold_lock(cfg: Config) -> Iterator[None]:
 
 
 def make_run_folder(cfg: Config) -> tuple[Path, datetime]:
-    runs = cfg.dir / "runs"
-    runs.mkdir(mode=0o700, exist_ok=True)
-    while True:
-        started = now()
-        folder = runs / started.strftime(RUN_FORMAT)
-        try:
-            folder.mkdir(mode=0o700)
-            return folder, started
-        except FileExistsError:
-            time.sleep(1)
+    with open_checked(cfg.dir) as (path, folder):
+        make_folder(folder, "runs")
+        with open_folder(folder, "runs") as runs:
+            while True:
+                started = now()
+                name = started.strftime(RUN_FORMAT)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=runs)
+                    return path / "runs" / name, started
+                except FileExistsError:
+                    time.sleep(1)
 
 
 def dump_database(cfg: Config, password: str, database: str, folder: Path) -> None:
@@ -850,16 +1095,19 @@ def back_up_database(cfg: Config, password: str, database: str, run: Path, versi
     started = now()
     final = run / safe_name(database)
     partial = final.with_name(final.name + PARTIAL)
-    partial.mkdir(mode=0o700)
-    dump_database(cfg, password, database, partial)
-    facts = describe_dump(partial)
-    sync_folder(partial / "dump")
-    write_json(partial / "manifest.json", {
-        "format": "hades-backup/1", "database": database, "run": run.name,
-        "started": stamp(started), "finished": stamp(now()), **versions, **facts,
-    })
-    partial.rename(final)
-    sync_folder(run)
+    with open_checked(run) as (_, folder):
+        os.mkdir(partial.name, 0o700, dir_fd=folder)
+        # The tool takes a path and writes by it. Only this user can reach any
+        # folder on that path: check_folder() saw them all (s33).
+        dump_database(cfg, password, database, partial)
+        facts = describe_dump(partial)
+        sync_folder(partial / "dump")
+        write_json(partial / "manifest.json", {
+            "format": "hades-backup/1", "database": database, "run": run.name,
+            "started": stamp(started), "finished": stamp(now()), **versions, **facts,
+        })
+        os.rename(partial.name, final.name, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
     return {"bytes": facts["bytes"],
             "documents": sum(c["documents"] for c in facts["collections"].values())}
 
@@ -880,10 +1128,10 @@ def try_database(cfg: Config, password: str, database: str, run: Path, versions:
 def try_export(cfg: Config, database: str, run: Path) -> dict:
     """The export's part of a database's line. Its failure leaves the backup good."""
     try:
-        export = cfg.dir / "export"
-        export.mkdir(mode=0o700, exist_ok=True)
+        with open_checked(cfg.dir) as (_, folder):
+            make_folder(folder, "export")
         name = safe_name(database)
-        write_export(cfg, database, run / name, export / name)
+        write_export(cfg, database, run / name, cfg.dir / "export" / name)
     except Exception as error:
         log(f"{database!r}: the export failed: {describe(error)}")
         return {"export_ok": False, "export_error": describe(error)}
@@ -892,6 +1140,7 @@ def try_export(cfg: Config, database: str, run: Path) -> dict:
 
 def back_up_all(cfg: Config, status: dict) -> None:
     """Fill in the status as the work goes on, so a stop leaves what is known."""
+    settle_exports(cfg)
     password = read_password(cfg.password_file)
     arango = Arango(cfg.socket, cfg.user, password)
     server = find_version(str(ask(arango, "/_api/version").get("version")))
@@ -936,7 +1185,8 @@ def write_status(cfg: Config, status: dict) -> None:
 
 
 def command_run(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
-    check_folder(cfg)
+    cfg = check_folder(cfg)
+    check_space(cfg)
     with hold_lock(cfg):
         status = {"format": "hades-backup-status/1", "run": None, "started": stamp(now()),
                   "finished": None, "ok": False, "server_version": None, "tool_version": None,
