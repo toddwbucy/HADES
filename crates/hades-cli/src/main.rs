@@ -21,6 +21,7 @@ use commands::{
     smell::SmellCmd,
     task::TaskCmd,
     tools::ToolsCmd,
+    user::UserCmd,
 };
 
 /// HADES — AI model interface for semantic search over academic papers,
@@ -207,6 +208,13 @@ enum Commands {
     /// External analyzer inventory and health (rust-analyzer, gopls).
     #[command(subcommand)]
     Tools(ToolsCmd),
+
+    /// Set up and manage the users of the MCP endpoint, as root on its host.
+    ///
+    /// Each user gets one ArangoDB account, one private database and one entry
+    /// in the clients file. Not a daemon command: no socket reaches it.
+    #[command(subcommand)]
+    User(UserCmd),
 
     /// Start the HADES daemon (Unix socket query server, optional LAN MCP endpoint).
     Daemon {
@@ -801,6 +809,14 @@ fn run() -> anyhow::Result<()> {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
+        }
+        // `--db` only as it was typed: HADES_DATABASE sits in `config`, and it
+        // must not name the database that a new user gets (s35).
+        Commands::User(command) => {
+            init_tracing();
+            let rt = tokio::runtime::Runtime::new()?;
+            let database = cli.database.as_deref();
+            rt.block_on(commands::user::run(&config, command, database, &format))
         }
         Commands::Daemon {
             socket,
@@ -1704,5 +1720,86 @@ mod db_setup_parse_tests {
             panic!("expected db setup run");
         };
         assert_eq!(args.database, "managed");
+    }
+}
+
+#[cfg(test)]
+mod user_parse_tests {
+    use super::*;
+
+    const PATHS: [&str; 4] = ["--clients-file", "/c", "--users-dir", "/u"];
+
+    #[test]
+    fn user_add_takes_its_database_from_the_global_flag() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--db",
+                "laptop_kb",
+                "--token-file",
+                "/t",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Add(add)) = cli.command else {
+            panic!("expected user add");
+        };
+        assert_eq!(add.name, "laptop");
+        assert_eq!(add.tier, commands::mcp_clients::ClientTier::Read);
+        assert_eq!(add.common.service_account, "hades");
+        assert_eq!(
+            add.common.arango_socket,
+            std::path::Path::new("/run/arangodb3/arangodb.sock")
+        );
+    }
+
+    #[test]
+    fn a_typed_root_password_never_prints() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--token-file",
+                "/t",
+                "--root-password",
+                "typed-s3cret",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!format!("{:?}", cli.command).contains("typed-s3cret"));
+    }
+
+    /// Read off the clap definition, because setting a variable here would race
+    /// other tests.
+    #[test]
+    fn the_user_flags_have_their_environment_names() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let add = command
+            .find_subcommand("user")
+            .and_then(|user| user.find_subcommand("add"))
+            .unwrap();
+        for (long, env) in [
+            ("clients-file", Some("HADES_MCP_CLIENTS_FILE")),
+            ("users-dir", Some("HADES_MCP_USERS_DIR")),
+            ("root-password", None),
+            ("root-password-file", None),
+        ] {
+            let arg = add
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), env, "{long}");
+        }
     }
 }

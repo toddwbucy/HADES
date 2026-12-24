@@ -40,6 +40,11 @@ pub mod system;
 pub mod task;
 pub mod task_mgmt;
 pub mod tools;
+pub mod user;
+pub mod user_add;
+pub mod user_arango;
+pub mod user_secrets;
+pub mod user_store;
 
 mod transport_limits;
 
