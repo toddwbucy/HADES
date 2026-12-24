@@ -1,5 +1,6 @@
 """hades-backup against a fake ArangoDB and fake tools; no server, no real unit (s33)."""
 import contextlib
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -41,6 +42,17 @@ class BackupTest(unittest.TestCase):
         self.assertIn(text, envelope["data"]["refused"])
         self.assertIn(text, done.stderr)
         self.assertEqual(self.dumps(), [])
+
+    def run_here(self, tool):
+        """main() in this process, for a test that has to change the script's parts."""
+        out, err = io.StringIO(), io.StringIO()
+        with self.fx.in_process(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tool.main(["run"])
+        return subprocess.CompletedProcess(["run"], code, out.getvalue(), err.getvalue())
+
+    def run_record(self):
+        return json.loads(
+            (self.fx.backup_dir / "runs" / self.status()["run"] / "run.json").read_text())
 
     def written(self):
         return sorted(p.name for p in self.fx.backup_dir.iterdir())
@@ -121,6 +133,8 @@ class RunTest(BackupTest):
         self.assertIs(status["ok"], False)
         self.assertTrue(status["databases"]["alpha_kb"]["ok"])
         self.assertFalse(status["databases"]["beta_kb"]["ok"])
+        self.assertNotIn("error", status)       # the run finished; only one database failed
+        self.assertEqual(self.run_record(), status)
         self.assertFalse(json.loads(done.stdout)["success"])
 
     def test_a_dump_that_cannot_be_read_back_is_not_a_good_backup(self):
@@ -130,6 +144,83 @@ class RunTest(BackupTest):
         tool = load_tool()
         good = [b for b in tool.backups(tool.load_config(self.fx.env)) if b.ok]
         self.assertEqual([b.database for b in good], ["beta_kb"])
+        status = self.status()
+        self.assertIs(status["ok"], False)
+        self.assertIs(status["databases"]["alpha_kb"]["ok"], False)
+        self.assertIn("notes_", status["databases"]["alpha_kb"]["error"])
+        self.assertIs(status["databases"]["beta_kb"]["ok"], True)
+
+    def test_a_collection_without_a_data_file_is_not_a_good_backup(self):
+        self.fx.plan("alpha_kb", "nodata")
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        status = self.status()
+        self.assertIs(status["ok"], False)
+        self.assertIn("'notes' has no data file", status["databases"]["alpha_kb"]["error"])
+        tool = load_tool()
+        self.assertEqual([(b.database, b.ok) for b in tool.backups(tool.load_config(self.fx.env))],
+                         [("alpha_kb", False), ("beta_kb", True)])
+
+    def test_a_name_with_an_at_sign_never_reaches_a_tool(self):
+        name = "@HADES_BACKUP_TOOL_PASSWORD@"
+        self.fx = self.fixture({name: {"collections": {}, "graphs": []},
+                                "beta_kb": self.fx.databases()["beta_kb"]})
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1)
+        databases = self.status()["databases"]
+        self.assertIs(databases[name]["ok"], False)
+        self.assertIn("its name holds @", databases[name]["error"])
+        self.assertIs(databases["beta_kb"]["ok"], True)
+        self.assertEqual([c["argv"][c["argv"].index("--server.database") + 1] for c in self.dumps()],
+                         ["beta_kb"])
+
+    def test_a_run_with_nothing_to_back_up_says_so(self):
+        self.fx = self.fixture({})
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.status()["ok"], self.status()["databases"]), (True, {}))
+        self.assertEqual(done.stderr, "no user database was found, so nothing was backed up\n")
+
+    def test_a_full_disk_does_not_leave_the_last_good_status(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        old = self.status()
+        self.fx.plan("beta_kb", "fail")
+        tool = load_tool()
+        real = tool.write_json
+
+        def full(path, value):
+            # The disk fills during the first dump, after the run marked its start.
+            if value.get("error") != "the run did not finish":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(path, value)
+
+        with mock.patch.object(tool, "write_json", full):
+            done = self.run_here(tool)
+        self.assertEqual(done.returncode, 1)
+        status = self.status()
+        self.assertNotEqual(status["run"], old["run"])
+        self.assertEqual((status["ok"], status["error"], status["databases"], status["finished"]),
+                         (False, "the run did not finish", {}, None))
+
+    def test_the_status_is_written_when_the_run_record_cannot_be(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        old = self.status()
+        tool = load_tool()
+        real = tool.write_json
+
+        def no_record(path, value):
+            if path.name == "run.json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(path, value)
+
+        with mock.patch.object(tool, "write_json", no_record):
+            done = self.run_here(tool)
+        # Every dump worked, but exit 1 and an "ok" status would contradict each other.
+        self.assertEqual(done.returncode, 1)
+        status = self.status()
+        self.assertNotEqual(status["run"], old["run"])
+        self.assertIs(status["ok"], False)
+        self.assertIn("run.json", status["error"])
+        self.assertEqual(sorted(status["databases"]), ["alpha_kb", "beta_kb"])
 
     def test_an_empty_database_is_a_good_backup(self):
         self.fx = self.fixture({"empty_kb": {"collections": {}, "graphs": []}})
@@ -179,11 +270,12 @@ class RunTest(BackupTest):
             limits.append(timeout_s)
             return real(*args, timeout_s=1, **rest)
 
-        out, err = io.StringIO(), io.StringIO()
-        with self.fx.in_process(), mock.patch.object(tool, "run_tool", one_second), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.assertEqual(tool.main(["run"]), 1)
-        databases = json.loads(out.getvalue())["data"]["databases"]
+        with mock.patch.object(tool, "run_tool", one_second):
+            done = self.run_here(tool)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.fx.data(done), self.status())
+        self.assertIs(self.status()["ok"], False)
+        databases = self.status()["databases"]
         self.assertIn("timed out", databases["alpha_kb"]["error"])
         self.assertTrue(databases["beta_kb"]["ok"])
         self.assertEqual(limits, [120 * 60, 120 * 60])
@@ -197,11 +289,15 @@ class RunTest(BackupTest):
             deadline = time.monotonic() + 30
             while not self.fx.running() and time.monotonic() < deadline:
                 time.sleep(0.02)
+            # What a kill or a power loss at this point would leave behind.
+            during = self.status()
             process.send_signal(signal.SIGTERM)
             stdout, _ = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 1)
         self.assertFalse(json.loads(stdout)["success"])
         # Last night's "ok" must not stand for a run that was cut off.
+        self.assertEqual((during["run"], during["ok"], during["error"], during["databases"]),
+                         (self.status()["run"], False, "the run did not finish", {}))
         self.assertIs(self.status()["ok"], False)
         self.assertIn("stopped", self.status()["error"])
 
@@ -218,12 +314,13 @@ class RunTest(BackupTest):
             self.assertEqual(mode, 0o700 if path.is_dir() else 0o600, path)
 
     def test_an_unexpected_error_is_one_envelope_and_a_failed_status(self):
-        (self.fx.backup_dir / "runs").write_text("not a folder")
-        done = self.fx.run("run")
+        tool = load_tool()
+        with mock.patch.object(tool, "make_run_folder", side_effect=RuntimeError("a fake fault")):
+            done = self.run_here(tool)
         self.assertEqual(done.returncode, 1)
         envelope = json.loads(done.stdout)
         self.assertFalse(envelope["success"])
-        self.assertIn("FileExistsError", envelope["data"]["error"])
+        self.assertEqual(envelope["data"]["error"], "RuntimeError: a fake fault")
         self.assertNotIn("Traceback", done.stderr)
         self.assertIs(self.status()["ok"], False)
 
@@ -271,6 +368,27 @@ class RefusalTest(BackupTest):
         self.assert_refused(self.fx.run("run"), "0700")
         self.assertEqual(self.written(), [])
 
+    def test_a_backup_folder_of_another_user_is_refused(self):
+        tool = load_tool()
+        with mock.patch.object(tool.os, "geteuid", return_value=os.geteuid() + 1):
+            done = self.run_here(tool)
+        self.assert_refused(done, "the backup folder")
+        self.assertEqual(self.written(), [])
+
+    def test_a_runs_folder_that_leads_elsewhere_is_refused(self):
+        elsewhere = self.fx.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        runs = self.fx.backup_dir / "runs"
+        runs.symlink_to(elsewhere)
+        self.assert_refused(self.fx.run("run"), "runs is not a folder of its own")
+        self.assertEqual((self.written(), list(elsewhere.iterdir())), (["runs"], []))
+        (elsewhere / "20200101T000000Z" / "alpha_kb").mkdir(parents=True)
+        tool = load_tool()
+        self.assertEqual(tool.backups(tool.load_config(self.fx.env)), [])
+        runs.unlink()
+        runs.write_text("not a folder")
+        self.assert_refused(self.fx.run("run"), "runs is not a folder of its own")
+
     def test_too_little_free_space_is_refused(self):
         self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_MIN_FREE_GIB": "999999"}), "999999 GiB")
         self.assertEqual(self.written(), [])
@@ -312,6 +430,30 @@ class RefusalTest(BackupTest):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assert_refused(self.fx.run("run"), "another run")
         self.assertEqual(self.written(), [".lock"])
+
+
+class WritingTest(BackupTest):
+    def test_json_output_masks_a_password_by_itself(self):
+        tool = load_tool()
+        secret = tool.read_password(self.fx.password_file)
+        value = {"a": f"x {secret} y", "b": [{"c": secret}], "n": 1, "none": None}
+        masked = {"a": "x *** y", "b": [{"c": "***"}], "n": 1, "none": None}
+        path = self.fx.root / "value.json"
+        tool.write_json(path, value)
+        self.assertEqual(json.loads(path.read_text()), masked)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tool.envelope("run", True, value)
+        self.assertEqual(json.loads(out.getvalue())["data"], masked)
+
+    def test_a_json_file_is_replaced_in_one_step(self):
+        tool = load_tool()
+        path = self.fx.backup_dir / "status.json"
+        tool.write_json(path, {"night": 1})
+        with mock.patch.object(tool.os, "replace", side_effect=OSError("a fake fault")), \
+                self.assertRaises(OSError):
+            tool.write_json(path, {"night": 2})
+        self.assertEqual(self.status(), {"night": 1})
+        self.assertEqual(self.written(), ["status.json"])
 
 
 class ReadingTest(BackupTest):
@@ -434,6 +576,10 @@ class FakesTest(BackupTest):
                 count = root.request("GET", f"/_db/{name}/_api/collection/links/count")
                 return done.returncode, count[1].get("count")
 
+            missing = tool.run_tool("arangorestore", ["--input-directory", dump], cfg, "root",
+                                    self.fx.root_password, "never_made", timeout_s=30)
+            self.assertEqual(missing.returncode, 1)
+            self.assertNotIn("never_made", self.fx.databases())
             self.assertEqual(restore("copy_a", "ok"), (0, 1))
             self.assertEqual(restore("copy_b", "short"), (0, 0))
             self.assertEqual(restore("copy_c", "fail"), (1, None))

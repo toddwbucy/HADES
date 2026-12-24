@@ -46,6 +46,8 @@ PASSWORD_VARIABLE = "HADES_BACKUP_TOOL_PASSWORD"
 # marker that wraps the document. The documentation shows no example line, so
 # both forms are read and anything else is an error.
 INSERT_MARKER = 2300
+# What status.json says from a run's start to its end (s33). The alert reads it.
+NOT_FINISHED = "the run did not finish"
 
 
 class Refused(Exception):
@@ -70,6 +72,17 @@ def redact(text: str) -> str:
     return text
 
 
+def mask(value):
+    """redact() for every string value in a JSON value. Keys are left alone."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: mask(inner) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask(inner) for inner in value]
+    return value
+
+
 def log(text: str) -> None:
     print(redact(text), file=sys.stderr, flush=True)
 
@@ -92,7 +105,7 @@ def stamp(moment: datetime) -> str:
 
 
 def envelope(command: str, success: bool, data: dict) -> None:
-    print(json.dumps({"success": success, "command": command, "data": data,
+    print(json.dumps({"success": success, "command": command, "data": mask(data),
                       "timestamp": stamp(now())}), flush=True)
 
 
@@ -308,6 +321,11 @@ def tool_env() -> dict[str, str]:
 def run_tool(tool: str, args: list[str], cfg: Config, user: str, password: str, database: str,
              timeout_s: int) -> subprocess.CompletedProcess:
     """Run one ArangoDB tool on one database. Its output comes back redacted."""
+    # The tools expand @NAME@ in every option. A database named after the
+    # password's variable would send the password where its name belongs.
+    if "@" in database:
+        raise DumpError(f"{tool} was not started for the database: its name holds @, "
+                        "which the ArangoDB tools read as a placeholder")
     _passwords.add(password)
     # --configuration none: a config file on the host must not change a backup.
     argv = [tool, "--configuration", "none",
@@ -367,7 +385,7 @@ def write_json(path: Path, value: dict) -> None:
     try:
         handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with open(handle, "w", encoding="utf-8") as out:
-            json.dump(value, out, indent=2)
+            json.dump(mask(value), out, indent=2)
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
@@ -412,6 +430,10 @@ def read_dump(dump_dir: Path) -> dict[str, dict]:
             raise DumpError(f"{name} does not describe a collection") from None
         if not isinstance(collection, str) or not isinstance(kind, int) or collection in collections:
             raise DumpError(f"{name} does not describe a collection of its own")
+        # Counted as 0 documents, a lost file would pass for an empty collection
+        # here, and again when a restore compares its counts.
+        if not files:
+            raise DumpError(f"collection {collection!r} has no data file")
         collections[collection] = {"type": kind, "indexes": indexes,
                                    "files": [dump_dir / n for n in files]}
     # Data nobody counted would be a silent gap between dump and manifest.
@@ -467,7 +489,7 @@ class Backup:
 
 def real_folders(path: Path) -> list[Path]:
     # A link could make one backup count twice, or lead a later delete outside.
-    if not path.is_dir():
+    if path.is_symlink() or not path.is_dir():
         return []
     return sorted(p for p in path.iterdir() if p.is_dir() and not p.is_symlink())
 
@@ -506,6 +528,10 @@ def check_folder(cfg: Config) -> None:
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise Refused(f"the backup folder {cfg.dir} must be owned by the user running this script, "
                       "with mode 0700")
+    runs = cfg.dir / "runs"
+    if runs.is_symlink() or (runs.exists() and not runs.is_dir()):
+        # Backups would land, and old ones be deleted, wherever a link points.
+        raise Refused(f"{runs} is not a folder of its own")
     if shutil.disk_usage(cfg.dir).free < cfg.min_free_gib * 1024 ** 3:
         raise Refused(f"the backup folder {cfg.dir} has less than {cfg.min_free_gib} GiB free")
 
@@ -616,6 +642,11 @@ def back_up_all(cfg: Config, status: dict) -> None:
 
     run, started = make_run_folder(cfg)
     status.update(run=run.name, started=stamp(started))
+    # Written while there is room. A full disk, a kill or a power loss later on
+    # then leaves this, not the last good night's status.
+    write_json(cfg.dir / "status.json", {**status, "error": NOT_FINISHED})
+    if not databases:
+        log("no user database was found, so nothing was backed up")
     for database in databases:
         status["databases"][database] = try_database(cfg, password, database, run, versions)
     status["ok"] = all(result["ok"] for result in status["databases"].values())
@@ -623,9 +654,18 @@ def back_up_all(cfg: Config, status: dict) -> None:
 
 def write_status(cfg: Config, status: dict) -> None:
     status["finished"] = stamp(now())
+    failure = None
     if status["run"]:
-        write_json(cfg.dir / "runs" / status["run"] / "run.json", status)
+        try:
+            write_json(cfg.dir / "runs" / status["run"] / "run.json", status)
+        except OSError as error:
+            # Still try status.json, and let it agree with the exit code to come.
+            failure = error
+            status["ok"] = False
+            status.setdefault("error", f"run.json could not be written: {describe(error)}")
     write_json(cfg.dir / "status.json", status)
+    if failure:
+        raise failure
 
 
 def command_run(cfg: Config) -> tuple[bool, dict]:

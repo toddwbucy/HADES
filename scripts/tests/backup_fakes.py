@@ -30,7 +30,7 @@ SCRIPT = Path(__file__).resolve().parents[2] / "deploy/systemd/hades-backup"
 TOOLS = ("arangodump", "arangorestore", "systemctl")
 OUTCOMES = {
     "ok", "fail", "leak",                       # both tools
-    "truncate", "hang", "envelope",             # arangodump
+    "truncate", "nodata", "hang", "envelope",   # arangodump
     "short", "novector",                        # arangorestore
 }
 
@@ -148,13 +148,19 @@ def dump():
             lines.append(json.dumps(doc) + "\n")
         written[name] = out / (stem + ".data.json.gz")
         written[name].write_bytes(gzip.compress("".join(lines).encode()))
-    if outcome == "truncate":
+    if outcome in ("truncate", "nodata"):
         own = [name for name in written if name[0] != "_"] or list(written)
         path = written[own[0]]
-        path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+        if outcome == "nodata":
+            path.unlink()
+        else:
+            path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
 
 
 def restore():
+    # As the real tool: it never makes its target, so the script has to.
+    if database not in databases:
+        sys.exit("ERROR database not found")
     if outcome == "fail":
         sys.exit("ERROR the restore was cut short")
     source = pathlib.Path(option("--input-directory"))
