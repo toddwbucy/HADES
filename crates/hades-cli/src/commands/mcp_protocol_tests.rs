@@ -5,6 +5,7 @@
 //! that records what it was handed. No ArangoDB, embedder or network.
 
 use super::*;
+use crate::commands::mcp_accounts::AccountSet;
 use crate::commands::mcp_clients::{ClientSet, ClientTier};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request as HttpRequest, Version};
@@ -431,6 +432,16 @@ async fn the_instructions_name_the_refusals_that_pass() {
             instructions.contains(code),
             "{code} missing: {instructions}"
         );
+    }
+}
+
+#[test]
+fn the_new_refusals_read_as_a_catalog() {
+    for text in [
+        "database 'x' is not held for this client (held: alpha_kb)",
+        "this client holds no database",
+    ] {
+        assert!(directive_phrases(text).is_empty(), "{text}");
     }
 }
 
@@ -864,6 +875,7 @@ async fn dropped_run_future_does_not_cancel_dispatch() {
     parts.extensions.insert(Authority {
         policy: ConnectionPolicy::agent_only(),
         default_db: None,
+        account: None,
     });
     let call = tokio::spawn(async move {
         server
@@ -1331,7 +1343,7 @@ fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &provisioned_policy()).unwrap()),
+        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy()).unwrap()),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
         CancellationToken::new(),
@@ -1373,21 +1385,24 @@ async fn each_credential_carries_its_own_default_database() {
         calls[0].0,
         DbTarget {
             named: None,
-            client_default: Some("alpha_kg".into())
+            client_default: Some("alpha_kg".into()),
+            account: None,
         }
     );
     assert_eq!(
         calls[1].0,
         DbTarget {
             named: None,
-            client_default: Some("beta_kg".into())
+            client_default: Some("beta_kg".into()),
+            account: None,
         }
     );
     assert_eq!(
         calls[2].0,
         DbTarget {
             named: Some("other_kg".into()),
-            client_default: Some("alpha_kg".into())
+            client_default: Some("alpha_kg".into()),
+            account: None,
         }
     );
 }
@@ -1398,6 +1413,48 @@ async fn a_credential_without_a_default_names_none() {
     let router = router(fake.clone());
     call_tool(&router, 95, "orient", json!({})).await;
     assert_eq!(fake.calls()[0].0, DbTarget::default());
+}
+
+#[tokio::test]
+async fn a_call_is_held_to_its_accounts_database_through_the_real_router() {
+    // The production router end to end (s34): the account reaches the pool
+    // lookup, and the lookup knows which databases are owned. Both calls name
+    // a database nobody serves, so even a broken wire shows as a different
+    // refusal and nothing is ever connected to.
+    let set = ClientSet::from_entries(vec![
+        ("alpha".into(), ClientTier::Read, "alpha-token".into()),
+        ("beta".into(), ClientTier::Read, "beta-token".into()),
+    ])
+    .with_account("alpha", "alpha")
+    .with_default_db("alpha", "alpha_kb");
+    let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw-alpha")]);
+    let clients = ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+    let router = build_router(
+        HadesConfig::with_database("endpoint_kb"),
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(clients),
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        Vec::new(),
+        &["alpha_kb".to_string()],
+        CancellationToken::new(),
+    )
+    .unwrap();
+    // `alpha_kb` is on --mcp-dbs here, yet beta's refusal does not list it.
+    for (token, want) in [
+        (
+            "Bearer alpha-token",
+            "database 'other_kb' is not held for this client (held: alpha_kb)",
+        ),
+        (
+            "Bearer beta-token",
+            "database 'other_kb' is not served by this endpoint (served: endpoint_kb)",
+        ),
+    ] {
+        let reply = call_tool_as(&router, token, 96, "orient", json!({"db": "other_kb"})).await;
+        let text = format!("{reply:?}");
+        assert!(text.contains(want), "{text}");
+        assert!(!text.contains("pw-alpha"), "{text}");
+    }
 }
 
 #[tokio::test]

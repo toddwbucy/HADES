@@ -55,8 +55,11 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
+#[cfg(test)]
+use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
 
+use super::mcp_accounts::{Account, AccountSet};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
@@ -115,21 +118,46 @@ fn bound_response(result: CallToolResult) -> Result<CallToolResult, McpError> {
 /// at startup so every tier error is raised before the listener opens (s11).
 pub struct ClientPolicies {
     clients: ClientSet,
-    /// Each client's policy and default database, keyed by client name.
+    /// Each client's policy, default database and account, keyed by client name.
     authorities: HashMap<String, Authority>,
     endpoint: ConnectionPolicy,
 }
 
 impl ClientPolicies {
-    /// Resolve every client in `clients` against the endpoint's policy.
-    pub fn new(clients: ClientSet, endpoint: &ConnectionPolicy) -> Result<Self> {
+    /// Resolve every client in `clients` against the endpoint's policy and its
+    /// login in `accounts`.
+    pub fn new(
+        clients: ClientSet,
+        accounts: &AccountSet,
+        endpoint: &ConnectionPolicy,
+    ) -> Result<Self> {
         let authorities = clients
             .clients()
             .iter()
             .map(|client| {
+                // `None` in `Authority.account` means the shared login, so a
+                // client that names an account must never end up with it: that
+                // would read as `hades` without a word (s34). Checked here,
+                // where the authority is built, whatever the caller passed.
+                let account = match &client.arango_user {
+                    Some(user) => {
+                        let account = accounts
+                            .for_client(&client.name)
+                            .filter(|account| account.user == *user);
+                        Some(account.with_context(|| {
+                            format!(
+                                "MCP client '{}' has an arango_user, but no login was loaded \
+                                 for its account",
+                                client.name
+                            )
+                        })?)
+                    }
+                    None => None,
+                };
                 let authority = Authority {
                     policy: policy_for(endpoint, client)?,
                     default_db: client.default_db.clone(),
+                    account,
                 };
                 Ok((client.name.clone(), authority))
             })
@@ -154,14 +182,15 @@ impl ClientPolicies {
                 Authority {
                     policy: policy.clone(),
                     default_db: None,
+                    account: None,
                 },
             )]),
             endpoint: policy,
         }
     }
 
-    /// The authority (policy and default database) of the client whose token
-    /// is `presented`, if any.
+    /// The authority (policy, default database and account) of the client
+    /// whose token is `presented`, if any.
     pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
         let client = self.clients.authenticate(presented)?;
         self.authorities.get(&client.name).cloned()
@@ -173,6 +202,17 @@ impl ClientPolicies {
             .clients()
             .iter()
             .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// The databases that belong to a client with an account (g7), which
+    /// `PoolCache` serves to nobody else.
+    pub fn owned_databases(&self) -> Vec<String> {
+        self.clients
+            .clients()
+            .iter()
+            .filter(|c| c.arango_user.is_some())
+            .filter_map(|c| c.default_db.clone())
             .collect()
     }
 
@@ -251,8 +291,13 @@ pub fn ensure_private_bind(addr: &SocketAddr) -> Result<()> {
 /// `service::handle_request` for requests targeting that database.
 type DbEntry = (Arc<HadesConfig>, Arc<ArangoPool>);
 
-/// Lazily-built (config, pool) pairs per database name, scoped by an
-/// explicit allowlist.
+/// What one pool belongs to: the account it logs in as (`None` for the shared
+/// login) and its database. The login is part of the key so that a pool built
+/// for one can never be handed to another (s34).
+type PoolKey = (Option<String>, String);
+
+/// Lazily-built (config, pool) pairs per login and database name, scoped by
+/// an explicit allowlist.
 ///
 /// The Unix daemon serves its one configured database; the MCP tools
 /// take an optional `db` so one endpoint can serve both the knowledge
@@ -264,6 +309,10 @@ type DbEntry = (Arc<HadesConfig>, Arc<ArangoPool>);
 /// including production research databases. ArangoDB ACLs remain the only
 /// write gate, and only where the operator has restricted them; the allowlist
 /// scopes remote *reads*.
+///
+/// All of that is for clients on the shared login. A client with an account
+/// (g7) gets its own database under its own login and nothing else, so the
+/// allowlist, the endpoint default and the prefixes are never read for it.
 struct PoolCache {
     base_config: HadesConfig,
     default_db: String,
@@ -275,7 +324,10 @@ struct PoolCache {
     /// served. Empty for a non-provisioned endpoint, which leaves the allowlist
     /// exactly as it was.
     provision_prefixes: Vec<String>,
-    pools: RwLock<HashMap<String, DbEntry>>,
+    /// Databases that belong to a client with an account. Refused to every
+    /// client on the shared login, whatever else would serve them (s34).
+    owned: std::collections::HashSet<String>,
+    pools: RwLock<HashMap<PoolKey, DbEntry>>,
 }
 
 impl PoolCache {
@@ -303,16 +355,72 @@ impl PoolCache {
             default_db,
             allowed,
             provision_prefixes,
+            owned: std::collections::HashSet::new(),
             pools: RwLock::new(HashMap::new()),
         })
     }
 
-    /// The pool for `target`. The name is the database the call named, else
-    /// the calling client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, so this check runs on every call
-    /// before the pool cache is read: a pool built for one client's default
-    /// must not open that database to another.
+    /// The same cache with `owned` refused to every client on the shared login.
+    ///
+    /// ArangoDB's `none` grant for that login is the wall around a user's
+    /// database, but an operator sets it by hand, so this is a second layer
+    /// for the time it is missing (s34).
+    fn with_owned(mut self, owned: impl IntoIterator<Item = String>) -> Self {
+        self.owned = owned.into_iter().collect();
+        self
+    }
+
+    /// The pool for `target`. Which database the caller may have is decided on
+    /// every call before the pool cache is read: a pool built for one client
+    /// must not open its database to another (s30).
     async fn entry_for(&self, target: &DbTarget) -> Result<DbEntry, String> {
+        let account = target.account.as_deref();
+        let name = match account {
+            Some(_) => Self::held_name(target)?,
+            None => self.served_name(target)?,
+        };
+        let key: PoolKey = (account.map(|a| a.user.clone()), name.to_string());
+        if let Some(entry) = self.pools.read().await.get(&key) {
+            return Ok(entry.clone());
+        }
+        // Re-check under the write lock so concurrent first-hits for the
+        // same login and database build one pool, not two.
+        let mut pools = self.pools.write().await;
+        if let Some(entry) = pools.get(&key) {
+            return Ok(entry.clone());
+        }
+        let mut config = self.base_config.clone();
+        config.apply_cli_overrides(Some(name), None);
+        if let Some(account) = account {
+            config.database.username = account.user.clone();
+            config.database.password = Some(account.password.clone());
+        }
+        let pool = ArangoPool::from_config(&config)
+            .map_err(|e| format!("failed to open database '{name}': {e}"))?;
+        let entry = (Arc::new(config), Arc::new(pool));
+        pools.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    /// The database of a client with an account: its own, or a refusal (g7).
+    /// It takes no `self`, so nothing the endpoint serves can widen it.
+    fn held_name(target: &DbTarget) -> Result<&str, String> {
+        let Some(own) = target.client_default.as_deref() else {
+            return Err("this client holds no database".to_string());
+        };
+        match target.named.as_deref() {
+            Some(name) if name != own => Err(format!(
+                "database '{name}' is not held for this client (held: {own})"
+            )),
+            _ => Ok(own),
+        }
+    }
+
+    /// The database of a client on the shared login: the one the call named,
+    /// else the client's default, else the endpoint's own (s30). A client's
+    /// default is served to that client only, and an owned database to none of
+    /// these clients (s34).
+    fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
         let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
         if !is_valid_db_name(name) {
@@ -324,44 +432,31 @@ impl PoolCache {
             .provision_prefixes
             .iter()
             .any(|prefix| name.starts_with(prefix));
-        if !self.allowed.contains(name) && own != Some(name) && !provisionable {
-            // What this client can read: the endpoint's set plus its own
-            // default. Another client's default is listed only when it is one
-            // of those, so a refusal never reveals one this client cannot
-            // read (s30).
-            let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
-            served.extend(own);
-            served.sort_unstable();
-            served.dedup();
-            let mut message = format!(
-                "database '{name}' is not served by this endpoint (served: {}); \
-                 add it to --mcp-dbs on the daemon to expose it",
-                served.join(", ")
-            );
-            if !self.provision_prefixes.is_empty() {
-                message.push_str(&format!(
-                    ", or name it with one of the provisionable prefixes: {}",
-                    self.provision_prefixes.join(", ")
-                ));
-            }
-            return Err(message);
+        let served = self.allowed.contains(name) || own == Some(name) || provisionable;
+        if served && !self.owned.contains(name) {
+            return Ok(name);
         }
-        if let Some(entry) = self.pools.read().await.get(name) {
-            return Ok(entry.clone());
+        // What this client can read: the endpoint's set plus its own default,
+        // less every owned database. Another client's default is listed only
+        // when it is one of those, so a refusal never reveals one this client
+        // cannot read (s30).
+        let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
+        served.extend(own);
+        served.retain(|name| !self.owned.contains(*name));
+        served.sort_unstable();
+        served.dedup();
+        let mut message = format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it",
+            served.join(", ")
+        );
+        if !self.provision_prefixes.is_empty() {
+            message.push_str(&format!(
+                ", or name it with one of the provisionable prefixes: {}",
+                self.provision_prefixes.join(", ")
+            ));
         }
-        // Re-check under the write lock so concurrent first-hits for the
-        // same database build one pool, not two.
-        let mut pools = self.pools.write().await;
-        if let Some(entry) = pools.get(name) {
-            return Ok(entry.clone());
-        }
-        let mut config = self.base_config.clone();
-        config.apply_cli_overrides(Some(name), None);
-        let pool = ArangoPool::from_config(&config)
-            .map_err(|e| format!("failed to open database '{name}': {e}"))?;
-        let entry = (Arc::new(config), Arc::new(pool));
-        pools.insert(name.to_string(), entry.clone());
-        Ok(entry)
+        Err(message)
     }
 }
 
@@ -380,15 +475,20 @@ pub(crate) struct Authority {
     /// The client's own default database from the clients file (s30), read
     /// only from there, so no request byte can choose or widen it.
     pub default_db: Option<String>,
+    /// The ArangoDB login the client's calls run as (s34). `None` is the
+    /// shared login, and only for a client whose entry names no account.
+    pub account: Option<Arc<Account>>,
 }
 
 /// The database one call targets: the one it named, and the calling client's
 /// default, which serves when it names none and is readable by that client
-/// only (s30). Resolved by `PoolCache::entry_for`.
+/// only (s30). With an account, that default is the only database the call can
+/// have, and it runs as the account (s34). Resolved by `PoolCache::entry_for`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
+    pub account: Option<Arc<Account>>,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -1155,7 +1255,11 @@ impl HadesMcpServer {
     ) -> Result<Result<DaemonResponse, CallToolResult>, McpError> {
         // Fail closed: a `/mcp` mounted without the authentication middleware
         // has no authority to act under, so it must not fall back to one.
-        let Some(Authority { policy, default_db }) = parts.extensions.get::<Authority>().cloned()
+        let Some(Authority {
+            policy,
+            default_db,
+            account,
+        }) = parts.extensions.get::<Authority>().cloned()
         else {
             tracing::error!("MCP tool call reached run without transport authority");
             return Err(McpError::internal_error(
@@ -1189,6 +1293,7 @@ impl HadesMcpServer {
         let target = DbTarget {
             named: db,
             client_default: default_db,
+            account,
         };
         let dispatch = self.dispatcher.dispatch(target, policy, payload);
         let handle = self.gate.tracker.spawn(async move {
@@ -2051,11 +2156,13 @@ fn build_router(
     extra_dbs: &[String],
     rmcp_shutdown: CancellationToken,
 ) -> Result<Router> {
-    let pools = Arc::new(PoolCache::new(
+    let pools = PoolCache::new(
         config,
         extra_dbs,
         clients.endpoint().provisioning.database_prefixes.clone(),
-    )?);
+    )?
+    .with_owned(clients.owned_databases());
+    let pools = Arc::new(pools);
     Ok(build_router_with(
         Arc::new(ArangoDispatcher { pools }),
         gate,
@@ -2276,6 +2383,7 @@ mod tests {
         parts.extensions.insert(Authority {
             policy: ConnectionPolicy::agent_only(),
             default_db: None,
+            account: None,
         });
         parts
     }
@@ -2289,7 +2397,7 @@ mod tests {
         let config = HadesConfig::with_database("fixture");
         let cache = Arc::new(PoolCache::new(config.clone(), &[], Vec::new()).unwrap());
         cache.pools.write().await.insert(
-            "fixture".into(),
+            (None, "fixture".into()),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
         let server = HadesMcpServer::new(
@@ -2449,7 +2557,7 @@ mod tests {
         let config = HadesConfig::with_database("fixture");
         let cache = Arc::new(PoolCache::new(config.clone(), &[], Vec::new()).unwrap());
         cache.pools.write().await.insert(
-            "fixture".into(),
+            (None, "fixture".into()),
             (Arc::new(config), Arc::new(mock.pool.clone())),
         );
         let server = HadesMcpServer::new(
@@ -2545,7 +2653,34 @@ mod tests {
         DbTarget {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
+            account: None,
         }
+    }
+
+    fn account(user: &str) -> Option<Arc<Account>> {
+        Some(Arc::new(Account {
+            user: user.into(),
+            password: format!("pw-{user}").into(),
+        }))
+    }
+
+    /// A target for a client with an account.
+    fn ta(named: Option<&str>, own: Option<&str>, user: &str) -> DbTarget {
+        DbTarget {
+            named: named.map(str::to_string),
+            client_default: own.map(str::to_string),
+            account: account(user),
+        }
+    }
+
+    /// An endpoint that serves a default, one extra database and one prefix.
+    fn wide_cache() -> PoolCache {
+        PoolCache::new(
+            test_config(),
+            &["weavertools_v2".to_string()],
+            vec!["mcp_".to_string()],
+        )
+        .unwrap()
     }
 
     /// The text of a refusal's "(served: ...)" list.
@@ -2647,6 +2782,175 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a client's own account (s34) --------------------------------------
+
+    #[tokio::test]
+    async fn an_account_client_gets_its_own_database_under_its_own_login() {
+        let cache = wide_cache();
+        for named in [None, Some("alpha_kb")] {
+            let (config, pool) = cache
+                .entry_for(&ta(named, Some("alpha_kb"), "alpha"))
+                .await
+                .unwrap();
+            assert_eq!(pool.database(), "alpha_kb");
+            assert_eq!(config.database.username, "alpha");
+            assert_eq!(
+                config.database.password.as_ref().map(|p| p.expose()),
+                Some("pw-alpha")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_client_is_refused_every_other_database() {
+        let cache = wide_cache();
+        // The endpoint default, an --mcp-dbs name, a provisionable name (Review
+        // Focus 3) and another client's database.
+        for other in ["bident_burn", "weavertools_v2", "mcp_beta", "beta_kb"] {
+            let err = cache
+                .entry_for(&ta(Some(other), Some("alpha_kb"), "alpha"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                format!("database '{other}' is not held for this client (held: alpha_kb)")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_client_with_no_database_is_refused() {
+        let cache = wide_cache();
+        for named in [None, Some("bident_burn"), Some("mcp_beta")] {
+            let err = cache
+                .entry_for(&ta(named, None, "alpha"))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "this client holds no database");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_logins_never_share_a_pool() {
+        // Review Focus 4. The clients file forbids this pairing; the cache must
+        // not depend on that.
+        let cache = wide_cache();
+        let a = cache
+            .entry_for(&ta(None, Some("bident_burn"), "alpha"))
+            .await
+            .unwrap();
+        let b = cache
+            .entry_for(&ta(None, Some("bident_burn"), "beta"))
+            .await
+            .unwrap();
+        let shared = cache.entry_for(&t(None, None)).await.unwrap();
+        assert!(!Arc::ptr_eq(&a.1, &b.1) && !Arc::ptr_eq(&a.1, &shared.1));
+        assert_eq!(b.0.database.username, "beta");
+        assert_eq!(shared.0.database.username, test_config().database.username);
+    }
+
+    #[tokio::test]
+    async fn an_owned_database_is_refused_to_every_other_caller() {
+        let owned = ["bident_burn", "weavertools_v2", "mcp_alpha"];
+        let cache = wide_cache().with_owned(owned.map(str::to_string));
+        // The endpoint default (named or not), an --mcp-dbs name, a name under a
+        // provisionable prefix, and a caller whose own default is the owned name.
+        for (named, own) in [
+            (None, None),
+            (Some("bident_burn"), None),
+            (Some("weavertools_v2"), Some("other_kb")),
+            (Some("mcp_alpha"), None),
+            (None, Some("mcp_alpha")),
+        ] {
+            let err = cache.entry_for(&t(named, own)).await.unwrap_err();
+            assert!(err.contains("is not served by this endpoint"), "{err}");
+            for name in owned {
+                assert!(!served(&err).split(", ").any(|s| s == name), "{err}");
+            }
+        }
+        // The owner still gets its database.
+        let (_, pool) = cache
+            .entry_for(&ta(None, Some("mcp_alpha"), "alpha"))
+            .await
+            .unwrap();
+        assert_eq!(pool.database(), "mcp_alpha");
+    }
+
+    #[tokio::test]
+    async fn a_database_nobody_owns_is_served_as_before() {
+        let cache = wide_cache().with_owned(["alpha_kb".to_string()]);
+        assert!(cache.entry_for(&t(None, None)).await.is_ok());
+        assert!(
+            cache
+                .entry_for(&t(Some("weavertools_v2"), None))
+                .await
+                .is_ok()
+        );
+        assert!(cache.entry_for(&t(Some("mcp_new"), None)).await.is_ok());
+    }
+
+    #[test]
+    fn a_clients_account_reaches_its_authority() {
+        let clients = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha-login")
+        .with_default_db("alpha", "alpha_kb");
+        let accounts = AccountSet::from_entries(&[("alpha", "alpha-login", "pw-alpha")]);
+        let policies =
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+
+        let alpha = policies.authorize("tok-a").unwrap();
+        assert_eq!(
+            alpha.account.as_ref().map(|a| a.user.as_str()),
+            Some("alpha-login")
+        );
+        assert_eq!(alpha.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(
+            alpha.policy.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+
+        let beta = policies.authorize("tok-b").unwrap();
+        assert_eq!(beta.account, None);
+        assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    #[test]
+    fn a_client_with_an_account_and_no_loaded_login_stops_startup() {
+        let clients =
+            ClientSet::from_entries(vec![("alpha".into(), ClientTier::Read, "tok-a".into())])
+                .with_account("alpha", "alpha")
+                .with_default_db("alpha", "alpha_kb");
+        let endpoint = ConnectionPolicy::agent_only();
+        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint)
+            .err()
+            .expect("a missing login must stop startup");
+        assert!(format!("{error:#}").contains("'alpha'"), "{error:#}");
+        // A login for a different account is no better than none.
+        let wrong = AccountSet::from_entries(&[("alpha", "someone-else", "pw")]);
+        assert!(ClientPolicies::new(clients, &wrong, &endpoint).is_err());
+    }
+
+    #[test]
+    fn owned_databases_are_the_account_clients_databases() {
+        let clients = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+            ("gamma".into(), ClientTier::Read, "tok-c".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb")
+        .with_default_db("beta", "shared_kb")
+        .with_account("gamma", "gamma"); // an account that holds no database
+        let accounts =
+            AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
+        let policies =
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+        assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
     }
 
     // --- database names ----------------------------------------------------

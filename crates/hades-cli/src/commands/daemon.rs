@@ -310,7 +310,10 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
     }
     let policy = mcp_policy(&opts)?;
-    let clients = mcp_server::ClientPolicies::new(clients, &policy)?;
+    // s34: no login is loaded yet, so a clients file that names an account
+    // stops startup here rather than running on the shared login.
+    let accounts = super::mcp_accounts::AccountSet::default();
+    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
     tracing::info!(
         clients = ?clients.names(),
         "MCP clients loaded"
