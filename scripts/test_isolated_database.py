@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 # hades-cli lifecycle targets selectable alone; the full run reaches them via cli-lifecycle.
 CLI_CONTRACTS = ["db_setup"]
 DATABASE_CONTRACTS = ["arango_crud", "arango_index", "arango_query", "arango_transport", "arango_cache",
-                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "reading_chat", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "profiled_search", "profiled_files", "profiled_jobs", "home_map"]
+                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "profiled_search", "profiled_files", "profiled_jobs", "home_map"]
 # Official library/arangodb:3.12 manifest, resolved 2026-09-20.
 IMAGE = "arangodb@sha256:3ce7aa54ac9b0942a2b201cd47a397cb89c3d5ff5a087d701f3c785109d0dfb7"
 
@@ -416,8 +416,6 @@ def main():
                     return
                 if args.contract == "graphable_import":
                     command("graphable-unit", ["-p", "hades-core", "--lib", "graphable"])
-                if args.contract == "reading_chat":
-                    command("reading-chat-monitor", ["-p", "hades-core", "--lib", "reading::chat::tests::monitor_"])
                 command(args.contract, ["-p", "hades-core", "--test", args.contract])
                 if args.contract == "profiled_search":
                     command("profiled-cli", ["-p", "hades-cli", "--test", "profiled_admission"])
@@ -431,7 +429,6 @@ def main():
             command("strict-prerequisite", ["-p", "hades-core", "--test", "arango_crud", "test_count_collection"],
                     missing, expect_missing_socket=True)
             command("graphable-unit", ["-p", "hades-core", "--lib", "graphable"])
-            command("reading-chat-monitor", ["-p", "hades-core", "--lib", "reading::chat::tests::monitor_"])
             targets = DATABASE_CONTRACTS
             command("database-contracts", ["-p", "hades-core", *[arg for target in targets for arg in ("--test", target)]])
             command("codebase", ["-p", "hades-cli", "--bin", "hades", "commands::codebase_"])

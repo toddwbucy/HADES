@@ -729,10 +729,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -883,12 +886,6 @@ macro_rules! db_field_doc {
         "Database to run against (default: the database the operator set for this credential, \
          else the endpoint's configured database)"
     };
-}
-
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1443,24 +1440,6 @@ const _: () = assert!(
 
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -3390,7 +3369,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 26);
+        assert_eq!(listed.len(), 25);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3436,7 +3415,6 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
@@ -3770,7 +3748,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 25);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

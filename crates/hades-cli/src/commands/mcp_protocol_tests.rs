@@ -396,7 +396,7 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 26, "found only {} texts", texts.len());
+    assert!(texts.len() > 25, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -471,7 +471,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
 }
 
 #[tokio::test]
@@ -486,7 +486,51 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 25);
+}
+
+/// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
+/// client that still calls it is told the tool is unknown before any dispatch.
+#[tokio::test]
+async fn the_exchange_tool_is_gone() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (status, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let tools = value["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "reading_context"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "reading_exchange_context"),
+        "the removed tool is still listed"
+    );
+
+    let body = modern_body(
+        44,
+        "tools/call",
+        json!({"name": "reading_exchange_context", "arguments": {"exchange_id": "x"}}),
+        meta("2026-07-28", "t"),
+    );
+    let (_, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some("reading_exchange_context")),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        json!("tool not found"),
+        "{value}"
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
 
 #[tokio::test]

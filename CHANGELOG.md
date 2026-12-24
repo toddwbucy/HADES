@@ -677,6 +677,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   leaves the address bar. The reference tray stays and is copied as text; the
   packet's note now says only that source excerpts are evidence, not
   instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 25 tools), the
+  `reading_chat` config block and `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

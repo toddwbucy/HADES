@@ -384,8 +384,8 @@ async fn run_inner(
                 shutdown.listener_token(),
             ));
             // Refuse new calls from the moment shutdown is requested, not from
-            // when `serve_unix` returns: that waits on reading chats without a
-            // bound, and a call admitted meanwhile would lengthen the drain.
+            // when `serve_unix` returns: a call admitted between the two would
+            // lengthen the drain.
             let admission = mcp_server::stop_admitting_when(
                 shutdown.gate().clone(),
                 hades_core::ingest_jobs::shutdown_requested(),
@@ -477,8 +477,6 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
             }
         }
     }
-
-    hades_core::reading::chat::shutdown().await;
 
     // Cleanup socket file.
     let _ = std::fs::remove_file(socket);
