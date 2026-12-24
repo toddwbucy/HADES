@@ -126,6 +126,12 @@ pub fn load_tls(cert: &Path, key: &Path, clients: &ClientCertPolicy) -> Result<A
         )
     })?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Keep no session and offer none (g9). rustls resumes sessions by default,
+    // and a resumed one restores the certificate of its first handshake without
+    // running the check again. With none to resume, every connection proves its
+    // key. The cost is one full handshake for each new connection.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
@@ -539,7 +545,12 @@ mod tests {
                 group,
                 ..
             } => Ok((status, body, group)),
-            Seen::ConnectFailed(e) | Seen::Refused(e) => Err(std::io::Error::other(e)),
+            Seen::ConnectFailed(e) => Err(std::io::Error::other(e)),
+            // Not an `Err`: a caller that expects the handshake to fail must
+            // not pass on a connection the endpoint accepted.
+            Seen::Refused(e) => {
+                panic!("the connection was accepted and then closed with no reply: {e}")
+            }
         }
     }
 
@@ -634,13 +645,17 @@ mod tests {
         assert_eq!(n, 0, "nothing is written to a connection that sent nothing");
     }
 
+    // `.err().unwrap()` in these three, not `unwrap_err()`: that one would print
+    // the whole config, certificate bytes included, if the call succeeded (g9).
     #[test]
     fn load_tls_refuses_a_world_readable_key() {
         let pair = pair();
         set_mode(&pair.key, 0o644);
         let m = format!(
             "{:#}",
-            load_tls(&pair.cert, &pair.key, &ClientCertPolicy::NotAsked).unwrap_err()
+            load_tls(&pair.cert, &pair.key, &ClientCertPolicy::NotAsked)
+                .err()
+                .unwrap()
         );
         assert!(m.contains(&pair.key.display().to_string()), "{m}");
         for ok in [0o640, 0o600] {
@@ -655,7 +670,9 @@ mod tests {
         let other = pair();
         let m = format!(
             "{:#}",
-            load_tls(&one.cert, &other.key, &ClientCertPolicy::NotAsked).unwrap_err()
+            load_tls(&one.cert, &other.key, &ClientCertPolicy::NotAsked)
+                .err()
+                .unwrap()
         );
         assert!(m.contains(&one.cert.display().to_string()), "{m}");
         assert!(m.contains(&other.key.display().to_string()), "{m}");
@@ -667,7 +684,9 @@ mod tests {
         let missing = pair.cert.with_file_name("absent.crt");
         let m = format!(
             "{:#}",
-            load_tls(&missing, &pair.key, &ClientCertPolicy::NotAsked).unwrap_err()
+            load_tls(&missing, &pair.key, &ClientCertPolicy::NotAsked)
+                .err()
+                .unwrap()
         );
         assert!(m.contains("absent.crt"), "{m}");
     }
@@ -836,5 +855,61 @@ mod tests {
             let seen = send(None, &[&rustls::version::TLS12]).await;
             assert_connect_failed(seen, "ProtocolVersion", &case);
         }
+    }
+
+    /// Two connections by one client, both served after a full handshake. They
+    /// share one client config, because that is where a client keeps a session
+    /// to offer the second time.
+    async fn assert_resumes_nothing(policy: ClientCertPolicy, holds: Holds<'_>) {
+        let pair = pair();
+        let addr = serve_with(&pair, &policy, HANDSHAKE_TIMEOUT).await;
+        let client = client_config(roots(&pair), holds, None, TLS13);
+        for connection in ["first", "second"] {
+            let seen = tls_send(addr, client.clone(), HEALTHZ).await;
+            assert!(
+                matches!(
+                    seen,
+                    Seen::Served {
+                        status: 200,
+                        kind: HandshakeKind::Full,
+                        ..
+                    }
+                ),
+                "{policy}, {connection} connection: {seen:?}"
+            );
+        }
+    }
+
+    /// Either line in `load_tls` alone stops resumption today, so the two tests
+    /// after this one cannot tell when one goes missing (g9). The last three
+    /// hold by rustls's defaults: `max_tls13_tickets` above 0 would let a
+    /// client's request override `send_tls13_tickets`, a stateless ticket would
+    /// be a session kept by the client, and early data is a request sent before
+    /// the handshake ends.
+    #[test]
+    fn the_endpoint_keeps_and_issues_no_session() {
+        let pair = pair();
+        let [optional, required] = asking(client_cert("alice").fingerprint);
+        for policy in [ClientCertPolicy::NotAsked, optional, required] {
+            let config = load_tls(&pair.cert, &pair.key, &policy).unwrap();
+            assert_eq!(config.send_tls13_tickets, 0, "{policy}: tickets sent");
+            assert!(!config.session_storage.can_cache(), "{policy}: a store");
+            assert_eq!(config.max_tls13_tickets, 0, "{policy}: tickets on request");
+            assert!(!config.ticketer.enabled(), "{policy}: stateless tickets");
+            assert_eq!(config.max_early_data_size, 0, "{policy}: early data");
+        }
+    }
+
+    /// A resumed session does not run the certificate check again (g9).
+    #[tokio::test]
+    async fn a_second_connection_makes_a_full_handshake() {
+        let alice = client_cert("alice");
+        let policy = ClientCertPolicy::Optional(vec![alice.fingerprint]);
+        assert_resumes_nothing(policy, Holds::Cert(&alice)).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_connection_with_no_certificate_makes_a_full_handshake() {
+        assert_resumes_nothing(ClientCertPolicy::NotAsked, Holds::Nothing).await;
     }
 }
