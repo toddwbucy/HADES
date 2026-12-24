@@ -3987,10 +3987,16 @@ mod handlers {
         )
         .await
         .map_err(|error| match error {
+            // The call that comes second is told "graph already exists" (1925),
+            // a primary-key collision in _graphs (1210) or, on ArangoDB 3.12, a
+            // write-write conflict there (1200). The reading desk meets the same
+            // three. The first `create` of a workspace passes a conflict over, so
+            // one left out here would fail that `create` (g8).
             HandlerError::Query {
                 source:
                     crate::db::ArangoError::Api {
-                        error_num: 1925, ..
+                        error_num: 1925 | 1210 | 1200,
+                        ..
                     },
                 ..
             } => HandlerError::Conflict(format!(

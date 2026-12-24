@@ -1957,6 +1957,44 @@ mod tests {
         }
     }
 
+    /// Another call has made the collections and is making the graph. ArangoDB
+    /// has three answers for the one that comes second.
+    #[tokio::test]
+    async fn a_race_for_the_notes_graph_itself_is_passed_over() {
+        for error_num in [1925, 1210, 1200] {
+            let made = json!({"result": [
+                {"name": "notes_nodes", "type": 2}, {"name": "documents", "type": 2},
+                {"name": "codebase_files", "type": 2}, {"name": "notes_edges", "type": 3},
+            ]});
+            let empty = || Reply::page(json!({"count": 0}));
+            let mut mock = Mock::new(vec![
+                no_graphs(),
+                no_graphs(),
+                Reply::page(made),
+                empty(),
+                empty(),
+                Reply {
+                    status: 409,
+                    body: json!({"error": true, "code": 409, "errorNum": error_num, "errorMessage": "x"}),
+                    gate: None,
+                },
+            ])
+            .await;
+            let raced = ensure_notes_graph(&mock.pool).await;
+            assert!(raced.is_ok(), "{error_num}: {raced:?}");
+            for expected in [
+                "GET gharial",
+                "GET gharial",
+                "GET collection",
+                "GET collection/notes_nodes/count",
+                "GET collection/notes_edges/count",
+                "POST gharial",
+            ] {
+                mock.event(expected).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn any_other_failure_of_the_notes_graph_is_returned() {
         let denied = || Reply {
