@@ -333,8 +333,14 @@ and a collection with no index a search would use, with the reason a search give
 
 **Known gap: searches scan while a new index trains.** During a rebuild both indexes
 are listed. A search scans (`index_not_ready`) until the new one is ready. Over 100,000
-vectors it is refused for that time. When both are ready, searches use the index again,
-also while the old one is still there.
+vectors it is refused for that time. A scan that does not end in 60 seconds fails too, so
+search can stop below 100,000 vectors. The size where that starts is not measured. When
+both indexes are ready, searches use the index again, also while the old one is still
+there.
+
+**Known gap: the rule sees the row count, not the vectors.** After a change to another
+model of the same vector length and a forced re-ingest, the rule answers `kept`, and
+`hades db create-index --force` retrains the index on the new vectors.
 
 **Known gap: an index fixes the vector length.** On ArangoDB 3.12.11 a collection with
 a vector index refuses a row whose vector has another length. So after a change to an
@@ -351,7 +357,8 @@ stored dimension. No command only drops the index. What the commands do today:
 
 This holds for each vector collection apart. Searches of it find nothing from step 1
 until its rows are back, and the vectors of a source that is no longer on disk are not
-rebuilt. No test runs this sequence against a server.
+rebuilt. A database test truncates a collection, applies the rule as step 2 does, and
+writes one row of another length. No test runs the three commands against a server.
 
 ## Proxy-only ArangoDB
 

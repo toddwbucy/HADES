@@ -42,13 +42,15 @@ the error text names why the index was not used, for example
 index's lists: `vector_index.probe_percent` of them (25 by default), or more when
 a large limit on a small collection needs more lists to fill it. A true top row in
 a list that was not probed is missed. `ranking: "exact"` misses none, up to the
-scan's limit of 100,000 vectors. No request value forces the index.
+scan's limits of 100,000 vectors and 60 seconds. No request value forces the index.
 
 **Known gap: searches scan while a new index trains.** On ArangoDB 3.12.11 a new
 vector index is in the index list from the start of its build. While an index is
 rebuilt the collection therefore shows two. Searches scan with `index_not_ready` until
 the new one is ready. Over 100,000 vectors they are refused for that time (for the
 figure vectors, `figures_state` is `failed` and the passages are still returned).
+A scan that does not end in 60 seconds fails too, so search can stop below 100,000
+vectors. The size where that starts is not measured.
 
 **Two ready indexes do not stop search.** A rebuild that ends as `pending` leaves both
 indexes until the next tree ingest or `hades db create-index` drops the old one. When
