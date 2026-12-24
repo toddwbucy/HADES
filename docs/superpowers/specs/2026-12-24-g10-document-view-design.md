@@ -469,7 +469,9 @@ The owner has not ruled on these. Each can be changed before a plan is written. 
 - **Browser test,** run the way the reading desk's is today (`docs/guided-reading.md:257-266`): make a workspace with a palette, open a document, highlight, reload, commit, change the palette, change the file, read it again, and see the three results. Then on the deployed backend, with a check user dropped afterwards: the browser steps again over real MCP, with the person's and the agent's credentials.
 - **The real user,** last: the owner opens a document of their own with a paired Claude Code session. The agent marks it. The owner commits one highlight and declines one, on the page.
 
-## 9. Proposed build steps
+## 9. Build steps
+
+The owner approved this design on the hub on 2026-12-24 at 4:49 PM. The hub holds the four steps as s51 to s54, and each step below carries its id.
 
 Each "Needs" names the hub step it waits on. s39 to s42 are g8's steps, s43 to s46 are g9's, and s47 to s50 are g13's. No step here waits on a g11 or a g12 step.
 
