@@ -642,6 +642,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"
@@ -820,6 +821,7 @@
           "type": "string"
         },
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"

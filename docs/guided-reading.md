@@ -67,9 +67,12 @@ do not isolate a hostile process with the operator's filesystem or database acce
    Labels accompany colors. Highlight creation, recoloring, and removal append
    events. PDF figures can be selected by a page rectangle, with an optional
    source caption; a missing caption does not imply missing figure content was read.
-4. Share focus or have the agent poll `reading_context`. The agent uses
-   `reading_propose` to post a draft or a named pin set. Pins do not navigate until
-   the human chooses one. A notification/poll result does not execute the agent.
+4. Share focus or have the agent poll `reading_context`. An agent whose
+   credential has no `default_db` names the reading database in `db` on both
+   reading tools: they never fall back to the endpoint's own database. The agent
+   uses `reading_propose` to post a draft or a named pin set. Pins do not
+   navigate until the human chooses one. A notification/poll result does not
+   execute the agent.
 5. Review the proposal's evidence, boundaries, standing, and inferred rationale.
    Save edits, then accept that exact revision or reject it. Revision conflicts
    require rereading. Model origin and human editor/reviewer labels remain separate.

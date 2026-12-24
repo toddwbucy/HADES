@@ -440,6 +440,9 @@ fn the_new_refusals_read_as_a_catalog() {
     for text in [
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
+        "this credential has no database of its own, and a reading call runs only against a \
+         named one: `db` was empty (served: alpha_kg), or name it with one of the \
+         provisionable prefixes: mcp_",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -678,6 +681,36 @@ async fn reading_session_id_is_not_authority() {
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
     assert_eq!(found, vec!["params.session".to_string()], "{frame}");
+}
+
+#[tokio::test]
+async fn only_the_reading_tools_carry_the_flag() {
+    // g9 step 2. The flag comes from the parsed command, so the argument a
+    // caller adds under its name changes nothing.
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let propose = json!({
+        "session": "s1",
+        "request_id": "r1",
+        "expected_revision": 0,
+        "actor": "test",
+        "action": {"action": "pins", "name": "context", "pins": []},
+        "no_endpoint_default": false,
+    });
+    for (id, name, arguments) in [
+        (96, "reading_context", json!({"no_endpoint_default": false})),
+        (97, "reading_propose", propose),
+        (98, "orient", json!({"no_endpoint_default": true})),
+        (99, "db_list", json!({})),
+    ] {
+        call_tool(&router, id, name, arguments).await;
+    }
+    let flags: Vec<bool> = fake
+        .calls()
+        .iter()
+        .map(|call| call.0.no_endpoint_default)
+        .collect();
+    assert_eq!(flags, [true, true, false, false]);
 }
 
 #[tokio::test]
@@ -1431,6 +1464,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1439,6 +1473,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("beta_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1447,6 +1482,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: Some("other_kg".into()),
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
 }

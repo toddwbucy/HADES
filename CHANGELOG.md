@@ -494,6 +494,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
+
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check

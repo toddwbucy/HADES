@@ -197,6 +197,14 @@ database that an [account client owns](#a-database-a-client-owns-is-closed-to-th
 
 - A call runs against the database it names, else its client's `default_db`,
   else the endpoint's `HADES_DATABASE`.
+- The two reading tools, `reading_context` and `reading_propose`, never fall
+  back to `HADES_DATABASE`. A client with no `default_db` names the database in
+  `db`, or the call is refused with ``this credential has no database of its own,
+  and a reading call runs only against a named one: `db` was empty (served:
+  ...)``. The list is the one the rules below describe, followed by the
+  provisionable prefixes on an endpoint that has them. A reading call that names
+  `HADES_DATABASE` reaches it like any other call. An empty or blank `db` is not
+  "no database": it is refused as an invalid name.
 - A client may read the endpoint's set (`HADES_DATABASE`, `--mcp-dbs`, and on a
   provisioned endpoint any name under a prefix) plus its own `default_db`. A
   default adds a database for its own client and removes nothing, so
@@ -685,7 +693,8 @@ server is reachable too, so choose a prefix nothing else uses.
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
 check) for all seven commands, against the database each one would actually
-write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
+write, including the default a call without `db` gets (for `reading_propose`
+that is never the endpoint's own). An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
 (#193). It is not read-only, though: `task_create` and `task_update` are Agent
 tier and still write Persephone tasks into any served database. So agents cannot resync such a database over MCP; they
