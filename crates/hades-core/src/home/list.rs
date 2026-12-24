@@ -4,7 +4,6 @@
 //! Nothing here writes or takes a lock. Text that a caller gave reaches the
 //! database only as a bind variable: every query below is put together from
 //! constants.
-
 //!
 //! The daemon is shared by all users, and any client with an entry can store
 //! rows. So every read here is a stream of small responses, and what is kept of
@@ -13,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use serde_json::{Map as Fields, Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::model::ListParams;
 use super::rules::{child_path, entry_of, valid_key};
@@ -46,30 +46,96 @@ const CLIMBS_IN_RESPONSE: u32 = 32;
 const CLIMB_TRIES: usize = 3;
 /// What the server may hold for a query, the walk below a folder aside.
 const SERVER_BYTES: u64 = 64 * MIB as u64;
-/// What the server may hold for the walk below a folder. It is large because a
-/// folder may hold a million rows, and a walk that needs more is refused.
-const SERVER_BYTES_BELOW: u64 = 512 * MIB as u64;
+/// What the server may hold for the walk below a folder: the `memory-limit` that
+/// docs/installation-thinkpad-services.md:130 sets for any one query. The line
+/// after it sets 1 GiB for all queries together, so the walks that
+/// [`BELOW_WALKS`] lets in leave half of that to everything else.
+const SERVER_BYTES_BELOW: u64 = 256 * MIB as u64;
 
-// The sum behind `LIST_HELD_BYTES`. A parsed field costs about 160 bytes beside
-// its text, and a row has at most 20.
-//   the rows of a page, as text, their paths among them     1.0 MiB
-//   the same rows parsed: 2,000 rows x 20 fields x 160      6.1 MiB
-//   the paths that are being made: 256 x 4,096 bytes        1.0 MiB
-//   one response, as bytes and parsed                       2.0 MiB
-//   the fields of 100 parsed rows in that response          0.3 MiB
-// The rows are those `home::apply` can store. For any other document the text is
-// bounded the same way, and only its parsed form can be larger.
+/// The walks below a folder that run at once in this daemon. The network
+/// endpoint lets 64 calls in, and each walk may take [`SERVER_BYTES_BELOW`].
+static BELOW_WALKS: Semaphore = Semaphore::const_new(2);
+
+/// The most a parsed row costs beside its text. A row of `home::apply` has at
+/// most 17 fields, and this has room for 22, for the writers that come later. The
+/// map of 22 fields is at worst three leaves of 632 bytes and an inner node of
+/// 728, and the allocator adds up to 48 bytes for the name and the text of each
+/// field: 3.7 KB.
+const PARSED_ROW: usize = 4_096;
+/// The most that is kept for one folder in a climb beside its path: its key at
+/// most four times, and its places in the sets and maps.
+const CLIMB_KEYS: usize = 512;
+/// The text that is held while the paths of a page are made: the rows of the
+/// page, the rows that still wait for a path, and the paths of one group.
+const HELD_TEXT: usize = LIST_PAGE_BYTES + LIST_PAGE_BYTES + CLIMBS_AT_ONCE * MAX_PATH_BYTES;
+
+// The sum behind `LIST_HELD_BYTES`, for rows as `home::apply` and the other g13
+// writers store them:
+//   the finished rows, as text, their paths among them      1.0 MiB
+//   the rows that wait for a path, as text                  1.0 MiB
+//   the paths of one group: 256 x 4,096 bytes               1.0 MiB
+//   what both kinds of rows cost parsed: 2,000 x 4,096      7.8 MiB
+//   one response: its body twice while the transport joins
+//     it, and then its body and its parsed text             2.0 MiB
+//   what 100 rows of that response cost parsed              0.4 MiB
+//   the keys of one group                                   0.1 MiB
+//                                                          13.3 MiB
+// The assertion keeps the terms under the constant. It cannot tell whether a
+// term is missing: `a_page_of_rows_at_the_largest_depth_stays_under_the_constant`
+// measures the text terms. The request itself is not in the sum, and neither is
+// the envelope that the service writes from the reply.
+//
+// A document of another shape breaks the sum. Its text is bounded all the same,
+// by `RESPONSE_BYTES` and `LIST_PAGE_BYTES`. Parsed, `{"a":{"a":...}}` takes up
+// to 128 times its text, so a page of such documents can take about 260 MiB. An
+// admin can store one, or someone who holds the password of the database
+// account, and no MCP client can: `home_apply` takes typed ops only, and refuses
+// a field it does not know.
 const _: () = assert!(
-    LIST_PAGE_BYTES
-        + LIST_MAX_LIMIT as usize * 20 * 160
-        + CLIMBS_AT_ONCE * MAX_PATH_BYTES
+    HELD_TEXT
+        + LIST_MAX_LIMIT as usize * PARSED_ROW
         + 2 * RESPONSE_BYTES
-        + ROWS_AT_ONCE as usize * 20 * 160
+        + ROWS_AT_ONCE as usize * PARSED_ROW
+        + CLIMBS_AT_ONCE * CLIMB_KEYS
         <= LIST_HELD_BYTES
 );
 
 /// One page of the map, filtered, with the revision it was read at.
 pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, HandlerError> {
+    list_within(pool, params, SERVER_BYTES_BELOW).await
+}
+
+/// [`list()`] with another server memory limit for the walk below a folder, so a
+/// database test can measure what a walk needs.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn list_with_below_limit_for_test(
+    pool: &ArangoPool,
+    params: ListParams,
+    below_bytes: u64,
+) -> Result<Value, HandlerError> {
+    list_within(pool, params, below_bytes).await
+}
+
+/// A place for one walk below a folder, or the refusal when both are taken.
+///
+/// It does not wait, as a search does not (`dispatch::SEARCH_BYTES`): a walk may
+/// run for a minute, and a queue of 64 callers would hold the endpoint's places.
+/// The refusal is a `Conflict`, the code that already stands for "the same call
+/// can succeed later" here. `SearchOverloaded` has a fixed text about searches.
+fn below_permit() -> Result<SemaphorePermit<'static>, HandlerError> {
+    BELOW_WALKS.try_acquire().map_err(|_| {
+        HandlerError::Conflict(
+            "two walks below a folder are running, and no more than two run at once".into(),
+        )
+    })
+}
+
+async fn list_within(
+    pool: &ArangoPool,
+    params: ListParams,
+    below_bytes: u64,
+) -> Result<Value, HandlerError> {
     let limit = check(&params)?;
     let mut folder = params.folder.clone();
     if let Some(path) = &params.path {
@@ -93,20 +159,23 @@ pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, Handle
     }
 
     let (aql, bind) = page_query(&params, folder.as_deref(), limit);
+    // The query holds the permit until its cursor is gone, also when the caller
+    // has left before that.
+    let (permit, server_memory_bytes) = if aql.contains("OUTBOUND") {
+        (Some(below_permit()?), below_bytes)
+    } else {
+        (None, SERVER_BYTES)
+    };
     let limits = FoldLimits {
         batch_size: ROWS_AT_ONCE,
         response_bytes: RESPONSE_BYTES,
         // The first row of the answer is no row of the map, and the last one
         // only tells whether another page exists.
         max_rows: limit as u64 + 2,
-        server_memory_bytes: if aql.contains("OUTBOUND") {
-            SERVER_BYTES_BELOW
-        } else {
-            SERVER_BYTES
-        },
+        server_memory_bytes,
     };
     let fetched = Fetched::new(limit, LIST_PAGE_BYTES);
-    let fetched = query::query_fold(pool, &aql, bind, limits, fetched, Fetched::take, ())
+    let fetched = query::query_fold(pool, &aql, bind, limits, fetched, Fetched::take, permit)
         .await
         .map_err(read_error)?;
     if let Some(key) = &folder
@@ -149,7 +218,32 @@ async fn climb(
     pool: &ArangoPool,
     wanted: &BTreeSet<String>,
 ) -> Result<HashMap<String, Option<String>>, HandlerError> {
-    let aql = climb_query();
+    let aql = &climb_query();
+    climb_with(wanted, |heads, climbs| async move {
+        let limits = FoldLimits {
+            batch_size: CLIMBS_IN_RESPONSE,
+            response_bytes: RESPONSE_BYTES,
+            max_rows: heads.len() as u64,
+            server_memory_bytes: SERVER_BYTES,
+        };
+        let bind = json!({"keys": heads, "max_name": MAX_NAME_BYTES});
+        query::query_fold(pool, aql, bind, limits, climbs, Climbs::step, ())
+            .await
+            .map_err(read_error)
+    })
+    .await
+}
+
+/// [`climb`] without the database: `fetch` takes the folders to climb from and
+/// gives the climbs back with an answer for each.
+async fn climb_with<F, Fut>(
+    wanted: &BTreeSet<String>,
+    mut fetch: F,
+) -> Result<HashMap<String, Option<String>>, HandlerError>
+where
+    F: FnMut(BTreeSet<String>, Climbs) -> Fut,
+    Fut: Future<Output = Result<Climbs, HandlerError>>,
+{
     // A path made from two moments may be one that never was, so a climb that
     // needs more than one query starts again when the map changed in between.
     for _ in 0..CLIMB_TRIES {
@@ -160,17 +254,8 @@ async fn climb(
                 return Ok(climbs.finish());
             }
             let asked = heads.len();
-            let limits = FoldLimits {
-                batch_size: CLIMBS_IN_RESPONSE,
-                response_bytes: RESPONSE_BYTES,
-                max_rows: asked as u64,
-                server_memory_bytes: SERVER_BYTES,
-            };
-            let bind = json!({"keys": heads, "max_name": MAX_NAME_BYTES});
             climbs.answered = 0;
-            climbs = query::query_fold(pool, &aql, bind, limits, climbs, Climbs::step, ())
-                .await
-                .map_err(read_error)?;
+            climbs = fetch(heads, climbs).await?;
             if climbs.answered != asked {
                 return Err(read_error(ArangoError::Request(
                     "a home map climb was not answered".into(),
@@ -292,7 +377,9 @@ impl Climbs {
             let path = match climb.path.take() {
                 Some(path) if path.is_empty() => above.clone(),
                 Some(path) if above.is_empty() => path,
-                Some(path) => child_path(&above, &path),
+                // As `child_path` does it, but `join` allocates the exact size
+                // and `format!` may take twice that.
+                Some(path) => [above.as_str(), path.as_str()].join("/"),
                 None => String::new(),
             };
             // Each folder adds two bytes at least, so this ends a ring as well.
@@ -560,6 +647,16 @@ fn check(params: &ListParams) -> Result<usize, HandlerError> {
             "folder and path name the same thing and one call takes one of them".into(),
         );
     }
+    // Checked before any query: each part of a path costs one, and a request may
+    // be 16 MiB. The text does not repeat the path for the same reason.
+    if let Some(path) = &params.path
+        && path.len() > MAX_PATH_BYTES
+    {
+        return invalid(
+            "path",
+            format!("a path holds at most {MAX_PATH_BYTES} bytes"),
+        );
+    }
     for (name, given, known) in [
         ("kind", &params.kind, &[FOLDER, FILE][..]),
         ("state", &params.state, STATES),
@@ -821,7 +918,11 @@ async fn reply(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::cursor_mock::{Mock, Reply};
+    use crate::service::handler_error_code;
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -920,7 +1021,8 @@ mod tests {
                 climbs.step(answer(store, &head)).unwrap();
             }
             let paths = climbs.climbs.iter().filter_map(|climb| climb.path.as_ref());
-            held = held.max(paths.map(String::len).sum());
+            // What is allocated, and not only what is used of it.
+            held = held.max(paths.map(String::capacity).sum());
         }
         panic!("the climb does not end");
     }
@@ -945,14 +1047,20 @@ mod tests {
         let mut held = 0;
         let mut rounds = 0;
         let mut paging = Paging::new(rows, 2_000, LIST_PAGE_BYTES);
+        let text = |paging: &Paging| -> usize {
+            let rows = paging.waiting.iter().chain(&paging.page.rows);
+            rows.map(|row| row.to_string().len()).sum()
+        };
         while let Some(wanted) = paging.wants() {
-            assert!(wanted.len() <= CLIMBS_AT_ONCE);
             rounds += 1;
+            let asked = wanted.len();
+            let waiting = text(&paging);
             let (paths, path_bytes) = climb_all(&store, wanted);
             paging.fill(&paths);
-            let rows = paging.waiting.iter().chain(&paging.page.rows);
-            let rows: usize = rows.map(|row| row.to_string().len()).sum();
-            held = held.max(rows + path_bytes);
+            held = held.max(path_bytes + waiting.max(text(&paging)));
+            // Only the text: what the rows cost parsed is in the sum alone.
+            assert!(held <= HELD_TEXT, "{held} bytes of text were held");
+            assert!(asked <= CLIMBS_AT_ONCE);
         }
         let page = paging.page;
         assert!(page.more);
@@ -965,7 +1073,138 @@ mod tests {
         }
         let size = Value::Array(page.rows).to_string().len();
         assert!(size <= LIST_PAGE_BYTES, "{size}");
-        assert!(held + 2 * RESPONSE_BYTES < LIST_HELD_BYTES, "{held}");
+    }
+
+    /// Climb from folder 40 while each query, up to the `moves`-th, meets a map
+    /// that has changed. Gives the result and the number of queries.
+    async fn climb_while_moving(moves: usize) -> (Result<Option<String>, HandlerError>, usize) {
+        let store = deep_store(40);
+        let mut queries = 0;
+        let result = climb_with(&[key(40)].into(), |heads, mut climbs| {
+            queries += 1;
+            let revision = queries.min(moves);
+            for head in heads {
+                let mut answer = answer(&store, &head);
+                answer["revision"] = json!(revision);
+                climbs.step(answer).unwrap();
+            }
+            std::future::ready(Ok(climbs))
+        })
+        .await;
+        let path = result.map(|mut paths| paths.remove(&key(40)).unwrap());
+        (path, queries)
+    }
+
+    #[tokio::test]
+    async fn a_climb_is_refused_after_three_tries_on_a_moving_map() {
+        // 40 folders are three queries, and each try meets a change in its
+        // second.
+        let (result, queries) = climb_while_moving(usize::MAX).await;
+        assert_eq!(queries, 6);
+        let error = result.unwrap_err();
+        assert!(matches!(error, HandlerError::Conflict(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the map changed each time the paths of this page were read"
+        );
+        // Two tries met a change, and the third did not.
+        let (result, queries) = climb_while_moving(4).await;
+        assert_eq!(queries, 2 + 2 + 3);
+        assert_eq!(result.unwrap(), Some(["d"; 40].join("/")));
+    }
+
+    fn page_below(folder: usize) -> ListParams {
+        ListParams {
+            folder: Some(key(folder)),
+            below: Some(true),
+            paths: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// The tests that count the permits of the walk run one after the other.
+    static WALKS_IN_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_third_walk_below_a_folder_is_refused_at_once_and_asks_nothing() {
+        let _serial = WALKS_IN_TEST.lock().await;
+        let page = json!({"hasMore": false, "result": [
+            {"revision": 7, "known": true, "folders": 0},
+            {"_key": key(2), "name": "f", "parent": key(1)},
+        ]});
+        // One answer, for the one call that may ask.
+        let mut mock = Mock::new(vec![Reply::page(page)]).await;
+        let held = (below_permit().unwrap(), below_permit().unwrap());
+
+        let second = Duration::from_secs(1);
+        let error = tokio::time::timeout(second, list(&mock.pool, page_below(1)))
+            .await
+            .expect("the refusal does not wait")
+            .unwrap_err();
+        assert_eq!(handler_error_code(&error), "CONFLICT");
+        assert_eq!(
+            error.to_string(),
+            "two walks below a folder are running, and no more than two run at once"
+        );
+        assert!(mock.events.try_recv().is_err(), "a query was sent");
+
+        // A call without `below` needs no permit.
+        let params = ListParams {
+            below: None,
+            ..page_below(1)
+        };
+        let reply = tokio::time::timeout(second, list(&mock.pool, params))
+            .await
+            .expect("a page of one folder does not wait for a walk")
+            .unwrap();
+        assert_eq!(reply["rows"][0]["_key"], key(2));
+        mock.event("POST cursor").await;
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_walk_that_fails_part_way_is_an_error_and_no_page() {
+        let _serial = WALKS_IN_TEST.lock().await;
+        let first = json!({"id": "123", "hasMore": true, "result": [
+            {"revision": 7, "known": true, "folders": 0},
+            {"_key": key(2), "name": "f", "parent": key(1)},
+        ]});
+        let failure = Reply {
+            status: 500,
+            body: json!({"error": true, "code": 500, "errorNum": 32,
+                         "errorMessage": "query would use more memory than allowed"}),
+            gate: None,
+        };
+        let mut mock = Mock::new(vec![Reply::page(first), failure]).await;
+        let error = list(&mock.pool, page_below(1)).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "QUERY_FAILED");
+        assert_eq!(error.to_string(), "reading the home map");
+        let sent = mock.event("POST cursor").await;
+        assert_eq!(sent["memoryLimit"], json!(256 * MIB));
+        mock.event("POST cursor/123").await;
+        mock.released().await;
+        // The failed walk gave its permit back.
+        assert!(below_permit().is_ok_and(|_one| below_permit().is_ok()));
+    }
+
+    #[tokio::test]
+    async fn a_path_argument_over_the_limit_is_refused_before_any_query() {
+        let path = |bytes: usize| ListParams {
+            path: Some("p".repeat(bytes)),
+            ..Default::default()
+        };
+        assert!(check(&path(MAX_PATH_BYTES)).is_ok());
+        let mut mock = Mock::new(vec![]).await;
+        let error = list(&mock.pool, path(MAX_PATH_BYTES + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(handler_error_code(&error), "INVALID_PARAMS");
+        // The text holds the limit and not the path.
+        assert_eq!(
+            error.to_string(),
+            "invalid parameter 'path': a path holds at most 4096 bytes"
+        );
+        assert!(mock.events.try_recv().is_err(), "a query was sent");
     }
 
     #[test]

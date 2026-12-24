@@ -473,6 +473,9 @@ fn the_new_refusals_read_as_a_catalog() {
         "from bounds the date that date_field names, and this call names none",
         "the cursor is not one this operation returned",
         "home map row at path 'projects/notes.md'",
+        "a path holds at most 4096 bytes",
+        "two walks below a folder are running, and no more than two run at once",
+        "the map changed each time the paths of this page were read",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }

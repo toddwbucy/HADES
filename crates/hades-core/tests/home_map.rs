@@ -14,6 +14,7 @@ use hades_core::home::{
     model::{ApplyParams, ListParams},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
+use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 
@@ -744,6 +745,120 @@ async fn a_folder_move_with_more_below_than_one_transaction_holds() {
             "a row below the moved folder was written"
         );
         assert_eq!(revision(&pool).await, 2);
+        measure_below(&pool, &key(big)).await;
+    })
+    .await;
+}
+
+/// Read a page of the walk below a folder of [`ROWS_BELOW`] rows under falling
+/// server memory limits, and print the smallest that was enough. The limit that
+/// `home::list` sets, 256 MiB, has to be enough.
+async fn measure_below(pool: &ArangoPool, folder: &str) {
+    let mut smallest = None;
+    let mut refusal = "none was refused".to_string();
+    for mib in [256_u64, 128, 64, 32, 16, 8] {
+        let params = json!({"folder": folder, "below": true, "limit": 2000, "paths": false});
+        let params: ListParams = serde_json::from_value(params).unwrap();
+        match home::list_with_below_limit_for_test(pool, params, mib * 1024 * 1024).await {
+            Ok(reply) => {
+                assert!(!reply["rows"].as_array().unwrap().is_empty());
+                smallest = Some(mib);
+            }
+            Err(error) => {
+                assert_eq!(handler_error_code(&error), "QUERY_FAILED", "{error:?}");
+                let HandlerError::Query { source, .. } = &error else {
+                    panic!("{error:?}");
+                };
+                assert!(matches!(source, ArangoError::Api { .. }), "{source:?}");
+                refusal = format!("{mib} MiB: {source}");
+                break;
+            }
+        }
+    }
+    let smallest = smallest.unwrap_or_else(|| panic!("256 MiB is not enough: {refusal}"));
+    println!(
+        "home map below walk over {ROWS_BELOW} rows: smallest server memory limit that passed: \
+         {smallest} MiB ({refusal})"
+    );
+}
+
+/// Each of the `stored` rows lies in the folder that its `parent` names by
+/// exactly one containing edge, and a `removed` row has neither row nor edge.
+async fn field_and_edge_agree(pool: &ArangoPool, stored: &[u32], removed: &[u32]) {
+    for n in stored.iter().chain(removed) {
+        let mut parents = Vec::new();
+        let mut starts = Vec::new();
+        for collection in [FOLDERS, FILES] {
+            if let Some(row) = find(pool, collection, &key(*n)).await {
+                let parent = row["parent"].as_str().unwrap();
+                parents.push(json!(format!("{FOLDERS}/{parent}")));
+            }
+            let aql = "FOR e IN @@c FILTER e._to == @to RETURN e._from";
+            let to = format!("{collection}/{}", key(*n));
+            starts.extend(rows(pool, aql, json!({"@c": CONTAINS, "to": to})).await);
+        }
+        assert_eq!(parents.len(), usize::from(stored.contains(n)), "row {n}");
+        assert_eq!(starts, parents, "row {n}");
+    }
+}
+
+#[tokio::test]
+async fn the_parent_field_and_the_containing_edge_agree_after_each_op() {
+    with_home("home_agree", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, "root", "b", folder(2)),
+                add(3, &key(1), "sub", folder(3)),
+                add(4, &key(1), "x.md", file(4, 1)),
+            ],
+        )
+        .await;
+        field_and_edge_agree(&pool, &[1, 2, 3, 4], &[]).await;
+
+        applied(
+            &pool,
+            1,
+            vec![
+                move_to(3, &key(2), "sub"),
+                move_to(4, &key(3), "y.md"),
+                // A new name in the folder it is in.
+                move_to(1, "root", "a2"),
+            ],
+        )
+        .await;
+        for (collection, n, parent) in [(FOLDERS, 3, 2), (FILES, 4, 3)] {
+            assert_eq!(row(&pool, collection, n).await["parent"], key(parent));
+        }
+        field_and_edge_agree(&pool, &[1, 2, 3, 4], &[]).await;
+
+        applied(
+            &pool,
+            2,
+            vec![
+                change(1, closed_folder(1, "ignored")),
+                change(4, file(4, 2)),
+            ],
+        )
+        .await;
+        field_and_edge_agree(&pool, &[1, 4], &[]).await;
+
+        // A read file and its folder are kept, and a mapped file is not.
+        insert_read_file(&pool, 5, &key(3), "read.md").await;
+        applied(&pool, 3, vec![gone(4), gone(5), gone(3)]).await;
+        assert_eq!(row(&pool, FILES, 5).await["present"], false);
+        assert_eq!(row(&pool, FOLDERS, 3).await["present"], false);
+        field_and_edge_agree(&pool, &[3, 5], &[4]).await;
+
+        applied(&pool, 4, vec![back(3, folder(3)), back(5, file(5, 10))]).await;
+        assert_eq!(row(&pool, FILES, 5).await["present"], true);
+        field_and_edge_agree(&pool, &[3, 5], &[]).await;
+
+        // An empty folder that nothing was read from is removed.
+        applied(&pool, 5, vec![gone(1)]).await;
+        field_and_edge_agree(&pool, &[2], &[1]).await;
     })
     .await;
 }
