@@ -2881,6 +2881,18 @@ class RestoreTest(RootCommandTest):
                 self.assertIn(f"The copy '{name}' is left", text)
                 self.assertIn("is closed to every account but root", text)
 
+    def test_an_answer_that_says_nothing_is_no_match(self):
+        # request() gives {} for a body that is not JSON.
+        tool = load_tool()
+        root = mock.Mock()
+        root.request.return_value = (200, {})
+        manifest = {"collections": {"notes": {"documents": 0, "indexes": [{"type": "persistent", "fields": ["text"]}]}},
+                    "graphs": ["notes_graph"]}
+        self.assertEqual(tool.compare_copy(root, "alpha_check", manifest)["differences"], [
+            {"collection": "notes", "expected": 0, "found": None},
+            {"collection": "notes", "missing_index": {"name": None, "type": "persistent", "fields": ["text"]}},
+            {"missing_graph": "notes_graph"}])
+
     def test_a_failed_load_leaves_the_copy_and_says_so(self):
         self.fx.plan("alpha_check", "fail")
         text = self.error(self.restore())

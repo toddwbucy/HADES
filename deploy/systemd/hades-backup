@@ -1875,7 +1875,7 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
             continue
         quoted = quote(name, safe="")
         counted = look(root, f"/_db/{new}/_api/collection/{quoted}/count")
-        counts = {"expected": facts["documents"], "found": counted and counted.get("count")}
+        counts = {"expected": facts["documents"], "found": None if counted is None else counted.get("count")}
         collections[name] = counts
         if counts["found"] != counts["expected"]:
             differences.append({"collection": name, **counts})
