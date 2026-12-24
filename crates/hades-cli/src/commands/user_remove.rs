@@ -12,9 +12,9 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use super::mcp_clients::{ClientsDoc, valid_name};
-use super::user::Admin;
+use super::user::{Admin, may_be_a_users_account};
 use super::user_add::refusal;
-use super::user_arango::{Grant, Mark, UserBackend, mark_is_invalid};
+use super::user_arango::{Grant, Mark, UserBackend, mark_is_invalid, mark_write_was_refused};
 use super::user_store::{AddStep, LEFT_FORMAT, LeftDatabase, SetupRecord, check_database_name};
 
 #[derive(Debug, Default)]
@@ -25,10 +25,31 @@ pub(crate) struct RemoveOutcome {
     pub database_left: Option<String>,
     /// The database whose mark is there and is not valid. It was not written.
     pub unreadable_mark: Option<String>,
-    /// What a stopped setup left that this command will not touch, each as
-    /// `account 'x'` or `database 'x'`. The operator checks these by hand.
-    pub left_for_the_operator: Vec<String>,
+    /// The database whose mark still names the user, because ArangoDB refused
+    /// the write. Its left-database record is there.
+    pub mark_not_written: Option<String>,
+    /// The database that stays with no left-database record, so that `transfer`
+    /// does not open it.
+    pub named_by_no_file: Option<String>,
+    /// What this command will not touch. The operator checks these by hand.
+    pub left_for_the_operator: Vec<Left>,
     pub clients_left: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Left {
+    /// `account 'x'`, `database 'x'`, or `account 'x' holds rw on database 'y'`.
+    pub what: String,
+    /// Why it was left, as a sentence without its full stop.
+    pub why: String,
+}
+
+impl RemoveOutcome {
+    /// [`Self::left_for_the_operator`] without the reasons.
+    pub(crate) fn left(&self) -> Vec<&str> {
+        let left = self.left_for_the_operator.iter();
+        left.map(|l| l.what.as_str()).collect()
+    }
 }
 
 /// Remove the user, or clear a setup of it that stopped, or both.
@@ -124,8 +145,12 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                 self.disown(database, mark).await?;
             }
             // Without a mark it may be gone, and then nothing is left.
-            if mark.is_some() || admin.arango.database_exists(database).await? {
+            if mark.is_some() {
                 self.outcome.database_left = Some(database.into());
+            } else if admin.arango.database_exists(database).await? {
+                self.outcome.database_left = Some(database.into());
+                self.name_who_reaches(database).await?;
+                self.note_unnamed(database);
             }
         }
         admin.users.remove_password(account)?;
@@ -140,14 +165,21 @@ impl<'a, B: UserBackend> Removal<'a, B> {
             let deleted = admin.arango.delete_account(name).await?;
             self.outcome.account_deleted |= deleted;
         } else if admin.arango.account_exists(name).await? {
-            self.leave(format!("account '{name}'"));
+            self.leave(format!("account '{name}'"), unproven(name));
         }
         // With an owner in the clients file the database was transferred since,
         // and the mark still has the `setup_id` of this record.
         if let Some(database) = &record.database
             && self.doc.owner_of(database).is_none()
         {
-            self.clear_database(record, database).await?;
+            // `add` writes no other name, but root can edit the record. Such a
+            // database is not opened, as one that an entry names is not.
+            if check_database_name(database).is_ok() {
+                self.clear_database(record, database).await?;
+            } else {
+                let why = "That is not a name that `hades user add` gives a database";
+                self.leave(format!("database '{database}'"), why.into());
+            }
         }
         if ours {
             // Without the account no step of the setup wrote the file.
@@ -174,25 +206,61 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         }
         // Until the create is acknowledged the database may be anybody's, so
         // it is not opened.
-        let mark = if record.next > AddStep::Database {
+        let acknowledged = record.next > AddStep::Database;
+        let mark = if acknowledged {
             self.read_mark(database).await?
         } else {
             None
         };
-        match mark {
-            Some(mark) if mark.setup_id == record.setup_id => {
-                self.outcome.database_left = Some(database.into());
-                self.disown(database, &mark).await
-            }
-            _ => {
-                self.leave(format!("database '{database}'"));
-                Ok(())
-            }
+        if let Some(mark) = mark.filter(|mark| mark.setup_id == record.setup_id) {
+            self.outcome.database_left = Some(database.into());
+            return self.disown(database, &mark).await;
+        }
+        let why = if acknowledged {
+            let name = self.name;
+            format!("It carries no valid mark of the stopped setup of user '{name}'")
+        } else {
+            unproven(self.name)
+        };
+        self.leave(format!("database '{database}'"), why);
+        if acknowledged {
+            self.name_who_reaches(database).await?;
+        }
+        self.note_unnamed(database);
+        Ok(())
+    }
+
+    /// An entry and a record of one user can lead to the same thing twice.
+    fn leave(&mut self, what: String, why: String) {
+        if !self.outcome.left().contains(&what.as_str()) {
+            self.outcome.left_for_the_operator.push(Left { what, why });
         }
     }
 
-    fn leave(&mut self, what: String) {
-        self.outcome.left_for_the_operator.push(what);
+    /// Name the other users that reach `database`, when its mark does not let
+    /// this command shut them out. A transfer that stopped leaves its target
+    /// with `rw`, and nothing else would show it (s35).
+    async fn name_who_reaches(&mut self, database: &str) -> Result<()> {
+        let admin = self.admin;
+        let others = admin
+            .others_with_access(&self.doc, database, &[self.name])
+            .await?;
+        for (account, grant) in others {
+            self.leave(
+                format!("account '{account}' holds {grant} on database '{database}'"),
+                "The mark of the database does not name the removed user, so no grant was \
+                 changed. A transfer that stopped may have left this one"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// An earlier run may have saved a record while the mark was still good.
+    fn note_unnamed(&mut self, database: &str) {
+        if !matches!(self.admin.users.left_database(database), Ok(Some(_))) {
+            self.outcome.named_by_no_file = Some(database.into());
+        }
     }
 
     /// The mark, or `None` also for one that is not valid, which the outcome
@@ -212,7 +280,12 @@ impl<'a, B: UserBackend> Removal<'a, B> {
     ///
     /// A mark with another owner is not written: a transfer to that one stopped
     /// before the clients file, or the user changed the mark.
-    async fn disown(&self, database: &str, mark: &Mark) -> Result<()> {
+    ///
+    /// Nor does a write that ArangoDB refuses stop the run. The user of the
+    /// database can bring that about for good, and the mark that was read is
+    /// valid, so the record can say whose it was. Without an answer the run
+    /// stops, and the next one sees what the mark says (s35, ruling 27).
+    async fn disown(&mut self, database: &str, mark: &Mark) -> Result<()> {
         let Admin { arango, users, .. } = self.admin;
         if mark.owner.as_deref().is_none_or(|owner| owner == self.name) {
             // A transfer that stopped before the mark leaves its target here.
@@ -220,7 +293,7 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                 .admin
                 .others_with_access(&self.doc, database, &[self.name])
                 .await?;
-            for account in others {
+            for (account, _) in others {
                 arango.set_grant(&account, database, Grant::None).await?;
             }
             if mark.owner.is_some() {
@@ -228,8 +301,15 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                     owner: None,
                     ..mark.clone()
                 };
-                arango.write_mark(database, &ownerless).await?;
+                match arango.write_mark(database, &ownerless).await {
+                    Err(e) if mark_write_was_refused(&e) => {
+                        self.outcome.mark_not_written = Some(database.into());
+                    }
+                    written => written?,
+                }
             }
+        } else {
+            self.name_who_reaches(database).await?;
         }
         users.save_left_database(&LeftDatabase {
             format: LEFT_FORMAT.into(),
@@ -241,6 +321,11 @@ impl<'a, B: UserBackend> Removal<'a, B> {
     }
 }
 
+/// Why something of a stopped setup is left that may be somebody else's.
+fn unproven(name: &str) -> String {
+    format!("Nothing proves that the stopped setup of user '{name}' made it")
+}
+
 /// The accounts that a record names are held to the rules of an entry. No step
 /// of `add` writes a record that breaks one, but root can edit the file.
 fn check_record<B: UserBackend>(
@@ -250,7 +335,9 @@ fn check_record<B: UserBackend>(
 ) -> Result<()> {
     let (name, service) = (&record.name, &record.service_account);
     ensure!(
-        name != service && !["root", &admin.service_account].contains(&name.as_str()),
+        [service, &admin.service_account]
+            .iter()
+            .all(|shared| may_be_a_users_account(name, shared)),
         "the setup record of user '{name}' names an account that is not an account of its own"
     );
     ensure!(
@@ -337,7 +424,8 @@ mod tests {
     #[tokio::test]
     async fn remove_takes_the_account_and_leaves_the_database_without_an_owner() {
         let fx = finished().await;
-        let setup_id = fx.arango.mark("laptop_kb").unwrap().setup_id;
+        let before = fx.arango.mark("laptop_kb").unwrap();
+        let setup_id = before.setup_id.clone();
         let outcome = fx.remove("laptop").await.unwrap();
         assert!(outcome.account_deleted);
         assert_eq!(outcome.database_left.as_deref(), Some("laptop_kb"));
@@ -350,7 +438,15 @@ mod tests {
         );
         assert!(!fx.arango.has_account("laptop") && fx.arango.has_database("laptop_kb"));
         let mark = fx.arango.mark("laptop_kb").unwrap();
-        assert_eq!((mark.owner, &mark.setup_id), (None, &setup_id));
+        // The rest of the mark is kept.
+        assert_eq!(
+            mark,
+            Mark {
+                owner: None,
+                ..before
+            }
+        );
+        assert_eq!(outcome.mark_not_written, None);
         assert_eq!(fx.arango.grant("hades", "laptop_kb"), Grant::None);
         assert_no_files(&fx);
         let left = left(&fx).unwrap();
@@ -478,6 +574,96 @@ mod tests {
         }
     }
 
+    /// A transfer to `desk` stopped and left it `rw`. Then the mark was changed
+    /// so that nothing proves whose the database is: no grant is changed, and
+    /// the outcome names `desk`.
+    #[tokio::test]
+    async fn who_still_reaches_a_database_with_an_unusable_mark_is_named() {
+        for mark in ["broken", "root"] {
+            let fx = finished().await;
+            fx.add_without_database("desk").await.unwrap();
+            fx.add_without_database("reader").await.unwrap();
+            let stray = (*fx.arango).set_grant("desk", "laptop_kb", Grant::Rw);
+            stray.await.unwrap();
+            if mark == "broken" {
+                fx.arango.break_mark("laptop_kb");
+            } else {
+                let forged = Mark {
+                    owner: Some(mark.into()),
+                    ..fx.arango.mark("laptop_kb").unwrap()
+                };
+                (*fx.arango).write_mark("laptop_kb", &forged).await.unwrap();
+            }
+            fx.arango.clear();
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert_eq!(
+                outcome.left(),
+                ["account 'desk' holds rw on database 'laptop_kb'"],
+                "{mark}"
+            );
+            assert_eq!(fx.arango.writes(), ["delete_account laptop"], "{mark}");
+            assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::Rw);
+            assert_no_files(&fx);
+        }
+    }
+
+    // ── a mark that cannot be written ──────────────────────────────
+
+    /// Ruling 27: a user with `rw` can make ArangoDB refuse the write for good.
+    #[tokio::test]
+    async fn a_refused_mark_write_does_not_stop_a_removal() {
+        // A finished user, and a stopped setup whose mark names it.
+        for finished_user in [true, false] {
+            let fx = if finished_user {
+                finished().await
+            } else {
+                stopped_at("set_grant laptop laptop_kb rw").await
+            };
+            fx.arango.refuse("write_mark laptop_kb");
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert!(outcome.account_deleted && !fx.arango.has_account("laptop"));
+            assert_eq!(outcome.mark_not_written.as_deref(), Some("laptop_kb"));
+            assert_eq!(outcome.database_left.as_deref(), Some("laptop_kb"));
+            assert_eq!(outcome.unreadable_mark, None);
+            assert_eq!(outcome.named_by_no_file, None);
+            assert_no_files(&fx);
+            assert_eq!(left(&fx).unwrap().removed_user, "laptop");
+            let owner = fx.arango.mark("laptop_kb").unwrap().owner;
+            assert_eq!(owner.as_deref(), Some("laptop"));
+
+            // Once root has repaired the collection, nothing else is needed.
+            fx.arango.allow_all();
+            fx.transfer_new("laptop_kb", "desk").await.unwrap();
+            fx.assert_finished("desk", "laptop_kb");
+            assert_eq!(left(&fx), None);
+        }
+    }
+
+    /// Without an answer nobody knows what the mark says, so the entry stays.
+    #[tokio::test]
+    async fn a_mark_write_without_an_answer_stops_a_removal() {
+        let clean = finished().await;
+        clean.remove("laptop").await.unwrap();
+        let calls = clean.arango.calls();
+        let at = calls.iter().position(|c| c == "write_mark laptop_kb");
+        for stored in [false, true] {
+            let fx = finished().await;
+            if stored {
+                fx.arango.lose_answer_on(at.unwrap() + 1);
+            } else {
+                fx.arango.fail_on(at.unwrap() + 1);
+            }
+            let m = format!("{:#}", fx.remove("laptop").await.unwrap_err());
+            assert!(m.contains("write_mark laptop_kb"), "{m}");
+            assert_eq!(left(&fx), None);
+            let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            assert!(doc.owner_of("laptop_kb").is_some());
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert_eq!(outcome.mark_not_written, None);
+            assert_eq!(fx.state("laptop_kb"), clean.state("laptop_kb"));
+        }
+    }
+
     #[tokio::test]
     async fn a_database_without_a_mark_is_only_reported() {
         // Two databases: one that something else made, and one whose name this
@@ -492,6 +678,8 @@ mod tests {
             let outcome = fx.remove("laptop").await.unwrap();
             assert_eq!(outcome.database_left.as_deref(), Some(database));
             assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
+            let read = fx.arango.calls().contains(&format!("read_mark {database}"));
+            assert_eq!(read, database == "plain_db");
             assert_eq!(fx.arango.mark(database), None);
             assert_no_files(&fx);
             let folder = std::fs::read_dir(fx.admin().users.path()).unwrap();
@@ -514,7 +702,7 @@ mod tests {
         fx.arango.break_mark("laptop_kb");
         let outcome = fx.remove("laptop").await.unwrap();
         assert_eq!(outcome.unreadable_mark.as_deref(), Some("laptop_kb"));
-        assert_eq!(outcome.left_for_the_operator, ["database 'laptop_kb'"]);
+        assert_eq!(outcome.left(), ["database 'laptop_kb'"]);
         assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
         assert!(left(&fx).is_none());
         assert_no_files(&fx);
@@ -612,6 +800,32 @@ mod tests {
             assert!(m.contains("not an account of its own"), "{m}");
             assert!(fx.arango.calls().is_empty());
         }
+
+        // Accounts that are never a user's, whatever the shared account is.
+        for account in ["root", "hades"] {
+            let fx = stopped_at("create_database laptop_kb").await;
+            let mut admin = fx.admin();
+            admin.service_account = "svc".into();
+            let mut record = admin.users.record("laptop").unwrap().unwrap();
+            record.name = account.into();
+            record.service_account = "svc".into();
+            admin.users.save_record(&record).unwrap();
+            let m = refused_text(remove(&admin, account).await);
+            assert!(m.contains("not an account of its own"), "{account}: {m}");
+            assert!(fx.arango.calls().is_empty(), "{:?}", fx.arango.calls());
+        }
+
+        // The shared account of the record is one whose grant is cleared.
+        for service in ["root", "", "Not A Name"] {
+            let fx = stopped_at("create_database laptop_kb").await;
+            let mut record = fx.admin().users.record("laptop").unwrap().unwrap();
+            record.service_account = service.into();
+            fx.admin().users.save_record(&record).unwrap();
+            let m = refused_text(fx.remove("laptop").await);
+            assert!(m.contains("does not name a shared account"), "{m}");
+            assert!(!m.contains("Not A Name"), "{m}");
+            assert!(fx.arango.calls().is_empty(), "{:?}", fx.arango.calls());
+        }
     }
 
     // ── a stopped setup ────────────────────────────────────────────
@@ -626,7 +840,7 @@ mod tests {
         fx.arango.clear();
         let outcome = fx.remove("laptop").await.unwrap();
         assert!(outcome.account_deleted);
-        assert_eq!(outcome.left_for_the_operator, ["database 'laptop_kb'"]);
+        assert_eq!(outcome.left(), ["database 'laptop_kb'"]);
         assert_eq!(outcome.database_left, None);
         assert!(fx.arango.has_database("laptop_kb") && !fx.arango.has_account("laptop"));
         // Nobody can tell whose it is, so the shared account stays out, and
@@ -650,7 +864,7 @@ mod tests {
         fx.arango.clear();
         let outcome = fx.remove("laptop").await.unwrap();
         assert!(!outcome.account_deleted);
-        assert_eq!(outcome.left_for_the_operator, ["account 'laptop'"]);
+        assert_eq!(outcome.left(), ["account 'laptop'"]);
         assert!(fx.arango.has_account("laptop"));
         assert!(fx.arango.writes().is_empty(), "{:?}", fx.arango.writes());
         assert!(path.exists());
@@ -662,7 +876,7 @@ mod tests {
         fx.add("laptop", "laptop_kb").await.unwrap_err();
         fx.write_entry("reader", Some("laptop"), None);
         let outcome = fx.remove("laptop").await.unwrap();
-        assert_eq!(outcome.left_for_the_operator, ["account 'laptop'"]);
+        assert_eq!(outcome.left(), ["account 'laptop'"]);
         assert!(fx.arango.has_account("laptop"));
     }
 
@@ -670,7 +884,7 @@ mod tests {
     async fn remove_names_a_database_a_stopped_setup_left_unmarked() {
         let fx = stopped_at("apply_schema laptop_kb").await;
         let outcome = fx.remove("laptop").await.unwrap();
-        assert_eq!(outcome.left_for_the_operator, ["database 'laptop_kb'"]);
+        assert_eq!(outcome.left(), ["database 'laptop_kb'"]);
         assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
         assert!(left(&fx).is_none());
         assert_no_files(&fx);
@@ -701,7 +915,7 @@ mod tests {
             .await
             .unwrap();
         let outcome = fx.remove("laptop").await.unwrap();
-        assert_eq!(outcome.left_for_the_operator, ["database 'laptop_kb'"]);
+        assert_eq!(outcome.left(), ["database 'laptop_kb'"]);
         assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
         assert_eq!(fx.arango.mark("laptop_kb"), Some(foreign));
         assert!(left(&fx).is_none());
@@ -727,6 +941,15 @@ mod tests {
             assert!(outcome.left_for_the_operator.is_empty());
             assert_eq!(fx.arango.grant("hades", "laptop_kb"), Grant::Unset);
         }
+        // The record is at that step, and says that no request was sent.
+        let fx = stopped_at("create_database laptop_kb").await;
+        let mut record = fx.admin().users.record("laptop").unwrap().unwrap();
+        assert!(record.next == AddStep::Database && record.in_flight);
+        record.in_flight = false;
+        fx.admin().users.save_record(&record).unwrap();
+        fx.remove("laptop").await.unwrap();
+        assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
+
         // This setup sent no grant, so one that is there is not its own.
         let fx = Fx::new();
         fx.arango.fail_on(4);
@@ -736,6 +959,24 @@ mod tests {
         hades.await.unwrap();
         fx.remove("laptop").await.unwrap();
         assert_eq!(fx.arango.grant("hades", "laptop_kb"), Grant::None);
+    }
+
+    /// `add` writes no such name into a record, but root can.
+    #[tokio::test]
+    async fn a_name_that_is_no_user_database_in_a_record_is_not_opened() {
+        for database in ["_system", "1db", "a/b"] {
+            for next in [AddStep::Database, AddStep::Grants] {
+                let fx = stopped_at("create_database laptop_kb").await;
+                let mut record = fx.admin().users.record("laptop").unwrap().unwrap();
+                (record.database, record.next) = (Some(database.into()), next);
+                fx.admin().users.save_record(&record).unwrap();
+                let outcome = fx.remove("laptop").await.unwrap();
+                assert_eq!(fx.arango.calls(), ["delete_account laptop"]);
+                assert_eq!(outcome.left(), [format!("database '{database}'")]);
+                assert_eq!(outcome.database_left, None);
+                assert_no_files(&fx);
+            }
+        }
     }
 
     #[tokio::test]

@@ -310,11 +310,9 @@ impl UserBackend for RootArango {
             .await
             .with_context(failed)?;
         // The import answers with success also when it refused the document.
-        ensure!(
-            stored.errors == 0 && stored.created + stored.updated == 1,
-            "{}: ArangoDB did not store the document",
-            failed()
-        );
+        if stored.errors > 0 || stored.created + stored.updated != 1 {
+            return Err(MarkNotStored).with_context(failed);
+        }
         Ok(())
     }
 
@@ -439,6 +437,37 @@ impl fmt::Display for InvalidMark {
 /// not valid.
 pub(crate) fn mark_is_invalid(error: &anyhow::Error) -> bool {
     error.downcast_ref::<InvalidMark>().is_some()
+}
+
+/// ArangoDB answered the import of the mark, and did not store it. A strict
+/// schema rule on the collection does that, which an account with `rw` on the
+/// database can set (s35).
+#[derive(Debug)]
+struct MarkNotStored;
+
+impl fmt::Display for MarkNotStored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ArangoDB did not store the document")
+    }
+}
+
+impl std::error::Error for MarkNotStored {}
+
+/// Whether `error` is ArangoDB's own answer to [`UserBackend::write_mark`], so
+/// that the next run may well get the same one.
+///
+/// A request without an answer is not: it may have been stored, and the next
+/// run can tell. 503 is not either: a server that is starting or stopping sends
+/// it, whatever the request (s35).
+pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<MarkNotStored>()
+            || matches!(
+                cause.downcast_ref::<ArangoError>(),
+                Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
+                    if *status != 503
+            )
+    })
 }
 
 fn read_mark_document(database: &str, document: &Value) -> Result<Mark> {
@@ -882,6 +911,8 @@ pub(crate) mod testing {
         /// The arguments of the `set_grant` calls that do nothing.
         ignored: RefCell<Option<String>>,
         lose: RefCell<Option<String>>,
+        /// The call that ArangoDB refuses every time.
+        refused: RefCell<Option<String>>,
     }
 
     impl<B> Counted<B> {
@@ -892,6 +923,7 @@ pub(crate) mod testing {
                 fail_in: RefCell::default(),
                 ignored: RefCell::default(),
                 lose: RefCell::default(),
+                refused: RefCell::default(),
             }
         }
 
@@ -910,6 +942,16 @@ pub(crate) mod testing {
         /// Every `set_grant` with these arguments succeeds and has no effect.
         pub fn ignore_grant(&self, arguments: &str) {
             *self.ignored.borrow_mut() = Some(arguments.to_owned());
+        }
+
+        /// Every call that is logged as `call` gets an error as ArangoDB's
+        /// answer and has no effect, until [`Self::allow_all`].
+        pub fn refuse(&self, call: &str) {
+            *self.refused.borrow_mut() = Some(call.to_owned());
+        }
+
+        pub fn allow_all(&self) {
+            *self.refused.borrow_mut() = None;
         }
 
         /// The next call of `method` takes effect and then fails, as when the
@@ -949,6 +991,13 @@ pub(crate) mod testing {
                 Some((1, false)) => bail!("stopped by the test before: {line}"),
                 Some((1, true)) => lost = true,
                 left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
+            }
+            if self.refused.borrow().as_ref() == Some(&line) {
+                return Err(ArangoError::Http {
+                    status: 400,
+                    message: "refused by the test".into(),
+                })
+                .context(line);
             }
             let result = call.await;
             if lost && result.is_ok() {
@@ -1351,6 +1400,42 @@ mod tests {
         assert!(!arango.calls().concat().contains("fake-pw"));
         arango.clear();
         assert!(arango.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn counted_refuses_one_call_every_time() {
+        let arango = Counted::new(FakeArango::new());
+        arango.refuse("create_database kb");
+        for _ in 0..2 {
+            let e = arango.create_database("kb").await.unwrap_err();
+            assert!(mark_write_was_refused(&e), "{e:#}");
+        }
+        assert!(!arango.has_database("kb"));
+        arango.create_database("other_kb").await.unwrap();
+        arango.allow_all();
+        arango.create_database("kb").await.unwrap();
+    }
+
+    /// Only ArangoDB's own answer counts. After any other failure the write may
+    /// have been stored, or a later one may be.
+    #[test]
+    fn a_refused_mark_write_is_told_from_one_without_an_answer() {
+        let refused = |e: anyhow::Error| mark_write_was_refused(&e.context("the mark"));
+        let http = |status| ArangoError::Http {
+            status,
+            message: "from the test".into(),
+        };
+        let api = ArangoError::Api {
+            status: 400,
+            error_num: 1620,
+            message: "schema violation".into(),
+            body: Value::Null,
+        };
+        assert!(refused(api.into()));
+        assert!(refused(http(403).into()) && refused(http(500).into()));
+        assert!(!refused(http(503).into()));
+        assert!(!refused(ArangoError::Request("timeout".into()).into()));
+        assert!(!refused(anyhow!("anything else")));
     }
 
     // ── one contract, two backends ─────────────────────────────────
@@ -2073,11 +2158,11 @@ mod tests {
         ]);
         let arango = server.connect().await.unwrap();
         let mark = mark("laptop");
-        let m = format!(
-            "{:#}",
-            arango.write_mark("laptop_kb", &mark).await.unwrap_err()
-        );
+        let e = arango.write_mark("laptop_kb", &mark).await.unwrap_err();
+        let m = format!("{e:#}");
         assert!(m.contains("laptop_kb"), "{m}");
+        assert!(m.contains("ArangoDB did not store the document"), "{m}");
+        assert!(mark_write_was_refused(&e));
         arango.write_mark("laptop_kb", &mark).await.unwrap();
         let (request, body) = server.seen().pop().unwrap();
         assert!(

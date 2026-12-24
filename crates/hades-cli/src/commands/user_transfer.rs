@@ -8,12 +8,14 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::mcp_clients::{ClientsDoc, valid_name};
-use super::user::Admin;
+use super::mcp_clients::ClientsDoc;
+use super::user::{Admin, may_be_a_users_account};
 use super::user_add::{AddRequest, add, refusal};
 use super::user_arango::{
     Grant, Mark, SYSTEM, UserBackend, gives_access, grant_differences, mark_is_invalid,
+    mark_write_was_refused,
 };
+use super::user_store::check_database_name;
 
 pub(crate) struct TransferRequest {
     pub database: String,
@@ -84,6 +86,17 @@ pub(crate) async fn transfer<B: UserBackend>(
     })
 }
 
+/// The rules for `--db` and `--to`. A value that breaks one is not repeated: a
+/// secret may have been pasted there.
+pub(crate) fn check_names(database: &str, to: &str, service: &str) -> Result<()> {
+    ensure!(
+        may_be_a_users_account(to, service),
+        "--to does not name a user: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
+         starting with a letter or digit, and never an account that is not a user's"
+    );
+    check_database_name(database)
+}
+
 /// Every refusal. Nothing is written here, on disk or in ArangoDB.
 async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) -> Result<Plan> {
     let (arango, service) = (admin.arango, &admin.service_account);
@@ -91,23 +104,17 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
     let file = admin.clients_file.display();
 
     // ── from the files alone ───────────────────────────────────────
-    // Not repeated: a secret may have been pasted there.
-    ensure!(
-        is_user(to, service),
-        "--to does not name a user: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
-         starting with a letter or digit, and never an account that is not a user's"
-    );
+    check_names(database, to, service)?;
     let doc = ClientsDoc::load_or_new(&admin.clients_file)?;
     admin.check_entries(&doc)?;
     // Read also when an entry names the database, so that one that cannot be
-    // used stops the run here and not after its last step. This refuses what is
-    // not a name for a user database too.
+    // used stops the run here and not after its last step.
     let left = admin.users.left_database(database)?;
     let holder = doc.owner_of(database);
     ensure!(
         holder.is_some() || left.is_some(),
-        "database '{database}' is not named by {file} or by a record in {}, so this command does \
-         not open it",
+        "database '{database}' is not the database of a user in {file}, and no left-database \
+         record in {} names it, so this command does not open it",
         admin.users.path().display()
     );
     // The daemon refuses a user's database that another client names too, so
@@ -165,8 +172,15 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
         Err(e) => return Err(e),
     };
     let from = holder.filter(|h| h.name != *to);
+    // `remove` finishes also when ArangoDB refuses to take the owner out of the
+    // mark. Its record then says that this owner is gone (s35).
+    let removed = left.as_ref().filter(|_| holder.is_none());
     let agree = match &mark.owner {
-        Some(owner) => owner == to || from.is_some_and(|h| h.name == *owner),
+        Some(owner) => {
+            owner == to
+                || from.is_some_and(|h| h.name == *owner)
+                || removed.is_some_and(|left| left.removed_user == *owner)
+        }
         None => from.is_none(),
     };
     if !agree {
@@ -177,7 +191,7 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
             service
         ));
     }
-    if let (None, Some(left)) = (holder, &left) {
+    if let Some(left) = removed {
         ensure!(
             left.setup_id == mark.setup_id,
             "database '{database}' carries the mark of another setup than the one whose user was \
@@ -214,6 +228,7 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
     let mut keep = vec![to.as_str()];
     keep.extend(from.map(|h| h.name.as_str()));
     let others = admin.others_with_access(&doc, database, &keep).await?;
+    let others: Vec<String> = others.into_iter().map(|(account, _)| account).collect();
     let done = holder.is_some_and(|h| h.name == *to)
         && mark.owner.as_ref() == Some(to)
         && others.is_empty()
@@ -237,15 +252,11 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
     })
 }
 
-fn is_user(name: &str, service: &str) -> bool {
-    valid_name(name) && !["root", "hades", service].contains(&name)
-}
-
 /// Why a mark whose owner is neither the user that holds the database by the
 /// clients file nor the new one stops a transfer, and what ends that state.
 fn disagreement(database: &str, owner: Option<&str>, from: Option<&str>, service: &str) -> String {
     let (says, way_out) = match owner {
-        Some(owner) if is_user(owner, service) => (
+        Some(owner) if may_be_a_users_account(owner, service) => (
             format!("names '{owner}' as its owner"),
             format!(
                 "If a transfer to '{owner}' stopped, run that one again, with --new when \
@@ -272,6 +283,42 @@ fn disagreement(database: &str, owner: Option<&str>, from: Option<&str>, service
     )
 }
 
+/// What holds when the mark could not be written, and the way back.
+///
+/// The write can be refused every time, so "run it again" is not enough. The
+/// way back is open as long as the mark names the old owner, because it then
+/// writes no mark (s35).
+fn stopped_at_the_mark(request: &TransferRequest, plan: &Plan, refused: bool) -> String {
+    let (database, to) = (&request.database, &request.to);
+    let holds = format!("user '{to}' holds `rw` on database '{database}' now");
+    let Some(from) = &plan.from else {
+        let mark = if refused { "does" } else { "may" };
+        return format!(
+            "{holds}, and its mark {mark} not name '{to}' yet. No other user holds the database, \
+             so there is no move to take back"
+        );
+    };
+    let mark = if refused {
+        format!("the mark and the clients file still name '{from}'")
+    } else {
+        format!("the clients file still names '{from}', and the mark names one of the two")
+    };
+    let back = if plan.old_account.is_none() {
+        format!("The ArangoDB account of '{from}' is gone, so the move cannot be taken back")
+    } else {
+        let limit = if refused {
+            ""
+        } else {
+            ", unless the mark names the new owner already"
+        };
+        format!(
+            "To take the move back, run `hades user transfer --db {database} --to {from}`: it \
+             writes no mark{limit}"
+        )
+    };
+    format!("{holds}, and {mark}. {back}")
+}
+
 /// The old owner loses its access first. Every step can be done twice.
 async fn steps<B: UserBackend>(
     admin: &Admin<'_, B>,
@@ -285,11 +332,18 @@ async fn steps<B: UserBackend>(
     }
     arango.set_grant(account, database, Grant::Rw).await?;
     arango.set_grant(account, SYSTEM, Grant::None).await?;
-    let mark = Mark {
-        owner: Some(to.clone()),
-        ..plan.mark.clone()
-    };
-    arango.write_mark(database, &mark).await?;
+    // Not written when it says so already. That keeps the way back open when
+    // ArangoDB refuses every write of the mark (s35).
+    if plan.mark.owner.as_ref() != Some(to) {
+        let mark = Mark {
+            owner: Some(to.clone()),
+            ..plan.mark.clone()
+        };
+        if let Err(e) = arango.write_mark(database, &mark).await {
+            let refused = mark_write_was_refused(&e);
+            return Err(e.context(stopped_at_the_mark(request, plan, refused)));
+        }
+    }
 
     // Read again: `add` may have written an entry since the checks.
     let mut doc = ClientsDoc::load(&admin.clients_file)?;
@@ -658,6 +712,70 @@ mod tests {
         assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::None);
     }
 
+    /// Ruling 27: ArangoDB refuses the mark every time, so the same command
+    /// does not end it. The way back does, because it writes no mark.
+    #[tokio::test]
+    async fn a_transfer_whose_mark_is_refused_can_be_taken_back() {
+        let fx = two_users().await;
+        fx.arango.refuse("write_mark laptop_kb");
+        for _ in 0..2 {
+            let e = fx.transfer("laptop_kb", "desk").await.unwrap_err();
+            let m = format!("{e:#}");
+            assert!(
+                m.contains("Run the same `hades user transfer` again"),
+                "{m}"
+            );
+            let want = "user 'desk' holds `rw` on database 'laptop_kb' now, and the mark and the \
+                        clients file still name 'laptop'. To take the move back, run `hades user \
+                        transfer --db laptop_kb --to laptop`: it writes no mark: ";
+            assert!(m.contains(want), "{m}");
+            // And that is what holds.
+            assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::Rw);
+            let owner = fx.arango.mark("laptop_kb").unwrap().owner;
+            assert_eq!(owner.as_deref(), Some("laptop"));
+            let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            assert_eq!(doc.owner_of("laptop_kb").unwrap().name, "laptop");
+        }
+        fx.arango.clear();
+        assert!(fx.transfer("laptop_kb", "laptop").await.unwrap().changed);
+        assert!(!fx.arango.calls().contains(&"write_mark laptop_kb".into()));
+        assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::None);
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    /// The message names no way that is not there.
+    #[tokio::test]
+    async fn a_stop_at_the_mark_says_only_what_is_known() {
+        let stop =
+            async |fx: &Fx| format!("{:#}", fx.transfer("laptop_kb", "desk").await.unwrap_err());
+        // No answer: the mark may name either.
+        let fx = two_users().await;
+        fx.arango.lose_ack("write_mark");
+        let m = stop(&fx).await;
+        assert!(m.contains("the mark names one of the two"), "{m}");
+        assert!(
+            m.contains("unless the mark names the new owner already"),
+            "{m}"
+        );
+        assert!(!m.contains("still name 'laptop'"), "{m}");
+
+        // The old owner's account is gone.
+        let fx = two_users().await;
+        (*fx.arango).delete_account("laptop").await.unwrap();
+        fx.arango.refuse("write_mark laptop_kb");
+        let m = stop(&fx).await;
+        assert!(m.contains("the move cannot be taken back"), "{m}");
+        assert!(!m.contains("--to laptop"), "{m}");
+
+        // Nobody held the database.
+        let fx = ownerless().await;
+        fx.add_without_database("desk").await.unwrap();
+        fx.arango.refuse("write_mark laptop_kb");
+        let m = stop(&fx).await;
+        assert!(m.contains("its mark does not name 'desk' yet"), "{m}");
+        assert!(m.contains("there is no move to take back"), "{m}");
+    }
+
     #[tokio::test]
     async fn a_grant_without_effect_is_not_reported_as_done() {
         let fx = two_users().await;
@@ -744,6 +862,27 @@ mod tests {
         assert!(m.contains("the mark of another setup"), "{m}");
     }
 
+    /// Only the owner that the record says was removed counts as nobody, and
+    /// only as long as no entry gives the database to a user.
+    #[tokio::test]
+    async fn a_mark_that_names_the_removed_user_does_not_stop_a_transfer() {
+        let fx = ownerless().await;
+        fx.add_without_database("desk").await.unwrap();
+        forge(&fx, Some("laptop")).await;
+        fx.transfer("laptop_kb", "desk").await.unwrap();
+        fx.assert_finished("desk", "laptop_kb");
+
+        // The same mark and record, with `reader` as the holder.
+        let fx = ownerless().await;
+        let left = fx.admin().users.left_database("laptop_kb").unwrap();
+        fx.transfer_new("laptop_kb", "reader").await.unwrap();
+        fx.admin().users.save_left_database(&left.unwrap()).unwrap();
+        fx.add_without_database("desk").await.unwrap();
+        forge(&fx, Some("laptop")).await;
+        let m = refusal(&fx, "laptop_kb").await;
+        assert!(m.contains("names 'laptop' as its owner"), "{m}");
+    }
+
     // ── refusals from the files alone ──────────────────────────────
 
     /// Ruling 12.
@@ -756,13 +895,18 @@ mod tests {
         for database in ["plain_db", "absent_db"] {
             let m = refusal_from_the_files(&fx, database).await;
             let want = format!(
-                "database '{database}' is not named by {} or by a record in {}, so this command \
-                 does not open it",
+                "database '{database}' is not the database of a user in {}, and no \
+                 left-database record in {} names it, so this command does not open it",
                 fx.clients_file().display(),
                 fx.admin().users.path().display()
             );
             assert!(m.contains(&want), "{m}");
         }
+        // The record of an unfinished setup does not open it either.
+        fx.arango.lose_ack("apply_schema");
+        fx.add("laptop", "laptop_kb").await.unwrap_err();
+        let m = refusal_from_the_files(&fx, "laptop_kb").await;
+        assert!(m.contains("no left-database record in"), "{m}");
         for database in ["_system", "../x", ""] {
             let m = refusal_from_the_files(&fx, database).await;
             assert!(m.contains("not a name for a user database"), "{m}");
