@@ -854,12 +854,16 @@ def remove_export(parent: int, path: Path) -> None:
 def settle_export(parent: int, path: Path) -> None:
     """Clear up after a write_export() that did not finish, now or in a killed run."""
     fresh, aside = working_names(path)
-    # Stopped between the two renames: the last good export is the one aside.
-    # Never when something is at the path: that is the new one, and whole.
-    if exists(parent, aside.name) and not exists(parent, path.name):
-        check_export(parent, aside)
-        os.rename(aside.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-    remove_export(parent, aside)
+    if exists(parent, aside.name):
+        if exists(parent, path.name):
+            # Stopped after the swap: the new one is in place, and whole. If a
+            # stray stands there instead, the one aside is the last good export.
+            check_export(parent, path)
+            remove_export(parent, aside)
+        else:
+            # Stopped between the two renames.
+            check_export(parent, aside)
+            os.rename(aside.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
     remove_export(parent, fresh)
 
 

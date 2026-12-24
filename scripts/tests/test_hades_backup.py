@@ -1028,6 +1028,16 @@ class ExportTest(BackupTest):
         self.assertEqual(self.source_run(), before)
         self.assertEqual((folder / ".thesis.old" / "thesis.txt").read_text(), "keep me")
 
+    def test_the_last_good_export_outlives_a_stray_in_its_place(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        aside = self.exported().parent / ".alpha_kb.old"
+        self.exported().rename(aside)
+        self.exported().write_text("in the way")
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertIs(self.status()["databases"]["alpha_kb"]["export_ok"], False)
+        self.assertEqual(sorted(p.name for p in aside.iterdir()), FILES)
+        self.assertEqual(self.exported().read_text(), "in the way")
+
     def test_export_refuses_a_backup_disk_that_is_not_there(self):
         self.assertEqual(self.fx.run("run").returncode, 0)
         missing = str(self.fx.root / "missing")
