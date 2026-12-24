@@ -121,8 +121,11 @@ pub(crate) async fn list_indexes_via(
 
 /// [`list_indexes`], with the indexes the server is still building.
 ///
-/// The plain list leaves those out, so a build that outlived its create call
-/// would look like no index at all and be started a second time (s32).
+/// Some releases leave a build in flight out of the plain list, so there a
+/// build that outlived its create call would look like no index at all and be
+/// started a second time. Release 3.12.11 hides nothing: it lists a vector
+/// index from the start, with its training state. This list holds the index on
+/// both, and `vector_index` tells a build from a finished index on both (s32).
 pub async fn list_indexes_with_building(
     pool: &ArangoPool,
     collection: &str,

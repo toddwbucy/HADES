@@ -225,8 +225,13 @@ a separate shell-sourced file with `export` lines if you want one for
 interactive use.
 
 **`experimental-vector-index = true`** must be set in `arangod.conf` or the
-faiss-backed vector index is unavailable. That capability is much of why
-ArangoDB is the store, so it is not optional in practice.
+faiss-backed vector index is unavailable. Without it HADES reports each build as
+`failed` with the server's message, search stays on the exact scan, and a search of
+more than 100,000 vectors is refused. ArangoDB 3.12.11 still accepts this spelling
+and logs at startup that the option has been renamed to `vector-index`. The template
+here and the test runner use the old spelling. Which release brought the new one is
+not recorded here. The s32 plan says that ArangoDB does not let the option be
+switched off again once it is on. HADES has not tested that.
 
 **The embedder's token ceiling is hardware, not preference.** See
 `services/embedding/jina_v4.py` for the measurements. jina v4 advertises
@@ -243,6 +248,101 @@ in the application, so other cards are invisible instead of merely unselected:
 CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0    # relative to the above
 ```
+
+## Vector index
+
+Search goes through an ArangoDB vector index once a collection holds enough vectors
+(s32). There is one index per vector collection (`embeddings`, `figure_embeddings`,
+`codebase_embeddings`), on the field `embedding`, with the cosine metric. Its
+dimension is read from the stored rows. Its name is `hades_vec_` plus the row count
+at the build. What a search does with it is in
+[bounded retrieval](../../docs/bounded-retrieval.md#which-path-a-search-takes).
+
+**Who builds it.** The last step of a tree ingest (`hades ingest <directory>`, and an
+MCP `ingest_start` job over one) applies this rule to every vector collection, with
+the login the ingest uses. `hades db create-index` applies it by hand. An ingest of
+named files and `hades codebase ingest` do not. A managed database is skipped.
+
+| State of the collection | What happens |
+|---|---|
+| No index, fewer rows than `vector_index.min_vectors` | Nothing |
+| No index, that many rows or more | Build |
+| Twice the rows of the last build, or more | Rebuild |
+| Half the rows of the last build or fewer, still at or over the bar | Rebuild |
+| Half the rows of the last build or fewer, under the bar | Drop |
+| No rows | Drop |
+| Anything else | Keep, and drop any other vector index on the field |
+
+A vector index that HADES did not name does not count as an index here. It is
+replaced at the next build, and until then searches scan with `index_mismatch`.
+
+| Command | What it does |
+|---|---|
+| `hades db create-index [-c C] [--force]` | Applies the rule to one vector collection, or to all. `--force` builds now, also under the bar, but never over zero rows |
+| `hades db index-status [-c C]` | Shows for each collection the rows, the index, the rows it was trained on, its lists, dimension and training state, any other vector index on the field, and the action the rule would take. Changes nothing |
+| `hades db index-verify [-c C] [--probes N] [-n N] [--min-overlap X]` | Ranks stored vectors both ways and compares the answers. Changes nothing |
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `vector_index.min_vectors` | 2000 | The bar: vectors one collection must hold before it gets an index |
+| `vector_index.probe_percent` | 25 | Least share of the index's lists a query probes, held to 1-100. A large limit on a small collection probes more |
+
+**Access.** The create and drop calls go through the read-write route. The s32 design
+quotes the ArangoDB documentation: creating an index needs Administrate access to the
+database, which is the `rw` grant.
+
+**`pending`.** A call waits up to 110 seconds for a build. When the build takes longer
+the report says `pending`, and the server keeps building. `hades db index-status`
+shows the training state. If there was an older index, it stays beside the new one
+until `hades db create-index` runs again or the next tree ingest ends. A call that
+finds an unfinished build waits for it first and may then make its own, so one
+collection can take about 220 seconds.
+
+**An index listed as `unusable` is not yet a failure.** ArangoDB 3.12.11 lists every
+new index that way for about a second, with the message `not enough training data for
+vector index`, and then trains it by itself. HADES waits it out. An index that a later
+call finds, waits for, and still sees as `unusable` at the end of its wait is dropped,
+and the report is `failed` with the server's message, or `untrained` without one.
+
+**`--force` can leave a time with no index.** A forced rebuild at an unchanged row
+count needs the name the old index has, so the old one is dropped first. Searches scan
+until the new one is ready, and over 100,000 vectors they are refused. If that build
+fails, there is no index. The same happens when the server hands back the old index
+in place of a new one. In every other rebuild the old index stays until the new one is
+ready, and any other refusal leaves it in place.
+
+**`index-status` does not look at whether the database is managed.** There it can show
+the action `build` where `create-index` answers `skipped`.
+
+**`index-verify`** takes stored vectors, spread evenly in key order, as queries, so it
+needs no embedder. `--probes` is 1 to 200 (default 20) and is cut to the number of
+vectors. `--limit` is 1 to 1,000 (default 10). `--min-overlap` is 0.0 to 1.0 (default
+0.95). Each probe costs one index query and one full scan. It exits non-zero when the
+mean overlap is under the bar, or when the scan answered for the index on any probe,
+and it leaves the index as it is. It is refused for a managed database
+(`managed_database`), an empty collection (`no_vectors`), more than 100,000 vectors,
+and a collection with no index a search would use, with the reason a search gives.
+
+**Known gap: searches scan during a rebuild.** Both indexes are listed while the new
+one is built, and with two on the field a search scans (`index_mismatch`). Over
+100,000 vectors it is refused until the old index is dropped.
+
+**Known gap: an index fixes the vector length.** On ArangoDB 3.12.11 a collection with
+a vector index refuses a row whose vector has another length. So after a change to an
+embedder of another dimension, `hades ingest --force` fails on those rows, the stored
+rows stay, and the index is reported `kept`. `create-index --force` rebuilds at the
+stored dimension. No command only drops the index. What the commands do today:
+
+1. `hades db truncate <collection> --force` deletes every row of the vector collection
+   and leaves the index. It is a CLI command, with no daemon command or MCP tool.
+2. `hades db create-index -c <collection>` then drops the index, because there are no
+   rows.
+3. `hades ingest <directory> --force` stores vectors of the new length. Without
+   `--force` the unchanged files are skipped.
+
+This holds for each vector collection apart. Searches of it find nothing from step 1
+until its rows are back, and the vectors of a source that is no longer on disk are not
+rebuilt. No test runs this sequence against a server.
 
 ## Proxy-only ArangoDB
 

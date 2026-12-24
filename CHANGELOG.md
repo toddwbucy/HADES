@@ -19,6 +19,25 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Search through an ArangoDB vector index (s32). Once a vector collection holds
+  `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
+  ingest builds an index on it, rebuilds it when the collection has doubled or
+  halved, and drops it when the collection has halved to under the bar. Such a
+  collection can be searched above 100,000 vectors. The index picks the candidates
+  and HADES scores them as the scan does. The exact scan stays the fallback, and
+  managed databases always use it. The rule and its known gaps are in
+  `deploy/systemd/README.md`, the choice of path in `docs/bounded-retrieval.md`.
+- `ranking` on `db.query` and MCP `db_query`: `auto` (the default) or `exact`, and
+  `hades db query --exact` (s32). The response gains `ranking`, `ranking_reason`
+  and, when figures were ranked, `figures_ranking` and `figures_ranking_reason`.
+- `hades db index-verify` (s32) ranks stored vectors through the index and by the
+  scan, reports how far the answers agree, and exits non-zero under
+  `--min-overlap` (0.95 by default). It changes nothing.
+- `vector_index` in the envelope of `hades ingest <directory>`, and so in the job
+  result at `result.data.vector_index` (s32): one report per vector collection. A
+  failed build does not fail the ingest. A tree ingest can take longer, in the worst
+  case by about 220 seconds for each vector collection.
+- Two config keys, `vector_index.min_vectors` and `vector_index.probe_percent` (s32).
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -494,6 +513,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `db.query` ranks through a ready vector index by default (s32),
+  where it always ran the exact scan before. An index answer is approximate and can
+  miss a row the scan returns. A caller that needs every row considered sends
+  `ranking: "exact"`, or `--exact` on the CLI, which is refused above 100,000
+  vectors. On the index path only the rows the index returned are checked for their
+  model, dimension and vector, so a bad row that is no candidate no longer fails the
+  search.
+- **Breaking:** `hades db create-index` and the daemon's `db.create_index` apply the
+  size rule (s32). They take `collection` and `force`, work on every vector
+  collection when none is named, and refuse a collection that is not one. The
+  response is `{indexes: [...]}` with a report per collection, and on a managed
+  database it says `skipped` where the command failed before. A caller that sent a
+  dimension or metric drops them, and one that wants an index below the bar passes
+  `--force`. The CLI exits non-zero when a report is `failed`.
+- **Breaking:** `hades db index-status` prints another shape (s32): `collection`,
+  `present`, `vectors`, `index`, `trained`, `n_lists`, `dimension`,
+  `training_state`, `other_vector_indexes` and `action`. A script that read
+  `has_vector_index`, `vector_index` or `total_indexes` reads `index` and
+  `other_vector_indexes` instead. It covers the figure vectors too, and refuses a
+  name that is not a vector collection.
+- A collection that has a vector index refuses vectors of another length, on
+  ArangoDB 3.12.11. Since a tree ingest now builds the index, moving a database over
+  the bar to an embedder of another dimension takes the steps in
+  `deploy/systemd/README.md` (s32).
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
@@ -670,6 +713,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** `--dimension` and `--metric` of `hades db create-index`, and
+  `dimension` and `metric` of `db.create_index` (s32). A call that still sends one is
+  refused. The dimension is read from the stored rows and the metric is cosine.
+- The config keys `vector_index.default_n_probe`, `vector_index.metric` and
+  `vector_index.auto_n_lists`, which nothing read (s32). A file that still has them
+  loads, and they have no effect.
+- **Breaking:** the `hades_core::db::vector` module, which nothing in the workspace
+  called (s32). `db::vector_rank` is what search uses.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,
