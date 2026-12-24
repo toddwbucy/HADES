@@ -802,8 +802,7 @@ provisioning on for anything you would mind a LAN client reaching.
 ## The embedder dependency
 
 `db_query` embeds the query before searching, so **semantic search fails
-without the embedder**, and so does an ingest that has anything to embed. The
-tools that embed nothing keep working. The daemon
+without the embedder**. The tools that embed nothing keep working. The daemon
 starts fine without it and reports the failure per call, so a broken embedder
 looks like "search is broken" rather than "the endpoint is down".
 

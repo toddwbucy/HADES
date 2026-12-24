@@ -45,7 +45,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
-| `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup`, `graph_neighbors`, `graph_traverse` | ROUTE |
+| `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
 | `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
