@@ -522,6 +522,9 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
     if let Some(code) = arango_code_in_chain(e) {
         return code;
     }
+    if segment_refusal(e).is_some() {
+        return "INVALID_PARAMS";
+    }
     match e {
         HandlerError::InvalidNodeId { .. }
         | HandlerError::InvalidLimit { .. }
@@ -567,6 +570,19 @@ pub fn arango_code_in_chain(e: &(dyn std::error::Error + 'static)) -> Option<&'s
     None
 }
 
+/// The refusal of a name or key that cannot be part of a request path, from
+/// anywhere in an error's source chain (s37).
+fn segment_refusal(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = Some(e);
+    while let Some(err) = current {
+        if let Some(refusal @ crate::db::ArangoError::InvalidSegment { .. }) = err.downcast_ref() {
+            return Some(refusal.to_string());
+        }
+        current = err.source();
+    }
+    None
+}
+
 /// The proxy code a child `hades` process printed as `error_code: <CODE>`.
 ///
 /// Only the two known codes are accepted, so arbitrary stderr text cannot put
@@ -590,7 +606,13 @@ pub fn error_code_from_stderr(text: &str) -> Option<&'static str> {
 /// 'codebase_files/x'", which restates the request, while the cause it already
 /// held said `graph 'default' not found`. Walking the chain costs nothing and
 /// turns a restatement into an answer.
+///
+/// A refused path segment is reported alone: the contexts above it quote the
+/// caller's value as it came, control characters included (s37).
 pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(refusal) = segment_refusal(e) {
+        return refusal;
+    }
     let mut message = e.to_string();
     let mut cause = e.source();
     while let Some(next) = cause {
@@ -1737,6 +1759,77 @@ mod compliance_outcome_tests {
         )
         .await;
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
+    }
+
+    /// s37, through the real request path: a bad key or collection is answered
+    /// `INVALID_PARAMS` before anything is sent. The sockets do not exist, so a
+    /// request that was sent answers `DATABASE_UNAVAILABLE` instead.
+    #[tokio::test]
+    async fn a_bad_path_segment_is_invalid_params_and_is_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::db::segment::harness::unreachable_config(&dir);
+        let traversal = "../../../_system/_api/user";
+        for bad in [traversal, "..", "a?returnOld=true", "a b", "a\nb"] {
+            for command in [
+                json!({"command":"task.show","params":{"key":bad}}),
+                json!({"command":"task.update","params":{"key":bad,"title":"t"}}),
+                json!({"command":"task.close","params":{"key":bad}}),
+                json!({"command":"task.start","params":{"key":bad}}),
+                json!({"command":"task.review","params":{"key":bad}}),
+                json!({"command":"task.approve","params":{"key":bad}}),
+                json!({"command":"task.unblock","params":{"key":bad}}),
+                json!({"command":"task.handoff","params":{"key":bad,"message":"m"}}),
+                json!({"command":"task.dep","params":{"key":bad}}),
+                json!({"command":"task.block","params":{"key":"t","message":"m","blocker":bad}}),
+                json!({"command":"db.update","params":{"collection":"c","key":bad,"data":{}}}),
+            ] {
+                assert_segment_refused(&config, command).await;
+            }
+        }
+        for bad in [traversal, "..", "a\nb"] {
+            for command in [
+                json!({"command":"db.count","params":{"collection":bad}}),
+                json!({"command":"orient","params":{"collection":bad}}),
+                json!({"command":"db.insert","params":{"collection":bad,"data":{}}}),
+            ] {
+                assert_segment_refused(&config, command).await;
+            }
+        }
+        for command in [
+            json!({"command":"db.check","params":{"document_id":"c/.."}}),
+            json!({"command":"db.check","params":{"document_id":"c/a\nb"}}),
+            json!({"command":"link_code_smell","params":{"source_id":"../k","smell_id":"CS-01","enforcement":"static"}}),
+        ] {
+            assert_segment_refused(&config, command).await;
+        }
+        // Control: legal values are sent.
+        for command in [
+            json!({"command":"task.show","params":{"key":"task_1:a"}}),
+            json!({"command":"db.count","params":{"collection":"abc? <> 123!"}}),
+        ] {
+            let resp = code_for(&config, command).await;
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("DATABASE_UNAVAILABLE"),
+                "{resp:?}"
+            );
+        }
+    }
+
+    async fn assert_segment_refused(config: &HadesConfig, command: Value) {
+        let shown = command.to_string();
+        let resp = code_for(config, command).await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("INVALID_PARAMS"),
+            "{shown}: {resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(
+            message.contains("was refused because"),
+            "{shown}: {message}"
+        );
+        assert!(!message.chars().any(char::is_control), "{message:?}");
     }
 
     /// Ruling S19, request path: with fallback on, create_database answers

@@ -812,11 +812,14 @@ impl Pipeline {
         }
         let collections = batches.iter().map(|(name, _)| name.to_string()).collect();
         let overwrite = self.config.overwrite;
+        // The key comes from a file name or the caller, so it is checked before
+        // the transaction opens rather than by ArangoDB inside it (s37).
+        let stored_path = crate::db::segment::document_path(profile.metadata, doc_key)?;
         let doc_key = doc_key.to_owned();
         let reextract_fallback = self.config.reextract_fallback;
         transaction::run(&self.db, collections, move |client| async move {
             if overwrite && !reextract_fallback {
-                match client.get(&format!("document/{}/{doc_key}", profile.metadata)).await {
+                match client.get(&stored_path).await {
                     Ok(stored) if is_fallback_document(&stored) => {
                         return Err(ArangoError::Request(
                             "stored pymupdf_fallback extraction preserved; review the source and explicitly re-ingest with --force".into()
@@ -1196,6 +1199,49 @@ mod tests {
     use super::*;
     use crate::chunking::TextChunk;
     use crate::db::collections::CollectionProfile;
+
+    /// s37: a document key derived from a file name is checked before the
+    /// transaction that stores the document begins.
+    #[tokio::test]
+    async fn store_checks_the_document_key_before_sending() {
+        let (dir, db) = crate::db::segment::harness::unreachable_pool();
+        let socket = dir.path().join("service.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let pipeline = Pipeline::new(
+            ExtractionClient::connect_unix_at(&socket).await.unwrap(),
+            EmbeddingClient::connect_unix_at(&socket).await.unwrap(),
+            db,
+            PipelineConfig::default(),
+        );
+        let extracted = ExtractResult {
+            reading_document_json: String::new(),
+            full_text: String::new(),
+            tables: Vec::new(),
+            equations: Vec::new(),
+            images: Vec::new(),
+            metadata: Default::default(),
+            source_type: hades_proto::extraction::SourceType::Unknown,
+        };
+        let store = |key: &'static str| pipeline.store(key, &extracted, None, Vec::new(), "m", 1);
+        for key in ["my paper", "what?", ".."] {
+            let error = store(key).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    PipelineError::Database(crate::db::ArangoError::InvalidSegment { .. })
+                ),
+                "{key:?}: {error:?}"
+            );
+        }
+        let error = store("my_paper").await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PipelineError::Database(crate::db::ArangoError::EndpointUnavailable { .. })
+            ),
+            "{error:?}"
+        );
+    }
 
     fn chunk() -> TextChunk {
         TextChunk {

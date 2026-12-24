@@ -20,6 +20,7 @@ use serde_json::Value;
 use tracing::{debug, info, trace};
 
 use super::error::{ArangoError, ArangoErrorBody, Route, UnavailableCause};
+use super::segment::name_segment;
 use crate::config::HadesConfig;
 
 /// Async ArangoDB client.
@@ -354,7 +355,11 @@ impl ArangoClient {
         body: &[u8],
         content_type: &str,
     ) -> Result<Value, ArangoError> {
-        let api_path = format!("/_db/{}/_api/{}", self.database, path);
+        // `path` arrives already built: its callers pass each segment through
+        // `db::segment`, which cannot be done here without losing which `/`
+        // and `?` belong to the path and which came with a name (s37).
+        let database = name_segment("database name", &self.database)?;
+        let api_path = format!("/_db/{database}/_api/{path}");
         let uri = self.build_uri(&api_path)?;
 
         trace!(%method, %uri, body_len = body.len(), "ArangoDB request");
@@ -810,6 +815,22 @@ mod tests {
     #[tokio::test]
     async fn unix_path_over_the_uri_limit_is_an_error_not_a_panic() {
         assert_unbuildable_path_is_an_error(&"k".repeat(70_000)).await;
+    }
+
+    /// The database comes from `--db`, the environment or an MCP argument and
+    /// is the first segment of every path (s37).
+    #[tokio::test]
+    async fn a_database_name_that_leaves_the_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["..", "a/_api/version?", "a\nb", ""] {
+            let mut client = client_without_a_server(&dir);
+            client.database = name.into();
+            let error = client.get("version").await.unwrap_err();
+            assert!(
+                matches!(error, ArangoError::InvalidSegment { .. }),
+                "{name:?}: {error:?}"
+            );
+        }
     }
 
     /// Control for the harness above: a well-formed path does get sent.
