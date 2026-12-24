@@ -268,6 +268,15 @@ fn current(indexes: &[IndexInfo], rows: u64, min_vectors: u64) -> Option<&IndexI
         .map(|(index, _)| index)
 }
 
+/// A number from the `params` the server lists for an index.
+fn listed_param(index: &IndexInfo, name: &str) -> Option<u64> {
+    index.params.as_ref()?.get(name)?.as_u64()
+}
+
+fn listed_n_lists(index: &IndexInfo) -> Option<u32> {
+    u32::try_from(listed_param(index, "nLists")?).ok()
+}
+
 /// The status, and the vector indexes on the field that it was read from.
 async fn inspect(
     pool: &ArangoPool,
@@ -303,11 +312,10 @@ async fn inspect(
 
     let ours = current(&indexes, status.vectors, cfg.min_vectors);
     if let Some(ours) = ours {
-        let param = |name: &str| ours.params.as_ref()?.get(name)?.as_u64();
         status.index = Some(ours.name.clone());
         status.trained = trained_count(&ours.name);
-        status.n_lists = param("nLists").and_then(|n| u32::try_from(n).ok());
-        status.dimension = param("dimension");
+        status.n_lists = listed_n_lists(ours);
+        status.dimension = listed_param(ours, "dimension");
         status.training_state = ours.training_state.clone();
     }
     status.other_vector_indexes = indexes
@@ -454,7 +462,7 @@ async fn apply_rule(
     // A build an earlier call gave up waiting for. It is waited for here, also
     // under `force`: a second one next to it would do the same work twice.
     let deadline = Instant::now() + budget;
-    let mut waited_for_one = false;
+    let mut finished: Option<String> = None;
     while let Some(building) = indexes
         .iter()
         .find(|i| trained_count(&i.name).is_some() && state(i) == State::Building)
@@ -468,7 +476,7 @@ async fn apply_rule(
                 report.index = Some(building.name.clone());
                 return Ok(Outcome::TimedOut);
             }
-            Settled::Ready(_) => waited_for_one = true,
+            Settled::Ready(_) => finished = Some(building.id.clone()),
             // Both are settled by the plan below.
             Settled::Unusable(_) | Settled::Gone => {}
         }
@@ -487,6 +495,22 @@ async fn apply_rule(
     }
     report.vectors = status.vectors;
 
+    // Under `force`, a build that ended during this call is the answer to it, as
+    // long as the rule would keep it. It is kept by id: an older index with a
+    // larger trained count may be within the rule too, and keeping that one, or
+    // building again, would throw this build away on every forced call.
+    if force
+        && let Some(built) = finished.and_then(|id| indexes.iter().find(|i| i.id == id))
+        && plan(status.vectors, cfg.min_vectors, trained_count(&built.name)) == Action::Keep
+    {
+        report.index = Some(built.name.clone());
+        report.n_lists = listed_n_lists(built);
+        for other in indexes.iter().filter(|i| i.id != built.id) {
+            drop_vector_index(pool, &other.id).await?;
+        }
+        return Ok(Outcome::Kept);
+    }
+
     let action = match status.action {
         // No rows, no shape to read and nothing to train on, whatever the bar
         // or `force` says.
@@ -494,10 +518,6 @@ async fn apply_rule(
         // Forced, every action is a build. `Drop` too: whoever asks for an index
         // below the bar must not lose the one there is.
         Action::Leave if force && status.vectors > 0 => Action::Build,
-        // The build that ended during this call is the one `force` asked for.
-        // Another would drop it, and with builds longer than the budget that
-        // could go round without end.
-        Action::Keep if waited_for_one => Action::Keep,
         Action::Keep | Action::Drop if force && status.vectors > 0 => Action::Rebuild,
         action => action,
     };
@@ -1239,6 +1259,32 @@ mod tests {
         .await;
         assert_eq!(told(&report), ("kept", None));
         assert_eq!(seen, [COUNT, LIST, LIST, COUNT, LIST]);
+    }
+
+    #[tokio::test]
+    async fn force_keeps_the_finished_build_over_a_larger_old_index() {
+        // The rule would keep either one, and by trained count the old one wins.
+        let old = vector(1, "hades_vec_64", json!({}));
+        let building = vector(2, "hades_vec_60", json!({"trainingState": "training"}));
+        let both = || listed(&[old.clone(), vector(2, "hades_vec_60", json!({}))]);
+        let (report, seen) = scripted(
+            vec![
+                count(60),
+                listed(&[old.clone(), building]),
+                both(),
+                count(60),
+                both(),
+                dropped(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(told(&report), ("kept", None));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_60"));
+        let drop_old = "DELETE index/embeddings/1";
+        assert_eq!(seen, [COUNT, LIST, LIST, COUNT, LIST, drop_old]);
     }
 
     #[tokio::test]
