@@ -131,6 +131,7 @@ impl ClientPolicies {
         accounts: &AccountSet,
         endpoint: &ConnectionPolicy,
     ) -> Result<Self> {
+        let owned = account_databases(&clients);
         let authorities = clients
             .clients()
             .iter()
@@ -154,8 +155,15 @@ impl ClientPolicies {
                     }
                     None => None,
                 };
+                let mut policy = policy_for(endpoint, client)?;
+                // An account client is held to its own name by its scope. Every
+                // other client is told which names are taken, so it cannot
+                // create a user's database on the shared login (g7, s34).
+                if client.arango_user.is_none() {
+                    policy.reserved_databases = owned.clone();
+                }
                 let authority = Authority {
-                    policy: policy_for(endpoint, client)?,
+                    policy,
                     default_db: client.default_db.clone(),
                     account,
                 };
@@ -208,12 +216,7 @@ impl ClientPolicies {
     /// The databases that belong to a client with an account (g7), which
     /// `PoolCache` serves to nobody else.
     pub fn owned_databases(&self) -> Vec<String> {
-        self.clients
-            .clients()
-            .iter()
-            .filter(|c| c.arango_user.is_some())
-            .filter_map(|c| c.default_db.clone())
-            .collect()
+        account_databases(&self.clients)
     }
 
     /// The endpoint policy the clients were resolved against, which also
@@ -221,6 +224,17 @@ impl ClientPolicies {
     pub fn endpoint(&self) -> &ConnectionPolicy {
         &self.endpoint
     }
+}
+
+/// The `default_db` of every client that has an account: the databases that are
+/// a user's own (g7).
+fn account_databases(clients: &ClientSet) -> Vec<String> {
+    clients
+        .clients()
+        .iter()
+        .filter(|c| c.arango_user.is_some())
+        .filter_map(|c| c.default_db.clone())
+        .collect()
 }
 
 /// Axum middleware: require `Authorization: Bearer <token>` naming a known
@@ -2917,6 +2931,43 @@ mod tests {
         let beta = policies.authorize("tok-b").unwrap();
         assert_eq!(beta.account, None);
         assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    #[test]
+    fn a_client_without_an_account_has_every_owned_database_reserved() {
+        let clients = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+            ("gamma".into(), ClientTier::Read, "tok-c".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb")
+        .with_account("gamma", "gamma")
+        .with_default_db("gamma", "gamma_kb")
+        .with_default_db("beta", "shared_kb");
+        let accounts =
+            AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
+        let policies =
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+        let mut reserved = policies
+            .authorize("tok-b")
+            .unwrap()
+            .policy
+            .reserved_databases;
+        reserved.sort();
+        assert_eq!(
+            reserved,
+            vec!["alpha_kb".to_string(), "gamma_kb".to_string()]
+        );
+        // An account client is held by its Own scope instead.
+        assert!(
+            policies
+                .authorize("tok-a")
+                .unwrap()
+                .policy
+                .reserved_databases
+                .is_empty()
+        );
     }
 
     #[test]

@@ -78,6 +78,12 @@ pub struct ConnectionPolicy {
     /// [`DatabaseScope::Transport`]; only the transport narrows it, for a
     /// client with its own database account (g7, s34).
     pub database_scope: DatabaseScope,
+    /// Database names this connection may neither create nor provision,
+    /// whatever its prefixes say. The transport fills it for a client without
+    /// an account with the names that account clients own (g7, s34):
+    /// `db.create_database` names its target in the payload, so no check on the
+    /// served pool sees it. Empty in every constructor.
+    pub reserved_databases: Vec<String>,
     /// Folders `db.figure` may read a picture's source file from (s15/g6).
     ///
     /// Separate from `provisioning.ingest_roots` because reading a picture
@@ -129,6 +135,7 @@ impl ConnectionPolicy {
             allow_provisioning: true,
             provisioning: ProvisioningLimits::default(),
             database_scope: DatabaseScope::Transport,
+            reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
         }
@@ -143,6 +150,7 @@ impl ConnectionPolicy {
             allow_provisioning: false,
             provisioning: ProvisioningLimits::default(),
             database_scope: DatabaseScope::Transport,
+            reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
         }
@@ -160,12 +168,19 @@ impl ConnectionPolicy {
             allow_provisioning: true,
             provisioning: limits,
             database_scope: DatabaseScope::Transport,
+            reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
             caller: None,
         }
     }
 
     /// Whether `name` is a database this connection may create or provision.
+    ///
+    /// Never without `allow_provisioning`. Under [`DatabaseScope::Own`] only
+    /// the client's own database, and `reserved_databases` is not consulted.
+    /// Under [`DatabaseScope::Transport`] a name in `reserved_databases` is
+    /// refused; any other is judged by the provisioning prefixes, or permitted
+    /// outright to an admin ceiling that names none.
     pub fn permits_database(&self, name: &str) -> bool {
         if !self.allow_provisioning {
             return false;
@@ -175,6 +190,10 @@ impl ConnectionPolicy {
         // the prefix rule below.
         if let DatabaseScope::Own(own) = &self.database_scope {
             return own.as_deref() == Some(name);
+        }
+        // Before the admin shortcut, so that no ceiling skips it (g7, s34).
+        if self.reserves(name) {
+            return false;
         }
         if self.max_tier == SessionKind::Admin && self.provisioning.database_prefixes.is_empty() {
             return true;
@@ -190,6 +209,11 @@ impl ConnectionPolicy {
             .iter()
             .filter(|prefix| !prefix.is_empty())
             .any(|prefix| name.starts_with(prefix))
+    }
+
+    /// Whether `name` is in `reserved_databases`, matched exactly.
+    fn reserves(&self, name: &str) -> bool {
+        self.reserved_databases.iter().any(|held| held == name)
     }
 
     /// Whether `path` is inside a directory this connection may ingest from.
@@ -473,6 +497,12 @@ async fn handle_request_in_span(
                 DatabaseScope::Own(None) => format!(
                     "this client holds no database, so no provisioning write can land; \
                      '{name}' was refused"
+                ),
+                // A reserved name may well match a prefix, so the text below
+                // would be false for it. No owner is named (g7, s34).
+                DatabaseScope::Transport if policy.reserves(name) => format!(
+                    "provisioning writes may target only a database this endpoint may \
+                     create; '{name}' is not one"
                 ),
                 DatabaseScope::Transport => format!(
                     "provisioning writes may target only a database this endpoint may \
@@ -1158,6 +1188,55 @@ mod provisioning_target_tests {
         )
         .await;
         assert!(error.contains("does not accept force"), "{error}");
+    }
+
+    fn reserving(names: &[&str]) -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            // A prefix that matches every name below, so only the reservation refuses.
+            database_prefixes: vec!["fix".to_string()],
+            ingest_roots: vec![std::env::temp_dir()],
+        });
+        policy.reserved_databases = names.iter().map(|n| n.to_string()).collect();
+        policy
+    }
+
+    #[test]
+    fn a_reserved_database_is_not_permitted_whatever_the_prefix_says() {
+        let policy = reserving(&["fixture", "fix_owned"]);
+        assert!(!policy.permits_database("fixture"));
+        assert!(!policy.permits_database("fix_owned"));
+        // Exact names only: a neighbour under the same prefix is untouched.
+        assert!(policy.permits_database("fix_owned2"));
+        assert!(policy.permits_database("fix_other"));
+        // An empty list is today's behaviour.
+        assert!(reserving(&[]).permits_database("fixture"));
+    }
+
+    #[test]
+    fn a_reservation_also_binds_a_policy_with_no_prefixes() {
+        // The admin shortcut must not skip the reservation.
+        let mut admin = ConnectionPolicy::local_admin();
+        assert!(admin.permits_database("anything"));
+        admin.reserved_databases = vec!["anything".to_string()];
+        assert!(!admin.permits_database("anything"));
+    }
+
+    #[tokio::test]
+    async fn a_client_without_an_account_cannot_create_or_provision_a_reserved_database() {
+        let create = json!({"command":"db.create_database","params":{"name":"fix_owned"}});
+        let error = refused(reserving(&["fix_owned"]), Some("fixture"), create).await;
+        assert!(
+            error.contains("may not create database 'fix_owned'"),
+            "{error}"
+        );
+        for request in [schema_init(false), ingest_start()] {
+            let error = refused(reserving(&["fixture"]), Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                "provisioning writes may target only a database this endpoint may create; \
+                 'fixture' is not one"
+            );
+        }
     }
 }
 
