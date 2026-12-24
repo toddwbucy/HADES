@@ -1,0 +1,34 @@
+{
+  "database": "laptop_kb",
+  "profiles": [
+    {
+      "name": "default",
+      "metadata_collection": "documents",
+      "chunks_collection": "chunks",
+      "embeddings_collection": "embeddings",
+      "documents": 1,
+      "chunks": 2,
+      "embeddings": 2,
+      "recent": [
+        {
+          "_key": "paper_a",
+          "title": "Pooling after the window",
+          "processing_timestamp": "2026-12-20T09:14:03.120000+00:00"
+        }
+      ]
+    },
+    {
+      "name": "codebase",
+      "metadata_collection": "codebase_files",
+      "chunks_collection": "codebase_chunks",
+      "embeddings_collection": "codebase_embeddings",
+      "documents": 1,
+      "chunks": 2,
+      "embeddings": 2,
+      "recent": [
+        {"_key": "src_search_rs", "title": null, "processing_timestamp": null}
+      ]
+    }
+  ],
+  "totals": {"documents": 2, "chunks": 4, "embeddings": 4}
+}

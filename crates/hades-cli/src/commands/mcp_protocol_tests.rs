@@ -1579,3 +1579,49 @@ async fn the_bearer_scheme_is_case_insensitive() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|c| c.1.caller.as_deref() == Some("alpha")));
 }
+
+/// What the viewer sends, and the daemon frame each call must become. The
+/// viewer depends on no other HADES crate, so this file is all the two sides
+/// share (g9 step 2).
+const VIEWER_CALLS: &str = include_str!("../../../hades-core/testdata/viewer/calls.json");
+
+#[tokio::test]
+async fn every_viewer_call_reaches_dispatch_as_written() {
+    let entries: Vec<Value> = serde_json::from_str(VIEWER_CALLS).unwrap();
+    assert!(!entries.is_empty(), "calls.json holds no call");
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry["name"].as_str().unwrap();
+        // The client adds the database to every call, so the file holds none.
+        let mut arguments = entry["arguments"].clone();
+        assert!(arguments.get("db").is_none(), "{name} names a database");
+        arguments["db"] = json!("laptop_kb");
+
+        let reply = call_tool(
+            &router,
+            200 + i as u64,
+            entry["tool"].as_str().unwrap(),
+            arguments,
+        )
+        .await;
+        assert_eq!(
+            envelope(&reply["result"])["success"],
+            json!(true),
+            "{name}: {reply}"
+        );
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), i + 1, "{name} dispatched other than once");
+        let (target, _, frame) = &calls[i];
+        assert_eq!(
+            target,
+            &DbTarget {
+                named: Some("laptop_kb".into()),
+                ..DbTarget::default()
+            },
+            "{name}"
+        );
+        assert_eq!(frame, &entry["command"], "{name}");
+    }
+}

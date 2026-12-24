@@ -1,0 +1,38 @@
+{
+  "query": "how late chunking works",
+  "collection": "default",
+  "model": "jinaai/jina-embeddings-v4",
+  "dimension": 2048,
+  "embedding_profile_state": "legacy_unverified",
+  "result_count": 2,
+  "results": [
+    {
+      "parent_key": "paper_a",
+      "text": "Late chunking reads the whole window first.",
+      "chunk_index": 0,
+      "total_chunks": 2,
+      "title": "Pooling after the window",
+      "external_id": "example-0001",
+      "score": 0.85,
+      "vector_score": 1.0,
+      "keyword_score": 0.5
+    },
+    {
+      "parent_key": "paper_a",
+      "text": "Each passage is then pooled from its own tokens.",
+      "chunk_index": 1,
+      "total_chunks": 2,
+      "title": "Pooling after the window",
+      "external_id": "example-0001",
+      "score": 0.42,
+      "vector_score": 0.6,
+      "keyword_score": 0.0
+    }
+  ],
+  "hybrid_applied": true,
+  "structural_applied": false,
+  "structural_reason": "not_requested",
+  "figure_count": 0,
+  "figures": [],
+  "figures_state": "off"
+}

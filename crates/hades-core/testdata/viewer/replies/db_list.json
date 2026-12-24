@@ -1,0 +1,13 @@
+{
+  "collection": "documents",
+  "documents": [
+    {
+      "_id": "documents/paper_a",
+      "_key": "paper_a",
+      "title": "Pooling after the window",
+      "external_id": "example-0001"
+    }
+  ],
+  "count": 1,
+  "full_count": 1
+}

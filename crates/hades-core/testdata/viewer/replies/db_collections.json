@@ -1,0 +1,19 @@
+{
+  "database": "laptop_kb",
+  "collections": [
+    {"name": "chunks", "type": "document", "count": 2},
+    {"name": "codebase_calls_edges", "type": "edge", "count": 0},
+    {"name": "codebase_chunks", "type": "document", "count": 2},
+    {"name": "codebase_defines_edges", "type": "edge", "count": 0},
+    {"name": "codebase_embeddings", "type": "document", "count": 2},
+    {"name": "codebase_files", "type": "document", "count": 1},
+    {"name": "codebase_implements_edges", "type": "edge", "count": 0},
+    {"name": "codebase_imports_edges", "type": "edge", "count": 0},
+    {"name": "codebase_symbols", "type": "document", "count": 0},
+    {"name": "documents", "type": "document", "count": 1},
+    {"name": "embeddings", "type": "document", "count": 2},
+    {"name": "hades_schema", "type": "document", "count": 6},
+    {"name": "paper_chunk_edges", "type": "edge", "count": 1}
+  ],
+  "total": 13
+}
