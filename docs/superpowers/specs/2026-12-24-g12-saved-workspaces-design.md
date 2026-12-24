@@ -95,12 +95,23 @@ I recommend A. It keeps the schema in YAML. A workspace can link to everything i
 
 ### What placement leaves behind
 
-- **A. One suggestion row for each new document,** kept beside the workspaces and outside the graph. Recommended.
+- **A. One suggestion row for each new document,** kept beside the workspaces and outside the graph.
 - **B. One g8 proposal for each suggestion.** One store and one review path. But 3,000 documents make up to 15,000 pending proposals beside the agent's own, each with a history event, and g8 decides one proposal per call.
-- **C. Edges in the graph, marked as machine-made.** The sketch's first stage can be read this way. It is the second option of the first decision below.
-- **D. Nothing stored.** Nearness is computed for one document when someone asks. It is the third option of the same decision.
+- **C. Edges in the graph, marked as machine-made.** The sketch's first stage can be read this way. A large ingest would put thousands of unreviewed edges in the graph.
+- **D. Nothing stored.** Nearness is computed for one document when someone asks. It gives up the overview of where a whole ingest landed.
 
-I recommend A. A suggestion is cheap to make again from stored vectors, so it can expire. A proposal is a record of something a party wants in the graph, and it should not expire.
+The owner ruled out C and D on 2026-12-24 (`suggest-only`). Between A and B the design takes A. A suggestion is cheap to make again from stored vectors, so it can expire. A proposal is a record of something a party wants in the graph, and it should not expire.
+
+### What stands for a workspace in search
+
+| Option | GPU at each save | What a hit means | Where it misleads |
+| --- | --- | --- | --- |
+| The note: name, purpose and the notes on the workspace | One short input, the same call a search makes for its query (`dispatch.rs:6116`) | Someone stated this as the reason for the workspace | A workspace with no purpose is found only by its name |
+| The note and its members: add member titles and highlight texts | One longer input, up to the backend's ceiling | The note, or a member's title, or a highlight is about this | The hit cannot say which. It partly repeats passages that search already returns |
+| Parts: one vector for the note and one for each highlight and note | One late-chunked call over the whole text | This part of the workspace matched, and the hit names the part | More rows and a larger result. Highlight vectors repeat passage vectors |
+| Members pooled: the mean of the members' stored vectors | None | The average of its members is near the query | Its members already rank above it. A mixed workspace averages to nothing. Code and document vectors are in different spaces and cannot be averaged |
+
+The owner picked the first on 2026-12-24 (`note`). It is what the sketch names as the candidate.
 
 ## The design
 
@@ -172,7 +183,7 @@ A `saved_workspaces` row:
 
 | Field | Meaning |
 | --- | --- |
-| `_key` | The workspace's id. One workspace has one node (depends on g12-save-again) |
+| `_key` | The workspace's id. One workspace has one node |
 | `name`, `purpose` | As saved |
 | `notes` | The notes on the workspace itself, oldest first, each with who wrote it |
 | `embed_text`, `embed_text_sha256` | The exact text sent to the embedder, and its hash |
@@ -211,11 +222,11 @@ What each entry becomes:
 
 No edge is written between two members. Two documents held by one workspace are two steps apart through its node, and the node says who made that link and when. That is the provenance the sketch asks for.
 
-After a save (depends on g12-save-again):
+After a save:
 
 - The workspace stays open and editable. It is still scratch.
 - The node is the workspace as last saved. `list` and `state` show `saved` and `changed_since_save`.
-- A second save rewrites the same node, its edges and its vector in place. No earlier state is kept. History records each save and who made it.
+- A second save rewrites the same node, its edges and its vector in place. No earlier state of a workspace is kept, as none is kept for a file. History records each save and who made it.
 - Retract on the last save removes the node, its edges and its vector. The workspace is unsaved again.
 - Discard hides the workspace from the list. Its node stays in the graph.
 - Delete is refused while the workspace is saved. This is g8's rule for a workspace with a committed proposal.
@@ -229,18 +240,9 @@ Later changes:
 | A held file's reading is removed | The edge stays and shows as missing. The next save names it |
 | The embedder's model changes | The next save embeds the stored text again |
 
-### 4. What the node embeds (depends on g12-what-embeds)
+### 4. What the node embeds
 
-Four real options:
-
-| Option | GPU at each save | What a hit means | Where it misleads |
-| --- | --- | --- | --- |
-| The note: name, purpose and the notes on the workspace | One short input, the same call a search makes for its query (`dispatch.rs:6116`) | Someone stated this as the reason for the workspace | A workspace with no purpose is found only by its name |
-| The note and its members: add member titles and highlight texts | One longer input, up to the backend's ceiling | The note, or a member's title, or a highlight is about this | The hit cannot say which. It partly repeats passages that search already returns |
-| Parts: one vector for the note and one for each highlight and note | One late-chunked call over the whole text | This part of the workspace matched, and the hit names the part | More rows and a larger result. Highlight vectors repeat passage vectors |
-| Members pooled: the mean of the members' stored vectors | None | The average of its members is near the query | Its members already rank above it. A mixed workspace averages to nothing. Code and document vectors are in different spaces and cannot be averaged |
-
-The design takes the first. It is what the sketch names as the candidate.
+The node embeds its note. The options are compared under "Approaches".
 
 - **The text** is the name, then the purpose, then the notes on the workspace itself, oldest first. The person or the agent writes them with g8's operations.
 - **The bound** is the backend's window, read as ingest reads it (`chunking/prechunk.rs:74`). Notes that do not fit are left out whole, newest first, and the node counts them. No note is cut.
@@ -291,7 +293,7 @@ The sketch calls the workspace a front door for a new file. The front end does i
 
 Nothing here is a new backend operation.
 
-### 7. The placement pass (depends on g12-placement-writes)
+### 7. The placement pass
 
 **When.** It is the last phase of an ingest job, after every file of the job is stored. So two files of one job can be found near each other. The job result gains a `placement` object with a state: `ok`, `off`, `absent`, `skipped` or `failed`, with the reason. Placement never changes whether the ingest succeeded.
 
@@ -400,56 +402,15 @@ The floors of part 7 are set once from this corpus and written down. If the firs
 - `CHANGELOG.md`.
 - CLAUDE.md describes the profile's fields and what an ingest writes. The owner edits that file. The pull request names the lines that go stale.
 
-## Decisions for Todd
+## Decided
 
-### Whether placement writes to the graph
+The owner picked these on the hub on 2026-12-24. The options and what each would cost are in the hub report `2026-12-24-g12-decisions`.
 
-The sketch says the first stage "makes a first pass of connections automatically". The rule of the same day says the agent proposes and Todd commits. Both cannot hold for an edge that a similarity score makes. The answer sets whether g12 builds a review list, a new kind of edge, or one read operation.
-
-```decision g12-placement-writes
-question: Does first-pass placement put anything into the graph on its own?
-options:
-- suggest-only: Placement stores suggestions outside the graph. A file reaches the graph only when you put it in a workspace and save. It costs a review list, and suggestions you never look at expire.
-- similar-edges: Placement also writes a machine-made "similar" edge from each new document to its nearest documents, with no review. The graph shows them at once. It costs thousands of unreviewed edges per large ingest and an exception to the commit rule.
-- on-request: Nothing is computed at ingest. Nearness is computed for one document when you or an agent ask. Nothing to review and nothing to expire. It costs the overview of where a whole ingest landed.
-recommend: suggest-only
-about: s26
-```
-
-With `suggest-only` the design stands as written. With `similar-edges`: part 2 gains an edge collection from `documents` to `documents`, owned by the pass and stamped as made by `placement` for its user. Part 7 writes into it and removes a document's old edges when it is read again. The rule in part 1 that the pass writes no edge collection no longer holds for that one collection, and the agent account gets `ro` on it. Part 8 stays for workspace suggestions. Build step 3 grows. With `on-request`: parts 7 to 9 become one read operation that computes part 7 for one document. `hades_ws_placements`, `place`, the job phase and build step 4 are dropped. Part 10 still runs.
-
-### Whether a saved workspace keeps its earlier saves
-
-The rule against kept versions was made for files. A file can be read again from its source. A workspace has no source, so the rule does not plainly cover it. The answer sets the node's key, what search shows, and whether placement can add to a workspace that is already saved.
-
-```decision g12-save-again
-question: When a saved workspace is changed and saved again, what happens to its node?
-options:
-- same-node: One workspace has one node. A new save rewrites it in place and no earlier state is kept. It costs the ability to go back to an earlier save.
-- new-node-each-save: Each save makes a new node and the old ones stay. Every saved state can be found. It costs near-copies in search and in the graph view, and it is version keeping for workspaces.
-- freeze-on-save: A save closes the workspace for good. More work starts in a copy, which saves as its own node. It costs a chain of nodes for one long topic, and placement cannot add to a saved workspace.
-recommend: same-node
-about: s26
-```
-
-With `same-node` the design stands as written. With `new-node-each-save`: the node key gains a save number. The `workspaces` list shows only the newest save of each workspace unless asked. Retract removes one save. Placement counts the newest save only. With `freeze-on-save`: a commit closes the workspace, and g8 needs a copy operation and a refusal for writes to a closed workspace. In part 8 an accept can no longer add to the suggested workspace. It adds to a copy.
-
-### What stands for a workspace in search
-
-The sketch leaves this open and names the risk: a vector made from the members only echoes them. The answer sets what a workspace hit means, what each save costs on the GPU, and how many rows a node has.
-
-```decision g12-what-embeds
-question: What text or vectors stand for a saved workspace in search?
-options:
-- note: Its name, its purpose and the notes written on the workspace itself, as one vector. A hit means the stated reason matched. It costs one short embedding per save, and a workspace with no purpose is found only by its name.
-- note-and-members: The note plus member titles and highlight texts, as one vector. A thin note still gets found. It costs a longer embedding at every save, and a hit cannot say whether the note or a member matched.
-- parts: One vector for the note and one for each highlight and note, made in one late-chunked call. A hit names the part that matched. It costs more rows, a larger search result and a larger build.
-- members-pooled: The mean of the members' stored vectors. No GPU time. It costs meaning: the node echoes members that search already returns, and code and document vectors cannot be averaged together.
-recommend: note
-about: s26
-```
-
-With `note` the design stands as written. With `note-and-members`: the text in part 4 grows, and a save that changes only the members embeds again. With `parts`: a node has several vector rows, each `workspaces` entry names the part that matched, and build step 2 grows. With `members-pooled`: a save makes no embed call. The vector is computed again at every save and after any member is read again. Code members are left out of the mean. `note_score` is dropped from part 7, because it would count the members twice.
+| Decision | Question | Pick |
+| --- | --- | --- |
+| `g12-placement-writes` | Does first-pass placement put anything into the graph on its own? | `suggest-only`. Placement stores suggestions outside the graph. A file reaches the graph only when the person puts it in a workspace and saves |
+| `g12-save-again` | When a saved workspace is changed and saved again, what happens to its node? | `same-node`. One workspace has one node. A new save rewrites it in place and no earlier state is kept |
+| `g12-what-embeds` | What text or vectors stand for a saved workspace in search? | `note`. Its name, its purpose and the notes written on the workspace itself, as one vector |
 
 ## Calls of mine
 
@@ -470,7 +431,7 @@ Todd has not ruled on these. Each can be changed before the plan is written.
 13. **Placement covers documents, not code files.** A code file arrives with its analyzer edges, and one project would make thousands of suggestions about files nobody files one at a time. It is the next thing to add.
 14. **The probe is the mean of the stored chunk vectors.** It costs no GPU time. If part 10 fails, the next thing to try is several probes for one document.
 15. **No second vector with the `text-matching` adapter.** It would double the GPU time of every ingest.
-16. **One row for each document, not one g8 proposal for each suggestion** (approach A).
+16. **One row for each document, not one g8 proposal for each suggestion.** The owner picked suggestions outside the graph. Which store holds them is my call.
 17. **Only saved workspaces are suggested.** A scratch workspace is not in the graph.
 18. **An accept adds an entry. The edge comes with the next save.** One door into `workspace_graph`.
 19. **Ruling on a placement is the person's.** It writes workspace rows only, so moving `place` to `workspace.write` would open it to the agent.
@@ -511,10 +472,10 @@ Steps 1 and 2 wait on g8's first two steps. Step 3 waits on s32. Steps 3 and 4 u
 1. **Save a workspace as a node.** The schema layer, the `workspace` draft kind, the commit that writes and rewrites the node and its edges, retract, and `saved` in `list` and `state`. No vector yet.
    Touches: `config/schemas/home.yaml`, g8's workspace module under `crates/hades-core/src/`, `dispatch.rs`, `service.rs`, `crates/hades-cli/src/commands/mcp_server.rs`, the `hades user` module from s35 (the three `ro` grants), `deploy/systemd/README.md`, `docs/codebase-graph-ontology.md`, `docs/model-operation-vocabulary.md`, `CHANGELOG.md`.
    Check: the agent's commit of a save is refused. The person's commit writes one node and one edge for each listed entry, each stamped with who proposed, for which user, and who committed. `graph_neighbors` on `workspace_graph` returns them. A second save with one entry removed leaves one node and one edge fewer. Retract removes all of it. With the tier check bypassed, ArangoDB refuses the agent account's write to each of the three collections.
-2. **The node's vector and the search list** (depends on g12-what-embeds). The embed text, the vector row, the two profile fields, the `workspaces` list and its tool text.
+2. **The node's vector and the search list.** The embed text, the vector row, the two profile fields, the `workspaces` list and its tool text.
    Touches: `crates/hades-core/src/db/collections.rs`, `dispatch.rs`, the workspace module, `mcp_server.rs`, `mcp_protocol_tests.rs`, the schema file, `docs/model-operation-vocabulary.md`, `CHANGELOG.md`.
    Check: on the backend host, a query that rewords one of three purposes lists that workspace first. The passages are the same as with the list off, and the s17 scored run is unchanged. A save that changes only the members makes no embed call.
-3. **The placement pass** (depends on g12-placement-writes). The probe, the near set, the suggestions, `hades_ws_placements`, the `placements` operation, and the `placement` object in the ingest result.
+3. **The placement pass.** The probe, the near set, the suggestions, `hades_ws_placements`, the `placements` operation, and the `placement` object in the ingest result.
    Touches: a new placement module under `crates/hades-core/src/`, `crates/hades-cli/src/commands/ingest.rs`, s32's search function, `dispatch.rs`, `mcp_server.rs`, the `hades user` module (making `hades_ws_placements` and its `ro` grant), a new `scripts/check_placement.py` modeled on `scripts/check_retrieval_eval.py`, `docs/daemon-protocol.md`, `CHANGELOG.md`.
    Check: the pass runs as the user's account with the embedder stopped and changes no edge collection. Each row names `placement`, the user and the job. With the tier check bypassed, ArangoDB refuses the agent account's write to `hades_ws_placements`. The corpus of part 10 meets its bars on the backend host.
 4. **Ruling in bulk, and the real library.** `place`, the accepted and declined counts, the 30-day removal, and the first use on the owner's database.
