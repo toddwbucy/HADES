@@ -351,6 +351,15 @@ pub enum AttachScope {
     Unrestricted,
     /// Only paths that canonicalize to somewhere inside one of these.
     Roots(Vec<PathBuf>),
+    /// The same, on an endpoint that keeps users' files (g13 step 2). Of
+    /// `closed`, the folder that holds them all, only `own` is readable, also
+    /// when a root is a link that leads into it.
+    RootsAround {
+        roots: Vec<PathBuf>,
+        closed: PathBuf,
+        /// This user's folder, a path below `closed`. It may not exist yet.
+        own: Option<PathBuf>,
+    },
 }
 
 impl Default for AttachScope {
@@ -1061,14 +1070,33 @@ fn resolve(path: &Path) -> Result<(PathBuf, bool), FigureRefusal> {
 /// too, so a root named through a symlink still matches; a root that does not
 /// exist matches nothing.
 fn within_scope(resolved: &Path, scope: &AttachScope) -> bool {
-    match scope {
-        AttachScope::Unrestricted => true,
-        AttachScope::Roots(roots) => roots.iter().any(|root| {
+    let within = |roots: &[PathBuf]| {
+        roots.iter().any(|root| {
             std::fs::canonicalize(root)
                 .map(|root| resolved.starts_with(root))
                 .unwrap_or(false)
-        }),
+        })
+    };
+    match scope {
+        AttachScope::Unrestricted => true,
+        AttachScope::Roots(roots) => within(roots),
+        AttachScope::RootsAround { roots, closed, own } => {
+            within(roots) && !closed_to(resolved, closed, own.as_deref())
+        }
     }
+}
+
+/// Whether a resolved path lies in `closed` and outside `own`, or cannot be
+/// placed because `closed` does not resolve.
+///
+/// `own` is not resolved below `closed`. A link in its place would otherwise
+/// make another user's folder this user's own.
+fn closed_to(resolved: &Path, closed: &Path, own: Option<&Path>) -> bool {
+    let Ok(real) = std::fs::canonicalize(closed) else {
+        return true;
+    };
+    let own = own.and_then(|own| own.strip_prefix(closed).ok());
+    resolved.starts_with(&real) && !own.is_some_and(|own| resolved.starts_with(real.join(own)))
 }
 
 /// Decode an image and turn it the way its EXIF orientation says, so a phone

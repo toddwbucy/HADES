@@ -28,6 +28,7 @@ use hades_core::dispatch::DaemonResponse;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_server;
+use super::mcp_user_files::{UserFilesOptions, UserFilesRoot};
 
 /// Options for the optional LAN MCP endpoint (#155).
 #[derive(Debug, Clone)]
@@ -68,6 +69,9 @@ pub struct McpOptions {
     /// (`--mcp-attach-root`). Empty means the ingest roots; with those empty
     /// too, the endpoint serves no picture.
     pub attach_roots: Vec<std::path::PathBuf>,
+    /// Where the files that users upload are kept (g13 step 2). `None` keeps
+    /// none.
+    pub user_files: Option<UserFilesOptions>,
     /// Origin allowlist from `--mcp-allowed-origin`; empty defers to the
     /// environment, then the config file.
     pub allowed_origins: Vec<String>,
@@ -294,10 +298,31 @@ struct PreparedMcp {
     shutdown: mcp_server::EndpointShutdown,
 }
 
+/// The folder for the files that users upload, checked against every shared
+/// folder of the endpoint, or `None` when none is set (g13 step 2).
+///
+/// Both lists are compared whole, also a root that the other settings leave
+/// unused: the next change of a flag could put it to use.
+fn user_files_root(opts: &McpOptions) -> Result<Option<UserFilesRoot>> {
+    let Some(files) = &opts.user_files else {
+        return Ok(None);
+    };
+    let shared: Vec<_> = opts
+        .provision_ingest_roots
+        .iter()
+        .chain(&opts.attach_roots)
+        // An empty setting gives one blank entry, as in `mcp_policy`.
+        .filter(|root| !root.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    UserFilesRoot::load(&files.dir, files.limits, &shared).map(Some)
+}
+
 /// Check and build the MCP endpoint without opening a socket: the bind
 /// policy, clients file, client accounts and their password files, Origin
-/// allowlist, endpoint policy, each client's tier and login, and the TLS pair,
-/// then the app. Any failure stops daemon startup here, so a
+/// allowlist, endpoint policy, the folder for uploaded files, each client's
+/// tier and login, and the TLS pair, then the app. Any failure stops daemon
+/// startup here, so a
 /// misconfigured endpoint never listens.
 fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let addr: std::net::SocketAddr = opts
@@ -349,7 +374,15 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         &clients,
         opts.require_client_certs,
     )?;
-    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
+    let files = user_files_root(&opts)?;
+    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy, files.as_ref())?;
+    let user_files = clients.user_files();
+    if files.is_some() {
+        tracing::info!(
+            users = user_files.len(),
+            "MCP endpoint keeps the files that users upload"
+        );
+    }
     tracing::info!(
         clients = ?clients.names(),
         accounts = accounts.len(),
@@ -370,6 +403,20 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         gate,
         shutdown.rmcp_token(),
     )?;
+    // g13 step 2: no upload can be under way yet. Last, so that a start that is
+    // refused above has removed nothing. One user's unusable folder is that
+    // user's trouble and stops neither the others nor the daemon.
+    for (client, files) in user_files {
+        match files.clear_unfinished() {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(%client, removed, "unfinished uploads removed");
+            }
+            Err(error) => {
+                tracing::warn!(%client, %error, "unfinished uploads could not be removed");
+            }
+        }
+    }
     Ok(PreparedMcp {
         addr,
         app,
@@ -688,6 +735,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
         let err = run_inner(&config, Some(not_a_socket.to_str().unwrap()), Some(opts))
@@ -796,6 +844,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -848,6 +897,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -861,6 +911,69 @@ mod tests {
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
         let prepared = prepare_mcp(&config, with(free_port()));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g13 step 2: a daemon that stopped during an upload leaves an unfinished
+    /// file, which nobody would go on with. A finished copy stays, no folder is
+    /// made, and one unusable folder does not stop the others or the start.
+    #[test]
+    fn unfinished_uploads_are_removed_at_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        let mut entries = String::from("clients:\n");
+        for (user, digit) in [("alpha", "a"), ("beta", "b"), ("gamma", "c")] {
+            entries.push_str(&format!(
+                "  - name: {user}\n    tier: read\n    arango_user: {user}\n    \
+                 default_db: {user}_kb\n    token_sha256: {}\n",
+                digit.repeat(64)
+            ));
+            let password = users.join(format!("{user}.password"));
+            std::fs::write(&password, "fake-password\n").unwrap();
+            mode(&password, 0o640);
+        }
+        std::fs::write(&clients, entries).unwrap();
+
+        let files = dir.path().join("files");
+        let (copy, part) = ("a".repeat(32), format!("{}.part", "b".repeat(32)));
+        std::fs::create_dir(&files).unwrap();
+        mode(&files, 0o700);
+        // `alpha` comes first and its folder is open to others, so it is not
+        // used. `gamma` has none.
+        for user in ["alpha", "beta"] {
+            let home = files.join(format!("{user}_kb/home"));
+            std::fs::create_dir_all(&home).unwrap();
+            mode(home.parent().unwrap(), 0o700);
+            mode(&home, if user == "alpha" { 0o755 } else { 0o700 });
+            std::fs::write(home.join(&copy), "kept").unwrap();
+            std::fs::write(home.join(&part), "unfinished").unwrap();
+        }
+
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let mut opts = cert_opts(free_port(), &clients, &cert, &key, false);
+        opts.users_dir = Some(users);
+        opts.user_files = Some(UserFilesOptions {
+            dir: files.clone(),
+            limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+        });
+        let prepared = prepare_mcp(&config, opts.clone());
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+        let beta = files.join("beta_kb/home");
+        assert!(beta.join(&copy).exists());
+        assert!(!beta.join(&part).exists());
+        assert!(files.join("alpha_kb/home").join(&part).exists());
+        assert!(!files.join("gamma_kb").exists());
+
+        // A folder that breaks a rule stops the start.
+        mode(&files, 0o755);
+        let error = prepare_mcp(&config, opts).err().expect("mode 0755");
+        assert!(format!("{error:#}").contains("the mode it needs is 0700"));
     }
 
     /// s34: `--mcp-require-accounts` reaches the check it turns on.
@@ -884,6 +997,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -924,6 +1038,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         }
     }
@@ -1272,12 +1387,54 @@ mod mcp_policy_tests {
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),
             attach_roots: attach.iter().map(PathBuf::from).collect(),
+            user_files: None,
             allowed_origins: vec![],
         }
     }
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    /// g13 step 2: both kinds of shared folder are compared with the user files,
+    /// also one that the other settings leave unused.
+    #[test]
+    fn every_shared_folder_is_compared_with_the_user_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let around = tmp.path().join("a");
+        let files = around.join("files");
+        std::fs::create_dir_all(files.join("inside")).unwrap();
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut folders = vec![around.clone(), files.clone(), files.join("inside")];
+        for (n, target) in folders.clone().iter().enumerate() {
+            let link = tmp.path().join(format!("link{n}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            folders.push(link);
+        }
+        let load = |ingest: &[&str], attach: &[&str]| {
+            let mut opts = opts(&[], ingest, attach);
+            opts.user_files = Some(UserFilesOptions {
+                dir: files.clone(),
+                limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+            });
+            user_files_root(&opts)
+        };
+        for folder in &folders {
+            let folder = folder.to_str().unwrap();
+            // No prefix is given, so the ingest root permits no ingest, and the
+            // attach root takes its place for the pictures.
+            for (ingest, attach) in [(folder, "/srv/photos"), ("/srv/hades-ingest", folder)] {
+                let error = load(&[ingest], &[attach]).unwrap_err();
+                let said = format!("{error:#}");
+                assert!(said.contains(&format!("overlaps {folder},")), "{said}");
+            }
+        }
+        let beside = around.join("files2");
+        let beside = beside.to_str().unwrap();
+        // A blank entry is an empty setting, and names no folder.
+        assert!(load(&[beside, ""], &[beside, ""]).unwrap().is_some());
+        assert_eq!(user_files_root(&opts(&[], &[], &[])).unwrap(), None);
     }
 
     #[test]

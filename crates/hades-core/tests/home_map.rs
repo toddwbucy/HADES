@@ -162,6 +162,7 @@ async fn send(pool: &ArangoPool, revision: u64, ops: Vec<Value>) -> Result<Value
         revision,
         ops,
         caller: None,
+        files: None,
     };
     home::apply(pool, params).await
 }
@@ -1324,6 +1325,7 @@ async fn the_caller_is_recorded_on_the_root_row() {
             revision: 0,
             ops: vec![add(1, "root", "a", folder(1))],
             caller: Some("laptop".into()),
+            files: None,
         };
         home::apply(&pool, params).await.unwrap();
         let root = find(&pool, FOLDERS, "root").await.unwrap();

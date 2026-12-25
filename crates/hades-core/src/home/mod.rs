@@ -2,24 +2,38 @@
 //! in that user's own database (g13 step 1).
 //!
 //! This module holds what every side of the map has to agree on: the names and
-//! limits below, the pure [`rules`], and the wire types in [`model`]. [`apply()`]
-//! is the only writer of the map, and [`list()`] reads it page by page. The
+//! limits below, the pure [`rules`] and [`choice`], and the wire types in
+//! [`model`]. [`apply()`] writes the map, and [`list()`] reads it page by page.
+//! [`choose()`] is the only writer of the choices of what is read, and
+//! [`choices()`] reads them (g13 step 2). [`put()`] takes the content of a chosen
+//! file and stamps its row, [`sweep()`] removes the copies that no choice covers,
+//! and [`files`] is the only code that touches their folder on disk. The
 //! collections come from `config/schemas/home.yaml`, and the JSON in
 //! `testdata/home/` is the wire contract that the writer, the reader and the
 //! front end test against.
 
 mod apply;
+pub mod choice;
+mod choose;
+mod covered;
+pub mod files;
 mod list;
 pub mod model;
+mod put;
 pub mod rules;
 
 pub use apply::apply;
+pub use choose::{choices, choose};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use list::list_with_below_limit_for_test;
 pub use list::{list, paths, revision};
+pub use put::{SWEEP_BUDGET, put, sweep};
 
-use crate::db::ArangoError;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use crate::db::{ArangoError, ArangoPool, transaction};
 use crate::dispatch::HandlerError;
 
 /// ArangoDB's "collection or view not found". A missing database or a proxy's
@@ -43,6 +57,74 @@ fn database_error(source: ArangoError, doing: &str) -> HandlerError {
         context: context.into(),
         source,
     }
+}
+
+/// Why the work of a transaction did not reach the commit.
+enum Stop {
+    Refused(HandlerError),
+    Database(ArangoError),
+}
+
+impl From<ArangoError> for Stop {
+    fn from(error: ArangoError) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Run `work` in one transaction that locks `written` exclusively. A refusal
+/// drops the transaction and comes back as it was made.
+///
+/// Both sides of the pool that `work` gets are the transaction's own client, so
+/// no query of it can run outside the locks.
+async fn in_transaction<T, F, Fut>(
+    pool: &ArangoPool,
+    written: &[&str],
+    read: &[&str],
+    doing: &str,
+    work: F,
+) -> Result<T, HandlerError>
+where
+    T: Send + 'static,
+    F: FnOnce(ArangoPool) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, Stop>> + Send + 'static,
+{
+    // `transaction::run` aborts only on an `ArangoError`, which cannot carry a
+    // refusal. So the refusal is handed out through this slot.
+    let refusal = Arc::new(Mutex::new(None));
+    let slot = refusal.clone();
+    let names = |collections: &[&str]| collections.iter().map(|c| c.to_string()).collect();
+    let result = transaction::run_with_reads(
+        pool,
+        names(written),
+        names(read),
+        move |client| async move {
+            work(ArangoPool::new(client.clone(), client))
+                .await
+                .map_err(|stop| match stop {
+                    Stop::Database(error) => error,
+                    Stop::Refused(error) => {
+                        *slot.lock().expect("no holder of this lock panics") = Some(error);
+                        ArangoError::Request("home map change refused".into())
+                    }
+                })
+        },
+    )
+    .await;
+
+    let source = match result {
+        Ok(value) => return Ok(value),
+        Err(source) => source,
+    };
+    if let Some(error) = refusal
+        .lock()
+        .expect("no holder of this lock panics")
+        .take()
+    {
+        return Err(error);
+    }
+    // Says nothing about what is stored: a commit whose answer was lost has an
+    // unknown outcome, and the source error says which case this is.
+    Err(database_error(source, doing))
 }
 
 /// One row per folder.
@@ -129,3 +211,16 @@ pub const CLOSED_REASONS: &[&str] = &[
 ];
 /// What the map knows about a file's content.
 pub const STATES: &[&str] = &["mapped", "current", "drifted", "gone"];
+/// One row per choice of what is read (g13 step 2).
+pub const CHOICES: &str = "home_choices";
+/// The most choices one map holds.
+pub const MAX_CHOICES: usize = 500;
+/// The most entries of `set` and `remove` together that one call takes.
+pub const MAX_CHOICE_EDITS: usize = 100;
+/// The most patterns one choice holds.
+pub const MAX_PATTERNS: usize = 16;
+/// The longest pattern, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 64;
+/// The largest file that no pipeline claims and that is still uploaded from a
+/// repository (g13 step 2).
+pub const MAX_LOOSE_BYTES: u64 = 1024 * 1024;

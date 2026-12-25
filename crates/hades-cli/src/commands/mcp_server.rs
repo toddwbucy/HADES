@@ -57,6 +57,7 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
+use hades_core::home::files::UserFiles;
 #[cfg(test)]
 use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
@@ -66,9 +67,10 @@ use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
+use super::mcp_user_files::UserFilesRoot;
 
 /// Per-request execution timeout — matches the Unix daemon transport.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest serialized tool result the endpoint will send (2 MiB). It covers
@@ -128,11 +130,13 @@ pub struct ClientPolicies {
 
 impl ClientPolicies {
     /// Resolve every client in `clients` against the endpoint's policy and its
-    /// login in `accounts`.
+    /// login in `accounts`. `files` holds the users' kept copies, when the
+    /// endpoint keeps any (g13 step 2).
     pub fn new(
         clients: ClientSet,
         accounts: &AccountSet,
         endpoint: &ConnectionPolicy,
+        files: Option<&UserFilesRoot>,
     ) -> Result<Self> {
         let owned = account_databases(&clients);
         let authorities = clients
@@ -158,7 +162,7 @@ impl ClientPolicies {
                     }
                     None => None,
                 };
-                let mut policy = policy_for(endpoint, client)?;
+                let mut policy = policy_for(endpoint, client, files)?;
                 // An account client is held to its own name by its scope. Every
                 // other client is told which names are taken, so it cannot
                 // create a user's database on the shared login (g7, s34).
@@ -173,10 +177,14 @@ impl ClientPolicies {
                 Ok((client.name.clone(), authority))
             })
             .collect::<Result<_>>()?;
+        let mut endpoint = endpoint.clone();
+        if let Some(files) = files {
+            endpoint.closed_dir = Some(files.dir().to_owned());
+        }
         Ok(Self {
             clients,
             authorities,
-            endpoint: endpoint.clone(),
+            endpoint,
         })
     }
 
@@ -256,6 +264,18 @@ impl ClientPolicies {
     /// `PoolCache` serves to nobody else.
     pub fn owned_databases(&self) -> Vec<String> {
         account_databases(&self.clients)
+    }
+
+    /// Each client that has a folder for uploaded files, with that folder, in
+    /// file order (g13 step 2).
+    pub fn user_files(&self) -> Vec<(String, UserFiles)> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| {
+                let files = self.authorities.get(name)?.policy.user_files.clone()?;
+                Some((name.to_owned(), files))
+            })
+            .collect()
     }
 
     /// The endpoint policy the clients were resolved against, which also
@@ -2176,6 +2196,9 @@ impl HadesMcpServer {
                 from: a.from,
                 to: a.to,
                 paths: a.paths,
+                // The tool takes this argument with the upload tools, in Task 8
+                // of g13 step 2.
+                chosen: None,
                 limit: a.limit,
                 cursor: a.cursor,
             }),
@@ -2198,8 +2221,9 @@ impl HadesMcpServer {
             DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
                 revision: a.revision,
                 ops: a.ops,
-                // The service sets it from the credential (g13 step 1).
+                // The service sets both from the credential (g13).
                 caller: None,
+                files: None,
             }),
         )
         .await
@@ -3249,7 +3273,7 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
 
         // Pinned to two sockets of this test, so nothing here can reach a real
         // ArangoDB. Nothing listens on the read one.
@@ -3337,7 +3361,7 @@ mod tests {
         .with_default_db("alpha", "alpha_kb");
         let accounts = AccountSet::from_entries(&[("alpha", "alpha-login", "pw-alpha")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
 
         let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
@@ -3367,7 +3391,8 @@ mod tests {
             .with_cert("alpha", a)
             .with_cert("beta", b);
         let endpoint = ConnectionPolicy::agent_only();
-        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(clients, &AccountSet::default(), &endpoint, None).unwrap();
         (policies, a, b)
     }
 
@@ -3475,7 +3500,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         let mut reserved = policies
             .authorize("tok-b", None)
             .unwrap()
@@ -3513,7 +3538,7 @@ mod tests {
             database_prefixes: vec!["alpha_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
         let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
@@ -3527,13 +3552,44 @@ mod tests {
                 .with_account("alpha", "alpha")
                 .with_default_db("alpha", "alpha_kb");
         let endpoint = ConnectionPolicy::agent_only();
-        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint)
+        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint, None)
             .err()
             .expect("a missing login must stop startup");
         assert!(format!("{error:#}").contains("'alpha'"), "{error:#}");
         // A login for a different account is no better than none.
         let wrong = AccountSet::from_entries(&[("alpha", "someone-else", "pw")]);
-        assert!(ClientPolicies::new(clients, &wrong, &endpoint).is_err());
+        assert!(ClientPolicies::new(clients, &wrong, &endpoint, None).is_err());
+    }
+
+    /// g13 step 2: no policy of the endpoint, its own included, leaves the user
+    /// files open, and only an account client that holds a database has a folder.
+    #[test]
+    fn the_user_files_are_closed_on_every_policy_of_the_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = super::super::mcp_user_files::limits(1, 1, 0).unwrap();
+        let files = UserFilesRoot::load(tmp.path(), limits, &[]).unwrap();
+        let clients = ClientSet::from_entries(vec![
+            ("plain".into(), ClientTier::Read, "tok-p".into()),
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb");
+        let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw")]);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, Some(&files)).unwrap();
+
+        let closed = Some(files.dir());
+        assert_eq!(policies.endpoint().closed_dir.as_deref(), closed);
+        for token in ["tok-p", "tok-a"] {
+            let policy = policies.authorize(token, None).unwrap().policy;
+            assert_eq!(policy.closed_dir.as_deref(), closed, "{token}");
+        }
+        assert_eq!(
+            policies.user_files(),
+            [("alpha".to_string(), files.for_database("alpha_kb").unwrap())]
+        );
     }
 
     #[test]
@@ -3550,7 +3606,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
     }
 

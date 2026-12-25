@@ -1,4 +1,4 @@
-//! The wire types of the map's two calls (g13 step 1).
+//! The wire types of the map's calls (g13 steps 1 and 2).
 //!
 //! Every type refuses a field it does not list. A map row says where something
 //! is and what it looks like from outside, and a field for anything else, such
@@ -7,7 +7,12 @@
 //! An optional value of a [`Node`] is left out when there is none, never
 //! written as `null`, so that what is read is what is written.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+use super::choice::{Choice, Rule};
+use super::files::UserFiles;
 
 /// What the mapper saw of one folder or file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +75,48 @@ pub struct ApplyParams {
     /// Set by the service from the transport, never read from a request (g13).
     #[serde(skip)]
     pub caller: Option<String>,
+    /// The caller's folder of kept copies, set like `caller` (g13 step 2). With
+    /// it, the copies of the files that the batch takes off the map go too.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// The arguments of one `home_put` call (g13 step 2).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutParams {
+    /// The key of the file's row. The only name a client can give a file.
+    pub key: String,
+    /// The hash of the whole file, 64 lowercase hex characters.
+    pub sha256: String,
+    /// The size of the whole file, as the map holds it.
+    pub size: u64,
+    /// The time the map holds.
+    pub mtime: String,
+    /// Where `data` starts in the file, 0 when it is left out.
+    pub offset: Option<u64>,
+    /// One part of the file in base64 with padding. Without it the call asks
+    /// whether the copy is held.
+    pub data: Option<String>,
+    /// The caller's folder of kept copies, set by the service from the
+    /// transport, never read from a request.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// By hand: a derived one would print the content of the file.
+impl fmt::Debug for PutParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data = self.data.as_ref().map(|data| data.len());
+        f.debug_struct("PutParams")
+            .field("key", &self.key)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .field("mtime", &self.mtime)
+            .field("offset", &self.offset)
+            .field("data_characters", &data)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The arguments of one `home_list` call.
@@ -96,13 +143,40 @@ pub struct ListParams {
     pub to: Option<String>,
     /// `false` leaves `path` out of every row.
     pub paths: Option<bool>,
+    /// `true`: only the present files that a choice covers, each with what an
+    /// upload of it would do (g13 step 2).
+    pub chosen: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
+}
+
+/// The arguments of one `home_choose` call (g13 step 2). With neither list it
+/// changes nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseParams {
+    #[serde(default)]
+    pub set: Vec<Choice>,
+    #[serde(default)]
+    pub remove: Vec<Unchoose>,
+    /// Set by the service from the transport, never read from a request.
+    #[serde(skip)]
+    pub caller: Option<String>,
+}
+
+/// A choice to remove (g13 step 2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unchoose {
+    pub node: String,
+    /// With no rule, both choices of the node.
+    pub rule: Option<Rule>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::rules::{valid_key, valid_time};
     use serde_json::{Value, json};
 
     const APPLY_CALL: &str = include_str!("../../testdata/home/apply_call.json");
@@ -149,5 +223,68 @@ mod tests {
     fn apply_params_refuse_a_caller_on_the_wire() {
         let wire = r#"{"revision":0,"ops":[],"caller":"x"}"#;
         assert!(serde_json::from_str::<ApplyParams>(wire).is_err());
+    }
+
+    const CHOOSE_CALL: &str = include_str!("../../testdata/home/choose_call.json");
+    const CHOOSE_REPLY: &str = include_str!("../../testdata/home/choose_reply.json");
+
+    #[test]
+    fn the_choose_fixture_parses() {
+        let params: ChooseParams = serde_json::from_str(CHOOSE_CALL).unwrap();
+        assert_eq!(params.caller, None);
+        let [folder, file] = params.set.as_slice() else {
+            panic!("two choices set")
+        };
+        assert_eq!(folder.rule, Rule::Include);
+        assert_eq!(folder.patterns.len(), 2);
+        // Left out on the wire: patterns are optional.
+        assert_eq!(file.rule, Rule::Exclude);
+        assert!(file.patterns.is_empty());
+        let [removed] = params.remove.as_slice() else {
+            panic!("one choice removed")
+        };
+        assert_eq!(removed.rule, None);
+        for node in [&folder.node, &file.node, &removed.node] {
+            assert!(valid_key(node), "{node}");
+        }
+
+        let call: Value = serde_json::from_str(CHOOSE_CALL).unwrap();
+        for list in ["set", "remove"] {
+            let mut extra = call.clone();
+            extra[list][0]["path"] = json!("x");
+            assert!(serde_json::from_value::<ChooseParams>(extra).is_err());
+        }
+
+        // The reply has no type: it is read row by row. These are the fields
+        // and the order the writer of the reply is held to.
+        let reply: Value = serde_json::from_str(CHOOSE_REPLY).unwrap();
+        assert_eq!(reply["more"], json!(false));
+        let mut order = Vec::new();
+        for row in reply["choices"].as_array().unwrap() {
+            let mut fields: Vec<&String> = row.as_object().unwrap().keys().collect();
+            fields.sort();
+            assert_eq!(
+                fields,
+                [
+                    "kind", "node", "path", "patterns", "present", "rule", "set_at"
+                ]
+            );
+            let choice: Choice = serde_json::from_value(json!({
+                "node": row["node"], "rule": row["rule"], "patterns": row["patterns"],
+            }))
+            .unwrap();
+            assert!(valid_key(&choice.node));
+            assert!(valid_time(row["set_at"].as_str().unwrap()));
+            order.push(format!("{}-{}", choice.node, row["rule"].as_str().unwrap()));
+        }
+        assert_eq!(order.len(), 2);
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn choose_params_refuse_a_caller_on_the_wire() {
+        assert!(serde_json::from_str::<ChooseParams>("{}").is_ok());
+        let wire = r#"{"set":[],"remove":[],"caller":"x"}"#;
+        assert!(serde_json::from_str::<ChooseParams>(wire).is_err());
     }
 }

@@ -181,6 +181,18 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// `home::put` does not store a file, for the named reason (g13 step 2).
+    ///
+    /// One stable code, `UPLOAD_REFUSED`. The message starts with the reason:
+    /// `off`, `not_mapped`, `gone`, `not_chosen`, `not_taken`, `too_large`,
+    /// `changed`, `out_of_order`, `hash_mismatch`, `quota`, `no_space`, `busy` or
+    /// `unavailable`. The detail never names the folder on the backend.
+    #[error("{reason}: {detail}")]
+    UploadRefused {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------

@@ -139,6 +139,11 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # walkdir is no longer needed.
 ignore = "0.4"
 
+# A user's folder of kept copies (g13 step 2): safe calls that work relative to
+# an open folder and never follow a link, which std does not offer. The version
+# tempfile already locks.
+rustix = { version = "1", features = ["fs"] }
+
 # Tensor serialization
 safetensors = "0.7"
 memmap2 = "0.9"
