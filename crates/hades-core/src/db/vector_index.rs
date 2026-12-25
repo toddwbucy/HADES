@@ -257,26 +257,52 @@ async fn vector_indexes(
     Ok(found)
 }
 
-/// Of the indexes HADES built, the one the rule is applied to.
+/// Whether HADES gave the index its name.
+fn is_ours(index: &IndexInfo) -> bool {
+    trained_count(&index.name).is_some()
+}
+
+/// What orders the indexes HADES named: the number in the id, then the name.
 ///
-/// Normally there is one. Two are left when a rebuild outlived its create call,
-/// and then the one the rule would keep is the finished rebuild. The largest
-/// trained count alone would pick the index being replaced whenever the
-/// collection had shrunk, and build a second time. Two builds at once can leave
-/// two of one count. The name decides then, so that every caller picks the same
-/// one and none drops what another keeps (s32).
-fn current(indexes: &[IndexInfo], rows: u64, min_vectors: u64) -> Option<&IndexInfo> {
+/// Only what never changes for an index is in it, so every caller gets the same
+/// order whenever it looks. The row count, the plan and which index a caller
+/// built or waited for are not: two callers that went by those could each drop
+/// what the other kept, and leave none (s32).
+fn age(index: &IndexInfo) -> (Option<u64>, &str) {
+    let number = index.id.split_once('/').and_then(|(_, n)| n.parse().ok());
+    (number, &index.name)
+}
+
+/// Of the ready indexes HADES named, the one every caller leaves in place (s32).
+fn survivor(indexes: &[IndexInfo]) -> Option<&IndexInfo> {
     indexes
         .iter()
-        .filter_map(|index| Some((index, trained_count(&index.name)?)))
-        .max_by_key(|&(index, trained)| {
-            (
-                plan(rows, min_vectors, Some(trained)) == Action::Keep,
-                trained,
-                &index.name,
-            )
-        })
-        .map(|(index, _)| index)
+        .filter(|index| is_ours(index) && is_ready(index))
+        .max_by_key(|&index| age(index))
+}
+
+/// The ready indexes HADES named that the [`survivor`] of the same list replaces.
+///
+/// An index goes only below a newer one seen ready beside it. So whatever calls
+/// run at once, the newest that was ever ready is dropped by none of them (s32).
+/// One still being built belongs to a build in flight and is not among these.
+fn superseded(indexes: &[IndexInfo]) -> impl Iterator<Item = &IndexInfo> {
+    let newest = survivor(indexes).map(age);
+    indexes
+        .iter()
+        .filter(move |index| is_ours(index) && is_ready(index) && Some(age(index)) < newest)
+}
+
+/// Of the indexes HADES named, the one the rule is applied to: the newest (s32).
+///
+/// Once no build is in flight, and [`apply_rule`] plans only then, this is the
+/// [`survivor`]. Until then it can be the index being built, so that a status
+/// shows its training state.
+fn current(indexes: &[IndexInfo]) -> Option<&IndexInfo> {
+    indexes
+        .iter()
+        .filter(|index| is_ours(index))
+        .max_by_key(|&index| age(index))
 }
 
 /// A number from the `params` the server lists for an index.
@@ -321,7 +347,7 @@ async fn inspect(
 
     let indexes = vector_indexes(pool, collection).await?;
 
-    let ours = current(&indexes, status.vectors, cfg.min_vectors);
+    let ours = current(&indexes);
     if let Some(ours) = ours {
         status.index = Some(ours.name.clone());
         status.trained = trained_count(&ours.name);
@@ -536,8 +562,9 @@ async fn apply_rule(
         Action::Keep => {
             report.index = status.index;
             report.n_lists = status.n_lists;
-            for id in &status.other_vector_indexes {
-                drop_vector_index(pool, id).await?;
+            // With the ones HADES did not name.
+            for other in superseded(&indexes).chain(indexes.iter().filter(|i| !is_ours(i))) {
+                drop_vector_index(pool, &other.id).await?;
             }
             Ok(Outcome::Kept)
         }
@@ -818,6 +845,59 @@ mod tests {
         ] {
             assert_eq!(trained_count(other), None, "{other}");
         }
+    }
+
+    /// Whatever order the server lists them in, and whatever is listed beside
+    /// them, every caller leaves the same index and drops only older ones (s32).
+    #[test]
+    fn the_survivor_is_one_for_every_caller() {
+        let index = |id: &str, name: &str, state: &str| -> IndexInfo {
+            serde_json::from_value(json!({
+                "id": id, "name": name, "type": "vector", "fields": ["embedding"],
+                "trainingState": state,
+            }))
+            .unwrap()
+        };
+        // By number and not by text, or 9 would come after 10. The trained count
+        // and the name do not count here.
+        let numbered = [
+            index("embeddings/9", "hades_vec_900_ffffffff", "ready"),
+            index("embeddings/10", "hades_vec_100_0000000a", "ready"),
+            index("embeddings/8", "hades_vec_500", "ready"),
+            index("embeddings/11", "hades_vec_900_0000000c", "training"),
+            index("embeddings/12", "idx_12", "ready"),
+        ];
+        // The name decides where no id has a number.
+        let unnumbered = [
+            index("embeddings/a", "hades_vec_64_0000000b", "ready"),
+            index("embeddings/b", "hades_vec_64_0000000a", "ready"),
+        ];
+        for (mut list, stays, mut go) in [
+            (
+                numbered.to_vec(),
+                "embeddings/10",
+                vec!["embeddings/8", "embeddings/9"],
+            ),
+            (unnumbered.to_vec(), "embeddings/a", vec!["embeddings/b"]),
+        ] {
+            go.sort();
+            for turned in [false, true] {
+                if turned {
+                    list.reverse();
+                }
+                for _ in 0..list.len() {
+                    list.rotate_left(1);
+                    assert_eq!(survivor(&list).unwrap().id, stays);
+                    let mut dropped: Vec<_> = superseded(&list).map(|i| i.id.as_str()).collect();
+                    dropped.sort();
+                    assert_eq!(dropped, go);
+                }
+            }
+        }
+        assert!(survivor(&numbered[3..]).is_none());
+        assert_eq!(superseded(&numbered[3..]).count(), 0);
+        // A status shows the build in flight, which is the newest.
+        assert_eq!(current(&numbered).unwrap().id, "embeddings/11");
     }
 
     #[test]
@@ -1839,11 +1919,69 @@ mod tests {
         }
     }
 
+    /// Two calls that both report success must not leave the field empty. `Y`
+    /// stands, a forced rebuild has just made `X` ready, and a plain call lists
+    /// both. By count or by name the plain call would keep `Y`, which the
+    /// rebuild drops (s32).
+    #[tokio::test]
+    async fn two_callers_never_drop_each_others_index() {
+        let gone = || refused(404, 1212, "index not found");
+        for y in ["hades_vec_70_0000000a", "hades_vec_64_ffffffff"] {
+            for builder_first in [true, false] {
+                let old = vector(1, y, json!({}));
+                let both = || listed(&[old.clone(), vector(2, OURS_64, json!({}))]);
+                let (by_builder, by_plain) = if builder_first {
+                    (dropped(), gone())
+                } else {
+                    (gone(), dropped())
+                };
+                let (rebuilt, builder) = scripted(
+                    vec![
+                        count(64),
+                        listed(std::slice::from_ref(&old)),
+                        one_shape(64),
+                        created(2, OURS_64, true),
+                        both(),
+                        by_builder,
+                    ],
+                    64,
+                    true,
+                    LONG,
+                )
+                .await;
+                let (kept, plain) =
+                    scripted(vec![count(64), both(), by_plain], 64, false, LONG).await;
+                assert_eq!((rebuilt.outcome, kept.outcome), ("rebuilt", "kept"));
+                assert_eq!((deletes(&builder), deletes(&plain)), (vec!["1"], vec!["1"]));
+                for report in [&rebuilt, &kept] {
+                    assert_eq!(report.index.as_deref(), Some(OURS_64), "{y}");
+                }
+            }
+        }
+    }
+
+    /// The newer index is the current one, also where an older one was trained
+    /// on more rows, and also where only the older one would still fit (s32).
+    #[tokio::test]
+    async fn the_plan_is_applied_to_the_survivor() {
+        for (rows, older, newer, action) in [
+            (100, "hades_vec_128", "hades_vec_100", Action::Keep),
+            (128, "hades_vec_128", "hades_vec_64", Action::Rebuild),
+        ] {
+            let both = [vector(9, older, json!({})), vector(10, newer, json!({}))];
+            let mock = Mock::new(vec![count(rows), listed(&both)]).await;
+            let status = status(&mock.pool, &cfg(64), "embeddings").await.unwrap();
+            assert_eq!(status.index.as_deref(), Some(newer));
+            assert_eq!(status.other_vector_indexes, ["embeddings/9"]);
+            assert_eq!(status.action, action);
+        }
+    }
+
     /// What two builds at once can leave. Whatever order the server lists them
-    /// in, the same one stays, so two calls that tidy at once keep one (s32).
+    /// in, the newer one stays, so two calls that tidy at once keep one (s32).
     #[tokio::test]
     async fn the_next_call_leaves_one_of_two_indexes_of_one_count() {
-        let first = vector(1, "hades_vec_64_0000000a", json!({}));
+        let first = vector(1, "hades_vec_64_0000000c", json!({}));
         let second = vector(2, "hades_vec_64_0000000b", json!({}));
         for both in [[&first, &second], [&second, &first]] {
             let both = both.map(Clone::clone);
