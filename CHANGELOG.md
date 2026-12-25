@@ -546,6 +546,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `vector_index.probe_percent` is 40 by default, not 25 (s32). On the backend host
+  two of five questions missed one row in the top five at 25 percent, and all five
+  matched the exact scan at 40. Over ten verification probes on 5,752 vectors, the
+  median index time was 13 ms at 25 percent and 15 ms at 40.
 - **Breaking:** `db.query` ranks through a ready vector index by default (s32),
   where it always ran the exact scan before. An index answer is approximate and can
   miss a row the scan returns. A caller that needs every row considered sends

@@ -1020,13 +1020,13 @@ mod tests {
     #[test]
     fn vector_index_defaults_and_a_file_with_the_old_keys() {
         let default = VectorIndexConfig::default();
-        assert_eq!((default.min_vectors, default.probe_percent), (2_000, 25));
+        assert_eq!((default.min_vectors, default.probe_percent), (2_000, 40));
 
         // A config file written before s32 must still load.
         let old: VectorIndexConfig =
             serde_yaml::from_str("default_n_probe: 10\nmetric: cosine\nauto_n_lists: true\n")
                 .unwrap();
-        assert_eq!((old.min_vectors, old.probe_percent), (2_000, 25));
+        assert_eq!((old.min_vectors, old.probe_percent), (2_000, 40));
     }
 
     #[test]

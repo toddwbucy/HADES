@@ -1,0 +1,351 @@
+{
+ "step": "s32",
+ "date": "2026-12-24",
+ "revision": "5766cce",
+ "arangodb": "3.12.14",
+ "corpus": "crates, services and scripts of this repository at the revision",
+ "automatic_build": {
+  "seen": true,
+  "how": "the Rust and Python files were read by `hades codebase ingest --allow-analysis-downgrade`, because the host has no rust-analyzer for the service user, then `hades ingest` on the services folder built the index as its last step",
+  "report": {
+   "collection": "codebase_embeddings",
+   "duration_ms": 1851,
+   "index": "hades_vec_5752_feb101f5",
+   "n_lists": 76,
+   "outcome": "built",
+   "reason": null,
+   "vectors": 5752
+  }
+ },
+ "ingest_note": "That `hades ingest` ended with outcome failed: its document phase could not write its state file in the folder the check ran from. All 76 code files were stored and the index was built. A fault of the check's set-up.",
+ "at_25_percent": [
+  {
+   "question": "streaming top-K heap for exact vector search",
+   "same_top_5": true,
+   "index": [
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     0,
+     0.7737449093691555
+    ],
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     6,
+     0.7615534191657298
+    ],
+    [
+     "f2_crates_hades-core_src_db_vector___be00d88844954df331722c6089b40db1ca0f58326e3adbb26897d3bc1579ab8d",
+     0,
+     0.7330076830456876
+    ],
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     7,
+     0.7221703231422026
+    ],
+    [
+     "f2_crates_hades-core_tests_retrieva__599f677d59cfb2a6b221d215d343dee705e7e8c72c84d164dde76f7328c873c9",
+     0,
+     0.7129809971231629
+    ]
+   ],
+   "exact": [
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     0,
+     0.7737449093691555
+    ],
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     6,
+     0.7615534191657298
+    ],
+    [
+     "f2_crates_hades-core_src_db_vector___be00d88844954df331722c6089b40db1ca0f58326e3adbb26897d3bc1579ab8d",
+     0,
+     0.7330076830456876
+    ],
+    [
+     "f2_crates_hades-core_src_retrieval___5a2c97377536c94e704056bb3ea30719123f91c8013ede20635b89478e3e07a7",
+     7,
+     0.7221703231422026
+    ],
+    [
+     "f2_crates_hades-core_tests_retrieva__599f677d59cfb2a6b221d215d343dee705e7e8c72c84d164dde76f7328c873c9",
+     0,
+     0.7129809971231629
+    ]
+   ]
+  },
+  {
+   "question": "refuse a request the proxy does not allow",
+   "same_top_5": true,
+   "index": [
+    [
+     "f2_crates_hades-cli_tests_db_setup___6fe3c377854446d97102cfb4c61f5615139f344c9d198cccbcae2c71f966a29b",
+     0,
+     0.6687610306772297
+    ],
+    [
+     "f2_crates_hades-core_tests_common_s__a4c5c5f68eaa013dfef205757c701e57c181f29a9fd156788d0d6391513b76ba",
+     0,
+     0.6488930606054284
+    ],
+    [
+     "f2_crates_hades-core_tests_common_s__a4c5c5f68eaa013dfef205757c701e57c181f29a9fd156788d0d6391513b76ba",
+     2,
+     0.6400934701199792
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___a4d3af7829bde5d835d78e569221540c233cae143cb861a187fd41631c97efb5",
+     0,
+     0.6394554646120704
+    ],
+    [
+     "f2_services_tests_test_adapter_redi__e8bedc214a8ca281376efe1b9bf12e8b047ba1b36b21b550a112caf2a71bd40c",
+     1,
+     0.6308809648281088
+    ]
+   ],
+   "exact": [
+    [
+     "f2_crates_hades-cli_tests_db_setup___6fe3c377854446d97102cfb4c61f5615139f344c9d198cccbcae2c71f966a29b",
+     0,
+     0.6687610306772297
+    ],
+    [
+     "f2_crates_hades-core_tests_common_s__a4c5c5f68eaa013dfef205757c701e57c181f29a9fd156788d0d6391513b76ba",
+     0,
+     0.6488930606054284
+    ],
+    [
+     "f2_crates_hades-core_tests_common_s__a4c5c5f68eaa013dfef205757c701e57c181f29a9fd156788d0d6391513b76ba",
+     2,
+     0.6400934701199792
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___a4d3af7829bde5d835d78e569221540c233cae143cb861a187fd41631c97efb5",
+     0,
+     0.6394554646120704
+    ],
+    [
+     "f2_services_tests_test_adapter_redi__e8bedc214a8ca281376efe1b9bf12e8b047ba1b36b21b550a112caf2a71bd40c",
+     1,
+     0.6308809648281088
+    ]
+   ]
+  },
+  {
+   "question": "skip a file whose content hash has not changed",
+   "same_top_5": false,
+   "index": [
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     0,
+     0.6194276526240097
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     1,
+     0.6134785130587188
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     7,
+     0.6134577711756697
+    ],
+    [
+     "f2_crates_hades-extractor_src_archi__1f0e51d2eb463a9d6bf1f6308221353b2a7d18bfb0b32d7d8547d132e15ff3a7",
+     0,
+     0.6133780587162527
+    ],
+    [
+     "f2_crates_hades-core_src_ingest_rou__b271d3dd7629bf81aee7fc19feffd6504a81881af206f7cde2631341e40ad147",
+     1,
+     0.6126467471137605
+    ]
+   ],
+   "exact": [
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     0,
+     0.6194276526240097
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     1,
+     0.6134785130587188
+    ],
+    [
+     "f2_crates_hades-core_src_embedding___fec35cdd808ab2aa1cc0f58b285b0829e470508d430ac7c30943b0ff2bfb4fe5",
+     7,
+     0.6134577711756697
+    ],
+    [
+     "f2_crates_hades-extractor_src_archi__1f0e51d2eb463a9d6bf1f6308221353b2a7d18bfb0b32d7d8547d132e15ff3a7",
+     0,
+     0.6133780587162527
+    ],
+    [
+     "f2_embedding_snapshot_py__a04caec41693bdf18635021e184406c8c1c4954a64282c49d5c85a517ef7f36f",
+     0,
+     0.6126642891681978
+    ]
+   ]
+  },
+  {
+   "question": "read the embedder window size from the models listing",
+   "same_top_5": false,
+   "index": [
+    [
+     "f2_crates_hades-core_tests_common_e__4f4857628be5b85da1953e500df61d10a7f7f00941beb0ba217b44c5eb275562",
+     3,
+     0.651630400697756
+    ],
+    [
+     "f2_crates_hades-core_src_chunking_w__2ac7f7864a6e809a62fe7f9b96807fdae06ea651488f616a727e791f6a28b4a6",
+     0,
+     0.6515870987144516
+    ],
+    [
+     "f2_crates_hades-core_src_persephone__8d15a08600e9fb341b78769fc8b31289e43c855dc8f397f7ffd61727eb683cec",
+     0,
+     0.6426925587238629
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_em__267853082f8b2d896f075f68f4526675389681c19162a720abc3e82c9f8cce47",
+     0,
+     0.6086162835168262
+    ],
+    [
+     "f2_crates_hades-extractor_src_confi__c95937dc3483ff6a82d26e886f97357c6d82f8b5566620fa9ff21c1cec7db1f2",
+     0,
+     0.6058151048032284
+    ]
+   ],
+   "exact": [
+    [
+     "f2_crates_hades-core_tests_common_e__4f4857628be5b85da1953e500df61d10a7f7f00941beb0ba217b44c5eb275562",
+     3,
+     0.651630400697756
+    ],
+    [
+     "f2_crates_hades-core_src_chunking_w__2ac7f7864a6e809a62fe7f9b96807fdae06ea651488f616a727e791f6a28b4a6",
+     0,
+     0.6515870987144516
+    ],
+    [
+     "f2_crates_hades-core_src_persephone__8d15a08600e9fb341b78769fc8b31289e43c855dc8f397f7ffd61727eb683cec",
+     0,
+     0.6426925587238629
+    ],
+    [
+     "f2_crates_hades-core_src_figures_rs__7010ca17b3676ee486be88fcf5c8b1fe52e8fb76fc8e1fa1a0f539bd76f3ca58",
+     0,
+     0.6185728096942745
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_em__267853082f8b2d896f075f68f4526675389681c19162a720abc3e82c9f8cce47",
+     0,
+     0.6086162835168262
+    ]
+   ]
+  },
+  {
+   "question": "access tier for each daemon command",
+   "same_top_5": true,
+   "index": [
+    [
+     "f2_crates_hades-core_src_service_rs__75d8f6fcb887546d577dc7599e9e88e713c1600f74ce8816c241e0deb5d020fb",
+     0,
+     0.7166750129790391
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__3b572af322c7d040809bbe98901776c8c39efa3b7d0c1d0fc5ccb2389e5776e4",
+     0,
+     0.6994271151473906
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__e5bb63a1070571e07471ea6ad94e922c71701b0adffbcfe84301fe6c38b33ed7",
+     0,
+     0.6961082039690889
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__1a4893547bba816acee58a3e1bbd9dca0646d079bf2a1e8cfefa40467825d725",
+     0,
+     0.6797465584100928
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_sy__0163bf8675c8664d3e51d68bc4570a962521f444dc9fd618f5dbab4da8d3bfd3",
+     0,
+     0.675542374606356
+    ]
+   ],
+   "exact": [
+    [
+     "f2_crates_hades-core_src_service_rs__75d8f6fcb887546d577dc7599e9e88e713c1600f74ce8816c241e0deb5d020fb",
+     0,
+     0.7166750129790391
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__3b572af322c7d040809bbe98901776c8c39efa3b7d0c1d0fc5ccb2389e5776e4",
+     0,
+     0.6994271151473906
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__e5bb63a1070571e07471ea6ad94e922c71701b0adffbcfe84301fe6c38b33ed7",
+     0,
+     0.6961082039690889
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_db__1a4893547bba816acee58a3e1bbd9dca0646d079bf2a1e8cfefa40467825d725",
+     0,
+     0.6797465584100928
+    ],
+    [
+     "f2_crates_hades-cli_src_commands_sy__0163bf8675c8664d3e51d68bc4570a962521f444dc9fd618f5dbab4da8d3bfd3",
+     0,
+     0.675542374606356
+    ]
+   ]
+  }
+ ],
+ "index_verify_at_25_percent": {
+  "vectors": 5752,
+  "probes": 10,
+  "identical": 9,
+  "fallbacks": 0,
+  "mean_overlap": 0.99,
+  "index_ms_median": 13,
+  "scan_ms_median": 2310,
+  "pass": true
+ },
+ "questions_with_the_same_top_5_by_percent": {
+  "10": 3,
+  "15": 3,
+  "20": 3,
+  "25": 3,
+  "30": 3,
+  "40": 5,
+  "50": 5
+ },
+ "index_verify_at_40_percent": {
+  "probes": 10,
+  "identical": 9,
+  "fallbacks": 0,
+  "mean_overlap": 0.99,
+  "index_ms_median": 15,
+  "scan_ms_median": 2382,
+  "pass": true
+ },
+ "over_mcp_at_40_percent": {
+  "questions": 5,
+  "same_top_5": 5,
+  "ranking_auto": "index",
+  "ranking_exact": "exact"
+ },
+ "not_measured": [
+  "more than 5,752 vectors",
+  "more than five question texts"
+ ]
+}

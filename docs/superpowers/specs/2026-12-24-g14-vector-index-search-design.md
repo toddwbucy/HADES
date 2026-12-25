@@ -136,7 +136,7 @@ Each search reads the collection's index list once. It is one small GET.
 
 The first case of the fourth row, "more than one", was built differently: see 11.1.
 
-The index query asks for `limit + 16` rows. It probes 25 percent of the lists (`vector_index.probe_percent`). A large `limit` on a small collection raises that share, up to every list, so the probed lists can hold what was asked for.
+The index query asks for `limit + 16` rows. It probes 25 percent of the lists (`vector_index.probe_percent`). A large `limit` on a small collection raises that share, up to every list, so the probed lists can hold what was asked for. The share was changed after the build: see 11.4.
 
 The rows come back with their vectors and go through `TopK`. A stored row from another model, or with a broken vector, fails the search by name, on either path.
 
@@ -215,7 +215,7 @@ With `drop-the-index`, section 5.8 and plan Task 5 change: the check drops the i
 
 - The bar is 2,000 vectors per collection, and it is a config key. Reason: 5.2, and the scan's speed on the backend host is not measured.
 - The list count is the square root of the row count. Reason: it keeps 39 or more training rows per list from the bar up, and it is a plain number that every 3.12 release with vector indexes accepts. The old rule, rows divided by 15, leaves 15 rows per list.
-- Search probes 25 percent of the lists, and it is a config key. Reason: it is the pilot setting that matched the exact top 10, 4 lists of 16.
+- Search probes 25 percent of the lists, and it is a config key. Reason: it is the pilot setting that matched the exact top 10, 4 lists of 16. The share was changed after the build: see 11.4.
 - Search asks the index for `limit + 16` rows. Reason: room for ties and rounding at the cut.
 - HADES scores the candidates again with `TopK`. Reason: one scoring path.
 - Rebuild at double or at half. Reason: the total rebuild work stays under twice the last build.
@@ -266,7 +266,7 @@ s32 can stay one step with one plan. If it is split on the hub, these are the cu
 
 ## 11. Changed in the build
 
-Added on 2026-12-24, after the final review of the build (pull request 296). The text above is as the owner approved it. Three things were built differently, and each place above points here.
+Added on 2026-12-24, after the final review of the build (pull request 296). The text above is as the owner approved it. Three things were built differently, and a default was changed after the check on the backend host (11.4). Each place above points here.
 
 ### 11.1 Two indexes on one field
 
@@ -297,3 +297,13 @@ Which one stays: of the ready indexes that HADES named, every call keeps the one
 What it rests on: a forced rebuild wins over the index it replaces only when ArangoDB gives a later index a greater id. A database test checks that.
 
 This is a ruling of the build's controller, not of the owner. It is listed for the owner in pull request 296.
+
+### 11.4 The share of the index a search reads
+
+Sections 5.4 and 7 give 25 percent of the lists.
+
+What is built: `vector_index.probe_percent` is 40 by default.
+
+Why: the check on the backend host asked five questions through the index and by the scan, over 5,752 code vectors. From 10 to 30 percent, two of the five missed one row in the top five, at place 4 or 5. At 40 and 50 percent all five matched. Over ten stored vectors the median search took 13 ms at 25 percent and 15 ms at 40, and the scan took about 2,300 ms. The record is `docs/evidence/vector-index-s32-2026-12.json`. More vectors and more questions were not measured.
+
+This is the owner's pick on 2026-12-24.
