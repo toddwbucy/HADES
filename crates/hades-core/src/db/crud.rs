@@ -581,6 +581,7 @@ mod tests {
         insert_documents_detailed_overwrite_checks_the_collection: |pool, c| insert_documents_detailed(&pool, c, &[json!({})], true);
         upsert_documents_checks_the_collection: |pool, c| upsert_documents(&pool, c, &[json!({})]);
         count_collection_checks_the_collection: |pool, c| count_collection(&pool, c);
+        count_collection_via_checks_the_collection: |pool, c| count_collection_via(pool.writer(), c);
         drop_collection_checks_the_collection: |pool, c| drop_collection(&pool, c, true);
         truncate_collection_checks_the_collection: |pool, c| truncate_collection(&pool, c, true);
     }

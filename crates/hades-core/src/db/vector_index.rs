@@ -1910,6 +1910,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_checks_the_collection() {
+        use crate::db::segment::harness::{assert_refused, assert_sent, unreachable_pool};
+        let (_dir, pool) = unreachable_pool();
+        let cfg = VectorIndexConfig::default();
+        for collection in ["../../_api/version", "..", "a\nb", ""] {
+            assert_refused(status(&pool, &cfg, collection).await);
+        }
+        assert_sent(status(&pool, &cfg, "embeddings").await);
+    }
+
+    /// The id a drop sends comes from the server's list. One that would leave
+    /// the path is refused, and the report says so (s37).
+    #[tokio::test]
+    async fn a_drop_checks_the_id_the_server_listed() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let refusal = "was refused because";
+        for id in ["../1", "embeddings/..", "embeddings/1/2", "1", ""] {
+            let error = drop_vector_index(&pool, id).await.unwrap_err().to_string();
+            assert!(error.contains(refusal), "{id}: {error}");
+        }
+        let sent = drop_vector_index(&pool, "embeddings/1").await;
+        let error = sent.unwrap_err().to_string();
+        assert!(!error.contains(refusal), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_failure_no_drop_can_cure_leaves_the_old_index() {
         for failure in [
             refused(400, 10, "bad parameter"),

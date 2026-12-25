@@ -488,30 +488,38 @@ pub async fn run_databases(config: &HadesConfig, format: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Every name but the first would leave a request path, had it reached one
+    /// (s37).
+    const REFUSED: [&str; 5] = ["documents", "../../_api/version", "..", "embeddings/..", ""];
+
     #[tokio::test]
     async fn index_status_refuses_a_collection_no_profile_names_before_any_io() {
         // No database is configured, so getting as far as a client would fail
         // with another message.
-        let error = run_index_status(&HadesConfig::default(), Some("documents"), "json")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("'documents'"), "{error}");
-        for source in hades_core::db::vector_index::vector_sources() {
-            assert!(error.contains(source.collection), "{error}");
+        for collection in REFUSED {
+            let error = run_index_status(&HadesConfig::default(), Some(collection), "json")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("'{collection}'")), "{error}");
+            for source in hades_core::db::vector_index::vector_sources() {
+                assert!(error.contains(source.collection), "{error}");
+            }
         }
     }
 
     #[tokio::test]
     async fn index_verify_refuses_a_collection_no_profile_names_before_any_io() {
         let config = HadesConfig::default();
-        let error = run_index_verify(&config, Some("documents"), 20, 10, 0.95, "json")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("'documents'"), "{error}");
-        for source in hades_core::db::vector_index::vector_sources() {
-            assert!(error.contains(source.collection), "{error}");
+        for collection in REFUSED {
+            let error = run_index_verify(&config, Some(collection), 20, 10, 0.95, "json")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("'{collection}'")), "{error}");
+            for source in hades_core::db::vector_index::vector_sources() {
+                assert!(error.contains(source.collection), "{error}");
+            }
         }
     }
 }

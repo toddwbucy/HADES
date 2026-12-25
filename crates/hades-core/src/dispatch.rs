@@ -9325,13 +9325,16 @@ mod tests {
     async fn db_create_index_refuses_a_collection_no_profile_names_before_any_io() {
         let (_dir, pool) = pinned_dead_pool();
         let config = crate::config::HadesConfig::with_database("route_db");
-        let result = handlers::db_create_index(&pool, &config, Some("documents"), false).await;
-        let Err(HandlerError::InvalidParameter { name, reason }) = result else {
-            panic!("expected InvalidParameter, got {result:?}");
-        };
-        assert_eq!(name, "collection");
-        for source in crate::db::vector_index::vector_sources() {
-            assert!(reason.contains(source.collection), "{reason}");
+        // The rest would leave a request path, had they reached one (s37).
+        for collection in ["documents", "../../_api/version", "..", "embeddings/..", ""] {
+            let result = handlers::db_create_index(&pool, &config, Some(collection), false).await;
+            let Err(HandlerError::InvalidParameter { name, reason }) = result else {
+                panic!("expected InvalidParameter, got {result:?}");
+            };
+            assert_eq!(name, "collection");
+            for source in crate::db::vector_index::vector_sources() {
+                assert!(reason.contains(source.collection), "{reason}");
+            }
         }
     }
 

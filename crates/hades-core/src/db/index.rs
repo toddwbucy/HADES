@@ -339,6 +339,19 @@ mod tests {
         );
     }
 
+    /// The same for the calls the vector index search added (s32).
+    #[tokio::test]
+    async fn vector_index_calls_check_the_collection() {
+        let (_dir, pool) = unreachable_pool();
+        for c in ["../../_api/version", "..", "a/b", "a\nb", ""] {
+            assert_refused(list_indexes_via(pool.writer(), c).await);
+            assert_refused(list_indexes_with_building(&pool, c).await);
+        }
+        assert_sent(list_indexes_via(pool.writer(), "ok").await);
+        assert_sent(list_indexes_with_building(&pool, "ok").await);
+        assert_sent(create_vector_index(&pool, "ok", &SPEC).await);
+    }
+
     #[tokio::test]
     async fn drop_index_checks_both_halves_of_the_id() {
         let (_dir, pool) = unreachable_pool();
