@@ -382,7 +382,8 @@ and training do not see the map.
 
 #### Each user's own folder
 
-The endpoint can keep a copy of each file that a user chose and uploaded. Each
+The endpoint can keep a copy of each file that a user chose and uploaded. No MCP
+tool sends the upload commands yet, so the folder stays empty until they are added. Each
 client with an account and a `default_db` has its own folder for them:
 
 ```text
