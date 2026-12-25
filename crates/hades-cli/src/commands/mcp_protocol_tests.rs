@@ -2326,6 +2326,7 @@ async fn workspace_refusals() -> Vec<String> {
 
     const REUSED_ID: &str = "request_id 'r1' was used by this credential with a different payload";
     const STALE: &str = "is at revision 2, not 1";
+    const BAD_KEY: &str = "'entries[0].target': the document key \"..\" was refused because it is a relative path segment";
 
     fn error(status: u16, number: u32, message: &str) -> Reply {
         Reply {
@@ -2415,6 +2416,7 @@ async fn workspace_refusals() -> Vec<String> {
             vec![],
             "holds HADES's own records and no entry points into it",
         ),
+        ("workspace_add", add(item("documents/..")), vec![], BAD_KEY),
         (
             "workspace_change",
             change(json!({})),
@@ -2580,6 +2582,10 @@ async fn workspace_refusals() -> Vec<String> {
             if [REUSED_ID, STALE].contains(&words) {
                 assert_eq!(code, "CONFLICT", "{tool}: {text}");
                 conflicts += 1;
+            }
+            // The segment helper's words, under the store's own code (s37).
+            if words == BAD_KEY {
+                assert_eq!(code, "INVALID_PARAMS", "{tool}: {text}");
             }
             texts.push(text);
         }
