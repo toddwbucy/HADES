@@ -119,6 +119,27 @@ fn pids(root: &Path) -> Vec<u32> {
     }
 }
 
+/// The address on the viewer's stdout, which holds the ready line and no more.
+fn printed_address(root: &Path) -> std::net::SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = std::fs::read_to_string(root.join("viewer.out")).unwrap();
+        if out.ends_with('\n') {
+            return out
+                .strip_prefix("hades-viewer is ready. Open http://")
+                .and_then(|rest| rest.strip_suffix("/\n"))
+                .unwrap_or_else(|| panic!("not the ready line: {out}"))
+                .parse()
+                .unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "private viewer printed no address"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn termination_reaps_discovery_dump_and_http_children() {
     let _subreaper = Subreaper::install();
@@ -153,33 +174,24 @@ time.sleep(10)
                 .arg("--hades-bin")
                 .arg(&script)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(std::fs::File::create(root.path().join("viewer.out")).unwrap())
                 .stderr(std::fs::File::create(root.path().join("viewer.log")).unwrap());
             if mode == "dump" {
                 command.args(["--db", "fixture", "--graph", "fixture"]);
             }
-            // Reserve an ephemeral loopback port for the private HTTP case.
-            // Discovery and dump do not bind any socket.
-            let address = if matches!(mode, "http" | "disconnect") {
-                let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let address = reservation.local_addr().unwrap();
-                command.args(["--db", "fixture", "--bind", &address.to_string()]);
-                drop(reservation);
-                Some(address)
-            } else {
-                None
-            };
+            // The HTTP case names no address, so the system picks the port and
+            // the viewer prints it (g9 step 2). Discovery and dump do not bind
+            // any socket.
+            let http = matches!(mode, "http" | "disconnect");
+            if http {
+                command.args(["--db", "fixture"]);
+            }
             let mut viewer = Viewer(command.spawn().unwrap());
-            let mut connection = address.map(|address| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    if let Ok(mut stream) = std::net::TcpStream::connect(address) {
-                        stream.write_all(format!("GET /api/graphs HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
-                        break stream;
-                    }
-                    assert!(Instant::now() < deadline, "private viewer did not bind");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            let mut connection = http.then(|| {
+                let address = printed_address(root.path());
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream.write_all(format!("GET /api/graphs HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                stream
             });
             let children = pids(root.path());
             assert!(children.iter().all(|pid| running(*pid)));

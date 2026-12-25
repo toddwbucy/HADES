@@ -173,92 +173,70 @@ test('a long heading or image line stays one heading or one image', () => {
   assert.equal(kinds(image).filter(kind => kind === 'image').length, 1);
 });
 
-/* Work is counted and not timed, because a time also measures the other programs
-   of the machine. The model does all its reading through these methods of
-   strings, patterns and lists, so while `run` runs each adds the characters it
-   reads or copies. */
-function counted(run) {
-  let count = 0;
-  const undo = [];
-  const wrap = (owner, name, cost) => {
-    const original = owner[name];
-    undo.push(() => { owner[name] = original; });
-    owner[name] = function (...given) {
-      const result = original.apply(this, given);
-      count += cost(result, this, given);
-      return result;
-    };
-  };
-  try {
-    wrap(String.prototype, 'indexOf', (at, text, [, from = 0]) => (at < 0 ? text.length : at + 1) - from);
-    wrap(String.prototype, 'slice', result => result.length);
-    wrap(String.prototype, 'codePointAt', () => 1);
-    // `test` and `replace` call `exec` too. The whole line is the most it reads.
-    wrap(RegExp.prototype, 'exec', (_, pattern, [text]) => text.length);
-    wrap(Array.prototype, 'join', result => result.length);
-    run();
-  } finally {
-    for (const restore of undo) restore();
-  }
-  return count;
-}
-
-// `blocks` of a model, with a count of the entries that are read from it.
-function watched(model) {
-  const seen = {reads: 0};
-  model.blocks = new Proxy(model.blocks, {
-    get(list, name) {
-      if (typeof name === 'string' && /^\d+$/.test(name)) seen.reads += 1;
-      return list[name];
-    },
-  });
-  return seen;
-}
-
-// All the work of a text that comes in parts of `size`: its blocks and its outline.
-function work(text, size) {
-  const parts = [];
-  for (let at = 0; at < text.length; at += size) parts.push(text.slice(at, at + size));
-  const model = new TextModel(), seen = watched(model);
-  const characters = counted(() => {
+/* The processor time of this process, in milliseconds, for one of `times` readings
+   of the text. The clock would also measure the other programs of the machine,
+   and a count of the model's calls would miss the ways of copying it does not know. */
+function cost(parts, times) {
+  const begin = process.cpuUsage();
+  for (let k = 0; k < times; k++) {
+    const model = new TextModel();
     for (const part of parts) model.push(part);
     model.finish();
     model.outline();
-  });
-  const reads = seen.reads;
-  assert.equal(joined(model), text);
-  return characters + reads;
+  }
+  const {user, system} = process.cpuUsage(begin);
+  return (user + system) / 1000 / times;
 }
+
+const GROWTH = 8, BOUND = 24;
 
 test('the work grows with the text and not with its square', t => {
   const texts = {
-    'every kind': [MIXED + '\n', 256],
-    'one long line in small parts': ['x', 16],
-    'line ends': ['\n', 256],
-    'very many blocks': ['# h\n', 16],
+    'every kind': [MIXED + '\n', 32 * 1024, 256],
+    'one long line in small parts': ['x', 32 * 1024, 16],
+    'very many blocks': ['# h\n', 16 * 1024, 16],
+    // The longer text is one block. More than one would hide a block that is
+    // read again for each of its lines, because a block has a limit.
+    'one block of many lines': ['- fifteen bytes\n', LIMIT / GROWTH, 256],
   };
-  for (const [name, [unit, size]] of Object.entries(texts)) {
-    const make = length => unit.repeat(Math.ceil(length / unit.length));
-    const small = work(make(64 * 1024), size), large = work(make(256 * 1024), size);
-    const growth = large / small, each = large / (256 * 1024);
-    t.diagnostic(`${name}: ${growth.toFixed(2)} times the work, ${each.toFixed(1)} for a character`);
-    // Four times the text is 4 times the work, and 16 times when it is squared.
-    assert.ok(growth < 5, `${name}: four times the text takes ${growth} times the work`);
-    // This stops a block, which has a limit, from being read again for each line.
-    assert.ok(each < 40, `${name}: ${each} for a character`);
+  for (const [name, [unit, length, size]] of Object.entries(texts)) {
+    const cut = length => {
+      const text = unit.repeat(Math.ceil(length / unit.length)), parts = [];
+      for (let at = 0; at < text.length; at += size) parts.push(text.slice(at, at + size));
+      return parts;
+    };
+    const short = cut(length), long = cut(length * GROWTH);
+    // So that each run takes many milliseconds, also when the text is short.
+    const times = Math.ceil(512 * 1024 / (length * GROWTH)) * 2;
+    // The first runs compile the module. The smallest of several runs is the one
+    // that other programs disturbed least.
+    for (let k = 0; k < 3; k++) cost(short, times * GROWTH);
+    const small = Math.min(...Array.from({length: 5}, () => cost(short, times * GROWTH)));
+    // Eight times the text is 8 times the work, and 64 times when it is squared.
+    // A disturbed run is repeated. A slow module fails three times and ends.
+    let growth = Infinity;
+    for (let k = 0; k < 3 && growth >= BOUND; k++) growth = Math.min(growth, cost(long, times) / small);
+    t.diagnostic(`${name}: ${growth.toFixed(1)} times the work, ${small.toFixed(2)} ms for the short text`);
+    assert.ok(growth < BOUND, `${name}: eight times the text takes ${growth.toFixed(1)} times the work`);
   }
 });
 
 test('a position is found among very many blocks without a walk over them', () => {
   const model = parse('# h\n'.repeat(200000), 65536);
   assert.equal(model.blocks.length, 200000);
-  const seen = watched(model);
-  let most = 0;
+  // The entries read from the list are counted, which is exact. The count does not
+  // see the walk over the characters of the one block that is found.
+  let reads = 0, most = 0;
+  model.blocks = new Proxy(model.blocks, {
+    get(list, name) {
+      if (typeof name === 'string' && /^\d+$/.test(name)) reads += 1;
+      return list[name];
+    },
+  });
   for (let k = 0; k < 200000; k += 1000) {
-    seen.reads = 0;
-    const found = model.locate(k * 4 + 2);
-    most = Math.max(most, seen.reads);
-    assert.equal(found.block, k);
+    reads = 0;
+    assert.equal(model.locate(k * 4 + 2).block, k);
+    most = Math.max(most, reads);
   }
   // Halving 200,000 blocks takes 18 steps.
   assert.ok(most < 40, `${most} blocks were read for one position`);

@@ -445,7 +445,15 @@ viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB
 directly, and its guided reading uses the daemon's Unix socket, and neither
 of those crosses the network. So the viewer lives where the backend lives.
 
-It binds `127.0.0.1:8088` only. A Unix-socket peer gets the admin ceiling,
+It binds `127.0.0.1:8088` only. The port is fixed on purpose, because the ssh
+tunnel must know it; with no `--bind` the viewer takes a new port at each start.
+The password file guards the viewer: it serves nothing without the password.
+That does not stop a page left in the browser on the same address (see
+[The address](../../docs/frontend-workspace.md#the-address)), because the browser
+sends the password for that page too. The browser also sends the saved password to
+any program that takes the port while the viewer or the tunnel is down, on this
+host or at the workstation's end of the tunnel, and that program can then read
+through the real viewer. A Unix-socket peer gets the admin ceiling,
 so this unit is never pointed at a LAN address. Reach it from a workstation
 through ssh:
 

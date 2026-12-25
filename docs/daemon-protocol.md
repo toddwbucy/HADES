@@ -965,15 +965,18 @@ that names a file gives that one row, whatever the filters say.
   would pass 4,096 bytes, or whose chain of folders does not end at the home
   folder, has no `path`: one is stated only when it was followed all the way to
   the home folder.
-- A path, and a page of one folder, follow the `parent` of the rows. A page with
-  `below`, and the check of `home.apply` that no folder moves into itself, follow
-  the edges of `home_contains_edges`. `home.apply` writes both in one
-  transaction. Where they differ, after a write from elsewhere, `parent` is the
-  one that says where a row is.
+- A path, a page of one folder, and the check of `home.apply` that every parent
+  reaches the home folder and that no folder moves into itself, follow the
+  `parent` of the rows. A page with `below` follows the edges of
+  `home_contains_edges`. `home.apply` writes both in one transaction. Where they
+  differ, after a write from elsewhere, `parent` is the one that says where a row
+  is.
 - A page with `below` walks everything below the folder, under a server memory
   limit of 256 MiB. Two such walks run at once in the daemon, for all clients
   together, and a third call is refused at once with `CONFLICT`. A walk over the
-  memory limit fails with `QUERY_FAILED`. A page whose reading fails part way is
+  memory limit fails with `QUERY_FAILED`. Measured in CI on ArangoDB 3.12, a walk
+  over 100,000 rows passed under a limit of 32 MiB and was refused under 16 MiB.
+  A home of a million rows was not measured. A page whose reading fails part way is
   an error too, and gives no rows. `below` on the home folder is no walk: it
   pages the whole map.
 - `rows` holds folders first and then files, each in the order of their keys. A
@@ -997,6 +1000,10 @@ Before the first batch, a call with neither `folder` nor `path`, and one with
 | A `folder` that names no folder | `NOT_FOUND` | `node not found: home_folders/{folder}` |
 | A `path` that names no present row | `NOT_FOUND` | `node not found: home map row at path '{path}'` |
 | A `path` of more than 4,096 bytes | `INVALID_PARAMS` | `invalid parameter 'path': a path holds at most 4096 bytes` |
+| A `folder` of more than 32 bytes | `INVALID_PARAMS` | `invalid parameter 'folder': the key of a folder holds at most 32 bytes` |
+| A `name` of more than 255 bytes | `INVALID_PARAMS` | `invalid parameter 'name': a name holds at most 255 bytes` |
+| An `ext` of more than 379 bytes, the longest one a name can give in lower case | `INVALID_PARAMS` | `invalid parameter 'ext': an extension holds at most 379 bytes` |
+| `from` or `to` of more than 30 bytes | `INVALID_PARAMS` | `invalid parameter '{name}': a time holds at most 30 bytes` |
 | A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
 | The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
 
@@ -1064,14 +1071,32 @@ was applied, also when the ops cancel out. The first batch on a database makes
 the home folder's row, so it gives revision 1 even with no ops. A later batch in
 which every op was unchanged leaves the revision as it is.
 
+An op that gives a row a place needs a parent that reaches the home folder within
+4,096 folders, the parent itself counted. This is checked with the ops before it
+applied. A chain that is longer, that is broken, or that runs in a ring is
+refused, so no batch can hide a ring behind a long chain. A path of 4,096 bytes
+holds at most 2,047 folders. A move of a folder under a deep parent can leave rows
+deeper than 4,096 folders, and then `home.list` gives such a row no `path`, and
+nothing can be added, moved or returned below folder 4,096 of that chain.
+
+A batch that adds, moves or returns a row passes at most 524,288 folders on the
+ways up from the folders it names, as the subject of an op or as a parent, and
+from those that a `back` returns to. A folder that the batch names is not counted,
+and one that several ways share counts about once. A full batch on folders up to
+131 deep is always inside that, and so is any batch on a map of up to 460,000
+folders.
+
 A refused batch has written nothing. Its message ends with `Nothing was applied`.
-The revision is compared before the rules of the single ops are checked:
+A text that is longer than its rule allows is refused before the database is
+read. The revision is compared before the other rules of the single ops are
+checked:
 
 | Refused | Code | Message |
 |---------|------|---------|
 | The map is at another revision | `CONFLICT` | `the map is at revision {held} and this batch was made against revision {revision}. Nothing was applied` |
 | Too many ops | `INVALID_PARAMS` | `invalid parameter 'ops': a batch holds at most 2000 ops and this one holds {count}. Nothing was applied` |
 | An op of another shape, for example with a field that is not listed | `INVALID_PARAMS` | `invalid parameter 'ops': op {i}: {what is wrong}. Nothing was applied` |
+| Too many folders on the ways up | `INVALID_PARAMS` | `invalid parameter 'ops': the ways from the parents of this batch to the home folder pass more than 524288 folders. Nothing was applied` |
 | An op that breaks a rule of the map | `INVALID_PARAMS` | `invalid parameter 'ops': op {i} ({op}): {reason}. Nothing was applied` |
 
 `{i}` counts from 0 and names the first op that was refused. The reasons are:
@@ -1084,7 +1109,9 @@ The revision is compared before the rules of the single ops are checked:
 | `add`, `change`, `back` | `a time has the shape 2026-12-24T10:11:12.123456789Z` |
 | `add`, `change`, `back` | `closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings` |
 | `add` | `key {key} is already in the map at another place`, also for a key held there as the other kind |
+| `add`, `move` | `the key of a parent holds at most 32 bytes` |
 | `add`, `move`, `back` | `parent {parent} is not an open folder in the map` |
+| `add`, `move`, `back` | `parent {parent} does not reach the home folder within 4096 folders` |
 | `add`, `move`, `back` | `'{name}' is already in folder {parent} as {other}` |
 | `move`, `change`, `back` | `key {key} is not in the map` |
 | `move`, `change` | `key {key} is gone from the home folder` |
