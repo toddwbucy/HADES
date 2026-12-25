@@ -57,6 +57,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - The text model of the front end's document page (g10 step 1, s51):
   `web/doc-text.js` turns a stored text, given part by part, into styled blocks
   and an outline, and finds any byte position in them. No page loads it yet.
+- The part of `hades-viewer` that reads an original file (g10 step 1, s51). It
+  opens a PDF, PNG, JPEG, GIF or WebP file of at most 256 MiB below a given
+  folder, follows no link below that folder, and gives the bytes only when their
+  SHA-256 is the one a stored document names. No route uses it yet.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
@@ -80,6 +84,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
   `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content. No `hades-viewer`
+  command uses this client yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
