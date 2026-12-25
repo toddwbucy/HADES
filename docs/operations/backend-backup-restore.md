@@ -671,7 +671,8 @@ sudo hades-backup list --database $D
 # 3. The plain export.
 sudo ls /var/backups/hades/export/$D
 sudo cat /var/backups/hades/export/$D/drill_notes.jsonl
-sudo grep -c embedding /var/backups/hades/export/$D/embeddings.jsonl
+sudo grep -c '"embedding":' /var/backups/hades/export/$D/embeddings.jsonl
+sudo grep -A 1 '"left_out"' /var/backups/hades/export/$D/manifest.json
 
 # 4. The files are private.
 sudo find /var/backups/hades -perm /077 | wc -l
@@ -712,7 +713,7 @@ What output means pass:
 |---|---|
 | 1 | every `hades` command prints `"success": true` |
 | 2 | `systemctl start` returns 0, which means that every database on the host was backed up. `list` shows one backup with `"ok": true`. Under `collections` it has `drill_notes` 2, `drill_links` 1 and `embeddings` 64, beside `hades_schema` and system collections, and under `graphs` it has `drill_graph` |
-| 3 | `ls` shows at least `drill_notes.jsonl`, `drill_links.jsonl`, `embeddings.jsonl`, `graphs.json`, `manifest.json` and `README.txt`. `cat` shows both notes as text. `grep -c` prints `64`, because each `_id` starts with `embeddings/`. It says nothing about vectors: run step 3a below |
+| 3 | `ls` shows at least `drill_notes.jsonl`, `drill_links.jsonl`, `embeddings.jsonl`, `graphs.json`, `manifest.json` and `README.txt`. `cat` shows both notes as text. `grep -c` prints `0`: no line holds the field `embedding`. The last command shows the line `"embedding": 64` once, after the `"left_out"` of `embeddings` |
 | 4 | `0`, then `Permission denied` |
 | 5 | `{"error":false,"code":200,"result":true}` |
 | 6 | exit 0, `"success": true`, `"differences": []`, `hades` in `closed_to`. Under `collections`, `expected` and `found` are 2 and 2 for `drill_notes`, 1 and 1 for `drill_links`, 64 and 64 for `embeddings`. A vector index named under `warnings` is recorded and is not a failure |
@@ -722,16 +723,9 @@ What output means pass:
 | 10 | exit 0 and `"stale": []`. Then exit 1, with every database that exists now under `stale`, `s33_drill_restored` too. Then exit 0 and the line `HADES backup: hades-backup.service failed. Last run <run>: 0 of <n> databases failed. Run "hades-backup check" on the backend host.` With `HADES_BACKUP_NOTIFY` set, the receiver gets that line too, and `sent` is true |
 | 11 | `{"error":false,"code":200,"result":true}` |
 
-Step 3a, right after step 3: no line of the export holds the field `embedding`,
-and the manifest says how many were left out.
-
-```sh
-sudo grep -c '"embedding":' /var/backups/hades/export/$D/embeddings.jsonl
-sudo grep -A 1 '"left_out"' /var/backups/hades/export/$D/manifest.json
-```
-
-The first prints `0`. The second shows the line `"embedding": 64` once, after the
-`"left_out"` of `embeddings`.
+The vector check in step 3 differs from the plan's on purpose: the plan counted
+the bare word `embedding`, and every exported line has that in its `_id`, which
+holds the collection's name (`embeddings/v0`).
 
 The controller writes the results, scrubbed, to
 `docs/evidence/backup-restore-drill-s33-2026-12.json` and commits it as
