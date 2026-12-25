@@ -13,6 +13,7 @@
 #   the mapper   home_folders, home_files, home_contains_edges
 #   the user     home_choices
 #   ingest       home_reading_edges, and the code and document collections
+#   the daemon   hades_nav_groups, hades_nav_links
 #
 # The code layer is a copy of `codebase.yaml`, because a schema file has no
 # include. A test in `schema_apply.rs` fails when the two copies differ.
@@ -74,6 +75,19 @@ collections:
     type: edge
   - name: home_reading_edges
     type: edge
+  # Pictures of a document. Ingest makes this collection too, without the index,
+  # and counting one document's figures would then read all of them (g11 step 1).
+  - name: figures
+    type: document
+    lookup_fields: [parent_key]
+  # A summary of the map: counts for each folder, and links between folders.
+  # It is made from the other collections, so losing it costs one pass (g11).
+  - name: hades_nav_groups
+    type: document
+    lookup_fields: [revision]
+  - name: hades_nav_links
+    type: document
+    lookup_fields: [revision]
 
 edge_definitions:
   - name: codebase_defines_edges
