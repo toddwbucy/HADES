@@ -206,6 +206,8 @@ To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
 folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
 client; set neither without `HADES_MCP_BIND`, and see
 [Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
+`hades user` makes the accounts and the files
+([Users](#users-one-account-and-one-database-for-each-client)).
 `HADES_MCP_REQUIRE_CLIENT_CERTS` requires a client certificate on every
 connection, `/healthz` included, and stops startup while any client in the clients
 file lists none; do not set it without `HADES_MCP_BIND` either, and see
@@ -218,6 +220,347 @@ answers locally while every other machine times out. Open it for your local
 subnet only, never globally, with whatever your distribution provides (`ufw`,
 `firewall-cmd`, `nft`). Then verify from the machine that will actually
 connect, not from the server.
+
+## Users: one account and one database for each client
+
+`hades user` gives an MCP client its own ArangoDB account and its own database, and
+writes the files the daemon reads for it. Each user has exactly one account and holds
+one database at most. What the daemon does with them is in
+[Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
+
+| Command | What it does |
+|---|---|
+| `hades user add` | makes a user: the account, the database, the files |
+| `hades user list` | shows every user, and what differs from what ArangoDB holds |
+| `hades user transfer` | gives a user's database to another user |
+| `hades user rotate` | gives a user a new token, a new password, or both |
+| `hades user remove` | deletes a user. Its database stays |
+
+These are manual steps. They are CLI commands only: the daemon and the MCP endpoint
+have none of them.
+
+**Who runs it, and against what.** Run it as root, on the backend host, against
+ArangoDB's own socket. That is `/run/arangodb3/arangodb.sock` unless `--arango-socket`
+names another. A proxy socket does not work: both proxies refuse `/_api/user`, and the
+command then tells you to give ArangoDB's own socket. It sends the root password to
+whatever listens on that socket and does not check who owns it. The grants it sets
+bind only while ArangoDB's logins are on for the socket (see **Order** in
+[Proxy-only ArangoDB](#proxy-only-arangodb)).
+
+**Files and folders it trusts.** What these files say decides which account is deleted
+and which database is opened, so the command refuses to run when somebody else could
+have written them:
+
+| Path | Owner and group | Mode | Refused when |
+|---|---|---|---|
+| the folder that holds the clients file, here `/etc/hades` | `root`, any group | `0750` or `0755` | root does not own it, or its group or others can write it (`0770`, `0775`) |
+| the clients file, here `/etc/hades/mcp-clients.yaml` | `root:hades` | `0640` | the same, or it is a link |
+| the users folder, `/etc/hades/users` | `root:hades` | `0750` | the same, or others have any permission, or it is a link |
+
+The daemon runs as `hades`, so with mode `0750` the group of `/etc/hades` must be
+`hades`. The command does not check the folders above these. Root must own them too,
+and nobody else may write them.
+
+Everything belongs to the user who runs the command. That is root here. A daemon that
+runs as an ordinary user works too, when that user also owns the files, runs
+`hades user` and can open ArangoDB's own socket. A mix does not: `sudo hades user`
+refuses files that an ordinary user owns. When an ordinary user runs the command on
+root's files, the message ends in `run this command as root`.
+
+**Set up once.**
+
+1. Look at the folder of the clients file, before the first `hades user add`:
+
+   ```sh
+   stat -c '%U:%G %a' /etc/hades
+   ```
+
+   If root does not own it, run `chown root /etc/hades`. If its group or others can
+   write it, run `chmod g-w,o-w /etc/hades`. If a clients file is there already, read
+   every entry in it, then give it `chown root:hades` and `chmod 0640`. If none is
+   there, the first `hades user add` makes it.
+
+2. Make the users folder. The command never makes it:
+
+   ```sh
+   install -d -o root -g hades -m 0750 /etc/hades/users
+   ```
+
+3. In the daemon's environment file, beside `HADES_MCP_BIND` and the rest of the MCP
+   settings:
+
+   ```sh
+   HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
+   HADES_MCP_USERS_DIR=/etc/hades/users
+   ```
+
+   Add `HADES_MCP_REQUIRE_ACCOUNTS=true` once every entry of the clients file has an
+   account. With it, one entry without an `arango_user` stops the daemon at startup.
+
+**Before each use, open one root shell** (`bash`) and stay in it, because `sudo` does not
+normally pass exported variables on. Name the config, so that a `hades.yaml` in the
+folder you stand in is not read instead of it. If `/etc/hades/hades.yaml` does not
+exist, leave that line out and stand in a folder that holds no `hades.yaml`:
+
+```sh
+export HADES_CONFIG=/etc/hades/hades.yaml
+```
+
+Give the root password without leaving it in the shell history. `read` shows nothing
+while you type:
+
+```sh
+read -rs ARANGO_ROOT_PASSWORD
+export ARANGO_ROOT_PASSWORD
+```
+
+Or name a file that holds it with `--root-password-file`. The file must give group and
+others no permission (mode `0600`). Give one of the two: both together are refused. A
+password typed as an argument is refused too, and then has to be changed, because it is
+in the history. Run `unset ARANGO_ROOT_PASSWORD` when you are done.
+
+**Add a user.** Stand in a folder that only root can write, because the token file is
+written there:
+
+```sh
+hades user add laptop --db laptop_kb --tier provision --token-file ./laptop.token --clients-file /etc/hades/mcp-clients.yaml --users-dir /etc/hades/users
+```
+
+Every `hades user` command needs the two path flags. These variables stand in for them,
+and the commands below leave the flags out:
+
+```sh
+export HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
+export HADES_MCP_USERS_DIR=/etc/hades/users
+```
+
+- The name is the client's name and the account's name. It is 1 to 32 characters of
+  `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. `root`, `hades` and the
+  shared account are refused.
+- `--db` must be typed. `HADES_DATABASE` is not used here. A database name starts with a
+  letter and is 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`.
+- `--tier` is `read` unless you give it. A `provision` user stops the daemon at startup
+  on an endpoint without `--mcp-db-prefix` and `--mcp-ingest-root`.
+- The database gets the built-in schema for code. `--schema` names another schema file.
+- `--service-account` names the ArangoDB account the daemon itself uses, when that is
+  not `hades`. Give it to every `hades user` command then: it is the account that is
+  shut out of the new database.
+
+It makes these, in this order:
+
+1. The ArangoDB account, with a random password.
+2. The password file, `/etc/hades/users/laptop.password`.
+3. An explicit `none` for the shared account on `laptop_kb`, and only then the database.
+   The shared account holds `rw` on `_system`, which in ArangoDB 3.12 reaches every
+   database without an explicit grant, so the other order would leave it open for a
+   moment.
+4. The schema.
+5. The mark, a document in the database that says this command made it and for whom
+   ([The mark](../../docs/mcp-deployment.md#the-mark)).
+6. The grants: `none` for the shared account again, `rw` for the user on its database
+   and `none` on `_system`. It then reads them back, and stops if one is not right.
+7. The token file, then the user's entry in the clients file.
+
+It never takes over an account or a database that it did not make. One that is there
+already is refused, and nothing is changed. So is a name that the clients file holds
+already. To make a user of a client that is on the shared login today, take its entry
+out of the clients file by hand first. It gets a new token and a new, empty database.
+
+The token file is the only copy of the token, because the clients file holds a hash.
+Carry it to the client, then delete it. Then restart the daemon, which reads these
+files only when it starts (`systemctl --user` for a user unit):
+
+```sh
+systemctl restart hades-daemon
+```
+
+With `HADES_MCP_REQUIRE_CLIENT_CERTS` on, first add the client's `cert_sha256` to the
+new entry by hand. The command writes none, and the daemon would refuse to start and
+name the client.
+
+**An `add` that stopped.** Run the same command again. The setup record in the users
+folder says what is done, and the second run finishes the rest. Give it the same
+database, tier, schema and shared account: another one is refused, and the message
+gives the database, tier and shared account it was started with.
+
+One stop cannot be finished that way: the first run asked ArangoDB for the account or
+the database and never recorded the answer, and it exists now. The second run then says
+`It exists now, and this command cannot tell who made it.` Clear the setup:
+
+```sh
+hades user remove laptop --force
+```
+
+The other refusals of a second run that need this say so and print the command. The
+clearing drops no database. Its report names under `left_for_the_operator` what it
+could not prove to be the setup's. Look at what that holds. If it is the stopped
+setup's, delete it by hand as ArangoDB's root. `curl` asks for the password:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X DELETE "http://localhost/_api/user/<account>"
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X DELETE "http://localhost/_api/database/<database>"
+```
+
+If the database is somebody else's, keep it. The stopped run may have set `none` for the
+shared account on it. If the daemon needs that database, set the grant it must have
+(see **Put a grant right** below).
+
+Delete the token file of the cleared setup, if there is one, before you run `add` again:
+a token file that is there already is refused. If the database is still there,
+`add` refuses its name until you drop it. When the report has it in `database_left`,
+a `transfer` can also give it to a user.
+
+**List the users.**
+
+```sh
+hades user list
+```
+
+It changes nothing and takes no lock. It opens only the databases that the entries with
+an account name. `--files-only` checks the files alone and needs no root password, but
+it needs the same user as the other commands. The report holds:
+
+| Field | What it holds |
+|---|---|
+| `users` | each user's name, tier, account and database, and `differs` |
+| `other_clients` | the entries without an account, which this command does not manage |
+| `unfinished_setups` | setups that stopped, or that are running now |
+| `ownerless_databases` | databases whose user was removed |
+| `problems` | a missing clients file, or a record in the users folder that cannot be used |
+| `arango_checked` | `false` with `--files-only` |
+
+Each line in `differs` is one thing that is not as it must be. The usual ones:
+
+| The line says | What it means |
+|---|---|
+| `holds ..., expected ...` | a grant is wrong. For the shared account on a user's database, that means the database is open to the daemon's own login. Put the grant right, below |
+| `login refused with the password in ...` | ArangoDB does not take the password in that file. `hades user rotate <name> --password` makes a new one |
+| `password file ... is missing`, or cannot be used | the daemon will not start with it. The same `rotate` writes a new file |
+| `account ... does not exist` | the account was deleted outside this command. `remove` clears the rest of the user, and a `transfer` can then give its database to a new one |
+| `the mark of ...`, or `carries no user mark` | the mark names somebody else or nobody, or cannot be read. A `transfer` or a `remove` that stopped can leave such a state: run it again |
+
+The command exits non-zero, with `success: false`, when any line is in `differs` or
+`problems`, and also when it could not run (`error` in the report). So a script under
+`set -e` stops at a listing that found something. An unfinished setup or a database
+without an owner alone does not do that.
+
+`-f table` prints the `users` rows only. Every difference, problem, unfinished setup and
+database without an owner is also one line on stderr, in every format. For the
+`other_clients`, use `-f json`.
+
+An unfinished setup is not always a stopped one. A `hades user add` or a
+`hades user transfer --new` that is running now shows the same way. Check that none is
+running before you clear it. A user that holds no database gets no login check.
+
+**Put a grant right.** Set it as ArangoDB's root. This one shuts the shared account out
+of `laptop_kb` again:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X PUT -H 'Content-Type: application/json' -d '{"grant":"none"}' "http://localhost/_api/user/hades/database/laptop_kb"
+```
+
+The other grants are `ro` and `rw`. Where a line says `expected no grant`, set `none`.
+Always set a grant and never remove the shared account's: without an explicit grant it
+has full access through `_system`.
+
+**A new machine takes over.** This makes the user `desk` and gives it the database of
+`laptop`. Without `--tier` the new user gets `read`:
+
+```sh
+hades user transfer --db laptop_kb --to desk --new --tier provision --token-file ./desk.token
+```
+
+Then carry the token over, delete the file and restart the daemon, as after `add`. The
+new user is made first. Then the old one loses its access before the new one gets any.
+The old user keeps its account and its entry and holds no database, so every call it
+makes is refused. Remove it when it is no longer needed.
+Leave out `--new`, `--tier` and `--token-file` when `desk` is already a user that holds
+no database.
+
+`transfer` opens only a database that the clients file gives to a user, or that a
+left-database record names (see **Remove a user**). For any other it says
+`so this command does not open it. Nothing was changed.`
+
+A transfer that stopped is finished by the same command. If it stopped at the mark, the
+message says who holds the database now. Where the move can be taken back it gives the
+command: `To take the move back, run ...`.
+
+**A lost token, or a reinstalled client.** This makes a new token. It needs no root
+password:
+
+```sh
+hades user rotate laptop --token-file ./laptop-2.token
+```
+
+The old token works until the daemon restarts, so after a theft restart it at once.
+
+**A new password.** The client gets nothing new, because only the daemon uses the
+password:
+
+```sh
+hades user rotate laptop --password
+```
+
+Restart the daemon right after it. ArangoDB takes only the new password, and the daemon
+logs in with the old one until it restarts, so the user's calls fail until then.
+
+Both flags work in one run, and the password goes first. In the report,
+`password_rotated` and `token_rotated` are `true`, `false` or `"unknown"`. `"unknown"`
+means that the old secret may no longer work and that the new one may be lost. Run the
+same command again, then restart the daemon. If the message names a token file to delete,
+delete it first. A user whose setup is unfinished is refused.
+
+**Remove a user.**
+
+```sh
+hades user remove laptop --force
+```
+
+Without `--force` it refuses, and says what it would delete. The ArangoDB account goes
+first, then the password file and the entry. A removal that stopped is finished by the
+same command. Then restart the daemon. If no client is left, the daemon does not start
+until one is added.
+
+HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
+`none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
+unless the report names another account that does. The command writes
+`/etc/hades/users/laptop_kb.left.json`, the left-database record. It is how `transfer`
+and `list` find the database later, so do not delete it while the database is there. If
+you drop the database by hand, delete the record too, or `list` goes on naming it.
+
+`remove` can finish and still leave something to you. Read these fields of its report.
+Each one also has a line on stderr:
+
+| Field | What it means when it is not empty |
+|---|---|
+| `left_for_the_operator` | accounts, databases or grants it did not touch, because nothing proves they were this user's. Check each by hand |
+| `mark_not_written` | ArangoDB refused to change the mark of this database, so it still names the removed user. Root must repair the collection `hades_user_mark` there before a `transfer` |
+| `mark_write_unknown` | ArangoDB answered that write with a server error, so the mark may still name the removed user. `transfer` can move the database in both cases |
+| `unreadable_mark` | the mark of this database is not one of this command's. `transfer` does not move it |
+| `named_by_no_file` | no file names this database any more, so `transfer` does not open it |
+
+**An entry written by hand counts as a user.** `remove` and `rotate` do not ask who wrote
+an entry with an `arango_user`: they delete that account, or change its password. They
+refuse `root`, `hades` and the account that `--service-account` names. A shared account
+under any other name is not protected.
+
+**What it writes.**
+
+| File | Mode | How long it stays |
+|---|---|---|
+| `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
+| `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared |
+| `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
+| `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs |
+| the clients file | `0640` and the users folder's group when it is new, else as it was | always |
+| the token file | `0600` | until you delete it |
+
+A record that another user owns, or that group or others can write, is refused by name.
+Do not trust it. Find out who wrote it, then remove it by hand.
+
+The clients file is written whole each time. Entries made by hand are kept, with their
+certificate fields. Comments are not. Do not edit the file while a `hades user` command
+runs, because the edit can be lost.
 
 ## Configuration traps worth knowing before you hit them
 

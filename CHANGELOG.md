@@ -19,6 +19,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades user add`, `list`, `transfer`, `rotate` and `remove` (s35): one ArangoDB
+  account and one private database for each MCP client. It is a CLI command only,
+  run as root on the backend host against ArangoDB's own socket, and it refuses
+  files and folders that anyone else could have written. `add` shuts the shared
+  account out before it makes the database, and the same command finishes a run
+  that stopped. It takes over no account or database that it did not make, and it
+  drops no database. In the users folder it writes the password files, a record of
+  an unfinished setup and a record of a database whose user was removed. It also
+  writes the token file and rewrites the clients file, without its comments.
+  `list` exits non-zero when something differs from what ArangoDB holds. The
+  runbook is in `deploy/systemd/README.md`.
 - Search through an ArangoDB vector index (s32). Once a vector collection holds
   `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
   ingest builds an index on it, rebuilds it when the collection has doubled or
@@ -250,6 +261,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- The messages for a bad MCP clients file no longer repeat what the file holds,
+  such as an unknown key, a wrong value or a `default_db` (s35). They name the file,
+  the client or the entry's position, and the rule. The daemon writes them to its
+  log at startup, and a token may have been pasted into the wrong field. The same
+  files load as before.
 - Collection names, document keys, document and index ids, and database names
   are checked and percent-encoded before they enter an ArangoDB request path, so
   a caller's `..`, `/`, `?` or `#` cannot change which resource is addressed
