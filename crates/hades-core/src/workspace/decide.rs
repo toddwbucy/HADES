@@ -1,8 +1,8 @@
 //! Decisions on a proposal, and the graph rows they write (g8).
 //!
 //! This is the one place where a proposal reaches a graph. A commit writes what
-//! `graph_rows` builds and nothing else, so no field of a draft can choose a
-//! collection, a key or an author.
+//! `graph_rows` builds and nothing else. A draft chooses which authored graph
+//! that is, and never a key, a stamp or an author.
 
 use serde_json::{Value, json};
 
@@ -110,13 +110,8 @@ impl NodeDraft {
             .iter()
             .enumerate()
             .map(|(i, link)| {
-                let data = json!({
-                    "relation": link.relation,
-                    "text": link.text,
-                    "evidence": proposal.evidence,
-                    "inferred": self.inferred,
-                    "rationale": self.rationale,
-                });
+                let why = (self.inferred, self.rationale.as_deref());
+                let data = edge_data(&link.relation, &link.text, proposal, why);
                 let key = format!("{key}-l{}", i + 1);
                 kg_edge_row(&key, &from, &link.to, &data, stamp.clone())
             })
@@ -130,19 +125,31 @@ impl NodeDraft {
 
 impl EdgeDraft {
     fn rows(&self, proposal: &Proposal, stamp: &Value) -> Result<GraphRows, HandlerError> {
-        let data = json!({
-            "relation": self.relation,
-            "text": self.text,
-            "evidence": proposal.evidence,
-            "inferred": self.inferred,
-            "rationale": self.rationale,
-        });
+        let why = (self.inferred, self.rationale.as_deref());
+        let data = edge_data(&self.relation, &self.text, proposal, why);
         let edge = kg_edge_row(&proposal.key, &self.from, &self.to, &data, stamp.clone())?;
         Ok(GraphRows {
             nodes: Vec::new(),
             edges: vec![edge],
         })
     }
+}
+
+/// The fields of every edge a commit writes, a note's link or an edge of its
+/// own. `why` is the draft's `inferred` and `rationale`.
+fn edge_data(
+    relation: &str,
+    text: &str,
+    proposal: &Proposal,
+    (inferred, rationale): (bool, Option<&str>),
+) -> Value {
+    json!({
+        "relation": relation,
+        "text": text,
+        "evidence": proposal.evidence,
+        "inferred": inferred,
+        "rationale": rationale,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +871,30 @@ mod tests {
                 ),
             )
             .await;
+        }
+
+        // ArangoDB returns the cited entries in no order of ours. Only the last
+        // is not as it was read. With three, one past the first is as it was.
+        let note = |n: u64, text: &str| json!({"_key": format!("{WS}-{n}"), "text": text});
+        let copy = |n: u64| json!({"entry": format!("{WS}-{n}"), "text": "t"});
+        for last in [2, 3] {
+            let cited: Vec<String> = (1..=last).map(|n| format!("{WS}-{n}")).collect();
+            let draft = json!({"kind": "node", "label": "Claim", "evidence": cited});
+            let copies: Value = (1..=last).map(copy).collect();
+            let kept = (1..last).rev().map(|n| note(n, "t"));
+            let changed: Value = std::iter::once(note(last, "u"))
+                .chain(kept.clone())
+                .collect();
+            for (live, happened) in [(changed, "changed"), (kept.collect(), "was removed")] {
+                refused_inside(
+                    held(draft.clone(), copies.clone(), json!({})),
+                    vec![live_workspace(), cursor(live)],
+                    &format!(
+                        "proposal '{id}' cites entry '{WS}-{last}', which {happened} after revision 1 was recorded"
+                    ),
+                )
+                .await;
+            }
         }
     }
 
