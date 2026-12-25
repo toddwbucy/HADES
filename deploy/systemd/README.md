@@ -644,7 +644,8 @@ the daemon. If no client is left, it does not start until one is added.
 
 HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
 `none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
-unless the report names another account that does. When another user in the clients file
+unless the report names another account that does. The report does not name the account
+of the nightly backups, which can read every database. When another user in the clients file
 reaches it, the command sets an explicit `none` for that account on this one database,
 also when the access comes from a grant, `ro` or `rw`, on `*` or on `_system`. It does so
 only when it can read the mark and the mark names no other owner. If not, the report
@@ -1142,7 +1143,10 @@ read, and both would want port 8088 on the tunnel's local end.
   backs that database up or deletes its older backups while the mark is there.
 - **Who can read them.** Only root. Folders are `0700` and files `0600`.
 - **After a database is deleted.** Its newest good backup and its export stay until a
-  person removes them. That holds for the database of a removed user too.
+  person removes them. That holds for the database of a removed user too. **Do not use
+  the name again before you have what you need from them.** A new database under the
+  same name, also one that `hades user add` makes, counts as the old one: the next run
+  replaces the export, and the new backups push the old ones out.
 - **Runbook.** Install, daily use, restore and the drill are in
   [Backups and restore on the backend host](../../docs/operations/backend-backup-restore.md).
 

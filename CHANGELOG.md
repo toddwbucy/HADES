@@ -36,7 +36,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   database name that cannot be a segment of a request path, such as `..` or one
   with a `/`, is refused before a request with it is sent. When a database is
   deleted, its newest good backup and its export stay until a person removes them,
-  and `run` and `check` name it under `gone`.
+  and `run` and `check` name it under `gone`. A new database under the same name
+  counts as the old one, and its backups replace the old ones in time.
   `scripts/test_isolated_database.py --backup` proves the script in CI on a real
   ArangoDB with logins on. Install, restore and the restore drill are in
   `docs/operations/backend-backup-restore.md`.

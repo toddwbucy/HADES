@@ -20,8 +20,9 @@ All of it runs as root, so these rules hold everywhere below:
 - A copy that no comparison has passed is no database to back up. restore marks
   its target in the backup folder before it makes it, and takes the mark away
   after a clean comparison. run backs up no name with a mark, and says so.
-- The newest good backup of every database stays, and so does its export, also
-  when the database is gone. Only a person deletes a last copy.
+- The newest good backup of every database stays, also when the database is gone.
+  Then its export stays too, until a person removes both. Only names are compared:
+  a new database under the old name counts as the old one.
 - Only init-account and restore change anything on the server. init-account sets
   one account's password and grants. restore writes into a database that it made
   in the same call, and into no other.
@@ -1445,7 +1446,7 @@ def recorded(status: dict, what: str) -> Iterator[None]:
     """
     try:
         yield
-    except (OSError, FolderError, ExportError, Refused) as error:
+    except (OSError, FolderError, DumpError, Refused) as error:
         problem = f"{what}: {describe(error)}"
         # The start and the end of a run can fail on the same folder.
         if problem not in status["prune_errors"]:
@@ -1514,6 +1515,27 @@ def last_copies(items: list[Backup], existing: set[str]) -> dict[str, str]:
     return copies
 
 
+def keep_beside_damaged(status: dict, items: list[Backup], doomed: list[Backup], existing: set[str]) -> list[Backup]:
+    """The plan without the older good backups of a gone database whose last one is damaged.
+
+    A manifest that can be read says nothing of the dump beside it. Nothing will
+    make another backup of this database, so the last one is read in full before
+    the older ones go (s33). That is once for each: then there is nothing older.
+    """
+    for database in sorted({b.database for b in doomed if b.ok} - existing):
+        good = [b for b in items if b.ok and b.database == database]
+        whole = False
+        for last in (b for b in good if b not in doomed):
+            with recorded(status, f"runs/{last.run}/{last.path.name}"):
+                found = check_files(last.path)
+                if found["changed"] or found["missing"] or found["extra"]:
+                    raise DumpError("it does not match its manifest, so the older backups of this database stay")
+                whole = True
+        if not whole:
+            doomed = [b for b in doomed if b not in good]
+    return doomed
+
+
 def prune_failed(cfg: Config, status: dict, unproven: set[str]) -> None:
     """Before a run: delete what failed runs left, the last one's too (s33).
 
@@ -1550,6 +1572,7 @@ def prune_old(cfg: Config, status: dict, run: str, existing: set[str], unproven:
             with recorded(status, "runs"):
                 raise FolderError(ALL_GONE)
             doomed = [b for b in doomed if b.database in existing]
+        doomed = keep_beside_damaged(status, items, doomed, existing)
         delete_backups(cfg, status, doomed)
         delete_empty_runs(cfg, status, run)
 

@@ -342,6 +342,10 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
   the export **stay until a person removes them**
   ([how](#remove-the-last-copy-of-a-deleted-database)). They take disk space, and
   they hold everything that was in the database.
+- Before those older backups go, the run reads the newest one in full. If it does not
+  match its manifest, all of them stay, and each run exits 1 and names it under
+  `prune_errors`. Try the older ones with `verify --run <run id>`. When one of them is
+  whole, move the damaged folder out of the backup folder.
 - Nothing is deleted under a name with a mark in `unfinished-restores`
   ([4.3](#43-if-it-stopped)).
 
@@ -357,11 +361,11 @@ deleted the last database of the host and made no other, it comes every day unti
 make one or [remove the last copies](#remove-the-last-copy-of-a-deleted-database).
 
 **An empty database under an old name counts as that database.** If somebody makes
-`alpha_kb` again on a new server and it is not restored, the next run takes the empty
+`alpha_kb` again, by `hades user add` too, and it is not restored, the next run takes the empty
 one as a good database. Its export replaces the old export at once, and its backup
 replaces one of the same date. From then on its backups take the slots, and after
 about four weeks the last backup of the real one is gone. Nothing warns of this. So
-restore first, and [copy the backup out](#keep-a-backup-for-longer) when a name was
+restore first, take another name for a new database, and [copy the backup out](#keep-a-backup-for-longer) when a name was
 made again by mistake.
 
 **A backup whose manifest cannot be read** is kept, because it may be the last
@@ -426,19 +430,28 @@ Read all of this first, with the real name in place of `<gone-database>`:
 4. **Whether somebody still wants a copy.** If so, stop here and
    [copy it out](#keep-a-backup-for-longer) first.
 
-A folder has the name of its database, but every character that is not a letter, a
-digit, `_`, `-` or `~` is written as `%` and two hex digits.
-
-Then delete the export, and after it the backup folder of each run that step 2 showed.
-Set the folder name and the run id, and read both before you press Enter. As they
-stand here, the lines find nothing. Repeat the `RUN` line and the last one for each run:
+Then set the name once. The second line must print it. If it prints nothing, the name
+is not under `gone`: stop, because it may be mistyped, or the name of a live database.
 
 ```sh
 GONE='<gone-database>'
+hades-backup check | python3 -c 'import json, sys; print(*[n for n in json.load(sys.stdin)["data"]["gone"] if n == sys.argv[1]])' "$GONE" | grep .
+```
+
+Delete the export first. Once the backups are gone, nothing names an export that is
+left. Then delete the backup folder of each run that step 2 showed with `"ok": true`:
+repeat the `RUN` line and the last one for each. A failed backup goes by itself at the
+next run.
+
+```sh
 RUN='<run id>'
 rm -r -- "/var/backups/hades/export/${GONE:?}"
 rm -r -- "/var/backups/hades/runs/${RUN:?}/${GONE:?}"
 ```
+
+A folder has the name of its database, but every character that is not a letter, a
+digit, `_`, `-` or `~` is written as `%` and two hex digits. For such a name, type the
+folder's name in place of `${GONE:?}`.
 
 Do not do this while a run is going on. The next run removes a run folder that is
 empty then. Look again: `list` for that name shows no backup, and `check` no longer
@@ -613,7 +626,8 @@ large collection is not measured. Until then a search compares every vector, and
 report it. Once you may read the copy ([4.4](#44-look-at-the-copy)), `hades db
 index-status` shows the state. If the index is missing or stays unusable,
 `hades db create-index`, run on the restored database with a login that has `rw` on
-it, builds it.
+it, builds it. If it answers `failed`, run it once more. A collection with fewer than
+2,000 vectors gets an index only with `--force`, and is searched without one.
 
 **Who can open the copy, at each point:**
 
@@ -819,7 +833,7 @@ of a copy is the live one. So go through all the checks, with the real name in p
 of `<name-to-remove>`. **A check that is not met means stop:** remove nothing until
 you know why.
 
-Set the name once, and use the same shell for checks 1 and 2. The second line must
+Set the name once, and use the same shell to the end of this section. The second line must
 print the name, and nothing else. If it prints nothing, no such database exists: the
 name is mistyped, or the placeholder is still there. Stop, because the checks below
 would then pass and prove nothing:
@@ -857,7 +871,7 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
    rootcurl 'http://localhost/_api/user/laptop/database?full=true'
    ```
 
-   In each answer the `permission` of `<name-to-remove>` must be `none`. Any `ro` or
+   In each answer the `permission` of the name to remove must be `none`. Any `ro` or
    `rw` means that it may be in use. `undefined` is not enough.
 
 4. **You can show who made it.** ArangoDB does not tell. For a copy, one of these
@@ -866,7 +880,7 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
    came from:
 
    ```sh
-   cat '/var/backups/hades/unfinished-restores/<name-to-remove>'
+   cat "/var/backups/hades/unfinished-restores/${NAME:?}"
    ```
 
    Then look at what is in it. An empty copy has an empty `result`. A loaded one has
@@ -874,7 +888,7 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
    live database can have the same ones, so this alone is no proof:
 
    ```sh
-   rootcurl 'http://localhost/_db/<name-to-remove>/_api/collection?excludeSystem=true'
+   rootcurl "http://localhost/_db/${NAME:?}/_api/collection?excludeSystem=true"
    ```
 
 **What is different:**
@@ -904,16 +918,25 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
   it is, or see the first point for an empty copy that was not closed. Then remove it,
   and do the restore again.
 - **The database of a user that `hades user remove` removed.** The first command of
-  check 2 names its record, `/etc/hades/users/<database>.left.json`, and only that. In
+  check 2 names its record, `/etc/hades/users/<database>.left.json`, and only that. For
+  check 3, `hades` has its `none` already. Other accounts may show `undefined`: close
+  the database to each of them with a `PUT` of `{"grant":"none"}`, and read again. In
   place of check 4, that record names the removed user. After the delete, remove the
   record too, or `hades user list` goes on naming the database.
 
-Only when every check is met: put the name in place of `<name-to-remove>`, and read
-it once more. As it stands here the line is a syntax error and does nothing.
+Only when every check is met, print the name and read it once more:
 
 ```sh
-rootcurl -X DELETE http://localhost/_api/database/<name-to-remove>
+echo "${NAME:?}"
 ```
+
+Then delete that database. Without a name the line stops with an error and does nothing:
+
+```sh
+rootcurl -X DELETE "http://localhost/_api/database/${NAME:?}"
+```
+
+Run `unset NAME` after it, so that no later line can use the name again.
 
 It answers `{"error":false,"code":200,"result":true}`. Remove a copy soon after you
 are done with it. It takes space, and each night backs it up as a database of its

@@ -78,7 +78,8 @@ class BackupTest(unittest.TestCase):
         (folder / "dump" / "data").write_text("data")
         if ok:
             (folder / "manifest.json").write_text(json.dumps(
-                {"database": database, "finished": when.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+                {"database": database, "finished": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "files": {"dump/data": hashlib.sha256(b"data").hexdigest()}}))
         return folder
 
 
@@ -2071,6 +2072,27 @@ class PruneTest(BackupTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         self.assertEqual(self.assert_last_copies_stay(exports, beta_kb=ancient).returncode, 0)
 
+    def test_a_damaged_last_copy_does_not_cost_the_older_ones(self):
+        for harm in ("missing", "changed", "no list"):
+            with self.subTest(harm=harm):
+                self.fx = self.fixture()
+                (newest, older), _ = self.gone_database()
+                if harm == "missing":
+                    (newest / "dump" / "data").unlink()
+                elif harm == "changed":
+                    (newest / "dump" / "data").write_text("dat4")
+                else:
+                    self.change(newest / "manifest.json", files={})
+                for _ in range(2):
+                    self.assertEqual(self.fx.run("run").returncode, 1)
+                    self.assertEqual((newest.exists(), older.exists()), (True, True))
+                    [error] = self.status()["prune_errors"]
+                    self.assertIn(f"runs/{newest.parent.name}/beta_kb: ", error)
+                # A person looked, and took the damaged one away.
+                shutil.rmtree(newest)
+                self.assertEqual(self.fx.run("run").returncode, 0)
+                self.assertTrue(older.exists())
+
     def test_what_a_person_removed_is_no_longer_told(self):
         backups, exports = self.gone_database()
         for folder in (*backups, exports / "beta_kb"):
@@ -2120,6 +2142,16 @@ class PruneTest(BackupTest):
         for _ in range(2):
             self.assertEqual(self.fx.run("run").returncode, 0)
             self.assertEqual(self.assert_last_copies_stay(exports, beta_kb=old["beta_kb"][0]).returncode, 0)
+
+    def test_a_run_that_was_stopped_does_not_hide_that_every_database_is_gone(self):
+        self.lost_host({"new_kb": BETA})
+        tool = load_tool()
+        # Stopped after new_kb has a backup, and before the pruning looks.
+        with mock.patch.object(tool, "prune_old", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_here(tool).returncode, 1)
+        self.assertIsNone(self.run_record()["all_gone"])
+        done = self.fx.run("check")
+        self.assertEqual((done.returncode, self.fx.data(done)["all_gone"]), (1, True))
 
     def test_the_check_does_not_fail_for_good_when_few_backups_are_kept(self):
         # Then each run deletes the backup before its own, and the kept ones of the

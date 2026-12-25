@@ -422,7 +422,8 @@ class BackupContract(unittest.TestCase):
         with self.check(14, "a database that is gone keeps its last backup and fails neither run nor check"):
             before, manifest = self.newest(self.c)
             self.ask(root, "DELETE", f"/_api/database/{self.c}")
-            status = self.backup("run")
+            # No day of grace, so that only the rule for the last one keeps it.
+            status = self.backup("run", HADES_BACKUP_KEEP_GONE_DAYS="0")
             self.assertEqual((status["ok"], status["gone"]), (True, {self.c: manifest["finished"]}))
             self.assertEqual(self.backup("check")["gone"], {self.c: manifest["finished"]})
             self.assertEqual(self.newest(self.c), (before, manifest))
