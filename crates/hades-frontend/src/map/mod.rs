@@ -2,14 +2,19 @@
 //! user's home folder into map entries.
 //!
 //! Only names, sizes, times, device and inode numbers leave this module. No
-//! file is opened for its content but the ignore files and the settings file,
-//! because those decide what leaves the machine.
+//! file is opened for its content but the ignore files, the settings file and
+//! git's configuration files, because those decide what leaves the machine.
 
 mod settings;
 mod walk;
 
 use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+use anyhow::Context;
 
 /// Folder names that are closed wherever they are: the ingest walker's list,
 /// so the map and an ingest of one tree skip the same folders.
@@ -25,7 +30,47 @@ pub const SKIP_DIRS: &[&str] = &[
     "build",
 ];
 
-/// The folder the map stands for: the one the flag names, or else the value of
+/// The most that is read of one file: the settings, git's configuration, or an
+/// ignore file.
+const MAX_READ: u64 = 1024 * 1024;
+
+/// Reads a file that the user's own configuration names. `None` when there is
+/// none.
+///
+/// A link is followed, because the user chose the path. O_NONBLOCK: a pipe
+/// opens at once instead of waiting for a writer, and [`read_capped`] then
+/// refuses it.
+fn read_configured(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    let bytes = match opened {
+        Ok(file) => read_capped(file),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => Err(error.into()),
+    };
+    bytes
+        .map(Some)
+        .with_context(|| format!("{} cannot be read", path.display()))
+}
+
+/// Type and size are taken from the open file, so nothing can be put in its
+/// place in between.
+fn read_capped(file: File) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(file.metadata()?.is_file(), "it is not a regular file");
+    let mut bytes = Vec::new();
+    file.take(MAX_READ + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_READ,
+        "it is longer than {MAX_READ} bytes, the most that is read"
+    );
+    Ok(bytes)
+}
+
+/// The folder the map stands for:the one the flag names, or else the value of
 /// `HOME` that the caller passes in. g10's viewer calls this to find a file on
 /// disk.
 pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
@@ -40,6 +85,57 @@ pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Resul
     // Its value is not repeated: the user did not type it.
     anyhow::ensure!(home.is_dir(), "HOME does not name a folder");
     Ok(home)
+}
+
+/// What the tests of this module's files share.
+#[cfg(test)]
+mod testing {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Takes every right off a path, and puts the mode back on drop, so a
+    /// failed assertion leaves nothing that cannot be deleted.
+    pub struct Locked(PathBuf, u32);
+
+    impl Locked {
+        pub fn new(path: PathBuf) -> Self {
+            let mode = std::fs::metadata(&path).unwrap().mode();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+            Self(path, mode)
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(self.1));
+        }
+    }
+
+    /// Root reads a file of mode 000, so those tests prove nothing as root.
+    pub fn is_superuser() -> bool {
+        // SAFETY: geteuid takes no argument and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    pub fn make_pipe(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `work` on a thread with a time limit: an open that waits for a
+    /// writer never comes back, and must fail its test without holding up the
+    /// others.
+    pub fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(work()));
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("it waits on the pipe")
+    }
 }
 
 #[cfg(test)]
