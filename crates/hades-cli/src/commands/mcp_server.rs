@@ -57,9 +57,14 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
-#[cfg(test)]
-use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
+#[cfg(test)]
+use hades_core::service::{DatabaseScope, WorkspaceGrant};
+#[cfg(test)]
+use hades_core::workspace::CallerRole;
+use hades_core::workspace::{
+    DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp, WriteRequest,
+};
 
 use super::mcp_accounts::{Account, AccountSet};
 use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
@@ -143,8 +148,27 @@ impl ClientPolicies {
                 // client that names an account must never end up with it: that
                 // would read as `hades` without a word (s34). Checked here,
                 // where the authority is built, whatever the caller passed.
-                let account = match &client.arango_user {
-                    Some(user) => {
+                let account = match (&client.agent_of, &client.arango_user) {
+                    // An agent runs as its user (g8), so the login must be the
+                    // one of that entry's account.
+                    (Some(user), _) => {
+                        let login = clients
+                            .clients()
+                            .iter()
+                            .find(|c| c.name == *user)
+                            .and_then(|c| c.arango_user.as_deref());
+                        let account = accounts
+                            .for_client(&client.name)
+                            .filter(|account| login == Some(account.user.as_str()));
+                        Some(account.with_context(|| {
+                            format!(
+                                "MCP client '{}' is an agent of '{user}', but no login was \
+                                 loaded for that user's account",
+                                client.name
+                            )
+                        })?)
+                    }
+                    (None, Some(user)) => {
                         let account = accounts
                             .for_client(&client.name)
                             .filter(|account| account.user == *user);
@@ -156,13 +180,14 @@ impl ClientPolicies {
                             )
                         })?)
                     }
-                    None => None,
+                    (None, None) => None,
                 };
                 let mut policy = policy_for(endpoint, client)?;
-                // An account client is held to its own name by its scope. Every
-                // other client is told which names are taken, so it cannot
-                // create a user's database on the shared login (g7, s34).
-                if client.arango_user.is_none() {
+                // An account client and its agents are held to its own name by
+                // their scope. Every other client is told which names are
+                // taken, so it cannot create a user's database on the shared
+                // login (g7, s34, g8).
+                if client.user().is_none() {
                     policy.reserved_databases = owned.clone();
                 }
                 let authority = Authority {
@@ -253,7 +278,7 @@ impl ClientPolicies {
     }
 
     /// The databases that belong to a client with an account (g7), which
-    /// `PoolCache` serves to nobody else.
+    /// `PoolCache` serves to nobody but that client and its agents (g8).
     pub fn owned_databases(&self) -> Vec<String> {
         account_databases(&self.clients)
     }
@@ -623,7 +648,8 @@ pub(crate) struct Authority {
     /// only from there, so no request byte can choose or widen it.
     pub default_db: Option<String>,
     /// The ArangoDB login the client's calls run as (s34). `None` is the
-    /// shared login, and only for a client whose entry names no account.
+    /// shared login, and only for a client whose entry names neither an account
+    /// nor a user it is an agent of (g8).
     pub account: Option<Arc<Account>>,
 }
 
@@ -1372,6 +1398,206 @@ struct TaskUpdateArgs {
     remove_tags: Option<Vec<String>>,
 }
 
+// The workspace tools (g8). None of these types has a field for the caller:
+// the service layer sets it from the credential.
+
+/// Shared doc texts of the workspace arguments.
+macro_rules! workspace_field_doc {
+    () => {
+        "A workspace id, as workspace_list and workspace_create return it."
+    };
+}
+macro_rules! request_id_field_doc {
+    () => {
+        "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential \
+         with the event of the call. The same id with other arguments is refused with CONFLICT on \
+         every workspace tool and in every workspace. A call that changes nothing leaves no \
+         event, and its request_id is not remembered."
+    };
+}
+macro_rules! label_field_doc {
+    () => {
+        "Free text such as a model name, at most 200 bytes. Stored as a label on the event of \
+         the call and on each entry it adds, never as identity."
+    };
+}
+macro_rules! entry_field_doc {
+    () => {
+        "An entry id, as workspace_add and workspace_state return it."
+    };
+}
+macro_rules! revision_field_doc {
+    () => {
+        "The entry's revision, as workspace_state reports it."
+    };
+}
+macro_rules! after_field_doc {
+    () => {
+        "The more value of the page before. Omitted: the first page. more is null on the last page."
+    };
+}
+macro_rules! limit_field_doc {
+    () => {
+        "The most rows of one page, 1 to 500 (default 100)."
+    };
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "True returns the discarded workspaces in place of the live ones. Default false."
+    )]
+    discarded: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceStateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The kinds of entry returned. Omitted: every kind.")]
+    kinds: Option<Vec<EntryKind>>,
+    #[schemars(description = "True returns the removed entries too. Default false.")]
+    removed: Option<bool>,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceHistoryArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceCreateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(
+        description = "The workspace's name, 1 to 200 bytes. Spaces at its ends are dropped."
+    )]
+    name: String,
+    #[schemars(description = "What the workspace is for, at most 2000 bytes. Omitted: empty.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRenameArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(
+        description = "The new name, 1 to 200 bytes. Spaces at its ends are dropped. Omitted: unchanged."
+    )]
+    name: Option<String>,
+    #[schemars(description = "The new purpose, at most 2000 bytes. Omitted: unchanged.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceAddArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The entries, each an item, a pin or a note.")]
+    entries: Vec<NewEntry>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceChangeArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+    #[schemars(
+        description = "An item's new excerpt, at most 12000 bytes. Omitted: unchanged. Only an item holds one."
+    )]
+    excerpt: Option<String>,
+    #[schemars(
+        description = "A pin's new note, at most 12000 bytes. Omitted: unchanged. Only a pin holds one."
+    )]
+    note: Option<String>,
+    #[schemars(description = "A pin's seen flag. Omitted: unchanged. Only a pin holds one.")]
+    seen: Option<bool>,
+    #[schemars(
+        description = "A note's new text, 1 to 12000 bytes. Omitted: unchanged. Only a note holds one."
+    )]
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRemoveArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+}
+
+/// For discard, restore and delete, which name a workspace and nothing in it.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceOnlyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+}
+
+/// The command of a workspace write. The caller stays empty: the service layer
+/// sets it from this request's transport authority (g8).
+fn workspace_write(request_id: String, label: Option<String>, operation: WriteOp) -> DaemonCommand {
+    DaemonCommand::WorkspaceWrite(WriteRequest {
+        request_id,
+        label,
+        operation,
+        caller: None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // The MCP server
 // ---------------------------------------------------------------------------
@@ -1558,6 +1784,15 @@ fn figure_result(mut resp: DaemonResponse) -> Result<CallToolResult, McpError> {
 const _: () = assert!(
     hades_core::figures::FIGURE_BASE64_BUDGET + 32 * 1024 <= MAX_RESPONSE,
     "db_figure's base64 budget leaves no room for its text block"
+);
+
+// A workspace page must fit under the cap too (g8). The store bounds the page as
+// JSON, and `run` sends that JSON as a string, whose escaping at most doubles a
+// byte. The few bytes of the envelope around it need no room of their own: a
+// row's ids, times and field names are never escaped, so no page doubles whole.
+const _: () = assert!(
+    2 * hades_core::workspace::MAX_REPLY_BYTES <= MAX_RESPONSE,
+    "a full workspace page can pass the response cap once it is escaped"
 );
 
 #[tool_router]
@@ -2089,6 +2324,252 @@ impl HadesMcpServer {
         )
         .await
     }
+
+    // One tool for each workspace operation (g8). Which credential may call
+    // which is the service's to say, so every client is shown all eleven.
+
+    #[tool(
+        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
+    )]
+    async fn workspace_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_list",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::List {
+                    discarded: a.discarded.unwrap_or(false),
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database."
+    )]
+    async fn workspace_state(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceStateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_state",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::State {
+                    workspace: a.workspace,
+                    kinds: a.kinds.unwrap_or_default(),
+                    removed: a.removed.unwrap_or(false),
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The events of one workspace, oldest first: each write with the credential that made it, its role, the user it acts for, the time, the request and its result. Each event carries the hash of the one before it. At most limit events a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. A deleted workspace returns one event, the delete."
+    )]
+    async fn workspace_history(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceHistoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_history",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::History {
+                    workspace: a.workspace,
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT."
+    )]
+    async fn workspace_create(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceCreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Create {
+            name: a.name,
+            purpose: a.purpose.unwrap_or_default(),
+        };
+        self.run(
+            "workspace_create",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes a workspace's name, its purpose, or both. Refused: a discarded workspace, and a call that names neither."
+    )]
+    async fn workspace_rename(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Rename {
+            workspace: a.workspace,
+            name: a.name,
+            purpose: a.purpose,
+        };
+        self.run(
+            "workspace_rename",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in a collection whose name holds only ASCII letters, digits, _ and -, and does not start with _ or hades_. A pointer to a row whose key is . or .. is refused. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries."
+    )]
+    async fn workspace_add(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Add {
+            workspace: a.workspace,
+            entries: a.entries,
+        };
+        self.run(
+            "workspace_add",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry."
+    )]
+    async fn workspace_change(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceChangeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Change {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+            excerpt: a.excerpt,
+            note: a.note,
+            seen: a.seen,
+            text: a.text,
+        };
+        self.run(
+            "workspace_change",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT."
+    )]
+    async fn workspace_remove(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Remove {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+        };
+        self.run(
+            "workspace_remove",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it."
+    )]
+    async fn workspace_discard(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Discard {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_discard",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(description = "Brings a discarded workspace back into workspace_list.")]
+    async fn workspace_restore(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Restore {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_restore",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing."
+    )]
+    async fn workspace_delete(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_delete",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceDecide(DecideRequest {
+                request_id: a.request_id,
+                label: a.label,
+                operation: DecideOp::Delete {
+                    workspace: a.workspace,
+                },
+                caller: None,
+            }),
+        )
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2139,6 +2620,15 @@ impl ServerHandler for HadesMcpServer {
              into the same graph. It returns a job id at once, because ingests \
              run for minutes, and `ingest_status` reports progress. Files \
              nothing claims are listed under `unrouted` rather than skipped.\n\n\
+             Workspaces: a workspace is scratch space in a database, kept in the hades_ws_ \
+             collections. workspace_list, workspace_state and workspace_history read it. \
+             workspace_create, workspace_rename, workspace_add, workspace_change, \
+             workspace_remove, workspace_discard and workspace_restore write it, for a \
+             credential with its own database account and for an agent of one. \
+             workspace_delete is held for the credential that owns the database. Each write \
+             is recorded with the credential that made it and the user it acts for. An \
+             agent's credential writes workspaces only: task_create, task_update and every \
+             provisioning tool are refused to it.\n\n\
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
              purge, insert and graph drop are unavailable. `create_database`, \
              `db_schema_init`, `ingest_start`, and `kg_*` writes need provisioning, \
@@ -3432,6 +3922,315 @@ mod tests {
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
     }
 
+    // --- an agent of a user (g8) -------------------------------------------
+
+    /// The user `alpha` on the account `alpha-login`, its agent `reader`, and
+    /// `beta` with neither.
+    fn a_user_and_its_agent() -> ClientSet {
+        ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha-login")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha")
+    }
+
+    #[test]
+    fn an_agent_gets_its_users_database_and_login() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec!["/srv/hades-ingest".into()],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let reader = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(
+            reader.account.as_ref().map(|a| a.user.as_str()),
+            Some("alpha-login")
+        );
+        // The agent is held by its scope, as its user is. The names are for the
+        // client that has neither.
+        assert!(reader.policy.reserved_databases.is_empty());
+        assert_eq!(
+            policies
+                .authorize("tok-b", None)
+                .unwrap()
+                .policy
+                .reserved_databases,
+            vec!["alpha_kb".to_string()]
+        );
+        assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+
+        assert_eq!(reader.policy.role, CallerRole::Agent);
+        assert_eq!(reader.policy.workspace, WorkspaceGrant::Write);
+        assert_eq!(reader.policy.acts_for.as_deref(), Some("alpha"));
+        assert_eq!(reader.policy.caller.as_deref(), Some("reader"));
+        assert!(!reader.policy.allow_provisioning);
+        assert_eq!(
+            reader.policy.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+    }
+
+    /// Two users and an agent of each, from the files an operator writes to the
+    /// authority of a request (g8). With one user, code that gave an agent some
+    /// user's database or login would look right.
+    #[test]
+    fn each_agent_gets_its_own_users_database_and_login() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for account in ["login-a", "login-b"] {
+            let path = dir.path().join(format!("{account}.password"));
+            std::fs::write(&path, format!("pw-{account}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let entry = |name: &str, rest: &str| {
+            let hash: String = Sha256::digest(format!("tok-{name}"))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+        };
+        let entries = [
+            entry(
+                "laptop",
+                "    arango_user: login-a\n    default_db: laptop_kb\n",
+            ),
+            entry("reader", "    agent_of: laptop\n"),
+            entry(
+                "desk",
+                "    arango_user: login-b\n    default_db: desk_kb\n",
+            ),
+            entry("scout", "    agent_of: desk\n"),
+        ];
+        // Users first, agents first, and each user before the other.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            let file = dir.path().join("mcp-clients.yaml");
+            let body = order.map(|i| entries[i].as_str()).concat();
+            std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+            let clients = ClientSet::load(&file).unwrap();
+            let accounts = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+            // Two accounts, whatever number of clients logs in to them.
+            assert_eq!(accounts.len(), 2);
+            let policies =
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+
+            use CallerRole::{Agent, Person};
+            use WorkspaceGrant::{Decide, Write};
+            for (name, role, workspace, user, database, login) in [
+                ("laptop", Person, Decide, "laptop", "laptop_kb", "login-a"),
+                ("reader", Agent, Write, "laptop", "laptop_kb", "login-a"),
+                ("desk", Person, Decide, "desk", "desk_kb", "login-b"),
+                ("scout", Agent, Write, "desk", "desk_kb", "login-b"),
+            ] {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                let at = format!("{name} in order {order:?}");
+                assert_eq!(got.policy.role, role, "{at}");
+                assert_eq!(got.policy.workspace, workspace, "{at}");
+                assert_eq!(got.policy.acts_for.as_deref(), Some(user), "{at}");
+                assert_eq!(got.policy.caller.as_deref(), Some(name), "{at}");
+                assert_eq!(
+                    got.policy.database_scope,
+                    DatabaseScope::Own(Some(database.into())),
+                    "{at}"
+                );
+                assert_eq!(got.default_db.as_deref(), Some(database), "{at}");
+                let account = got.account.unwrap();
+                assert_eq!(account.user, login, "{at}");
+                assert_eq!(account.password.expose(), format!("pw-{login}"), "{at}");
+            }
+
+            let held = |name: &str| {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                (got.account.unwrap(), got.default_db)
+            };
+            let (reader, scout) = (held("reader"), held("scout"));
+            assert_eq!(reader, held("laptop"));
+            assert_eq!(scout, held("desk"));
+            assert_ne!(reader.0, scout.0);
+            assert_ne!(reader.1, scout.1);
+        }
+    }
+
+    /// Without this an agent would run on the shared login, which `None` means.
+    #[test]
+    fn an_agent_with_no_loaded_login_stops_startup() {
+        for reader in [
+            None,
+            // Its user's entry name is not its user's account.
+            Some(("reader", "alpha", "pw-other")),
+            Some(("reader", "someone-else", "pw-other")),
+        ] {
+            let mut entries = vec![("alpha", "alpha-login", "pw-alpha")];
+            entries.extend(reader);
+            let error = ClientPolicies::new(
+                a_user_and_its_agent(),
+                &AccountSet::from_entries(&entries),
+                &ConnectionPolicy::agent_only(),
+            )
+            .err()
+            .expect("a missing login must stop startup");
+            assert_eq!(
+                format!("{error:#}"),
+                "MCP client 'reader' is an agent of 'alpha', but no login was loaded for that \
+                 user's account"
+            );
+        }
+    }
+
+    /// A certificate selects an entry and not the user behind it (g8, g9), so an
+    /// agent is not reached with its user's certificate, nor the user with its
+    /// agent's.
+    #[test]
+    fn a_certificate_selects_the_agent_or_its_user_and_never_both() {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let resolve = |clients: ClientSet| {
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap()
+        };
+        let policies = resolve(
+            a_user_and_its_agent()
+                .with_cert("alpha", a)
+                .with_cert("reader", b),
+        );
+        for (token, certificate, name, role, workspace) in [
+            (
+                "tok-r",
+                b,
+                "reader",
+                CallerRole::Agent,
+                WorkspaceGrant::Write,
+            ),
+            (
+                "tok-a",
+                a,
+                "alpha",
+                CallerRole::Person,
+                WorkspaceGrant::Decide,
+            ),
+        ] {
+            let got = policies.authorize(token, Some(&certificate)).unwrap();
+            assert_eq!(got.policy.caller.as_deref(), Some(name));
+            assert_eq!((got.policy.role, got.policy.workspace), (role, workspace));
+            assert_eq!(got.policy.acts_for.as_deref(), Some("alpha"));
+            assert_eq!(
+                got.policy.database_scope,
+                DatabaseScope::Own(Some("alpha_kb".into()))
+            );
+            assert_eq!(got.default_db.as_deref(), Some("alpha_kb"));
+            assert_eq!(got.account.unwrap().user, "alpha-login");
+        }
+
+        let refusal = |policies: &ClientPolicies, token: &str, certificate: Option<&_>| {
+            policies.authorize(token, certificate).err().unwrap()
+        };
+        let another = |client: &str, presented| Refused::CertificateOfAnother {
+            client: client.into(),
+            presented,
+        };
+        assert_eq!(refusal(&policies, "tok-r", Some(&a)), another("reader", a));
+        assert_eq!(refusal(&policies, "tok-a", Some(&b)), another("alpha", b));
+        assert_eq!(
+            refusal(&policies, "tok-r", None),
+            Refused::CertificateMissing {
+                client: "reader".into()
+            }
+        );
+
+        // The agent's entry lists none, and its user's lists one.
+        let policies = resolve(a_user_and_its_agent().with_cert("alpha", a));
+        let got = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(got.policy.role, CallerRole::Agent);
+        for presented in [a, b] {
+            assert_eq!(
+                refusal(&policies, "tok-r", Some(&presented)),
+                Refused::CertificateNotListed {
+                    client: "reader".into(),
+                    presented,
+                }
+            );
+        }
+    }
+
+    /// An agent runs in the pool its user runs in, `create_database` included:
+    /// that call never gets the `_system` context on the shared login, which
+    /// has no cached pool to be seen by (s34, g8).
+    #[tokio::test]
+    async fn an_agent_shares_its_users_pool_and_never_gets_the_creation_context() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec![],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        // Pinned to sockets nothing listens on, so no call can connect.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut config = test_config();
+        config.database.sockets.readonly = Some(socket("ro.sock"));
+        config.database.sockets.readwrite = Some(socket("rw.sock"));
+        config.database.sockets.fallback = false;
+        let pools = Arc::new(PoolCache::new(config, &[], vec!["mcp_".into()]).unwrap());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher {
+                pools: pools.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts
+            .extensions
+            .insert(policies.authorize("tok-r", None).unwrap());
+        let result = server
+            .create_database(
+                Extension(parts),
+                Parameters(CreateDatabaseArgs {
+                    name: "mcp_new".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            result.is_error == Some(true) && text.contains("ACCESS_DENIED"),
+            "{text}"
+        );
+        // The refused call went by the agent's own pool. The creation context
+        // is never cached, so with it this would be empty.
+        let held = (Some("alpha-login".to_string()), "alpha_kb".to_string());
+        assert_eq!(
+            pools.pools.read().await.keys().cloned().collect::<Vec<_>>(),
+            vec![held]
+        );
+
+        let mut entries = Vec::new();
+        for token in ["tok-a", "tok-r"] {
+            let authority = policies.authorize(token, None).unwrap();
+            let target = DbTarget {
+                named: None,
+                client_default: authority.default_db,
+                account: authority.account,
+            };
+            entries.push(pools.entry_for(&target).await.unwrap());
+        }
+        assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
+        assert_eq!(pools.pools.read().await.len(), 1);
+    }
+
     // --- database names ----------------------------------------------------
 
     #[test]
@@ -3620,7 +4419,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 26);
+        assert_eq!(listed.len(), 37);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3673,6 +4472,19 @@ mod tests {
                 "task_list",
                 "task_show",
                 "task_update",
+                // The workspace tools are listed for every client in the same
+                // way, and the service refuses by credential (g8).
+                "workspace_add",
+                "workspace_change",
+                "workspace_create",
+                "workspace_delete",
+                "workspace_discard",
+                "workspace_history",
+                "workspace_list",
+                "workspace_remove",
+                "workspace_rename",
+                "workspace_restore",
+                "workspace_state",
             ]
         );
     }
@@ -4000,7 +4812,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 37);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

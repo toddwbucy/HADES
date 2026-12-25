@@ -203,13 +203,25 @@ post-quantum key exchange only, so clients need OpenSSL 3.5 or later. Making
 the certificate and the hashes is in
 [MCP deployment](../../docs/mcp-deployment.md#clients-and-credentials).
 To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
-folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
-client; set neither without `HADES_MCP_BIND`, and see
+folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` stops startup while any
+entry has neither an account nor a user it is an agent of; set neither without
+`HADES_MCP_BIND`, and see
 [Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
 `HADES_MCP_REQUIRE_CLIENT_CERTS` requires a client certificate on every
 connection, `/healthz` included, and stops startup while any client in the clients
 file lists none; do not set it without `HADES_MCP_BIND` either, and see
 [Client certificates](../../docs/mcp-deployment.md#client-certificates).
+
+**An agent of a user gets its own entry, added by hand.** Make its token and hash as
+[Clients and credentials](../../docs/mcp-deployment.md#clients-and-credentials)
+shows. Add an entry with a name, `tier: read`, the hash and
+`agent_of: <the name of the user's entry>`, where that entry has an `arango_user`.
+The value is the entry's `name`, not its account. With
+`HADES_MCP_REQUIRE_CLIENT_CERTS` on, it also lists a certificate of its own. It
+gets no password file. Then restart the daemon. The agent's calls log in to ArangoDB as its user, so HADES's own checks
+are all that keep it from writing the user's graph. When you remove a user's entry,
+remove its agents' entries too, or the daemon does not start. See
+[Agent entries](../../docs/mcp-deployment.md#agent-entries).
 
 **Binding is not reaching.** If the host runs a firewall, a bind to a
 non-loopback address still needs that port opened, and testing from the server

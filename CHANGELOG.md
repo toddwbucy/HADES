@@ -19,6 +19,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Workspaces and agent entries (g8): a workspace is scratch space in a user's own
+  database, with items, pins and notes, a request id on every write and a
+  hash-chained history. Nothing in one is in the graph. The daemon gains
+  `workspace.read`, `workspace.write` and `workspace.decide`, the MCP endpoint gains
+  eleven `workspace_*` tools, and there are two new access tiers, `Workspace` and
+  `Commit`. A clients file entry may name with `agent_of` the user's entry it is an
+  agent of. An agent reads its user's database and writes workspaces there, and
+  every other write is refused to it, `task_create`, `task_update` and
+  `workspace_delete` included. A client with neither an `arango_user` nor an
+  `agent_of` only reads workspaces. `--mcp-require-accounts` accepts an agent entry.
+  In this build an agent's calls log in to ArangoDB as its user, so HADES's own
+  checks are the only wall between an agent and its user's graph. A pointer whose
+  collection or key cannot be part of a request path is refused when it is written.
+  A `hades` from before this change does not start with an `agent_of` in the
+  clients file: remove the whole agent entry before a rollback. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - Client certificates on the MCP endpoint (g9): a clients file entry may list
   the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
   last day of its stated lifetime with `cert_not_after`. That client then needs
