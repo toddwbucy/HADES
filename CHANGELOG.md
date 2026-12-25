@@ -19,6 +19,31 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Three palettes under `config/palettes/` (s52): `graph-relation`, `reading-v1`
+  and `content-kind`. A palette is a named list of two to seven highlight kinds,
+  each with a label, a color, a meaning and one of four commit effects.
+  `hades_core::palette` checks a palette file and refuses a broken one whole,
+  with the reason.
+- `hades --db <name> schema palette <file> [--default]` (s52) adds a palette file
+  to a database as a row of `hades_schema`. The kinds of a version never change.
+  The first palette of a database is its default, and `--default` moves the
+  mark. A database holds at most 50. It is in the CLI only. See
+  `docs/declarative-schema.md`, section 4.2.
+- `hades user add` (s52) gives the database it makes the three palettes of
+  `config/palettes/`, with `graph-relation` as the default. They are built into
+  the binary and applied right after the schema. A database that exists already
+  gets them with `schema palette`.
+- A workspace names its palette (s52). `workspace.write` `create` takes an
+  optional `palette` and `palette_version`, and a workspace made without them
+  gets the database's default. `workspace.read` gains `palette` and
+  `palette_list`, and `workspace.decide` gains `palette_set`, which an agent's
+  credential is refused. `list`, `state` and the two receipts say the palette.
+  See `docs/daemon-protocol.md`.
+- The MCP tools `workspace_palette`, `workspace_palette_list` and
+  `workspace_palette_set` (s52), and the arguments `palette` and
+  `palette_version` of `workspace_create`. Every client that reads workspaces
+  reads the palettes. Only the credential that owns the database changes the one
+  a workspace has. No tool adds a palette or changes its kinds.
 - `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
   server cuts the part, so each call costs the daemon one bounded reply.
@@ -568,6 +593,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   filesystem, and partial-write limitations for the full audit (#12).
 
 ### Changed
+
+- `hades db schema init --force` keeps palette rows (s52). It removes every other
+  row of `hades_schema` as before, and `documents_replaced` counts only what it
+  removed.
 
 - **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
   each start, where it took `127.0.0.1:8088` (g9 step 2). It prints the address on

@@ -1,0 +1,22 @@
+# A fourth palette, which HADES does not ship (s52). None of its words is in
+# the code, so a test that uses it proves that a palette needs no code.
+palette: lab-notes
+version: 1
+kinds:
+  - label: keepsake
+    shown_as: Keepsake
+    color: teal
+    meaning: Kept for later.
+    effect: nothing
+  - label: hunch
+    shown_as: Hunch
+    color: orange
+    meaning: A guess to test.
+    effect: note
+    type: hunch
+  - label: rests_on
+    shown_as: Rests on
+    color: blue
+    meaning: The passage rests on a node the graph holds.
+    effect: edge
+    relation: rests_on

@@ -43,7 +43,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `figures` | `db_query` figures list, `db_figure`, `db_get`, `db_lookup` by `parent_key` (the figures of one document, each with its `text_offset`, a count of bytes in the stored text, when that is known). The lookup returns 10 rows unless `limit` is given, and a document has at most 100 figures. A database that exists gets the index when its schema file is applied again with `--force`. A row written before g10 step 1 has no `text_offset` until its document is read again | ROUTE |
 | `figure_embeddings` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
-| `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
+| `hades_schema` | `workspace_palette_list` returns every palette row and `workspace_palette` the one a workspace has (g10 step 2). `graph_list` and `orient` show derived parts of the others, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
@@ -174,6 +174,19 @@ Models manage their own work through the full task lifecycle:
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
 | `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
+
+### 3.9 Workspace Palettes
+
+A palette names the kinds of mark a workspace takes (g10 step 2). Each MCP tool is one operation of a `workspace.` command, and the command decides the tier:
+
+| MCP tool | Command and operation | Tier | Returns |
+|----------|-----------------------|------|---------|
+| `workspace_palette` | `workspace.read`, `palette` | Agent | The palette of one workspace, with its kinds |
+| `workspace_palette_list` | `workspace.read`, `palette_list` | Agent | Every palette of the database, at most 50, never cut |
+| `workspace_create`, with `palette` and `palette_version` | `workspace.write`, `create` | Workspace | The new workspace and the palette it names |
+| `workspace_palette_set` | `workspace.decide`, `palette_set` | Commit | The receipt of the change |
+
+The Commit tier is held for the credential that owns the database, so an agent of that user is refused `workspace_palette_set`. No tool adds a palette or changes its kinds: `hades schema palette` adds one, on the backend host. The texts and the refusals are in [the daemon protocol](daemon-protocol.md), "Commands — Workspace palettes".
 
 ---
 

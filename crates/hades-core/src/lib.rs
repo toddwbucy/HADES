@@ -2,6 +2,9 @@ pub mod batch;
 pub(crate) mod canonical_json;
 pub mod chunking;
 pub mod code;
+/// Every command's tier and write scope, one row each (g8). Tests only.
+#[cfg(test)]
+mod command_table;
 pub mod config;
 pub mod daemon_client;
 pub mod db;
@@ -13,6 +16,7 @@ pub mod graphable;
 pub mod home;
 pub mod ingest_jobs;
 pub mod ingest_routing;
+pub mod palette;
 pub mod persephone;
 pub mod pipeline;
 pub mod reading;
@@ -24,6 +28,7 @@ pub mod source_git;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod training;
+pub mod workspace;
 pub mod workspace_setup;
 
 pub use config::HadesConfig;

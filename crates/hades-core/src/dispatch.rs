@@ -116,6 +116,11 @@ pub enum HandlerError {
     #[error("document not found: {collection}/{key}")]
     DocumentNotFound { collection: String, key: String },
 
+    /// The palette of a workspace was asked for, and it named none and the
+    /// database has no default to read it as (s52).
+    #[error("database '{database}' holds no palette")]
+    NoPalette { database: String },
+
     /// The node exists but has no structural embedding.
     #[error("no structural embedding for {node_id} — run 'hades graph-embed train' first")]
     NoEmbedding { node_id: String },
@@ -560,8 +565,8 @@ pub struct DbSchemaInitParams {
     /// `hades_schema` collection with metadata only and no edge definitions.
     pub seed: String,
     /// Replace a `hades_schema` that already holds documents. Without it a
-    /// populated schema is refused, because replacing it truncates the collection
-    /// and with it every edge definition and graph registration (#193).
+    /// populated schema is refused, because replacing it removes every edge
+    /// definition and graph registration (#193). Palette rows are kept (s52).
     ///
     /// Only the admin CLI sets this: `service::handle_request` refuses it on
     /// every daemon transport, so neither the Unix socket nor MCP can wipe a
@@ -866,6 +871,14 @@ pub enum DaemonCommand {
     #[serde(rename = "reading.propose")]
     ReadingPropose(crate::reading::Mutation),
 
+    // ── Workspaces (g8) ─────────────────────────────────────────────
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead(crate::workspace::ReadRequest),
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite(crate::workspace::WriteRequest),
+    #[serde(rename = "workspace.decide")]
+    WorkspaceDecide(crate::workspace::DecideRequest),
+
     // ── System ──────────────────────────────────────────────────────
     #[serde(rename = "orient")]
     Orient(OrientParams),
@@ -1112,7 +1125,7 @@ pub enum DaemonCommand {
 
 /// Access tier for daemon commands.
 ///
-/// Partitions the command vocabulary into three tiers:
+/// Partitions the command vocabulary into these tiers:
 ///
 /// - **Agent**: Safe for model/AI agent use. Bounded operations with
 ///   predictable cost and no raw query injection. This is the closed
@@ -1122,6 +1135,8 @@ pub enum DaemonCommand {
 ///   destructive operations. Never exposed to model agents.
 /// - **Internal**: System bookkeeping (health, stats). Safe for any
 ///   caller but not part of the model-facing vocabulary.
+/// - **Provisioning**, **Workspace**, **Commit**: each a tier of its own, so
+///   that a transport can grant exactly it and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessTier {
@@ -1144,6 +1159,34 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
+    /// Writes that land only in the four workspace collections (g8).
+    ///
+    /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
+    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// graph.
+    Workspace,
+    /// Deciding a proposal, erasing a workspace (g8), and changing a workspace's
+    /// palette (s52). The first is not built yet.
+    ///
+    /// Separated from [`AccessTier::Workspace`] because the two go to different
+    /// credentials: an agent writes a workspace, and only the credential that
+    /// owns the database decides.
+    Commit,
+}
+
+/// Where a command's writes land (g8). It holds an agent's credential to the
+/// workspace collections, whatever tier a command was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteScope {
+    /// Changes nothing in any database. A read that calls the embedder or the
+    /// extractor counts as this.
+    None,
+    /// Writes only the `hades_ws_` collections.
+    Workspace,
+    /// Anything else: the graph, the task board, a schema, a collection, a database.
+    /// Also work on the host, such as a scan of its files, by a command that
+    /// writes no database.
+    Other,
 }
 
 impl DaemonCommand {
@@ -1164,6 +1207,14 @@ impl DaemonCommand {
     /// - `task.*` (all task management)
     /// - `smell.stored_report`, `link_code_smell`
     /// - `orient`, `codebase.stats`
+    /// - `workspace.read`
+    ///
+    /// **Workspace** — writes that land only in the four workspace collections:
+    /// - `workspace.write`
+    ///
+    /// **Commit** — deciding a proposal, erasing a workspace, and changing its
+    /// palette:
+    /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
     /// - `smell.check`, `smell.verify`, `smell.report` (local filesystem access)
@@ -1174,6 +1225,11 @@ impl DaemonCommand {
     ///
     /// **Internal** — system diagnostics, no model relevance:
     /// - `status`, `db.health`, `db.stats`, `db.collections`, `db.graph.list`
+    // A catch-all arm would give a new command a tier that nobody chose (g8).
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
     pub fn access_tier(&self) -> AccessTier {
         match self {
             Self::ReadingRead(_) | Self::ReadingCapabilities {} => AccessTier::Agent,
@@ -1183,6 +1239,11 @@ impl DaemonCommand {
             | Self::ReadingUpload(_)
             | Self::ReadingExtract { .. }
             | Self::ReadingMutate(_) => AccessTier::Admin,
+
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceRead(_) => AccessTier::Agent,
+            Self::WorkspaceWrite(_) => AccessTier::Workspace,
+            Self::WorkspaceDecide(_) => AccessTier::Commit,
 
             // ── Agent: bounded reads ──────────────────────────────
             Self::Orient(_) => AccessTier::Agent,
@@ -1295,6 +1356,128 @@ impl DaemonCommand {
         }
     }
 
+    /// Where this command's writes land (g8).
+    ///
+    /// `None` is claimed only for a handler read down to the calls it makes.
+    /// When in doubt the answer is `Other`, which costs an agent's credential
+    /// the command and no other caller anything.
+    // A catch-all arm would let a new command through unread, as for the tier.
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
+    pub fn write_scope(&self) -> WriteScope {
+        match self {
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+
+            // ── Reading desk ──────────────────────────────────────
+            Self::ReadingOpen(_)
+            | Self::ReadingOpenOrResume(_)
+            | Self::ReadingUpload(_)
+            | Self::ReadingExtract { .. }
+            | Self::ReadingMutate(_)
+            | Self::ReadingPropose(_) => WriteScope::Other,
+
+            // ── Database ──────────────────────────────────────────
+            // `db.aql` refuses mutating keywords by scanning the text. That is
+            // a filter and not a guarantee, so it does not count as a read.
+            Self::DbAql(_)
+            | Self::DbInsert(_)
+            | Self::DbUpdate(_)
+            | Self::DbDelete(_)
+            | Self::DbPurge(_)
+            | Self::DbCreateCollection(_)
+            | Self::DbCreateIndex(_)
+            | Self::DbCreateDatabase(_)
+            | Self::DbSchemaInit(_)
+            | Self::DbGraphCreate(_)
+            | Self::DbGraphDrop(_)
+            | Self::DbGraphMaterialize(_) => WriteScope::Other,
+
+            // ── Authored graph and ingest ─────────────────────────
+            Self::KgCreate(_) | Self::KgAddNode(_) | Self::KgAddEdge(_) | Self::IngestStart(_) => {
+                WriteScope::Other
+            }
+
+            // ── The home map (g13 step 1) ─────────────────────────
+            Self::HomeApply(_) => WriteScope::Other,
+
+            // ── Task board ────────────────────────────────────────
+            // `task.dep` only shows blockers when it names neither `add` nor
+            // `remove`. The scope is the command's and not the call's.
+            Self::TaskCreate(_)
+            | Self::TaskUpdate(_)
+            | Self::TaskClose(_)
+            | Self::TaskStart(_)
+            | Self::TaskReview(_)
+            | Self::TaskApprove(_)
+            | Self::TaskBlock(_)
+            | Self::TaskUnblock(_)
+            | Self::TaskHandoff(_)
+            | Self::TaskDep(_) => WriteScope::Other,
+
+            // ── Smells ────────────────────────────────────────────
+            // The three scans write no database. They run work on the host,
+            // which is no agent's either.
+            Self::LinkCodeSmell(_)
+            | Self::SmellCheck(_)
+            | Self::SmellVerify(_)
+            | Self::SmellReport(_) => WriteScope::Other,
+
+            // ── Reads ─────────────────────────────────────────────
+            Self::ReadingRead(_)
+            | Self::ReadingCapabilities {}
+            | Self::WorkspaceRead(_)
+            | Self::Orient(_)
+            | Self::Status(_)
+            | Self::DbQuery { .. }
+            | Self::DbGet(_)
+            | Self::DbFigure(_)
+            | Self::DbText(_)
+            | Self::DbLookup(_)
+            | Self::DbList(_)
+            | Self::DbCount(_)
+            | Self::DbCollections {}
+            | Self::DbStats {}
+            | Self::DbHealth(_)
+            | Self::DbCheck(_)
+            | Self::DbRecent(_)
+            | Self::DbGraphTraverse(_)
+            | Self::DbGraphShortestPath(_)
+            | Self::DbGraphNeighbors(_)
+            | Self::DbGraphList {}
+            | Self::DbSchemaList {}
+            | Self::DbSchemaShow(_)
+            | Self::DbSchemaVersion {}
+            | Self::EmbedText { .. }
+            | Self::GraphEmbedEmbed(_)
+            | Self::GraphEmbedNeighbors(_)
+            | Self::TaskList(_)
+            | Self::TaskShow(_)
+            | Self::TaskContext(_)
+            | Self::TaskHandoffShow(_)
+            | Self::TaskLog(_)
+            | Self::TaskSessions(_)
+            | Self::TaskUsage(_)
+            | Self::TaskGraphIntegration(_)
+            | Self::SmellStoredReport(_)
+            | Self::HomeList(_)
+            | Self::IngestStatus(_)
+            | Self::CodebaseStats(_) => WriteScope::None,
+        }
+    }
+
+    /// The name this command has on the wire, such as `db.query`.
+    ///
+    /// Read back from serde, so it cannot differ from the name a request used.
+    pub fn wire_name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|sent| sent["command"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
     /// Whether this command is safe for model/AI agent invocation.
     pub fn is_agent_safe(&self) -> bool {
         self.access_tier() == AccessTier::Agent
@@ -1336,6 +1519,16 @@ pub async fn dispatch(
     cmd: DaemonCommand,
 ) -> Result<Value, DispatchError> {
     match cmd {
+        // ── Workspaces (g8) ──────────────────────────────────────────
+        DaemonCommand::WorkspaceRead(p) => {
+            crate::workspace::read(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceWrite(p) => {
+            crate::workspace::write(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceDecide(p) => {
+            crate::workspace::decide(pool, p).await.map_err(Into::into)
+        }
         DaemonCommand::ReadingRead(p) => crate::reading::read(pool, p).await.map_err(Into::into),
         DaemonCommand::ReadingCapabilities {} => crate::reading::capabilities(config)
             .await
@@ -7984,7 +8177,8 @@ mod handlers {
     /// Seeding a populated schema would replace its edge definitions and graph
     /// registrations with the seed's, and production data has no backup, so a
     /// schema that already holds documents is refused unless `force` is set
-    /// (#193). A missing or empty collection is seeded as before.
+    /// (#193). A missing or empty collection is seeded as before. Palette rows
+    /// are kept in every case (s52).
     pub async fn schema_init(
         pool: &ArangoPool,
         seed: &str,
@@ -8038,18 +8232,33 @@ mod handlers {
             )));
         }
 
-        // Truncate only on an explicit replace. The unforced path never
-        // truncates, so a writer racing the count above cannot turn it into a
-        // wipe of the collection.
+        // Remove only on an explicit replace. The unforced path never removes,
+        // so a writer racing the count above cannot turn it into a wipe of the
+        // collection.
+        //
+        // Not a truncate, because palettes are rows of this collection too
+        // (s52). A workspace names its palette by name and version, and g10
+        // promises that the row stays, so a new schema must not take it along.
+        // A row with no `schema_type` compares as null and is removed.
+        let mut replaced = 0;
         if force && existing > 0 {
-            let truncate_path = "collection/hades_schema/truncate";
-            pool.writer()
-                .put(truncate_path, &json!({}))
-                .await
-                .map_err(|e| HandlerError::Query {
-                    context: "truncate hades_schema before seed".into(),
-                    source: e,
-                })?;
+            let removed = query::query_single(
+                pool,
+                "LET removed = (FOR d IN hades_schema FILTER d.schema_type != \"palette\" \
+                 REMOVE d IN hades_schema RETURN 1) RETURN LENGTH(removed)",
+                None,
+                query::ExecutionTarget::Writer,
+            )
+            .await
+            .and_then(|count| {
+                count.as_ref().and_then(Value::as_u64).ok_or_else(|| {
+                    crate::db::ArangoError::Request("the removal answered no count".into())
+                })
+            });
+            replaced = removed.map_err(|e| HandlerError::Query {
+                context: "remove the old schema from hades_schema before seed".into(),
+                source: e,
+            })?;
         }
 
         // Insert seed documents.
@@ -8077,7 +8286,7 @@ mod handlers {
             "command": "db.schema.init",
             "seed": seed,
             "documents_written": result.created + result.updated,
-            "documents_replaced": if force { existing } else { 0 },
+            "documents_replaced": replaced,
             "errors": result.errors,
         }))
     }
@@ -8564,6 +8773,50 @@ mod tests {
         assert_eq!(
             result["schema_fields"],
             serde_json::json!(["_key", "text", "title"])
+        );
+    }
+
+    /// s52: `--force` sends one removal that leaves palette rows, reports the
+    /// count that the removal answers, and does not seed when it answers none.
+    #[tokio::test]
+    async fn a_forced_schema_init_removes_all_but_the_palettes() {
+        use cursor_mock::{Mock, Reply};
+        let before = || {
+            vec![
+                Reply::page(serde_json::json!({"result":[{"name":"hades_schema","type":2}]})),
+                Reply::page(serde_json::json!({"count":9})),
+            ]
+        };
+        let mut replies = before();
+        replies.extend([
+            Reply::page(serde_json::json!({"result":[7],"hasMore":false})),
+            Reply::page(serde_json::json!({"error":false,"created":1,"updated":0,"errors":0})),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let result = handlers::schema_init(&mock.pool, "empty", true)
+            .await
+            .unwrap();
+        assert_eq!(result["documents_replaced"], 7);
+        mock.event("GET collection").await;
+        mock.event("GET collection/hades_schema/count").await;
+        let removal = mock.event("POST cursor").await;
+        let aql = removal["query"].as_str().unwrap();
+        assert!(
+            aql.contains("FILTER d.schema_type != \"palette\" REMOVE d IN hades_schema"),
+            "{aql}"
+        );
+
+        let mut replies = before();
+        replies.push(Reply::page(
+            serde_json::json!({"result":[],"hasMore":false}),
+        ));
+        let mock = Mock::new(replies).await;
+        let error = handlers::schema_init(&mock.pool, "empty", true)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("remove the old schema"),
+            "{error}"
         );
     }
 

@@ -1,0 +1,29 @@
+# What a marked passage says of a note. Apply it with
+# `hades --db <database> schema palette config/palettes/reading-v1.yaml`.
+# The kinds of a version never change. A change is a new version.
+# `reading-v1` is the name of the set. Its version is the number below.
+palette: reading-v1
+version: 1
+kinds:
+  - label: node
+    shown_as: New node
+    color: blue
+    meaning: An idea worth a note of its own.
+    effect: note
+  - label: is
+    shown_as: IS
+    color: green
+    meaning: The passage says what a note is.
+    effect: field
+    field: is
+  - label: is_not
+    shown_as: IS NOT
+    color: red
+    meaning: The passage says what a note is not.
+    effect: field
+    field: is_not
+  - label: question
+    shown_as: Question
+    color: purple
+    meaning: Something to ask or to check.
+    effect: nothing

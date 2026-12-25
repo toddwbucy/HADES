@@ -778,6 +778,104 @@ inserts an edge after checking both endpoints exist and belong to the graph.
 Duplicate keys are refused. A later ingest may remove an endpoint, leaving
 its authored edge dangling; query the graph to inspect those links.
 
+---
+
+## Commands — Workspace palettes
+
+A palette is a named list of highlight kinds, held as a row of `hades_schema`
+([Declarative Schema Reference](declarative-schema.md), section 4.2). A workspace
+names one by name and version (g10, s52). These operations of the `workspace.`
+commands read and change that name:
+
+| Operation | Command | Tier |
+|-----------|---------|------|
+| `palette`, `palette_list` | `workspace.read` | Agent |
+| `create`, with a palette | `workspace.write` | Workspace |
+| `palette_set` | `workspace.decide` | Commit |
+
+A credential reaches the Commit tier when its transport grants it decisions on
+workspaces. An agent of a user is never granted that, so its `palette_set` is
+`ACCESS_DENIED`, before any row is read:
+`workspace palette_set is held for the credential that owns database '<db>'. This credential is an agent of '<user>'.`
+
+No operation here adds or changes a palette. `hades schema palette` does, on the
+backend host.
+
+### `workspace.read` with `palette`
+
+`{"operation":{"op":"palette","workspace":"0123456789abcdef"}}` returns the
+palette of one workspace, discarded or not:
+
+```json
+{
+  "workspace": "0123456789abcdef",
+  "palette": "lab-notes",
+  "version": 1,
+  "kinds": [
+    {"label": "keepsake", "shown_as": "Keepsake", "color": "teal",
+     "meaning": "Kept for later.", "effect": "nothing"},
+    {"label": "cites", "shown_as": "Cites", "color": "blue",
+     "meaning": "The passage names another work.", "effect": "edge", "relation": null}
+  ]
+}
+```
+
+A kind has `type`, `relation` or `field` when its palette gives one for its
+effect. An `edge` kind that names no relation has `relation: null`: whoever marks
+the passage names it.
+
+A workspace that names no palette reads as the database's default. It was made
+before s52, or while the database held no palette. When the database has no
+default either, the answer is `NOT_FOUND`, `database '<db>' holds no palette`.
+
+### `workspace.read` with `palette_list`
+
+`{"operation":{"op":"palette_list"}}` returns
+`{palettes: [{palette, version, default, kinds}], database}`, by name and then
+the newest version first. The list is always whole, because a database holds at
+most 50 palettes. It is empty when the database has none.
+
+The replies of `list` and `state` hold `palette` on each workspace too: `{name,
+version}` as the workspace stores it, or null when it names none.
+
+### `workspace.write` with `create`
+
+`create` takes an optional `palette`, a name, and `palette_version`, a number:
+
+- A name and a version: that palette.
+- A name alone: the newest version the database holds.
+- Neither: the default of that moment. A later change of the default does not
+  reach the workspace. In a database with no palette the workspace is made and
+  names none.
+
+The receipt holds `palette`, `{name, version}` or null.
+
+### `workspace.decide` with `palette_set`
+
+`{"request_id":"r1","operation":{"op":"palette_set","workspace":"0123456789abcdef","palette":"lab-notes"}}`
+puts another palette on a workspace. `palette_version` is optional, as for
+`create`. It changes the workspace row and appends one event, and it changes no
+entry. It takes no revision: the last change wins. The receipt is
+`{workspace, sequence, changed, palette}`. A call that names the palette the
+workspace already names returns `changed: false` and appends no event.
+
+### Refusals of a pick
+
+A `create` or a `palette_set` that is refused makes no workspace and no event.
+After `invalid parameter '<name>': ` the text of an `INVALID_PARAMS` is:
+
+| Case | Parameter | Text |
+|------|-----------|------|
+| The name breaks the name rule | `palette` | `a palette name is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter` |
+| A version and no name | `palette_version` | `a version belongs to a named palette, and this call names none` |
+| The name is not held | `palette` | `database '<db>' holds no palette '<name>'. It holds <name> version <n>, ...` |
+| The version is not held | `palette_version` | `database '<db>' holds palette '<name>' in version <list>, and not in version <n>` |
+| The database holds none | `palette` | `database '<db>' holds no palette` |
+
+A `palette_set` on a discarded workspace is `CONFLICT`.
+
+---
+
 ## Commands — Home map
 
 The home map (g13 step 1) holds one row for each folder and each file of one

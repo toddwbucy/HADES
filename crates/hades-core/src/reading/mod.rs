@@ -21,7 +21,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 // ArangoDB can return integral doubles as JSON integers. Normalize that spelling
 // before hashing so page-edge figure coordinates do not invalidate an export.
-fn record_hash(value: &Value) -> String {
+pub(crate) fn record_hash(value: &Value) -> String {
     fn normalize(value: &mut Value) {
         match value {
             Value::Array(items) => items.iter_mut().for_each(normalize),
