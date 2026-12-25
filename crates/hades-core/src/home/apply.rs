@@ -8,6 +8,7 @@
 //! the difference between the rows as read and the rows as checked is written.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use serde_json::{Map as Fields, Value, json};
 
@@ -24,10 +25,14 @@ use super::{
 };
 use crate::db::query::{self, ExecutionTarget};
 use crate::db::{ArangoError, ArangoPool};
-use crate::dispatch::HandlerError;
+use crate::dispatch::{HandlerError, REQUEST_DEADLINE};
 
 /// The collections a batch writes, and so the ones it locks.
 const WRITTEN: [&str; 3] = [FOLDERS, FILES, CONTAINS];
+
+/// What the removal of copies leaves of a request's time, for the reply. Making
+/// and sending it takes milliseconds.
+const REPLY_RESERVE: Duration = Duration::from_secs(2);
 
 /// Apply one batch of changes to the map, all of it or none.
 ///
@@ -83,8 +88,15 @@ fn gone_keys(ops: &[Op]) -> Vec<String> {
 /// off would tell the mapper that its batch failed. The text of the error names
 /// no path.
 async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) {
-    let sweep = sweep(pool, files, Some(gone), Some(SWEEP_BUDGET));
-    match tokio::time::timeout(SWEEP_BUDGET, sweep).await {
+    // The batch is stored. Its request must not run out of time here, which would
+    // tell the caller that it failed. Outside the service there is no deadline.
+    let budget = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .map_or(SWEEP_BUDGET, |left| {
+            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
+        });
+    let sweep = sweep(pool, files, Some(gone), Some(budget));
+    match tokio::time::timeout(budget, sweep).await {
         Ok(Ok(removed)) => tracing::debug!(removed, "removed the copies of files that are gone"),
         Ok(Err(error)) => {
             tracing::warn!(%error, "the copies of files that are gone were not all removed");

@@ -287,6 +287,16 @@ pub(super) async fn statement(
     aql: &str,
     bind: Value,
 ) -> Result<Value, ArangoError> {
+    statement_within(db, aql, bind, 60).await
+}
+
+/// [`statement`], which the server ends after so many seconds.
+pub(super) async fn statement_within(
+    db: &ArangoPool,
+    aql: &str,
+    bind: Value,
+    seconds: u32,
+) -> Result<Value, ArangoError> {
     let mut answer = db
         .writer()
         .clone()
@@ -295,7 +305,7 @@ pub(super) async fn statement(
             "cursor",
             &json!({
                 "query": aql, "bindVars": bind, "batchSize": 1, "memoryLimit": SERVER_BYTES,
-                "options": {"maxRuntime": 60},
+                "options": {"maxRuntime": seconds},
             }),
         )
         .await?;

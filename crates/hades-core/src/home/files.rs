@@ -261,6 +261,11 @@ impl UserFiles {
         self.limits
     }
 
+    /// Whether this is the folder of the user whose database is `database`.
+    pub(crate) fn belongs_to(&self, database: &str) -> bool {
+        self.database == database
+    }
+
     /// Remove unfinished uploads, and say how many. For daemon start, when none
     /// can be running. It makes no folder when there is none.
     pub fn clear_unfinished(&self) -> io::Result<u64> {
@@ -592,6 +597,14 @@ impl OpenHome {
             Ok(file.metadata()?.len() == size && hash_of(&file, |_, _| Ok(()))?.0 == sha256)
         };
         held().map_err(|error| self.failed("reading a copy", error))
+    }
+
+    /// Whether anything lies under the name of the copy `key`.
+    pub fn has(&self, key: &MapKey) -> Result<bool, Refusal> {
+        let found = self.stat(key.as_str());
+        found
+            .map(|stat| stat.is_some())
+            .map_err(|error| self.failed("looking at a file", error))
     }
 
     /// Make the copy `key` from the copy `from`, when that still hashes to

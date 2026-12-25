@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hades_core::db::query::{self, ExecutionTarget};
-use hades_core::db::{ArangoPool, crud};
+use hades_core::db::{ArangoPool, crud, transaction};
 use hades_core::dispatch::HandlerError;
 use hades_core::home::{
     self, MAX_CHOICES, MAX_LOOSE_BYTES,
@@ -992,8 +992,9 @@ fn files_dir() -> TempDir {
     dir
 }
 
-fn user(dir: &TempDir, limits: FileLimits) -> UserFiles {
-    UserFiles::for_database(dir.path(), "laptop_kb", limits).unwrap()
+/// The folder that belongs to this test's database. Another one is refused.
+fn user(pool: &ArangoPool, dir: &TempDir, limits: FileLimits) -> UserFiles {
+    UserFiles::for_database(dir.path(), pool.database(), limits).unwrap()
 }
 
 /// What lies in the user's folder of copies.
@@ -1102,7 +1103,7 @@ async fn chosen_folder(pool: &ArangoPool, inside: &[(u32, usize)]) {
 async fn a_chosen_file_lands_with_its_hash_and_its_stamp() {
     with_home("put_lands", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 12)]).await;
         let before = file_row(&pool, 10).await;
         let whole = b"hello, world";
@@ -1136,7 +1137,7 @@ async fn a_chosen_file_lands_with_its_hash_and_its_stamp() {
 async fn a_file_that_no_choice_covers_is_refused_and_no_folder_is_made() {
     with_home("put_not_chosen", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         applied(&pool, 1, vec![add(11, "root", "b.md", file(11))]).await;
         let before = dump(&pool).await;
@@ -1159,7 +1160,7 @@ async fn a_file_that_no_choice_covers_is_refused_and_no_folder_is_made() {
 async fn every_refusal_of_the_table_writes_nothing() {
     with_home("put_refusals", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         let mut link = file(12);
         link["link"] = json!(true);
         applied(
@@ -1252,6 +1253,7 @@ async fn a_file_at_the_size_limit_is_accepted_and_one_byte_more_is_refused() {
     with_home("put_size_limit", |pool| async move {
         let dir = files_dir();
         let files = user(
+            &pool,
             &dir,
             FileLimits {
                 max_file: 8,
@@ -1276,6 +1278,7 @@ async fn a_part_of_8_mib_is_accepted_and_one_byte_more_is_refused() {
         let dir = files_dir();
         let large = 16 << 20;
         let files = user(
+            &pool,
             &dir,
             FileLimits {
                 max_file: large,
@@ -1306,7 +1309,7 @@ async fn a_part_of_8_mib_is_accepted_and_one_byte_more_is_refused() {
 async fn a_touched_file_is_taken_with_no_bytes() {
     with_home("put_touched", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         let mut touched = file(10);
@@ -1346,7 +1349,7 @@ async fn a_touched_file_is_taken_with_no_bytes() {
 async fn a_second_file_with_the_same_bytes_is_copied_on_the_backend() {
     with_home("put_same_bytes", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         let reply = home::put(&pool, question(&files, 11, b"hello"))
@@ -1377,7 +1380,7 @@ async fn a_second_file_with_the_same_bytes_is_copied_on_the_backend() {
 async fn an_empty_file_is_kept_without_a_part() {
     with_home("put_empty", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 0)]).await;
         let wrong = PutParams {
             sha256: sha(b"x"),
@@ -1408,7 +1411,7 @@ async fn an_empty_file_is_kept_without_a_part() {
 async fn a_moved_file_keeps_its_copy() {
     with_home("put_moved", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[]).await;
         applied(
             &pool,
@@ -1440,7 +1443,7 @@ async fn a_moved_file_keeps_its_copy() {
 async fn a_choice_taken_back_between_two_parts_leaves_no_copy() {
     with_home("put_taken_back", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 10)]).await;
         let whole = b"helloworld";
         let reply = home::put(&pool, part(&files, 10, whole, 0, 5))
@@ -1476,7 +1479,7 @@ async fn a_choice_taken_back_between_two_parts_leaves_no_copy() {
 async fn taking_a_choice_back_deletes_nothing_and_a_sweep_does() {
     with_home("put_unchoose", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         let row = file_row(&pool, 10).await;
@@ -1500,7 +1503,7 @@ async fn taking_a_choice_back_deletes_nothing_and_a_sweep_does() {
 async fn choosing_again_before_a_sweep_sends_nothing() {
     with_home("put_chosen_again", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         edit(&pool, vec![], vec![unchoose(&key(1), None)])
@@ -1523,7 +1526,7 @@ const TWO_FILES: FileLimits = FileLimits {
 async fn a_full_quota_first_removes_what_is_no_longer_chosen() {
     with_home("put_makes_room", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, TWO_FILES);
+        let files = user(&pool, &dir, TWO_FILES);
         chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         kept(&pool, &files, 11, b"world").await;
@@ -1543,7 +1546,7 @@ async fn a_full_quota_first_removes_what_is_no_longer_chosen() {
 async fn a_full_quota_of_chosen_copies_is_refused() {
     with_home("put_quota", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, TWO_FILES);
+        let files = user(&pool, &dir, TWO_FILES);
         chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         kept(&pool, &files, 11, b"world").await;
@@ -1568,7 +1571,7 @@ async fn a_full_quota_of_chosen_copies_is_refused() {
 async fn a_copy_that_is_no_longer_chosen_goes_and_its_reading_stays() {
     with_home("put_reading_stays", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[]).await;
         insert_read_file(&pool, 20, &key(1), "read.md").await;
         kept(&pool, &files, 20, b"helloworld").await;
@@ -1599,7 +1602,7 @@ async fn a_copy_that_is_no_longer_chosen_goes_and_its_reading_stays() {
 async fn a_deleted_file_loses_its_copy_with_its_row() {
     with_home("put_deleted", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5), (11, 5)]).await;
         insert_read_file(&pool, 20, &key(1), "read.md").await;
         kept(&pool, &files, 10, b"hello").await;
@@ -1634,7 +1637,7 @@ async fn a_deleted_file_loses_its_copy_with_its_row() {
 async fn a_damaged_choice_deletes_nothing() {
     with_home("put_damaged", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         edit(&pool, vec![], vec![unchoose(&key(1), None)])
@@ -1661,7 +1664,7 @@ async fn a_damaged_choice_deletes_nothing() {
 async fn a_copy_with_no_stamp_is_found_by_the_next_question() {
     with_home("put_no_stamp", |pool| async move {
         let dir = files_dir();
-        let files = user(&dir, LIMITS);
+        let files = user(&pool, &dir, LIMITS);
         chosen_folder(&pool, &[(10, 5)]).await;
         kept(&pool, &files, 10, b"hello").await;
         query::query(
@@ -1683,6 +1686,132 @@ async fn a_copy_with_no_stamp_is_found_by_the_next_question() {
         let row = file_row(&pool, 10).await;
         assert_eq!(row["content_hash"], json!(sha(b"hello")));
         assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+/// Change one row as another writer would, `with` being the text of the change.
+async fn write_row(pool: &ArangoPool, n: u32, with: &str) {
+    query::query(
+        pool,
+        &format!("UPDATE @key WITH {with} IN {FILES} OPTIONS {{keepNull: false}}"),
+        Some(&json!({"key": key(n)})),
+        None,
+        false,
+        ExecutionTarget::Writer,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_row_written_before_a_late_stamp_gets_none() {
+    with_home("put_late_stamp", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        let copy = files.home().join(key(10));
+        let (outside, landed) = (pool.clone(), copy.clone());
+        let params = part(&files, 10, b"hello", 0, 5);
+        // The transaction holds the files alone, as a batch does. The upload reads
+        // the row, writes the copy, and its stamp has to wait. Meanwhile the row
+        // gets a new revision, and all else that the stamp asks for stays.
+        let upload = transaction::run(&pool, vec![FILES.into()], move |db| async move {
+            let upload = tokio::spawn(async move { home::put(&outside, params).await });
+            while !landed.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let inside = ArangoPool::new(db.clone(), db);
+            write_row(&inside, 10, &format!("{{first_seen: \"{T2}\"}}")).await;
+            Ok(upload)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            upload_refusal(upload.await.unwrap()),
+            format!(
+                "changed: the map's row of file {} changed while the file was sent",
+                key(10)
+            )
+        );
+        let row = file_row(&pool, 10).await;
+        assert_eq!(row["first_seen"], T2);
+        assert_eq!(row.get("kept_at"), None);
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "wanted")]));
+
+        // The copy is there, and the next question finds it.
+        assert_eq!(fs::read(copy).unwrap(), b"hello");
+        let reply = home::put(&pool, question(&files, 10, b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply["held"], true, "{reply}");
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sweep_moves_the_revision_of_a_row_without_a_stamp() {
+    with_home("put_sweep_moves", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5), (11, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        kept(&pool, &files, 11, b"world").await;
+        // As when the stamp of 10 is still on its way.
+        write_row(&pool, 10, "{kept_at: null}").await;
+        set(&pool, vec![exclude(&key(10), &[])]).await;
+        let (before, other) = (file_row(&pool, 10).await, file_row(&pool, 11).await);
+
+        assert_eq!(sweep(&pool, &files).await, 1);
+        assert_eq!(copies(&files), [key(11)]);
+        let after = file_row(&pool, 10).await;
+        assert_ne!(after["_rev"], before["_rev"]);
+        assert_eq!(without(after, &[]), without(before, &[]));
+        assert_eq!(file_row(&pool, 11).await, other);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_bytes_replace_a_copy_with_and_without_a_stamp() {
+    with_home("put_replaces", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        // The stamp is made with the revision that taking the old one off gave.
+        kept(&pool, &files, 10, b"world").await;
+        write_row(&pool, 10, "{kept_at: null}").await;
+        kept(&pool, &files, 10, b"third").await;
+        let row = file_row(&pool, 10).await;
+        assert_eq!(row["content_hash"], json!(sha(b"third")));
+        assert!(row["kept_at"].is_string(), "{row}");
+        assert_eq!(fs::read(files.home().join(key(10))).unwrap(), b"third");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_of_another_database_is_left_alone() {
+    with_home("put_other_pair", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        let other = UserFiles::for_database(dir.path(), "reader_kb", LIMITS).unwrap();
+        // A copy that this database knows nothing of.
+        fs::create_dir_all(other.home()).unwrap();
+        fs::write(other.home().join(key(99)), b"hello").unwrap();
+        let before = dump(&pool).await;
+        for error in [
+            home::sweep(&pool, &other, None, None).await.unwrap_err(),
+            send(&pool, &other, 10, b"hello").await.unwrap_err(),
+        ] {
+            assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
+        }
+        assert_eq!(copies(&other), [key(99)]);
+        assert_eq!(dump(&pool).await, before);
     })
     .await;
 }

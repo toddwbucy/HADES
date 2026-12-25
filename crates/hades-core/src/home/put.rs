@@ -10,6 +10,11 @@
 //! off before the bytes it names are replaced or removed, and it is set after the
 //! new ones are in place. Wherever the work stops in between, a copy without a
 //! stamp is left. The next question for its hash finds it, or a sweep takes it.
+//!
+//! A stamp can wait on the server until after this process gave up on it, and the
+//! folder is free by then. So it is made for one revision of the row, and whoever
+//! replaces or removes a copy first moves the row to another, also when the row
+//! says nothing of a copy. A stamp that comes too late then finds no row.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -20,7 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::choice::Choices;
-use super::choose::statement;
+use super::choose::{statement, statement_within};
 use super::covered::{Upload, above, upload_of};
 use super::files::{LOCK_WAIT, MapKey, OpenHome, PART_BYTES, Progress, Refusal, UserFiles};
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
@@ -43,9 +48,13 @@ const ENCODED_PART: usize = PART_BYTES.div_ceil(3) * 4;
 /// Where a text that is short in every good row is cut, in characters. One more
 /// than the longest of them, a hash, so a cut text never passes for a whole one.
 const CUT: usize = 65;
+/// How many seconds the server gives a write. Less than the 30 s for which the
+/// client waits, so that a write seldom lands when nobody waits for it any more.
+const WRITE_SECONDS: u32 = 25;
 /// Rows in one response of a sweep, and the largest such response. A row has 256
-/// characters of name and 8 texts of at most [`CUT`], and JSON writes a character
-/// in at most 6 bytes: with its field names it is under 5 KB.
+/// characters of name and 7 texts of at most [`CUT`], and JSON writes a character
+/// in at most 6 bytes. Its key and its revision need no escapes. With its field
+/// names it is under 5 KB.
 const ROWS_AT_ONCE: u32 = 100;
 const ROWS_BYTES: usize = 512 * 1024;
 
@@ -90,7 +99,8 @@ struct Ask {
 /// step of `covered::above` allow a query, 64 MiB.
 ///
 /// The largest write is the stamp: four fields, under 250 bytes, on one row. Its
-/// body is under 3 KiB, with a name in which JSON writes each byte in six.
+/// body is under 3 KiB, with a name in which JSON writes each byte in six. Before
+/// it, one field may be taken off the same row.
 pub async fn put(pool: &ArangoPool, params: PutParams) -> Result<Value, HandlerError> {
     let mut params = params;
     let files = params.files.take();
@@ -101,6 +111,7 @@ pub async fn put(pool: &ArangoPool, params: PutParams) -> Result<Value, HandlerE
             "this endpoint keeps no copies of chosen files".into(),
         )
     })?;
+    paired(pool, &files)?;
     let (max, size) = (files.limits().max_file, ask.size);
     if size > max {
         return Err(refused(
@@ -125,6 +136,17 @@ pub async fn put(pool: &ArangoPool, params: PutParams) -> Result<Value, HandlerE
         other => other?,
     };
     Ok(reply(&ask, stored))
+}
+
+/// Refuse a folder that belongs to another database than `pool`. No row there
+/// knows its copies, so a sweep would remove every one of them.
+fn paired(pool: &ArangoPool, files: &UserFiles) -> Result<(), HandlerError> {
+    if files.belongs_to(pool.database()) {
+        return Ok(());
+    }
+    Err(HandlerError::ServiceError(
+        "the folder of copies given belongs to another database".into(),
+    ))
 }
 
 fn reply(ask: &Ask, stored: Progress) -> Value {
@@ -213,6 +235,7 @@ fn row_aql() -> String {
     let number = |field: &str| format!("{field}: IS_NUMBER(d.{field}) ? d.{field} : null");
     let fields = [
         text("_key", CUT),
+        text("_rev", CUT),
         text("parent", CUT),
         text("name", MAX_NAME_BYTES + 1),
         text("ext", CUT),
@@ -284,6 +307,14 @@ fn changed(key: &str) -> HandlerError {
     )
 }
 
+/// The refusal when a write finds the row at another revision, or not at all.
+fn moved_on(key: &str) -> HandlerError {
+    refused(
+        "changed",
+        format!("the map's row of file {key} changed while the file was sent"),
+    )
+}
+
 /// Take the folder, decide again, and do the work.
 async fn locked(
     pool: &ArangoPool,
@@ -298,9 +329,7 @@ async fn locked(
     })?;
     let row = decide(pool, ask).await?;
     // A task of its own. A request that is cut off drops this future, and the work
-    // must still get from the bytes to their stamp with the folder locked. A stamp
-    // that is sent and not waited for could land after the next upload, and name
-    // the wrong bytes.
+    // must still get from the bytes to their stamp with the folder locked.
     tokio::spawn(store(pool.clone(), home, row, ask.clone()))
         .await
         .map_err(|_| HandlerError::ServiceError("the upload ended early".into()))?
@@ -310,7 +339,7 @@ async fn locked(
 async fn store(
     pool: ArangoPool,
     mut home: OpenHome,
-    row: Value,
+    mut row: Value,
     ask: Arc<Ask>,
 ) -> Result<Progress, HandlerError> {
     let mut from = None;
@@ -334,8 +363,19 @@ async fn store(
 
     let part = ask.part.as_deref().unwrap_or_default();
     let replaces = from.is_some() || ask.offset + part.len() as u64 == ask.size;
-    if replaces && !row["kept_at"].is_null() && row["content_hash"] != ask.sha256 {
-        clear_stamps(&pool, &[ask.key.as_str()]).await?;
+    let stamped = !row["kept_at"].is_null();
+    if replaces && !(stamped && row["content_hash"] == ask.sha256) {
+        // A copy without a stamp may have one on the way, for the bytes that are
+        // there now.
+        let asked = ask.clone();
+        let (same, there) = home.run(move |home| home.has(&asked.key)).await?;
+        home = same;
+        if there? || stamped {
+            row["_rev"] = clear_stamps(&pool, &[ask.key.as_str()]).await?;
+            if row["_rev"].is_null() {
+                return Err(moved_on(ask.key.as_str()));
+            }
+        }
     }
     let asked = ask.clone();
     let (home, stored) = home
@@ -380,37 +420,49 @@ async fn same_bytes(pool: &ArangoPool, ask: &Ask) -> Result<Option<MapKey>, Hand
 }
 
 /// Say on the row that its copy is held, when the row is still the one that was
-/// decided on: the choice was looked up for that place and that name.
+/// decided on: the choice was looked up for that place and that name. The
+/// revision keeps a stamp that comes late off a row whose copy has changed since.
+///
+/// It is not synced: when a power cut takes it back, the copy only has no stamp.
 async fn stamp(pool: &ArangoPool, row: &Value, ask: &Ask) -> Result<(), HandlerError> {
     let aql = format!(
-        "FOR d IN {FILES} FILTER d._key == @key AND d.present == true \
+        "FOR d IN {FILES} FILTER d._key == @key AND d._rev == @rev AND d.present == true \
            AND d.parent == @parent AND d.name == @name \
            AND d.size == @size AND d.mtime == @mtime \
          UPDATE d WITH {{ content_hash: @sha256, hashed_size: @size, hashed_mtime: @mtime, \
            kept_at: @now }} IN {FILES} RETURN 1"
     );
     let bind = json!({
-        "key": ask.key.as_str(), "parent": row["parent"], "name": row["name"],
+        "key": ask.key.as_str(), "rev": row["_rev"],
+        "parent": row["parent"], "name": row["name"],
         "size": ask.size, "mtime": ask.mtime, "sha256": ask.sha256, "now": now_stamp(),
     });
-    let stamped = statement(pool, &aql, bind).await.map_err(write_error)?;
+    let stamped = statement_within(pool, &aql, bind, WRITE_SECONDS)
+        .await
+        .map_err(write_error)?;
     if stamped.is_null() {
-        return Err(changed(ask.key.as_str()));
+        return Err(moved_on(ask.key.as_str()));
     }
     Ok(())
 }
 
-/// Say on the rows of these keys that no copy is held. A key without a row is
-/// passed over. The largest body is 2,000 keys, 70 KB.
-async fn clear_stamps(pool: &ArangoPool, keys: &[&str]) -> Result<(), HandlerError> {
+/// Say on the rows of these keys that no copy is held, and give the new revision
+/// of the first of them, `null` when none has a row. A key without a row is passed
+/// over. The largest body is 2,000 keys, 70 KB.
+///
+/// A row without a stamp is written too, because only its new revision stops a
+/// stamp that is on the way. The write is synced: the bytes change next, and after
+/// a power cut the old stamp must not be back over them.
+async fn clear_stamps(pool: &ArangoPool, keys: &[&str]) -> Result<Value, HandlerError> {
     let aql = format!(
-        "FOR d IN {FILES} FILTER d._key IN @keys AND d.kept_at != null \
-         UPDATE d WITH {{ kept_at: null }} IN {FILES} OPTIONS {{ keepNull: false }}"
+        "LET cleared = (FOR d IN {FILES} FILTER d._key IN @keys \
+           UPDATE d WITH {{ kept_at: null }} IN {FILES} \
+           OPTIONS {{ keepNull: false, waitForSync: true }} RETURN NEW._rev) \
+         RETURN FIRST(cleared)"
     );
-    statement(pool, &aql, json!({"keys": keys}))
+    statement_within(pool, &aql, json!({"keys": keys}), WRITE_SECONDS)
         .await
-        .map_err(write_error)?;
-    Ok(())
+        .map_err(write_error)
 }
 
 fn write_error(source: crate::db::ArangoError) -> HandlerError {
@@ -422,7 +474,8 @@ fn write_error(source: crate::db::ArangoError) -> HandlerError {
 ///
 /// `only` limits it to these keys. Without it, unfinished uploads that are older
 /// than [`UNFINISHED_AGE`] go as well. It starts no new group after `budget`, and
-/// does not wait for the folder beyond it.
+/// does not wait for the folder beyond it. With a budget it starts at any of the
+/// keys and goes round, so that no copy is always out of its reach.
 ///
 /// The folder is locked for one group at a time, so uploads get their turn in
 /// between, and a copy that is being written is never looked at.
@@ -433,9 +486,10 @@ fn write_error(source: crate::db::ArangoError) -> HandlerError {
 /// the keys of all copies, which only the disk can give (`OpenHome::keys`)  21 MiB
 /// and for one group, whose rows are gone before the next one is read:
 ///   the choices                                                           1.5 MiB
-///   2,000 rows, 3.1 KiB of text and 4 KiB parsed                         13.9 MiB
+///   2,000 rows, 3.1 KiB of text and 4.1 KiB parsed                       14.1 MiB
 ///   the ways up of 256 folders, and one response (`covered.rs`)           4.1 MiB
-///                                                      21 + 19.5, so under 41 MiB
+///   the keys that the first decision names                                0.2 MiB
+///                                                      21 + 19.9, so under 41 MiB
 /// ```
 ///
 /// Reading the choices, 12 MiB, comes before the rows. The server holds
@@ -446,11 +500,12 @@ pub async fn sweep(
     only: Option<&[String]>,
     budget: Option<Duration>,
 ) -> Result<u64, HandlerError> {
+    paired(pool, files)?;
     let start = Instant::now();
     let left = || budget.map(|budget| budget.saturating_sub(start.elapsed()));
     let wait = || left().map_or(LOCK_WAIT, |left| left.min(LOCK_WAIT));
 
-    let keys: Vec<MapKey> = match only {
+    let mut keys: Vec<MapKey> = match only {
         Some(keys) => {
             let keys: BTreeSet<MapKey> = keys.iter().filter_map(|key| MapKey::parse(key)).collect();
             keys.into_iter().collect()
@@ -469,6 +524,11 @@ pub async fn sweep(
         }
     };
 
+    if budget.is_some() && !keys.is_empty() {
+        let first = rand::random_range(0..keys.len());
+        keys.rotate_left(first);
+    }
+
     let mut removed = 0;
     for group in keys.chunks(SWEEP_KEYS) {
         if left().is_some_and(|left| left.is_zero()) {
@@ -477,7 +537,15 @@ pub async fn sweep(
         let Some(home) = files.open_in_turn(false, wait()).await? else {
             break;
         };
-        let gone = uncovered(pool, group).await?;
+        // The first decision takes a query for each step up, and by its end the
+        // choices it read can be old. So those few keys are decided on again, with
+        // the choices as they are now. A choice made after that second read is
+        // still missed. Its file then has no stamp and no copy, so it is listed as
+        // wanted and sent again.
+        let mut gone = uncovered(pool, group).await?;
+        if !gone.is_empty() {
+            gone = uncovered(pool, &gone).await?;
+        }
         if gone.is_empty() {
             continue;
         }
@@ -557,8 +625,10 @@ mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::keys::hex_digest;
+    use crate::dispatch::REQUEST_DEADLINE;
     use crate::home::apply;
     use crate::home::files::FileLimits;
+    use crate::home::list::CLIMBS_AT_ONCE;
     use crate::home::model::ApplyParams;
     use crate::service::handler_error_code;
 
@@ -584,8 +654,17 @@ mod tests {
         dir
     }
 
+    /// The folder that belongs to the database of the mock.
     fn user(dir: &TempDir, limits: FileLimits) -> UserFiles {
-        UserFiles::for_database(dir.path(), "laptop_kb", limits).unwrap()
+        UserFiles::for_database(dir.path(), "fixture", limits).unwrap()
+    }
+
+    /// Lay `count` copies of nothing, under the keys from 1.
+    fn lay_empty(files: &UserFiles, count: usize) {
+        drop(files.open().unwrap());
+        for n in 1..=count {
+            fs::write(files.home().join(key(n)), b"").unwrap();
+        }
     }
 
     /// Lay a copy of `bytes` under key `n`.
@@ -620,8 +699,8 @@ mod tests {
     /// A file in the home folder as the query answers it, five bytes and no copy.
     fn row(n: usize) -> Value {
         json!({
-            "_key": key(n), "parent": "root", "name": "a.md", "ext": "md", "route": "document",
-            "link": false, "size": 5, "mtime": T1, "present": true, "content_hash": null,
+            "_key": key(n), "_rev": "_read", "parent": "root", "name": "a.md", "ext": "md",
+            "route": "document", "link": false, "size": 5, "mtime": T1, "present": true, "content_hash": null,
             "hashed_size": null, "hashed_mtime": null, "kept_at": null,
         })
     }
@@ -680,6 +759,19 @@ mod tests {
         body
     }
 
+    /// The next query, which is the one that takes stamps off.
+    async fn cleared(mock: &mut Mock) -> Value {
+        let clear = sent(mock).await;
+        let aql = clear["query"].as_str().unwrap();
+        assert!(aql.contains("UPDATE d WITH { kept_at: null }"), "{aql}");
+        assert!(aql.contains("keepNull: false, waitForSync: true"), "{aql}");
+        assert!(aql.contains("RETURN NEW._rev"), "{aql}");
+        // It moves the revision of a row that has no stamp as well.
+        assert!(!aql.contains("kept_at !="), "{aql}");
+        assert_eq!(clear["options"]["maxRuntime"], 25);
+        clear
+    }
+
     fn nothing_more_was_sent(mock: &mut Mock) {
         assert!(mock.events.try_recv().is_err(), "one more query was sent");
     }
@@ -687,7 +779,8 @@ mod tests {
     #[test]
     fn put_params_never_print_their_data() {
         let dir = files_dir();
-        let params = send(&user(&dir, LIMITS), b"hello");
+        let files = UserFiles::for_database(dir.path(), "laptop_kb", LIMITS).unwrap();
+        let params = send(&files, b"hello");
         let shown = format!("{params:?}");
         assert!(shown.contains("data_characters: Some(8)"), "{shown}");
         for hidden in ["aGVsbG8=", "laptop_kb", dir.path().to_str().unwrap()] {
@@ -859,15 +952,23 @@ mod tests {
         once().into_iter().chain(once()).collect()
     }
 
+    fn row_changed() -> String {
+        format!(
+            "changed: the map's row of file {} changed while the file was sent",
+            key(1)
+        )
+    }
+
     #[tokio::test]
     async fn the_stamp_names_all_that_the_check_was_made_for() {
         let dir = files_dir();
         let files = user(&dir, LIMITS);
         let mut replies = checked_twice(&row(1));
         replies.push(page(vec![json!(1)]));
-        // The second call finds that the row is another one by now.
+        // The second call finds the copy without a stamp, and then that the row is
+        // another one by now.
         replies.extend(checked_twice(&row(1)));
-        replies.push(page(vec![]));
+        replies.extend([page(vec![json!("_cleared")]), page(vec![])]);
         let mut mock = Mock::new(replies).await;
 
         let reply = put(&mock.pool, send(&files, b"hello")).await.unwrap();
@@ -885,12 +986,13 @@ mod tests {
             bound,
             json!({
                 "key": key(1), "parent": "root", "name": "a.md", "size": 5, "mtime": T1,
-                "sha256": sha(b"hello"), "now": null,
+                "sha256": sha(b"hello"), "now": null, "rev": "_read",
             })
         );
         let aql = stamp["query"].as_str().unwrap();
         for condition in [
             "d._key == @key",
+            "d._rev == @rev",
             "d.present == true",
             "d.parent == @parent",
             "d.name == @name",
@@ -899,15 +1001,15 @@ mod tests {
         ] {
             assert!(aql.contains(condition), "{aql}");
         }
+        assert_eq!(stamp["options"]["maxRuntime"], 25);
 
         let error = put(&mock.pool, send(&files, b"hello")).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "changed: the map holds another size or time for file {}",
-                key(1)
-            )
-        );
+        assert_eq!(error.to_string(), row_changed());
+        for _ in 0..4 {
+            sent(&mut mock).await;
+        }
+        cleared(&mut mock).await;
+        assert_eq!(sent(&mut mock).await["bindVars"]["rev"], "_cleared");
         assert_eq!(names(&files), [key(1)]);
     }
 
@@ -920,7 +1022,7 @@ mod tests {
 
         let gate = Arc::new(Notify::new());
         let mut replies = checked_twice(&kept(1, b"older"));
-        let done = json!({"result": [], "hasMore": false});
+        let done = json!({"result": ["_cleared"], "hasMore": false});
         replies.push(Reply::blocked(done, gate.clone()));
         replies.push(page(vec![json!(1)]));
         let mut mock = Mock::new(replies).await;
@@ -930,8 +1032,7 @@ mod tests {
             sent(&mut mock).await;
         }
         // The stamp of the old bytes goes before the bytes do.
-        let clear = sent(&mut mock).await;
-        assert!(clear["query"].as_str().unwrap().contains("kept_at: null"));
+        let clear = cleared(&mut mock).await;
         assert_eq!(clear["bindVars"]["keys"], json!([key(1)]));
         assert_eq!(fs::read(&copy).unwrap(), b"older");
 
@@ -944,9 +1045,63 @@ mod tests {
         gate.notify_one();
         let stamp = sent(&mut mock).await;
         assert_eq!(stamp["bindVars"]["sha256"], json!(sha(b"newer")));
+        assert_eq!(stamp["bindVars"]["rev"], "_cleared");
         assert_eq!(fs::read(&copy).unwrap(), b"newer");
         let open = files.open_in_turn(false, Duration::from_secs(2)).await;
         assert!(open.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_a_stamp_is_replaced_after_its_row_moved_on() {
+        // Its stamp may still be on the way, and must not name the new bytes. The
+        // hash in the row is of a copy from before.
+        let mut unstamped = kept(1, b"newer");
+        unstamped["kept_at"] = Value::Null;
+        for (revision, bytes) in [(json!("_cleared"), b"newer"), (Value::Null, b"older")] {
+            let dir = files_dir();
+            let files = user(&dir, LIMITS);
+            lay(&files, 1, b"older");
+            let mut replies = checked_twice(&unstamped);
+            replies.extend([page(vec![revision.clone()]), page(vec![json!(1)])]);
+            let mut mock = Mock::new(replies).await;
+            let result = put(&mock.pool, send(&files, b"newer")).await;
+            for _ in 0..4 {
+                sent(&mut mock).await;
+            }
+            cleared(&mut mock).await;
+            if revision.is_null() {
+                // The row went, so nothing is written over the copy.
+                assert_eq!(result.unwrap_err().to_string(), row_changed());
+            } else {
+                assert_eq!(result.unwrap()["held"], true);
+                assert_eq!(sent(&mut mock).await["bindVars"]["rev"], "_cleared");
+            }
+            nothing_more_was_sent(&mut mock);
+            assert_eq!(fs::read(files.home().join(key(1))).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_another_database_is_refused_before_any_work() {
+        let dir = files_dir();
+        let other = UserFiles::for_database(dir.path(), "reader_kb", LIMITS).unwrap();
+        let mut mock = Mock::new(vec![]).await;
+        let mut errors = vec![put(&mock.pool, send(&other, b"hello")).await.unwrap_err()];
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+
+        lay(&other, 1, b"hello");
+        let one = [key(1)];
+        for only in [None, Some(&one[..])] {
+            errors.push(sweep(&mock.pool, &other, only, None).await.unwrap_err());
+        }
+        for error in errors {
+            assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
+            let text = error.to_string();
+            assert!(text.contains("another database"), "{text}");
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+        }
+        assert_eq!(names(&other), [key(1)]);
+        nothing_more_was_sent(&mut mock);
     }
 
     #[tokio::test]
@@ -1007,7 +1162,7 @@ mod tests {
             let mut replies = checked_twice(&row(1));
             replies.extend([chosen(), page(old_row)]);
             if freed {
-                replies.push(page(vec![]));
+                replies.extend([chosen(), page(vec![]), page(vec![Value::Null])]);
             }
             replies.extend([page(vec![row(1)]), chosen(), page(vec![json!(1)])]);
             let mut mock = Mock::new(replies).await;
@@ -1019,7 +1174,7 @@ mod tests {
                 assert_eq!(reason(&result.unwrap_err()), "quota");
                 assert_eq!(names(&files), [key(2)]);
             }
-            for _ in 0..if freed { 10 } else { 8 } {
+            for _ in 0..if freed { 12 } else { 8 } {
                 sent(&mut mock).await;
             }
             nothing_more_was_sent(&mut mock);
@@ -1027,7 +1182,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sweep_keeps_what_it_cannot_decide_and_clears_the_stamp_first() {
+    async fn a_sweep_removes_what_two_decisions_name_and_clears_the_stamp_first() {
         let dir = files_dir();
         let files = user(&dir, LIMITS);
         for n in 1..=6 {
@@ -1050,6 +1205,9 @@ mod tests {
                 with(5, "link", json!(true)),
                 with(6, "present", json!(false)),
             ]),
+            // Nothing covers 5 the first time, and a choice does the second time.
+            chosen(),
+            page(vec![with(1, "name", json!("a.log")), kept(5, b"hello")]),
             Reply::blocked(done, gate.clone()),
         ])
         .await;
@@ -1061,12 +1219,15 @@ mod tests {
             rows["bindVars"]["keys"],
             json!((1..=6).map(key).collect::<Vec<_>>())
         );
-        let clear = sent(&mut mock).await;
-        assert_eq!(clear["bindVars"]["keys"], json!([key(1), key(4), key(5)]));
+        sent(&mut mock).await;
+        let again = sent(&mut mock).await;
+        assert_eq!(again["bindVars"]["keys"], json!([key(1), key(4), key(5)]));
+        let clear = cleared(&mut mock).await;
+        assert_eq!(clear["bindVars"]["keys"], json!([key(1), key(4)]));
         assert_eq!(names(&files).len(), 6, "a copy went before its stamp");
         gate.notify_one();
-        assert_eq!(call.await.unwrap().unwrap(), 3);
-        assert_eq!(names(&files), [key(2), key(3), key(6)]);
+        assert_eq!(call.await.unwrap().unwrap(), 2);
+        assert_eq!(names(&files), [key(2), key(3), key(5), key(6)]);
         nothing_more_was_sent(&mut mock);
     }
 
@@ -1074,17 +1235,23 @@ mod tests {
     async fn a_sweep_removes_nothing_on_a_choice_it_cannot_read() {
         let dir = files_dir();
         let files = user(&dir, LIMITS);
-        let mut mock = Mock::new(vec![page(vec![json!({"key": "bad"})])]).await;
+        let bad = || page(vec![json!({"key": "bad"})]);
+        let mut mock = Mock::new(vec![bad(), chosen(), page(vec![]), bad()]).await;
         // No folder, so nothing to ask.
         assert_eq!(sweep(&mock.pool, &files, None, None).await.unwrap(), 0);
         nothing_more_was_sent(&mut mock);
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 
         lay(&files, 1, b"hello");
-        let error = sweep(&mock.pool, &files, None, None).await.unwrap_err();
-        assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
-        assert_eq!(names(&files), [key(1)]);
-        sent(&mut mock).await;
+        // The first decision cannot read it, and then the second one.
+        for queries in [1, 3] {
+            let error = sweep(&mock.pool, &files, None, None).await.unwrap_err();
+            assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
+            assert_eq!(names(&files), [key(1)]);
+            for _ in 0..queries {
+                sent(&mut mock).await;
+            }
+        }
         // A budget that is used up starts no group.
         let none = Some(Duration::ZERO);
         assert_eq!(sweep(&mock.pool, &files, None, none).await.unwrap(), 0);
@@ -1098,6 +1265,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sweep_of_more_copies_than_one_group_reaches_them_all() {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        lay_empty(&files, SWEEP_KEYS + 1);
+        // No key has a row.
+        let group = || {
+            [
+                chosen(),
+                page(vec![]),
+                chosen(),
+                page(vec![]),
+                page(vec![Value::Null]),
+            ]
+        };
+        let mut mock = Mock::new(group().into_iter().chain(group()).collect()).await;
+        let removed = sweep(&mock.pool, &files, None, None).await.unwrap();
+        assert_eq!(removed, SWEEP_KEYS as u64 + 1);
+        assert_eq!(names(&files), [""; 0]);
+        for keys in [
+            (1..=SWEEP_KEYS).map(key).collect::<Vec<_>>(),
+            vec![key(SWEEP_KEYS + 1)],
+        ] {
+            for _ in 0..2 {
+                sent(&mut mock).await;
+                assert_eq!(sent(&mut mock).await["bindVars"]["keys"], json!(keys));
+            }
+            assert_eq!(cleared(&mut mock).await["bindVars"]["keys"], json!(keys));
+        }
+        nothing_more_was_sent(&mut mock);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_decides_the_files_of_more_folders_than_one_climb_takes() {
+        const FILES: usize = 300;
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        lay_empty(&files, FILES);
+        let folder = |n: usize| key(1_000 + n);
+        // One log in the first group of folders, and one in the second.
+        let logs = [10, 290];
+        let stored = |n: usize| {
+            let mut row = kept(n, b"");
+            row["parent"] = json!(folder(n));
+            if logs.contains(&n) {
+                row["name"] = json!("a.log");
+            }
+            row
+        };
+        let ways = |numbers: &[usize]| {
+            let way = |n: &usize| {
+                json!({
+                    "key": folder(*n), "above": [[folder(*n), false], ["root", false]],
+                    "next": null, "revision": 1,
+                })
+            };
+            page(numbers.iter().map(way).collect())
+        };
+        let all: Vec<usize> = (1..=FILES).collect();
+        let (first, second) = all.split_at(CLIMBS_AT_ONCE);
+        let rows = |numbers: &[usize]| page(numbers.iter().map(|n| stored(*n)).collect());
+        let mut mock = Mock::new(vec![
+            chosen(),
+            rows(&all),
+            ways(first),
+            ways(second),
+            chosen(),
+            rows(&logs),
+            ways(&logs),
+            page(vec![json!("_cleared")]),
+        ])
+        .await;
+        assert_eq!(sweep(&mock.pool, &files, None, None).await.unwrap(), 2);
+        for _ in 0..2 {
+            sent(&mut mock).await;
+        }
+        for group in [first, second] {
+            let folders: Vec<String> = group.iter().map(|n| folder(*n)).collect();
+            assert_eq!(sent(&mut mock).await["bindVars"]["keys"], json!(folders));
+        }
+        for _ in 0..3 {
+            sent(&mut mock).await;
+        }
+        let clear = cleared(&mut mock).await;
+        assert_eq!(clear["bindVars"]["keys"], json!([key(10), key(290)]));
+        let left: Vec<String> = all
+            .iter()
+            .filter(|n| !logs.contains(n))
+            .map(|n| key(*n))
+            .collect();
+        assert_eq!(names(&files), left);
+        nothing_more_was_sent(&mut mock);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_with_a_budget_starts_anywhere_and_goes_round() {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        lay_empty(&files, 40);
+        let sorted: Vec<String> = (1..=40).map(key).collect();
+        // Rows that cannot be read end the sweep, once it has named its keys.
+        let once = || [chosen(), Reply::page(json!({"result": "none"}))];
+        let mut mock = Mock::new((0..21).flat_map(|_| once()).collect()).await;
+        let mut starts = BTreeSet::new();
+        for run in 0..21 {
+            let budget = (run > 0).then_some(SWEEP_BUDGET);
+            sweep(&mock.pool, &files, None, budget).await.unwrap_err();
+            sent(&mut mock).await;
+            let rows = sent(&mut mock).await;
+            let mut keys: Vec<String> =
+                serde_json::from_value(rows["bindVars"]["keys"].clone()).unwrap();
+            if budget.is_none() {
+                assert_eq!(keys, sorted);
+                continue;
+            }
+            starts.insert(keys[0].clone());
+            let turned = sorted.iter().position(|key| *key == keys[0]).unwrap();
+            keys.rotate_right(turned);
+            assert_eq!(keys, sorted);
+        }
+        // Twenty times the same place would be one chance in 40 to the 19th.
+        assert!(starts.len() > 1, "{starts:?}");
+        assert_eq!(names(&files), sorted);
+    }
+
+    /// The answers to a batch that takes file 1 out of the map.
+    fn batch_replies() -> Vec<Reply> {
+        let mut stored = row(1);
+        stored["state"] = json!("mapped");
+        stored["entry"] = json!("root/a.md");
+        let root = json!({"_key": "root", "name": "", "present": true, "revision": 1});
+        vec![
+            Reply::page(json!({"result": {"id": "1", "status": "running"}})),
+            page(vec![json!({"folders": [root], "files": [stored]})]),
+            page(vec![]),
+            page(vec![]),
+            page(vec![]),
+            Reply::page(json!({"result": {"id": "1", "status": "committed"}})),
+        ]
+    }
+
+    fn batch(files: &UserFiles) -> ApplyParams {
+        ApplyParams {
+            revision: 1,
+            ops: vec![json!({"op": "gone", "key": key(1)})],
+            caller: None,
+            files: Some(files.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_batch_is_answered_within_the_time_of_its_request() {
+        for (millis, asked) in [(1_000, false), (3_000, true)] {
+            let dir = files_dir();
+            let files = user(&dir, LIMITS);
+            lay(&files, 1, b"hello");
+            let mut replies = batch_replies();
+            // A server that never gives the choices.
+            let never = Arc::new(Notify::new());
+            replies.push(Reply::blocked(json!({"result": []}), never));
+            let mut mock = Mock::new(replies).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
+            let work = apply(&mock.pool, batch(&files));
+            let reply = REQUEST_DEADLINE.scope(deadline, work).await.unwrap();
+            assert_eq!(reply["applied"]["gone"], 1);
+            assert!(tokio::time::Instant::now() < deadline);
+            assert_eq!(names(&files), [key(1)]);
+
+            mock.event("POST transaction/begin").await;
+            for _ in 0..4 {
+                mock.event("POST cursor").await;
+            }
+            mock.event("PUT transaction/1").await;
+            if asked {
+                sent(&mut mock).await;
+            }
+            nothing_more_was_sent(&mut mock);
+        }
+    }
+
+    #[tokio::test]
     async fn a_batch_is_applied_also_when_its_sweep_fails() {
         for usable in [true, false] {
             let dir = files_dir();
@@ -1107,30 +1454,14 @@ mod tests {
             }
             let mode = if usable { 0o700 } else { 0o755 };
             fs::set_permissions(files.home(), PermissionsExt::from_mode(mode)).unwrap();
-            let mut stored = row(1);
-            stored["state"] = json!("mapped");
-            stored["entry"] = json!("root/a.md");
-            let root = json!({"_key": "root", "name": "", "present": true, "revision": 1});
-            let mut replies = vec![
-                Reply::page(json!({"result": {"id": "1", "status": "running"}})),
-                page(vec![json!({"folders": [root], "files": [stored]})]),
-                page(vec![]),
-                page(vec![]),
-                page(vec![]),
-                Reply::page(json!({"result": {"id": "1", "status": "committed"}})),
-            ];
-            // The sweep: the choices, no row for the key, and the stamp.
+            let mut replies = batch_replies();
+            // The sweep: twice the choices and no row for the key, and the stamp.
             if usable {
-                replies.extend([chosen(), page(vec![]), page(vec![])]);
+                replies.extend([chosen(), page(vec![]), chosen(), page(vec![])]);
+                replies.push(page(vec![Value::Null]));
             }
             let mut mock = Mock::new(replies).await;
-            let params = ApplyParams {
-                revision: 1,
-                ops: vec![json!({"op": "gone", "key": key(1)})],
-                caller: None,
-                files: Some(files.clone()),
-            };
-            let reply = apply(&mock.pool, params).await.unwrap();
+            let reply = apply(&mock.pool, batch(&files)).await.unwrap();
             assert_eq!(reply["applied"]["gone"], 1);
             // Only the copy that the batch is about is looked at.
             let left = if usable {
@@ -1145,10 +1476,12 @@ mod tests {
             }
             mock.event("PUT transaction/1").await;
             if usable {
-                sent(&mut mock).await;
-                let rows = sent(&mut mock).await;
-                assert_eq!(rows["bindVars"]["keys"], json!([key(1)]));
-                sent(&mut mock).await;
+                for _ in 0..2 {
+                    sent(&mut mock).await;
+                    let rows = sent(&mut mock).await;
+                    assert_eq!(rows["bindVars"]["keys"], json!([key(1)]));
+                }
+                cleared(&mut mock).await;
             }
             nothing_more_was_sent(&mut mock);
         }
