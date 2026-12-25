@@ -12,8 +12,9 @@
     {"name": "codebase_symbols", "type": "document", "count": 0},
     {"name": "documents", "type": "document", "count": 2},
     {"name": "embeddings", "type": "document", "count": 3},
+    {"name": "figures", "type": "document", "count": 1},
     {"name": "hades_schema", "type": "document", "count": 6},
     {"name": "paper_chunk_edges", "type": "edge", "count": 1}
   ],
-  "total": 13
+  "total": 14
 }

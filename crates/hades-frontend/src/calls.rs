@@ -43,6 +43,13 @@ const NEIGHBOR_ROWS: u32 = 100;
 /// in which order the rows are.
 const LOOKUP_ROWS: usize = 1000;
 
+/// The most figures ingest stores for one document, so one lookup gives them
+/// all. Without a limit the endpoint gives ten.
+const DOC_FIGURES: usize = 100;
+
+/// The largest part `db_text` gives.
+const TEXT_PART_BYTES: u32 = 262_144;
+
 const MAX_COLLECTION_BYTES: usize = 256;
 /// ArangoDB's own limit for a document key.
 const MAX_KEY_BYTES: usize = 254;
@@ -57,6 +64,7 @@ const VECTOR_MIN_LEN: usize = 32;
 const INVALID_PARAMS: &str = "INVALID_PARAMS";
 const VIEWER_BUSY: &str = "VIEWER_BUSY";
 const BAD_REPLY: &str = "BAD_REPLY";
+const NOT_FOUND: &str = "NOT_FOUND";
 
 /// What [`Calls`] needs of the MCP client. The tests hold an endpoint in memory
 /// in its place.
@@ -210,6 +218,65 @@ pub struct Text {
     pub whole: bool,
 }
 
+/// What the document page shows of a document before its text (g10 step 1).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Doc {
+    #[serde(rename(deserialize = "_id"))]
+    pub id: String,
+    /// Native ingest writes no title.
+    pub title: Option<String>,
+    /// When ingest read the file.
+    #[serde(rename(deserialize = "ingested_at"))]
+    pub read_at: Option<String>,
+    /// The field `content_hash` of the row and nothing else. The model-bound
+    /// pipeline keeps the hash of the file elsewhere, and `db_text` looks there
+    /// too. So this can be null where [`TextPart::content_hash`] is not, and
+    /// that one is the hash to use.
+    pub content_hash: Option<String>,
+}
+
+/// One part of a document's stored text. Every position counts bytes of UTF-8.
+/// When the document is read again between two calls, a part of each reading can
+/// be valid alone, so a caller that joins parts compares `content_hash` and
+/// `total_bytes` with those of the first part.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TextPart {
+    /// The hash of the file the document was read from, when one is stored.
+    pub content_hash: Option<String>,
+    /// The length of the whole text.
+    pub total_bytes: u64,
+    pub offset: u64,
+    /// Where the next part starts. None when this part reaches the end.
+    pub next: Option<u64>,
+    pub text: String,
+}
+
+/// One picture of a document, without its pixels.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Figure {
+    #[serde(rename(deserialize = "_key"))]
+    pub key: String,
+    /// `figure` for a picture in the document, `file` when the document is one.
+    pub kind: String,
+    pub index: u32,
+    pub page_no: Option<u32>,
+    pub caption: Option<String>,
+    /// The byte of the stored text where the picture's mark starts, when known.
+    pub text_offset: Option<u64>,
+    pub chunk_key: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// The place of a passage in the stored text. Both ends count bytes of UTF-8,
+/// and `end` is the first byte after it. The fields of a chunk that hold them
+/// are named `start_char` and `end_char`, and they count bytes too.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
 /// Why the page gets no data. It never holds the token: [`ToolError`] holds
 /// none, and the texts of this file name no input.
 #[derive(Debug)]
@@ -242,6 +309,13 @@ impl CallError {
     fn invalid(message: String) -> Self {
         Self::new(INVALID_PARAMS, &message)
     }
+
+    /// For a reply that has its fields and cannot be right. [`Calls::ask`] has
+    /// logged its call as OK by then, so this writes a line of its own.
+    fn bad_reply(tool: &'static str, why: &str) -> Self {
+        tracing::warn!(tool, code = BAD_REPLY, "a reply was refused");
+        Self::new(BAD_REPLY, &format!("the reply to {tool} {why}"))
+    }
 }
 
 /// Control characters, line separators and the marks that set the direction of
@@ -262,8 +336,8 @@ fn status_of(code: &str) -> StatusCode {
     match code {
         INVALID_PARAMS => StatusCode::BAD_REQUEST,
         "REFUSED" => StatusCode::FORBIDDEN,
-        "NOT_FOUND" => StatusCode::NOT_FOUND,
-        "MCP_RESPONSE_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
+        NOT_FOUND => StatusCode::NOT_FOUND,
+        "MCP_RESPONSE_TOO_LARGE" | "TEXT_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
         VIEWER_BUSY | "MCP_BUSY" | "DATABASE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     }
@@ -344,6 +418,49 @@ struct ChunkId {
 struct ChunkRow {
     chunk_index: ChunkIndex,
     text: String,
+}
+
+/// Where a chunk lies in the text of its document (g10 step 1). The positions
+/// are plain numbers: no writer in this repository makes strings of them.
+#[derive(Deserialize)]
+struct PlaceRow {
+    parent_key: String,
+    chunk_index: Option<ChunkIndex>,
+    start_char: Option<u64>,
+    end_char: Option<u64>,
+    /// The model-bound pipeline writes this in place of the two fields above.
+    span: Option<ByteSpan>,
+}
+
+#[derive(Deserialize)]
+struct ByteSpan {
+    start_byte: u64,
+    end_byte: u64,
+}
+
+impl PlaceRow {
+    /// The place, if this is a chunk of `document`. A row that lacks an end is
+    /// an error: a span from 0 would open the document at the wrong words.
+    fn span_in(self, document: &str, tool: &'static str) -> Result<Span, CallError> {
+        if self.parent_key != document {
+            return Err(CallError::new(
+                NOT_FOUND,
+                "the passage is of another document",
+            ));
+        }
+        let (start, end) = match (self.start_char, self.end_char, self.span) {
+            (Some(start), Some(end), _) => (start, end),
+            (None, None, Some(span)) => (span.start_byte, span.end_byte),
+            _ => return Err(CallError::bad_reply(tool, "lacks the place of the passage")),
+        };
+        if end < start {
+            return Err(CallError::bad_reply(
+                tool,
+                "has a passage that ends before it starts",
+            ));
+        }
+        Ok(Span { start, end })
+    }
 }
 
 #[derive(Deserialize)]
@@ -589,7 +706,7 @@ impl<E: Endpoint> Calls<E> {
     ) -> Result<Option<String>, CallError> {
         check_key(parent)?;
         let _slot = self.slot()?;
-        let rows: Vec<ChunkId> = self.lookup(corpus, parent, ["_id", "chunk_index"]).await?;
+        let rows: Vec<ChunkId> = self.lookup(corpus, parent, &["_id", "chunk_index"]).await?;
         let found = rows
             .into_iter()
             .find(|row| row.chunk_index == Some(ChunkIndex(index)));
@@ -650,7 +767,9 @@ impl<E: Endpoint> Calls<E> {
     pub async fn text(&self, corpus: Corpus, parent: &str) -> Result<Text, CallError> {
         check_key(parent)?;
         let _slot = self.slot()?;
-        let rows: Vec<ChunkRow> = self.lookup(corpus, parent, ["chunk_index", "text"]).await?;
+        let rows: Vec<ChunkRow> = self
+            .lookup(corpus, parent, &["chunk_index", "text"])
+            .await?;
         let whole = rows.len() < LOOKUP_ROWS;
         let mut chunks: Vec<ChunkText> = rows
             .into_iter()
@@ -663,12 +782,139 @@ impl<E: Endpoint> Calls<E> {
         Ok(Text { chunks, whole })
     }
 
+    /// One document, without its text (g10 step 1).
+    pub async fn doc(&self, key: &str) -> Result<Doc, CallError> {
+        check_key(key)?;
+        let _slot = self.slot()?;
+        self.ask(
+            "db_get",
+            json!({
+                "collection": Corpus::Default.parents(),
+                "key": key,
+                "fields": ["_id", "title", "ingested_at", "content_hash"],
+            }),
+        )
+        .await
+    }
+
+    /// The part of a document's stored text that starts at byte `offset`, up to
+    /// 256 KiB of it. [`TextPart::next`] is the offset of the part after it.
+    ///
+    /// The page joins the parts by their positions. A reply whose positions do
+    /// not fit would make it ask for ever, or show half a text as the whole, so
+    /// that reply is an error.
+    pub async fn doc_text(&self, key: &str, offset: u64) -> Result<TextPart, CallError> {
+        check_key(key)?;
+        let _slot = self.slot()?;
+        let part: TextPart = self
+            .ask(
+                "db_text",
+                json!({
+                    "document_id": format!("{}/{key}", Corpus::Default.parents()),
+                    "offset": offset,
+                    "size": TEXT_PART_BYTES,
+                }),
+            )
+            .await?;
+        let end = offset.checked_add(part.text.len() as u64);
+        let fits = part.offset == offset
+            && match part.next {
+                Some(next) => Some(next) == end && next > offset && next < part.total_bytes,
+                None => end == Some(part.total_bytes),
+            };
+        if !fits {
+            return Err(CallError::bad_reply(
+                "db_text",
+                "has positions that do not fit its text",
+            ));
+        }
+        Ok(part)
+    }
+
+    /// The figures of a document, by their number in it.
+    pub async fn doc_figures(&self, key: &str) -> Result<Vec<Figure>, CallError> {
+        check_key(key)?;
+        let _slot = self.slot()?;
+        let reply: LookupReply<Figure> = self
+            .ask(
+                "db_lookup",
+                json!({
+                    "collection": "figures",
+                    "field": Corpus::Default.parent_field(),
+                    "value": key,
+                    "limit": DOC_FIGURES,
+                    "fields": [
+                        "_key", "kind", "index", "page_no", "caption", "text_offset",
+                        "chunk_key", "width", "height",
+                    ],
+                }),
+            )
+            .await?;
+        let mut figures = reply.documents;
+        figures.sort_by_key(|figure| figure.index);
+        Ok(figures)
+    }
+
+    /// Where passage `index` of a document lies in its stored text.
+    ///
+    /// The key of a chunk is made of its document's key and its index, so it is
+    /// read by that key: one row, however long the document is. The model-bound
+    /// pipeline uses digests for keys. Its chunks are found by their document,
+    /// in a second call that stops at 1,000 rows.
+    pub async fn doc_passage(&self, key: &str, index: u32) -> Result<Span, CallError> {
+        check_key(key)?;
+        // As `db::keys::chunk_key` of `hades-core` makes it.
+        let chunk = format!("{key}_chunk_{index}");
+        check_key(&chunk)?;
+        let _slot = self.slot()?;
+        let by_key: Result<PlaceRow, CallError> = self
+            .ask(
+                "db_get",
+                json!({
+                    "collection": Corpus::Default.chunks(),
+                    "key": chunk,
+                    "fields": ["parent_key", "start_char", "end_char"],
+                }),
+            )
+            .await;
+        match by_key {
+            Err(error) if error.code == NOT_FOUND => {}
+            row => return row?.span_in(key, "db_get"),
+        }
+        let fields = [
+            "parent_key",
+            "chunk_index",
+            "start_char",
+            "end_char",
+            "span",
+        ];
+        let rows: Vec<PlaceRow> = self.lookup(Corpus::Default, key, &fields).await?;
+        let cut = rows.len() >= LOOKUP_ROWS;
+        let found = rows
+            .into_iter()
+            .find(|row| row.chunk_index == Some(ChunkIndex(index)));
+        match found {
+            Some(row) => row.span_in(key, "db_lookup"),
+            None if cut => Err(CallError::new(
+                NOT_FOUND,
+                &format!(
+                    "the passage is not among the {LOOKUP_ROWS} that one lookup gives, and \
+                     may lie beyond them"
+                ),
+            )),
+            None => Err(CallError::new(
+                NOT_FOUND,
+                "the document has no such passage",
+            )),
+        }
+    }
+
     /// The chunks of one document or file, in no order.
     async fn lookup<R: DeserializeOwned>(
         &self,
         corpus: Corpus,
         parent: &str,
-        fields: [&'static str; 2],
+        fields: &[&'static str],
     ) -> Result<Vec<R>, CallError> {
         let arguments = json!({
             "collection": corpus.chunks(),
@@ -796,9 +1042,19 @@ mod tests {
         }))
     }
 
-    /// Answers each tool with the content of its reply file.
-    fn from_files(tool: &str, _: &Value) -> Result<Value, ToolError> {
+    /// Answers each tool with the content of its reply file. The calls for the
+    /// document page share two tools with older ones, and are told apart by what
+    /// they ask for.
+    fn from_files(tool: &str, arguments: &Value) -> Result<Value, ToolError> {
+        let asks_for = |field: &str| {
+            let fields = arguments["fields"].as_array();
+            fields.is_some_and(|fields| fields.contains(&json!(field)))
+        };
         Ok(match tool {
+            "db_text" => reply_file!("doc_text.json"),
+            "db_lookup" if arguments["collection"] == "figures" => reply_file!("doc_figures.json"),
+            "db_get" if asks_for("content_hash") => reply_file!("doc.json"),
+            "db_get" if asks_for("start_char") => reply_file!("doc_passage.json"),
             "graph_list" => reply_file!("graph_list.json"),
             "db_collections" => reply_file!("db_collections.json"),
             "db_list" => reply_file!("db_list.json"),
@@ -858,6 +1114,11 @@ mod tests {
             names,
             [
                 "collections",
+                "doc",
+                "doc_figures",
+                "doc_passage",
+                "doc_passage_lookup",
+                "doc_text",
                 "graphs",
                 "list_documents",
                 "list_files",
@@ -874,7 +1135,7 @@ mod tests {
         );
 
         for entry in &entries {
-            let calls = healthy();
+            let mut calls = healthy();
             let arguments = &entry["arguments"];
             let text = |field: &str| {
                 let value = arguments[field].as_str();
@@ -922,6 +1183,31 @@ mod tests {
                 "text_file" => {
                     calls.text(Corpus::Codebase, text("value")).await.unwrap();
                     vec![sent(entry)]
+                }
+                "doc" => {
+                    calls.doc(text("key")).await.unwrap();
+                    vec![sent(entry)]
+                }
+                "doc_text" => {
+                    // The page has the key, and the endpoint wants the id.
+                    let key = text("document_id").strip_prefix("documents/").unwrap();
+                    let offset = arguments["offset"].as_u64().unwrap();
+                    calls.doc_text(key, offset).await.unwrap();
+                    vec![sent(entry)]
+                }
+                "doc_figures" => {
+                    calls.doc_figures(text("value")).await.unwrap();
+                    vec![sent(entry)]
+                }
+                "doc_passage" => {
+                    calls.doc_passage("paper_a", 0).await.unwrap();
+                    vec![sent(entry)]
+                }
+                "doc_passage_lookup" => {
+                    // Asked only when the read by key finds nothing.
+                    calls = fails("NOT_FOUND", "no such row");
+                    calls.doc_passage(text("value"), 0).await.unwrap_err();
+                    vec![named("doc_passage"), sent(entry)]
                 }
                 other => panic!("no method makes the call {other}"),
             };
@@ -974,10 +1260,17 @@ mod tests {
             for refused in [
                 calls.text(Corpus::Default, parent).await.err(),
                 calls.passage(Corpus::Default, parent, 0).await.err(),
+                calls.doc(parent).await.err(),
+                calls.doc_text(parent, 0).await.err(),
+                calls.doc_figures(parent).await.err(),
+                calls.doc_passage(parent, 0).await.err(),
             ] {
                 assert_eq!(refused.unwrap().code, "INVALID_PARAMS", "{parent:?}");
             }
         }
+        // The key passes, and the key of its chunk would be too long.
+        let refused = calls.doc_passage(&"k".repeat(247), 0).await.err();
+        assert_eq!(refused.unwrap().code, "INVALID_PARAMS");
         for text in ["", " \n ", &"t".repeat(2049)] {
             let refused = calls.search(Corpus::Default, text).await.err();
             assert_eq!(refused.unwrap().code, "INVALID_PARAMS", "{text:?}");
@@ -1037,9 +1330,9 @@ mod tests {
                 }
                 "db_collections.json" => {
                     let start = calls.start().await.unwrap();
-                    assert_eq!(start.collections.len(), 13);
+                    assert_eq!(start.collections.len(), 14);
                     assert_eq!(
-                        json!([start.collections[0], start.collections[12]]),
+                        json!([start.collections[0], start.collections[13]]),
                         json!([
                             {"name": "chunks", "type": "document", "count": 3},
                             {"name": "paper_chunk_edges", "type": "edge", "count": 1}
@@ -1103,8 +1396,52 @@ mod tests {
                             "source_rel": "papers/paper_a.md",
                             "chunk_count": 2,
                             "status": "PROCESSED",
-                            "processing_timestamp": "2026-12-20T09:14:03.120000+00:00"
+                            "processing_timestamp": "2026-12-20T09:14:03.120000+00:00",
+                            "ingested_at": "2026-12-20T09:14:03.120000+00:00",
+                            "content_hash": "sha256:example"
                         }})
+                    );
+                }
+                "doc.json" => {
+                    let doc = calls.doc("paper_a").await.unwrap();
+                    assert_eq!(
+                        json!(doc),
+                        json!({"id": "documents/paper_a", "title": "Pooling after the window",
+                            "read_at": "2026-12-20T09:14:03.120000+00:00",
+                            "content_hash": "sha256:example"})
+                    );
+                }
+                "doc_text.json" => {
+                    let part = calls.doc_text("paper_a", 0).await.unwrap();
+                    assert_eq!(
+                        json!(part),
+                        json!({"content_hash": "sha256:example", "total_bytes": 109,
+                            "offset": 0, "next": null,
+                            "text": "Late chunking reads the whole window first.\n\n\
+                                     <!-- image -->\n\n\
+                                     Each passage is then pooled from its own tokens."})
+                    );
+                }
+                "doc_figures.json" => {
+                    let figures = calls.doc_figures("paper_a").await.unwrap();
+                    assert_eq!(
+                        json!(figures),
+                        json!([{"key": "paper_a_fig_0", "kind": "figure", "index": 0,
+                            "page_no": 1, "caption": "Figure 1: one window, two passages",
+                            "text_offset": 45, "chunk_key": "paper_a_chunk_0",
+                            "width": 640, "height": 480}])
+                    );
+                    // The files describe one document, so the places agree.
+                    let part = calls.doc_text("paper_a", 0).await.unwrap();
+                    assert!(part.text[45..].starts_with("<!-- image -->"));
+                }
+                "doc_passage.json" => {
+                    let span = calls.doc_passage("paper_a", 0).await.unwrap();
+                    assert_eq!(span, Span { start: 0, end: 43 });
+                    let part = calls.doc_text("paper_a", 0).await.unwrap();
+                    assert_eq!(
+                        &part.text[..43],
+                        "Late chunking reads the whole window first."
                     );
                 }
                 "graph_neighbors.json" => {
@@ -1115,7 +1452,8 @@ mod tests {
                             "nodes": [{"id": "chunks/paper_a_chunk_0", "collection": "chunks",
                                 "label": "paper_a_chunk_0", "degree": 0,
                                 "attrs": {"doc_key": "paper_a", "parent_key": "paper_a",
-                                    "chunk_index": 0, "total_chunks": 2}}],
+                                    "chunk_index": 0, "total_chunks": 2,
+                                    "start_char": 0, "end_char": 43}}],
                             "edges": [{"id": "paper_chunk_edges/paper_a_has_chunk_0",
                                 "source": "documents/paper_a",
                                 "target": "chunks/paper_a_chunk_0",
@@ -1127,7 +1465,223 @@ mod tests {
                 other => panic!("no method reads replies/{other}"),
             }
         }
-        assert_eq!(files, 8, "a reply file is gone");
+        assert_eq!(files, 12, "a reply file is gone");
+    }
+
+    // --- the document page (g10 step 1) ---
+
+    /// What `db_text` gives.
+    fn part(offset: u64, text: &str, next: Option<u64>, total: u64) -> Value {
+        json!({"document_id": "documents/a", "content_hash": null, "total_bytes": total,
+            "offset": offset, "next": next, "text": text})
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_text_are_asked_and_given_by_byte() {
+        for (offset, text, next, total) in [
+            (0, "a\u{20ac}", Some(4), 5),
+            (4, "b", None, 5),
+            // At the end there is an empty part, and an empty text is one.
+            (5, "", None, 5),
+            (0, "", None, 0),
+        ] {
+            let calls = answers(part(offset, text, next, total));
+            let got = calls.doc_text("a", offset).await.unwrap();
+            assert_eq!((got.offset, got.next), (offset, next));
+            assert_eq!((got.text.as_str(), got.total_bytes), (text, total));
+            assert_eq!(got.content_hash, None);
+            assert_eq!(calls.seen()[0].1["offset"], offset);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_part_that_does_not_fit_is_refused() {
+        let mut no_next = part(0, "ab", None, 5);
+        no_next.as_object_mut().unwrap().remove("next");
+        for (asked, reply) in [
+            // Another part than the one asked for.
+            (0, part(2, "ab", None, 4)),
+            // A gap, an overlap, and characters counted in place of bytes.
+            (0, part(0, "ab", Some(3), 5)),
+            (0, part(0, "ab", Some(1), 5)),
+            (0, part(0, "a\u{20ac}", Some(2), 5)),
+            // It stops before the end.
+            (0, part(0, "ab", None, 5)),
+            (0, no_next),
+            (0, part(0, "", None, 5)),
+            // The page would ask for the same part for ever.
+            (2, part(2, "", Some(2), 5)),
+            // A next part at the end, and more text than there is.
+            (0, part(0, "ab", Some(2), 2)),
+            (5, part(5, "", Some(5), 5)),
+            (0, part(0, "abc", None, 2)),
+            (6, part(6, "", None, 5)),
+            (u64::MAX, part(u64::MAX, "ab", None, 5)),
+        ] {
+            let error = answers(reply.clone()).doc_text("a", asked).await;
+            let error = error.err().unwrap_or_else(|| panic!("{reply} was taken"));
+            assert_eq!(error.code, "BAD_REPLY", "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn figures_come_back_in_order_and_may_lack_a_place() {
+        let calls = answers(json!({"documents": [
+            {"_key": "a_fig_10", "kind": "figure", "index": 10, "text_offset": 0},
+            {"_key": "a_fig_2", "kind": "figure", "index": 2},
+            {"_key": "a_fig_0", "kind": "file", "index": 0, "caption": null}
+        ]}));
+        let figures = calls.doc_figures("a").await.unwrap();
+        let places: Vec<_> = figures
+            .iter()
+            .map(|figure| (figure.key.as_str(), figure.text_offset))
+            .collect();
+        // The start of the text is a place, and is not the same as none.
+        assert_eq!(
+            places,
+            [("a_fig_0", None), ("a_fig_2", None), ("a_fig_10", Some(0))]
+        );
+
+        // A document with no figure is not an error.
+        let calls = answers(json!({"documents": []}));
+        assert!(calls.doc_figures("a").await.unwrap().is_empty());
+        // A place that is no position is, and so is a row without its number.
+        for row in [
+            json!({"_key": "a_fig_0", "kind": "figure", "index": 0, "text_offset": -1}),
+            json!({"_key": "a_fig_0", "kind": "figure"}),
+        ] {
+            let calls = answers(json!({"documents": [row]}));
+            assert_eq!(calls.doc_figures("a").await.unwrap_err().code, "BAD_REPLY");
+        }
+    }
+
+    /// A database whose schema file was not applied again has no index for the
+    /// lookup, and an older one has no figures at all. The page then shows the
+    /// text alone, so it must not take either for a document without figures.
+    #[tokio::test]
+    async fn a_refused_figure_lookup_is_an_error_with_its_text() {
+        for (code, status, message) in [
+            (
+                "INVALID_PARAMS",
+                400,
+                "collection 'figures' has no persistent leading-field index for 'parent_key'",
+            ),
+            ("NOT_FOUND", 404, "cannot read indexes for collection"),
+        ] {
+            let error = fails(code, message).doc_figures("a").await.unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.message.as_str()),
+                (code, message)
+            );
+            assert_eq!(error.status.as_u16(), status);
+        }
+    }
+
+    /// The endpoint has no row under the key, and `rows` for the document.
+    fn no_row_by_key(rows: Vec<Value>) -> Arc<Calls<Fake>> {
+        fake(Semaphore::MAX_PERMITS, move |tool, _| match tool {
+            "db_get" => Err(ToolError {
+                code: "NOT_FOUND".into(),
+                message: "document not found".into(),
+            }),
+            _ => Ok(json!({"documents": rows.clone()})),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_passage_of_another_document_is_not_found() {
+        let calls = answers(json!({"parent_key": "b", "start_char": 0, "end_char": 5}));
+        let error = calls.doc_passage("a", 0).await.unwrap_err();
+        assert_eq!(error.code, "NOT_FOUND");
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        // The row is there, so no second call looks for it.
+        assert_eq!(calls.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_passage_with_no_row_under_its_key_is_looked_up_by_its_document() {
+        let calls = no_row_by_key(vec![
+            json!({"parent_key": "a", "chunk_index": 1,
+                "span": {"start_byte": 40, "end_byte": 90, "body_tokens": 9}}),
+            json!({"parent_key": "a"}),
+            json!({"parent_key": "a", "chunk_index": 0,
+                "span": {"start_byte": 0, "end_byte": 50, "body_tokens": 9}}),
+            json!({"parent_key": "a", "chunk_index": "2", "start_char": 90, "end_char": 95}),
+        ]);
+        for (index, start, end) in [(0, 0, 50), (1, 40, 90), (2, 90, 95)] {
+            let span = calls.doc_passage("a", index).await.unwrap();
+            assert_eq!(span, Span { start, end });
+        }
+        let error = calls.doc_passage("a", 3).await.unwrap_err();
+        assert_eq!(error.code, "NOT_FOUND");
+        assert!(!error.message.contains("1000"), "{}", error.message);
+
+        // The lookup stops at 1,000 rows, so then the passage may still exist.
+        let rows = |count: u32| {
+            (0..count)
+                .map(|i| json!({"parent_key": "a", "chunk_index": i}))
+                .collect()
+        };
+        for (count, cut) in [(999, false), (1000, true)] {
+            let calls = no_row_by_key(rows(count));
+            let error = calls.doc_passage("a", 5000).await.unwrap_err();
+            assert_eq!(error.code, "NOT_FOUND");
+            assert_eq!(error.message.contains("1000"), cut, "{}", error.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_row_leads_to_the_second_call() {
+        for code in ["DATABASE_UNAVAILABLE", "INVALID_PARAMS", "TRANSPORT"] {
+            let calls = fails(code, "why");
+            assert_eq!(calls.doc_passage("a", 0).await.unwrap_err().code, code);
+            assert_eq!(calls.seen().len(), 1, "{code}");
+        }
+        // The answer of the second call is the one the page gets.
+        let calls = fake(Semaphore::MAX_PERMITS, |tool, _| {
+            let code = if tool == "db_get" {
+                "NOT_FOUND"
+            } else {
+                "INVALID_PARAMS"
+            };
+            Err(ToolError {
+                code: code.into(),
+                message: "no index".into(),
+            })
+        });
+        let error = calls.doc_passage("a", 0).await.unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("INVALID_PARAMS", "no index")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_passage_without_both_ends_is_refused() {
+        for place in [
+            json!({}),
+            json!({"start_char": 3}),
+            json!({"end_char": 5}),
+            json!({"start_char": null, "end_char": null, "span": null}),
+            json!({"start_char": 5, "end_char": 3}),
+            json!({"start_char": -1, "end_char": 3}),
+            json!({"start_char": "0", "end_char": "3"}),
+            json!({"span": {"start_byte": 0}}),
+            json!({"span": {"start_byte": 5, "end_byte": 3}}),
+        ] {
+            let mut row = place.clone();
+            row["parent_key"] = json!("a");
+            row["chunk_index"] = json!(0);
+            for calls in [answers(row.clone()), no_row_by_key(vec![row.clone()])] {
+                let error = calls.doc_passage("a", 0).await.err();
+                let error = error.unwrap_or_else(|| panic!("{place} was taken"));
+                assert_eq!(error.code, "BAD_REPLY", "{place}");
+            }
+        }
+        // An empty passage has a place.
+        let calls = answers(json!({"parent_key": "a", "start_char": 3, "end_char": 3}));
+        let span = calls.doc_passage("a", 0).await.unwrap();
+        assert_eq!(span, Span { start: 3, end: 3 });
     }
 
     #[tokio::test]
@@ -1246,6 +1800,10 @@ mod tests {
             );
             assert_eq!(code_of(calls.text(Corpus::Default, "a")).await, "BAD_REPLY");
             assert_eq!(code_of(calls.node("documents/a")).await, "BAD_REPLY");
+            assert_eq!(code_of(calls.doc("a")).await, "BAD_REPLY");
+            assert_eq!(code_of(calls.doc_text("a", 0)).await, "BAD_REPLY");
+            assert_eq!(code_of(calls.doc_figures("a")).await, "BAD_REPLY");
+            assert_eq!(code_of(calls.doc_passage("a", 0)).await, "BAD_REPLY");
             assert_eq!(
                 code_of(calls.neighbors("documents/a", None)).await,
                 "BAD_REPLY"
@@ -1344,6 +1902,40 @@ mod tests {
         for _ in 0..5 {
             let error = calls.list(Corpus::Default).await.unwrap_err();
             assert_eq!(error.code, "TRANSPORT");
+        }
+    }
+
+    #[tokio::test]
+    async fn both_calls_for_a_passage_run_under_one_slot() {
+        let calls = fake(0, |tool, arguments| match tool {
+            "db_get" => Err(ToolError {
+                code: "NOT_FOUND".into(),
+                message: "document not found".into(),
+            }),
+            "db_lookup" => Ok(json!({"documents": [
+                {"parent_key": "a", "chunk_index": 0, "start_char": 0, "end_char": 5}
+            ]})),
+            _ => from_files(tool, arguments),
+        });
+        let passage = {
+            let calls = calls.clone();
+            tokio::spawn(async move { calls.doc_passage("a", 0).await })
+        };
+        calls.received(1).await;
+        let others: Vec<Running> = (0..3).map(|_| spawn_search(&calls)).collect();
+        calls.received(4).await;
+        assert_busy(&calls).await;
+
+        // The first call is answered, and the second needs no slot of its own.
+        calls.endpoint.gate.add_permits(1);
+        calls.received(5).await;
+        assert_eq!(calls.seen()[4].0, "db_lookup");
+        assert_busy(&calls).await;
+
+        calls.endpoint.gate.add_permits(4);
+        assert_eq!(passage.await.unwrap().unwrap(), Span { start: 0, end: 5 });
+        for other in others {
+            other.await.unwrap().unwrap();
         }
     }
 
@@ -1465,6 +2057,7 @@ mod tests {
             ("REFUSED", 403),
             ("NOT_FOUND", 404),
             ("MCP_RESPONSE_TOO_LARGE", 413),
+            ("TEXT_TOO_LARGE", 413),
             ("VIEWER_BUSY", 503),
             ("MCP_BUSY", 503),
             ("DATABASE_UNAVAILABLE", 503),

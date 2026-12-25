@@ -18,6 +18,7 @@ context for the whole session, so the surface has to earn its size.
 | `orient` | collections, counts, shape of a database |
 | `db_query` | semantic search — **embeds the query, needs the embedder** |
 | `db_get` / `db_list` / `db_count` | document access |
+| `db_text` | the stored text of one document, in parts of 1,024 to 262,144 bytes |
 | `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
 | `smell_report` | recorded code smells for a file |
@@ -375,7 +376,7 @@ The shared `hades` login cannot do this: it must hold `none` on that database
 ([below](#what-the-account-needs-in-arangodb)).
 
 The command refuses a database that is in use. That means one of these
-collections already holds a row: `documents`, `chunks`, `embeddings`,
+collections already holds a row: `documents`, `chunks`, `embeddings`, `figures`,
 `home_folders`, `home_files`, `home_choices`, `home_contains_edges` or
 `home_reading_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs

@@ -181,6 +181,18 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// The text is over [`MAX_TEXT_CHARACTERS`], or `db.text` reached the
+    /// memory limit of its own query (g10 step 1, s51).
+    ///
+    /// Its own code, because `QUERY_FAILED` invites a retry and this text is
+    /// refused each time. No `#[source]`: the caller gets this sentence alone,
+    /// and the database's words go to the log.
+    #[error(
+        "{collection}/{key} holds more text than db_text reads. The most is {} characters, and less when the database server's memory limit stops the cut",
+        MAX_TEXT_CHARACTERS
+    )]
+    TextTooLarge { collection: String, key: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +271,43 @@ pub struct DbGetParams {
     pub fields: Option<Vec<String>>,
     pub collection: String,
     pub key: String,
+}
+
+/// The smallest part `db.text` returns, in bytes (g10 step 1, s51). It keeps a
+/// caller from reading a book in thousands of requests, and it is far above the
+/// 4 bytes of the longest character, so every part moves forward.
+pub const MIN_TEXT_PART: u32 = 1_024;
+
+/// The part `db.text` returns when the request names no size.
+pub const DEFAULT_TEXT_PART: u32 = 32_768;
+
+/// The largest part `db.text` returns. Rejected above rather than clamped, for
+/// the same reason as `limit`. JSON writes one byte as at most six, so such a
+/// part always fits [`TEXT_REPLY_BYTES`].
+pub const MAX_TEXT_PART: u32 = 262_144;
+
+/// The longest stored text `db.text` reads, in characters. The query's memory
+/// limit does not count the strings built for a cut, so this is what bounds
+/// them. No text that came in through an ingest reaches it: the extractor's
+/// largest message is 16 MiB (`MAX_MESSAGE_BYTES` in
+/// `hades-extractor/src/service.rs`), and a character is at least one byte.
+pub const MAX_TEXT_CHARACTERS: u64 = 16_777_216;
+
+/// The most bytes of a database reply that `db.text` reads.
+const TEXT_REPLY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Params for `db.text`: a stored document's text, in parts (g10 step 1, s51).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbTextParams {
+    /// `_id` of the row, `documents/KEY`.
+    pub document_id: String,
+    /// Byte position in the text where the part starts. Absent means 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// The most bytes of text to return. Absent means [`DEFAULT_TEXT_PART`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
 }
 
 /// Params for `db.figure`: one stored figure's picture (s15/g6 design 8).
@@ -854,6 +903,9 @@ pub enum DaemonCommand {
     #[serde(rename = "db.get")]
     DbGet(DbGetParams),
 
+    #[serde(rename = "db.text")]
+    DbText(DbTextParams),
+
     #[serde(rename = "db.figure")]
     DbFigure(DbFigureParams),
 
@@ -1105,7 +1157,8 @@ impl DaemonCommand {
     ///
     /// **Agent** — bounded reads, task management, semantic search,
     /// graph traversal, recorded code smell associations:
-    /// - `db.query`, `db.get`, `db.figure`, `db.list`, `db.count`, `db.check`, `db.recent`
+    /// - `db.query`, `db.get`, `db.text`, `db.figure`, `db.list`, `db.count`, `db.check`,
+    ///   `db.recent`
     /// - `db.graph.traverse`, `db.graph.neighbors`, `db.graph.shortest_path`
     /// - `embed.text`, `graph_embed.embed`, `graph_embed.neighbors`
     /// - `task.*` (all task management)
@@ -1135,6 +1188,9 @@ impl DaemonCommand {
             Self::Orient(_) => AccessTier::Agent,
             Self::DbQuery { .. } => AccessTier::Agent,
             Self::DbGet(_) => AccessTier::Agent,
+            // Bounded by the part size. `db.get` already gives an agent the
+            // same text whole, so this opens nothing new (g10 step 1).
+            Self::DbText(_) => AccessTier::Agent,
             // A bounded read of one picture. Which files it may read is
             // authority the transport sets on the params, not the tier.
             Self::DbFigure(_) => AccessTier::Agent,
@@ -1332,6 +1388,15 @@ pub async fn dispatch(
             &params.collection,
             &params.key,
             params.fields.as_deref(),
+        )
+        .await
+        .map_err(DispatchError::Handler),
+        DaemonCommand::DbText(params) => handlers::db_text(
+            pool,
+            &params.document_id,
+            params.offset.unwrap_or(0),
+            params.size.unwrap_or(DEFAULT_TEXT_PART),
+            MAX_TEXT_CHARACTERS,
         )
         .await
         .map_err(DispatchError::Handler),
@@ -1691,6 +1756,23 @@ pub async fn dispatch(
 // Native handlers
 // ---------------------------------------------------------------------------
 
+/// The query of `db.text`, so a test can look at the row the server returns.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const DB_TEXT_AQL_FOR_TEST: &str = handlers::TEXT_PART_AQL;
+
+/// The first part of a text under another bound than [`MAX_TEXT_CHARACTERS`],
+/// so a test needs no text of that length. No request can set the bound.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn db_text_for_test(
+    pool: &ArangoPool,
+    document_id: &str,
+    most: u64,
+) -> Result<Value, HandlerError> {
+    handlers::db_text(pool, document_id, 0, DEFAULT_TEXT_PART, most).await
+}
+
 mod handlers {
     use serde_json::{Value, json};
 
@@ -1835,6 +1917,194 @@ mod handlers {
                 collection: collection.into(),
                 key: key.into(),
             })
+    }
+
+    /// The one row the query of [`db_text`] returns.
+    #[derive(serde::Deserialize)]
+    struct TextRow {
+        found: bool,
+        held: bool,
+        /// The text is longer than the bound, and was not converted or cut.
+        over: bool,
+        /// A float, because AQL's `/` gives one. A byte count is exact in it.
+        total: Option<f64>,
+        part: Option<String>,
+        hash: Option<String>,
+    }
+
+    /// Cut one part out of a stored text, on the server (g10 step 1, s51).
+    ///
+    /// AQL has no byte count for a string, so the total is half the length of
+    /// the hex form. `SUBSTRING_BYTES` gives null when a cut falls inside a
+    /// character. A character is at most 4 bytes, so one of four end positions
+    /// fits, and when none does it is the start that is inside a character.
+    ///
+    /// The length is tested first, and a text over `@most` is not converted or
+    /// cut. Each test stands in the expression it guards, because the
+    /// server may run a calculation before a `FILTER` above it.
+    ///
+    /// The hash is the one of the file the document was read from. The profiled
+    /// pipeline keeps it inside `file_ingestion`. That object also holds paths,
+    /// so the choice is made here and nothing else of it leaves the server.
+    /// `source_sha256` is not a fallback: it is a hash of the text.
+    pub(super) const TEXT_PART_AQL: &str = "\
+        LET row = DOCUMENT(@id) \
+        LET held = IS_STRING(row.full_text) \
+        LET over = held AND LENGTH(row.full_text) > @most \
+        LET total = held AND NOT over ? LENGTH(TO_HEX(row.full_text)) / 2 : null \
+        LET want = total == null ? 0 : MIN([@size, total - @offset]) \
+        LET part = want <= 0 ? null : FIRST( \
+          FOR back IN 0..3 \
+            LET cut = back < want ? SUBSTRING_BYTES(row.full_text, @offset, want - back) : null \
+            FILTER cut != null \
+            LIMIT 1 \
+            RETURN cut) \
+        RETURN { found: row != null, held, over, total, part, \
+          hash: FIRST( \
+            FOR hash IN [row.content_hash, row.file_ingestion.content_sha256] \
+              FILTER IS_STRING(hash) AND LENGTH(hash) <= 128 \
+              LIMIT 1 \
+              RETURN hash) }";
+
+    /// One part of a stored document's text (g10 step 1, s51).
+    ///
+    /// `offset`, `total_bytes` and `next` count bytes of UTF-8, as a chunk's
+    /// `start_char` and `end_char` do. The server cuts the text, so this
+    /// process never holds more than one bounded reply, whatever the size of
+    /// the document. `most` is [`super::MAX_TEXT_CHARACTERS`] for every request.
+    pub async fn db_text(
+        pool: &ArangoPool,
+        document_id: &str,
+        offset: u64,
+        size: u32,
+        most: u64,
+    ) -> Result<Value, HandlerError> {
+        let invalid = |name: &str, reason: String| HandlerError::InvalidParameter {
+            name: name.into(),
+            reason,
+        };
+        // By name, not `CollectionProfile::default_profile()`: see `db_figure`.
+        let profile = |name: &str| {
+            CollectionProfile::get(name).ok_or_else(|| {
+                HandlerError::ServiceError(format!("no collection profile is named '{name}'"))
+            })
+        };
+        let documents = profile("default")?.metadata;
+        let code_files = profile("codebase")?.metadata;
+
+        let key = match parse_node_id(document_id) {
+            Ok((collection, _)) if collection == code_files => {
+                return Err(invalid(
+                    "document_id",
+                    "only rows of documents are read here. The text of a code file is in \
+                     codebase_chunks, one row for each chunk, found by file_key"
+                        .into(),
+                ));
+            }
+            // 254 bytes is ArangoDB's own limit for a key.
+            Ok((collection, key)) if collection == documents && key.len() <= 254 => key,
+            _ => {
+                return Err(invalid(
+                    "document_id",
+                    "a document id has the form documents/KEY".into(),
+                ));
+            }
+        };
+        if !(super::MIN_TEXT_PART..=super::MAX_TEXT_PART).contains(&size) {
+            return Err(invalid(
+                "size",
+                format!(
+                    "a part is {} to {} bytes",
+                    super::MIN_TEXT_PART,
+                    super::MAX_TEXT_PART
+                ),
+            ));
+        }
+
+        let not_found = || HandlerError::DocumentNotFound {
+            collection: documents.into(),
+            key: key.into(),
+        };
+        let too_large = || HandlerError::TextTooLarge {
+            collection: documents.into(),
+            key: key.into(),
+        };
+        let row = query::query_fold(
+            pool,
+            TEXT_PART_AQL,
+            json!({"id": document_id, "offset": offset, "size": size, "most": most}),
+            query::FoldLimits {
+                batch_size: 1,
+                response_bytes: super::TEXT_REPLY_BYTES,
+                max_rows: 1,
+                // Not a bound on the server's memory for one call. ArangoDB
+                // counts a value when it is stored in a block's register, and
+                // not the temporary strings of `TO_HEX`, `SUBSTRING_BYTES` and
+                // the attribute reads.
+                server_memory_bytes: 256 * 1024 * 1024,
+            },
+            None::<TextRow>,
+            |held, row| {
+                *held = Some(serde_json::from_value(row)?);
+                Ok(())
+            },
+            (),
+        )
+        .await
+        .map_err(|source| {
+            // A database without a `documents` collection, as in `db_get`.
+            if source.is_not_found() {
+                not_found()
+            } else if source.is_query_memory_limit() {
+                tracing::warn!(%document_id, error = %source, "db.text reached its memory limit");
+                too_large()
+            } else {
+                HandlerError::Query {
+                    context: format!("failed to read the text of {document_id}"),
+                    source,
+                }
+            }
+        })?
+        .filter(|row| row.found)
+        .ok_or_else(not_found)?;
+
+        if row.over {
+            return Err(too_large());
+        }
+        let Some(total) = row.total.filter(|_| row.held).map(|total| total as u64) else {
+            return Err(invalid(
+                "document_id",
+                format!("{document_id} holds no stored text"),
+            ));
+        };
+        if offset > total {
+            return Err(invalid(
+                "offset",
+                format!("{document_id} holds {total} bytes of text, and {offset} is past the end"),
+            ));
+        }
+        let text = match row.part {
+            Some(part) => part,
+            None if offset == total => String::new(),
+            None => {
+                return Err(invalid(
+                    "offset",
+                    format!(
+                        "{offset} is inside a character of {document_id}. The next value of a \
+                         reply is always the start of one"
+                    ),
+                ));
+            }
+        };
+        let end = offset + text.len() as u64;
+        Ok(json!({
+            "document_id": document_id,
+            "content_hash": row.hash,
+            "total_bytes": total,
+            "offset": offset,
+            "next": (end < total).then_some(end),
+            "text": text,
+        }))
     }
 
     /// A stored `source_rel`, as it may be shown to an agent: a relative path
@@ -10403,5 +10673,338 @@ mod tests {
             serde_json::json!({"id":"live","model":"fixture/model","space":"late","loaded":false})
         );
         assert_eq!(*requests.lock().unwrap(), ["GET /v1/status HTTP/1.1"]);
+    }
+}
+
+/// `db.text` against a private socket (g10 step 1, s51). What the server does
+/// with the query is proved in `tests/document_text.rs`.
+#[cfg(test)]
+mod db_text_tests {
+    use super::*;
+    use crate::service::{error_chain, handler_error_code};
+    use cursor_mock::{Mock, Reply};
+    use serde_json::json;
+
+    fn row(row: Value) -> Reply {
+        Reply::page(json!({"result": [row], "hasMore": false}))
+    }
+
+    async fn ask(
+        mock: &Mock,
+        document_id: &str,
+        offset: Option<u64>,
+        size: Option<u32>,
+    ) -> Result<Value, HandlerError> {
+        let command = DaemonCommand::DbText(DbTextParams {
+            document_id: document_id.into(),
+            offset,
+            size,
+        });
+        match dispatch(&mock.pool, &HadesConfig::with_database("fixture"), command).await {
+            Ok(data) => Ok(data),
+            Err(DispatchError::Handler(error)) => Err(error),
+            Err(other) => panic!("not a handler error: {other}"),
+        }
+    }
+
+    #[test]
+    fn db_text_has_its_wire_name_and_tier() {
+        let command: DaemonCommand = serde_json::from_value(
+            json!({"command": "db.text", "params": {"document_id": "documents/a"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            &command,
+            DaemonCommand::DbText(p)
+                if p.document_id == "documents/a" && p.offset.is_none() && p.size.is_none()
+        ));
+        assert_eq!(command.access_tier(), AccessTier::Agent);
+
+        let with_path = json!({
+            "command": "db.text", "params": {"document_id": "documents/a", "path": "/a"}
+        });
+        let error = serde_json::from_value::<DaemonCommand>(with_path).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `path`"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn db_text_asks_the_server_to_cut() {
+        let mut mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": false, "total": 5, "part": "hello", "hash": "h"
+        }))])
+        .await;
+        ask(&mock, "documents/a", None, None).await.unwrap();
+
+        let body = mock.event("POST cursor").await;
+        assert_eq!(body["memoryLimit"], 268_435_456_u64);
+        assert_eq!(body["batchSize"], 1);
+        assert_eq!(
+            body["bindVars"],
+            json!({"id": "documents/a", "offset": 0, "size": 32_768, "most": 16_777_216})
+        );
+        // The stored text may only be named as an argument of a function. A
+        // query that returned it would move a whole book for one part.
+        let aql = body["query"].as_str().unwrap();
+        assert!(aql.contains("SUBSTRING_BYTES(row.full_text, "), "{aql}");
+        for (at, _) in aql.match_indices("row.full_text") {
+            assert!(aql[..at].ends_with('('), "{aql}");
+        }
+        assert!(!aql.contains("RETURN row"), "{aql}");
+        assert!(mock.events.try_recv().is_err(), "one request, no more");
+    }
+
+    #[tokio::test]
+    async fn a_reply_over_the_limit_is_refused_while_it_is_read() {
+        // The row around the part puts the body just over 2 MiB. Written out,
+        // not taken from `TEXT_REPLY_BYTES`, so a raised limit is seen.
+        let part = "a".repeat(2 * 1024 * 1024);
+        let mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": false, "total": part.len(), "part": part, "hash": null
+        }))])
+        .await;
+        let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+        // The transport's own refusal, so the limit held before any parsing. A
+        // broken connection has the same prefix, so the cause is checked too.
+        let HandlerError::Query { source, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            source
+                .to_string()
+                .contains("response body rejected: length limit exceeded"),
+            "{source}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_id_or_size_sends_nothing() {
+        let mut mock = Mock::new(vec![]).await;
+        const FORM: &str =
+            "invalid parameter 'document_id': a document id has the form documents/KEY";
+        const CODE: &str = "invalid parameter 'document_id': only rows of documents are read \
+                            here. The text of a code file is in codebase_chunks, one row for \
+                            each chunk, found by file_key";
+        const SIZE: &str = "invalid parameter 'size': a part is 1024 to 262144 bytes";
+        let long = format!("documents/{}", "k".repeat(255));
+        for (id, size, text) in [
+            ("a", None, FORM),
+            ("chunks/a", None, FORM),
+            ("documents/a/b", None, FORM),
+            ("documents/", None, FORM),
+            (long.as_str(), None, FORM),
+            ("codebase_files/a", None, CODE),
+            ("documents/a", Some(1_023), SIZE),
+            ("documents/a", Some(262_145), SIZE),
+        ] {
+            let error = ask(&mock, id, None, size).await.unwrap_err();
+            assert_eq!(error.to_string(), text, "{id} {size:?}");
+            assert_eq!(handler_error_code(&error), "INVALID_PARAMS");
+        }
+        assert!(mock.events.try_recv().is_err(), "nothing may be sent");
+    }
+
+    #[tokio::test]
+    async fn the_longest_key_and_both_size_limits_are_accepted() {
+        let id = format!("documents/{}", "k".repeat(254));
+        for size in [MIN_TEXT_PART, MAX_TEXT_PART] {
+            let mock = Mock::new(vec![row(json!({
+                "found": true, "held": true, "over": false, "total": 5, "part": "hello", "hash": "h"
+            }))])
+            .await;
+            ask(&mock, &id, None, Some(size)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reply_has_exactly_these_fields() {
+        let mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": false, "total": 5, "part": "hello", "hash": "h"
+        }))])
+        .await;
+        assert_eq!(
+            ask(&mock, "documents/a", None, None).await.unwrap(),
+            json!({
+                "document_id": "documents/a", "content_hash": "h", "total_bytes": 5,
+                "offset": 0, "next": null, "text": "hello"
+            })
+        );
+    }
+
+    /// `next` counts bytes, and AQL's division may write a whole number as `9.0`.
+    #[tokio::test]
+    async fn next_is_the_byte_after_the_part() {
+        let mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": false, "total": 9.0, "part": "é€", "hash": null
+        }))])
+        .await;
+        assert_eq!(
+            ask(&mock, "documents/a", Some(2), None).await.unwrap(),
+            json!({
+                "document_id": "documents/a", "content_hash": null, "total_bytes": 9,
+                "offset": 2, "next": 7, "text": "é€"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn each_refusal_has_its_text_and_code() {
+        let none = json!({"found": false, "held": false, "over": false, "total": null, "part": null, "hash": null});
+        let no_text = json!({"found": true, "held": false, "over": false, "total": null, "part": null, "hash": "h"});
+        let no_part = json!({"found": true, "held": true, "over": false, "total": 5, "part": null, "hash": "h"});
+        let missing_collection = || Reply {
+            status: 404,
+            body: json!({
+                "error": true, "code": 404, "errorNum": 1203,
+                "errorMessage": "collection or view not found: documents"
+            }),
+            gate: None,
+        };
+        for (reply, offset, code, text) in [
+            (row(none), 0, "NOT_FOUND", "document not found: documents/a"),
+            (
+                missing_collection(),
+                0,
+                "NOT_FOUND",
+                "document not found: documents/a",
+            ),
+            (
+                row(no_text),
+                0,
+                "INVALID_PARAMS",
+                "invalid parameter 'document_id': documents/a holds no stored text",
+            ),
+            (
+                row(no_part.clone()),
+                6,
+                "INVALID_PARAMS",
+                "invalid parameter 'offset': documents/a holds 5 bytes of text, and 6 is past \
+                 the end",
+            ),
+            (
+                row(no_part),
+                3,
+                "INVALID_PARAMS",
+                "invalid parameter 'offset': 3 is inside a character of documents/a. The next \
+                 value of a reply is always the start of one",
+            ),
+        ] {
+            let mock = Mock::new(vec![reply]).await;
+            let error = ask(&mock, "documents/a", Some(offset), None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), text);
+            assert_eq!(handler_error_code(&error), code, "{text}");
+        }
+    }
+
+    /// An HTTP 500 as ArangoDB answers a query that failed while it ran.
+    fn failed_query(error_num: u32, message: &str) -> Reply {
+        Reply {
+            status: 500,
+            body: json!({
+                "error": true, "code": 500, "errorNum": error_num, "errorMessage": message
+            }),
+            gate: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_the_server_cannot_cut_is_refused_by_name() {
+        let mock = Mock::new(vec![failed_query(
+            32,
+            "AQL: query would use more memory than allowed (while executing)",
+        )])
+        .await;
+        let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "TEXT_TOO_LARGE");
+        // The whole chain, because that is what a caller gets: the database's
+        // own words must not follow the refusal.
+        assert_eq!(error_chain(&error), TOO_LARGE);
+    }
+
+    /// The refusal of both limits. The figure is written out, so a changed
+    /// constant is seen.
+    const TOO_LARGE: &str = "documents/a holds more text than db_text reads. The most is \
+                             16777216 characters, and less when the database server's memory \
+                             limit stops the cut";
+
+    /// The query's memory limit does not count the strings that `TO_HEX` and
+    /// `SUBSTRING_BYTES` build, so each stands behind the test of the length.
+    /// In its own expression, because the server may run a calculation before
+    /// a `FILTER` that stands above it.
+    #[tokio::test]
+    async fn the_length_is_checked_before_any_text_is_built() {
+        let mut mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": true, "total": null, "part": null, "hash": "h"
+        }))])
+        .await;
+        let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "TEXT_TOO_LARGE");
+        assert_eq!(error_chain(&error), TOO_LARGE);
+
+        let body = mock.event("POST cursor").await;
+        assert_eq!(body["bindVars"]["most"], 16_777_216);
+        let aql = body["query"].as_str().unwrap();
+        assert!(!aql.contains("16777216"), "{aql}");
+        let mut rest = aql;
+        for step in [
+            "LET over = held AND LENGTH(row.full_text) > @most ",
+            "LET total = held AND NOT over ? LENGTH(TO_HEX(row.full_text)) / 2 : null ",
+            "LET want = total == null ? 0 : ",
+            "LET cut = back < want ? SUBSTRING_BYTES(row.full_text, @offset, want - back) : null ",
+        ] {
+            let at = rest
+                .find(step)
+                .unwrap_or_else(|| panic!("no `{step}`, or out of order: {aql}"));
+            rest = &rest[at + step.len()..];
+        }
+        assert_eq!(aql.matches("TO_HEX").count(), 1, "{aql}");
+        assert_eq!(aql.matches("SUBSTRING_BYTES").count(), 1, "{aql}");
+    }
+
+    /// The global limit has the number and the status of the query's own
+    /// limit, but there the text is not the cause.
+    #[tokio::test]
+    async fn another_database_failure_keeps_its_code() {
+        for (error_num, message) in [
+            (3, "out of memory (while executing)"),
+            (32, "AQL: global memory limit exceeded (while executing)"),
+        ] {
+            let mock = Mock::new(vec![failed_query(error_num, message)]).await;
+            let error = ask(&mock, "documents/a", None, None).await.unwrap_err();
+            assert_eq!(handler_error_code(&error), "QUERY_FAILED", "{message}");
+            assert_eq!(
+                error_chain(&error),
+                format!(
+                    "failed to read the text of documents/a: ArangoDB 500: {message} \
+                     (error {error_num})"
+                )
+            );
+        }
+    }
+
+    /// `source_sha256` is a hash of the text and would read as a file's hash.
+    /// The choice is made in the query, because `file_ingestion` holds paths.
+    #[tokio::test]
+    async fn the_query_picks_the_hash_of_the_file() {
+        let mut mock = Mock::new(vec![row(json!({
+            "found": true, "held": true, "over": false, "total": 5, "part": "hello", "hash": "h"
+        }))])
+        .await;
+        ask(&mock, "documents/a", None, None).await.unwrap();
+
+        let body = mock.event("POST cursor").await;
+        let aql = body["query"].as_str().unwrap();
+        assert!(aql.contains("row.content_hash"), "{aql}");
+        assert!(!aql.contains("source_sha256"), "{aql}");
+        let ingestion: Vec<_> = aql.match_indices("file_ingestion").collect();
+        assert_eq!(ingestion.len(), 1, "{aql}");
+        assert!(
+            aql[ingestion[0].0..].starts_with("file_ingestion.content_sha256"),
+            "{aql}"
+        );
     }
 }

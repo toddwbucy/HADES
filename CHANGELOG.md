@@ -19,6 +19,35 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
+  stored text of a document in parts of 1,024 to 262,144 bytes. The database
+  server cuts the part, so each call costs the daemon one bounded reply.
+  Positions count bytes, as a chunk's `start_char` and `end_char` do, and a
+  part never ends inside a character. A text of more than 16,777,216
+  characters is refused with the new code `TEXT_TOO_LARGE`, and so is a shorter
+  one when the memory limit of the query stops the cut. `content_hash` is the
+  hash of the file the document was read from, for the documents of both
+  pipelines. See `docs/daemon-protocol.md`.
+- The MCP tool `db_text` (g10 step 1, s51) offers `db.text` to every client of
+  the endpoint. The largest part fits the endpoint's reply limit, whatever
+  characters the text holds.
+- The place of a figure in its document (g10 step 1, s51). Ingest keeps
+  `text_offset` on each `figures` row of a picture inside a document: the byte
+  in `full_text` where the picture's mark starts. It is left out when the
+  extractor does not know it. `config/schemas/codebase.yaml` and
+  `config/schemas/home.yaml` declare `figures` with a lookup index on
+  `parent_key`, so one `db_lookup` call with a `limit` of 100, the most figures
+  a document has, lists them all. Without `limit` it returns 10 rows. A
+  database that exists gets the index when its schema file is applied again with
+  `--force`. A row written before this change has no `text_offset` until its
+  document is read again, and an unchanged file is read again only with `--force`.
+- The text model of the front end's document page (g10 step 1, s51):
+  `web/doc-text.js` turns a stored text, given part by part, into styled blocks
+  and an outline, and finds any byte position in them. No page loads it yet.
+- The part of `hades-viewer` that reads an original file (g10 step 1, s51). It
+  opens a PDF, PNG, JPEG, GIF or WebP file of at most 256 MiB below a given
+  folder, follows no link below that folder, and gives the bytes only when their
+  SHA-256 is the one a stored document names. No route uses it yet.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its

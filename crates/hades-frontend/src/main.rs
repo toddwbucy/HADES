@@ -17,6 +17,7 @@ mod contract;
 // mapper's `map` command, is its first caller and removes this allow.
 #[allow(dead_code)]
 mod mcp_client;
+mod original;
 mod payload;
 mod reading;
 mod server;

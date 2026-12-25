@@ -224,6 +224,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
+| `TEXT_TOO_LARGE`       | The document holds more text than `db.text` reads. The two limits are listed under `db.text`.                          |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -292,8 +293,10 @@ change `results` only.
 
 - `ok`: the figure scan ran. An empty list means no figure matched.
 - `off`: the request set `figure_limit` to `0`.
-- `absent`: the database has no figure collections. A database ingested before
-  s15 has none, and the `codebase` profile stores no figures.
+- `absent`: the database lacks one or both of the figure collections, `figures`
+  and `figure_embeddings`. A database ingested before s15 has neither, one with
+  `codebase.yaml` or `home.yaml` applied and no document ingested has `figures`
+  only, and the `codebase` profile stores no figures.
 - `failed`: the figure part failed. The passages in `results` are unchanged,
   and `figures_error` names the cause. This includes a figure search that ran
   out of time: over the daemon or MCP, the figures stop 2 seconds before the
@@ -308,6 +311,24 @@ a `figure` whose document has a `content_hash`. When it is `false`,
 s16). Otherwise `not_openable` is `null`. `openable` reads only the stored
 rows. The source file can still be gone, changed or outside this endpoint's
 attach roots when `db.figure` runs.
+
+**All figures of one document** come from [`db.lookup`](#dblookup-agent) on
+`figures` by `parent_key`, the key of the document. `config/schemas/codebase.yaml`
+and `config/schemas/home.yaml` declare the index for it. A database that exists
+gets the index when its schema file is applied again with `--force`. Until then
+the lookup is refused with `INVALID_PARAMS`, or with `NOT_FOUND` when the
+database has no `figures` collection. The lookup returns 10 rows unless `limit`
+is given, and ingest stores at most 100 figures for a document, so a `limit` of
+100 returns them all. The rows come in no fixed order, and `index` is the number
+of a figure among the stored figures of its document.
+
+A row of kind `figure` holds `text_offset`, the place of the picture's mark
+`<!-- image -->` in the document's stored text. It counts bytes of UTF-8, as an
+`offset` of `db.text` and a chunk's `start_char` do. The row has no `text_offset`
+when the extractor could not pair the picture with a mark, or when it was
+written before g10 step 1. A row gets the field when its document is read again:
+an ingest skips an unchanged file, and one with `force` reads it. A row of kind
+`file` is the whole document and never has the field.
 
 ### `db.figure` (Agent)
 
@@ -423,6 +444,55 @@ Fetch a single document by collection and key.
 |--------------|----------|----------|-----------------|
 | `collection` | `string` | required | Collection name |
 | `key`        | `string` | required | Document `_key` |
+
+### `db.text` (Agent)
+
+One part of the text stored for a document, the `full_text` of its row in
+`documents`.
+
+| Param         | Type     | Default  | Description |
+|---------------|----------|----------|-------------|
+| `document_id` | `string` | required | `_id` of the row, `documents/KEY` |
+| `offset`      | `int`    | 0        | Byte position in the text where the part starts |
+| `size`        | `int`    | 32768    | The most bytes of text to return, 1024 to 262144. Outside that range returns `INVALID_PARAMS` rather than clamping |
+
+The response has exactly these fields:
+
+| Field          | Meaning |
+|----------------|---------|
+| `document_id`  | The id of the request |
+| `content_hash` | The hash of the file the document was read from, as stored when it was read. Null when the row holds no such hash, for example for a document that was not read from a file. A new extraction of an unchanged file can change the text and does not change this hash |
+| `total_bytes`  | Length of the whole stored text |
+| `offset`       | Where this part starts |
+| `next`         | Where the next part starts, or null when this part reaches the end |
+| `text`         | The part |
+
+Every position counts bytes of UTF-8. The start position stored in a chunk of
+the document counts the same bytes, so it is a valid `offset`: `start_char`, or
+`span.start_byte` in a chunk of a profiled document. A part never ends inside a character, so it can be up to 3 bytes shorter than `size`.
+The parts from 0, joined, are the stored text byte for byte. An `offset` equal
+to `total_bytes` gives an empty `text` and a null `next`.
+
+The database server cuts the part, and the daemon reads at most 2 MiB of its
+reply. A text longer than one part is not refused for that: its first part comes
+back with the total and `next`. The server reads the whole text for each part,
+whatever the `size`.
+
+A text of more than 16,777,216 characters is refused with `TEXT_TOO_LARGE`, at
+every `offset`. The server checks the length before it converts or cuts the
+text. The text of such a row is not available through `db.text`. The query also
+runs with a memory limit of 256 MiB, which does not count every temporary string
+the server builds. When that limit stops the query, a shorter text is refused
+with the same code.
+
+| Refused | Code |
+|---------|------|
+| An id that is not `documents/KEY`, or a key over 254 bytes | `INVALID_PARAMS` |
+| A `codebase_files` row. Only rows of `documents` are read here. The text of a code file is in `codebase_chunks`, one row for each chunk, found by `file_key` | `INVALID_PARAMS` |
+| An `offset` past the end or inside a character | `INVALID_PARAMS` |
+| A row that holds no text. An empty text is not refused | `INVALID_PARAMS` |
+| A text of more than 16,777,216 characters, or a shorter one when the memory limit of the query stops the cut | `TEXT_TOO_LARGE` |
+| No such row, or a database without a `documents` collection | `NOT_FOUND` |
 
 ### `db.lookup` (Agent)
 

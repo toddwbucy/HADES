@@ -1153,7 +1153,66 @@ async fn account_wall_over_mcp() {
             "{absent}"
         );
 
-        // 8. No secret reached the log or a client. A failure names the kind of
+        // 8. A stored text (g10 step 1, s51). Each check that holds leaves one
+        // line in the log of the run, because the runner keeps the log of a
+        // pass too and a test's name does not show what it checked.
+        const MARKER: &str = "alpha keeps this";
+        const REST: &str = "naïve 漢字 😀";
+        const BETA_TEXT: &str = "beta wrote these words: déjà vu";
+        let text = format!("{MARKER}: {REST}");
+        let beta_db = ArangoPool::new(
+            fx.client(&fx.b, &fx.b.database),
+            fx.client(&fx.b, &fx.b.database),
+        );
+        // One id in both databases, so only the words tell whose row answered.
+        for (db, words) in [(&alpha_db, text.as_str()), (&beta_db, BETA_TEXT)] {
+            crud::create_collection(db, "documents", Some(DOCUMENT))
+                .await
+                .unwrap();
+            let row = json!({"_key": "wall_text", "full_text": words});
+            let stored = crud::insert_documents(db, "documents", &[row], false)
+                .await
+                .unwrap();
+            assert_eq!(stored.created, 1);
+        }
+        // libtest leaves its own line open under `--nocapture`.
+        println!();
+        let wanted = json!({"document_id": "documents/wall_text"});
+        let own = call(&alpha, &mut seen, "db_text", wanted.clone()).await;
+        let own = tool_envelope(&own);
+        assert_eq!(own["success"], true, "{own}");
+        assert_eq!(own["data"]["text"], text, "{own}");
+        assert_eq!(own["data"]["total_bytes"], text.len(), "{own}");
+        println!("ACCOUNT_WALL_EVIDENCE db_text: alpha reads its own text whole");
+
+        // The endpoint refuses alpha's name for beta. Without the name, the row
+        // of beta's own database answers.
+        let named = json!({"db": fx.a.database, "document_id": "documents/wall_text"});
+        let refused = call(&beta, &mut seen, "db_text", named).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.a.database, fx.b.database
+            )
+        );
+        println!("ACCOUNT_WALL_EVIDENCE db_text: beta is refused alpha's database by name");
+        let unnamed = call(&beta, &mut seen, "db_text", wanted).await;
+        let envelope = tool_envelope(&unnamed);
+        assert_eq!(envelope["success"], true, "{envelope}");
+        assert_eq!(envelope["data"]["text"], BETA_TEXT, "{envelope}");
+        println!("ACCOUNT_WALL_EVIDENCE db_text: beta gets its own words for the same id");
+        // Beta's earlier answers came before the text was stored.
+        for answer in [&refused, &unnamed] {
+            let answer = answer.to_string();
+            for part in [MARKER, REST] {
+                assert!(!answer.contains(part), "beta received '{part}': {answer}");
+            }
+        }
+        println!("ACCOUNT_WALL_EVIDENCE db_text: no answer to beta holds alpha's text");
+
+        // 9. No secret reached the log or a client. A failure names the kind of
         // secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(

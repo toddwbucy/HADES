@@ -37,10 +37,10 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 
 | Stored kind | MCP route | Status |
 | --- | --- | --- |
-| `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_lookup`, `db_count`, `orient` | ROUTE |
+| `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_text` (the stored text of a `documents` row, in parts), `db_lookup`, `db_count`, `orient` | ROUTE |
 | `chunks`, `codebase_chunks` | `db_query` hits, `db_get`, `db_lookup` by parent | ROUTE |
 | `embeddings`, `codebase_embeddings` | `db_get` or `db_lookup` with `fields: ["embedding"]` | ROUTE |
-| `figures` | `db_query` figures list, `db_figure`, `db_get` | ROUTE |
+| `figures` | `db_query` figures list, `db_figure`, `db_get`, `db_lookup` by `parent_key` (the figures of one document, each with its `text_offset`, a count of bytes in the stored text, when that is known). The lookup returns 10 rows unless `limit` is given, and a document has at most 100 figures. A database that exists gets the index when its schema file is applied again with `--force`. A row written before g10 step 1 has no `text_offset` until its document is read again | ROUTE |
 | `figure_embeddings` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
@@ -110,6 +110,7 @@ The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.st
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
 | `db.get` | `collection`, `key`, `fields?` | Single document | Fetch by known key |
+| `db.text` | `document_id`, `offset?`, `size?` | One part of a document's stored text, with the total length in bytes and the position of the next part | Read a stored text, 1,024 to 262,144 bytes for each call. A text of more than 16,777,216 characters is refused with `TEXT_TOO_LARGE` and is not available through `db.text`. A shorter one is refused with the same code when the memory limit of the query stops the cut. Only rows of `documents` are read. A code file row is refused, and its text is in `codebase_chunks`, found by `file_key` |
 | `db.figure` | `figure_key` | One picture as a JPEG, after a text block naming the figure | Look at a figure that `db.query` listed. The agent pays for a picture only when it asks for one. Works for a picture file, for a figure inside a PDF, which is rendered from its page and region, and for a figure inside a DOCX, PPTX, HTML file or archive, which is found again by its hash in a fresh conversion of the source. That conversion is the whole document's, so it can take up to the render wait. The transport decides which folders it may read |
 | `db.lookup` | `collection`, `field`, `value`, `limit?`, `fields?` | Bounded document array | Equality lookup using a persistent leading-field index; never scans |
 | `db.list` | `collection?`, `limit?`, `paper?`, `fields?` | Document array | Browse with pagination |

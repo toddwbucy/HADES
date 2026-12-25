@@ -668,6 +668,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
         HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
+        HandlerError::TextTooLarge { .. } => "TEXT_TOO_LARGE",
     }
 }
 
@@ -788,6 +789,13 @@ mod tests {
                 node_id: "x".into(),
             }),
             "QUERY_FAILED",
+        );
+        assert_eq!(
+            handler_error_code(&HandlerError::TextTooLarge {
+                collection: "documents".into(),
+                key: "x".into(),
+            }),
+            "TEXT_TOO_LARGE",
         );
     }
 
@@ -2033,6 +2041,16 @@ mod compliance_outcome_tests {
         assert_proxy_codes(json!({
             "command": "db.insert",
             "params": {"collection": "c", "data": {"a": 1}}
+        }))
+        .await;
+    }
+
+    /// `TEXT_TOO_LARGE` names one failure of the database, not every one.
+    #[tokio::test]
+    async fn db_text_maps_unavailable_and_refused() {
+        assert_proxy_codes(json!({
+            "command": "db.text",
+            "params": {"document_id": "documents/a"}
         }))
         .await;
     }
