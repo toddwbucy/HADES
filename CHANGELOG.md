@@ -19,6 +19,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades_core::anchor` (s53): finds marked words in a stored text by bytes, also
+  when the text arrives in parts, and says whether an old mark is in place, found
+  elsewhere or no longer matches. Nothing calls it yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
