@@ -16,6 +16,13 @@ environment at execution time.
 | `hades-extractor.service` | `~/.config/systemd/user/` | document extraction (Rust `hades-extractor`, docling.rs), CPU only |
 | `extractor.env.example` | `~/.config/hades/extractor.env` | extractor socket, model directory, OCR and worker settings |
 | `arangod.conf.example` | your ArangoDB instance directory | storage, endpoints, vector index |
+| `hades-backup` | `/usr/local/bin/`, on the backend host | back up, export, check and restore databases |
+| `hades-backup.service` | `/etc/systemd/system/` | one backup of every database, as root |
+| `hades-backup.timer` | `/etc/systemd/system/` | starts the backup each night |
+| `hades-backup-check.service` | `/etc/systemd/system/` | fails when a database has no fresh good backup |
+| `hades-backup-check.timer` | `/etc/systemd/system/` | starts the check each morning and after a boot; enable it last |
+| `hades-backup-alert@.service` | `/etc/systemd/system/` | reports a failed backup or check |
+| `backup.conf.example` | `/etc/hades/backup.conf` | backup folder, retention, notify command; no secret |
 
 ```bash
 systemctl --user daemon-reload
@@ -637,7 +644,8 @@ the daemon. If no client is left, it does not start until one is added.
 
 HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
 `none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
-unless the report names another account that does. When another user in the clients file
+unless the report names another account that does. The report does not name the account
+of the nightly backups, which can read every database. When another user in the clients file
 reaches it, the command sets an explicit `none` for that account on this one database,
 also when the access comes from a grant, `ro` or `rw`, on `*` or on `_system`. It does so
 only when it can read the mark and the mark names no other owner. If not, the report
@@ -1121,6 +1129,26 @@ configuration`, and setup stops when the 30-second wait runs out.
 
 Do not also run a user-level viewer on the workstation: it has no backend to
 read, and both would want port 8088 on the tunnel's local end.
+
+## Backups and the plain export
+
+- **When.** Two system timers on the backend host: `hades-backup` copies every
+  database at 03:15, and `hades-backup-check` looks at 09:00 and after a boot for a
+  fresh good backup of each. When either fails, `hades-backup-alert@` reports it.
+- **How.** The job uses ArangoDB's own socket and not the proxies. It logs in as
+  `hades_backup`, an account that can read every database and write to none.
+- **Where.** `/var/backups/hades`, on a disk of its own by default: the dumps
+  under `runs/`, and the newest plain export of each database under `export/`. A
+  file under `unfinished-restores/` marks a restore that did not end well. No run
+  backs that database up or deletes its older backups while the mark is there.
+- **Who can read them.** Only root. Folders are `0700` and files `0600`.
+- **After a database is deleted.** Its newest good backup and its export stay until a
+  person removes them. That holds for the database of a removed user too. **Do not use
+  the name again before you have what you need from them.** A new database under the
+  same name, also one that `hades user add` makes, counts as the old one: the next run
+  replaces the export, and the new backups push the old ones out.
+- **Runbook.** Install, daily use, restore and the drill are in
+  [Backups and restore on the backend host](../../docs/operations/backend-backup-restore.md).
 
 ## Not covered here
 

@@ -1,0 +1,96 @@
+# hades-backup: the nightly backup of every ArangoDB database, as a system unit
+# (s33). hades-backup.timer starts it. It dumps each database into
+# /var/backups/hades, writes a plain export beside it and prunes old backups.
+# hades-backup-check.timer looks for a fresh backup each morning, and
+# hades-backup-alert@ speaks when either unit fails.
+#
+# It talks to ArangoDB's own socket, /run/arangodb3/arangodb.sock, and not to
+# the proxies: the backup has to run when they or the daemon are what is broken.
+# It logs in as hades_backup, which can read every database and write none.
+#
+# It runs as root, because a backup of a private database is as private as the
+# database and only root may read it. The account's password is in
+# /etc/hades/backup-password, root 0600, made by "hades-backup init-account".
+# /etc/hades/backup.conf holds the settings and no secret; see
+# backup.conf.example.
+#
+# The backup folder has to exist before the first run: root, mode 0700, and by
+# default a mount point of its own.
+#
+# A HADES_BACKUP_DIR other than /var/backups/hades also needs a drop-in here,
+# because this unit cannot read it from the settings file. The drop-in sets
+# RequiresMountsFor= for the new path, and ReadWritePaths= first empty and then
+# the new path: it would otherwise add to the list, and the old path, if it
+# does not exist, fails the unit at start. A folder under /home or /root cannot
+# be used, because ProtectHome=true hides both.
+# A drop-in can only add to RequiresMountsFor=, not take the old path away. If a
+# mount entry for the old path is still there, the unit still waits for that
+# mount: remove the entry, or override the whole unit.
+#
+# The script goes to /usr/local/bin/hades-backup. The units, in this order:
+#
+#   install -m 0644 hades-backup*.service hades-backup*.timer /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now hades-backup.timer
+#   systemctl start hades-backup.service
+#
+# Now look at how that run ended, before going on: the unit's result, and the
+# backups in the list the script prints. These two show them:
+#
+#   systemctl status hades-backup.service
+#
+#   hades-backup list
+#
+# Only when a backup is there, enable the check timer. It comes last because,
+# enabled on a host that has been up more than 20 minutes, it fires at once and
+# would find no backup.
+#
+#   systemctl enable --now hades-backup-check.timer
+
+[Unit]
+Description=HADES backup of every ArangoDB database
+Documentation=https://github.com/toddwbucy/HADES
+# Order only (s33): a backup does not start a server that a person stopped. If
+# that unit counts as started before the server answers, the script waits for the
+# first answer, 60 seconds at most.
+After=arangodb3.service
+# Waits for the backup disk's mount. The script itself refuses an unmounted one.
+RequiresMountsFor=/var/backups/hades
+# Any exit but 0, and a timeout, starts the alert: a partial run is a failure (s33).
+OnFailure=hades-backup-alert@%n.service
+
+# No PrivateUsers= (s33): root would still be root inside, but the process would
+# hold no capabilities on the host, so root could no longer pass file modes, for
+# example on ArangoDB's socket, which root does not own.
+[Service]
+Type=oneshot
+# No EnvironmentFile= for /etc/hades/backup.conf (s33): systemd would load it
+# without looking at its owner or mode, and the environment wins over the file
+# in the script, which would pass by the script's refusal of a file that others
+# can write. The script reads the file itself.
+ExecStart=/usr/local/bin/hades-backup run
+# Everything written is for root alone (s33).
+UMask=0077
+# The databases are serving while this reads them; yield to that work (s33).
+Nice=10
+IOSchedulingClass=idle
+# A oneshot has no time limit by default. One hung run would stay active, so no
+# later night would start and nothing would fail (s33).
+TimeoutStartSec=6h
+
+# This runs as root (s33). It needs to read the password file, open ArangoDB's
+# Unix socket, run arangodump and write under the backup folder, and no more.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# A Unix socket in the file system still connects, and nothing that is read
+# here can be sent anywhere (s33).
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+# The one place ProtectSystem=strict leaves writable (s33).
+ReadWritePaths=/var/backups/hades
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-backup

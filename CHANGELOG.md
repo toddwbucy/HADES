@@ -19,6 +19,28 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Nightly backups and a plain export of every database on the backend host (s33):
+  `deploy/systemd/hades-backup`, with the subcommands `run`, `list`, `verify`,
+  `check`, `export`, `restore`, `init-account` and `alert`. It drives ArangoDB's
+  own dump tools on ArangoDB's own socket, as an account that can read every
+  database and write to none (`init-account` makes it). The plain export is one
+  JSON Lines file per collection. It leaves out vectors, which are lists of 64 or
+  more numbers with at least one that is not whole, and names each field left
+  out. `hades-backup.timer` runs the backup each night,
+  `hades-backup-check.timer` looks each morning for a fresh good one, and
+  `hades-backup-alert@.service` reports a failure of either, through the command
+  in `HADES_BACKUP_NOTIFY` when one is set. `restore` loads a backup only under a
+  new name and compares it. The copy is closed to every account but root and the
+  backup account until the operator grants access. `restore` reads those grants
+  back from the server, and loads nothing when one is not confirmed. An account or
+  database name that cannot be a segment of a request path, such as `..` or one
+  with a `/`, is refused before a request with it is sent. When a database is
+  deleted, its newest good backup and its export stay until a person removes them,
+  and `run` and `check` name it under `gone`. A new database under the same name
+  counts as the old one, and its backups replace the old ones in time.
+  `scripts/test_isolated_database.py --backup` proves the script in CI on a real
+  ArangoDB with logins on. Install, restore and the restore drill are in
+  `docs/operations/backend-backup-restore.md`.
 - `hades user add`, `list`, `transfer`, `rotate` and `remove` (s35): one ArangoDB
   account and one private database for each MCP client. It is a CLI command only,
   run as root on the backend host against ArangoDB's own socket, and it refuses

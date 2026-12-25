@@ -1,0 +1,41 @@
+# hades-backup-alert@: says that a backup unit failed (s33). The backup and the
+# check start it through OnFailure=; %i is the failed unit's full name. It writes
+# one line, of counts and no database names, to the journal, and hands that line
+# on stdin to HADES_BACKUP_NOTIFY when one is set.
+#
+# /etc/hades/backup.conf has to be owned by root and writable by nobody else:
+# with a file the script refuses, no notify command runs at all, and the failure
+# shows in this unit's journal only.
+#
+# No RequiresMountsFor= (s33): an unmounted backup disk is one of the failures
+# this has to report. No PrivateNetwork= and no RestrictAddressFamilies=: the
+# notify command may need the network.
+#
+# The notify command runs inside the sandbox below: nothing under /home, /root
+# or /run/user, no writes outside its private /tmp, and no setuid or setgid
+# helper, which rules out a local mail queue.
+
+[Unit]
+Description=Report a failed HADES backup unit (%i)
+
+[Service]
+Type=oneshot
+# No EnvironmentFile= (s33): systemd would load /etc/hades/backup.conf without
+# looking at its owner or mode, and the environment wins over the file, so a
+# file the script refuses could still name the command that runs here as root.
+ExecStart=/usr/local/bin/hades-backup alert %i
+# The script waits 10 seconds for the status file and 60 for the notify command.
+# This is the limit for everything else, because an alert that hangs says nothing
+# and absorbs the next one (s33). A child that waits for a disk that hangs cannot
+# be killed. The line is out by then, but systemd may take some minutes more to
+# end this unit.
+TimeoutStartSec=5min
+
+# It runs a command as root, so it gets no new privilege and cannot change the
+# system (s33).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+SyslogIdentifier=hades-backup-alert

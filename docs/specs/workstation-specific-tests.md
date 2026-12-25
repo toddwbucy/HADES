@@ -108,6 +108,51 @@ mode the account tests skip.
 CI runs this mode with `--docker` as its own step, "Account wall contracts with
 logins on".
 
+### Backup contract, with logins on
+
+The `--backup` mode starts the same kind of server as `--accounts` and runs
+`scripts/tests/backup_contract.py`, which drives `deploy/systemd/hades-backup`:
+
+```bash
+python3 scripts/test_isolated_database.py --arangod /path/to/test/arangod --backup
+python3 scripts/test_isolated_database.py --docker --backup
+```
+
+It proves what the fakes in `scripts/tests/backup_fakes.py` cannot:
+
+- The read-only backup account can dump every database, also one made after its
+  grants, and ArangoDB refuses a write from it.
+- The export holds every document and no vector, and no password is in any
+  output or JSON file.
+- A restore under a new name brings back every count, the index and the named
+  graph, and the copy is closed to an account with `rw` on `_system`.
+- A restore onto a name that exists changes nothing, and `init-account` resets
+  only an account that it made.
+- After a restore that was cut off before its comparison, a run leaves the earlier
+  backup of that name in place and reports the name as failed.
+- A database that is deleted keeps its last backup and its export, and neither a run
+  nor `check` fails for it.
+- A database made in the order that `hades user add` uses is backed up although the
+  shared account cannot read it. Its restore brings the mark back and is closed to its
+  owner too, until root grants access. The contract makes that database itself: it
+  does not run the `hades` binary.
+- A vector index over 256 small vectors comes back under its name, is trained again by
+  the server and answers a search.
+
+`arangodump` and `arangorestore` must match the server. With `--arangod` they are
+taken from the folder of that binary, or from the `bin` folder beside it, and the
+run fails if they are in neither. With `--docker` they exist only inside the
+pinned image, so the runner writes a wrapper for each. A wrapper runs the tool in
+a new container with no network, which reaches the server through the socket in
+the shared private folder.
+
+The runner sets `ARANGO_AUTH_SOCKET`, `ARANGO_AUTH_ROOT_PASSWORD`,
+`ARANGO_AUTH_TESTS=1` and `HADES_BACKUP_CONTRACT_ROOT`. The contract refuses a
+socket that is not beside that folder, because a backup run dumps every database
+it finds. Each line of `backup-contract.log` names its check by number. The dumps
+and the password files are one folder deeper, in `backup-contract/`, and CI does
+not upload them.
+
 ## Run CPU service contracts
 
 Install into a new test environment, never the running services' environment:
@@ -135,7 +180,11 @@ credential-dependent database tests with unit tests that mutate process-wide
 environment variables. Add the target to the isolated runner, ensure strict mode
 fails when prerequisites are missing, and assert meaningful stored state after
 failure/retry. CI green is evidence only for the gates listed above, not live
-inference, production reboot behavior, backup restoration, or retrieval quality.
+inference, production reboot behavior, or retrieval quality. For backups, CI
+proves what the backup contract (`scripts/test_isolated_database.py --backup`)
+checks on databases made for the test. It is no evidence that the real data on
+the real host can be restored: only a restore there shows that
+([the drill](../operations/backend-backup-restore.md#6-the-drill)).
 
 ## Embedding profile persistence
 
