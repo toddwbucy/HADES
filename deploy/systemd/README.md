@@ -261,7 +261,9 @@ Search goes through an ArangoDB vector index once a collection holds enough vect
 (s32). There is one index per vector collection (`embeddings`, `figure_embeddings`,
 `codebase_embeddings`), on the field `embedding`, with the cosine metric. Its
 dimension is read from the stored rows. Its name is `hades_vec_` plus the row count
-at the build. What a search does with it is in
+at the build, then `_` and eight hex digits drawn for that one build, as in
+`hades_vec_2048_5f0c91ab`. An index whose name ends after the row count, from an earlier
+version, counts as HADES's own too. What a search does with it is in
 [bounded retrieval](../../docs/bounded-retrieval.md#which-path-a-search-takes).
 
 **Who builds it.** The last step of a tree ingest (`hades ingest <directory>`, and an
@@ -315,11 +317,18 @@ HADES waits it out. An index that a later call finds, waits for, and still sees 
 and the report is `failed` with the server's message, or `untrained` without one.
 
 **`--force` can leave a time with no index.** A forced rebuild at an unchanged row
-count needs the name the old index has, so the old one is dropped first. Searches scan
-until the new one is ready, and over 100,000 vectors they are refused. If that build
-fails, there is no index. The same happens when the server hands back the old index
-in place of a new one. In every other rebuild the old index stays until the new one is
-ready, and any other refusal leaves it in place.
+count asks for an index of the same definition as the old one. When the server hands
+back the old index in place of a new one, HADES drops the old one and asks again.
+Searches then scan until the new one is ready, and over 100,000 vectors they are
+refused. If that second build fails, there is no index. In every other rebuild the old
+index stays until the new one is ready, and a refused build leaves it in place.
+
+**Two builds at once.** When its index is ready, a build drops the vector indexes that
+were on the field when it started. When its request fails, it drops only what that
+request left behind, which it knows by the name. So neither build drops the index the
+other makes in the meantime. Two ready indexes can be left. Searches use them, and the
+next `hades db create-index` or tree ingest leaves one. When the server answers a
+request with the index another build has just made, the report names that index.
 
 **`index-status` does not look at whether the database is managed.** There it can show
 the action `build` where `create-index` answers `skipped`.

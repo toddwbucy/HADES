@@ -735,7 +735,8 @@ mod tests {
                 .flat_map(|a| shapes.iter().map(move |b| (a, b)))
             {
                 let index = |(lists, trained): (u32, u64)| {
-                    let mut index = vec_index(&index_name(trained), 2048, "cosine", Some("ready"));
+                    let mut index =
+                        vec_index(&index_name(trained, 0), 2048, "cosine", Some("ready"));
                     index.params =
                         Some(json!({"metric": "cosine", "dimension": 2048, "nLists": lists}));
                     index

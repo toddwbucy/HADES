@@ -29,17 +29,32 @@ pub const VECTOR_FIELD: &str = "embedding";
 /// How many rows past the asked-for limit an index query fetches.
 const SPARE_CANDIDATES: u32 = 16;
 
-/// The name of an index trained on `trained` rows.
+/// The name of an index trained on `trained` rows, asked for by build `tag`.
 ///
 /// The count lives in the name so that growth since the last build can be read
-/// from the index list alone, with no second record to keep in step.
-pub fn index_name(trained: u64) -> String {
-    format!("{INDEX_NAME_PREFIX}{trained}")
+/// from the index list alone, with no second record to keep in step. The tag is
+/// drawn once for each build. Two builds over the same rows would otherwise want
+/// one name, and a failed one could not tell its own remains from the index the
+/// other has just made (s32).
+pub fn index_name(trained: u64, tag: u32) -> String {
+    format!("{INDEX_NAME_PREFIX}{trained}_{tag:08x}")
 }
 
 /// The row count an index was trained on, or `None` for a name HADES did not give.
+///
+/// A name that ends after the count is from before the tag, and still ours.
 pub fn trained_count(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix(INDEX_NAME_PREFIX)?;
+    let rest = name.strip_prefix(INDEX_NAME_PREFIX)?;
+    let digits = match rest.split_once('_') {
+        Some((digits, tag)) => {
+            let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            if tag.len() != 8 || !tag.bytes().all(hex) {
+                return None;
+            }
+            digits
+        }
+        None => rest,
+    };
     // `u64::from_str` accepts a leading `+`, which `index_name` never writes.
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -201,9 +216,6 @@ pub struct IndexReport {
 /// How long [`wait_until_settled`] sleeps between two looks at the index list.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// ArangoDB's error number for a name that is already taken.
-const DUPLICATE_NAME: u32 = 1207;
-
 /// The largest dimension HADES stores, and so the largest it indexes.
 const MAX_DIMENSION: u64 = 8192;
 
@@ -250,15 +262,18 @@ async fn vector_indexes(
 /// Normally there is one. Two are left when a rebuild outlived its create call,
 /// and then the one the rule would keep is the finished rebuild. The largest
 /// trained count alone would pick the index being replaced whenever the
-/// collection had shrunk, and build a second time.
+/// collection had shrunk, and build a second time. Two builds at once can leave
+/// two of one count. The name decides then, so that every caller picks the same
+/// one and none drops what another keeps (s32).
 fn current(indexes: &[IndexInfo], rows: u64, min_vectors: u64) -> Option<&IndexInfo> {
     indexes
         .iter()
         .filter_map(|index| Some((index, trained_count(&index.name)?)))
-        .max_by_key(|(_, trained)| {
+        .max_by_key(|&(index, trained)| {
             (
-                plan(rows, min_vectors, Some(*trained)) == Action::Keep,
-                *trained,
+                plan(rows, min_vectors, Some(trained)) == Action::Keep,
+                trained,
+                &index.name,
             )
         })
         .map(|(index, _)| index)
@@ -360,7 +375,8 @@ pub async fn ensure(
     collection: &str,
     force: bool,
 ) -> IndexReport {
-    ensure_within(pool, cfg, collection, force, BUILD_TIMEOUT).await
+    let tag = rand::random();
+    ensure_within(pool, cfg, collection, force, BUILD_TIMEOUT, tag).await
 }
 
 /// [`ensure`] over every vector collection the profiles name.
@@ -377,13 +393,15 @@ pub async fn ensure_all(
 }
 
 /// [`ensure`] with its build budget as a parameter, so a test of the timeout
-/// does not take 110 seconds.
+/// does not take 110 seconds, and with the tag of its index name, so a test can
+/// list what this build made.
 async fn ensure_within(
     pool: &ArangoPool,
     cfg: &VectorIndexConfig,
     collection: &str,
     force: bool,
     budget: Duration,
+    tag: u32,
 ) -> IndexReport {
     let started = Instant::now();
     let mut report = IndexReport {
@@ -395,7 +413,7 @@ async fn ensure_within(
         n_lists: None,
         duration_ms: 0,
     };
-    let outcome = apply_rule(pool, cfg, collection, force, budget, &mut report)
+    let outcome = apply_rule(pool, cfg, collection, force, budget, tag, &mut report)
         .await
         .unwrap_or_else(|error| Outcome::Failed(error.to_string()));
     (report.outcome, report.reason) = outcome.told();
@@ -445,6 +463,7 @@ async fn apply_rule(
     collection: &str,
     force: bool,
     budget: Duration,
+    tag: u32,
     report: &mut IndexReport,
 ) -> Result<Outcome, ArangoError> {
     if admission::is_managed(pool).await? {
@@ -536,7 +555,7 @@ async fn apply_rule(
             } else {
                 Outcome::Rebuilt
             };
-            build(pool, cfg, &indexes, budget, report, done).await
+            build(pool, cfg, &indexes, budget, tag, report, done).await
         }
     }
 }
@@ -550,6 +569,7 @@ async fn build(
     cfg: &VectorIndexConfig,
     standing: &[IndexInfo],
     budget: Duration,
+    tag: u32,
     report: &mut IndexReport,
     done: Outcome,
 ) -> Result<Outcome, ArangoError> {
@@ -559,7 +579,7 @@ async fn build(
         return Ok(Outcome::Failed("mixed_rows".to_string()));
     };
 
-    let name = index_name(rows);
+    let name = index_name(rows, tag);
     let lists = n_lists(rows);
     let deadline = Instant::now() + budget;
     let create = async || {
@@ -575,53 +595,27 @@ async fn build(
         };
         index::create_vector_index(pool, &collection, &spec).await
     };
-    // An index of the wanted name that was not there before counts as new even
-    // if the server says it is not: another caller made it a moment ago.
+    let stood_before = |index: &IndexInfo| standing.iter().any(|old| old.id == index.id);
+    // The server answers a definition it already holds with the index that has
+    // it. One of ours that was not there before is another caller's fresh build:
+    // it was made a moment ago from the same definition, so it serves as the new
+    // one. It must not be dropped to make room for a second (s32).
     let is_new = |index: &IndexInfo| {
-        !standing.iter().any(|old| old.id == index.id)
-            && (index.is_newly_created != Some(false) || index.name == name)
+        !stood_before(index)
+            && (index.is_newly_created != Some(false) || trained_count(&index.name).is_some())
     };
 
     let mut result = create().await;
-    let mut in_the_way: Vec<String> = standing.iter().map(|index| index.id.clone()).collect();
-    let retry = match &result {
-        Ok(index) if is_new(index) => false,
-        Ok(index) => {
-            if !in_the_way.contains(&index.id) {
-                in_the_way.push(index.id.clone());
-            }
-            true
-        }
-        Err(error) if error.is_request_timeout() => false,
-        Err(error) => {
-            // Only a name that is taken is cured by dropping the old index. After
-            // any other error the drop would lose a good index, and the second
-            // create would fail the same way. An index left behind means the
-            // server did make the new one, so nothing was in its way.
-            let left_behind = match drop_remains(pool, &collection, &name, standing).await {
-                Ok(left_behind) => left_behind,
-                Err(cleanup) => return Ok(Outcome::Failed(format!("{error}; then {cleanup}"))),
-            };
-            !left_behind
-                && !in_the_way.is_empty()
-                && matches!(
-                    error,
-                    ArangoError::Api {
-                        status: 409,
-                        error_num: DUPLICATE_NAME,
-                        ..
-                    }
-                )
-        }
-    };
+    // Only an old index that is handed back is in the way. After an error the
+    // drop would lose a good index, and the second create would fail the same way.
+    let retry = matches!(&result, Ok(index) if stood_before(index));
     if retry {
-        let refusal = result.as_ref().err().map(ToString::to_string);
         warn!(
             collection,
-            name, refusal, "server kept the old vector index in place of a new one; dropping it"
+            name, "server kept the old vector index in place of a new one; dropping it"
         );
-        for id in &in_the_way {
-            drop_vector_index(pool, id).await?;
+        for old in standing {
+            drop_vector_index(pool, &old.id).await?;
         }
         result = create().await;
     }
@@ -639,62 +633,56 @@ async fn build(
             report.n_lists = Some(lists);
             return Ok(Outcome::TimedOut);
         }
-        Err(error) if retry => {
-            let cleanup = match drop_remains(pool, &collection, &name, standing).await {
-                Ok(_) => String::new(),
-                Err(cleanup) => format!("; then {cleanup}"),
-            };
-            return Ok(Outcome::Failed(format!(
-                "{error} (the index it was to replace had to be dropped first){cleanup}"
-            )));
+        Err(error) => {
+            let mut reason = error.to_string();
+            if retry {
+                reason += " (the index it was to replace had to be dropped first)";
+            }
+            if let Err(cleanup) = drop_remains(pool, &collection, &name).await {
+                reason += &format!("; then {cleanup}");
+            }
+            return Ok(Outcome::Failed(reason));
         }
-        Err(error) => return Err(error),
     };
 
     match wait_until_settled(pool, &collection, &new.id, deadline).await? {
         Settled::Ready(indexes) => {
-            report.index = Some(name);
+            report.index = Some(new.name);
             report.n_lists = Some(lists);
             // Not one that appeared since: it is another caller's fresh build,
             // and that caller may be dropping this one. A second ready index
             // does no harm to a search, and the next call drops it (s32).
-            let stood_before = |index: &&IndexInfo| standing.iter().any(|old| old.id == index.id);
-            for old in indexes.iter().filter(stood_before) {
+            for old in indexes.iter().filter(|index| stood_before(index)) {
                 drop_vector_index(pool, &old.id).await?;
             }
             Ok(done)
         }
         Settled::Pending => {
-            report.index = Some(name);
+            report.index = Some(new.name);
             report.n_lists = Some(lists);
             Ok(Outcome::TimedOut)
         }
         Settled::Gone => Ok(Outcome::Failed(format!(
-            "index '{name}' was gone before it was ready"
+            "index '{}' was gone before it was ready",
+            new.name
         ))),
     }
 }
 
-/// Drop what a failed create call left under `name`. True when there was
-/// something.
+/// Drop what a failed create call left under `name`.
 ///
 /// Up to 3.12.9 the server answers an index it could not train with an error
 /// and keeps the index. Its name says it was trained, so the next call would
-/// keep it, and it can answer no search.
-async fn drop_remains(
-    pool: &ArangoPool,
-    collection: &str,
-    name: &str,
-    standing: &[IndexInfo],
-) -> Result<bool, ArangoError> {
-    let mut found = false;
+/// keep it, and it can answer no search. The name is this build's alone, so what
+/// has it came from this build's own request. The state would not tell: another
+/// caller's index is listed as `unusable` too in its first second (s32).
+async fn drop_remains(pool: &ArangoPool, collection: &str, name: &str) -> Result<(), ArangoError> {
     for index in vector_indexes(pool, collection).await? {
-        if index.name == name && !standing.iter().any(|old| old.id == index.id) {
+        if index.name == name {
             drop_vector_index(pool, &index.id).await?;
-            found = true;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Why an index that was waited for to the deadline will never be trained, or
@@ -811,13 +799,20 @@ mod tests {
 
     #[test]
     fn the_name_carries_the_trained_count() {
-        assert_eq!(index_name(2048), "hades_vec_2048");
+        assert_eq!(index_name(2048, 0xb), "hades_vec_2048_0000000b");
+        assert_eq!(trained_count("hades_vec_2048_0000000b"), Some(2048));
         assert_eq!(trained_count("hades_vec_2048"), Some(2048));
         for other in [
             "idx_123",
             "hades_vec_",
             "hades_vec_12x",
             "hades_vec_+5",
+            "hades_vec_5_",
+            "hades_vec__0000000b",
+            "hades_vec_5_b",
+            "hades_vec_5_0000000B",
+            "hades_vec_5_0000000g",
+            "hades_vec_5_0000000b_1",
             "HADES_VEC_5",
             "",
         ] {
@@ -959,6 +954,9 @@ mod tests {
     const LIST: &str = "GET index?collection=embeddings&withHidden=true";
     const CREATE: &str = "POST index?collection=embeddings";
     const SHAPE: &str = "POST cursor";
+    /// The names `scripted` builds under.
+    const OURS_64: &str = "hades_vec_64_0000000a";
+    const OURS_128: &str = "hades_vec_128_0000000a";
 
     fn cfg(min_vectors: u64) -> VectorIndexConfig {
         VectorIndexConfig {
@@ -1022,8 +1020,8 @@ mod tests {
         budget: Duration,
     ) -> (IndexReport, Vec<String>) {
         let mut mock = Mock::new(replies).await;
-        let report =
-            ensure_within(&mock.pool, &cfg(min_vectors), "embeddings", force, budget).await;
+        let cfg = cfg(min_vectors);
+        let report = ensure_within(&mock.pool, &cfg, "embeddings", force, budget, 0xa).await;
         let mut seen = Vec::new();
         while let Ok((request, _)) = mock.events.try_recv() {
             seen.push(request);
@@ -1109,27 +1107,35 @@ mod tests {
     /// would keep every writer out until it was done (s32).
     #[tokio::test]
     async fn the_create_call_carries_the_rules_numbers() {
-        let mut mock = Mock::new(vec![
-            count(100),
-            listed(&[]),
-            one_shape(100),
-            created(1, "hades_vec_100", true),
-            listed(&[vector(1, "hades_vec_100", json!({}))]),
-        ])
-        .await;
-        let report = ensure(&mock.pool, &cfg(64), "embeddings", false).await;
-        assert_eq!(told(&report), ("built", None));
-        for before in [COUNT, LIST, SHAPE] {
-            mock.event(before).await;
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let mut mock = Mock::new(vec![
+                count(100),
+                listed(&[]),
+                one_shape(100),
+                created(1, "hades_vec_100", true),
+                listed(&[vector(1, "hades_vec_100", json!({}))]),
+            ])
+            .await;
+            let report = ensure(&mock.pool, &cfg(64), "embeddings", false).await;
+            assert_eq!(told(&report), ("built", None));
+            for before in [COUNT, LIST, SHAPE] {
+                mock.event(before).await;
+            }
+            let mut sent = mock.event(CREATE).await;
+            let name = sent.as_object_mut().unwrap().remove("name").unwrap();
+            assert_eq!(trained_count(name.as_str().unwrap()), Some(100), "{name}");
+            names.push(name);
+            assert_eq!(
+                sent,
+                json!({
+                    "type": "vector", "fields": ["embedding"], "inBackground": true,
+                    "params": {"metric": "cosine", "dimension": 16, "nLists": 10, "defaultNProbe": 10},
+                })
+            );
         }
-        assert_eq!(
-            mock.event(CREATE).await,
-            json!({
-                "type": "vector", "name": "hades_vec_100", "fields": ["embedding"],
-                "inBackground": true,
-                "params": {"metric": "cosine", "dimension": 16, "nLists": 10, "defaultNProbe": 10},
-            })
-        );
+        // Two builds over the same rows never ask for the same name.
+        assert_ne!(names[0], names[1]);
     }
 
     /// Another caller's index appears while this build runs. If each of two
@@ -1178,7 +1184,7 @@ mod tests {
             (report.outcome, report.reason.as_deref()),
             ("pending", Some("build_timed_out"))
         );
-        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
+        assert_eq!(report.index.as_deref(), Some(OURS_128));
         assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE]);
     }
 
@@ -1551,8 +1557,6 @@ mod tests {
     async fn an_old_index_in_the_way_is_dropped_and_the_build_runs_once_more() {
         let old = vector(1, "hades_vec_64", json!({}));
         let ready = || listed(&[vector(2, "hades_vec_64", json!({}))]);
-
-        // Handed back in place of a new one.
         let (report, seen) = scripted(
             vec![
                 count(64),
@@ -1571,29 +1575,6 @@ mod tests {
         assert_eq!(report.outcome, "rebuilt", "{report:?}");
         let drop_old = "DELETE index/embeddings/1";
         assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, drop_old, CREATE, LIST]);
-
-        // Or refused, with nothing of the new one left behind.
-        let (report, seen) = scripted(
-            vec![
-                count(64),
-                listed(std::slice::from_ref(&old)),
-                one_shape(64),
-                refused(409, 1207, "duplicate name"),
-                listed(std::slice::from_ref(&old)),
-                dropped(),
-                created(2, "hades_vec_64", true),
-                ready(),
-            ],
-            64,
-            true,
-            LONG,
-        )
-        .await;
-        assert_eq!(report.outcome, "rebuilt", "{report:?}");
-        assert_eq!(
-            seen,
-            [COUNT, LIST, SHAPE, CREATE, LIST, drop_old, CREATE, LIST]
-        );
     }
 
     #[tokio::test]
@@ -1601,7 +1582,7 @@ mod tests {
         // Up to 3.12.9 the server answers an error and keeps the untrained
         // index, with no training state to tell it by.
         let old = vector(1, "hades_vec_64", json!({"trainingState": null}));
-        let remains = vector(2, "hades_vec_128", json!({"trainingState": null}));
+        let remains = vector(2, OURS_128, json!({"trainingState": null}));
         let both = [old.clone(), remains];
         let (report, seen) = scripted(
             vec![
@@ -1639,6 +1620,203 @@ mod tests {
                 "DELETE index/embeddings/2"
             ]
         );
+    }
+
+    fn deletes(seen: &[String]) -> Vec<&str> {
+        seen.iter()
+            .filter_map(|request| request.strip_prefix("DELETE index/embeddings/"))
+            .collect()
+    }
+
+    /// The end of the name another caller's index has, and its state. An older
+    /// binary writes no end.
+    const THEIRS: [(&str, &str); 5] = [
+        ("", "ready"),
+        ("", "training"),
+        ("", "unusable"),
+        ("_0000000b", "ready"),
+        ("_0000000b", "unusable"),
+    ];
+
+    /// Two callers build over the same rows, and only this one's create fails.
+    /// The other caller drops the old index once its own is ready, so if this one
+    /// dropped the other's, none would be left (s32).
+    #[tokio::test]
+    async fn a_failed_create_never_drops_another_callers_index() {
+        for (tag, state) in THEIRS {
+            let old = vector(1, "hades_vec_64", json!({}));
+            let name = format!("hades_vec_128{tag}");
+            let theirs = vector(3, &name, json!({"trainingState": state}));
+            // It appears between this caller's list and its failed create.
+            let (report, seen) = scripted(
+                vec![
+                    count(128),
+                    listed(std::slice::from_ref(&old)),
+                    one_shape(128),
+                    refused(500, 4, "internal"),
+                    listed(&[old, theirs]),
+                    dropped(),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(report.outcome, "failed", "{name} {state}");
+            assert_eq!(deletes(&seen), Vec::<&str>::new(), "{name} {state}");
+        }
+    }
+
+    /// The same, while this caller was handed the old index back and tries once
+    /// more.
+    #[tokio::test]
+    async fn a_failed_second_create_never_drops_another_callers_index() {
+        for (tag, state) in THEIRS {
+            let old = vector(1, "hades_vec_64", json!({}));
+            let name = format!("hades_vec_64{tag}");
+            let theirs = vector(3, &name, json!({"trainingState": state}));
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(std::slice::from_ref(&old)),
+                    one_shape(64),
+                    created(1, "hades_vec_64", false),
+                    dropped(),
+                    refused(500, 4, "internal"),
+                    listed(&[theirs]),
+                    dropped(),
+                ],
+                64,
+                true,
+                LONG,
+            )
+            .await;
+            assert_eq!(report.outcome, "failed", "{name} {state}");
+            assert_eq!(deletes(&seen), ["1"], "{name} {state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_second_create_leaves_behind_is_dropped() {
+        let (report, seen) = scripted(
+            vec![
+                count(64),
+                listed(&[vector(1, "hades_vec_64", json!({}))]),
+                one_shape(64),
+                created(1, "hades_vec_64", false),
+                dropped(),
+                refused(400, 10, "too few training points"),
+                listed(&[
+                    vector(2, OURS_64, json!({"trainingState": "unusable"})),
+                    vector(3, "hades_vec_64_0000000b", json!({})),
+                ]),
+                dropped(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        assert_eq!(deletes(&seen), ["1", "2"]);
+    }
+
+    /// The server answers a create of a definition it already has with the index
+    /// that has it. One that was not there before is another caller's fresh
+    /// build, and it is as good as the one asked for (s32).
+    #[tokio::test]
+    async fn another_callers_index_handed_back_is_taken_over() {
+        // 130 rows give the same 11 lists as 128, and so the same definition.
+        for name in ["hades_vec_128", "hades_vec_128_0000000b", "hades_vec_130"] {
+            let old = vector(1, "hades_vec_64", json!({}));
+            let (report, seen) = scripted(
+                vec![
+                    count(128),
+                    listed(std::slice::from_ref(&old)),
+                    one_shape(128),
+                    created(3, name, false),
+                    listed(&[old, vector(3, name, json!({}))]),
+                    dropped(),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("rebuilt", None), "{name}");
+            assert_eq!(report.index.as_deref(), Some(name));
+            assert_eq!(deletes(&seen), ["1"], "{name}");
+        }
+
+        // One HADES did not name is not taken over, and not dropped either.
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(&[]),
+                one_shape(128),
+                created(3, "idx_3", false),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(report.outcome, "failed");
+        assert!(report.reason.is_some_and(|r| r.contains("'idx_3'")));
+        assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE]);
+    }
+
+    /// An index built before the name had its second part is still ours (s32).
+    #[tokio::test]
+    async fn both_forms_of_the_name_follow_the_rule() {
+        for name in ["hades_vec_64", "hades_vec_64_0000000b"] {
+            let found = vector(1, name, json!({}));
+            let only = || listed(std::slice::from_ref(&found));
+
+            let (report, seen) = scripted(vec![count(64), only()], 64, false, LONG).await;
+            assert_eq!(told(&report), ("kept", None), "{name}");
+            assert_eq!(report.index.as_deref(), Some(name));
+            assert_eq!(seen, [COUNT, LIST]);
+
+            let new = vector(2, OURS_128, json!({}));
+            let (report, seen) = scripted(
+                vec![
+                    count(128),
+                    only(),
+                    one_shape(128),
+                    created(2, OURS_128, true),
+                    listed(&[found.clone(), new]),
+                    dropped(),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("rebuilt", None), "{name}");
+            assert_eq!(deletes(&seen), ["1"], "{name}");
+
+            let (report, seen) =
+                scripted(vec![count(32), only(), dropped()], 64, false, LONG).await;
+            assert_eq!(report.outcome, "dropped", "{name}");
+            assert_eq!(deletes(&seen), ["1"], "{name}");
+        }
+    }
+
+    /// What two builds at once can leave. Whatever order the server lists them
+    /// in, the same one stays, so two calls that tidy at once keep one (s32).
+    #[tokio::test]
+    async fn the_next_call_leaves_one_of_two_indexes_of_one_count() {
+        let first = vector(1, "hades_vec_64_0000000a", json!({}));
+        let second = vector(2, "hades_vec_64_0000000b", json!({}));
+        for both in [[&first, &second], [&second, &first]] {
+            let both = both.map(Clone::clone);
+            let (report, seen) =
+                scripted(vec![count(64), listed(&both), dropped()], 64, false, LONG).await;
+            assert_eq!(told(&report), ("kept", None));
+            assert_eq!(report.index.as_deref(), Some("hades_vec_64_0000000b"));
+            assert_eq!(deletes(&seen), ["1"]);
+        }
     }
 
     #[tokio::test]
@@ -1700,6 +1878,7 @@ mod tests {
         for failure in [
             refused(400, 10, "bad parameter"),
             refused(403, 11, "not allowed"),
+            refused(409, 1207, "duplicate name"),
             refused(500, 4, "internal"),
             refused(503, 503, "try later"),
         ] {

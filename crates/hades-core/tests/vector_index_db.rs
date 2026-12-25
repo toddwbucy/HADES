@@ -4,7 +4,9 @@
 use hades_core::config::{HadesConfig, VectorIndexConfig};
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::index::{self, VectorIndexSpec, VectorMetric};
-use hades_core::db::vector_index::{self, Action, IndexReport, VECTOR_FIELD, VectorSource};
+use hades_core::db::vector_index::{
+    self, Action, IndexReport, VECTOR_FIELD, VectorSource, trained_count,
+};
 use hades_core::db::vector_rank::{self, RankRequest, Ranked, Ranking, VerifyError, verify};
 use hades_core::db::{ArangoError, ArangoPool, crud};
 use hades_core::embedding_profile::store::COLLECTION;
@@ -77,6 +79,13 @@ async fn names(pool: &ArangoPool) -> Vec<String> {
         .collect()
 }
 
+/// The rows each of them was trained on, read from its name. The name's last part
+/// is drawn anew for each build (s32).
+async fn counts(pool: &ArangoPool) -> Vec<Option<u64>> {
+    let names = names(pool).await;
+    names.iter().map(|name| trained_count(name)).collect()
+}
+
 /// `ensure` on `embeddings` with a bar of 64.
 async fn ensure(pool: &ArangoPool, force: bool) -> IndexReport {
     let report = vector_index::ensure(pool, &cfg(64), EMBEDDINGS, force).await;
@@ -127,21 +136,22 @@ async fn the_bar_decides_and_the_name_carries_the_count() {
         );
 
         assert_eq!(told(&report), ("built", None));
-        assert_eq!(report.index.as_deref(), Some("hades_vec_64"));
+        let name = report.index.unwrap();
+        assert_eq!(trained_count(&name), Some(64), "{name}");
         assert_eq!((report.vectors, report.n_lists), (64, Some(8)));
 
         let status = vector_index::status(&pool, &cfg(64), EMBEDDINGS)
             .await
             .unwrap();
         assert!(status.present);
-        assert_eq!(status.index.as_deref(), Some("hades_vec_64"));
+        assert_eq!(status.index.as_ref(), Some(&name));
         assert_eq!((status.dimension, status.trained), (Some(16), Some(64)));
         assert_eq!(status.action, Action::Keep);
         assert!(status.other_vector_indexes.is_empty());
 
         let report = ensure(&pool, false).await;
         assert_eq!(told(&report), ("kept", None));
-        assert_eq!(names(&pool).await, ["hades_vec_64"]);
+        assert_eq!(names(&pool).await, [name]);
     })
     .await;
 }
@@ -155,8 +165,8 @@ async fn doubling_rebuilds_and_leaves_one_index() {
         add(&pool, 64..128).await;
         let report = ensure(&pool, false).await;
         assert_eq!(told(&report), ("rebuilt", None));
-        assert_eq!(report.index.as_deref(), Some("hades_vec_128"));
-        assert_eq!(names(&pool).await, ["hades_vec_128"]);
+        assert_eq!(names(&pool).await, [report.index.unwrap()]);
+        assert_eq!(counts(&pool).await, [Some(128)]);
     })
     .await;
 }
@@ -209,7 +219,7 @@ async fn force_builds_below_the_bar_and_replaces_an_index_hades_did_not_name() {
         assert_eq!(names(&pool).await, [foreign.name]);
 
         assert_eq!(told(&ensure(&pool, true).await), ("built", None));
-        assert_eq!(names(&pool).await, ["hades_vec_32"]);
+        assert_eq!(counts(&pool).await, [Some(32)]);
     })
     .await;
 }
@@ -226,7 +236,7 @@ async fn an_emptied_collection_drops_its_index_and_takes_another_length() {
             .await
             .unwrap();
         // Truncating alone leaves the index, and with it the vector length.
-        assert_eq!(names(&pool).await, ["hades_vec_64"]);
+        assert_eq!(counts(&pool).await, [Some(64)]);
         let report = ensure(&pool, false).await;
         assert_eq!(told(&report), ("dropped", Some("below_threshold")));
         assert_eq!(report.vectors, 0);
@@ -380,9 +390,9 @@ async fn two_ready_indexes_give_the_scans_top_rows() {
             )
             .await
             .unwrap();
-            let mut listed = names(&pool).await;
+            let mut listed = counts(&pool).await;
             listed.sort();
-            assert_eq!(listed, ["hades_vec_300", "hades_vec_304"], "{n_lists}");
+            assert_eq!(listed, [Some(300), Some(304)], "{n_lists}");
 
             let by_index = ask(&pool, &query, 10, Ranking::Auto).await.unwrap();
             assert_eq!(how(&by_index), ("index", "index_ready"), "{n_lists} lists");
@@ -686,9 +696,9 @@ async fn verify_compares_both_paths_and_refuses_when_there_is_no_index() {
             (8, 0, 304)
         );
         assert!(report.pass && report.mean_overlap >= 0.95, "{report:?}");
-        assert_eq!(report.index, "hades_vec_304");
+        assert_eq!(trained_count(&report.index), Some(304), "{report:?}");
         // The check leaves the index as it was.
-        assert_eq!(names(&pool).await, ["hades_vec_304"]);
+        assert_eq!(names(&pool).await, [report.index]);
     })
     .await;
 }
