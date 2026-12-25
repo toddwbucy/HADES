@@ -19,6 +19,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
 use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
+use hades_core::palette::{self, Palette};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use serde_json::{Value, json};
 
@@ -74,6 +75,8 @@ pub(crate) trait UserBackend {
     async fn database_exists(&self, database: &str) -> Result<bool>;
     async fn create_database(&self, database: &str) -> Result<()>;
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()>;
+    /// The first palette gets the default mark. The database needs a schema.
+    async fn apply_palettes(&self, database: &str, palettes: &[Palette]) -> Result<()>;
     async fn read_mark(&self, database: &str) -> Result<Option<Mark>>;
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()>;
     /// ArangoDB takes one for a database that does not exist yet, and keeps it.
@@ -279,6 +282,24 @@ impl UserBackend for RootArango {
         schema_apply::apply(&pool, schema, options)
             .await
             .with_context(failed)?;
+        Ok(())
+    }
+
+    async fn apply_palettes(&self, database: &str, palettes: &[Palette]) -> Result<()> {
+        need_name("database", database)?;
+        let pool = self.pool(database);
+        // One transaction each. A run that stopped between two of them applies
+        // all of them again, and a palette that is held changes nothing (s52).
+        for (at, palette) in palettes.iter().enumerate() {
+            palette::apply(&pool, palette, at == 0)
+                .await
+                .with_context(|| {
+                    format!(
+                        "palette '{}' could not be applied to database '{database}'",
+                        palette.palette
+                    )
+                })?;
+        }
         Ok(())
     }
 
@@ -587,6 +608,8 @@ pub(crate) mod testing {
     use std::cell::RefCell;
     use std::ops::Deref;
 
+    use hades_core::palette::Held;
+
     use super::*;
 
     /// ArangoDB in memory. What it does is what the contract walk in this
@@ -609,6 +632,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     struct Database {
         schema_applied: bool,
+        /// In the order they were applied.
+        palettes: Vec<Held>,
         mark: Option<Mark>,
         /// The mark document is there and is not one that HADES writes.
         broken_mark: bool,
@@ -711,6 +736,12 @@ pub(crate) mod testing {
                 .get(database)
                 .is_some_and(|d| d.schema_applied)
         }
+
+        pub fn palettes(&self, database: &str) -> Vec<Held> {
+            let state = self.0.borrow();
+            let database = state.databases.get(database);
+            database.map_or_else(Vec::new, |d| d.palettes.clone())
+        }
     }
 
     impl UserBackend for FakeArango {
@@ -775,6 +806,28 @@ pub(crate) mod testing {
             need_name("database", database)?;
             schema_apply::validate(schema)?;
             self.0.borrow_mut().need_database(database)?.schema_applied = true;
+            Ok(())
+        }
+
+        async fn apply_palettes(&self, database: &str, palettes: &[Palette]) -> Result<()> {
+            need_name("database", database)?;
+            let mut state = self.0.borrow_mut();
+            let database = state.need_database(database)?;
+            ensure!(database.schema_applied, "fake ArangoDB: no schema");
+            let held = &mut database.palettes;
+            for (at, palette) in palettes.iter().enumerate() {
+                if !held.iter().any(|row| row.palette == *palette) {
+                    held.push(Held {
+                        palette: palette.clone(),
+                        default: false,
+                    });
+                }
+                if at == 0 {
+                    for row in held.iter_mut() {
+                        row.default = row.palette == *palette;
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -855,7 +908,7 @@ pub(crate) mod testing {
     ];
 
     /// Every method of [`UserBackend`].
-    pub const METHODS: [&str; 14] = [
+    pub const METHODS: [&str; 15] = [
         "account_exists",
         "create_account",
         "set_password",
@@ -864,6 +917,7 @@ pub(crate) mod testing {
         "database_exists",
         "create_database",
         "apply_schema",
+        "apply_palettes",
         "read_mark",
         "write_mark",
         "set_grant",
@@ -998,6 +1052,10 @@ pub(crate) mod testing {
             let call = self.backend.apply_schema(database, schema);
             self.call("apply_schema", &[database], call).await
         }
+        async fn apply_palettes(&self, database: &str, palettes: &[Palette]) -> Result<()> {
+            let call = self.backend.apply_palettes(database, palettes);
+            self.call("apply_palettes", &[database], call).await
+        }
         async fn read_mark(&self, database: &str) -> Result<Option<Mark>> {
             let call = self.backend.read_mark(database);
             self.call("read_mark", &[database], call).await
@@ -1042,6 +1100,8 @@ mod tests {
 
     use super::testing::{Counted, FakeArango, METHODS};
     use super::*;
+    use crate::commands::user::testing::assert_seeds;
+    use crate::commands::user_add::{SEED_PALETTES, parse_palettes};
 
     const SCHEMA: &str = include_str!("../../../../config/schemas/codebase.yaml");
 
@@ -1394,6 +1454,7 @@ mod tests {
             Password::new("fake-pw-second"),
         );
         let schema = schema_apply::parse(SCHEMA).unwrap();
+        let palettes = parse_palettes(&SEED_PALETTES).unwrap();
 
         // Nothing is there yet, and nothing can be done to what is not there.
         assert!(!arango.account_exists(account).await.unwrap());
@@ -1416,6 +1477,7 @@ mod tests {
         assert_eq!(arango.read_mark(gone).await.unwrap(), None);
         assert!(arango.write_mark(gone, &mark(account)).await.is_err());
         assert!(arango.apply_schema(gone, &schema).await.is_err());
+        assert!(arango.apply_palettes(gone, &palettes).await.is_err());
 
         // Making a thing twice fails the second time.
         arango.create_account(account, &first).await.unwrap();
@@ -1541,9 +1603,14 @@ mod tests {
         }
         assert_eq!(arango.read_mark(other).await.unwrap(), None);
 
-        // The second run is what a stopped `add` does.
-        arango.apply_schema(database, &schema).await.unwrap();
-        arango.apply_schema(database, &schema).await.unwrap();
+        // A database without a schema takes no palette.
+        assert!(arango.apply_palettes(database, &palettes).await.is_err());
+        // The second round is what a stopped `add` does. The callers read the
+        // palettes back: no `hades user` command does, so the trait cannot.
+        for _ in 0..2 {
+            arango.apply_schema(database, &schema).await.unwrap();
+            arango.apply_palettes(database, &palettes).await.unwrap();
+        }
         assert!(arango.read_mark(database).await.unwrap().is_some());
 
         // The grants go with the account. The database and its mark stay.
@@ -1630,6 +1697,11 @@ mod tests {
                 DATABASE,
                 error(arango.apply_schema("", &schema).await),
             ),
+            (
+                "apply_palettes",
+                DATABASE,
+                error(arango.apply_palettes("", &[]).await),
+            ),
             ("read_mark", DATABASE, error(arango.read_mark("").await)),
             (
                 "write_mark",
@@ -1692,6 +1764,7 @@ mod tests {
         let arango = Counted::new(FakeArango::new());
         walk_every_method(&arango, &names).await;
         assert!(arango.schema_applied("laptop_kb") && !arango.schema_applied("other_kb"));
+        assert_seeds(arango.palettes("laptop_kb"));
     }
 
     #[tokio::test]
@@ -1727,6 +1800,8 @@ mod tests {
                 !meta["relation_order"].as_array().unwrap().is_empty(),
                 "{meta}"
             );
+            let pool = ArangoPool::new(root.clone(), root.clone());
+            assert_seeds(palette::held(&pool).await.unwrap());
             let count = root
                 .get(&format!("collection/{MARK_COLLECTION}/count"))
                 .await
@@ -1979,6 +2054,58 @@ mod tests {
                     "GET /_db/laptop_kb/_api/collection".to_string(),
                     Value::Null
                 ),
+            ]
+        );
+    }
+
+    /// The database holds another default, so the first palette takes the mark
+    /// only when it is asked for. Without a mark the first one gets it anyway.
+    #[tokio::test]
+    async fn only_the_first_palette_is_applied_with_the_mark() {
+        let palettes = parse_palettes(&SEED_PALETTES).unwrap();
+        let (first, second, old) = (&palettes[0], &palettes[1], &palettes[2]);
+        let transaction = |status: &str| (200, json!({"result": {"id": "7", "status": status}}));
+        let rows = |rows: Value| (200, json!({"result": rows, "hasMore": false}));
+        let held = |palette: &Palette| {
+            let held = json!([{"palette": palette, "default": true}]);
+            rows(json!([{"schema": true, "palettes": held}]))
+        };
+        let server = Scripted::new(vec![
+            ok(),
+            transaction("running"),
+            held(old),
+            rows(json!([])),
+            rows(json!([])),
+            transaction("committed"),
+            transaction("running"),
+            held(first),
+            rows(json!([])),
+            transaction("committed"),
+        ]);
+        let arango = server.connect().await.unwrap();
+        arango
+            .apply_palettes("laptop_kb", &palettes[..2])
+            .await
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 10);
+        assert!(
+            seen[1..]
+                .iter()
+                .all(|(line, _)| line.contains(" /_db/laptop_kb/_api/")),
+            "{seen:?}"
+        );
+        let inserted: Vec<_> = seen
+            .iter()
+            .map(|(_, body)| &body["bindVars"]["row"])
+            .filter(|row| row.is_object())
+            .map(|row| (row["palette"].clone(), row["default"].clone()))
+            .collect();
+        assert_eq!(
+            inserted,
+            [
+                (json!(first.palette), json!(true)),
+                (json!(second.palette), json!(false)),
             ]
         );
     }

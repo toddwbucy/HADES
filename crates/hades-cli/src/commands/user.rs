@@ -445,12 +445,14 @@ pub(crate) mod testing {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    use hades_core::db::ArangoPool;
+    use hades_core::palette::{self, Held};
     use hades_core::test_support::AuthServer;
 
     use super::*;
     use crate::commands::mcp_accounts::AccountSet;
     use crate::commands::mcp_clients::{ClientSet, ClientsDoc, FileEntry};
-    use crate::commands::user_add::AddOutcome;
+    use crate::commands::user_add::{AddOutcome, SEED_PALETTES, parse_palettes};
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, UserBackend};
     use crate::commands::user_secrets::sha256_hex;
@@ -677,6 +679,7 @@ pub(crate) mod testing {
             // `assert!`: a failure must not print the passwords.
             assert!(self.arango.password_of(name).as_ref() == Some(&password));
             assert!(self.arango.schema_applied(database));
+            assert_seeds(self.arango.palettes(database));
             for (account, on, grant) in [
                 (name, database, Grant::Rw),
                 (name, "_system", Grant::None),
@@ -763,6 +766,32 @@ pub(crate) mod testing {
                 assert_eq!(got, reached, "the shared account on '{on}'");
             }
         }
+
+        /// The rows of `database` are the palettes of a new database (s52).
+        pub(crate) async fn assert_seeded(&self, database: &str) {
+            let password = &self.server.root_password;
+            let root = self.server.client("root", password, database);
+            let pool = ArangoPool::new(root.clone(), root);
+            assert_seeds(palette::held(&pool).await.unwrap());
+        }
+    }
+
+    /// `held` is [`SEED_PALETTES`], and the first of those is the default. The
+    /// order is not compared: the server lists by name.
+    pub(crate) fn assert_seeds(mut held: Vec<Held>) {
+        let mut want: Vec<Held> = parse_palettes(&SEED_PALETTES)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(at, palette)| Held {
+                palette,
+                default: at == 0,
+            })
+            .collect();
+        for rows in [&mut held, &mut want] {
+            rows.sort_by(|a, b| a.palette.palette.cmp(&b.palette.palette));
+        }
+        assert_eq!(held, want);
     }
 }
 
@@ -1069,7 +1098,7 @@ mod tests {
         let request = fx.request("laptop", Some("laptop_kb"));
         let admin = fx.admin();
         // The last write of ArangoDB: everything but the client is there.
-        fx.arango.fail_on(11);
+        fx.arango.fail_on(12);
         let result = add(&admin, &request).await;
         let (success, report) = add_envelope(&admin, &request, &result);
         assert!(!success, "{report}");

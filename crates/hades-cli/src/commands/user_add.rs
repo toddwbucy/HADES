@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::Password;
+use hades_core::palette::{self, Palette};
 use hades_core::schema_apply::{self, SchemaFile};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
@@ -27,6 +28,17 @@ use super::user_store::{
 /// the command does not depend on where the repository is (s35).
 pub const DEFAULT_SCHEMA: &str = include_str!("../../../../config/schemas/codebase.yaml");
 
+/// The palettes a new database starts with. They are only a seed: after this
+/// the rows are the truth, and nothing reads these files again (g10, s52).
+///
+/// The first is the default. These lines are the only ones that name a palette:
+/// `tests/no_compiled_palette.rs` of `hades-core` searches the sources for it.
+pub(crate) const SEED_PALETTES: [&str; 3] = [
+    include_str!("../../../../config/palettes/graph-relation.yaml"),
+    include_str!("../../../../config/palettes/reading-v1.yaml"),
+    include_str!("../../../../config/palettes/content-kind.yaml"),
+];
+
 /// One `user add`, checked as far as the arguments alone allow.
 pub(crate) struct AddRequest {
     pub name: String,
@@ -36,11 +48,15 @@ pub(crate) struct AddRequest {
     /// There exactly when `database` is.
     pub schema: Option<SchemaFile>,
     pub schema_sha256: Option<String>,
+    /// [`SEED_PALETTES`], or none without a `database`. Parsed with the rest of
+    /// the request, so a broken file stops `add` before it makes anything (s52).
+    pub palettes: Vec<Palette>,
     pub token_file: PathBuf,
 }
 
 impl AddRequest {
-    /// Check the names and read the schema. No ArangoDB, no write.
+    /// Check the names and read the schema and the palettes. No ArangoDB, no
+    /// write.
     pub fn new(
         name: &str,
         database: Option<&str>,
@@ -61,14 +77,14 @@ impl AddRequest {
             "the name '{name}' is reserved: it is an ArangoDB account that is not a user's"
         );
         database.map_or(Ok(()), check_database_name)?;
-        let (schema, schema_sha256) = match database {
+        let (schema, schema_sha256, palettes) = match database {
             Some(_) => {
                 let (parsed, sha256) = read_schema(schema)?;
-                (Some(parsed), Some(sha256))
+                (Some(parsed), Some(sha256), parse_palettes(&SEED_PALETTES)?)
             }
             None => {
                 ensure!(schema.is_none(), "a schema needs a database to go into");
-                (None, None)
+                (None, None, Vec::new())
             }
         };
         let folder = folder_of(token_file);
@@ -83,6 +99,7 @@ impl AddRequest {
             tier,
             schema,
             schema_sha256,
+            palettes,
             token_file: token_file.into(),
         })
     }
@@ -119,6 +136,15 @@ fn read_schema(path: Option<&Path>) -> Result<(SchemaFile, String)> {
     let schema = schema_apply::parse(&text).with_context(at)?;
     schema_apply::validate(&schema).with_context(at)?;
     Ok((schema, sha256_hex(&Password::new(text))))
+}
+
+/// The palettes in `texts`, which are built in, so the number is their place.
+pub(crate) fn parse_palettes(texts: &[&str]) -> Result<Vec<Palette>> {
+    texts
+        .iter()
+        .zip(1..)
+        .map(|(text, n)| palette::parse(text).with_context(|| format!("built-in palette {n}")))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -445,7 +471,14 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 AddStep::Schema => {
                     let schema = self.request.schema.as_ref();
                     let schema = schema.context("this setup has no schema")?;
-                    arango.apply_schema(self.database()?, schema).await?;
+                    let database = self.database()?;
+                    arango.apply_schema(database, schema).await?;
+                    // Not a step of its own, so the record's format stays as it
+                    // is. A run that stopped between the two applies both
+                    // again, and each is safe to repeat (s52).
+                    arango
+                        .apply_palettes(database, &self.request.palettes)
+                        .await?;
                     self.done(AddStep::Mark)?;
                 }
                 AddStep::Mark => {
@@ -647,11 +680,12 @@ mod tests {
     use crate::commands::user_arango::testing::FakeArango;
     use crate::commands::user_arango::{MARK_COLLECTION, UserBackend};
 
-    const CLEAN_WRITES: [&str; 8] = [
+    const CLEAN_WRITES: [&str; 9] = [
         "create_account laptop",
         "set_grant hades laptop_kb none",
         "create_database laptop_kb",
         "apply_schema laptop_kb",
+        "apply_palettes laptop_kb",
         "write_mark laptop_kb",
         "set_grant hades laptop_kb none",
         "set_grant laptop laptop_kb rw",
@@ -747,6 +781,45 @@ mod tests {
         assert!(!outcome.resumed);
         assert_eq!(fx.arango.writes(), CLEAN_WRITES);
         fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    #[tokio::test]
+    async fn add_applies_the_three_palettes_with_one_default() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let held = fx.arango.palettes("laptop_kb");
+        let held: Vec<_> = held
+            .iter()
+            .map(|row| {
+                let palette = &row.palette;
+                (palette.palette.as_str(), palette.version, row.default)
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("graph-relation", 1, true),
+                ("reading-v1", 1, false),
+                ("content-kind", 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_palette_is_refused_when_the_request_is_made() {
+        assert_eq!(parse_palettes(&SEED_PALETTES).unwrap().len(), 3);
+        let m = format!(
+            "{:#}",
+            parse_palettes(&[SEED_PALETTES[0], "palette: broken\n"]).unwrap_err()
+        );
+        assert!(m.contains("built-in palette 2"), "{m}");
+        // The request holds them, and it is made before any call to ArangoDB.
+        let fx = Fx::new();
+        assert_eq!(
+            fx.request("laptop", Some("laptop_kb")).palettes,
+            parse_palettes(&SEED_PALETTES).unwrap()
+        );
+        assert!(fx.request("laptop", None).palettes.is_empty());
     }
 
     #[tokio::test]
@@ -878,6 +951,22 @@ mod tests {
             assert_eq!(fx.arango.grant("laptop", "_system"), Grant::None);
             assert!(fx.admin().users.record("laptop").unwrap().is_none());
         }
+    }
+
+    /// The palettes have no step of their own, so the record still names the
+    /// schema and the second run applies both.
+    #[tokio::test]
+    async fn a_setup_stopped_after_the_schema_applies_the_palettes_on_the_next_run() {
+        let (fx, _) = stopped_at("apply_palettes laptop_kb").await;
+        assert!(fx.arango.schema_applied("laptop_kb"));
+        assert!(fx.arango.palettes("laptop_kb").is_empty());
+        assert_eq!(record(&fx).next, AddStep::Schema);
+
+        fx.arango.clear();
+        assert!(fx.add("laptop", "laptop_kb").await.unwrap().resumed);
+        assert_eq!(fx.arango.writes(), CLEAN_WRITES[3..]);
+        // The three palettes are among what this checks.
+        fx.assert_finished("laptop", "laptop_kb");
     }
 
     /// Only memory held the first password, so the second run sets a new one.
@@ -1586,6 +1675,7 @@ mod tests {
                     !meta["relation_order"].as_array().unwrap().is_empty(),
                     "{meta}"
                 );
+                fx.assert_seeded(database).await;
             }
         })
         .await;
@@ -1608,6 +1698,7 @@ mod tests {
                     .await
                     .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
                 fx.assert_walled(&name, &database).await;
+                fx.assert_seeded(&database).await;
             }
         })
         .await;

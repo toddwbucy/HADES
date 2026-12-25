@@ -29,6 +29,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   The first palette of a database is its default, and `--default` moves the
   mark. A database holds at most 50. It is in the CLI only. See
   `docs/declarative-schema.md`, section 4.2.
+- `hades user add` (s52) gives the database it makes the three palettes of
+  `config/palettes/`, with `graph-relation` as the default. They are built into
+  the binary and applied right after the schema. A database that exists already
+  gets them with `schema palette`.
 - `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
   server cuts the part, so each call costs the daemon one bounded reply.
