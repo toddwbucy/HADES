@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::decide::look_for_commit;
 use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
@@ -106,9 +107,6 @@ impl Workspace {
 }
 
 /// What the write and decide commands have in common once their shapes passed.
-// A draft makes one variant wide. One value is made for each call and never
-// held in a list, so a box would save nothing.
-#[expect(clippy::large_enum_variant)]
 enum Operation {
     Write(WriteOp),
     Decide(DecideOp),
@@ -130,7 +128,8 @@ impl Operation {
             )
             | Self::Decide(DecideOp::Delete { workspace }) => Some(workspace),
             // `check` has passed the id.
-            Self::Write(WriteOp::Revise { proposal, .. }) => proposal_workspace(proposal).ok(),
+            Self::Write(WriteOp::Revise { proposal, .. })
+            | Self::Decide(DecideOp::Commit { proposal, .. }) => proposal_workspace(proposal).ok(),
         }
     }
 
@@ -139,6 +138,7 @@ impl Operation {
         matches!(
             self,
             Self::Write(WriteOp::Propose { .. } | WriteOp::Revise { .. })
+                | Self::Decide(DecideOp::Commit { .. })
         )
     }
 }
@@ -242,7 +242,7 @@ pub fn event_hash(event: &Value) -> String {
     record_hash(&unsigned)
 }
 
-fn db_error(source: ArangoError) -> HandlerError {
+pub(super) fn db_error(source: ArangoError) -> HandlerError {
     HandlerError::Query {
         context: source.to_string(),
         source,
@@ -505,15 +505,15 @@ async fn decide_in(
         request.operation.name(),
         request.caller.as_ref(),
     )?;
+    let mut prepared = Prepared::default();
+    if let DecideOp::Commit { proposal, revision } = &request.operation {
+        if let Some(receipt) = replayed(pool, &call).await? {
+            return Ok(receipt);
+        }
+        prepared = look_for_commit(pool, proposal, *revision, call.operation).await?;
+    }
     let operation = Operation::Decide(request.operation);
-    transact(
-        pool,
-        call,
-        operation,
-        Prepared::default(),
-        transaction_bytes,
-    )
-    .await
+    transact(pool, call, operation, prepared, transaction_bytes).await
 }
 
 /// Refuse the first pointer whose row this database does not hold.
@@ -694,6 +694,9 @@ impl Tx {
                 draft,
             }) => self.revise(&proposal, revision, draft).await,
             Operation::Decide(DecideOp::Delete { workspace }) => self.delete(&workspace).await,
+            Operation::Decide(DecideOp::Commit { proposal, revision }) => {
+                self.commit(&proposal, revision).await
+            }
         }
     }
 
@@ -920,7 +923,7 @@ impl Tx {
         Ok(receipt)
     }
 
-    async fn workspace(&self, id: &str) -> Result<Workspace, HandlerError> {
+    pub(super) async fn workspace(&self, id: &str) -> Result<Workspace, HandlerError> {
         let row = self
             .row(WORKSPACES, id)
             .await?
@@ -1925,11 +1928,7 @@ mod tests {
             json!({"result": {"id": "123", "status": "aborted"}}),
         ));
         let mut mock = Mock::new(replies).await;
-        let mut request: DecideRequest = serde_json::from_value(
-            json!({"request_id": "r1", "operation": {"op": "delete", "workspace": WS}}),
-        )
-        .unwrap();
-        request.caller = Some(caller());
+        let request = decision("r1", json!({"op": "delete", "workspace": WS}));
         // The public door when the limit is the real one, so its constant is
         // under test too.
         let result = if transaction_bytes == MAX_TRANSACTION_BYTES {

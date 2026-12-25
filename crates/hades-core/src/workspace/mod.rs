@@ -5,6 +5,7 @@
 //! who wrote what, so they are not ontology that a database declares for
 //! itself in `hades_schema`.
 
+mod decide;
 mod draft;
 #[cfg(test)]
 mod mocks;

@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::draft::Draft;
 use super::model::*;
 use super::store::{read, write};
 use crate::cursor_mock::{Mock, Reply};
@@ -65,6 +66,37 @@ pub(super) fn request(request_id: &str, operation: Value) -> WriteRequest {
 
 pub(super) async fn send(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
     write(pool, request("r1", operation)).await
+}
+
+pub(super) fn decision(request_id: &str, operation: Value) -> DecideRequest {
+    let mut request: DecideRequest =
+        serde_json::from_value(json!({"request_id": request_id, "operation": operation})).unwrap();
+    request.caller = Some(caller());
+    request
+}
+
+/// The graph listing of a database that holds `notes`.
+pub(super) fn graphs() -> Reply {
+    let ends = json!(["notes_nodes", "documents", "codebase_files"]);
+    Reply::page(json!({"graphs": [{"_key": "notes", "edgeDefinitions": [
+        {"collection": "notes_edges", "from": ends, "to": ends},
+    ]}]}))
+}
+
+/// A stored pending proposal, the first of its workspace.
+pub(super) fn proposal_row(draft: Value, evidence: Value) -> Value {
+    json!({
+        "_key": format!("{WS}-p1"), "format": 1, "workspace": WS, "seq": 1,
+        "kind": draft["kind"], "draft": draft, "evidence": evidence, "revision": 1,
+        "status": "pending", "proposed_by": caller(), "label": null, "proposed_at": "t0",
+        "revised_by": null, "revised_at": null, "decided_by": null, "decided_at": null,
+        "reason": null, "created_ids": [], "retracted_by": null, "retracted_at": null,
+    })
+}
+
+/// A draft as HADES holds it, with the fields the caller left out.
+pub(super) fn stored(draft: Value) -> Value {
+    serde_json::to_value(serde_json::from_value::<Draft>(draft).unwrap()).unwrap()
 }
 
 pub(super) async fn ask(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {

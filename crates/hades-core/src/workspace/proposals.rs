@@ -135,7 +135,7 @@ pub(super) async fn look_for_pending(
 
 /// Refuse a proposal that is decided, or that moved past the revision the call
 /// names. Status comes first: it says why no newer revision would pass either.
-fn check_pending(
+pub(super) fn check_pending(
     id: &str,
     status: ProposalStatus,
     held: u64,
@@ -160,21 +160,26 @@ impl Draft {
     /// The collections that hold this draft's ends. It makes the default graph
     /// when that is the one named and it is not there.
     pub(super) async fn prepare(&self, pool: &ArangoPool) -> Result<Prepared, HandlerError> {
-        let graph = self.graph();
-        if graph == DEFAULT_GRAPH {
+        if self.graph() == DEFAULT_GRAPH {
             ensure_notes_graph(pool).await?;
         }
-        let (nodes, _) = kg_layout(&bounded(pool)?, graph)
+        let (nodes, _) = self.layout(pool).await?;
+        Ok(Prepared {
+            writes: Vec::new(),
+            reads: vec![nodes, "documents".into(), "codebase_files".into()],
+        })
+    }
+
+    /// The node and edge collections of this draft's graph, which has to be
+    /// there.
+    pub(super) async fn layout(&self, pool: &ArangoPool) -> Result<(String, String), HandlerError> {
+        kg_layout(&bounded(pool)?, self.graph())
             .await
             .map_err(|error| match error {
                 // It calls its parameter `graph`, and a draft names it by its path.
                 HandlerError::InvalidParameter { reason, .. } => invalid("draft.graph", reason),
                 other => other,
-            })?;
-        Ok(Prepared {
-            writes: Vec::new(),
-            reads: vec![nodes, "documents".into(), "codebase_files".into()],
-        })
+            })
     }
 }
 
@@ -269,7 +274,12 @@ impl Tx {
     }
 
     /// The copies of a draft's evidence entries, in the draft's order, from live entries.
-    pub(super) async fn evidence(
+    async fn evidence(&self, workspace: &str, ids: &[String]) -> Result<Vec<Value>, HandlerError> {
+        copy_evidence(workspace, ids, self.live_entries(workspace, ids).await?)
+    }
+
+    /// The rows of `ids` that are live, in no order.
+    pub(super) async fn live_entries(
         &self,
         workspace: &str,
         ids: &[String],
@@ -277,15 +287,13 @@ impl Tx {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self
-            .aql(
-                "FOR e IN @@entries \
-                 FILTER e._key IN @ids AND e.workspace == @workspace AND e.removed == false \
-                 RETURN UNSET(e, \"_id\", \"_rev\")",
-                json!({"@entries": ENTRIES, "ids": ids, "workspace": workspace}),
-            )
-            .await?;
-        copy_evidence(workspace, ids, rows)
+        self.aql(
+            "FOR e IN @@entries \
+             FILTER e._key IN @ids AND e.workspace == @workspace AND e.removed == false \
+             RETURN UNSET(e, \"_id\", \"_rev\")",
+            json!({"@entries": ENTRIES, "ids": ids, "workspace": workspace}),
+        )
+        .await
     }
 
     /// The first of `ends` whose row this database does not hold.
@@ -358,7 +366,7 @@ fn copy_evidence(
 /// What a proposal keeps of an entry: every field but the entry's own
 /// bookkeeping. So a later kind of entry is copied whole with no change here,
 /// and a pin that was marked seen does not count as changed (g8).
-fn copy_entry(id: &str, row: Value) -> Value {
+pub(super) fn copy_entry(id: &str, row: Value) -> Value {
     let mut copy = match row {
         Value::Object(fields) => fields,
         _ => Map::new(),
@@ -507,30 +515,8 @@ mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
 
-    fn graphs() -> Reply {
-        let ends = json!(["notes_nodes", "documents", "codebase_files"]);
-        Reply::page(json!({"graphs": [{"_key": "notes", "edgeDefinitions": [
-            {"collection": "notes_edges", "from": ends, "to": ends},
-        ]}]}))
-    }
-
-    fn proposal_row(draft: Value, evidence: Value) -> Value {
-        json!({
-            "_key": format!("{WS}-p1"), "format": 1, "workspace": WS, "seq": 1,
-            "kind": draft["kind"], "draft": draft, "evidence": evidence, "revision": 1,
-            "status": "pending", "proposed_by": caller(), "label": null, "proposed_at": "t0",
-            "revised_by": null, "revised_at": null, "decided_by": null, "decided_at": null,
-            "reason": null, "created_ids": [], "retracted_by": null, "retracted_at": null,
-        })
-    }
-
     fn node() -> Value {
         json!({"kind": "node", "label": "Claim"})
-    }
-
-    /// `node` as HADES holds it, with the fields the caller left out.
-    fn stored(draft: Value) -> Value {
-        serde_json::to_value(serde_json::from_value::<Draft>(draft).unwrap()).unwrap()
     }
 
     fn propose(draft: Value) -> Value {

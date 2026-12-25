@@ -263,7 +263,15 @@ pub struct DecideRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DecideOp {
-    Delete { workspace: String },
+    Delete {
+        workspace: String,
+    },
+    /// The proposal's id holds its workspace's. The revision is the one the
+    /// person read, so a later one is never committed unread.
+    Commit {
+        proposal: String,
+        revision: u64,
+    },
 }
 
 impl ReadRequest {
@@ -385,6 +393,10 @@ impl DecideRequest {
         check_envelope(&self.request_id, self.label.as_deref())?;
         match &self.operation {
             DecideOp::Delete { workspace } => check_workspace(workspace),
+            DecideOp::Commit {
+                proposal,
+                revision: _,
+            } => proposal_workspace(proposal).map(drop),
         }
     }
 }
@@ -411,6 +423,7 @@ impl DecideOp {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Delete { .. } => "delete",
+            Self::Commit { .. } => "commit",
         }
     }
 }
@@ -807,6 +820,12 @@ mod tests {
             assert_eq!(request.operation.name(), name);
             request.check().unwrap();
         }
+        let request: DecideRequest = serde_json::from_value(write(
+            json!({"op": "commit", "proposal": id, "revision": 1}),
+        ))
+        .unwrap();
+        assert_eq!(request.operation.name(), "commit");
+        request.check().unwrap();
         check_read(json!({"op": "proposals"})).unwrap();
         for status in ["pending", "committed", "declined", "retracted"] {
             check_read(json!({
@@ -871,6 +890,13 @@ mod tests {
                     "op": "revise", "proposal": bad, "revision": 1,
                     "draft": {"kind": "node", "label": "Claim"},
                 })),
+                "proposal",
+                reason,
+            );
+            refused(
+                check_decide(write(
+                    json!({"op": "commit", "proposal": bad, "revision": 1}),
+                )),
                 "proposal",
                 reason,
             );

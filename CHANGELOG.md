@@ -19,13 +19,21 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `commit` of a workspace proposal (g8), held for the credential that owns the
+  database: it writes the note and its links, or the one link, to the authored
+  graph the draft names, everything or nothing in one transaction. Each row holds
+  who proposed, revised and committed it, and its own copy of the evidence. The
+  call names the revision that was read. It is refused, and nothing is written,
+  when the proposal has moved on, when a cited entry has changed or was removed,
+  when a row that a link ends at is gone, or when a key is taken. A second commit
+  of the same proposal returns the first one's ids. No MCP tool serves it yet.
 - Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
   `revise` replaces the draft of a pending one, and the read `proposals` pages
   them by status, oldest first. A proposal keeps a copy of the evidence it cites
-  and names who proposed and who last revised it. Nothing reaches a graph. The
-  first page of `state` lists up to 100 pending proposals without their drafts,
-  and a workspace shows its counts of pending and committed ones. A workspace
-  holds at most 500 pending proposals. No MCP tool serves these yet.
+  and names who proposed and who last revised it. A proposal alone reaches no
+  graph. The first page of `state` lists up to 100 pending proposals without
+  their drafts, and a workspace shows its counts of pending and committed ones.
+  A workspace holds at most 500 pending proposals. No MCP tool serves these yet.
 - The first workspace of a database also makes an authored graph named `notes`
   (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
   `documents` and `codebase_files` where they are missing. A database where that

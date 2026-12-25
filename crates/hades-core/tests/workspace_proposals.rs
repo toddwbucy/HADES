@@ -1,14 +1,18 @@
 //! Workspace proposals and the authored graph they commit into, against a
 //! disposable database (g8).
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use hades_core::config::HadesConfig;
 use hades_core::db::{ArangoPool, crud, index};
-use hades_core::dispatch::{DaemonCommand, HandlerError, dispatch};
-use hades_core::service::handler_error_code;
+use hades_core::dispatch::{DaemonCommand, DaemonResponse, HandlerError, dispatch};
+use hades_core::service::{
+    ConnectionPolicy, DatabaseScope, WorkspaceGrant, handle_request, handler_error_code,
+};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use hades_core::workspace::{
-    self, Caller, CallerRole, DEFAULT_GRAPH, EVENTS, MAX_REPLY_BYTES, PROPOSALS, ReadRequest,
-    WORKSPACES, WriteRequest,
+    self, Caller, CallerRole, DEFAULT_GRAPH, DecideRequest, EVENTS, MAX_REPLY_BYTES, PROPOSALS,
+    ReadRequest, WORKSPACES, WriteRequest,
 };
 use serde_json::{Value, json};
 
@@ -140,6 +144,87 @@ async fn revise(
         .unwrap()
 }
 
+/// Commit a proposal as the person.
+async fn commit(
+    pool: &ArangoPool,
+    request_id: &str,
+    proposal: &str,
+    revision: u64,
+) -> Result<Value, HandlerError> {
+    let mut request: DecideRequest = serde_json::from_value(json!({
+        "request_id": request_id,
+        "operation": {"op": "commit", "proposal": proposal, "revision": revision},
+    }))
+    .unwrap();
+    request.caller = Some(person());
+    workspace::decide(pool, request).await
+}
+
+/// Send a decision as a transport would, under the policy it would build for
+/// `caller`.
+async fn send_decide(
+    pool: &ArangoPool,
+    caller: Caller,
+    grant: WorkspaceGrant,
+    request_id: &str,
+    operation: Value,
+) -> DaemonResponse {
+    let mut policy = ConnectionPolicy::agent_only();
+    policy.caller = Some(caller.name);
+    policy.role = caller.role;
+    policy.acts_for = caller.user;
+    policy.workspace = grant;
+    policy.database_scope = DatabaseScope::Own(Some(pool.database().into()));
+    let frame = json!({
+        "command": "workspace.decide",
+        "params": {"request_id": request_id, "operation": operation},
+    });
+    handle_request(
+        pool,
+        &HadesConfig::with_database(pool.database()),
+        policy,
+        &serde_json::to_vec(&frame).unwrap(),
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// The row counts a commit moves, and that of the proposals, which it does not.
+async fn counts(pool: &ArangoPool) -> [u64; 4] {
+    [
+        count(pool, "notes_nodes").await,
+        count(pool, "notes_edges").await,
+        count(pool, PROPOSALS).await,
+        count(pool, EVENTS).await,
+    ]
+}
+
+/// Set the schema ArangoDB holds the rows of one of HADES's collections to.
+/// Null takes it off.
+async fn set_schema(pool: &ArangoPool, collection: &'static str, schema: Value) {
+    let path = format!("collection/{collection}/properties");
+    pool.writer()
+        .put(&path, &json!({"schema": schema}))
+        .await
+        .unwrap();
+}
+
+/// Add entries as the person. Their ids count on from the workspace's last.
+async fn add(pool: &ArangoPool, request_id: &str, workspace: &str, entries: Value) {
+    let operation = json!({"op": "add", "workspace": workspace, "entries": entries});
+    write(pool, person(), request_id, operation).await;
+}
+
+/// How many events of `operation` a workspace has.
+async fn events(pool: &ArangoPool, workspace: &str, operation: &str) -> usize {
+    let history = read(pool, json!({"op": "history", "workspace": workspace})).await;
+    let events = history["events"].as_array().unwrap();
+    events
+        .iter()
+        .filter(|event| event["operation"] == operation)
+        .count()
+}
+
 /// The `proposals` read, with `fields` beside its tag.
 async fn proposals(pool: &ArangoPool, mut fields: Value) -> Value {
     fields["op"] = json!("proposals");
@@ -213,6 +298,13 @@ fn not_found(result: Result<Value, HandlerError>, collection: &str, key: &str) {
         ),
         other => panic!("expected {collection}/{key} to be missing, got {other:?}"),
     }
+}
+
+/// Run one daemon command, named as on the wire.
+async fn call(pool: &ArangoPool, command: &str, params: Value) -> Value {
+    let command: DaemonCommand =
+        serde_json::from_value(json!({"command": command, "params": params})).unwrap();
+    dispatch(pool, &Default::default(), command).await.unwrap()
 }
 
 /// The names `db.graph.list` returns.
@@ -701,6 +793,401 @@ async fn a_workspace_holds_at_most_500_pending() {
         let heads = state["proposals"].as_array().unwrap();
         assert_eq!(heads.len(), 100);
         assert_eq!(heads[99]["id"], format!("{ws}-p100"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_agents_commit_writes_nothing_and_the_persons_writes_both() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        let between = edge("documents/paper-1", "documents/paper-2");
+        propose(&pool, agent(), "p2", &ws, between).await;
+        let before = counts(&pool).await;
+        // Through `handle_request`, with the policy a transport gives an agent's entry.
+        for (request_id, n) in [("c1", 1), ("c2", 2)] {
+            let refused = send_decide(
+                &pool,
+                agent(),
+                WorkspaceGrant::Write,
+                request_id,
+                json!({"op": "commit", "proposal": format!("{ws}-p{n}"), "revision": 1}),
+            )
+            .await;
+            assert_eq!(refused.error_code.as_deref(), Some("ACCESS_DENIED"));
+            assert_eq!(
+                refused.error.unwrap(),
+                format!(
+                    "workspace commit is held for the credential that owns database '{}'. \
+                     This credential is an agent of 'laptop'.",
+                    pool.database()
+                )
+            );
+        }
+        assert_eq!(counts(&pool).await, before);
+
+        let (first, second) = (format!("{ws}-p1"), format!("{ws}-p2"));
+        let note = commit(&pool, "c1", &first, 1).await.unwrap();
+        let link = commit(&pool, "c2", &second, 1).await.unwrap();
+        assert_eq!(note["created_ids"], json!([format!("notes_nodes/{first}")]));
+        assert_eq!(
+            link["created_ids"],
+            json!([format!("notes_edges/{second}")])
+        );
+        // The same request, then a new one.
+        assert_eq!(commit(&pool, "c1", &first, 1).await.unwrap(), note);
+        let again = commit(&pool, "c9", &first, 1).await.unwrap();
+        assert_eq!(
+            (&again["created_ids"], &again["changed"]),
+            (&note["created_ids"], &json!(false))
+        );
+        assert_eq!(
+            (
+                count(&pool, "notes_nodes").await,
+                count(&pool, "notes_edges").await
+            ),
+            (1, 1)
+        );
+        let row = crud::get_document(&pool, "notes_nodes", &first)
+            .await
+            .unwrap();
+        assert_eq!(row["_hades"]["proposed_by"]["name"], "reader");
+        assert_eq!(row["_hades"]["committed_by"]["name"], "laptop");
+        let state = read(&pool, json!({"op": "state", "workspace": ws})).await;
+        assert_eq!(state["workspace"]["pending_proposals"], 0);
+        assert_eq!(state["workspace"]["committed_proposals"], 2);
+    })
+    .await;
+}
+
+/// The break is ArangoDB's own: a schema on the events collection that refuses
+/// the event of a commit. The event is the last write, so the graph rows, the
+/// proposal and the workspace were written before it.
+#[tokio::test]
+async fn a_commit_broken_part_way_leaves_no_row() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, linked_node("documents/paper-1")).await;
+        let id = format!("{ws}-p1");
+        let before = counts(&pool).await;
+        let refuse_commits = json!({
+            "rule": {"properties": {"operation": {"not": {"enum": ["commit"]}}}},
+            "level": "strict", "message": "the test refuses a commit event",
+        });
+        set_schema(&pool, EVENTS, refuse_commits).await;
+
+        let broken = commit(&pool, "c1", &id, 1).await.unwrap_err();
+        assert!(
+            broken
+                .to_string()
+                .contains("hades_ws_events did not store every row"),
+            "{broken}"
+        );
+        assert_eq!(counts(&pool).await, before);
+        assert_eq!(
+            proposals(&pool, json!({})).await["proposals"][0]["status"],
+            "pending"
+        );
+
+        set_schema(&pool, EVENTS, Value::Null).await;
+        let whole = commit(&pool, "c1", &id, 1).await.unwrap();
+        assert_eq!(
+            whole["created_ids"],
+            json!([format!("notes_nodes/{id}"), format!("notes_edges/{id}-l1")])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_commits_at_once_write_one_row() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        propose(&pool, agent(), "p2", &ws, node("Other")).await;
+        let id = format!("{ws}-p1");
+        let (first, second) =
+            tokio::join!(commit(&pool, "c1", &id, 1), commit(&pool, "c2", &id, 1));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first["created_ids"], json!([format!("notes_nodes/{id}")]));
+        assert_eq!(first["created_ids"], second["created_ids"]);
+        assert_ne!(first["changed"], second["changed"]);
+        assert_eq!(count(&pool, "notes_nodes").await, 1);
+        assert_eq!(events(&pool, &ws, "commit").await, 1);
+
+        // One request sent twice.
+        let id = format!("{ws}-p2");
+        let (first, second) =
+            tokio::join!(commit(&pool, "c3", &id, 1), commit(&pool, "c3", &id, 1));
+        let first = first.unwrap();
+        assert_eq!(first, second.unwrap());
+        assert_eq!(first["changed"], true);
+        assert_eq!(count(&pool, "notes_nodes").await, 2);
+        assert_eq!(events(&pool, &ws, "commit").await, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_commit_and_a_revise_at_once_agree() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        let id = format!("{ws}-p1");
+        let (committed, revised) = tokio::join!(
+            commit(&pool, "c1", &id, 1),
+            try_revise(&pool, agent(), "p2", &id, 1, node("Sharper")),
+        );
+        if committed.is_ok() {
+            conflict(
+                revised,
+                &format!("proposal '{id}' is committed, and revise takes a pending proposal"),
+            );
+            let row = crud::get_document(&pool, "notes_nodes", &id).await.unwrap();
+            assert_eq!(
+                (&row["label"], &row["_hades"]["revision"]),
+                (&json!("Claim"), &json!(1))
+            );
+        } else {
+            revised.unwrap();
+            conflict(
+                committed,
+                &format!("proposal '{id}' is at revision 2, not 1"),
+            );
+            assert_eq!(count(&pool, "notes_nodes").await, 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_commit_names_the_revision_the_person_read() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        let id = format!("{ws}-p1");
+        revise(&pool, agent(), "p2", &id, 1, node("Sharper")).await;
+        let before = counts(&pool).await;
+        conflict(
+            commit(&pool, "c1", &id, 1).await,
+            &format!("proposal '{id}' is at revision 2, not 1"),
+        );
+        assert_eq!(counts(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn changed_evidence_stops_a_commit() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let entries = json!([
+            {"kind": "item", "target": "documents/paper-1", "excerpt": "one method"},
+            {"kind": "note", "text": "t"},
+            {"kind": "pin", "target": "documents/paper-2", "note": "see 4"},
+        ]);
+        add(&pool, "a1", &ws, entries).await;
+        let entry = |n: u64| format!("{ws}-{n}");
+        for n in 1..=3 {
+            let draft = citing_node(&[&entry(n)]);
+            propose(&pool, agent(), &format!("p{n}"), &ws, draft).await;
+        }
+        let id = |n: u64| format!("{ws}-p{n}");
+
+        let (item, note, pin) = (entry(1), entry(2), entry(3));
+        for (request_id, operation) in [
+            (
+                "a2",
+                json!({"op": "change", "entry": item, "revision": 1, "excerpt": "two methods"}),
+            ),
+            ("a3", json!({"op": "remove", "entry": note, "revision": 1})),
+            (
+                "a4",
+                json!({"op": "change", "entry": pin, "revision": 1, "seen": true}),
+            ),
+        ] {
+            let mut operation = operation;
+            operation["workspace"] = json!(ws);
+            write(&pool, agent(), request_id, operation).await;
+        }
+        let before = counts(&pool).await;
+        conflict(
+            commit(&pool, "c1", &id(1), 1).await,
+            &format!(
+                "proposal '{}' cites entry '{item}', which changed after revision 1 was recorded",
+                id(1)
+            ),
+        );
+        conflict(
+            commit(&pool, "c2", &id(2), 1).await,
+            &format!(
+                "proposal '{}' cites entry '{note}', which was removed after revision 1 was recorded",
+                id(2)
+            ),
+        );
+        assert_eq!(counts(&pool).await, before);
+
+        // The same draft again takes up the evidence as it now is.
+        revise(&pool, agent(), "p4", &id(1), 1, citing_node(&[&item])).await;
+        commit(&pool, "c3", &id(1), 2).await.unwrap();
+        let row = crud::get_document(&pool, "notes_nodes", &id(1))
+            .await
+            .unwrap();
+        assert_eq!(row["evidence"][0]["excerpt"], "two methods");
+        assert_eq!(row["_hades"]["revision"], 2);
+
+        // Seen is the pin's own bookkeeping.
+        commit(&pool, "c4", &id(3), 1).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_gone_end_stops_a_commit_and_a_changed_one_does_not() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let third = json!({"_key": "paper-3", "title": "paper-3"});
+        crud::insert_document(&pool, "documents", &third)
+            .await
+            .unwrap();
+        for (request_id, to) in [("p1", "documents/paper-2"), ("p2", "documents/paper-3")] {
+            let draft = edge("documents/paper-1", to);
+            propose(&pool, agent(), request_id, &ws, draft).await;
+        }
+        crud::delete_document(&pool, "documents", "paper-2")
+            .await
+            .unwrap();
+        crud::update_document(&pool, "documents", "paper-1", &json!({"title": "new"}))
+            .await
+            .unwrap();
+        let before = counts(&pool).await;
+        let id = format!("{ws}-p1");
+        conflict(
+            commit(&pool, "c1", &id, 1).await,
+            &format!(
+                "proposal '{id}' names 'documents/paper-2' in draft.to, and this database no longer holds that row"
+            ),
+        );
+        assert_eq!(counts(&pool).await, before);
+
+        commit(&pool, "c2", &format!("{ws}-p2"), 1).await.unwrap();
+        assert_eq!(count(&pool, "notes_edges").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_taken_key_stops_a_commit() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let draft = linked_node("documents/paper-1");
+        propose(&pool, agent(), "p1", &ws, draft).await;
+        let id = format!("{ws}-p1");
+        let key = format!("{id}-l1");
+        let held = json!({
+            "_key": key, "_from": "documents/paper-1", "_to": "documents/paper-2",
+            "relation": "mine",
+        });
+        crud::insert_document(&pool, "notes_edges", &held)
+            .await
+            .unwrap();
+        // The whole row, `_rev` included, so a rewrite with equal fields shows.
+        let row = || crud::get_document(&pool, "notes_edges", &key);
+        let before = (row().await.unwrap(), counts(&pool).await);
+        conflict(
+            commit(&pool, "c1", &id, 1).await,
+            &format!(
+                "row 'notes_edges/{key}' exists already, and proposal '{id}' did not write it"
+            ),
+        );
+        assert_eq!((row().await.unwrap(), counts(&pool).await), before);
+        assert_eq!(count(&pool, "notes_nodes").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn evidence_outlives_its_entry() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        add(&pool, "a1", &ws, json!([{"kind": "note", "text": "t"}])).await;
+        let entry = format!("{ws}-1");
+        propose(&pool, agent(), "p1", &ws, citing_node(&[&entry])).await;
+        let id = format!("{ws}-p1");
+        commit(&pool, "c1", &id, 1).await.unwrap();
+        let remove = json!({"op": "remove", "workspace": ws, "entry": entry, "revision": 1});
+        write(&pool, person(), "a2", remove).await;
+        let row = crud::get_document(&pool, "notes_nodes", &id).await.unwrap();
+        assert_eq!(
+            (&row["evidence"][0]["entry"], &row["evidence"][0]["text"]),
+            (&json!(entry), &json!("t"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_note_goes_to_the_graph_it_names() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        call(&pool, "kg.create", json!({"name": "research"})).await;
+        let mut draft = linked_node("documents/paper-1");
+        draft["graph"] = json!("research");
+        propose(&pool, agent(), "p1", &ws, draft).await;
+        let id = format!("{ws}-p1");
+        let receipt = commit(&pool, "c1", &id, 1).await.unwrap();
+        assert_eq!(
+            receipt["created_ids"],
+            json!([
+                format!("research_nodes/{id}"),
+                format!("research_edges/{id}-l1")
+            ])
+        );
+        for (collection, rows) in [
+            ("research_nodes", 1),
+            ("research_edges", 1),
+            ("notes_nodes", 0),
+            ("notes_edges", 0),
+        ] {
+            assert_eq!(count(&pool, collection).await, rows, "{collection}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_graph_reads_return_a_commit() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let draft = linked_node("documents/paper-1");
+        propose(&pool, agent(), "p1", &ws, draft).await;
+        let id = format!("{ws}-p1");
+        commit(&pool, "c1", &id, 1).await.unwrap();
+        let params = json!({"vertex": "documents/paper-1", "graph": "notes"});
+        let found = call(&pool, "db.graph.neighbors", params).await;
+        let results = found["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{found}");
+        assert_eq!(results[0]["vertex"]["_id"], format!("notes_nodes/{id}"));
+        assert_eq!(results[0]["vertex"]["label"], "Claim");
+        assert_eq!(results[0]["edge"]["relation"], "found_in");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_discarded_workspace_takes_no_commit() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        let discard = json!({"op": "discard", "workspace": ws});
+        write(&pool, person(), "d1", discard).await;
+        let before = counts(&pool).await;
+        conflict(
+            commit(&pool, "c1", &format!("{ws}-p1"), 1).await,
+            &format!("workspace '{ws}' is discarded and takes no write until it is restored"),
+        );
+        assert_eq!(counts(&pool).await, before);
     })
     .await;
 }
