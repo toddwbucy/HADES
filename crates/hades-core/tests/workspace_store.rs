@@ -86,17 +86,13 @@ async fn try_delete(
     request_id: &str,
     workspace: &str,
 ) -> Result<Value, HandlerError> {
-    workspace::decide(pool, delete_request(request_id, workspace)).await
-}
-
-fn delete_request(request_id: &str, workspace: &str) -> DecideRequest {
     let mut request: DecideRequest = serde_json::from_value(json!({
         "request_id": request_id,
         "operation": {"op": "delete", "workspace": workspace},
     }))
     .unwrap();
     request.caller = Some(person());
-    request
+    workspace::decide(pool, request).await
 }
 
 async fn try_read(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
@@ -847,7 +843,8 @@ async fn discard_restore_and_delete() {
             receipt,
             json!({
                 "workspace": id, "sequence": 7, "changed": true,
-                "entries_erased": 4, "events_erased": 6,
+                "entries_erased": 4, "proposals_erased": 0, "events_erased": 6,
+                "finished": true,
             })
         );
         assert_eq!(rows_of(&pool, ENTRIES, &id).await, 0);
@@ -868,70 +865,16 @@ async fn discard_restore_and_delete() {
         assert_eq!(events[0]["event_hash"], workspace::event_hash(&events[0]));
 
         assert_eq!(try_delete(&pool, "r9", &id).await.unwrap(), receipt);
-        not_found(try_delete(&pool, "r10", &id).await, WORKSPACES, &id);
+        // Another request is told the same, and that it changed nothing.
+        let mut again = receipt;
+        again["changed"] = json!(false);
+        assert_eq!(try_delete(&pool, "r10", &id).await.unwrap(), again);
+        let never = "0123456789abcdef";
+        not_found(try_delete(&pool, "r11", never).await, WORKSPACES, never);
 
         // The other workspace keeps every row.
         assert_eq!(rows_of(&pool, ENTRIES, &kept).await, 1);
         assert_eq!(rows_of(&pool, EVENTS, &kept).await, 2);
-    })
-    .await;
-}
-
-/// A `delete` erases in one transaction, and ArangoDB limits its size. The
-/// limit is lowered here, since the real one takes some 100,000 rows (g8).
-#[tokio::test]
-async fn a_delete_too_large_for_one_transaction_is_refused_whole() {
-    // ArangoDB charges at least 175 bytes for one entry's REMOVE, so 1,000
-    // entries come to 175,000 bytes or more: over five times this limit.
-    const LIMIT: u64 = 32 * 1024;
-    const CALLS: u64 = 10;
-    const HELD: u64 = CALLS * 100;
-    with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
-        let id = create(&pool, person(), "r1", "n").await;
-        for call in 0..CALLS {
-            add(&pool, agent(), &format!("a{call}"), &id, notes(100, "t")).await;
-        }
-        let discard = json!({"op": "discard", "workspace": id});
-        write(&pool, person(), "r2", discard.clone()).await;
-        // The create, the adds and the discard.
-        let events = CALLS + 2;
-
-        // The second round sends the same request again: the refused id was
-        // not remembered, so it is refused again and gets no receipt.
-        for _ in 0..2 {
-            conflict(
-                workspace::decide_within(&pool, delete_request("r3", &id), LIMIT).await,
-                &format!(
-                    "workspace '{id}' holds {HELD} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most {LIMIT} bytes of changes. This delete passed that size, was refused, and erased nothing"
-                ),
-            );
-            assert_eq!(rows_of(&pool, ENTRIES, &id).await, HELD);
-            assert_eq!(rows_of(&pool, EVENTS, &id).await, events);
-            assert_eq!(listed(&pool, true).await, std::slice::from_ref(&id));
-            let history = read_history(&pool, &id).await;
-            let held = history["events"].as_array().unwrap();
-            assert_eq!(held.len() as u64, events);
-            assert!(held.iter().all(|event| event["operation"] != "delete"));
-        }
-
-        let restore = json!({"op": "restore", "workspace": id});
-        let receipt = write(&pool, person(), "r4", restore).await;
-        assert_eq!(
-            receipt,
-            json!({"workspace": id, "sequence": events + 1, "changed": true})
-        );
-        write(&pool, person(), "r5", discard).await;
-
-        // The control: the same rows and the same request fit the real limit.
-        assert_eq!(
-            try_delete(&pool, "r3", &id).await.unwrap(),
-            json!({
-                "workspace": id, "sequence": events + 3, "changed": true,
-                "entries_erased": HELD, "events_erased": events + 2,
-            })
-        );
-        assert_eq!(rows_of(&pool, ENTRIES, &id).await, 0);
-        assert_eq!(rows_of(&pool, EVENTS, &id).await, 1);
     })
     .await;
 }

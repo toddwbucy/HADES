@@ -778,6 +778,63 @@ its authored edge dangling; query the graph to inspect those links.
 
 ---
 
+## Commands — Workspace decisions
+
+`workspace.decide` carries `commit` and `retract` of a workspace proposal, held
+for the credential that owns the database. This section states what the receipts
+of the two hold for each kind of draft (g10, s53).
+
+A draft is a `node`, an `edge` or a `field`. A `node` draft can carry a `type`,
+1 to 64 lowercase letters, digits and underscores, which lands on the note as
+`type`. A `field` draft is one statement for a note that a workspace commit
+made:
+`{"kind":"field","graph":"notes","node":"notes_nodes/KEY","field":"is","text":"…","evidence":[]}`,
+where `field` is `is` or `is_not`. Its commit makes no row. It appends the
+statement to that list of the note and changes nothing else on the row.
+
+A `commit` returns `created_ids`, the rows it made, and `changed_ids`, the rows
+it changed and did not make:
+
+| Draft   | `created_ids`                                 | `changed_ids` |
+|---------|-----------------------------------------------|---------------|
+| `node`  | The note, then the edge of each of its links  | Empty         |
+| `edge`  | The edge                                      | Empty         |
+| `field` | Empty                                         | The note      |
+
+A `retract` returns `removed_ids`, `changed_ids` and `already_gone`. Every id of
+the commit is in one of the three:
+
+| Draft   | `removed_ids`                | `changed_ids`                    | `already_gone`                                     |
+|---------|------------------------------|----------------------------------|----------------------------------------------------|
+| `node`  | The edges, then the note     | Empty                            | Each of those rows that was not there any more     |
+| `edge`  | The edge                     | Empty                            | The edge, when it was not there any more           |
+| `field` | Empty                        | The note that lost its statement | The note, when it or the statement was gone before |
+
+The same `commit` or `retract` sent again under a new `request_id` changes
+nothing and returns `changed: false`. A repeated `commit` returns the ids of the
+first. A repeated `retract` returns every id under `already_gone`.
+
+A `CONFLICT` refuses, and nothing is written:
+
+- a `field` commit for a note that no workspace commit made, such as one from
+  `kg.add_node`,
+- a `field` commit into a list that holds 40 statements,
+- a `field` commit when the `is` or `is_not` it names holds a value that is not
+  a list. A list that is absent counts as empty,
+- a `retract` of a note that holds a statement of another proposal. It passes
+  once that `field` proposal is retracted.
+
+A `retract` takes a value that is not a list as holding no statement. The
+`retract` of a `field` proposal then leaves the note as it is and names it under
+`already_gone`. The `retract` of the note removes it, unless its other list holds
+a statement of another proposal.
+
+A proposal that its own proposer closed has the status `withdrawn`. It takes no
+`commit`, `decline`, `retract` or `revise`, and it does not hold back the delete
+of its workspace. A committed `field` proposal does, as every committed one.
+
+---
+
 ## Commands — Workspace palettes
 
 A palette is a named list of highlight kinds, held as a row of `hades_schema`

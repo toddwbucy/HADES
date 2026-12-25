@@ -1,3 +1,4 @@
+pub mod anchor;
 pub mod batch;
 pub(crate) mod canonical_json;
 pub mod chunking;

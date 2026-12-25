@@ -2180,7 +2180,6 @@ async fn each_workspace_tool_is_held_to_the_callers_own_database() {
 
 #[test]
 fn the_workspace_texts_state_the_limits_of_the_code() {
-    use hades_core::db::transaction::MAX_TRANSACTION_BYTES;
     use hades_core::workspace::{
         LIST_MAX, MAX_ADD, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_PURPOSE_BYTES,
         MAX_REPLY_BYTES, MAX_REQUEST_BYTES, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX,
@@ -2205,10 +2204,6 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
         (
             "workspace_add",
             format!("pass {MAX_LIVE_ENTRIES} live entries"),
-        ),
-        (
-            "workspace_delete",
-            format!("holds, {MAX_TRANSACTION_BYTES} bytes of changes"),
         ),
     ] {
         let text = find(tool).description.as_deref().unwrap_or_default();
@@ -2368,7 +2363,6 @@ async fn workspace_refusals() -> Vec<String> {
     let note = json!({"kind": "note", "text": "t"});
     let big = json!({"kind": "note", "text": "x".repeat(12_000)});
     let item = |target: &str| json!([{"kind": "item", "target": target}]);
-    let size = "Maximal transaction size limit of 33554432 bytes is reached";
 
     // By the agent, which holds every write. (tool, arguments, answers, words)
     let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
@@ -2555,21 +2549,12 @@ async fn workspace_refusals() -> Vec<String> {
             "Agent session cannot invoke Provisioning-tier command on this endpoint",
         ),
     ];
-    let by_person = vec![
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(false, 1)]),
-            "is not discarded, and delete erases only a discarded workspace",
-        ),
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(true, 1), error(500, 32, size)]),
-            "one transaction holds at most 33554432 bytes of changes. \
-             This delete passed that size, was refused, and erased nothing",
-        ),
-    ];
+    let by_person = vec![(
+        "workspace_delete",
+        discard(),
+        transaction(vec![held(false, 1)]),
+        "is not discarded, and delete erases only a discarded workspace",
+    )];
     let mut texts = Vec::new();
     let mut conflicts = 0;
     for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {

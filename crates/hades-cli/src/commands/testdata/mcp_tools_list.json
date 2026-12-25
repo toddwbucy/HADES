@@ -1511,7 +1511,7 @@
     "name": "workspace_create"
   },
   {
-    "description": "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing.",
+    "description": "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. A large workspace can take more than one call: finished is false while rows are left, and the next workspace_delete of that workspace goes on from there. Refused: a workspace that is not discarded, and one that holds a committed proposal.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

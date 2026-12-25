@@ -430,6 +430,8 @@ pub struct CollectionInfo {
 impl CollectionInfo {
     /// ArangoDB type code for document collections.
     pub const DOCUMENT_TYPE: u32 = 2;
+    /// ArangoDB type code for edge collections.
+    pub const EDGE_TYPE: u32 = 3;
 }
 
 /// List collections in the database, optionally filtering system collections.

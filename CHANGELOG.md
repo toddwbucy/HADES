@@ -19,6 +19,57 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A workspace proposal can add one statement to the `is` or `is_not` list of a
+  note that a workspace commit made (s53): the draft kind `field`. Its commit
+  changes that list and nothing else on the row, and the statement names its
+  proposal, its proposer and who committed it. A list holds at most 40. A retract
+  takes out the one statement, and a note that holds a statement of another
+  proposal is not retracted until that one is. The receipts of `commit` and
+  `retract` also give `changed_ids`. A `node` draft can carry a `type`, and a
+  proposal can have the status `withdrawn`, which nothing sets yet. No MCP tool
+  serves these yet.
+- `hades_core::anchor` (s53): finds marked words in a stored text by bytes, also
+  when the text arrives in parts, and says whether an old mark is in place, found
+  elsewhere or no longer matches. Nothing calls it yet.
+- `web/marks.js` in the viewer (s53): turns a selection on the document page into a
+  byte range, and a mark into its color, its outline, the parts of each block it
+  covers and the lines a commit writes. No page loads it yet.
+- `delete` of a discarded workspace runs in stages (g8), so no size of workspace
+  stops it. Each stage is one bounded transaction, and a delete that broke off or
+  ran for 30 seconds goes on with the next `delete` of that workspace, under any
+  request id. The receipt counts the entries, proposals and events erased and
+  says whether the delete is `finished`. A workspace being deleted takes no other
+  write, `restore` included, and no read shows a part of it. A workspace that
+  holds a committed proposal is refused by that proposal's id until the proposal
+  is retracted.
+- `decline` and `retract` of a workspace proposal (g8), held for the credential
+  that owns the database. `decline` closes a pending proposal with an optional
+  reason of up to 2,000 bytes and writes nothing to the graph. `retract` removes
+  the rows a commit wrote and no other. It is refused, and nothing is removed,
+  when a row no longer carries the proposal's stamp or when another edge of any
+  edge collection ends at one. A row that is gone already is passed over and
+  named, and a dropped graph does not hold a retract back. No MCP tool serves
+  these yet.
+- `commit` of a workspace proposal (g8), held for the credential that owns the
+  database: it writes the note and its links, or the one link, to the authored
+  graph the draft names, everything or nothing in one transaction. Each row holds
+  who proposed, revised and committed it, and its own copy of the evidence. The
+  call names the revision that was read. It is refused, and nothing is written,
+  when the proposal has moved on, when a cited entry has changed or was removed,
+  when a row that a link ends at is gone, or when a key is taken. A second commit
+  of the same proposal returns the first one's ids. No MCP tool serves it yet.
+- Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
+  `revise` replaces the draft of a pending one, and the read `proposals` pages
+  them by status, oldest first. A proposal keeps a copy of the evidence it cites
+  and names who proposed and who last revised it. A proposal alone reaches no
+  graph. The first page of `state` lists up to 100 pending proposals without
+  their drafts, and a workspace shows its counts of pending and committed ones.
+  A workspace holds at most 500 pending proposals. No MCP tool serves these yet.
+- The first workspace of a database also makes an authored graph named `notes`
+  (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
+  `documents` and `codebase_files` where they are missing. A database where that
+  name is taken keeps what it holds and gets no graph. Workspace setup accepts
+  the new collections in a managed database.
 - Three palettes under `config/palettes/` (s52): `graph-relation`, `reading-v1`
   and `content-kind`. A palette is a named list of two to seven highlight kinds,
   each with a label, a color, a meaning and one of four commit effects.
@@ -606,6 +657,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
   24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
+- `kg.create` answers `CONFLICT` for every form of a lost race for one graph
+  name (g8): ArangoDB's errors 1210 and 1200 beside 1925. Those two were a
+  query failure before.
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
   what is refused, and no longer tells the agent what to do. For example,
