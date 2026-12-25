@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | Section 7: a file that moved and did not change needs nothing from the job. Section 4: a code file moved inside its project is read again at its new place. | Section 4's row. A document needs nothing. A code file whose place below its code root changed is read again. | The two lines disagree. A code key is made from that place, and imports depend on it. |
 | Approach A: today's code analysis runs over the uploaded tree. | Parsers that run inside the job only. | The owner's pick `in-process`, below. |
-| Section 5: a copy sits under its home path. | A copy's name is its map key (depends on g13s2-copy-names). A named tree lives for one job. | Step 2's open decision. |
+| Section 5: a copy sits under its home path. | A copy's name is its map key (the owner picked `by-key` for g13s2-copy-names). A named tree lives for one job. | The owner's pick. |
 | Section 7: the dry run says which files need bytes. | It gives their count. `home_list` with `chosen: true` names them. | That list exists since step 2 and is paged. |
 | Section 6: `home_forget` removes the readings of files that are not chosen or are gone. | It keeps a reading that authored links end at, and names it, unless the call has `with_links: true`. | `db.purge` leaves such links pointing at nothing. The design wants them reported, and a person must see them first. |
 | Section 7: `home_ingest` reads the whole chosen set. | It also takes `files`, 1 to 20 row keys, and then reads those files alone. | The owner's pick for a file drop: "Only the dropped files". Without `files` nothing changes. |
@@ -286,7 +286,7 @@ CI, in `tests/home_read.rs`, with `with_home` from step 1:
 
 ### Task 2: The named tree of one job
 
-**Proof:** local. A security reviewer reads this task first. The whole task depends on g13s2-copy-names.
+**Proof:** local. A security reviewer reads this task first. The whole task rests on the owner's pick `by-key` (g13s2-copy-names).
 
 **Files:**
 - Create: `crates/hades-core/src/home/view.rs`
