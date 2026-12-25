@@ -1683,19 +1683,30 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn(good, gone)
         self.assertEqual(sorted(b.finished for b in gone), sorted(b.finished for b in failed[1:]))
 
-    def test_a_database_that_is_gone_keeps_its_backups_for_thirty_days(self):
+    def test_a_database_that_is_gone_keeps_its_older_backups_for_thirty_days(self):
         tool = load_tool()
-        last = night(tool, "dropped_kb", SUNDAY - timedelta(days=29))
-        self.assertEqual(tool.plan_prune([last], set(), SUNDAY, 7, 4, 30), [])
-        self.assertEqual(tool.plan_prune([last], set(), SUNDAY + timedelta(days=2), 7, 4, 30), [last])
-        # The same age is nothing to a database that exists.
-        self.assertEqual(tool.plan_prune([last], {"dropped_kb"}, SUNDAY + timedelta(days=2), 7, 4, 30), [])
+        older, last = (night(tool, "dropped_kb", SUNDAY - timedelta(days=days)) for days in (30, 29))
+        for items in ([older, last], [last, older]):
+            self.assertEqual(tool.plan_prune(items, set(), SUNDAY, 7, 4, 30), [])
+            self.assertEqual(tool.plan_prune(items, set(), SUNDAY + timedelta(days=2), 7, 4, 30), [older])
+            # The same age is nothing to a database that exists.
+            self.assertEqual(tool.plan_prune(items, {"dropped_kb"}, SUNDAY + timedelta(days=2), 7, 4, 30), [])
+
+    def test_the_newest_good_backup_of_a_gone_database_stays_at_any_age(self):
+        tool = load_tool()
+        nights = [night(tool, "dropped_kb", SUNDAY - timedelta(days=n)) for n in range(3)]
+        for days in (31, 400, 4000):
+            for gone_days in (30, 0):
+                self.assertEqual(
+                    tool.plan_prune(nights, {"alpha_kb"}, SUNDAY + timedelta(days=days), 7, 4, gone_days), nights[1:])
 
     def test_a_failed_backup_does_not_make_a_gone_database_look_recent(self):
         tool = load_tool()
-        good = night(tool, "dropped_kb", SUNDAY - timedelta(days=31))
-        failed = night(tool, "dropped_kb", SUNDAY - timedelta(days=1), ok=False)
-        self.assertEqual(tool.plan_prune([good, failed], set(), SUNDAY, 7, 4, 30), [good, failed])
+        older, good = (night(tool, "dropped_kb", SUNDAY - timedelta(days=days)) for days in (32, 31))
+        failed, other = (night(tool, name, SUNDAY - timedelta(days=days), ok=ok)
+                         for name, days, ok in (("dropped_kb", 1, False), ("alpha_kb", 0, True)))
+        self.assertEqual(tool.plan_prune([older, good, failed, other], {"alpha_kb"}, SUNDAY, 7, 4, 30),
+                         [older, failed])
 
     def test_failed_nights_use_up_no_slot(self):
         tool = load_tool()
@@ -1836,6 +1847,7 @@ class PruneTest(BackupTest):
         (victim / "data").write_text("keep me")
         self.add_backup("beta_kb", self.ago(1))
         doomed = self.add_backup("dropped_kb", self.ago(90))
+        self.add_backup("dropped_kb", self.ago(80))
         tool = load_tool()
         real = tool.plan_prune
 
@@ -1854,7 +1866,7 @@ class PruneTest(BackupTest):
 
     def test_a_failed_deletion_fails_the_run_and_the_rest_goes_on(self):
         self.add_backup("beta_kb", self.ago(1))
-        first, second = (self.add_backup("dropped_kb", self.ago(days)) for days in (91, 90))
+        first, second, _ = (self.add_backup("dropped_kb", self.ago(days)) for days in (91, 90, 89))
         tool = load_tool()
         real = tool.remove_tree
 
@@ -1978,6 +1990,7 @@ class PruneTest(BackupTest):
     def test_names_that_look_alike_are_kept_apart(self):
         self.fx = self.fixture({"alpha_kb": BETA, "x": BETA})
         gone = [self.add_backup(name, self.ago(90)) for name in ("alpha", "x.partial", "a.b")]
+        last = [self.add_backup(name, self.ago(85)) for name in ("alpha", "x.partial", "a.b")]
         half = self.add_backup("x", self.ago(90), ok=False)
         self.assertEqual((gone[1].name, half.name), ("x%2Epartial", "x.partial"))
         stay = [self.add_backup(name, self.ago(80)) for name in ("alpha_kb", "x")]
@@ -1988,9 +2001,10 @@ class PruneTest(BackupTest):
         done = self.fx.run("run")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([f for f in (*gone, half) if f.exists()], [])
-        self.assertEqual([f for f in stay if not f.exists()], [])
+        self.assertEqual([f for f in (*stay, *last) if not f.exists()], [])
         self.assertEqual(self.status()["pruned"], 4)
-        self.assertEqual(sorted(p.name for p in exports.iterdir()), ["alpha_kb", "x"])
+        self.assertEqual(sorted(self.status()["gone"]), ["a.b", "alpha", "x.partial"])
+        self.assertEqual(sorted(p.name for p in exports.iterdir()), ["a%2Eb", "alpha", "alpha_kb", "x", "x%2Epartial"])
 
     def test_a_full_disk_is_cleared_by_the_next_run(self):
         self.fx.plan("beta_kb", "fail")
@@ -2017,7 +2031,7 @@ class PruneTest(BackupTest):
         self.assertGreaterEqual(self.status()["pruned"], 1)
 
     def gone_database(self):
-        """beta_kb is backed up and exported, dropped, and its time is over."""
+        """beta_kb is backed up and exported, and dropped. Its good backups are 31 and 40 days old."""
         self.assertEqual(self.fx.run("run").returncode, 0)
         shutil.rmtree(self.fx.latest("beta_kb"))
         databases = self.fx.databases()
@@ -2028,36 +2042,95 @@ class PruneTest(BackupTest):
             (export / name).mkdir(mode=0o700)
         return [self.add_backup("beta_kb", self.ago(days)) for days in (31, 40)], export
 
-    def test_a_gone_database_loses_its_export_with_its_last_backup(self):
-        old, export = self.gone_database()
-        early, recent = (self.add_backup("beta_kb", self.ago(29).replace(hour=hour)) for hour in (1, 2))
+    def assert_last_copies_stay(self, exports, **newest):
+        """Each named database that is gone still has its newest good backup and its export."""
+        gone = {name: json.loads((folder / "manifest.json").read_text())["finished"]
+                for name, folder in newest.items()}
+        for name in newest:
+            self.assertTrue((exports / name / "manifest.json").exists(), name)
+        # A person is told of them each time, by run and by check.
+        self.assertEqual(self.status()["gone"], gone)
+        checked = self.fx.run("check")
+        self.assertEqual(self.fx.data(checked)["gone"], gone)
+        for name, finished in gone.items():
+            self.assertIn(f"{name!r} is not on this server", checked.stderr)
+            self.assertIn(finished, checked.stderr)
+        return checked
+
+    def test_a_gone_database_keeps_its_newest_backup_and_its_export(self):
+        (newest, older), exports = self.gone_database()
+        for _ in range(2):
+            done = self.fx.run("run")
+            self.assertEqual(done.returncode, 0, done.stderr)       # it is news, not a failure
+            self.assertIn("'beta_kb' is not on this server", done.stderr)
+            self.assertEqual((newest.exists(), older.exists()), (True, False))
+            self.assertEqual(self.assert_last_copies_stay(exports, beta_kb=newest).returncode, 0)
+        # However long it takes until a person comes.
+        ancient = self.add_backup("beta_kb", self.ago(3000))
+        shutil.rmtree(newest)
         self.assertEqual(self.fx.run("run").returncode, 0)
-        # One of two on a date is deleted. That is not the last, so the export stays.
-        self.assertEqual((early.exists(), recent.exists()), (False, True))
-        self.assertTrue((export / "beta_kb" / "manifest.json").exists())
-        shutil.rmtree(recent)
-        done = self.fx.run("run")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([p for p in old if p.exists()], [])
-        self.assertEqual([p.name for p in export.iterdir()], ["alpha_kb"])
+        self.assertEqual(self.assert_last_copies_stay(exports, beta_kb=ancient).returncode, 0)
 
-    def test_the_neighbours_of_a_gone_export_go_with_it(self):
+    def test_what_a_person_removed_is_no_longer_told(self):
+        backups, exports = self.gone_database()
+        for folder in (*backups, exports / "beta_kb"):
+            shutil.rmtree(folder)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertEqual(self.assert_last_copies_stay(exports).returncode, 0)
+
+    def lost_host(self, databases):
+        """Two databases with backups 35 and 45 days old and an export, on a server that has others."""
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        for name in ("alpha_kb", "beta_kb"):
+            shutil.rmtree(self.fx.latest(name))
+        self.fx.write_state("databases.json", databases)
+        return ({name: [self.add_backup(name, self.ago(days)) for days in (35, 45)] for name in ("alpha_kb", "beta_kb")},
+                self.fx.backup_dir / "export")
+
+    def test_a_new_database_on_a_new_host_costs_no_last_copy(self):
+        old, exports = self.lost_host({"new_kb": BETA})
+        newest = {name: folders[0] for name, folders in old.items()}
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertEqual([f for folders in old.values() for f in folders if not f.exists()], [])
+        self.assertEqual(self.assert_last_copies_stay(exports, **newest).returncode, 1)
+        # From the second night new_kb has an earlier backup, and the guard lets go.
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertEqual([[f.exists() for f in folders] for folders in old.values()], [[True, False]] * 2)
+        self.assertEqual(self.assert_last_copies_stay(exports, **newest).returncode, 0)
+
+    def test_a_failed_restore_on_a_new_host_costs_no_last_copy(self):
+        old, exports = self.gone_database()
+        alpha = self.fx.latest("alpha_kb")      # whole, so that a restore starts to load it
+        self.fx.write_state("databases.json", {})
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertEqual([f for f in (alpha, *old) if not f.exists()], [])
+        self.fx.plan("alpha_kb", "fail")
+        restored = self.fx.run("restore", "--database", "alpha_kb", "--as", "alpha_kb",
+                               "--root-password-file", str(self.fx.root_password_file))
+        self.assertEqual(restored.returncode, 1, restored.stdout)
+        for _ in range(2):
+            self.assertEqual(self.fx.run("run").returncode, 1)      # for the mark of alpha_kb
+            self.assertEqual([f.exists() for f in (alpha, *old)], [True, True, False])
+            self.assertTrue((exports / "alpha_kb" / "manifest.json").exists())
+            self.assert_last_copies_stay(exports, beta_kb=old[0])
+
+    def test_an_old_name_made_again_on_an_empty_server_costs_no_last_copy(self):
+        old, exports = self.lost_host({"alpha_kb": {"collections": {}, "graphs": []}})
+        for _ in range(2):
+            self.assertEqual(self.fx.run("run").returncode, 0)
+            self.assertEqual(self.assert_last_copies_stay(exports, beta_kb=old["beta_kb"][0]).returncode, 0)
+
+    def test_the_check_does_not_fail_for_good_when_few_backups_are_kept(self):
+        # Then each run deletes the backup before its own, and the kept ones of the
+        # database that is gone are all that is left from earlier runs.
         self.gone_database()
-        tool = load_tool()
-        # As if they came after the run's own clearing up.
-        with mock.patch.object(tool, "settle_exports"):
-            self.assertEqual(self.run_here(tool).returncode, 0)
-        self.assertEqual([p.name for p in (self.fx.backup_dir / "export").iterdir()], ["alpha_kb"])
-
-    def test_the_backups_stay_while_their_export_cannot_be_deleted(self):
-        old, export = self.gone_database()
-        (export / "beta_kb" / "thesis.txt").write_text("keep me")
-        done = self.fx.run("run")
-        self.assertEqual(done.returncode, 1)
-        self.assertEqual((export / "beta_kb" / "thesis.txt").read_text(), "keep me")
-        self.assertIn("the export of 'beta_kb'", self.status()["prune_errors"][0])
-        # They are what makes the next run try the export again.
-        self.assertTrue(all(p.exists() for p in old))
+        self.fx.env.update(HADES_BACKUP_KEEP_DAILY="0", HADES_BACKUP_KEEP_WEEKLY="0")
+        for _ in range(2):
+            self.assertEqual(self.fx.run("run").returncode, 0)
+            self.assertIs(self.status()["all_gone"], False)
+            done = self.fx.run("check")
+            self.assertEqual((done.returncode, self.fx.data(done)["all_gone"]), (0, False), done.stderr)
 
     def assert_none_deleted(self, folders, export):
         done = self.fx.run("run")
@@ -2090,9 +2163,9 @@ class PruneTest(BackupTest):
         self.assert_none_deleted(kept, self.fx.backup_dir / "export" / "alpha_kb")
 
     def test_one_known_database_is_enough_to_prune_the_others(self):
-        old, exports = self.gone_database()     # alpha_kb is still there
+        (newest, older), _ = self.gone_database()       # alpha_kb is still there
         self.assertEqual(self.fx.run("run").returncode, 0)
-        self.assertEqual([p for p in old if p.exists()], [])
+        self.assertEqual((newest.exists(), older.exists()), (True, False))
         self.assertIs(self.fx.data(self.fx.run("check"))["all_gone"], False)
 
     def test_an_export_without_a_good_backup_is_not_deleted(self):
@@ -2137,7 +2210,7 @@ class CheckTest(BackupTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         (self.fx.backup_dir / "status.json").rename(self.fx.root / "status.json")    # it is not read
         run = json.loads((self.fx.root / "status.json").read_text())["run"]
-        self.assertEqual(self.check(), {"ok": True, "checked": 2, "stale": [], "all_gone": False, "newest_run": run,
+        self.assertEqual(self.check(), {"ok": True, "checked": 2, "stale": [], "all_gone": False, "gone": {}, "newest_run": run,
                                         "last_run_ok": True, "max_age_hours": 36})
         self.assertEqual(self.check("--max-age-hours", "5")["max_age_hours"], 5)
 

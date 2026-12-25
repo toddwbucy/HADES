@@ -20,6 +20,8 @@ All of it runs as root, so these rules hold everywhere below:
 - A copy that no comparison has passed is no database to back up. restore marks
   its target in the backup folder before it makes it, and takes the mark away
   after a clean comparison. run backs up no name with a mark, and says so.
+- The newest good backup of every database stays, and so does its export, also
+  when the database is gone. Only a person deletes a last copy.
 - Only init-account and restore change anything on the server. init-account sets
   one account's password and grants. restore writes into a database that it made
   in the same call, and into no other.
@@ -1011,6 +1013,10 @@ def find_backup(cfg: Config, database: str, run: str | None) -> Backup:
     if not good:
         where = f" in run {run}" if run else ""
         raise Refused(f"there is no good backup of {database!r}{where}")
+    return newest_good(good)
+
+
+def newest_good(good: list[Backup]) -> Backup:
     # One from a clock that ran ahead is not the newest, whatever its date says (s33).
     moment = now()
     return max(good, key=lambda b: (b.finished <= moment, b.finished, b.run))
@@ -1402,13 +1408,14 @@ def plan_prune(items: list[Backup], existing: set[str], now: datetime, keep_dail
     `existing` holds the databases the server has. Whatever is not known for sure
     is kept, because a backup that is gone cannot be brought back (s33):
 
-    - The newest good backup of a database that exists stays, whatever the
-      settings and the clock say.
+    - The newest good backup of every database stays, whatever the settings and
+      the clock say. When the database is gone it may be the last copy, and only
+      a person deletes that. The older ones go when it is past `keep_gone_days`.
     - A failed backup, or one that is not known, never counts as one that is kept.
     - A good backup dated after `now` is from a night when the clock was wrong.
       It stays, and takes no slot, or it would push a real one out each night.
     - One that is not known is never deleted. It may be the newest, so a database
-      that is gone and has one keeps its good backups too.
+      that is gone and has one keeps its good backups by the slots alone.
     """
     newest_run = max((b.run for b in items), default="")
     doomed = {b for b in failed_backups(items) if b.run != newest_run}
@@ -1419,7 +1426,7 @@ def plan_prune(items: list[Backup], existing: set[str], now: datetime, keep_dail
             continue
         unsure = any(b.finished is None for b in own)
         if database not in existing and not unsure and now - good[0].finished > timedelta(days=keep_gone_days):
-            doomed.update(own)
+            doomed.update(good[1:])
             continue
         past = [b for b in good if b.finished <= now]
         keep = {*past[:1],
@@ -1454,17 +1461,6 @@ def delete_backups(cfg: Config, status: dict, doomed: list[Backup]) -> None:
                 remove_tree(folder, backup.path.name)
             status["pruned"] += 1
             log(f"old backups: {what} was deleted")
-
-
-def delete_gone_export(cfg: Config, database: str) -> None:
-    """The export of a database that is gone, and what an unfinished swap left beside it."""
-    try:
-        with open_checked(cfg.dir / "export") as (folder, parent):
-            path = folder / safe_name(database)
-            for place in (path, *working_names(path)):
-                remove_export(parent, place)
-    except FileNotFoundError:
-        pass        # no export was ever made
 
 
 def delete_empty_runs(cfg: Config, status: dict, run: str) -> None:
@@ -1504,11 +1500,26 @@ def all_gone(items: list[Backup], existing: set[str], run: str | None) -> bool:
     return bool(known) and not known & existing
 
 
+def last_copies(items: list[Backup], existing: set[str]) -> dict[str, str]:
+    """Each database with a good backup that is not on the server, and that backup's date.
+
+    Not a failure. But nothing deletes that backup or the export, so a person is
+    told of them by every run and every check (s33).
+    """
+    copies = {}
+    for database in sorted({b.database for b in items if b.ok} - existing):
+        copies[database] = stamp(newest_good([b for b in items if b.ok and b.database == database]).finished)
+        log(f"{database!r} is not on this server; its backup of {copies[database]} and its export stay "
+            "until a person removes them")
+    return copies
+
+
 def prune_failed(cfg: Config, status: dict, unproven: set[str]) -> None:
     """Before a run: delete what failed runs left, the last one's too (s33).
 
-    Nothing is deleted under a name with an unfinished restore. One dump that filled the disk would otherwise make every later run refuse for
-    want of space. The run folders stay until this run has one of its own.
+    One dump that filled the disk would otherwise make every later run refuse for
+    want of space. Nothing is deleted under a name with an unfinished restore.
+    The run folders stay until this run has one of its own.
     """
     with recorded(status, "runs"):
         delete_backups(cfg, status, [b for b in failed_backups(backups(cfg)) if b.database not in unproven])
@@ -1518,7 +1529,8 @@ def prune_old(cfg: Config, status: dict, run: str, existing: set[str], unproven:
     """After the dumps: delete what the plan names, and what is empty then.
 
     `unproven` holds the names with an unfinished restore. Their backups may be
-    all that is left of the real database, so every one of them stays (s33).
+    all that is left of the real database, so every one of them stays. An export
+    of a database that is gone is never deleted here (s33).
     """
     with recorded(status, "runs"):
         found = backups(cfg)
@@ -1532,20 +1544,12 @@ def prune_old(cfg: Config, status: dict, run: str, existing: set[str], unproven:
                     raise FolderError("its manifest cannot be used, so it is left alone")
         doomed = plan_prune(items, existing, now(), cfg.keep_daily, cfg.keep_weekly, cfg.keep_gone_days)
         doomed = [b for b in doomed if b.database not in unproven]
-        if all_gone(found, existing, run):
+        status["gone"] = last_copies(found, existing)
+        status["all_gone"] = all_gone(found, existing, run)
+        if status["all_gone"]:
             with recorded(status, "runs"):
                 raise FolderError(ALL_GONE)
             doomed = [b for b in doomed if b.database in existing]
-        for database in sorted({b.database for b in doomed if b.ok} - existing
-                               - {b.database for b in items if b not in doomed}):
-            # The export first. Its backups are what makes the next run try again,
-            # so they stay when it cannot be deleted (s33).
-            deleted = False
-            with recorded(status, f"the export of {database!r}"):
-                delete_gone_export(cfg, database)
-                deleted = True
-            if not deleted:
-                doomed = [b for b in doomed if b.database != database]
         delete_backups(cfg, status, doomed)
         delete_empty_runs(cfg, status, run)
 
@@ -1777,7 +1781,7 @@ def command_run(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     with hold_lock(cfg):
         status = {"format": "hades-backup-status/1", "run": None, "started": stamp(now()),
                   "finished": None, "ok": False, "server_version": None, "tool_version": None,
-                  "databases": {}, "pruned": 0, "prune_errors": []}
+                  "databases": {}, "gone": {}, "all_gone": None, "pruned": 0, "prune_errors": []}
         try:
             back_up_all(cfg, status)
         except BaseException as error:
@@ -1880,12 +1884,17 @@ def command_check(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     # be a run that is still going. The lock would tell, but taking it here could
     # make a run that starts right now refuse.
     newest, last = runs[-1][1:] if runs else (None, None)
-    # Seen before any run has met it, and as the last run saw it.
-    gone = any(all_gone(items, set(databases), run) for run in (None, newest))
-    if gone:
+    # Seen before any run has met it, and as the last run saw it. Not when that run
+    # says it saw an earlier backup of a database that is there: it may have
+    # replaced that one, and this check would then fail night after night.
+    lost = all_gone(items, set(databases), None)
+    if last is None or last.get("all_gone") is not False:
+        lost = lost or all_gone(items, set(databases), newest)
+    if lost:
         log(f"failed: {ALL_GONE}")
-    ok = bool(records) and not stale and not gone
-    return ok, {"ok": ok, "checked": len(databases), "stale": stale, "all_gone": gone, "newest_run": newest,
+    ok = bool(records) and not stale and not lost
+    return ok, {"ok": ok, "checked": len(databases), "stale": stale, "all_gone": lost,
+                "gone": last_copies(items, set(databases)), "newest_run": newest,
                 "last_run_ok": (last is not None and last.get("ok") is True) if runs else None, "max_age_hours": hours}
 
 

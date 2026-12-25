@@ -20,7 +20,8 @@ HADES_BACKUP_PASSWORD_FILE=/etc/hades/backup-password
 HADES_BACKUP_KEEP_DAILY=7
 # Weeks kept: the newest good backup of each.
 HADES_BACKUP_KEEP_WEEKLY=4
-# Days a database's backups are kept after it is gone.
+# Days the older backups of a database are kept after it is gone, counted from its
+# newest good one. That one and the export stay until a person removes them.
 HADES_BACKUP_KEEP_GONE_DAYS=30
 # Hours after which the check calls a backup stale.
 HADES_BACKUP_MAX_AGE_HOURS=36
