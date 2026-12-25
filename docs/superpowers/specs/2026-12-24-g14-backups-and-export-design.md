@@ -139,7 +139,7 @@ Only the newest export of each database is kept. An export of any older kept bac
 
 - For each database: the newest good backup of each of the last 7 days that have one, and the newest of each of the last 4 weeks that have one.
 - A failed night does not use up a slot. The newest good backup of a database is never deleted.
-- A database that no longer exists keeps its backups for 30 days. That is the safety net for a database dropped by mistake.
+- A database that no longer exists keeps its backups for 30 days. That is the safety net for a database dropped by mistake. (Changed in the build: [section 10](#10-changes-made-in-the-build).)
 - Failed and half-written folders from older runs are deleted.
 
 The job runs each night at 03:15.
@@ -185,7 +185,7 @@ Five files in `deploy/systemd/`: `hades-backup.service` and `.timer`, `hades-bac
 | `HADES_BACKUP_PASSWORD_FILE` | `/etc/hades/backup-password` | its password |
 | `HADES_BACKUP_KEEP_DAILY` | `7` | days kept |
 | `HADES_BACKUP_KEEP_WEEKLY` | `4` | weeks kept |
-| `HADES_BACKUP_KEEP_GONE_DAYS` | `30` | days kept after a database is gone |
+| `HADES_BACKUP_KEEP_GONE_DAYS` | `30` | days kept after a database is gone (changed in the build: [section 10](#10-changes-made-in-the-build)) |
 | `HADES_BACKUP_MAX_AGE_HOURS` | `36` | when the check calls a backup stale |
 | `HADES_BACKUP_MIN_FREE_GIB` | `10` | free space needed to start |
 | `HADES_BACKUP_REQUIRE_MOUNT` | `1` | refuse if the folder is not a mount point |
@@ -210,6 +210,12 @@ Run on the backend host by the controller, after the build, with the owner's wor
 | 9 | Run step 6 again | refused, because the name exists |
 | 10 | `hades-backup check`, then `hades-backup check --max-age-hours 0` | exit 0, then exit 1 with every database named stale |
 | 11 | Drop the copy by hand | ArangoDB confirms |
+
+### 10. Changes made in the build
+
+The text above is as it was approved. What was built differs here:
+
+- **The last copy of a deleted database stays (section 5 and the setting `HADES_BACKUP_KEEP_GONE_DAYS`).** The owner's choice of 2026-12-25. When a database is deleted, its newest good backup and its export stay until a person removes them. Its older backups still go 30 days after the newest good one was made. A run and the check name each such database with the date of the kept backup. That is information and no failure. Why: on a new or an empty server, a run could not tell "deleted on purpose" from "not restored yet", and after one night it deleted last copies. The cost: disk for one backup and one export of each deleted database, and private data that stays until somebody removes it. The runbook says how.
 
 ## Decisions for Todd
 

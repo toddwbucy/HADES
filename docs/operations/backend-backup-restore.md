@@ -308,6 +308,10 @@ Every command prints one line of JSON on stdout and its log on stderr. It exits
   run ended, and does not change the exit code.
 - `check` also exits 1 with `"all_gone": true`: no database that has a backup from
   before the last run is on this server. See [What is kept](#what-is-kept).
+- `gone`, in `check` and in `status.json`, names each database that has a good
+  backup and is not on this server, with the date of the newest one. It is
+  information and changes no exit code. Look at it: a name you did not delete is a
+  database you lost.
 - `list` shows every backup, good or not, with its counts. `ok` false with a time
   under `finished` is a failed backup. `ok` false with `"finished": null` is one
   whose manifest cannot be read.
@@ -328,22 +332,36 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
 
 - For each database, the newest good backup of each of the last 7 days that have
   one, and of each of the last 4 weeks that have one. Days are UTC dates.
-- The newest good backup of a database that exists is never deleted. A failed
-  night uses up no slot.
-- The backups and the export of a database that is gone are deleted when its
-  newest good backup is more than 30 days old.
+- The newest good backup of a database is never deleted by a run, also when the
+  database is gone. A failed night uses up no slot.
+- When a database is gone, its older backups are deleted once its newest good one
+  is more than 30 days old (`HADES_BACKUP_KEEP_GONE_DAYS`). The newest good one and
+  the export **stay until a person removes them**
+  ([how](#remove-the-last-copy-of-a-deleted-database)). They take disk space, and
+  they hold everything that was in the database.
 - Nothing is deleted under a name with a mark in `unfinished-restores`
   ([4.3](#43-if-it-stopped)).
 
 **When none of the databases with a backup is on the server,** a run deletes no
-backup and no export of them. It exits 1, with a line under `prune_errors` in
-`status.json`. The server is then a new one or an empty one, and those backups may
-be the last copies. Act on the first such alert, because this guard is narrow: it
-ends when one database that is there has a backup from an earlier run. A database
-made on the new server has one after a single night. From then on the 30 days count
-again for all the others. Restore them, or copy their backups out, before that. If
-you swapped or replaced the only database of the host, this alert comes once and is
-expected.
+backup of them, the older ones too. It exits 1, with a line under `prune_errors` in
+`status.json`, and `check` exits 1. The server is then a new one or an empty one, and
+those backups may be the last copies. This guard ends when one database that is there
+has a backup from an earlier run. A database made on the new server has one after a
+single night. From then on the 30 days count again for the older backups. The newest
+good one of each database and its export stay in any case. If you swapped or
+replaced the only database of the host, this alert comes once and is expected. If you
+deleted the last database of the host and made no other, it comes every day until you
+make one or [remove the last copies](#remove-the-last-copy-of-a-deleted-database).
+
+**An empty database under an old name counts as that database.** If somebody makes
+`alpha_kb` again on a new server and it is not restored, the next run takes the empty
+one as a good database. Its export replaces the old export at once, and its backup
+replaces one of the same date. From then on its backups take the slots, and after
+about four weeks the last backup of the real one is gone. Nothing warns of this. So
+restore first, and [copy the backup out](#keep-a-backup-for-longer) when a name was
+made again by mistake.
+
+#### Keep a backup for longer
 
 **A second good run on the same UTC date removes the first of that date.** So a
 backup made by hand before a risky change is gone after the next good run of that
@@ -371,7 +389,57 @@ next run, which may delete it again.
 **A backup whose manifest cannot be read** is kept, because it may be the last
 one. `status.json` names it under `prune_errors`. Each night's run exits 1 until
 you repair it or move it out of the backup folder. For a database that is gone,
-it also holds back the removal of that database's other backups and its export.
+it also holds back the removal of that database's older backups.
+
+### Remove the last copy of a deleted database
+
+**This deletes the last copy there is.** No run does it, no command does it, and
+nothing brings the data back. Do it only when the database was deleted on purpose and
+nobody needs what was in it. For a user's private database, that user says so.
+
+Read all of this first, with the real name in place of `<gone-database>`:
+
+1. **It is gone, and on purpose.** `check` must name it under `gone`, with the date
+   of the newest backup. It must not be a database that waits for its restore. If the
+   name is not there, stop: it may be a live database.
+
+   ```sh
+   hades-backup check | python3 -m json.tool
+   ```
+
+2. **What you are about to delete.** This shows every backup of it, with the counts of
+   each collection:
+
+   ```sh
+   hades-backup list --database '<gone-database>' | python3 -m json.tool
+   ```
+
+3. **What is in it.** The export is plain text, so look at some of it:
+
+   ```sh
+   ls -l '/var/backups/hades/export/<gone-database>'
+   ```
+
+4. **Whether somebody still wants a copy.** If so, stop here and
+   [copy it out](#keep-a-backup-for-longer) first.
+
+A folder has the name of its database, but every character that is not a letter, a
+digit, `_`, `-` or `~` is written as `%` and two hex digits.
+
+Then delete the export, and after it the backup folder of each run that step 2 showed.
+Set the folder name and the run id, and read both before you press Enter. As they
+stand here, the lines find nothing. Repeat the `RUN` line and the last one for each run:
+
+```sh
+GONE='<gone-database>'
+RUN='<run id>'
+rm -r -- "/var/backups/hades/export/${GONE:?}"
+rm -r -- "/var/backups/hades/runs/${RUN:?}/${GONE:?}"
+```
+
+Do not do this while a run is going on. The next run removes a run folder that is
+empty then. Look again: `list` for that name shows no backup, and `check` no longer
+names it under `gone`. A copy that you made outside the backup folder is still there.
 
 ### Make an export of an older backup
 
@@ -420,7 +488,7 @@ What the middle sentence means:
 | `Last run <run>: 1 of 3 databases failed.` | that run ended, and one database has no good backup or no export from it |
 | `..., and old backups could not be removed.` | see `prune_errors` in `status.json`. This is also the sentence when none of the databases with a backup is on the server ([What is kept](#what-is-kept)) |
 | `Last run <run> did not finish cleanly.` | it was stopped, or it could not write its record |
-| `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB (it waits 60 seconds for the first), or an `arangodump` that is missing or of another version |
+| `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB (it waits 60 seconds for the first, and up to about two minutes when the socket accepts and nothing answers), or an `arangodump` that is missing or of another version |
 | `No run is recorded.` | there is no `status.json`. You also get this when the backup disk is not mounted |
 | `The status file cannot be read.` | the file is damaged, the script refused the whole settings file (its owner, its mode, or it cannot be read), or `HADES_BACKUP_DIR` has a wrong value |
 
@@ -590,7 +658,7 @@ of a good backup. The mark goes by itself:
 Only if you have looked at the copy, know what differs, and still want to keep it,
 remove the mark yourself. The next run then takes the copy for a good database, and
 its backup replaces the good one of the same date. So
-[copy the older backup out](#what-is-kept) first:
+[copy the older backup out](#keep-a-backup-for-longer) first:
 
 ```sh
 rm /var/backups/hades/unfinished-restores/alpha_kb
@@ -685,7 +753,7 @@ old name. Between the two there is no such database.
 
 1. Do 4.2 first and look at the copy, so that you know the backup loads. Keep the
    copy until the end.
-2. Copy that backup out of the backup folder, as in [What is kept](#what-is-kept).
+2. Copy that backup out of the backup folder, as in [Keep a backup for longer](#keep-a-backup-for-longer).
 3. Stop the daemon, so that nobody makes a database under the old name:
 
    ```sh
@@ -728,11 +796,21 @@ of a copy is the live one. So go through all the checks, with the real name in p
 of `<name-to-remove>`. **A check that is not met means stop:** remove nothing until
 you know why.
 
+Set the name once, and use the same shell for checks 1 and 2. The second line must
+print the name, and nothing else. If it prints nothing, no such database exists: the
+name is mistyped, or the placeholder is still there. Stop, because the checks below
+would then pass and prove nothing:
+
+```sh
+NAME='<name-to-remove>'
+rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[n for n in json.load(sys.stdin)["result"] if n == sys.argv[1]])' "$NAME" | grep .
+```
+
 1. **No client uses it.** The clients file is the one that
    `HADES_MCP_CLIENTS_FILE` or `--mcp-clients-file` names. This must print `0`:
 
    ```sh
-   grep -cwF -- '<name-to-remove>' /path/to/your/mcp-clients.yaml
+   grep -cwF -- "${NAME:?}" /path/to/your/mcp-clients.yaml
    ```
 
 2. **Neither the daemon nor the viewer uses it.** The first command prints the name
@@ -740,8 +818,8 @@ you know why.
    looks at the flags in the units, and must print `0`:
 
    ```sh
-   grep -rlwF -- '<name-to-remove>' /etc/hades
-   systemctl cat hades-daemon hades-viewer | grep -cwF -- '<name-to-remove>'
+   grep -RlwF -- "${NAME:?}" /etc/hades
+   systemctl cat hades-daemon hades-viewer | grep -cwF -- "${NAME:?}"
    ```
 
    A database that is used only with a `--db` flag is in no file. Ask the people who
@@ -790,7 +868,18 @@ you know why.
   `systemctl is-active hades-daemon` prints `inactive`. In place of check 4, the copy
   of step 1 was restored with no difference, and `diff` printed `same` for the backup
   that you kept in step 2. For check 3, first close it to its owner with a `PUT` of
-  `{"grant":"none"}`.
+  `{"grant":"none"}`. **If step 5 was already done, stop.** That is so when a restore
+  printed `alpha_kb` under `restored_as`, or a file with that name is in
+  `unfinished-restores`. Then this is the new database and not the damaged one. After
+  a restore that ended well, go on with step 6. After one that failed, see the next
+  point.
+- **A failed restore under the OLD name** ("Keep the name" step 5, or a new host). The
+  settings name it too. In place of checks 1 and 2, the daemon is stopped:
+  `systemctl is-active hades-daemon` prints `inactive`, and it has not run since that
+  restore. In place of check 4, the mark is there: the `cat` above prints it. Without
+  the mark, stop: the restore ended well, or a person kept the copy. Check 3 stays as
+  it is, or see the first point for an empty copy that was not closed. Then remove it,
+  and do the restore again.
 
 Only when every check is met: put the name in place of `<name-to-remove>`, and read
 it once more. As it stands here the line is a syntax error and does nothing.
@@ -849,9 +938,10 @@ databases could take a name before its restore.
    **Do not start the backup and do not enable a timer yet.** To a run on the new
    host your databases are gone. While none of them is there, a run deletes no
    backup of them and fails. That guard ends as soon as one database with a backup is
-   there ([What is kept](#what-is-kept)). From then on, a run deletes all backups and
-   the export of each database that is still missing, if its newest good backup is
-   more than 30 days old. Each run also deletes every failed backup.
+   there ([What is kept](#what-is-kept)). From then on, a run deletes the older
+   backups of each database that is still missing, if its newest good one is more than
+   30 days old. The newest good one and the export stay. Each run also deletes every
+   failed backup.
 5. **Copy the backup folder over,** `runs` at least, with a tool that keeps modes,
    and over an encrypted connection. The files are not encrypted. Then make
    sure that root owns everything, and check each backup:
@@ -864,7 +954,7 @@ databases could take a name before its restore.
 
 6. **Restore each database that you want back, under its own name,** the endpoint's
    database too. Not every name in the list is one: check copies, and databases
-   that were removed on purpose, have backups for a time. No such name exists yet,
+   that were removed on purpose, keep their last backup. No such name exists yet,
    if you made none in step 2:
 
    ```sh
@@ -906,8 +996,9 @@ databases could take a name before its restore.
 9. **Finish the install** with steps 2.6 to 2.8. The first run deletes:
 
    - every failed backup;
-   - all backups and the export of a database that you did not restore, if its
-     newest good backup is more than 30 days old;
+   - the older backups of a database that you did not restore, if its newest good
+     one is more than 30 days old. That one and the export stay, and `check` names
+     the database under `gone`;
    - of the other databases, the backups that the daily and weekly slots no longer
      keep ([What is kept](#what-is-kept)).
 
@@ -1022,8 +1113,9 @@ holds the collection's name (`embeddings/v0`).
 
 The controller writes the results, scrubbed, to
 `docs/evidence/backup-restore-drill-s33-2026-12.json` and commits it as
-`Record the s33 restore drill on the backend host (s33)`. The backups of
-`s33_drill` age out after 30 days.
+`Record the s33 restore drill on the backend host (s33)`. The last backup and the
+export of `s33_drill`, and of `s33_drill_restored` if a run met it, stay until you
+[remove them](#remove-the-last-copy-of-a-deleted-database).
 
 **Also try by hand.** Nothing but the real host can show these. Record what
 happens.
@@ -1043,7 +1135,10 @@ happens.
 ## 7. Limits
 
 - **Each run is a full copy.** About ten copies of each database are kept,
-  vectors included.
+  vectors included. Of a deleted database, one copy and its export are kept until a
+  person removes them, so the disk fills slowly if nobody does.
+- **An empty database made again under an old name** pushes the real backups out over
+  about four weeks ([What is kept](#what-is-kept)).
 - **A restore goes back to the last good night.** What was written after it is
   lost.
 - **The files are not encrypted.** Encrypt them when they leave the host. A lost
