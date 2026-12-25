@@ -233,7 +233,7 @@ impl CallError {
             code: code.into(),
             message: message
                 .chars()
-                .filter(|c| !c.is_control())
+                .filter(|c| !is_unseen(*c))
                 .take(MAX_MESSAGE_CHARS)
                 .collect(),
         }
@@ -242,6 +242,20 @@ impl CallError {
     fn invalid(message: String) -> Self {
         Self::new(INVALID_PARAMS, &message)
     }
+}
+
+/// Control characters, line separators and the marks that set the direction of
+/// a text. The last could make an endpoint's text read as another one.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn status_of(code: &str) -> StatusCode {
@@ -279,6 +293,26 @@ struct ListReply {
     full_count: u64,
 }
 
+/// The place of a chunk in its document. Some rows hold it as a string of
+/// digits, and the viewer read those before g9 step 2 too.
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "Value")]
+struct ChunkIndex(u32);
+
+impl TryFrom<Value> for ChunkIndex {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let index = match &value {
+            Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
+            // `parse` alone would take a plus sign.
+            Value::String(text) if text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok(),
+            _ => None,
+        };
+        index.map(Self).ok_or("not a chunk index")
+    }
+}
+
 /// `db_query`.
 #[derive(Deserialize)]
 struct SearchReply {
@@ -288,7 +322,7 @@ struct SearchReply {
 #[derive(Deserialize)]
 struct HitRow {
     parent_key: String,
-    chunk_index: Option<u32>,
+    chunk_index: Option<ChunkIndex>,
     text: Option<String>,
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -303,12 +337,12 @@ struct LookupReply<R> {
 struct ChunkId {
     #[serde(rename = "_id")]
     id: String,
-    chunk_index: Option<u32>,
+    chunk_index: Option<ChunkIndex>,
 }
 
 #[derive(Deserialize)]
 struct ChunkRow {
-    chunk_index: u32,
+    chunk_index: ChunkIndex,
     text: String,
 }
 
@@ -535,7 +569,7 @@ impl<E: Endpoint> Calls<E> {
             parent_id: format!("{}/{}", corpus.parents(), row.parent_key),
             title: label_for(&row.rest, &row.parent_key),
             parent: row.parent_key,
-            index: row.chunk_index,
+            index: row.chunk_index.map(|index| index.0),
             text: row.text.unwrap_or_default(),
         };
         Ok(reply.results.into_iter().map(hit).collect())
@@ -543,6 +577,10 @@ impl<E: Endpoint> Calls<E> {
 
     /// The id of chunk `index` of a document or file, if it is found. A search
     /// hit has no chunk id, so this is asked when a person opens one.
+    ///
+    /// None does not prove that there is no such chunk: the lookup stops at
+    /// 1,000 rows in no order, so the chunk of a longer document can be among
+    /// the rows that did not come.
     pub async fn passage(
         &self,
         corpus: Corpus,
@@ -552,7 +590,9 @@ impl<E: Endpoint> Calls<E> {
         check_key(parent)?;
         let _slot = self.slot()?;
         let rows: Vec<ChunkId> = self.lookup(corpus, parent, ["_id", "chunk_index"]).await?;
-        let found = rows.into_iter().find(|row| row.chunk_index == Some(index));
+        let found = rows
+            .into_iter()
+            .find(|row| row.chunk_index == Some(ChunkIndex(index)));
         Ok(found.map(|row| row.id))
     }
 
@@ -615,7 +655,7 @@ impl<E: Endpoint> Calls<E> {
         let mut chunks: Vec<ChunkText> = rows
             .into_iter()
             .map(|row| ChunkText {
-                chunk_index: row.chunk_index,
+                chunk_index: row.chunk_index.0,
                 text: row.text,
             })
             .collect();
@@ -679,7 +719,6 @@ impl<E: Endpoint> Calls<E> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::io::Write;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -811,7 +850,29 @@ mod tests {
             (tool, arguments)
         };
 
-        let mut tools = BTreeSet::new();
+        // The loop below follows the file, so it cannot miss an entry that is
+        // gone. This list can.
+        let mut names: Vec<_> = entries.iter().map(|e| e["name"].as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "collections",
+                "graphs",
+                "list_documents",
+                "list_files",
+                "neighbors",
+                "node",
+                "node_text",
+                "passage",
+                "search_code",
+                "search_documents",
+                "text_document",
+                "text_file",
+            ]
+            .map(Some)
+        );
+
         for entry in &entries {
             let calls = healthy();
             let arguments = &entry["arguments"];
@@ -870,10 +931,7 @@ mod tests {
                 .map(|(tool, arguments)| (json!(tool), arguments))
                 .collect();
             assert_eq!(seen, expected, "{name}");
-            tools.extend(seen.into_iter().map(|(tool, _)| tool.to_string()));
         }
-        let in_file: BTreeSet<_> = entries.iter().map(|e| e["tool"].to_string()).collect();
-        assert_eq!(tools, in_file);
 
         // The one choice the file does not show: with no graph, no key for it.
         let calls = healthy();
@@ -1086,6 +1144,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chunk_index_is_a_number_or_a_number_in_a_string() {
+        let reply = |index: Value| {
+            let row = json!({"_id": "chunks/a", "parent_key": "a", "text": "words",
+                "chunk_index": index});
+            answers(json!({"documents": [row.clone()], "results": [row]}))
+        };
+        for index in [json!(7), json!("7"), json!("007")] {
+            let calls = reply(index.clone());
+            let hits = calls.search(Corpus::Default, "a").await.unwrap();
+            assert_eq!(hits[0].index, Some(7), "{index}");
+            let found = calls.passage(Corpus::Default, "a", 7).await.unwrap();
+            assert_eq!(found.as_deref(), Some("chunks/a"), "{index}");
+            let text = calls.text(Corpus::Default, "a").await.unwrap();
+            assert_eq!(text.chunks[0].chunk_index, 7, "{index}");
+        }
+        for index in [
+            json!("seven"),
+            json!(""),
+            json!("+7"),
+            json!("4294967296"),
+            json!(4294967296_u64),
+            json!(-1),
+            json!(1.5),
+            json!([7]),
+        ] {
+            let calls = reply(index.clone());
+            for refused in [
+                calls.search(Corpus::Default, "a").await.err(),
+                calls.passage(Corpus::Default, "a", 7).await.err(),
+                calls.text(Corpus::Default, "a").await.err(),
+            ] {
+                let error = refused.unwrap_or_else(|| panic!("{index} was accepted"));
+                assert_eq!(error.code, "BAD_REPLY", "{index}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_node_gets_its_text_from_the_second_reply() {
         let calls = fake(Semaphore::MAX_PERMITS, |_, arguments| {
             Ok(if arguments.get("fields").is_some() {
@@ -1281,6 +1377,18 @@ mod tests {
         assert_eq!(error.message.chars().count(), 500);
         assert!(!error.message.contains(char::is_control));
         assert!(error.message.starts_with("[31ma\u{e9}"));
+
+        // Marks that nobody sees and that can reorder the text around them.
+        let marks = "\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\
+                     \u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        assert_eq!(marks.chars().count(), 14);
+        for mark in marks.chars() {
+            let error = fails("QUERY_FAILED", &format!("a{mark}b"))
+                .list(Corpus::Default)
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, "ab", "{}", mark.escape_unicode());
+        }
 
         // The code goes into a log line and to the page, so it is a plain word.
         for odd in ["", "a word", "X\nY", "caf\u{e9}", &"X".repeat(65)] {
