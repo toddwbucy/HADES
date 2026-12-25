@@ -1647,6 +1647,48 @@ mod tests {
         assert!(error.contains("mcp-clients.yaml") && !error.contains("fake-t0ken"));
     }
 
+    /// Ruling 36: a token pasted into the wrong place of an entry. The error of
+    /// `user list` reaches stdout in the report and stderr as itself.
+    #[tokio::test]
+    async fn no_output_repeats_what_a_bad_clients_file_holds() {
+        let planted = "Planted-Fake-S3cret!";
+        for (bad, field) in [
+            (format!("tier: {planted}"), "tier"),
+            (format!("tier: read\n  {planted}: x"), "unknown key"),
+        ] {
+            let fx = Fx::new();
+            fx.add("laptop", "laptop_kb").await.unwrap();
+            let good = std::fs::read_to_string(fx.clients_file()).unwrap();
+            assert_eq!(good.matches("  tier: read\n").count(), 1, "the entry");
+            let text = good.replace("  tier: read\n", &format!("  {bad}\n"));
+            std::fs::write(fx.clients_file(), text).unwrap();
+
+            let listed = fx.list().await;
+            let (success, report) = list_envelope(&listed);
+            assert!(!success);
+            let e = listed.unwrap_err();
+            let mut outputs = vec![report.to_string(), format!("{e:#}"), format!("{e:?}")];
+            let notices = list_notices(&report).join("\n");
+            assert!(!notices.contains(planted), "{notices}");
+
+            let token_file = fx.token_dir().join("next.token");
+            for (password, token_file) in [(true, None), (false, Some(&*token_file))] {
+                let (rotated, result) = fx.rotate("laptop", password, token_file).await;
+                let (success, report) = rotate_envelope("laptop", token_file, &rotated, &result);
+                assert!(!success);
+                let e = result.unwrap_err();
+                outputs.extend([report.to_string(), format!("{e:#}"), format!("{e:?}")]);
+            }
+            for output in outputs {
+                assert!(!output.contains(planted), "{output}");
+                assert!(
+                    output.contains("client 'laptop'") && output.contains(field),
+                    "{output}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_add_never_reports_success() {
         let fx = Fx::new();
