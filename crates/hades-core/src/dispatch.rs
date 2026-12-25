@@ -15,7 +15,8 @@ use crate::config::HadesConfig;
 #[cfg(test)]
 use crate::cursor_mock;
 use crate::db::{ArangoError, ArangoPool};
-pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
+pub(crate) use handlers::{db_graph_list, kg_create, kg_endpoint, kg_layout, kg_names};
+pub(crate) use handlers::{kg_edge_row, kg_node_row};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
 const MAX_LIMIT: u32 = 1000;
@@ -821,6 +822,14 @@ pub enum DaemonCommand {
     #[serde(rename = "reading.propose")]
     ReadingPropose(crate::reading::Mutation),
 
+    // ── Workspaces (g8) ─────────────────────────────────────────────
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead(crate::workspace::ReadRequest),
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite(crate::workspace::WriteRequest),
+    #[serde(rename = "workspace.decide")]
+    WorkspaceDecide(crate::workspace::DecideRequest),
+
     // ── System ──────────────────────────────────────────────────────
     #[serde(rename = "orient")]
     Orient(OrientParams),
@@ -1056,7 +1065,7 @@ pub enum DaemonCommand {
 
 /// Access tier for daemon commands.
 ///
-/// Partitions the command vocabulary into three tiers:
+/// Partitions the command vocabulary into these tiers:
 ///
 /// - **Agent**: Safe for model/AI agent use. Bounded operations with
 ///   predictable cost and no raw query injection. This is the closed
@@ -1066,6 +1075,8 @@ pub enum DaemonCommand {
 ///   destructive operations. Never exposed to model agents.
 /// - **Internal**: System bookkeeping (health, stats). Safe for any
 ///   caller but not part of the model-facing vocabulary.
+/// - **Provisioning**, **Workspace**, **Commit**: each a tier of its own, so
+///   that a transport can grant exactly it and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessTier {
@@ -1088,6 +1099,34 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
+    /// Writes that land only in the four workspace collections (g8).
+    ///
+    /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
+    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// graph.
+    Workspace,
+    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
+    /// holds only the second.
+    ///
+    /// Separated from [`AccessTier::Workspace`] because the two go to different
+    /// credentials: an agent writes a workspace, and only the credential that
+    /// owns the database decides.
+    Commit,
+}
+
+/// Where a command's writes land (g8). It holds an agent's credential to the
+/// workspace collections, whatever tier a command was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteScope {
+    /// Changes nothing in any database. A read that calls the embedder or the
+    /// extractor counts as this.
+    None,
+    /// Writes only the `hades_ws_` collections.
+    Workspace,
+    /// Anything else: the graph, the task board, a schema, a collection, a database.
+    /// Also work on the host, such as a scan of its files, by a command that
+    /// writes no database.
+    Other,
 }
 
 impl DaemonCommand {
@@ -1107,6 +1146,13 @@ impl DaemonCommand {
     /// - `task.*` (all task management)
     /// - `smell.stored_report`, `link_code_smell`
     /// - `orient`, `codebase.stats`
+    /// - `workspace.read`
+    ///
+    /// **Workspace** — writes that land only in the four workspace collections:
+    /// - `workspace.write`
+    ///
+    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
     /// - `smell.check`, `smell.verify`, `smell.report` (local filesystem access)
@@ -1117,6 +1163,11 @@ impl DaemonCommand {
     ///
     /// **Internal** — system diagnostics, no model relevance:
     /// - `status`, `db.health`, `db.stats`, `db.collections`, `db.graph.list`
+    // A catch-all arm would give a new command a tier that nobody chose (g8).
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
     pub fn access_tier(&self) -> AccessTier {
         match self {
             Self::ReadingRead(_)
@@ -1129,6 +1180,11 @@ impl DaemonCommand {
             | Self::ReadingUpload(_)
             | Self::ReadingExtract { .. }
             | Self::ReadingMutate(_) => AccessTier::Admin,
+
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceRead(_) => AccessTier::Agent,
+            Self::WorkspaceWrite(_) => AccessTier::Workspace,
+            Self::WorkspaceDecide(_) => AccessTier::Commit,
 
             // ── Agent: bounded reads ──────────────────────────────
             Self::Orient(_) => AccessTier::Agent,
@@ -1231,6 +1287,125 @@ impl DaemonCommand {
         }
     }
 
+    /// Where this command's writes land (g8).
+    ///
+    /// `None` is claimed only for a handler read down to the calls it makes.
+    /// When in doubt the answer is `Other`, which costs an agent's credential
+    /// the command and no other caller anything.
+    // A catch-all arm would let a new command through unread, as for the tier.
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
+    pub fn write_scope(&self) -> WriteScope {
+        match self {
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+
+            // ── Reading desk ──────────────────────────────────────
+            Self::ReadingChat(_)
+            | Self::ReadingOpen(_)
+            | Self::ReadingOpenOrResume(_)
+            | Self::ReadingUpload(_)
+            | Self::ReadingExtract { .. }
+            | Self::ReadingMutate(_)
+            | Self::ReadingPropose(_) => WriteScope::Other,
+
+            // ── Database ──────────────────────────────────────────
+            // `db.aql` refuses mutating keywords by scanning the text. That is
+            // a filter and not a guarantee, so it does not count as a read.
+            Self::DbAql(_)
+            | Self::DbInsert(_)
+            | Self::DbUpdate(_)
+            | Self::DbDelete(_)
+            | Self::DbPurge(_)
+            | Self::DbCreateCollection(_)
+            | Self::DbCreateIndex(_)
+            | Self::DbCreateDatabase(_)
+            | Self::DbSchemaInit(_)
+            | Self::DbGraphCreate(_)
+            | Self::DbGraphDrop(_)
+            | Self::DbGraphMaterialize(_) => WriteScope::Other,
+
+            // ── Authored graph and ingest ─────────────────────────
+            Self::KgCreate(_) | Self::KgAddNode(_) | Self::KgAddEdge(_) | Self::IngestStart(_) => {
+                WriteScope::Other
+            }
+
+            // ── Task board ────────────────────────────────────────
+            // `task.dep` only shows blockers when it names neither `add` nor
+            // `remove`. The scope is the command's and not the call's.
+            Self::TaskCreate(_)
+            | Self::TaskUpdate(_)
+            | Self::TaskClose(_)
+            | Self::TaskStart(_)
+            | Self::TaskReview(_)
+            | Self::TaskApprove(_)
+            | Self::TaskBlock(_)
+            | Self::TaskUnblock(_)
+            | Self::TaskHandoff(_)
+            | Self::TaskDep(_) => WriteScope::Other,
+
+            // ── Smells ────────────────────────────────────────────
+            // The three scans write no database. They run work on the host,
+            // which is no agent's either.
+            Self::LinkCodeSmell(_)
+            | Self::SmellCheck(_)
+            | Self::SmellVerify(_)
+            | Self::SmellReport(_) => WriteScope::Other,
+
+            // ── Reads ─────────────────────────────────────────────
+            Self::ReadingExchangeContext { .. }
+            | Self::ReadingRead(_)
+            | Self::ReadingCapabilities {}
+            | Self::WorkspaceRead(_)
+            | Self::Orient(_)
+            | Self::Status(_)
+            | Self::DbQuery { .. }
+            | Self::DbGet(_)
+            | Self::DbFigure(_)
+            | Self::DbLookup(_)
+            | Self::DbList(_)
+            | Self::DbCount(_)
+            | Self::DbCollections {}
+            | Self::DbStats {}
+            | Self::DbHealth(_)
+            | Self::DbCheck(_)
+            | Self::DbRecent(_)
+            | Self::DbGraphTraverse(_)
+            | Self::DbGraphShortestPath(_)
+            | Self::DbGraphNeighbors(_)
+            | Self::DbGraphList {}
+            | Self::DbSchemaList {}
+            | Self::DbSchemaShow(_)
+            | Self::DbSchemaVersion {}
+            | Self::EmbedText { .. }
+            | Self::GraphEmbedEmbed(_)
+            | Self::GraphEmbedNeighbors(_)
+            | Self::TaskList(_)
+            | Self::TaskShow(_)
+            | Self::TaskContext(_)
+            | Self::TaskHandoffShow(_)
+            | Self::TaskLog(_)
+            | Self::TaskSessions(_)
+            | Self::TaskUsage(_)
+            | Self::TaskGraphIntegration(_)
+            | Self::SmellStoredReport(_)
+            | Self::IngestStatus(_)
+            | Self::CodebaseStats(_) => WriteScope::None,
+        }
+    }
+
+    /// The name this command has on the wire, such as `db.query`.
+    ///
+    /// Read back from serde, so it cannot differ from the name a request used.
+    pub fn wire_name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|sent| sent["command"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
     /// Whether this command is safe for model/AI agent invocation.
     pub fn is_agent_safe(&self) -> bool {
         self.access_tier() == AccessTier::Agent
@@ -1272,6 +1447,17 @@ pub async fn dispatch(
     cmd: DaemonCommand,
 ) -> Result<Value, DispatchError> {
     match cmd {
+        // ── Workspaces (g8) ──────────────────────────────────────────
+        DaemonCommand::WorkspaceRead(p) => {
+            crate::workspace::read(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceWrite(p) => {
+            crate::workspace::write(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceDecide(p) => {
+            crate::workspace::decide(pool, p).await.map_err(Into::into)
+        }
+
         DaemonCommand::ReadingChat(p) => {
             crate::reading::chat::handle(pool, &config.reading_chat, p)
                 .await
@@ -3738,6 +3924,40 @@ mod handlers {
         Ok(())
     }
 
+    /// An edge of an authored graph ends at that graph's nodes, a document or a
+    /// code file. Shape only: whether the row exists is the caller's question.
+    /// `kg_add_edge` and a workspace draft share it, so the two cannot come to
+    /// differ on what a graph links (g8).
+    pub(crate) fn kg_endpoint(
+        graph: &str,
+        nodes: &str,
+        field: &str,
+        id: &str,
+    ) -> Result<(), HandlerError> {
+        let (collection, key) =
+            id.split_once('/')
+                .ok_or_else(|| HandlerError::InvalidParameter {
+                    name: field.into(),
+                    reason: "expected collection/key".into(),
+                })?;
+        if ![nodes, "documents", "codebase_files"].contains(&collection) {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: format!("collection '{collection}' is not in graph '{graph}'"),
+            });
+        }
+        if key.is_empty()
+            || key.len() > 254
+            || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
+        {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Accept user properties while reserving database and ownership fields.
     fn kg_data(data: &Value) -> Result<serde_json::Map<String, Value>, HandlerError> {
         let obj = data
@@ -3756,6 +3976,36 @@ mod handlers {
             });
         }
         Ok(obj.clone())
+    }
+
+    /// One row of an authored graph's node collection. `data` may hold no
+    /// reserved field. `kg_add_node` and a workspace commit share it, so the two
+    /// cannot come to write different rows (g8). `stamp` says which wrote it.
+    pub(crate) fn kg_node_row(
+        key: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        kg_key(key)?;
+        let mut row = kg_data(data)?;
+        row.insert("_key".into(), json!(key));
+        row.insert("_hades".into(), stamp);
+        Ok(Value::Object(row))
+    }
+
+    /// One row of its edge collection. The caller has checked that both ends
+    /// exist.
+    pub(crate) fn kg_edge_row(
+        key: &str,
+        from: &str,
+        to: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        let mut row = kg_node_row(key, data, stamp)?;
+        row["_from"] = json!(from);
+        row["_to"] = json!(to);
+        Ok(row)
     }
 
     /// Require the named graph to have the exact authored edge definition.
@@ -3873,10 +4123,16 @@ mod handlers {
         )
         .await
         .map_err(|error| match error {
+            // The call that comes second is told "graph already exists" (1925),
+            // a primary-key collision in _graphs (1210) or, on ArangoDB 3.12, a
+            // write-write conflict there (1200). The reading desk meets the same
+            // three. The first `create` of a workspace passes a conflict over, so
+            // one left out here would fail that `create` (g8).
             HandlerError::Query {
                 source:
                     crate::db::ArangoError::Api {
-                        error_num: 1925, ..
+                        error_num: 1925 | 1210 | 1200,
+                        ..
                     },
                 ..
             } => HandlerError::Conflict(format!(
@@ -3893,12 +4149,12 @@ mod handlers {
         pool: &ArangoPool,
         params: &KgAddNodeParams,
     ) -> Result<Value, HandlerError> {
+        // The row checks the key too. Asked here first, a bad key is refused
+        // before the graph is looked for, as it always was.
         kg_key(&params.key)?;
         let (nodes, _) = kg_layout(pool, &params.graph).await?;
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &nodes, &Value::Object(data)).await
+        let row = kg_node_row(&params.key, &params.data, json!({"basis": "authored"}))?;
+        db_insert(pool, &nodes, &row).await
     }
 
     /// Insert a keyed edge after confirming both graph endpoints exist.
@@ -3909,30 +4165,7 @@ mod handlers {
         kg_key(&params.key)?;
         let (nodes, edges) = kg_layout(pool, &params.graph).await?;
         for (field, id) in [("from", &params.from), ("to", &params.to)] {
-            let (collection, key) =
-                id.split_once('/')
-                    .ok_or_else(|| HandlerError::InvalidParameter {
-                        name: field.into(),
-                        reason: "expected collection/key".into(),
-                    })?;
-            if ![nodes.as_str(), "documents", "codebase_files"].contains(&collection) {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: format!(
-                        "collection '{collection}' is not in graph '{}'",
-                        params.graph
-                    ),
-                });
-            }
-            if key.is_empty()
-                || key.len() > 254
-                || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
-            {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
-                });
-            }
+            kg_endpoint(&params.graph, &nodes, field, id)?;
             let exists = query::query_single(
                 pool,
                 "RETURN DOCUMENT(@id) != null",
@@ -3948,12 +4181,14 @@ mod handlers {
                 return Err(HandlerError::NodeNotFound(id.clone()));
             }
         }
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_from".into(), json!(params.from));
-        data.insert("_to".into(), json!(params.to));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &edges, &Value::Object(data)).await
+        let row = kg_edge_row(
+            &params.key,
+            &params.from,
+            &params.to,
+            &params.data,
+            json!({"basis": "authored"}),
+        )?;
+        db_insert(pool, &edges, &row).await
     }
 
     /// Drop a named graph via the Gharial API.
@@ -8190,6 +8425,79 @@ mod handlers {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The rows `kg_add_node`, `kg_add_edge` and a workspace commit write (g8).
+#[cfg(test)]
+mod kg_row_tests {
+    use super::{HandlerError, kg_edge_row, kg_node_row};
+    use serde_json::{Value, json};
+
+    fn stamp() -> Value {
+        json!({"basis": "authored", "source": "workspace"})
+    }
+
+    /// The row of each builder for one key and one `data`.
+    fn both(key: &str, data: &Value) -> [Result<Value, HandlerError>; 2] {
+        [
+            kg_node_row(key, data, stamp()),
+            kg_edge_row(key, "notes_nodes/a", "documents/b", data, stamp()),
+        ]
+    }
+
+    #[track_caller]
+    fn refused(row: Result<Value, HandlerError>, parameter: &str) {
+        match row {
+            Err(HandlerError::InvalidParameter { name, .. }) => assert_eq!(name, parameter),
+            other => panic!("expected a refusal of {parameter}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_node_row_carries_its_stamp() {
+        assert_eq!(
+            kg_node_row("k", &json!({"label": "n"}), stamp()).unwrap(),
+            json!({
+                "_key": "k", "label": "n",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn an_edge_row_carries_its_ends_and_its_stamp() {
+        let data = json!({"relation": "supports"});
+        assert_eq!(
+            kg_edge_row("k", "notes_nodes/a", "documents/b", &data, stamp()).unwrap(),
+            json!({
+                "_key": "k", "_from": "notes_nodes/a", "_to": "documents/b",
+                "relation": "supports",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_takes_no_reserved_field() {
+        for field in ["_key", "_id", "_rev", "_from", "_to", "_hades"] {
+            for row in both("k", &json!({"label": "n", field: "x"})) {
+                refused(row, "data");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_key_makes_no_row() {
+        let data = json!({"label": "n"});
+        for row in both(&"k".repeat(128), &data) {
+            row.unwrap();
+        }
+        for bad in ["a/b", "", &"k".repeat(129)] {
+            for row in both(bad, &data) {
+                refused(row, "key");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8217,6 +8525,38 @@ mod tests {
             dir.join("rw.sock").display().to_string()
         );
         assert_eq!(route["writer"]["healthy"], false);
+    }
+
+    /// `kg_add_edge` and a workspace draft answer from this one rule (g8), so
+    /// its names, reasons and order are held here.
+    #[test]
+    fn an_endpoint_is_a_row_its_graph_can_link() {
+        let check = |id: &str| {
+            handlers::kg_endpoint("notes", "notes_nodes", "from", id).map_err(|e| e.to_string())
+        };
+        let long = "k".repeat(254);
+        for good in ["notes_nodes/n", "documents/a", "codebase_files/f"] {
+            assert_eq!(check(good), Ok(()));
+        }
+        assert_eq!(check(&format!("documents/{long}")), Ok(()));
+
+        let refused = |reason: &str| Err(format!("invalid parameter 'from': {reason}"));
+        assert_eq!(check("documents"), refused("expected collection/key"));
+        // The collection is judged before the key.
+        for bad in ["codebase_symbols/s", "codebase_symbols/"] {
+            assert_eq!(
+                check(bad),
+                refused("collection 'codebase_symbols' is not in graph 'notes'")
+            );
+        }
+        for bad in ["", "a/b", "a\nb", &format!("{long}k")] {
+            assert_eq!(
+                check(&format!("documents/{bad}")),
+                refused(
+                    "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters"
+                )
+            );
+        }
     }
 
     #[tokio::test]

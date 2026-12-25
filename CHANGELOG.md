@@ -25,6 +25,54 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `web/marks.js` in the viewer (s53): turns a selection on the document page into a
   byte range, and a mark into its color, its outline, the parts of each block it
   covers and the lines a commit writes. No page loads it yet.
+- `delete` of a discarded workspace runs in stages (g8), so no size of workspace
+  stops it. Each stage is one bounded transaction, and a delete that broke off or
+  ran for 30 seconds goes on with the next `delete` of that workspace, under any
+  request id. The receipt counts the entries, proposals and events erased and
+  says whether the delete is `finished`. A workspace being deleted takes no other
+  write, `restore` included, and no read shows a part of it. A workspace that
+  holds a committed proposal is refused by that proposal's id until the proposal
+  is retracted.
+- `decline` and `retract` of a workspace proposal (g8), held for the credential
+  that owns the database. `decline` closes a pending proposal with an optional
+  reason of up to 2,000 bytes and writes nothing to the graph. `retract` removes
+  the rows a commit wrote and no other. It is refused, and nothing is removed,
+  when a row no longer carries the proposal's stamp or when another edge of any
+  edge collection ends at one. A row that is gone already is passed over and
+  named, and a dropped graph does not hold a retract back. No MCP tool serves
+  these yet.
+- `commit` of a workspace proposal (g8), held for the credential that owns the
+  database: it writes the note and its links, or the one link, to the authored
+  graph the draft names, everything or nothing in one transaction. Each row holds
+  who proposed, revised and committed it, and its own copy of the evidence. The
+  call names the revision that was read. It is refused, and nothing is written,
+  when the proposal has moved on, when a cited entry has changed or was removed,
+  when a row that a link ends at is gone, or when a key is taken. A second commit
+  of the same proposal returns the first one's ids. No MCP tool serves it yet.
+- Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
+  `revise` replaces the draft of a pending one, and the read `proposals` pages
+  them by status, oldest first. A proposal keeps a copy of the evidence it cites
+  and names who proposed and who last revised it. A proposal alone reaches no
+  graph. The first page of `state` lists up to 100 pending proposals without
+  their drafts, and a workspace shows its counts of pending and committed ones.
+  A workspace holds at most 500 pending proposals. No MCP tool serves these yet.
+- The first workspace of a database also makes an authored graph named `notes`
+  (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
+  `documents` and `codebase_files` where they are missing. A database where that
+  name is taken keeps what it holds and gets no graph. Workspace setup accepts
+  the new collections in a managed database.
+- Client certificates on the MCP endpoint (g9): a clients file entry may list
+  the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
+  last day of its stated lifetime with `cert_not_after`. That client then needs
+  its certificate and its token on every request. While no entry lists one, the
+  handshake asks for none. Once one does, a certificate on no entry, or one whose
+  key the client does not hold, fails the handshake. A certificate and a token
+  that do not belong to the same entry get the 401 that a wrong token gets, and
+  so does the token without its certificate while the flag below is off.
+  `--mcp-require-client-certs` (`HADES_MCP_REQUIRE_CLIENT_CERTS`) refuses a client
+  with no certificate, and refuses to start while an entry lists none. Startup
+  warns from 30 days before `cert_not_after`, and nothing enforces that date. See
+  `docs/mcp-deployment.md`.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -500,6 +548,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
+  handshake, with or without client certificates.
+- With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
+  client certificate too (g9). It still needs no token.
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
@@ -508,6 +560,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
   `scripts/test_reading_chat.cjs` stops with that reason.
 
+- `kg.create` answers `CONFLICT` for every form of a lost race for one graph
+  name (g8): ArangoDB's errors 1210 and 1200 beside 1925. Those two were a
+  query failure before.
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
   what is refused, and no longer tells the agent what to do. For example,

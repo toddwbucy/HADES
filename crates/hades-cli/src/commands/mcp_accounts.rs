@@ -9,7 +9,7 @@
 //! one stops the daemon before the listener opens (s34). No message here
 //! carries anything read from a password file: it would reach the daemon's log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -37,7 +37,8 @@ pub struct AccountSet {
 impl AccountSet {
     /// Read the password of every client that has an account. Fails closed on
     /// the first one that cannot be used, naming its client. With
-    /// `require_accounts`, a client without an account fails too. A relative
+    /// `require_accounts`, a client without an account fails too. An agent gets
+    /// its user's login, the same `Arc`, and has no file (g8). A relative
     /// `users_dir` fails before any password file is read.
     pub fn load(
         clients: &ClientSet,
@@ -57,11 +58,15 @@ impl AccountSet {
         let mut accounts = HashMap::new();
         for client in clients.clients() {
             let name = &client.name;
+            // An agent's login is its user's, given below (g8).
+            if client.agent_of.is_some() {
+                continue;
+            }
             let Some(user) = &client.arango_user else {
                 anyhow::ensure!(
                     !require_accounts,
-                    "MCP client '{name}' has no arango_user, and --mcp-require-accounts \
-                     requires one for every client"
+                    "MCP client '{name}' has neither an arango_user nor an agent_of, and \
+                     --mcp-require-accounts requires one of them on every entry"
                 );
                 continue;
             };
@@ -78,6 +83,17 @@ impl AccountSet {
             };
             accounts.insert(name.clone(), Arc::new(account));
         }
+        // After every user, because an agent may come first in the file. The
+        // clients file loader has checked that the user exists and has an
+        // account; `ClientPolicies::new` stops startup for an agent that gets
+        // no login here (g8).
+        for client in clients.clients() {
+            if let Some(user) = &client.agent_of
+                && let Some(account) = accounts.get(user).cloned()
+            {
+                accounts.insert(client.name.clone(), account);
+            }
+        }
         Ok(Self { accounts })
     }
 
@@ -86,9 +102,10 @@ impl AccountSet {
         self.accounts.get(client).cloned()
     }
 
-    /// How many clients have an account.
+    /// How many accounts are logged in to. A user and its agents share one (g8).
     pub fn len(&self) -> usize {
-        self.accounts.len()
+        let users: HashSet<&str> = self.accounts.values().map(|a| a.user.as_str()).collect();
+        users.len()
     }
 
     /// Test-only: (client name, account, password).
@@ -370,6 +387,53 @@ mod tests {
         let set = AccountSet::load(&clients, Some(absent), false).unwrap();
         assert_eq!(set.len(), 0);
         assert!(set.for_client("beta").is_none());
+    }
+
+    #[test]
+    fn an_agent_logs_in_as_its_user() {
+        // One password file, the user's: a second one would be asked for by
+        // the name `reader.password` and stop the load.
+        let dir = users_dir(&[("alpha", "s3cret-value\n", 0o640)]);
+        let entries = |names: [&str; 2]| {
+            ClientSet::from_entries(
+                names
+                    .map(|name| (name.into(), ClientTier::Read, format!("tok-{name}")))
+                    .to_vec(),
+            )
+            .with_account("alpha", "alpha")
+            .with_agent("reader", "alpha")
+        };
+        // In either file order, and with an account required of every client.
+        for names in [["alpha", "reader"], ["reader", "alpha"]] {
+            let set = AccountSet::load(&entries(names), Some(dir.path()), true).unwrap();
+            let (agent, user) = (
+                set.for_client("reader").unwrap(),
+                set.for_client("alpha").unwrap(),
+            );
+            assert_eq!(agent.user, "alpha");
+            assert!(Arc::ptr_eq(&agent, &user));
+        }
+    }
+
+    /// A file that happens to carry an agent's name is never opened: this one
+    /// would stop the load if it were.
+    #[test]
+    fn no_password_file_is_read_for_an_agent() {
+        let dir = users_dir(&[
+            ("alpha", "s3cret-value\n", 0o640),
+            ("reader", "not-to-be-read\n", 0o644),
+        ]);
+        let clients = ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_agent("reader", "alpha");
+        let set = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+        assert_eq!(
+            set.for_client("reader").unwrap().password.expose(),
+            "s3cret-value"
+        );
     }
 
     #[test]

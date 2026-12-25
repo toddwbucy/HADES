@@ -12,6 +12,10 @@ use tracing::warn;
 
 use super::{ArangoClient, ArangoError, ArangoPool};
 
+/// The most bytes of changes ArangoDB holds for one transaction before it
+/// refuses the next change with error 32.
+pub const MAX_TRANSACTION_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Run serial database operations in a transaction. All declared collections
 /// receive exclusive write locks; lock acquisition is bounded to five seconds.
 /// The operation has a 60-second deadline and the server enforces a 32 MiB size
@@ -64,6 +68,33 @@ where
     Fut: Future<Output = Result<T, ArangoError>> + Send + 'static,
     R: Send + 'static,
 {
+    run_within(
+        pool,
+        collections,
+        read_collections,
+        MAX_TRANSACTION_BYTES,
+        retention,
+        operation,
+    )
+    .await
+}
+
+/// As `run_retaining`, under the size budget given. The workspace store names
+/// its budget, so that a test can lower it and need fewer rows (g8).
+pub(crate) async fn run_within<T, F, Fut, R>(
+    pool: &ArangoPool,
+    collections: Vec<String>,
+    read_collections: Vec<String>,
+    max_bytes: u64,
+    retention: R,
+    operation: F,
+) -> Result<T, ArangoError>
+where
+    T: Send + 'static,
+    F: FnOnce(ArangoClient) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ArangoError>> + Send + 'static,
+    R: Send + 'static,
+{
     if collections.is_empty() {
         return Err(ArangoError::Request(
             "transaction requires collections".into(),
@@ -78,7 +109,7 @@ where
                 "transaction/begin",
                 &json!({
                     "collections": {"exclusive": collections, "read": read_collections, "allowImplicit": false},
-                    "lockTimeout": 5, "maxTransactionSize": 32 * 1024 * 1024
+                    "lockTimeout": 5, "maxTransactionSize": max_bytes
                 }),
             )
             .await;
