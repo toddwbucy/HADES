@@ -2627,6 +2627,83 @@ class AlertTest(BackupTest):
             self.assertIn(f" {unit} failed. ", self.sent.read_text())
 
 
+class SegmentTest(unittest.TestCase):
+    """A name in a request path: the rule of crates/hades-core/src/db/segment.rs (s37)."""
+
+    class Recorder:
+        """In the place of Arango: it keeps what would be sent, and opens nothing."""
+
+        user = "root"
+
+        def __init__(self):
+            self.paths = []
+
+        def request(self, method, path, body=None):
+            self.paths.append(path)
+            return 200, {"result": [{"name": "x&y %", "type": 2}] if path.endswith("collection") else "none",
+                         "graphs": [], "indexes": [], "count": 0}
+
+    def setUp(self):
+        self.tool = load_tool()
+
+    def test_a_name_that_cannot_be_a_segment_is_refused(self):
+        for name, reason in (("", "it is empty"), (".", "it is a relative path segment"),
+                             ("..", "it is a relative path segment"), ("a/b", "it holds '/'"), ("/", "it holds '/'"),
+                             ("a\nb", "it holds a control character"), ("a\x00b", "it holds a control character"),
+                             ("a\x1fb", "it holds a control character"), ("a\x7fb", "it holds a control character"),
+                             ("a\ud800", "it is not UTF-8 text")):
+            with self.subTest(name=name):
+                with self.assertRaises(self.tool.Refused) as caught:
+                    self.tool.path_segment("account", name)
+                self.assertEqual(str(caught.exception),
+                                 f"the account name {name!r} cannot be used in a request: {reason}")
+
+    def test_every_other_name_is_encoded(self):
+        for name, encoded in (("plain_Name-1", "plain_Name-1"), ("a b", "a%20b"), ("50%", "50%25"), ("%2F", "%252F"),
+                              ("\u00e4", "%C3%A4"), ("a.b", "a.b"), (".a", ".a"), ("...", "..."), ("*", "%2A"),
+                              ("a?b#c&d=e+f\\", "a%3Fb%23c%26d%3De%2Bf%5C")):
+            with self.subTest(name=name):
+                self.assertEqual(self.tool.path_segment("collection", name), encoded)
+
+    def calls(self, root, new):
+        """Each function that puts the name of the copy into a path."""
+        manifest = {"collections": {"x&y %": {"type": 2, "documents": 0, "indexes": []}}, "graphs": []}
+        return {"set": lambda: self.tool.set_grant(root, "someone", new, "none"),
+                "confirm": lambda: self.tool.confirm_closed(root, new, ["someone"], []),
+                "collections": lambda: self.tool.user_collections(root, new),
+                "graphs": lambda: self.tool.named_graphs(root, new),
+                "compare": lambda: self.tool.compare_copy(root, new, manifest)}
+
+    def test_the_name_of_the_copy_is_encoded_in_every_path(self):
+        copy, grant = "/_db/a%20b%25/_api/", "/_api/user/someone/database/a%20b%25"
+        wanted = {"set": [grant], "confirm": [grant], "collections": [copy + "collection"],
+                  "graphs": [copy + "gharial"],
+                  "compare": [copy + "collection", copy + "collection/x%26y%20%25/count",
+                              copy + "index?collection=x%26y%20%25", copy + "gharial"]}
+        for name, paths in wanted.items():
+            with self.subTest(call=name):
+                root = self.Recorder()
+                self.calls(root, "a b%")[name]()
+                self.assertEqual(root.paths, paths)
+
+    def test_a_copy_that_no_request_can_name_is_refused_before_anything_is_sent(self):
+        for new in ("", ".", "..", "a/b", "a\nb"):
+            root = self.Recorder()
+            for name, call in self.calls(root, new).items():
+                with self.subTest(new=new, call=name):
+                    with self.assertRaisesRegex(self.tool.Refused, "the database name "):
+                        call()
+                    self.assertEqual(root.paths, [])
+
+    def test_a_collection_that_no_request_can_name_is_never_asked_for(self):
+        # check_backup() refuses it long before. The path has the rule all the same.
+        root = self.Recorder()
+        manifest = {"collections": {"..": {"type": 2, "documents": 0, "indexes": []}}, "graphs": []}
+        with self.assertRaisesRegex(self.tool.Refused, "the collection name '..' "):
+            self.tool.compare_copy(root, "copy", manifest)
+        self.assertEqual(root.paths, ["/_db/copy/_api/collection"])
+
+
 class RootCommandTest(BackupTest):
     """What init-account and restore share: a person, and the root password."""
 
@@ -2732,10 +2809,42 @@ class RestoreTest(RootCommandTest):
         self.assertTrue(closing and max(closing) < load)
 
     def test_an_account_with_an_odd_name_is_closed_out_too(self):
-        self.fx.users["a/b c%"] = None
+        self.fx.users["a b c%"] = None
         self.assertEqual(self.restore().returncode, 0)
-        self.assertEqual(self.fx.grants()[("a/b c%", "alpha_check")], "none")
-        self.assertIn(("PUT", "/_api/user/a%2Fb%20c%25/database/alpha_check"), self.writes())
+        self.assertEqual(self.fx.grants()[("a b c%", "alpha_check")], "none")
+        self.assertIn(("PUT", "/_api/user/a%20b%20c%25/database/alpha_check"), self.writes())
+
+    def test_an_account_that_no_request_can_name_stops_the_restore(self):
+        for name in ("", ".", "..", "a/b", "a\nb", "a\x00b", "a\x7fb", "a\ud800"):
+            with self.subTest(name=name):
+                self.fx = self.fixture()
+                self.fx.users[name] = None
+                done = self.restore()
+                text = self.error(done)
+                self.assertTrue(text.startswith(f"'alpha_check' could not be closed to {name!r}: "), text)
+                self.assertIn(f"the account name {name!r} cannot be used in a request", text)
+                self.assertNotIn("\n", text)
+                # Nothing was sent for it, and the others still got their grant.
+                about = [(r["method"], r["path"]) for r in self.fx.requests() if r["path"].startswith("/_api/user/")]
+                self.assertEqual(about, [("PUT", "/_api/user/hades/database/alpha_check"),
+                                         ("PUT", "/_api/user/laptop/database/alpha_check")])
+                self.assertEqual(self.writes(), [self.CREATE, *about])
+                self.assertEqual(self.fx.grants(), {("hades", "alpha_check"): "none",
+                                                    ("laptop", "alpha_check"): "none"})
+                self.assert_copy_is_left(text, closed=False)
+                self.assertEqual(self.loads(), [])
+                self.assertEqual(self.fx.databases()["alpha_check"], {"collections": {}, "graphs": []})
+                self.assertNotIn("closed_to", self.fx.data(done))
+                for secret in (self.fx.root_password, self.fx.password):
+                    self.assertFalse(secret in done.stdout + done.stderr, "a password was printed")
+
+    def test_every_account_that_no_request_can_name_is_told(self):
+        self.fx.users.update({"..": None, "a/b": None})
+        text = self.error(self.restore())
+        self.assertIn("'alpha_check' could not be closed to '..', 'a/b': ", text)
+        self.assertEqual(self.fx.grants(), {("hades", "alpha_check"): "none", ("laptop", "alpha_check"): "none"})
+        self.assert_copy_is_left(text, closed=False)
+        self.assertEqual(self.loads(), [])
 
     def test_restore_onto_a_name_that_exists_changes_nothing(self):
         done = self.restore(as_name="beta_kb")
@@ -2834,6 +2943,21 @@ class RestoreTest(RootCommandTest):
             with self.subTest(change=change):
                 path.write_text(json.dumps({**json.loads(whole), **change}))
                 self.assert_untouched(self.restore(), "manifest")
+
+    def test_a_collection_that_no_request_can_name_is_refused_before_any_write(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        path = self.fx.latest("alpha_kb") / "manifest.json"
+        whole = json.loads(path.read_text())
+        for name in ("", ".", "..", "a/b", "a\nb", "a\x00b", "a\x7fb", "a\ud800"):
+            with self.subTest(name=name):
+                collections = {**whole["collections"], name: {"type": 2, "documents": 0, "indexes": []}}
+                path.write_text(json.dumps({**whole, "collections": collections}))
+                done = self.restore()
+                self.assert_untouched(done, f"the collection name {name!r} cannot be used in a request")
+                refused = self.fx.data(done)["refused"]
+                self.assertIn(str(path.parent), refused)
+                self.assertNotIn("\n", refused)
+                self.assertNotIn("alpha_check", self.fx.databases())
 
     def test_system_and_bad_names_are_refused(self):
         self.assertEqual(self.fx.run("run").returncode, 0)
@@ -2979,10 +3103,10 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(self.loads(), [])
 
     def test_every_grant_is_set_then_read_back_then_the_dump_is_loaded(self):
-        self.fx.users["a/b c%"] = None
+        self.fx.users["a b c%"] = None
         done = self.restore()
         self.assertEqual(done.returncode, 0, done.stdout)
-        accounts = ["a%2Fb%20c%25", "hades", "laptop"]
+        accounts = ["a%20b%20c%25", "hades", "laptop"]
         about = [r for r in self.fx.requests() if r["path"].endswith("/database/alpha_check")]
         self.assertEqual([(r["method"], r["path"]) for r in about],
                          [(method, f"/_api/user/{account}/database/alpha_check")
@@ -2992,7 +3116,7 @@ class RestoreTest(RootCommandTest):
         held = [account for (account, database), grant in self.fx.grants().items()
                 if database == "alpha_check" and grant == "none"]
         self.assertEqual(self.fx.data(done)["closed_to"], sorted(held))
-        self.assertEqual(sorted(held), ["a/b c%", "hades", "laptop"])
+        self.assertEqual(sorted(held), ["a b c%", "hades", "laptop"])
 
     def test_a_list_of_accounts_that_cannot_be_used_stops_the_restore(self):
         for number, answer in enumerate(((500, {}), (200, {}), (200, {"result": []}),
@@ -3335,6 +3459,32 @@ class InitAccountTest(RootCommandTest):
                 self.fx.env["HADES_BACKUP_USER"] = user
                 self.assert_untouched(self.init(), user, "init-account")
         self.assertEqual(self.fx.requests(), [])
+
+    def test_init_account_refuses_a_name_that_no_request_can_hold(self):
+        self.new_server()
+        conf = self.fx.root / "backup.conf"
+        for name in (".", "..", "a/b", "a\nb", "a\x7fb", "a\x00b", os.fsdecode(b"a\xff")):
+            with self.subTest(name=name):
+                if "\x00" in name:
+                    # No environment can hold it, but the settings file can.
+                    del self.fx.env["HADES_BACKUP_USER"]
+                    conf.write_text(f"HADES_BACKUP_USER={name}\n")
+                    conf.chmod(0o600)
+                    self.fx.env["HADES_BACKUP_CONF"] = str(conf)
+                else:
+                    self.fx.env["HADES_BACKUP_USER"] = name
+                done = self.init()
+                self.assert_untouched(done, f"the account name {name!r} cannot be used in a request", "init-account")
+                self.assertNotIn("\n", self.fx.data(done)["refused"])
+                self.assertEqual(self.files(), ["root-password"])
+                self.assertFalse(self.fx.root_password in done.stdout + done.stderr, "a password was printed")
+        self.assertEqual(self.fx.requests(), [])
+
+    def test_init_account_refuses_an_empty_name(self):
+        self.new_server()
+        self.fx.env["HADES_BACKUP_USER"] = ""
+        self.assert_untouched(self.init(), "HADES_BACKUP_USER must be an account name", "init-account")
+        self.assertEqual((self.fx.requests(), self.files()), ([], ["root-password"]))
 
     def test_init_account_refuses_before_any_write(self):
         old = self.fx.password_file.read_text()

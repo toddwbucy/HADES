@@ -459,9 +459,45 @@ def change(root: Arango, method: str, path: str, body: dict, expected: tuple[int
     return status
 
 
+def path_segment(kind: str, name: str) -> str:
+    """A name as one segment of a request path, or one value in its query. Else Refused.
+
+    The one place where that is made, also for a name that was checked before:
+    a rule without exceptions leaves none to remember. It is the rule of
+    crates/hades-core/src/db/segment.rs (s37), which this script cannot call.
+    Root sends these requests, and a `..` or a `/` could make one act on another
+    account or database than the one it names (s33). quote() does not help: it
+    keeps `.` and `..`, and a server or proxy may decode %2F before it splits.
+    """
+    if not name:
+        reason = "it is empty"
+    elif name in (".", ".."):
+        reason = "it is a relative path segment"
+    elif "/" in name:
+        reason = "it holds '/'"
+    elif any(ord(c) < 32 or ord(c) == 127 for c in name):
+        reason = "it holds a control character"
+    else:
+        try:
+            return quote(name, safe="")
+        except UnicodeEncodeError:
+            reason = "it is not UTF-8 text"
+    # !r: a control character must not write into a terminal or a log.
+    raise Refused(f"the {kind} name {name!r} cannot be used in a request: {reason}")
+
+
+def account_path(account: str) -> str:
+    return f"/_api/user/{path_segment('account', account)}"
+
+
 def grant_path(account: str, database: str) -> str:
     """`database` may be *, the wildcard. In the path it has to be %2A."""
-    return f"/_api/user/{quote(account, safe='')}/database/{quote(database, safe='')}"
+    return f"{account_path(account)}/database/{path_segment('database', database)}"
+
+
+def inside(database: str, rest: str) -> str:
+    """The path of a request in one database. A name in `rest` is a path_segment() already."""
+    return f"/_db/{path_segment('database', database)}/_api/{rest}"
 
 
 def set_grant(root: Arango, account: str, database: str, grant: str) -> None:
@@ -1740,7 +1776,7 @@ def set_password(root: Arango, account: str, password: str) -> bool:
               {"user": account, "passwd": password, "active": True, "extra": {"made_by": MADE_BY}},
               (201, 409)) == 201:
         return True
-    path = f"/_api/user/{quote(account, safe='')}"
+    path = account_path(account)
     extra = ask(root, path).get("extra")
     if not isinstance(extra, dict) or extra.get("made_by") != MADE_BY:
         raise Refused(f"the account {account} exists and was not made by init-account, so it was not changed; "
@@ -1761,6 +1797,9 @@ def command_init_account(cfg: Config, args: argparse.Namespace) -> tuple[bool, d
     if cfg.user in ("root", "hades"):
         # Theirs are the passwords that the server and the daemon are used with (s33).
         raise Refused(f"HADES_BACKUP_USER is {cfg.user}; the backup account must be one of its own")
+    # The POST has the name in its body, so it would make an account that no
+    # later request can address (s33).
+    path_segment("account", cfg.user)
     root = Arango(cfg.socket, "root", root_password(args, os.environ))
     check_password_place(cfg, args)
     # A server that is not there, or a wrong login, shows here and changes nothing.
@@ -1829,6 +1868,13 @@ def check_backup(backup: Backup) -> dict:
     if not has_facts(manifest):
         raise Refused(f"the manifest in {backup.path} does not say what a restore must bring back")
     try:
+        # compare_copy() asks for each by name. Found out there, it would cost
+        # the person a copy to remove (s33).
+        for name in manifest["collections"]:
+            path_segment("collection", name)
+    except Refused as error:
+        raise Refused(f"the backup in {backup.path} cannot be restored: {error}") from None
+    try:
         found = check_files(backup.path)
     except DumpError as error:
         raise Refused(describe(error)) from None
@@ -1869,7 +1915,8 @@ def close_copy(root: Arango, new: str, accounts: list[str]) -> None:
     for account in accounts:
         try:
             set_grant(root, account, new, "none")
-        except (OSError, http.client.HTTPException, ChangeError) as error:
+        except (OSError, http.client.HTTPException, ChangeError, Refused) as error:
+            # Refused: no request can name this account, so none was sent for it.
             # The others are still tried: a copy open to one is better than to all.
             failed.append(account)
             last = describe(error)
@@ -1920,7 +1967,7 @@ def look(root: Arango, path: str) -> dict:
 def user_collections(root: Arango, new: str) -> dict[str, int]:
     """The type of each collection in the copy that is not a system collection."""
     try:
-        return {entry["name"]: entry["type"] for entry in look(root, f"/_db/{new}/_api/collection")["result"]
+        return {entry["name"]: entry["type"] for entry in look(root, inside(new, "collection"))["result"]
                 if not entry["name"].startswith("_")}
     except (KeyError, TypeError, AttributeError):
         # Taken as an empty list, it would hide what does not belong there.
@@ -1929,7 +1976,7 @@ def user_collections(root: Arango, new: str) -> dict[str, int]:
 
 def named_graphs(root: Arango, new: str) -> set[str]:
     try:
-        return {graph["name"] for graph in look(root, f"/_db/{new}/_api/gharial")["graphs"]}
+        return {graph["name"] for graph in look(root, inside(new, "gharial"))["graphs"]}
     except (KeyError, TypeError):
         raise DumpError(f"ArangoDB sent no list of the graphs in {new!r}") from None
 
@@ -1950,8 +1997,8 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
     expected = {name: facts for name, facts in manifest["collections"].items() if not name.startswith("_")}
     there = user_collections(root, new)
     for name, facts in sorted(expected.items()):
-        quoted = quote(name, safe="")
-        found = look(root, f"/_db/{new}/_api/collection/{quoted}/count").get("count") if name in there else None
+        segment = path_segment("collection", name)
+        found = look(root, inside(new, f"collection/{segment}/count")).get("count") if name in there else None
         counts = {"expected": facts["documents"], "found": found}
         collections[name] = counts
         if counts["found"] != counts["expected"]:
@@ -1960,7 +2007,7 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
             continue        # its type and its indexes are gone with it
         if there[name] != facts["type"]:
             differences.append({"collection": name, "expected_type": facts["type"], "found_type": there[name]})
-        indexes = look(root, f"/_db/{new}/_api/index?collection={quoted}")
+        indexes = look(root, inside(new, f"index?collection={segment}"))
         have = [(index["type"], index["fields"]) for index in indexes.get("indexes", [])]
         for index in facts["indexes"]:
             same = (index["type"], index["fields"])
