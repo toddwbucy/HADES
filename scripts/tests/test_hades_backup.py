@@ -21,7 +21,7 @@ from unittest import mock
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backup_fakes import ALPHA, BETA, Fixture, load_tool  # noqa: E402
+from backup_fakes import ALPHA, BETA, Fixture, load_tool, run_and_stop  # noqa: E402
 
 
 class BackupTest(unittest.TestCase):
@@ -2093,6 +2093,87 @@ class PruneTest(BackupTest):
                 self.assertEqual(self.fx.run("run").returncode, 0)
                 self.assertTrue(older.exists())
 
+    def test_a_whole_middle_backup_does_not_stand_in_for_a_damaged_newest_one(self):
+        # The weekly slots keep the middle one too, and it is whole. The rule still
+        # looks at the newest alone: nothing older goes until a person has looked.
+        self.gone_database()
+        shutil.rmtree(self.fx.backup_dir / "runs" / self.ago(31).strftime("%Y%m%dT%H%M%SZ"))
+        shutil.rmtree(self.fx.backup_dir / "runs" / self.ago(40).strftime("%Y%m%dT%H%M%SZ"))
+        newest, middle, oldest = (self.add_backup("beta_kb", self.ago(days)) for days in (2, 9, 16))
+        (newest / "dump" / "data").write_text("dat4")
+        env = {"HADES_BACKUP_KEEP_DAILY": "1", "HADES_BACKUP_KEEP_WEEKLY": "2"}
+        for _ in range(2):
+            done = self.fx.run("run", env=env)
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual([b.exists() for b in (newest, middle, oldest)], [True] * 3)
+            [error] = self.status()["prune_errors"]
+            self.assertIn(f"runs/{newest.parent.name}/beta_kb: ", error)
+            self.assertIn("'beta_kb': all its older backups stay, because the newest one is damaged", done.stderr)
+        # Whole again: the slots count as before, and a damaged middle one has no say.
+        (newest / "dump" / "data").write_text("data")
+        (middle / "dump" / "data").write_text("dat4")
+        self.assertEqual(self.fx.run("run", env=env).returncode, 0)
+        self.assertEqual([b.exists() for b in (newest, middle, oldest)], [True, True, False])
+
+    def test_what_is_new_is_on_disk_before_what_is_old_is_deleted(self):
+        # A folder's own sync says nothing of its name in the folder above.
+        (old, _), _ = self.gone_database()
+        shutil.rmtree(self.fx.backup_dir / "export")
+        tool, synced, seen = load_tool(), {}, []
+        real_sync, real_remove = os.fsync, tool.remove_tree
+
+        def sync(handle):
+            real_sync(handle)
+            if stat.S_ISDIR(os.fstat(handle).st_mode):
+                synced[os.fstat(handle).st_ino] = set(os.listdir(handle))
+
+        def remove(*args):
+            top, runs = self.fx.backup_dir, self.fx.backup_dir / "runs"
+            seen.append((synced.get(top.stat().st_ino, set()) >= {"runs", "export"},
+                         self.runs()[-1] in synced.get(runs.stat().st_ino, set())))
+            real_remove(*args)
+
+        with mock.patch.object(tool.os, "fsync", sync), mock.patch.object(tool, "remove_tree", remove):
+            self.assertEqual(self.run_here(tool).returncode, 0)
+        self.assertTrue(old.exists())
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {(True, True)})
+
+    def test_a_first_run_syncs_each_folder_it_makes(self):
+        tool, synced = load_tool(), []
+        real = os.fsync
+
+        def sync(handle):
+            real(handle)
+            synced.append(os.fstat(handle).st_ino)
+
+        with self.fx.in_process():
+            cfg = tool.load_config(self.fx.env)
+            with mock.patch.object(tool.os, "fsync", sync):
+                run, _ = tool.make_run_folder(cfg)
+        self.assertEqual(synced, [self.fx.backup_dir.stat().st_ino, run.parent.stat().st_ino])
+
+    def test_a_new_export_is_on_disk_before_a_killed_runs_old_one_goes(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        exports = self.fx.backup_dir / "export"
+        shutil.copytree(exports / "alpha_kb", exports / ".alpha_kb.old")     # killed after the two renames
+        tool, events = load_tool(), []
+        real_sync, real_unlink = os.fsync, os.unlink
+
+        def sync(handle):
+            real_sync(handle)
+            events.append(os.fstat(handle).st_ino == exports.stat().st_ino)
+
+        def unlink(*args, **more):
+            self.assertIn(True, events, "deleted before the swap was on disk")
+            real_unlink(*args, **more)
+
+        with self.fx.in_process():
+            cfg = tool.load_config(self.fx.env)
+            with mock.patch.object(tool.os, "fsync", sync), mock.patch.object(tool.os, "unlink", unlink):
+                tool.settle_exports(cfg)
+        self.assertEqual(sorted(p.name for p in exports.iterdir()), ["alpha_kb", "beta_kb"])
+
     def test_what_a_person_removed_is_no_longer_told(self):
         backups, exports = self.gone_database()
         for folder in (*backups, exports / "beta_kb"):
@@ -2716,6 +2797,59 @@ class AlertTest(BackupTest):
             path.rmdir() if path.is_dir() else path.unlink()
             make()
             self.assertEqual(self.middle(), "The status file cannot be read.")
+
+    def test_a_disk_that_hangs_does_not_hold_up_the_alert(self):
+        """The read of the status never returns, and a kill does not end it either.
+
+        That is a process in a disk wait. In a process of its own, because the
+        alert has to end too, and with it the pipes of whoever started it.
+        """
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        tool = load_tool()
+        self.assertLessEqual(tool.STATUS_SECONDS, 10)
+        driver = self.fx.root / "driver.py"
+        driver.write_text(
+            "import os, sys, time\n"
+            f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+            "from backup_fakes import load_tool\n"
+            "tool, real = load_tool(), os.open\n"
+            "def hang(path, *args, **more):\n"
+            "    if str(path).endswith('status.json'):\n"
+            f"        with open({str(self.fx.root / 'pids')!r}, 'w') as out:\n"
+            "            out.write(str(os.getpid()))\n"
+            "        time.sleep(600)\n"
+            "    return real(path, *args, **more)\n"
+            "os.open, tool.STATUS_SECONDS = hang, 1\n"
+            "if sys.argv[1] == 'deaf':\n"
+            "    os.kill = lambda *args: None\n"
+            "sys.exit(tool.main(['alert', sys.argv[2]]))\n")
+        for kind, left in (("deaf", 1), ("killed", 0)):
+            with self.subTest(kind=kind):
+                self.sent.unlink(missing_ok=True)
+                done = subprocess.run([sys.executable, str(driver), kind, self.UNIT], env=self.fx.env, text=True,
+                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                line = (f"HADES backup: {self.UNIT} failed. The status file could not be read in time. "
+                        'Run "hades-backup check" on the backend host.\n')
+                self.assertEqual((self.sent.read_text(), done.stderr), (line, line))
+                deadline = time.monotonic() + 5
+                while len(self.fx.running()) > left and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                stuck = self.fx.running()
+                self.assertEqual(len(stuck), left)
+                for pid in stuck:
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_status_reader_that_dies_does_not_silence_the_alert(self):
+        tool = load_tool()
+        with mock.patch.object(tool, "last_run_sentence", side_effect=KeyboardInterrupt):
+            done = self.run_here(tool, "alert", self.UNIT)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn(" failed. The status file cannot be read. ", self.sent.read_text())
+        with mock.patch.object(tool.os, "fork", side_effect=OSError("a fake fault")):
+            done = self.run_here(tool, "alert", self.UNIT)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn(" failed. The status file cannot be read. ", self.sent.read_text())
 
     def test_a_wrong_setting_does_not_silence_the_alert(self):
         conf = self.fx.root / "backup.conf"
@@ -4162,6 +4296,38 @@ class FakesTest(BackupTest):
                 with self.assertRaises(RuntimeError):
                     self.fx.run("run", env=env)
                 popen.assert_not_called()
+
+    def test_a_path_that_climbs_out_stops_the_test_before_the_script(self):
+        # The script takes the `..` out of a path, so the guard has to as well.
+        outside = f"{self.fx.root}/../elsewhere"
+        for name in ("HADES_BACKUP_DIR", "HADES_BACKUP_SOCKET", "HADES_BACKUP_PASSWORD_FILE", "HADES_BACKUP_CONF"):
+            with self.subTest(name=name), mock.patch("subprocess.Popen") as popen:
+                with self.assertRaisesRegex(RuntimeError, name):
+                    self.fx.run("run", env={name: outside})
+                popen.assert_not_called()
+        self.fx.guard({**self.fx.env, "HADES_BACKUP_DIR": f"{self.fx.root}/x/../backups"})
+
+    def test_a_command_past_its_time_can_clean_up_before_it_is_killed(self):
+        script, note = self.fx.root / "slow.py", self.fx.root / "note"
+        for source, code in (("def end(*_):\n    open(sys.argv[1], 'w').write('cleaned up')\n    sys.exit(3)\n", 3),
+                             ("end = signal.SIG_IGN\n", -signal.SIGKILL)):
+            script.write_text(f"import signal, sys, time\n{source}signal.signal(signal.SIGTERM, end)\n"
+                              "print('ready', flush=True)\ntime.sleep(600)\n")
+            with self.subTest(code=code):
+                started = []
+                real = subprocess.Popen
+
+                def popen(*args, **more):
+                    started.append(real(*args, **more))
+                    return started[-1]
+
+                with mock.patch("subprocess.Popen", popen), self.assertRaises(subprocess.TimeoutExpired):
+                    run_and_stop([sys.executable, str(script), str(note)], dict(os.environ), seconds=2, grace=2)
+                self.assertEqual(started[0].returncode, code)
+        self.assertEqual(note.read_text(), "cleaned up")
+        script.write_text("import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(4)\n")
+        done = run_and_stop([sys.executable, str(script)], dict(os.environ), seconds=30, grace=1)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (4, "out\n", "err\n"))
 
     def test_the_tripwires_fail_a_test(self):
         fx = Fixture()

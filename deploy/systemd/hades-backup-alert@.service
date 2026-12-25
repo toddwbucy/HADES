@@ -24,9 +24,11 @@ Type=oneshot
 # looking at its owner or mode, and the environment wins over the file, so a
 # file the script refuses could still name the command that runs here as root.
 ExecStart=/usr/local/bin/hades-backup alert %i
-# The script limits the notify command to 60 seconds, but reading the status
-# from a disk that hangs has no limit of its own, and an alert that hangs says
-# nothing and absorbs the next one (s33).
+# The script waits 10 seconds for the status file and 60 for the notify command.
+# This is the limit for everything else, because an alert that hangs says nothing
+# and absorbs the next one (s33). A child that waits for a disk that hangs cannot
+# be killed. The line is out by then, but systemd may take some minutes more to
+# end this unit.
 TimeoutStartSec=5min
 
 # It runs a command as root, so it gets no new privilege and cannot change the

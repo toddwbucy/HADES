@@ -225,6 +225,26 @@ dump() if me.name == "arangodump" else restore()
 '''
 
 
+def run_and_stop(argv: list[str], env: dict, seconds: float, grace: float = 60) -> subprocess.CompletedProcess:
+    """subprocess.run(), but past its time the command is asked to stop before it is killed.
+
+    The script starts its tools in sessions of their own and stops them when it
+    gets SIGTERM. After a SIGKILL they would go on, on a server that is in use.
+    """
+    with subprocess.Popen(argv, env=env, text=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=seconds)
+        except BaseException:
+            process.terminate()
+            try:
+                process.communicate(timeout=grace)
+            finally:
+                process.kill()      # does nothing to one that has ended
+            raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def load_tool():
     """The script as a module. It has no .py ending, so the loader is named."""
     loader = importlib.machinery.SourceFileLoader("hades_backup", str(SCRIPT))
@@ -452,12 +472,13 @@ class Fixture:
                 raise RuntimeError(f"the fake {name} is missing; a real one could be started")
         if env.get("PATH", "").split(":")[0] != str(self.bin):
             raise RuntimeError("the fakes are not first on PATH")
-        for name in ("HADES_BACKUP_DIR", "HADES_BACKUP_SOCKET", "HADES_BACKUP_PASSWORD_FILE"):
-            if not Path(env.get(name, "/")).is_relative_to(self.root):
+        for name in ("HADES_BACKUP_DIR", "HADES_BACKUP_SOCKET", "HADES_BACKUP_PASSWORD_FILE", "HADES_BACKUP_CONF"):
+            value = env.get(name, "/")
+            if name == "HADES_BACKUP_CONF" and value == "/nonexistent":
+                continue
+            # Without its `..`, as the script takes it: root/../x is not in root.
+            if not Path(os.path.abspath(value)).is_relative_to(os.path.abspath(self.root)):
                 raise RuntimeError(f"{name} is outside the test folder")
-        conf = env.get("HADES_BACKUP_CONF", "/")
-        if conf != "/nonexistent" and not Path(conf).is_relative_to(self.root):
-            raise RuntimeError("HADES_BACKUP_CONF is outside the test folder")
 
     def start(self, *args: str, env: dict | None = None) -> subprocess.Popen:
         merged = {**self.env, **(env or {})}

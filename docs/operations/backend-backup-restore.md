@@ -343,8 +343,8 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
   ([how](#remove-the-last-copy-of-a-deleted-database)). They take disk space, and
   they hold everything that was in the database.
 - Before those older backups go, the run reads the newest one in full. If it does not
-  match its manifest, all of them stay, and each run exits 1 and names it under
-  `prune_errors`. Try the older ones with `verify --run <run id>`. When one of them is
+  match its manifest, all the older ones stay, also when one of them is whole. Each run
+  then exits 1 and names the newest one under `prune_errors`. Try the older ones with `verify --run <run id>`. When one of them is
   whole, move the damaged folder out of the backup folder. If none is whole, copy out
   what you want to keep, look at the export, which may still be good, and then
   [remove them all](#remove-the-last-copy-of-a-deleted-database).
@@ -508,6 +508,7 @@ What the middle sentence means:
 | `Last run <run> did not finish cleanly.` | it was stopped, or it could not write its record |
 | `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB (it waits 60 seconds for the first, and up to about two minutes when the socket accepts and nothing answers), or an `arangodump` that is missing or of another version |
 | `No run is recorded.` | there is no `status.json`. You also get this when the backup disk is not mounted |
+| `The status file could not be read in time.` | the backup disk did not answer within 10 seconds. It may hang. Look at the disk first: `hades-backup check` reads it too, and may hang as well |
 | `The status file cannot be read.` | the file is damaged, the script refused the whole settings file (its owner, its mode, or it cannot be read), or `HADES_BACKUP_DIR` has a wrong value |
 
 Three things the line cannot tell:
@@ -685,12 +686,14 @@ of a good backup. The mark goes by itself:
 - At the next run after the database was removed.
 
 Only if you have looked at the copy, know what differs, and still want to keep it,
-remove the mark yourself. The next run then takes the copy for a good database, and
-its backup replaces the good one of the same date. So
-[copy the older backup out](#keep-a-backup-for-longer) first:
+remove the mark yourself. The next run then takes the copy for a good database. If
+the copy has the name of a database with older backups, its backup replaces the good
+one of the same date. So [copy that one out](#keep-a-backup-for-longer) first. The mark
+has the name of the copy, the one you gave with `--as`, and not that of the database it
+came from:
 
 ```sh
-rm /var/backups/hades/unfinished-restores/alpha_kb
+rm /var/backups/hades/unfinished-restores/alpha_kb_check
 ```
 
 **An account whose name holds a `/`** stops every restore before anything is made.
@@ -1103,9 +1106,10 @@ hades --db $D db graph create drill_graph --edge-definitions '[{"collection":"dr
 V=$(mktemp)
 python3 -c 'import json, random
 random.seed(33)
-print(json.dumps([{"_key": "v%d" % i, "embedding": [random.random() for _ in range(64)]} for i in range(64)]))' > "$V"
+print(json.dumps([{"_key": "v%d" % i, "model": "drill", "dimension": 64, "embedding": [random.random() for _ in range(64)]} for i in range(64)]))' > "$V"
 hades --db $D db insert embeddings -i "$V"
-hades --db $D db create-index -c embeddings --dimension 64 --metric cosine
+hades --db $D db create-index -c embeddings --force
+hades --db $D db index-status -c embeddings
 
 # 2. Back up every database with the real unit.
 sudo systemctl start hades-backup.service
@@ -1154,14 +1158,14 @@ What output means pass:
 
 | Step | Pass |
 |---|---|
-| 1 | every `hades` command prints `"success": true` |
+| 1 | every `hades` command prints `"success": true`. `create-index` says `"outcome": "built"`: 64 vectors are under the bar of 2,000, and `--force` builds all the same. `index-status` names an `index` and says `"training_state": "ready"`. Write the name down |
 | 2 | `systemctl start` returns 0, which means that every database on the host was backed up. `list` shows one backup with `"ok": true`. Under `collections` it has `drill_notes` 2, `drill_links` 1 and `embeddings` 64, beside `hades_schema` and system collections, and under `graphs` it has `drill_graph` |
 | 3 | `ls` shows at least `drill_notes.jsonl`, `drill_links.jsonl`, `embeddings.jsonl`, `graphs.json`, `manifest.json` and `README.txt`. `cat` shows both notes as text. `grep -c` prints `0`: no line holds the field `embedding`. The last command shows the line `"embedding": 64` once, after the `"left_out"` of `embeddings` |
 | 4 | `0`, then `Permission denied` |
 | 5 | `{"error":false,"code":200,"result":true}` |
-| 6 | exit 0, `"success": true`, `"differences": []`, `hades` in `closed_to`. Under `collections`, `expected` and `found` are 2 and 2 for `drill_notes`, 1 and 1 for `drill_links`, 64 and 64 for `embeddings`. A vector index named under `warnings` is recorded and is not a failure |
+| 6 | exit 0, `"success": true`, `"differences": []`, `hades` in `closed_to`. Under `collections`, `expected` and `found` are 2 and 2 for `drill_notes`, 1 and 1 for `drill_links`, 64 and 64 for `embeddings`. `"warnings": []`: a vector index named there did not come back, and the drill has not passed |
 | 7 | the command fails, and the error is ArangoDB's refusal (401 or 403), not one that says a proxy refused |
-| 8 | `the first note`, `drill_graph`, `64`. Record what `index-status` says |
+| 8 | `the first note`, `drill_graph`, `64`. `index-status` names the same `index` as in step 1 and says `"training_state": "ready"`. ArangoDB trains it again after the restore, so if it says something else, ask again for up to two minutes |
 | 9 | exit 2, and the text says `the database 's33_drill_restored' exists, and a restore goes only into a new one` |
 | 10 | exit 0 and `"stale": []`. Then exit 1, with every database that exists now under `stale`, `s33_drill_restored` too. Then exit 0 and the line `HADES backup: hades-backup.service failed. Last run <run>: 0 of <n> databases failed. Run "hades-backup check" on the backend host.` With `HADES_BACKUP_NOTIFY` set, the receiver gets that line too, and `sent` is true |
 | 11 | `{"error":false,"code":200,"result":true}` |
@@ -1190,6 +1194,8 @@ happens.
 - **The units under a real systemd.** Do they load with no warning in the journal?
   Does each timer fire at its time? Does the notify command work inside the
   sandbox ([The alarm](#the-alarm))? In step 10 it runs outside it.
+- **A disk that hangs.** The script does not wait for it, and a test shows that. It is
+  not known whether systemd can set up the alert unit's sandbox while a mount hangs.
 
 ## 7. Limits
 

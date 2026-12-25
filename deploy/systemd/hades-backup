@@ -47,6 +47,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -83,6 +84,8 @@ MADE_BY = "hades-backup"
 # How a refusal speaks of that file. What was typed there is never shown (s33).
 ROOT_PASSWORD_FILE = "the file named with --root-password-file"
 NOTIFY_SECONDS = 60
+# How long an alert waits for the status file, on a disk that may be what failed.
+STATUS_SECONDS = 10
 # How long a run waits for a server that does not answer, and how often it asks.
 ANSWER_SECONDS = 60
 ANSWER_EVERY_SECONDS = 3
@@ -1200,7 +1203,9 @@ def settle_export(parent: int, path: Path) -> None:
     fresh, aside = working_names(path)
     if exists(parent, aside.name):
         if exists(parent, path.name) and is_whole_export(parent, path):
-            # Stopped after the swap: the new one is in place.
+            # Stopped after the swap: the new one is in place. Maybe before its
+            # sync, so that comes first here too.
+            os.fsync(parent)
             remove_export(parent, aside)
         else:
             # Stopped between the two renames, or something without a manifest
@@ -1352,8 +1357,6 @@ def set_mark(cfg: Config, database: str, backup: Backup) -> None:
     try:
         with open_checked(cfg.dir) as (_, folder):
             make_folder(folder, MARKS)
-            # Or a power loss could take the new folder with the mark in it.
-            os.fsync(folder)
         write_json(path, {"format": "hades-backup-mark/1", "restored_as": database, "from_database": backup.database,
                           "from_run": backup.run, "started": stamp(now())})
     except (OSError, Refused) as error:
@@ -1516,23 +1519,23 @@ def last_copies(items: list[Backup], existing: set[str]) -> dict[str, str]:
 
 
 def keep_beside_damaged(status: dict, items: list[Backup], doomed: list[Backup], existing: set[str]) -> list[Backup]:
-    """The plan without the older good backups of a gone database whose last one is damaged.
+    """The plan without the good backups of a gone database whose newest one is damaged.
 
     A manifest that can be read says nothing of the dump beside it. Nothing will
-    make another backup of this database, so the last one is read in full before
-    the older ones go (s33). That is once for each: then there is nothing older.
+    make another backup of this database, so the newest one is read in full
+    before any older one goes (s33). If it is damaged all of them stay, also when
+    another one that is kept is whole: a person has to look first.
     """
     for database in sorted({b.database for b in doomed if b.ok} - existing):
         good = [b for b in items if b.ok and b.database == database]
-        whole = False
-        for last in (b for b in good if b not in doomed):
-            with recorded(status, f"runs/{last.run}/{last.path.name}"):
-                found = check_files(last.path)
-                if found["changed"] or found["missing"] or found["extra"]:
-                    raise DumpError("it does not match its manifest")
-                whole = True
+        newest, whole = newest_good(good), False
+        with recorded(status, f"runs/{newest.run}/{newest.path.name}"):
+            found = check_files(newest.path)
+            if found["changed"] or found["missing"] or found["extra"]:
+                raise DumpError("it does not match its manifest")
+            whole = True
         if not whole:
-            log(f"{database!r}: its older backups stay, because no newer one is whole")
+            log(f"{database!r}: all its older backups stay, because the newest one is damaged")
             doomed = [b for b in doomed if b not in good]
     return doomed
 
@@ -1618,9 +1621,15 @@ def check_space(cfg: Config) -> None:
 
 
 def make_folder(parent: int, name: str) -> None:
-    """A private folder inside an open one, unless it is there. open_folder() checks it."""
+    """A private folder inside an open one, unless it is there. open_folder() checks it.
+
+    Its name is on disk after this, or a power loss could take the folder with
+    all that was synced in it (s33). Also when it was there: whoever made it may
+    have been killed before the sync.
+    """
     with contextlib.suppress(FileExistsError):
         os.mkdir(name, 0o700, dir_fd=parent)
+    os.fsync(parent)
 
 
 @contextlib.contextmanager
@@ -1657,9 +1666,13 @@ def make_run_folder(cfg: Config) -> tuple[Path, datetime]:
                 name = started.strftime(RUN_FORMAT)
                 try:
                     os.mkdir(name, 0o700, dir_fd=runs)
-                    return path / "runs" / name, started
                 except FileExistsError:
                     time.sleep(1)
+                    continue
+                # The run deletes old backups at its end. By then its own must not
+                # hang on a name that only the memory holds (s33).
+                os.fsync(runs)
+                return path / "runs" / name, started
 
 
 def dump_database(cfg: Config, password: str, database: str, folder: Path) -> None:
@@ -2394,6 +2407,48 @@ def last_run_sentence(cfg: Config) -> str:
         return "The status file cannot be read."
 
 
+def last_run_in_time(cfg: Config) -> str:
+    """last_run_sentence(), but a disk that hangs cannot hold up the alert (s33).
+
+    A read there may never return, and no signal ends a process in a disk wait.
+    So a child does the read, and this process waits STATUS_SECONDS for its
+    answer and never for its end. A thread would not do: Python waits for it, and
+    a process with a thread in a disk wait does not go away.
+    """
+    unread = "The status file cannot be read."
+    try:
+        answer, given = os.pipe()
+    except OSError:
+        return unread
+    try:
+        child = os.fork()
+    except OSError:
+        os.close(answer)
+        os.close(given)
+        return unread
+    if child == 0:
+        # Always out through _exit(): nothing of the parent's may run twice.
+        try:
+            # A child that stays must not keep the pipes of whoever reads our output.
+            null = os.open(os.devnull, os.O_RDWR)
+            for number in (0, 1, 2):
+                os.dup2(null, number)
+            os.write(given, last_run_sentence(cfg).encode("ascii"))
+        finally:
+            os._exit(0)
+    os.close(given)
+    try:
+        if not select.select([answer], [], [], STATUS_SECONDS)[0]:
+            return "The status file could not be read in time."
+        # One short write, so it comes whole. Nothing at all: the child died.
+        return os.read(answer, 1024).decode("ascii") or unread
+    finally:
+        os.close(answer)
+        with contextlib.suppress(OSError):
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, os.WNOHANG)
+
+
 def send_line(command: str, line: str) -> str | None:
     """Give the line to the notify command, on its stdin. Returns what went wrong.
 
@@ -2417,7 +2472,7 @@ def command_alert(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     """
     if not re.fullmatch(r"[A-Za-z0-9@._:\\-]{1,256}", args.unit):
         raise Refused("the unit name must be 1 to 256 letters, digits and @ . _ : - \\")
-    line = (f"HADES backup: {args.unit} failed. {last_run_sentence(cfg)} "
+    line = (f"HADES backup: {args.unit} failed. {last_run_in_time(cfg)} "
             'Run "hades-backup check" on the backend host.')
     # Always, so the journal has it when nothing is set or the command fails.
     log(line)

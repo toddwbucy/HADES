@@ -21,14 +21,13 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
-import subprocess
 import sys
 import time
 import traceback
 import unittest
 from unittest import mock
 
-from backup_fakes import SCRIPT, load_tool
+from backup_fakes import SCRIPT, load_tool, run_and_stop
 
 NEEDED = ("ARANGO_AUTH_SOCKET", "ARANGO_AUTH_ROOT_PASSWORD", "HADES_BACKUP_CONTRACT_ROOT")
 MARK = {"made_by": "hades-backup"}
@@ -160,8 +159,7 @@ class BackupContract(unittest.TestCase):
     def backup(self, *args, expected=0, as_root=False, **settings):
         """Run the script as a person or a timer would, and return its data."""
         env = self.environment(as_root, settings)
-        done = subprocess.run([sys.executable, str(SCRIPT), *args], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False)
+        done = run_and_stop([sys.executable, str(SCRIPT), *args], env, seconds=COMMAND_SECONDS)
         with contextlib.suppress(FileNotFoundError):
             # Not an empty one: that would be found in every text.
             self.secrets |= {self.password_file.read_text().strip()} - {""}
