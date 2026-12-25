@@ -1289,4 +1289,32 @@ edge_definitions:
         assert_eq!(trained.relation_order[..4], code.relation_order);
         assert_eq!(trained.relation_order[4..], MAP);
     }
+
+    #[test]
+    fn home_yaml_declares_the_summary_outside_every_graph() {
+        // The summary is made from the graph, so a graph that held it would count
+        // it as content. `figures` is a node of no relation (g11, s55).
+        let home = parse(HOME_YAML).unwrap();
+        for (name, field) in [
+            (crate::nav::GROUPS, "revision"),
+            (crate::nav::LINKS, "revision"),
+            ("figures", "parent_key"),
+        ] {
+            let found = home.collections.iter().find(|c| c.name == name);
+            let found = found.unwrap_or_else(|| panic!("home.yaml lacks collection '{name}'"));
+            assert_eq!(found.collection_type, CollectionType::Document, "{name}");
+            assert_eq!(found.lookup_fields, [field], "{name}");
+
+            for edge in &home.edge_definitions {
+                let ends = edge.from_collections.iter().chain(&edge.to_collections);
+                let mut named = ends.chain([&edge.name]);
+                assert!(!named.any(|n| n == name), "{} names {name}", edge.name);
+            }
+            for graph in &home.named_graphs {
+                let mut named = graph.edges.iter();
+                assert!(!named.any(|n| n == name), "{} names {name}", graph.name);
+            }
+            assert!(!home.relation_order.iter().any(|n| n == name), "{name}");
+        }
+    }
 }

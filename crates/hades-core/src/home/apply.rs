@@ -223,7 +223,12 @@ async fn apply_in_turn(
     .await;
 
     let source = match result {
-        Ok(reply) => return Ok(reply),
+        Ok((reply, changed)) => {
+            if changed {
+                crate::nav::mark_old(pool).await;
+            }
+            return Ok(reply);
+        }
         Err(source) => source,
     };
     if let Some(error) = refusal
@@ -257,13 +262,14 @@ impl From<ArangoError> for Stop {
     }
 }
 
-/// Everything between the locks and the commit.
+/// Everything between the locks and the commit. Returns the reply, and whether
+/// the batch changed the map.
 async fn run_batch(
     client: ArangoClient,
     revision: u64,
     ops: &[Op],
     caller: &str,
-) -> Result<Value, Stop> {
+) -> Result<(Value, bool), Stop> {
     // Both sides are the transaction's own client, so no query below can run
     // outside the locks.
     let db = ArangoPool::new(client.clone(), client);
@@ -332,7 +338,8 @@ async fn run_batch(
         }
         write(&db, &stored, &map.rows).await?;
     }
-    Ok(json!({"revision": current, "applied": applied, "unchanged": unchanged}))
+    let reply = json!({"revision": current, "applied": applied, "unchanged": unchanged});
+    Ok((reply, changed))
 }
 
 fn op_name(op: &Op) -> &'static str {

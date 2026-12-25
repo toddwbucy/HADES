@@ -107,7 +107,7 @@ pub fn route_of(name: &str, link: bool) -> &'static str {
 ///
 /// A state nobody writes is read as `drifted`: the row is kept when its file is
 /// gone, and nothing claims that its content is current.
-fn known_state(state: &str) -> &'static str {
+pub(crate) fn known_state(state: &str) -> &'static str {
     super::STATES
         .iter()
         .find(|known| **known == state)

@@ -13,6 +13,7 @@ pub mod graphable;
 pub mod home;
 pub mod ingest_jobs;
 pub mod ingest_routing;
+pub mod nav;
 pub mod persephone;
 pub mod pipeline;
 pub mod reading;
