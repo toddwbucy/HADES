@@ -58,12 +58,23 @@ listening() {
   case "$log" in *'daemon listening'*) return 0 ;; esac
   return 1
 }
-before=$(systemctl show -p InvocationID --value "$unit" 2>/dev/null)
+# A read that works and gives no id is an answer too: the unit had no start. A
+# read that fails is none, and then the start before the restart is not known.
+known=1
+restarted=1
+before=$(systemctl show -p InvocationID --value "$unit" 2>/dev/null) || known=0
 # The unit allows three starts in five minutes. A daemon that used them up is
 # refused every further start until the count is cleared.
 systemctl reset-failed "$unit" 2>/dev/null
-systemctl restart "$unit" || echo "WARNING: the restart command failed"
+systemctl restart "$unit" || { restarted=0; echo "WARNING: the restart command failed"; }
 i=0
+# With neither of the two, the daemon that a later read shows can be the one from
+# before the restart, which still runs the switched files. No later read can tell
+# the two apart, so no answer can count, and waiting for one is of no use.
+if [ "$known" -eq 0 ] && [ "$restarted" -eq 0 ]; then
+  echo "The start before the restart could not be read, so an old start cannot be told from a new one."
+  i=60
+fi
 while [ "$i" -lt 60 ]; do
   if listening "$before"; then
     systemctl is-active "$unit"

@@ -437,6 +437,28 @@ class Runbook(unittest.TestCase):
         self.assertEqual(len(drops), 1)
         self.assertLess(compared, drops[0])
 
+    def test_every_restart_knows_the_start_before_it_or_counts_no_answer(self):
+        # A read that fails gives an empty id, and every start differs from that.
+        # With a restart that fails too, the old start would pass for a new one.
+        read = 'before=$(systemctl show -p InvocationID --value hades-daemon)'
+        found = [(name, line.strip()) for name, body in self.each_block() for line in body if line.strip().startswith(read)]
+        stop = read + ' || { echo "STOP: the daemon\'s state cannot be read. Nothing was restarted."; exit 1; }'
+        self.assertEqual([line for _, line in found], [read + ' || known=no', stop, stop])
+        restarts = [name for name, body in self.each_block() for line in body if 'systemctl restart hades-daemon' in line]
+        self.assertEqual([name for name, _ in found], restarts)
+        # The last resort goes on after a failed read, so it must remember it.
+        block = [line.strip() for line in task_block('D3', 'last-resort')]
+        steps = ['known=yes again=yes', read + ' || known=no',
+                 'sudo -n systemctl restart hades-daemon || { again=no; echo "WARNING: the restart command failed"; }',
+                 'i=0 n=0', 'if [ "$known" = no ] && [ "$again" = no ]; then', 'i=30', 'fi',
+                 'while [ "$i" -lt 30 ]; do']
+        places = [block.index(step) for step in steps[:6]]
+        places.append(block.index('fi', places[-1]))
+        places.append(block.index(steps[-1]))
+        self.assertEqual(places, sorted(places))
+        # Nothing between the two branches of that test and the loop.
+        self.assertEqual(places[-1], places[-2] + 1)
+
     def test_both_looks_at_the_code_name_the_commit_and_the_files_of_the_table(self):
         # Two blocks and one table hold the same list. A file that one of them
         # misses could change with nobody told.
