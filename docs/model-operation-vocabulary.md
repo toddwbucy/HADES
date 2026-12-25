@@ -15,7 +15,7 @@ AI model agents (24-32B Mistral, Qwen, etc.) interact with the HADES knowledge g
 
 > Models never write raw AQL. HADES provides bounded operations that translate internally to database queries. Limited actions = limited damage surface.
 
-The daemon enforces this boundary via `AccessTier` classification on every `DaemonCommand` variant. Commands not in the `Agent` tier are rejected for model sessions.
+The daemon enforces this boundary via `AccessTier` classification on every `DaemonCommand` variant. A model session on the daemon socket is refused every command outside the `Agent` tier. On the MCP endpoint a client may also hold the `Workspace`, `Commit` and `Provisioning` tiers, by its entry in the clients file (section 2).
 
 ### The Catalog Voice
 
@@ -31,9 +31,9 @@ Every text an agent reads from HADES follows from that: tool descriptions, param
 
 ### Catalog Coverage
 
-Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
+Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19, with the four `hades_ws_` rows added for g8. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
 
-`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so no tool lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
+`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so neither lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
 
 | Stored kind | MCP route | Status |
 | --- | --- | --- |
@@ -54,6 +54,10 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `persephone_logs`, `persephone_handoffs`, `persephone_edges` | `db_get` by key only (TaskLog and TaskHandoffShow are agent-tier commands with no MCP tool) | PARTIAL |
 | `smell_specs` | `smell_report` returns the name only | PARTIAL |
 | `compliance_edges` | `smell_report`, at most 100 rows, without `methods`, `summary`, `created_at` | PARTIAL |
+| `hades_ws_workspaces` | `workspace_list` | ROUTE |
+| `hades_ws_entries` | `workspace_state` | ROUTE |
+| `hades_ws_events` | `workspace_history` | ROUTE |
+| `hades_ws_proposals` | `db_get` by key only (the collection is made with the other three, and nothing writes a row to it yet) | PARTIAL |
 | `hades_workspace`, `hades_setup` | `db_get` by key only | PARTIAL |
 | Batch and ingest checkpoint files | none: files on the host, not database rows | NO ROUTE |
 | graph-embed checkpoints and model files | none: files on the host (GraphEmbedEmbed and GraphEmbedNeighbors have no MCP tool) | NO ROUTE |
@@ -75,11 +79,22 @@ Every daemon command is classified into exactly one tier:
 
 | Tier | Who | What | Count |
 |------|-----|------|-------|
-| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality | 36 |
-| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 9 |
-| **Internal** | Any caller | System diagnostics, health checks — not part of model vocabulary | 5 |
+| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality | 43 |
+| **Workspace** | A client with its own database account, and an agent of one | Writes that land only in the four workspace collections | 1 |
+| **Commit** | A client with its own database account | Erasing a workspace | 1 |
+| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals | 7 |
+| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 19 |
+| **Internal** | Admin sessions on the daemon socket | System diagnostics, health checks — not part of model vocabulary | 6 |
 
-**Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects `Admin` commands from agent sessions with `WriteDenied`.
+The counts are the code's, 77 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
+
+**Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects a command whose tier the connection does not hold with `ACCESS_DENIED`.
+
+**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 37 MCP tools, ten are refused to it:
+
+- `workspace_delete`, which is `Commit` tier.
+- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start` and `reading_propose`, which are `Provisioning` tier.
+- `task_create` and `task_update`, which are `Agent` tier and write the task board.
 
 ---
 
@@ -130,7 +145,7 @@ Every daemon command is classified into exactly one tier:
 
 ### 3.6 Task Management
 
-Models manage their own work through the full task lifecycle:
+Models manage their own work through the full task lifecycle. An agent's credential (section 2) is refused the ten that write: `task.create`, `task.update`, `task.close`, `task.start`, `task.review`, `task.approve`, `task.block`, `task.unblock`, `task.handoff` and `task.dep`.
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
@@ -160,7 +175,24 @@ Models manage their own work through the full task lifecycle:
 | `smell.check` | `path`, `verbose?` | Smell violations found | Check file against smell rules |
 | `smell.verify` | `path`, `claims[]` | Verification results | Verify compliance claims (CS-NN format) |
 | `smell.report` | `path` | Full compliance report | Generate compliance report with embeddings |
-| `link_code_smell` | `source_id`, `smell_id`, `enforcement`, `methods[]`, `summary?` | Created edge | Link document to smell compliance node |
+| `link_code_smell` | `source_id`, `smell_id`, `enforcement`, `methods[]`, `summary?` | Created edge | Link document to smell compliance node. Refused to an agent's credential |
+
+### 3.8 Workspaces
+
+A workspace is scratch space in a database, and nothing in one is in the graph (g8). It holds items (a pointer to a row, with an optional excerpt), pins (a pointer with a note and a seen flag) and notes (text on the workspace or on another entry). Each operation has its own MCP tool. The params, limits and refusals are in [daemon-protocol.md](daemon-protocol.md#commands--workspace).
+
+| Command and tier | MCP tools | What they do |
+|---------|-----------|---------|
+| `workspace.read`, Agent | `workspace_list`, `workspace_state`, `workspace_history` | The workspaces of a database, the entries of one, the events of one |
+| `workspace.write`, Workspace | `workspace_create`, `workspace_rename`, `workspace_add`, `workspace_change`, `workspace_remove`, `workspace_discard`, `workspace_restore` | Write a workspace, in the caller's own database |
+| `workspace.decide`, Commit | `workspace_delete` | Erase a discarded workspace. Refused to an agent's credential |
+
+- A pointer names an existing row of the same database as `collection/key`. Collections whose names start with `_` or `hades_` are refused, and so is a collection or key that cannot be a request path segment, such as the key `.` or `..`. A pointer is stored as written.
+- Each write is recorded with the credential that made it, its role and the user it acts for. No argument sets them.
+- One call adds 1 to 100 entries and holds at most 256 KiB. A workspace holds at most 5000 live entries. A read reply ends early at 1 MiB.
+- A `request_id` is remembered for the credential with the event of the call, across every workspace tool and every workspace. The same call again returns the first result, and the same id with other arguments is refused with `CONFLICT`. A call that changes nothing leaves its id unremembered. Deleting a workspace forgets the ids of its earlier writes.
+- No tool brings a removed entry back.
+- A delete that passes 33554432 bytes of changes, the size of one transaction, is refused and erases nothing.
 
 ---
 
@@ -194,7 +226,7 @@ All agent-tier operations translate to AQL **server-side**, with parameterized q
 
 ## 5. Internal Operations (System Diagnostics)
 
-Available to any caller but not part of the model vocabulary — models don't need these:
+Not part of the model vocabulary — models don't need these. A command of the `Internal` tier needs an admin session on the daemon socket:
 
 | Command | Purpose |
 |---------|---------|
@@ -281,8 +313,9 @@ All other names use standard vocabulary that models handle well:
 
 ## 8. Implementation Reference
 
-- **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`)
-- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 50 variants
+- **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`, `Provisioning`, `Workspace`, `Commit`)
+- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 77 variants
+- **Write scope**: `DaemonCommand::write_scope()` — whether a command writes nothing, only the workspace collections, or anything else. It holds an agent's credential to the workspace collections
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
