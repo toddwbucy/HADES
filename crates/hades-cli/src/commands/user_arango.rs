@@ -662,6 +662,31 @@ pub(crate) fn gives_access(grant: Grant) -> bool {
     matches!(grant, Grant::Rw | Grant::Ro)
 }
 
+/// The grant through which an account reaches a database (s35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Its explicit one there.
+    Own(Grant),
+    /// The one on `*`.
+    Default(Grant),
+    /// `rw` on `_system`.
+    System,
+}
+
+/// How an account with these grants reaches `database`, or `None` when it does
+/// not. Only without an explicit grant there do the other two count, so an
+/// explicit `none` always closes it: `server_an_explicit_none_wins_over_the_default_grant`
+/// and the contract walk pin that.
+pub(crate) fn reach(grants: &BTreeMap<String, Grant>, database: &str) -> Option<Reach> {
+    match (holds(grants, database), holds(grants, EVERY_DATABASE)) {
+        (Grant::Unset, Grant::Rw) => Some(Reach::Default(Grant::Rw)),
+        // Named before a `ro` on `*`, because it gives more.
+        (Grant::Unset, _) if holds(grants, SYSTEM) == Grant::Rw => Some(Reach::System),
+        (Grant::Unset, Grant::Ro) => Some(Reach::Default(Grant::Ro)),
+        (own, _) => gives_access(own).then_some(Reach::Own(own)),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use std::cell::RefCell;
@@ -674,10 +699,10 @@ pub(crate) mod testing {
     /// ArangoDB in memory. What it does is what the contract walk in this
     /// file's tests shows the server doing.
     ///
-    /// What the walk does not pin, so this fake's answer is unproven: access
-    /// through `*`. The walk pins that a grant on `*` is stored and read back.
-    /// It never logs in through one, and it never tries `*` = `none` beside `rw`
-    /// on `_system`, which gives access here.
+    /// Access through `rw` on `*` is pinned by
+    /// `server_an_explicit_none_wins_over_the_default_grant`. What no test pins,
+    /// so this fake's answer is unproven: access through `ro` on `*`, and `*` =
+    /// `none` beside `rw` on `_system`, which gives access here.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -2073,6 +2098,48 @@ mod tests {
             let arango = as_root(&fx).await;
             let (svc, pre, plain) = (fx.name("svc"), fx.name("pre"), fx.name("plain"));
             grant_before_database(&arango, &svc, &pre, &plain).await;
+        })
+        .await;
+    }
+
+    /// `remove` and `transfer` shut out an account that gets in through `*` with
+    /// an explicit `none` on the one database. That rests on these answers (s35).
+    async fn none_beats_the_default<B: UserBackend>(arango: &B, account: &str, dbs: [&str; 2]) {
+        let password = Password::new("fake-pw-default");
+        arango.create_account(account, &password).await.unwrap();
+        for database in dbs {
+            arango.create_database(database).await.unwrap();
+        }
+        let [closed, open] = dbs;
+        arango.set_grant(account, "*", Grant::Rw).await.unwrap();
+        for database in dbs {
+            let reached = arango.login_works(account, &password, database).await;
+            assert!(reached.unwrap(), "`*` does not open '{database}'");
+        }
+        let set = arango.set_grant(account, closed, Grant::None).await;
+        set.unwrap();
+        let reached = arango.login_works(account, &password, closed).await;
+        assert!(!reached.unwrap(), "`none` does not close '{closed}'");
+        // Only that one: the default grant is as it was.
+        let reached = arango.login_works(account, &password, open).await;
+        assert!(reached.unwrap(), "'{open}' is closed too");
+        let grants = arango.explicit_grants(account).await.unwrap();
+        assert_eq!(holds(&grants, "*"), Grant::Rw);
+        assert_eq!(holds(&grants, closed), Grant::None);
+        assert_eq!(holds(&grants, open), Grant::Unset);
+    }
+
+    #[tokio::test]
+    async fn the_fake_lets_an_explicit_none_win_over_the_default() {
+        none_beats_the_default(&FakeArango::new(), "reader", ["closed_kb", "open_kb"]).await;
+    }
+
+    #[tokio::test]
+    async fn server_an_explicit_none_wins_over_the_default_grant() {
+        with_auth_server("nonewins", |fx| async move {
+            let arango = as_root(&fx).await;
+            let (closed, open) = (fx.name("closed"), fx.name("open"));
+            none_beats_the_default(&arango, &fx.name("u"), [&closed, &open]).await;
         })
         .await;
     }

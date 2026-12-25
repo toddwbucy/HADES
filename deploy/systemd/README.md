@@ -411,13 +411,18 @@ Most other refusals of a second run that need this say so and print the command.
 since. Clear the setup the same way, keep what has the name, and use another one.
 
 The clearing drops no database. Its report names under `left_for_the_operator` what it
-could not prove to be the setup's. An entry has one of three forms:
+could not prove to be the setup's. An entry has one of four forms:
 
 - `account 'x' holds ... on database 'y'` is about a grant. The account belongs to
   another user. **Never delete it.** Set the grant to `none` (see **Put a grant right**
   below). A `transfer` that stopped may have left it. If that user is to have the
   database, run that transfer again after this: it sets the grant itself. It is refused
   when it cannot use the mark of the database, and then the grant stays `none`.
+- `account 'x' reaches database 'y': it holds ...` is also about another user's account.
+  **Never delete it.** It has no grant on the database itself and gets in through its
+  grant on `*`, which covers every database without its own, or through `rw` on
+  `_system`. No `hades user` command gives such a grant. Set `none` for the account on
+  this one database, in the same way.
 - `account 'x'` is an account that the stopped setup may have made.
 - `database 'y'` is a database that the stopped setup may have made.
 
@@ -546,7 +551,8 @@ curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X PUT -H 'Content-Ty
 
 The path names the account, then the database. `hades` is the shared account here: with
 another `--service-account`, put that name there. The other grants are `ro` and `rw`.
-Where a line says `expected no grant`, set `none`.
+Where a line says `expected no grant`, set `none`. An explicit `none` on one database
+closes it also to an account that gets in through a grant on `*` or on `_system`.
 Always set a grant and never remove the shared account's: without an explicit grant it
 has full access through `_system`.
 
@@ -560,7 +566,8 @@ hades user transfer --db laptop_kb --to desk --new --tier provision --token-file
 Then carry the token over, delete the file and restart the daemon, as after `add`. The
 new user is made first. Then the old one loses its access before the new one gets any.
 The old user keeps its account and its entry and holds no database, so every call it
-makes is refused. Remove it when it is no longer needed.
+makes is refused. Remove it when it is no longer needed. Any other user in the clients
+file whose account reaches the database gets an explicit `none` on it.
 Leave out `--new`, `--tier` and `--token-file` when `desk` is already a user that holds
 no database.
 
@@ -624,7 +631,13 @@ the daemon. If no client is left, it does not start until one is added.
 
 HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
 `none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
-unless the report names another account that does. The command writes
+unless the report names another account that does. When another user in the clients file
+reaches it, the command sets an explicit `none` for that account on this one database,
+also when the access comes from a grant on `*` or from `rw` on `_system`. It does so
+only when it can read the mark and the mark names no other owner. If not, the report
+names the account. The grants on `*` and `_system` are not changed, and `list` shows them
+under `differs`. The command looks at no account that the clients file does not name. It
+writes
 `/etc/hades/users/laptop_kb.left.json`, the left-database record. It is how `transfer`
 and `list` find the database later, so do not delete it while the database is there. If
 you drop the database by hand, delete the record too, or `list` goes on naming it.

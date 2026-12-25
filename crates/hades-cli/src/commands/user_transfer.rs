@@ -708,6 +708,33 @@ mod tests {
         }
     }
 
+    /// A third user that gets in through `*` or `_system` gets an explicit
+    /// `none` on this one database, also when all the rest is done already.
+    #[tokio::test]
+    async fn a_transfer_shuts_out_a_user_whose_access_is_inherited() {
+        for on in ["*", "_system"] {
+            for moved_before in [false, true] {
+                let fx = two_users().await;
+                fx.add_without_database("reader").await.unwrap();
+                if moved_before {
+                    fx.transfer("laptop_kb", "desk").await.unwrap();
+                }
+                let stray = (*fx.arango).set_grant("reader", on, Grant::Rw);
+                stray.await.unwrap();
+                fx.arango.clear();
+                assert!(fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+                let writes = fx.arango.writes();
+                let closed = writes.iter().filter(|w| w.contains(" reader "));
+                let closed: Vec<_> = closed.collect();
+                assert_eq!(closed, ["set_grant reader laptop_kb none"], "{on}");
+                assert_eq!(fx.arango.grant("reader", on), Grant::Rw);
+                fx.assert_finished("desk", "laptop_kb");
+                // Nothing is left to do, though that grant is still there.
+                assert!(!fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+            }
+        }
+    }
+
     /// The same command to the present owner takes a stopped transfer back.
     #[tokio::test]
     async fn a_stopped_transfer_can_be_taken_back() {

@@ -15,7 +15,8 @@ use super::mcp_clients::{ClientsDoc, valid_name};
 use super::user::{Admin, may_be_a_users_account};
 use super::user_add::refusal;
 use super::user_arango::{
-    Grant, Mark, UserBackend, mark_is_invalid, mark_is_known_unwritten, mark_write_was_refused,
+    Grant, Mark, Reach, UserBackend, mark_is_invalid, mark_is_known_unwritten,
+    mark_write_was_refused,
 };
 use super::user_store::{AddStep, LEFT_FORMAT, LeftDatabase, SetupRecord, check_database_name};
 
@@ -44,7 +45,8 @@ pub(crate) struct RemoveOutcome {
 
 #[derive(Debug)]
 pub(crate) struct Left {
-    /// `account 'x'`, `database 'x'`, or `account 'x' holds rw on database 'y'`.
+    /// `account 'x'`, `database 'x'`, `account 'x' holds rw on database 'y'`, or
+    /// `account 'x' reaches database 'y': ...` for access that is inherited.
     pub what: String,
     /// Why it was left, as a sentence without its full stop.
     pub why: String,
@@ -251,12 +253,30 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         let others = admin
             .others_with_access(&self.doc, database, &[self.name])
             .await?;
-        for (account, grant) in others {
+        for (account, reach) in others {
+            let inherited = |held: String| {
+                (
+                    format!(
+                        "account '{account}' reaches database '{database}': it holds {held}, and \
+                         no grant on the database itself"
+                    ),
+                    "No `hades user` command gives such a grant",
+                )
+            };
+            let (what, cause) = match reach {
+                Reach::Own(grant) => (
+                    format!("account '{account}' holds {grant} on database '{database}'"),
+                    "A transfer that stopped may have left this one",
+                ),
+                Reach::Default(grant) => inherited(format!("{grant} on every database by default")),
+                Reach::System => inherited("rw on '_system'".into()),
+            };
             self.leave(
-                format!("account '{account}' holds {grant} on database '{database}'"),
-                "The mark of the database does not name the removed user, so no grant was \
-                 changed. A transfer that stopped may have left this one"
-                    .into(),
+                what,
+                format!(
+                    "The mark of the database does not name the removed user, so no grant was \
+                     changed. {cause}"
+                ),
             );
         }
         Ok(())
@@ -304,6 +324,8 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         }
         if mark.owner.as_deref().is_none_or(|owner| owner == self.name) {
             // A transfer that stopped before the mark leaves its target here.
+            // Another user can also get in through `*` or `_system`. The
+            // explicit `none` closes this one database, and that grant stays.
             let others = self
                 .admin
                 .others_with_access(&self.doc, database, &[self.name])
@@ -624,6 +646,88 @@ mod tests {
             assert_eq!(fx.arango.writes(), ["delete_account laptop"], "{mark}");
             assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::Rw);
             assert_no_files(&fx);
+        }
+    }
+
+    // ── access through a grant that is not on the database ─────────
+
+    /// `laptop` with its database, and `reader` with none that holds `grant` on
+    /// `on`. The log is empty.
+    async fn beside_a_reader_with(on: &str, grant: Grant) -> Fx {
+        let fx = finished().await;
+        fx.add_without_database("reader").await.unwrap();
+        (*fx.arango).set_grant("reader", on, grant).await.unwrap();
+        fx.arango.clear();
+        fx
+    }
+
+    async fn reader_reaches(fx: &Fx) -> bool {
+        let login = fx.password("reader");
+        let reached = (*fx.arango).login_works("reader", &login, "laptop_kb");
+        reached.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn remove_shuts_out_a_user_whose_access_is_inherited() {
+        for (on, grant) in [("*", Grant::Rw), ("*", Grant::Ro), ("_system", Grant::Rw)] {
+            let fx = beside_a_reader_with(on, grant).await;
+            assert!(reader_reaches(&fx).await, "{on}");
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert!(!reader_reaches(&fx).await, "{on}");
+            // One explicit `none`, and the grant it came from is as it was.
+            assert_eq!(
+                fx.arango.writes(),
+                [
+                    "delete_account laptop",
+                    "set_grant reader laptop_kb none",
+                    "write_mark laptop_kb",
+                ],
+                "{on}"
+            );
+            assert_eq!(fx.arango.grant("reader", on), grant);
+            assert!(outcome.left().is_empty(), "{:?}", outcome.left());
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_leaves_a_grant_that_gives_no_access() {
+        // An explicit `none` wins over `*`, and `ro` on `_system` reaches only
+        // `_system`.
+        let refused = beside_a_reader_with("*", Grant::Rw).await;
+        let none = (*refused.arango).set_grant("reader", "laptop_kb", Grant::None);
+        none.await.unwrap();
+        let system = beside_a_reader_with("_system", Grant::Ro).await;
+        for fx in [refused, system] {
+            assert!(!reader_reaches(&fx).await);
+            fx.remove("laptop").await.unwrap();
+            let writes = ["delete_account laptop", "write_mark laptop_kb"];
+            assert_eq!(fx.arango.writes(), writes);
+        }
+    }
+
+    /// The mark does not let this command change a grant, so it says through
+    /// which one the account gets in.
+    #[tokio::test]
+    async fn inherited_access_to_a_database_with_an_unusable_mark_is_named() {
+        for (on, grant, shown) in [
+            ("*", Grant::Rw, "rw on every database by default"),
+            ("*", Grant::Ro, "ro on every database by default"),
+            ("_system", Grant::Rw, "rw on '_system'"),
+        ] {
+            let fx = beside_a_reader_with(on, grant).await;
+            fx.arango.break_mark("laptop_kb");
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert_eq!(
+                outcome.left(),
+                [format!(
+                    "account 'reader' reaches database 'laptop_kb': it holds {shown}, and no \
+                     grant on the database itself"
+                )]
+            );
+            let why = &outcome.left_for_the_operator[0].why;
+            assert!(why.contains("so no grant was changed"), "{why}");
+            assert!(!why.contains("transfer that stopped"), "{why}");
+            assert_eq!(fx.arango.writes(), ["delete_account laptop"]);
         }
     }
 

@@ -15,7 +15,7 @@ use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
 use super::output::{self, OutputFormat};
 use super::user_add::{AddOutcome, AddRequest, add, refusal};
 use super::user_arango::{
-    Grant, MARK_COLLECTION, RootArango, UserBackend, gives_access, holds, refuse_proxy_socket,
+    MARK_COLLECTION, Reach, RootArango, UserBackend, reach, refuse_proxy_socket,
 };
 use super::user_list::{list, list_notices};
 use super::user_remove::{RemoveOutcome, remove};
@@ -229,27 +229,28 @@ impl<B: UserBackend> Admin<'_, B> {
         check_entries(doc, &self.clients_file, &self.service_account)
     }
 
-    /// The accounts of the users in `doc` that hold a grant with access on
-    /// `database`, and that grant, without the users in `keep`.
+    /// The accounts of the users in `doc` that reach `database`, and through
+    /// which grant, without the users in `keep`.
     ///
     /// A transfer that stopped before the mark leaves its target with `rw`.
     /// When the database then goes elsewhere, no file says so any more, and
-    /// only the grants show it (s35).
+    /// only the grants show it. A grant on `*`, or `rw` on `_system`, opens the
+    /// database too, and an explicit `none` there is what closes it (s35).
     pub(crate) async fn others_with_access(
         &self,
         doc: &ClientsDoc,
         database: &str,
         keep: &[&str],
-    ) -> Result<Vec<(String, Grant)>> {
+    ) -> Result<Vec<(String, Reach)>> {
         let mut found = Vec::new();
         for entry in doc.entries() {
             if let Some(account) = &entry.arango_user
                 && !keep.contains(&entry.name.as_str())
                 && self.arango.account_exists(account).await?
             {
-                let grant = holds(&self.arango.explicit_grants(account).await?, database);
-                if gives_access(grant) {
-                    found.push((account.clone(), grant));
+                let grants = self.arango.explicit_grants(account).await?;
+                if let Some(reach) = reach(&grants, database) {
+                    found.push((account.clone(), reach));
                 }
             }
         }
@@ -1028,6 +1029,7 @@ mod tests {
 
     use super::testing::Fx;
     use super::*;
+    use crate::commands::user_arango::Grant;
     use crate::commands::user_arango::testing::FakeArango;
     use crate::commands::user_remove::Left;
 
