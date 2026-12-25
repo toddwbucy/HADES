@@ -1098,7 +1098,10 @@ async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str)
 /// to ArangoDB as its user's account, so the database would let `a-agent` do
 /// everything `a` can. The tier check and the agent's gate in `handle_request`
 /// are the only wall between an agent and its user's graph, and this test is
-/// the end-to-end proof of that wall. It needs a server with logins on, so only
+/// the end-to-end proof of that wall. Provisioning is off on this endpoint: that
+/// an agent never holds it where it is on is proven by the unit test
+/// `an_agent_never_provisions_or_decides_whatever_its_entry_holds` in
+/// `mcp_clients.rs`. This test needs a server with logins on, so only
 /// `test_isolated_database.py --accounts` runs it for real.
 #[tokio::test]
 async fn account_wall_workspace_over_mcp() {
@@ -1448,34 +1451,36 @@ async fn account_wall_workspace_over_mcp() {
             );
         }
 
-        // 9. The id alone opens nothing from B's side.
-        refused(
-            &b_agent,
-            &mut seen,
-            "workspace_state",
-            json!({"workspace": id}),
-            "NOT_FOUND",
-            &format!("document not found: hades_ws_workspaces/{id}"),
-        )
-        .await;
-
-        // 10. Nor does A's database by name, which the pool lookup refuses in
-        // plain text before any login is used.
-        let foreign = call(
-            &b_agent,
-            &mut seen,
-            "workspace_list",
-            json!({"db": fx.a.database}),
-        )
-        .await;
-        assert_eq!(foreign["isError"], true, "{foreign}");
-        assert_eq!(
-            foreign["content"][0]["text"],
-            format!(
-                "database '{}' is not held for this client (held: {})",
-                fx.a.database, fx.b.database
+        for mcp in [&b, &b_agent] {
+            // 9. The id alone opens nothing from B's side.
+            refused(
+                mcp,
+                &mut seen,
+                "workspace_state",
+                json!({"workspace": id}),
+                "NOT_FOUND",
+                &format!("document not found: hades_ws_workspaces/{id}"),
             )
-        );
+            .await;
+
+            // 10. Nor does A's database by name, which the pool lookup refuses
+            // in plain text before any login is used.
+            let foreign = call(
+                mcp,
+                &mut seen,
+                "workspace_list",
+                json!({"db": fx.a.database}),
+            )
+            .await;
+            assert_eq!(foreign["isError"], true, "{foreign}");
+            assert_eq!(
+                foreign["content"][0]["text"],
+                format!(
+                    "database '{}' is not held for this client (held: {})",
+                    fx.a.database, fx.b.database
+                )
+            );
+        }
         // B's reads made nothing there either.
         for name in COLLECTIONS {
             assert!(collection_is_absent(&b_db, name).await, "B has {name}");
@@ -1534,7 +1539,11 @@ async fn account_wall_workspace_over_mcp() {
         );
 
         // 12. The task board is agent tier, so only the agent's gate refuses
-        // this one.
+        // this one. `task_create` never makes its collection, so it is made
+        // here: without the gate the call would then store a task.
+        crud::create_collection(&a_pool, "persephone_tasks", Some(2))
+            .await
+            .unwrap();
         refused(
             &a_agent,
             &mut seen,
@@ -1548,7 +1557,8 @@ async fn account_wall_workspace_over_mcp() {
             ),
         )
         .await;
-        assert!(collection_is_absent(&a_db, "persephone_tasks").await);
+        let tasks = crud::count_collection(&a_pool, "persephone_tasks").await;
+        assert_eq!(tasks.unwrap(), 0, "the refused call stored a task");
 
         // 13. The user deletes it, on the same login: three entries, and the
         // five events above. One event is left, and it records the delete.
