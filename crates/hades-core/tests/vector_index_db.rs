@@ -224,6 +224,65 @@ async fn force_builds_below_the_bar_and_replaces_an_index_hades_did_not_name() {
     .await;
 }
 
+/// Which of two ready indexes stays goes by the number in the id, the greatest
+/// one. A forced rebuild wins over the index it replaces only as long as the
+/// server gives a later index a greater number (s32).
+#[tokio::test]
+async fn a_later_index_has_a_greater_id() {
+    with_temp_db("vector_order", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 64).await;
+        let make = async |n_lists| {
+            let spec = VectorIndexSpec {
+                name: None,
+                field: VECTOR_FIELD,
+                dimension: DIM as u32,
+                n_lists,
+                default_n_probe: 1,
+                metric: VectorMetric::Cosine,
+                in_background: false,
+                request_timeout: None,
+            };
+            let made = index::create_vector_index(&pool, EMBEDDINGS, &spec).await;
+            let id = made.unwrap().id;
+            let number: u64 = id.split_once('/').unwrap().1.parse().unwrap();
+            (id, number)
+        };
+        let (_, first) = make(2).await;
+        let (second_id, second) = make(4).await;
+        assert!(second > first, "{first} then {second}");
+        // Also once the greatest one is gone.
+        index::drop_index(&pool, &second_id).await.unwrap();
+        let (_, third) = make(8).await;
+        assert!(third > second, "{second} then {third}");
+    })
+    .await;
+}
+
+/// The new index has the definition of the old one here, only the name differs.
+/// Whether the server makes it beside the old one or hands the old one back,
+/// the end is the same (s32).
+#[tokio::test]
+async fn a_forced_rebuild_at_an_unchanged_count_leaves_one_index() {
+    with_temp_db("vector_again", Fixtures::Empty, |pool| async move {
+        embeddings(&pool, 64).await;
+        let old = ensure(&pool, false).await;
+        assert_eq!(told(&old), ("built", None));
+
+        let new = ensure(&pool, true).await;
+        assert_eq!(told(&new), ("rebuilt", None));
+        assert_ne!(new.index, old.index);
+        assert_eq!(names(&pool).await, [new.index.unwrap()]);
+        assert_eq!(counts(&pool).await, [Some(64)]);
+        let status = vector_index::status(&pool, &cfg(64), EMBEDDINGS)
+            .await
+            .unwrap();
+        // A server before 3.12.9 reports no state.
+        let state = status.training_state.as_deref().unwrap_or("ready");
+        assert_eq!((state, status.action), ("ready", Action::Keep));
+    })
+    .await;
+}
+
 /// The way to an embedder of another dimension, as the deployment notes give it:
 /// an index fixes the vector length, and only an empty collection loses it (s32).
 #[tokio::test]
