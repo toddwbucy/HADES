@@ -2587,6 +2587,8 @@ impl HadesMcpServer {
         let operation = WriteOp::Create {
             name: a.name,
             purpose: a.purpose.unwrap_or_default(),
+            palette: None,
+            palette_version: None,
         };
         self.run(
             "workspace_create",

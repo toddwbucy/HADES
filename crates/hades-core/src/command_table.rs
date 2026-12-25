@@ -640,6 +640,13 @@ async fn an_agent_reads_and_writes_its_workspace() {
             "POST cursor",
         ),
         (create(), CREATE_BEGINS),
+        (
+            request(
+                "workspace.write",
+                r#"{"request_id":"r","operation":{"op":"create","name":"n","palette":"lab-notes"}}"#,
+            ),
+            CREATE_BEGINS,
+        ),
     ] {
         assert_eq!(
             code(agent(), request.clone()).await,

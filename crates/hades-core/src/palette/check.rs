@@ -17,11 +17,7 @@ pub fn check(palette: &Palette) -> Result<(), PaletteError> {
     let name = &palette.palette;
     let kinds = &palette.kinds;
 
-    if !is_name(name, MAX_NAME_BYTES, '-') {
-        return refuse(format!(
-            "a palette name is 1 to {MAX_NAME_BYTES} lowercase letters, digits and hyphens, and starts with a letter"
-        ));
-    }
+    check_name(name)?;
     if palette.version == 0 {
         return refuse("a palette version is a whole number from 1");
     }
@@ -107,6 +103,17 @@ pub fn check(palette: &Palette) -> Result<(), PaletteError> {
     if !kinds.iter().any(|kind| kind.effect == Effect::Nothing) {
         return refuse(format!(
             "palette '{name}' has no kind with the effect 'nothing'"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `name` can be a palette's name. A workspace call names a palette too
+/// (s52), and it is held to this rule before anything is read.
+pub fn check_name(name: &str) -> Result<(), PaletteError> {
+    if !is_name(name, MAX_NAME_BYTES, '-') {
+        return refuse(format!(
+            "a palette name is 1 to {MAX_NAME_BYTES} lowercase letters, digits and hyphens, and starts with a letter"
         ));
     }
     Ok(())

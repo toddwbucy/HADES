@@ -116,6 +116,11 @@ pub enum HandlerError {
     #[error("document not found: {collection}/{key}")]
     DocumentNotFound { collection: String, key: String },
 
+    /// The palette of a workspace was asked for, and it named none and the
+    /// database has no default to read it as (s52).
+    #[error("database '{database}' holds no palette")]
+    NoPalette { database: String },
+
     /// The node exists but has no structural embedding.
     #[error("no structural embedding for {node_id} — run 'hades graph-embed train' first")]
     NoEmbedding { node_id: String },
@@ -1160,8 +1165,8 @@ pub enum AccessTier {
     /// grant exactly this: a scratch surface to write on, and no write to the
     /// graph.
     Workspace,
-    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
-    /// holds only the second.
+    /// Deciding a proposal, erasing a workspace (g8), and changing a workspace's
+    /// palette (s52). The first is not built yet.
     ///
     /// Separated from [`AccessTier::Workspace`] because the two go to different
     /// credentials: an agent writes a workspace, and only the credential that
@@ -1207,7 +1212,8 @@ impl DaemonCommand {
     /// **Workspace** — writes that land only in the four workspace collections:
     /// - `workspace.write`
     ///
-    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// **Commit** — deciding a proposal, erasing a workspace, and changing its
+    /// palette:
     /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:

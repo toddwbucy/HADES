@@ -33,6 +33,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `config/palettes/`, with `graph-relation` as the default. They are built into
   the binary and applied right after the schema. A database that exists already
   gets them with `schema palette`.
+- A workspace names its palette (s52). `workspace.write` `create` takes an
+  optional `palette` and `palette_version`, and a workspace made without them
+  gets the database's default. `workspace.read` gains `palette` and
+  `palette_list`, and `workspace.decide` gains `palette_set`, which an agent's
+  credential is refused. `list`, `state` and the two receipts say the palette.
+  These are daemon operations, not MCP tools yet. See `docs/daemon-protocol.md`.
 - `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
   server cuts the part, so each call costs the daemon one bounded reply.

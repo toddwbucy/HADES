@@ -11,7 +11,11 @@ use hades_core::dispatch::{
 use hades_core::graph::RuntimeSchema;
 use hades_core::palette::{self, Held, Palette, PaletteError};
 use hades_core::schema_apply::{self, ApplyOptions};
+use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
+use hades_core::workspace::{
+    self, Caller, CallerRole, DecideRequest, ReadRequest, WORKSPACES, WriteRequest,
+};
 use serde_json::{Value, json};
 
 const FOURTH: &str = include_str!("fixtures/palette_fourth.yaml");
@@ -335,6 +339,342 @@ async fn a_database_with_no_schema_is_refused() {
             assert_eq!(collections.iter().any(|c| c.name == "hades_schema"), made);
         }
         assert!(all_rows(&pool).await.is_empty());
+    })
+    .await;
+}
+
+// The palette of a workspace.
+
+fn person() -> Option<Caller> {
+    Some(Caller {
+        name: "laptop".into(),
+        role: CallerRole::Person,
+        user: Some("laptop".into()),
+    })
+}
+
+async fn try_write(
+    pool: &ArangoPool,
+    request_id: &str,
+    operation: Value,
+) -> Result<Value, HandlerError> {
+    let request = json!({"request_id": request_id, "operation": operation});
+    let mut request: WriteRequest = serde_json::from_value(request).unwrap();
+    request.caller = person();
+    workspace::write(pool, request).await
+}
+
+async fn try_set(
+    pool: &ArangoPool,
+    request_id: &str,
+    workspace: &str,
+    name: &str,
+    version: Option<u32>,
+) -> Result<Value, HandlerError> {
+    let request = json!({"request_id": request_id, "operation": {
+        "op": "palette_set", "workspace": workspace, "palette": name, "palette_version": version,
+    }});
+    let mut request: DecideRequest = serde_json::from_value(request).unwrap();
+    request.caller = person();
+    workspace::decide(pool, request).await
+}
+
+async fn try_read(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
+    let request: ReadRequest = serde_json::from_value(json!({"operation": operation})).unwrap();
+    workspace::read(pool, request).await
+}
+
+async fn read(pool: &ArangoPool, op: &str, workspace: &str) -> Value {
+    try_read(pool, json!({"op": op, "workspace": workspace}))
+        .await
+        .unwrap()
+}
+
+/// Make a workspace with `pick`, the palette fields of the call, and return its
+/// id. The receipt names the palette `stored`, and so does the workspace.
+async fn create(pool: &ArangoPool, request_id: &str, pick: Value, stored: Value) -> String {
+    let mut operation = json!({"op": "create", "name": "n"});
+    operation
+        .as_object_mut()
+        .unwrap()
+        .extend(pick.as_object().unwrap().clone());
+    let receipt = try_write(pool, request_id, operation).await.unwrap();
+    assert_eq!(receipt["palette"], stored, "{receipt}");
+    let id = receipt["workspace"].as_str().unwrap().to_owned();
+    assert_eq!(
+        read(pool, "state", &id).await["workspace"]["palette"],
+        stored
+    );
+    id
+}
+
+fn stored(name: &str, version: u32) -> Value {
+    json!({"name": name, "version": version})
+}
+
+/// The name and version that a read of the workspace's palette gives.
+async fn palette_of(pool: &ArangoPool, workspace: &str) -> Value {
+    let read = read(pool, "palette", workspace).await;
+    assert_eq!(read["workspace"], workspace);
+    json!({"name": read["palette"], "version": read["version"]})
+}
+
+fn labels(kinds: &Value) -> Vec<&str> {
+    kinds
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kind| kind["label"].as_str().unwrap())
+        .collect()
+}
+
+#[track_caller]
+fn fails(result: Result<Value, HandlerError>, code: &str, text: &str) {
+    let error = result.unwrap_err();
+    assert_eq!(handler_error_code(&error), code, "{error:?}");
+    assert_eq!(error.to_string(), text);
+}
+
+#[tokio::test]
+async fn a_workspace_with_no_pick_gets_the_default() {
+    with_schema("palette_ws_default", |pool| async move {
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        let first = create(&pool, "r1", json!({}), stored("lab-notes", 1)).await;
+        palette::apply(&pool, &named("atlas", 1), true)
+            .await
+            .unwrap();
+        // It stored the name, so another default does not reach it.
+        assert_eq!(palette_of(&pool, &first).await, stored("lab-notes", 1));
+        create(&pool, "r2", json!({}), stored("atlas", 1)).await;
+        let listed = try_read(&pool, json!({"op": "list"})).await.unwrap();
+        let mut listed: Vec<_> = listed["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["palette"]["name"].as_str().unwrap())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["atlas", "lab-notes"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_workspace_keeps_the_palette_it_names() {
+    with_schema("palette_ws_named", |pool| async move {
+        let reading =
+            palette::parse(include_str!("../../../config/palettes/reading-v1.yaml")).unwrap();
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        palette::apply(&pool, &reading, false).await.unwrap();
+        let pick = json!({"palette": "reading-v1"});
+        let id = create(&pool, "r1", pick, stored("reading-v1", 1)).await;
+        assert_eq!(palette_of(&pool, &id).await, stored("reading-v1", 1));
+        let kinds = read(&pool, "palette", &id).await["kinds"].clone();
+        assert_eq!(labels(&kinds), ["node", "is", "is_not", "question"]);
+        assert_eq!(kinds[2]["field"], "is_not");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_with_no_palette_reads_as_the_default() {
+    with_schema("palette_ws_old", |pool| async move {
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        let id = create(&pool, "r1", json!({}), stored("lab-notes", 1)).await;
+        // As a row that was made before the field was there.
+        let row = query::query_single(
+            &pool,
+            "FOR w IN @@workspaces FILTER w._key == @id \
+             REPLACE w WITH UNSET(w, \"palette\") IN @@workspaces RETURN NEW",
+            Some(&json!({"@workspaces": WORKSPACES, "id": id})),
+            ExecutionTarget::Writer,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(row.get("palette").is_none(), "{row}");
+
+        assert_eq!(palette_of(&pool, &id).await, stored("lab-notes", 1));
+        let state = read(&pool, "state", &id).await;
+        assert_eq!(state["workspace"]["palette"], Value::Null);
+        // It names none, so it follows the mark.
+        palette::apply(&pool, &named("atlas", 1), true)
+            .await
+            .unwrap();
+        assert_eq!(palette_of(&pool, &id).await, stored("atlas", 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_database_with_no_palette_still_makes_workspaces() {
+    with_temp_db("palette_ws_none", Fixtures::Empty, |pool| async move {
+        let none = format!("database '{}' holds no palette", pool.database());
+        let id = create(&pool, "r1", json!({}), Value::Null).await;
+        fails(
+            try_read(&pool, json!({"op": "palette", "workspace": id})).await,
+            "NOT_FOUND",
+            &none,
+        );
+        assert_eq!(
+            try_read(&pool, json!({"op": "palette_list"}))
+                .await
+                .unwrap(),
+            json!({"palettes": [], "database": pool.database()})
+        );
+        let refused = format!("invalid parameter 'palette': {none}");
+        let named = json!({"op": "create", "name": "n", "palette": "lab-notes"});
+        fails(
+            try_write(&pool, "r2", named).await,
+            "INVALID_PARAMS",
+            &refused,
+        );
+        fails(
+            try_set(&pool, "r3", &id, "lab-notes", None).await,
+            "INVALID_PARAMS",
+            &refused,
+        );
+        // The refused calls made no workspace and no event.
+        let listed = try_read(&pool, json!({"op": "list"})).await.unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["workspaces"][0]["event_seq"], 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_person_changes_the_palette() {
+    with_schema("palette_ws_set", |pool| async move {
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        palette::apply(&pool, &named("atlas", 1), false)
+            .await
+            .unwrap();
+        let id = create(&pool, "r1", json!({}), stored("lab-notes", 1)).await;
+        let note = json!({"op": "add", "workspace": id,
+            "entries": [{"kind": "note", "text": "t"}]});
+        try_write(&pool, "r2", note).await.unwrap();
+        let entries = read(&pool, "state", &id).await["entries"].clone();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+
+        let changed = json!({
+            "workspace": id, "sequence": 3, "changed": true, "palette": stored("atlas", 1),
+        });
+        assert_eq!(
+            try_set(&pool, "r3", &id, "atlas", None).await.unwrap(),
+            changed
+        );
+        assert_eq!(palette_of(&pool, &id).await, stored("atlas", 1));
+        assert_eq!(read(&pool, "state", &id).await["entries"], entries);
+        let history = read(&pool, "history", &id).await["events"].clone();
+        let events = history.as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        let event = &events[2];
+        assert_eq!(event["operation"], "palette_set");
+        assert_eq!(event["caller"]["name"], "laptop");
+        assert_eq!(event["receipt"], changed);
+        assert_eq!(event["event_hash"], workspace::event_hash(event));
+        assert_eq!(event["previous_hash"], events[1]["event_hash"]);
+
+        // The palette it already names writes nothing.
+        assert_eq!(
+            try_set(&pool, "r4", &id, "atlas", Some(1)).await.unwrap(),
+            json!({
+                "workspace": id, "sequence": 3, "changed": false, "palette": stored("atlas", 1),
+            })
+        );
+        assert_eq!(read(&pool, "history", &id).await["events"], history);
+
+        // A repeat gives the first result, also after a later change.
+        try_set(&pool, "r5", &id, "lab-notes", None).await.unwrap();
+        assert_eq!(
+            try_set(&pool, "r3", &id, "atlas", None).await.unwrap(),
+            changed
+        );
+        assert_eq!(palette_of(&pool, &id).await, stored("lab-notes", 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_name_alone_is_the_newest_version() {
+    with_schema("palette_ws_newest", |pool| async move {
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        let pick = || json!({"palette": "lab-notes"});
+        let first = create(&pool, "r1", pick(), stored("lab-notes", 1)).await;
+        palette::apply(&pool, &named("lab-notes", 2), false)
+            .await
+            .unwrap();
+        create(&pool, "r2", pick(), stored("lab-notes", 2)).await;
+        let older = json!({"palette": "lab-notes", "palette_version": 1});
+        create(&pool, "r3", older, stored("lab-notes", 1)).await;
+        // The first one stays where it was made, until it is moved.
+        assert_eq!(palette_of(&pool, &first).await, stored("lab-notes", 1));
+        try_set(&pool, "r4", &first, "lab-notes", None)
+            .await
+            .unwrap();
+        assert_eq!(palette_of(&pool, &first).await, stored("lab-notes", 2));
+
+        fails(
+            try_set(&pool, "r5", &first, "lab-notes", Some(3)).await,
+            "INVALID_PARAMS",
+            &format!(
+                "invalid parameter 'palette_version': database '{}' holds palette 'lab-notes' \
+                 in version 2, 1, and not in version 3",
+                pool.database()
+            ),
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_discarded_workspace_keeps_its_palette() {
+    with_schema("palette_ws_discarded", |pool| async move {
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        palette::apply(&pool, &named("atlas", 1), false)
+            .await
+            .unwrap();
+        let pick = json!({"palette": "atlas"});
+        let id = create(&pool, "r1", pick, stored("atlas", 1)).await;
+        let discard = json!({"op": "discard", "workspace": id});
+        try_write(&pool, "r2", discard).await.unwrap();
+        assert_eq!(palette_of(&pool, &id).await, stored("atlas", 1));
+        fails(
+            try_set(&pool, "r3", &id, "lab-notes", None).await,
+            "CONFLICT",
+            &format!("workspace '{id}' is discarded and takes no write until it is restored"),
+        );
+        let restore = json!({"op": "restore", "workspace": id});
+        try_write(&pool, "r4", restore).await.unwrap();
+        assert_eq!(palette_of(&pool, &id).await, stored("atlas", 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_fourth_palette_needs_no_code() {
+    with_schema("palette_ws_fourth", |pool| async move {
+        palette::apply(&pool, &named("atlas", 1), false)
+            .await
+            .unwrap();
+        palette::apply(&pool, &fourth(), false).await.unwrap();
+        // The file's kinds, as the file has them. Each one has its parameter, so
+        // no null is added.
+        let kinds = json!(fourth().kinds);
+        assert_eq!(labels(&kinds), ["keepsake", "hunch", "rests_on"]);
+        let listed = try_read(&pool, json!({"op": "palette_list"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            listed["palettes"][1],
+            json!({"palette": "lab-notes", "version": 1, "default": false, "kinds": kinds})
+        );
+        let pick = json!({"palette": "lab-notes", "palette_version": 1});
+        let id = create(&pool, "r1", pick, stored("lab-notes", 1)).await;
+        assert_eq!(
+            read(&pool, "palette", &id).await,
+            json!({"workspace": id, "palette": "lab-notes", "version": 1, "kinds": kinds})
+        );
     })
     .await;
 }

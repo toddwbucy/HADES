@@ -17,7 +17,7 @@ use crate::db::{ArangoClient, ArangoError, ArangoPool, transaction};
 /// The most palettes one database holds.
 pub const MAX_PALETTES: usize = 50;
 
-const COLLECTION: &str = "hades_schema";
+pub(crate) const COLLECTION: &str = "hades_schema";
 /// ArangoDB's "collection or view not found". A missing database carries another
 /// number, and a schema would not mend that.
 const COLLECTION_NOT_FOUND: u32 = 1203;
@@ -165,7 +165,7 @@ async fn read_and_write(
              UPDATE d WITH {default: false} IN hades_schema";
         write(&client, aql, json!({})).await?;
     }
-    let key = format!("palette__{}__{}", palette.palette, palette.version);
+    let key = row_key(&palette.palette, palette.version);
     if change.added {
         let row = json!({
             "_key": key,
@@ -262,6 +262,11 @@ pub(crate) fn decide(
         takes_mark,
         default: has_mark || takes_mark,
     })
+}
+
+/// The key of the row that holds this name and version.
+pub(crate) fn row_key(name: &str, version: u32) -> String {
+    format!("palette__{name}__{version}")
 }
 
 fn no_schema(database: &str) -> PaletteError {

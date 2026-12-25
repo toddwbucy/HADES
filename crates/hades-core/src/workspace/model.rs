@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::HandlerError;
+use crate::palette;
 
 pub const WORKSPACES: &str = "hades_ws_workspaces";
 pub const ENTRIES: &str = "hades_ws_entries";
@@ -54,6 +55,14 @@ pub struct Caller {
     /// The entry of the user this caller acts for: its own for a person, the
     /// `agent_of` entry for an agent, `None` for the operator.
     pub user: Option<String>,
+}
+
+/// The palette a workspace names (s52). Its kinds are in the row of
+/// `hades_schema` with this name and version, which no apply changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaletteRef {
+    pub name: String,
+    pub version: u32,
 }
 
 // The doc comments on `EntryKind` and `NewEntry` become schema descriptions
@@ -136,6 +145,11 @@ pub enum ReadOp {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// The palette of a workspace, with its kinds.
+    Palette { workspace: String },
+    /// Every palette of the database. The braces make serde refuse an unknown
+    /// field here too.
+    PaletteList {},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +172,14 @@ pub enum WriteOp {
         name: String,
         #[serde(default)]
         purpose: String,
+        /// The two palette fields are left out of the JSON when absent: a
+        /// request is known by the hash of that JSON, and one that was sent
+        /// before s52 must keep its hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<String>,
+        /// Without it, the newest version held.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette_version: Option<u32>,
     },
     Rename {
         workspace: String,
@@ -210,14 +232,25 @@ pub struct DecideRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DecideOp {
-    Delete { workspace: String },
+    Delete {
+        workspace: String,
+    },
+    /// A decision and not a write, so an agent's credential is refused it (s52).
+    PaletteSet {
+        workspace: String,
+        palette: String,
+        /// Without it, the newest version held.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette_version: Option<u32>,
+    },
 }
 
 impl ReadRequest {
     pub fn check(&self) -> Result<(), HandlerError> {
         check_size(self)?;
         match &self.operation {
-            ReadOp::List { .. } => Ok(()),
+            ReadOp::List { .. } | ReadOp::PaletteList {} => Ok(()),
+            ReadOp::Palette { workspace } => check_workspace(workspace),
             ReadOp::State {
                 workspace, limit, ..
             }
@@ -244,9 +277,22 @@ impl WriteRequest {
         check_size(self)?;
         check_envelope(&self.request_id, self.label.as_deref())?;
         match &self.operation {
-            WriteOp::Create { name, purpose } => {
+            WriteOp::Create {
+                name,
+                purpose,
+                palette,
+                palette_version,
+            } => {
                 check_name(name)?;
-                check_purpose(purpose)
+                check_purpose(purpose)?;
+                match palette {
+                    Some(palette) => check_palette(palette),
+                    None if palette_version.is_some() => Err(invalid(
+                        "palette_version",
+                        "a version belongs to a named palette, and this call names none",
+                    )),
+                    None => Ok(()),
+                }
             }
             WriteOp::Rename {
                 workspace,
@@ -319,6 +365,12 @@ impl DecideRequest {
         check_envelope(&self.request_id, self.label.as_deref())?;
         match &self.operation {
             DecideOp::Delete { workspace } => check_workspace(workspace),
+            DecideOp::PaletteSet {
+                workspace, palette, ..
+            } => {
+                check_workspace(workspace)?;
+                check_palette(palette)
+            }
         }
     }
 }
@@ -343,6 +395,7 @@ impl DecideOp {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Delete { .. } => "delete",
+            Self::PaletteSet { .. } => "palette_set",
         }
     }
 }
@@ -444,6 +497,10 @@ fn check_name(name: &str) -> Result<(), HandlerError> {
         return Err(invalid("name", format!("1 to {MAX_NAME_BYTES} bytes")));
     }
     Ok(())
+}
+
+fn check_palette(name: &str) -> Result<(), HandlerError> {
+    palette::check_name(name).map_err(|error| invalid("palette", error.to_string()))
 }
 
 fn check_purpose(purpose: &str) -> Result<(), HandlerError> {
@@ -693,6 +750,85 @@ mod tests {
     }
 
     #[test]
+    fn the_new_operations_have_their_wire_names() {
+        for operation in [
+            json!({"op": "palette", "workspace": WS}),
+            json!({"op": "palette_list"}),
+        ] {
+            check_read(operation).unwrap();
+        }
+        for operation in [
+            json!({"op": "create", "name": "n", "palette": "lab-notes"}),
+            json!({"op": "create", "name": "n", "palette": "lab-notes", "palette_version": 2}),
+        ] {
+            check_write(operation).unwrap();
+        }
+        for operation in [
+            json!({"op": "palette_set", "workspace": WS, "palette": "lab-notes"}),
+            json!({"op": "palette_set", "workspace": WS, "palette": "lab-notes", "palette_version": 2}),
+        ] {
+            let request: DecideRequest = serde_json::from_value(write(operation)).unwrap();
+            assert_eq!(request.operation.name(), "palette_set");
+            request.check().unwrap();
+        }
+        // A palette is changed by a decision, and a write that names one is not
+        // a request at all.
+        let operation = json!({"op": "palette_set", "workspace": WS, "palette": "lab-notes"});
+        assert!(serde_json::from_value::<WriteRequest>(write(operation)).is_err());
+        let operation = json!({"op": "rename", "workspace": WS, "palette": "lab-notes"});
+        assert!(serde_json::from_value::<WriteRequest>(write(operation)).is_err());
+    }
+
+    /// The hash of a request covers these bytes. If they changed, a request sent
+    /// before s52 and repeated after it would be refused as another payload.
+    #[test]
+    fn a_create_with_no_palette_serializes_as_before() {
+        let request: WriteRequest =
+            serde_json::from_value(write(json!({"op": "create", "name": "n"}))).unwrap();
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"request_id":"r1","label":null,"operation":{"op":"create","name":"n","purpose":""}}"#
+        );
+    }
+
+    #[test]
+    fn a_version_needs_a_name() {
+        refused(
+            check_write(json!({"op": "create", "name": "n", "palette_version": 1})),
+            "palette_version",
+            "a version belongs to a named palette, and this call names none",
+        );
+    }
+
+    #[test]
+    fn a_bad_palette_name_is_refused() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "Lab",
+            "lab_notes",
+            "1lab",
+            "lab notes",
+            "../x",
+            long.as_str(),
+        ] {
+            let reason = "a palette name is 1 to 64 lowercase letters, digits and hyphens, and starts with a letter";
+            refused(
+                check_write(json!({"op": "create", "name": "n", "palette": bad})),
+                "palette",
+                reason,
+            );
+            refused(
+                check_decide(write(
+                    json!({"op": "palette_set", "workspace": WS, "palette": bad}),
+                )),
+                "palette",
+                reason,
+            );
+        }
+    }
+
+    #[test]
     fn a_role_is_stored_as_plain_text() {
         for (role, text) in [
             (CallerRole::Person, "person"),
@@ -798,14 +934,20 @@ mod tests {
             for operation in [
                 json!({"op": "state", "workspace": bad}),
                 json!({"op": "history", "workspace": bad}),
+                json!({"op": "palette", "workspace": bad}),
             ] {
                 refused(check_read(operation), "workspace", workspace_reason);
             }
-            refused(
-                check_decide(write(json!({"op": "delete", "workspace": bad}))),
-                "workspace",
-                workspace_reason,
-            );
+            for operation in [
+                json!({"op": "delete", "workspace": bad}),
+                json!({"op": "palette_set", "workspace": bad, "palette": "lab-notes"}),
+            ] {
+                refused(
+                    check_decide(write(operation)),
+                    "workspace",
+                    workspace_reason,
+                );
+            }
         }
 
         let entry_reason =

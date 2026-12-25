@@ -775,7 +775,9 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::InvalidNodeId { .. }
         | HandlerError::InvalidLimit { .. }
         | HandlerError::InvalidParameter { .. } => "INVALID_PARAMS",
-        HandlerError::NodeNotFound(_) | HandlerError::DocumentNotFound { .. } => "NOT_FOUND",
+        HandlerError::NodeNotFound(_)
+        | HandlerError::DocumentNotFound { .. }
+        | HandlerError::NoPalette { .. } => "NOT_FOUND",
         HandlerError::NoEmbedding { .. } | HandlerError::InvalidEmbedding { .. } => "QUERY_FAILED",
         // A query that failed because something was not there is a different
         // answer from a query that broke, and a caller surveying a graph needs
@@ -2782,6 +2784,7 @@ pub(crate) mod workspace_gate_tests {
     /// The first request each handler makes.
     pub(crate) const CREATE_BEGINS: &str = "GET collection/hades_ws_workspaces/properties";
     pub(crate) const DELETE_BEGINS: &str = "POST transaction/begin";
+    const PALETTES_READ: &str = "POST cursor";
 
     #[tokio::test]
     async fn an_agent_writes_a_workspace_and_decides_nothing() {
@@ -2794,6 +2797,41 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(agent(), create()).await, passed(CREATE_BEGINS));
         assert_eq!(code(person(), create()).await, passed(CREATE_BEGINS));
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
+    }
+
+    fn palette_set() -> Value {
+        json!({"command": "workspace.decide", "params": {"request_id": "r3",
+            "operation": {"op": "palette_set", "workspace": "00000000000000aa",
+                "palette": "lab-notes"}}})
+    }
+
+    /// The palette of a workspace is a field of a row that an agent's own
+    /// account may write, so the tier check is the only wall in front of it
+    /// (s52). `refused` holds the call to no request at all: the palettes are not
+    /// read for it either.
+    #[tokio::test]
+    async fn an_agent_changes_no_palette() {
+        assert_eq!(
+            refused(agent(), palette_set()).await,
+            "workspace palette_set is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'."
+        );
+        assert_eq!(
+            code(person(), palette_set()).await,
+            passed(PALETTES_READ),
+            "the person's call reaches the database"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_a_palette() {
+        for operation in [
+            json!({"op": "palette", "workspace": "00000000000000aa"}),
+            json!({"op": "palette_list"}),
+        ] {
+            let read = json!({"command": "workspace.read", "params": {"operation": operation}});
+            assert_eq!(code(agent(), read).await, passed("POST cursor"));
+        }
     }
 
     /// A clients file entry at tier `provision` with neither `arango_user` nor

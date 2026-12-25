@@ -21,8 +21,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use check::check;
+pub use check::{check, check_name};
 pub use rows::{Applied, Held, MAX_PALETTES, apply, held};
+pub(crate) use rows::{COLLECTION, row_key};
 
 use crate::db::ArangoError;
 
