@@ -54,8 +54,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   collections and the graph `home_map`. The daemon command `home.list` (Agent
   tier) pages the map with filters and makes each row's path on read.
   `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
-  all, against the map revision it names. The MCP tools are `home_list` and
-  `home_apply`. Both are held only for a client with its own database account,
+  all, against the map revision it names, and puts nothing below a folder that
+  does not reach the home folder within 4,096 folders. The MCP tools are
+  `home_list` and `home_apply`. Both are held only for a client with its own database account,
   and only in its own database. The map relations are not in the file's
   `relation_order`, so a graph load and training do not see the map. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
@@ -272,6 +273,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- Collection names, document keys, document and index ids, and database names
+  are checked and percent-encoded before they enter an ArangoDB request path, so
+  a caller's `..`, `/`, `?` or `#` cannot change which resource is addressed
+  (s37). Names refuse an empty value, `.`, `..`, `/` and ASCII control
+  characters; keys also refuse a backslash, `?`, `#` and a space, none of which
+  ArangoDB allows in a key. The keys `.` and `..` are refused although ArangoDB
+  admits them, because encoding cannot make them safe, HADES never generates
+  them, and the allowlist proxies already refuse them. The daemon and the MCP
+  endpoint answer `INVALID_PARAMS`, before any request is sent. A bad configured
+  database name is instead a configuration error when the client is built, so a
+  daemon with one stops at startup. A document whose key is refused fails before
+  it is extracted or embedded, and the rest of its batch goes on. A legal key
+  holding `%` now addresses its own document.
+- A request path that is not a valid URI, such as one built from a task key or
+  collection name holding a space or a newline, is an error on a Unix socket.
+  It used to panic the request task; TCP already returned the error (s37).
 - `services/systemd/hades-extractor.service` is hardened for a service that
   parses untrusted documents: no capabilities, devices, kernel or cgroup knobs,
   namespaces, or syscalls outside `@system-service`, plus
@@ -551,6 +568,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   filesystem, and partial-write limitations for the full audit (#12).
 
 ### Changed
+
+- **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
+  each start, where it took `127.0.0.1:8088` (g9 step 2). It prints the address on
+  stdout, with or without `--bind`. Another user's program can no longer know the
+  port ahead and leave a page there that acts as the viewer's own. After a restart,
+  old view links stop working and what the pages keep in the browser starts empty.
+  `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
+  `docs/frontend-workspace.md`. The systemd unit passes `--bind` and keeps its port.
 
 - **Breaking:** `reading_context` and `reading_propose` no longer fall back to
   the endpoint's own database (g9 step 2). A client on the shared login with no
