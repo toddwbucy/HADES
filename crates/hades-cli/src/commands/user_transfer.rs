@@ -278,8 +278,8 @@ fn disagreement(database: &str, owner: Option<&str>, from: Option<&str>, service
         None => "the files give it to no other user".into(),
     };
     format!(
-        "the mark of database '{database}' {says}, and {files}. Run hades user list to compare \
-         them. {way_out}"
+        "the mark of database '{database}' {says}, and {files}. Run hades user list to see \
+         what the files say. {way_out}"
     )
 }
 

@@ -5,7 +5,7 @@
 //! clients file and the users folder, so nothing that a socket carries may
 //! reach it: there is no `DaemonCommand` for any of this.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
@@ -17,9 +17,11 @@ use super::user_add::{AddOutcome, AddRequest, add};
 use super::user_arango::{
     Grant, MARK_COLLECTION, RootArango, UserBackend, gives_access, holds, refuse_proxy_socket,
 };
+use super::user_list::list;
 use super::user_remove::{RemoveOutcome, remove};
+use super::user_rotate::{Rotated, Rotation};
 use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
-use super::user_store::UsersDir;
+use super::user_store::{UsersDir, check_name, folder_of};
 use super::user_transfer::{TransferOutcome, TransferRequest, check_names, transfer};
 
 #[derive(Debug, clap::Subcommand)]
@@ -44,6 +46,18 @@ pub enum UserCmd {
     /// This also clears a `user add` that stopped. What that setup cannot be
     /// shown to have made is named and left.
     Remove(RemoveArgs),
+
+    /// Give a user a new ArangoDB password, a new bearer token, or both.
+    ///
+    /// The old password stops working at once, the old token when the daemon
+    /// restarts. A run that stopped is finished by the same command.
+    Rotate(RotateArgs),
+
+    /// Show every user with its account and its database, and what differs from
+    /// what ArangoDB holds.
+    ///
+    /// It changes nothing. It opens no database but the users' own.
+    List(ListArgs),
 }
 
 /// What every subcommand takes.
@@ -133,6 +147,37 @@ pub struct RemoveArgs {
     pub common: UserArgs,
 }
 
+#[derive(Debug, clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("what").required(true).multiple(true).args(["password", "token_file"])
+))]
+pub struct RotateArgs {
+    pub name: String,
+
+    /// Make a new ArangoDB password.
+    #[arg(long)]
+    pub password: bool,
+
+    /// Make a new bearer token, and write it to this file, mode 0600. The file
+    /// must not exist.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub common: UserArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ListArgs {
+    /// Show what the files say and ask ArangoDB nothing. It needs no root
+    /// password.
+    #[arg(long)]
+    pub files_only: bool,
+
+    #[command(flatten)]
+    pub common: UserArgs,
+}
+
 /// Whether `name` may be the account of a user. The one rule for an entry of
 /// the clients file, for a setup record and for `--to`: `root`, the daemon's own
 /// account and the shared `service` account are never deleted, and never get a
@@ -141,7 +186,34 @@ pub(crate) fn may_be_a_users_account(name: &str, service: &str) -> bool {
     valid_name(name) && !["root", "hades", service].contains(&name)
 }
 
-/// What every subcommand works with. Holding one holds the lock of the users
+/// Refuse a clients file in which an account is not its user's own: these
+/// commands delete accounts, change their grants and give them new passwords
+/// (s35). The daemon's loader refuses most of this too. It does not know
+/// --service-account.
+///
+/// Not only a method of [`Admin`]: `rotate` asks before there is a login.
+pub(crate) fn check_entries(doc: &ClientsDoc, clients_file: &Path, service: &str) -> Result<()> {
+    let file = clients_file.display();
+    let accounts = || {
+        let entries = doc.entries().iter();
+        entries.filter_map(|e| Some((&e.name, e.arango_user.as_ref()?)))
+    };
+    for (name, account) in accounts() {
+        // The account is not repeated: a password may have been pasted.
+        ensure!(
+            may_be_a_users_account(account, service),
+            "the arango_user of client '{name}' in {file} is not an account of its own: it is \
+             not a user name, or it is root or a shared account"
+        );
+        ensure!(
+            accounts().filter(|(_, other)| *other == account).count() == 1,
+            "the arango_user of client '{name}' in {file} is also that of another client"
+        );
+    }
+    Ok(())
+}
+
+/// What `add`, `transfer` and `remove` work with. Holding one holds the lock of the users
 /// folder.
 pub(crate) struct Admin<'a, B: UserBackend> {
     pub arango: &'a B,
@@ -151,28 +223,9 @@ pub(crate) struct Admin<'a, B: UserBackend> {
 }
 
 impl<B: UserBackend> Admin<'_, B> {
-    /// Refuse a clients file in which an account is not its user's own: these
-    /// commands delete accounts and change their grants (s35). The daemon's
-    /// loader refuses most of this too. It does not know --service-account.
+    /// [`check_entries`] with this command's file and shared account.
     pub(crate) fn check_entries(&self, doc: &ClientsDoc) -> Result<()> {
-        let file = self.clients_file.display();
-        let accounts = || {
-            let entries = doc.entries().iter();
-            entries.filter_map(|e| Some((&e.name, e.arango_user.as_ref()?)))
-        };
-        for (name, account) in accounts() {
-            // The account is not repeated: a password may have been pasted.
-            ensure!(
-                may_be_a_users_account(account, &self.service_account),
-                "the arango_user of client '{name}' in {file} is not an account of its own: it is \
-                 not a user name, or it is root or a shared account"
-            );
-            ensure!(
-                accounts().filter(|(_, other)| *other == account).count() == 1,
-                "the arango_user of client '{name}' in {file} is also that of another client"
-            );
-        }
-        Ok(())
+        check_entries(doc, &self.clients_file, &self.service_account)
     }
 
     /// The accounts of the users in `doc` that hold a grant with access on
@@ -286,6 +339,57 @@ pub async fn run(
             }
             Ok(())
         }
+        UserCmd::Rotate(args) => {
+            let common = &args.common;
+            check_common(config, common)?;
+            check_rotate(&args)?;
+            let users = UsersDir::open(&common.users_dir)?;
+            let token_file = args.token_file.as_deref();
+            let mut rotated = Rotated::default();
+            let result = async {
+                let (file, service) = (&common.clients_file, &common.service_account);
+                // Before the login, so that a refusal sends no request at all.
+                let mut rotation = Rotation::check(&users, file, service, &args.name, token_file)?;
+                // The token alone needs no ArangoDB, and so no root password.
+                let arango = if args.password {
+                    Some(connect(config, common).await?)
+                } else {
+                    None
+                };
+                rotation.run(arango.as_ref(), &mut rotated).await
+            }
+            .await;
+            let (success, report) = rotate_envelope(&args.name, token_file, &rotated, &result);
+            output::print_output_with_success("user.rotate", report, &format, success);
+            // After a stop too: the password may be new already.
+            for notice in rotate_notices(&args.name, &rotated) {
+                eprintln!("{notice}");
+            }
+            result
+        }
+        UserCmd::List(args) => {
+            let common = &args.common;
+            check_common(config, common)?;
+            check_list(&args, std::env::var_os(ROOT_PASSWORD_ENV).is_some())?;
+            // No lock: it changes nothing, and must work beside a command that
+            // does.
+            let users = UsersDir::read_only(&common.users_dir)?;
+            let arango = if args.files_only {
+                None
+            } else {
+                Some(connect(config, common).await?)
+            };
+            let (file, service) = (&common.clients_file, &common.service_account);
+            let result = list(arango.as_ref(), &users, file, service).await;
+            let (success, report) = list_envelope(&result);
+            output::print_output_with_success("user.list", report, &format, success);
+            result?;
+            ensure!(
+                success,
+                "something is not as it must be: see `differs` and `problems` in the report"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -317,6 +421,32 @@ fn check_force(args: &RemoveArgs) -> Result<()> {
         "refusing to remove user '{}' without --force (-y). Its ArangoDB account, password file \
          and client entry are deleted. Its database stays.",
         args.name
+    );
+    Ok(())
+}
+
+/// Before the users folder is opened, and before any report repeats the name.
+fn check_rotate(args: &RotateArgs) -> Result<()> {
+    check_name(&args.name)?;
+    if let Some(folder) = args.token_file.as_deref().map(folder_of) {
+        // With both to change, the password would be new already when the token
+        // file could not be made.
+        ensure!(
+            folder.is_dir(),
+            "the folder {} of the token file does not exist",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+/// `env_is_set`: whether the environment holds a root password. A parameter so
+/// that no test changes the process environment.
+fn check_list(args: &ListArgs, env_is_set: bool) -> Result<()> {
+    ensure!(
+        args.files_only || env_is_set || args.common.root_password_file.is_some(),
+        "user list checks the grants as the ArangoDB root user. Give {ROOT_PASSWORD_ENV} or \
+         --root-password-file, or --files-only for the files alone"
     );
     Ok(())
 }
@@ -469,12 +599,60 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
     notices
 }
 
+/// As [`add_envelope`], for `user.rotate`. A run that stopped may have changed
+/// one of the two, and its report says which.
+fn rotate_envelope(
+    name: &str,
+    token_file: Option<&Path>,
+    rotated: &Rotated,
+    result: &Result<()>,
+) -> (bool, Value) {
+    let mut report = json!({
+        "name": name,
+        "password_rotated": rotated.password,
+        "token_rotated": rotated.token,
+        "token_file": token_file.map(|path| path.display().to_string()),
+        "restart_required": rotated.password || rotated.token,
+    });
+    if let Err(e) = result {
+        report["error"] = json!(format!("{e:#}"));
+    }
+    (result.is_ok(), report)
+}
+
+/// What `user rotate` says on stderr about the daemon, which still holds what it
+/// read when it started.
+fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
+    let mut notices = Vec::new();
+    if rotated.password {
+        notices.push(format!(
+            "Restart the daemon. Until then it logs in with the old password, and calls from \
+             '{name}' fail."
+        ));
+    }
+    if rotated.token {
+        notices.push(format!(
+            "Restart the daemon. Until then the old token of '{name}' works, and the new one does \
+             not."
+        ));
+    }
+    notices
+}
+
+/// As [`add_envelope`], for `user.list`. It fails also when the listing is
+/// complete and shows that something is wrong.
+fn list_envelope(result: &Result<(Value, bool)>) -> (bool, Value) {
+    match result {
+        Ok((data, ok)) => (*ok, data.clone()),
+        Err(e) => (false, json!({ "error": format!("{e:#}") })),
+    }
+}
+
 /// What the tests of every subcommand run on (s35).
 #[cfg(test)]
 pub(crate) mod testing {
     use std::ops::Deref;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
     use hades_core::test_support::AuthServer;
 
@@ -489,7 +667,7 @@ pub(crate) mod testing {
     /// The files of one install in a temporary folder, and a backend.
     pub(crate) struct Fixture<B> {
         dir: tempfile::TempDir,
-        service: String,
+        pub(crate) service: String,
         pub(crate) arango: Counted<B>,
     }
 
@@ -520,10 +698,14 @@ pub(crate) mod testing {
         pub(crate) fn admin(&self) -> Admin<'_, Counted<B>> {
             Admin {
                 arango: &self.arango,
-                users: UsersDir::open(&self.dir.path().join("users")).unwrap(),
+                users: UsersDir::open(&self.users_dir()).unwrap(),
                 clients_file: self.clients_file(),
                 service_account: self.service.clone(),
             }
+        }
+
+        pub(crate) fn users_dir(&self) -> PathBuf {
+            self.dir.path().join("users")
         }
 
         /// Alone in its folder, and not there until a user is added.
@@ -586,6 +768,31 @@ pub(crate) mod testing {
 
         pub(crate) async fn remove(&self, name: &str) -> Result<RemoveOutcome> {
             remove(&self.admin(), name).await
+        }
+
+        /// What the run finished, and its result, as `run` in this file does it.
+        pub(crate) async fn rotate(
+            &self,
+            name: &str,
+            password: bool,
+            token_file: Option<&Path>,
+        ) -> (Rotated, Result<()>) {
+            let users = UsersDir::open(&self.users_dir()).unwrap();
+            let mut rotated = Rotated::default();
+            let result = async {
+                let file = self.clients_file();
+                let mut rotation = Rotation::check(&users, &file, &self.service, name, token_file)?;
+                let arango = password.then_some(&self.arango);
+                rotation.run(arango, &mut rotated).await
+            }
+            .await;
+            (rotated, result)
+        }
+
+        pub(crate) async fn list(&self) -> Result<(Value, bool)> {
+            let users = UsersDir::read_only(&self.users_dir()).unwrap();
+            let file = self.clients_file();
+            list(Some(&self.arango), &users, &file, &self.service).await
         }
 
         /// An entry as an operator writes one by hand.
@@ -680,7 +887,7 @@ pub(crate) mod testing {
                 .iter()
                 .map(|e| format!("{} {:?} {:?}", e.name, e.arango_user, e.default_db))
                 .collect();
-            let folder = std::fs::read_dir(self.dir.path().join("users")).unwrap();
+            let folder = std::fs::read_dir(self.users_dir()).unwrap();
             let mut files: Vec<_> = folder
                 .map(|f| f.unwrap().file_name().into_string().unwrap())
                 .collect();
@@ -776,12 +983,14 @@ pub(crate) mod testing {
             let password = self.assert_files(name, database);
             // Past the counter, whose log belongs to the command under test.
             let arango: &RootArango = &self.arango;
-            let others = arango.databases().await.unwrap();
+            // Only this test lists every database. The command never does.
+            let listing = self.server.root().get("database").await.unwrap();
+            let others = listing["result"].as_array().unwrap().iter();
             let others = others
-                .iter()
+                .map(|name| name.as_str().unwrap())
                 .filter(|d| d.starts_with(&self.server.prefix) && *d != database);
             assert!(arango.login_works(name, &password, database).await.unwrap());
-            for other in others.map(String::as_str).chain(["_system"]) {
+            for other in others.chain(["_system"]) {
                 assert!(
                     !arango.login_works(name, &password, other).await.unwrap(),
                     "'{name}' reaches '{other}'"
@@ -800,7 +1009,6 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
     use super::testing::Fx;
     use super::*;
@@ -1232,6 +1440,185 @@ mod tests {
                 assert!(m.contains(want) && !m.contains("S3cret"), "{m}");
             }
         }
+    }
+
+    /// The report repeats the name, so what is not one stops the command early.
+    #[tokio::test]
+    async fn rotate_repeats_no_value_that_is_not_a_name() {
+        for name in ["Pasted-S3cret", "../laptop", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let command = UserCmd::Rotate(RotateArgs {
+                name: name.into(),
+                password: true,
+                token_file: None,
+                common: args(dir.path()).common,
+            });
+            let m = refused_untouched(dir.path(), command, None).await;
+            assert!(m.contains("that is not a user name"), "{m}");
+            assert!(!m.contains("S3cret"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_needs_the_folder_of_the_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = UserCmd::Rotate(RotateArgs {
+            name: "laptop".into(),
+            password: true,
+            token_file: Some(dir.path().join("absent/t")),
+            common: args(dir.path()).common,
+        });
+        let m = refused_untouched(dir.path(), command, None).await;
+        assert!(m.contains("absent of the token file does not exist"), "{m}");
+    }
+
+    /// The arguments of a command over the files of `fx`. Its root password
+    /// file is missing, so a run that gets as far as the login stops there.
+    fn common_of(fx: &Fx) -> UserArgs {
+        UserArgs {
+            clients_file: fx.clients_file(),
+            users_dir: fx.users_dir(),
+            arango_socket: fx.users_dir().join("absent.sock"),
+            root_password_file: Some(fx.users_dir().join("absent.pw")),
+            service_account: "hades".into(),
+            root_password: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_logs_in_only_for_a_password_and_after_the_checks() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let next = fx.token_dir().join("laptop-2.token");
+        let rotate = async |name: &str, password: bool| {
+            let command = UserCmd::Rotate(RotateArgs {
+                name: name.into(),
+                password,
+                token_file: Some(next.clone()),
+                common: common_of(&fx),
+            });
+            run(&HadesConfig::default(), command, None, "json").await
+        };
+        // Refused from the files, before the root password is asked for.
+        let m = format!("{:#}", rotate("reader", true).await.unwrap_err());
+        assert!(m.contains("there is no user 'reader'"), "{m}");
+        let m = format!("{:#}", rotate("laptop", true).await.unwrap_err());
+        assert!(m.contains("absent.pw") && m.contains("is missing"), "{m}");
+        assert!(!next.exists());
+        // The token alone needs none.
+        rotate("laptop", false).await.unwrap();
+        assert!(next.exists());
+    }
+
+    #[tokio::test]
+    async fn the_rotate_report_and_its_failure() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let next = fx.token_dir().join("laptop-2.token");
+        let (rotated, result) = fx.rotate("laptop", true, Some(&next)).await;
+        let (success, report) = rotate_envelope("laptop", Some(&next), &rotated, &result);
+        assert!(success);
+        assert_eq!(
+            report,
+            json!({
+                "name": "laptop",
+                "password_rotated": true,
+                "token_rotated": true,
+                "token_file": next.display().to_string(),
+                "restart_required": true,
+            })
+        );
+        let notices = rotate_notices("laptop", &rotated).join("\n");
+        assert!(notices.contains(
+            "Restart the daemon. Until then it logs in with the old password, and calls from \
+             'laptop' fail."
+        ));
+        assert!(notices.contains("the old token of 'laptop' works"));
+        let token = std::fs::read_to_string(&next).unwrap();
+        let shown = format!("{report} {notices}");
+        for secret in [fx.password("laptop").expose(), token.trim_end()] {
+            assert!(!shown.contains(secret), "a secret is shown");
+        }
+
+        // Stopped between the two: the report says that the password is new.
+        let result = Err(anyhow::anyhow!("stopped"));
+        let rotated = Rotated {
+            password: true,
+            token: false,
+        };
+        let (success, report) = rotate_envelope("laptop", Some(&next), &rotated, &result);
+        assert!(!success);
+        assert_eq!(report["password_rotated"], true);
+        assert_eq!(report["token_rotated"], false);
+        assert_eq!(report["restart_required"], true);
+        assert_eq!(report["error"], "stopped");
+        assert_eq!(rotate_notices("laptop", &rotated).len(), 1);
+        // A refusal changed nothing, so nothing needs a restart.
+        let (_, report) = rotate_envelope("laptop", None, &Rotated::default(), &result);
+        assert_eq!(report["restart_required"], false);
+        assert!(rotate_notices("laptop", &Rotated::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_needs_a_root_password_or_files_only() {
+        let fx = Fx::new();
+        let list_args = |files_only: bool, file: bool| {
+            let mut common = common_of(&fx);
+            if !file {
+                common.root_password_file = None;
+            }
+            ListArgs { files_only, common }
+        };
+        let m = format!(
+            "{:#}",
+            check_list(&list_args(false, false), false).unwrap_err()
+        );
+        assert_eq!(
+            m,
+            "user list checks the grants as the ArangoDB root user. Give ARANGO_ROOT_PASSWORD or \
+             --root-password-file, or --files-only for the files alone"
+        );
+        check_list(&list_args(false, false), true).unwrap();
+        check_list(&list_args(false, true), false).unwrap();
+        check_list(&list_args(true, false), false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_logs_in_unless_it_shows_the_files_only() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        std::fs::remove_file(fx.users_dir().join(".lock")).unwrap();
+        let list = async |files_only: bool| {
+            let command = UserCmd::List(ListArgs {
+                files_only,
+                common: common_of(&fx),
+            });
+            run(&HadesConfig::default(), command, None, "json").await
+        };
+        let m = format!("{:#}", list(false).await.unwrap_err());
+        assert!(m.contains("absent.pw") && m.contains("is missing"), "{m}");
+        list(true).await.unwrap();
+        // A difference is an exit code too.
+        std::fs::remove_file(fx.users_dir().join("laptop.password")).unwrap();
+        let m = format!("{:#}", list(true).await.unwrap_err());
+        assert!(m.contains("see `differs` and `problems`"), "{m}");
+        assert!(!fx.users_dir().join(".lock").exists(), "list took the lock");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_failed_or_found_something_reports_no_success() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        assert!(list_envelope(&fx.list().await).0);
+        fx.arango.break_mark("laptop_kb");
+        let (success, report) = list_envelope(&fx.list().await);
+        assert!(!success);
+        assert_eq!(report["users"][0]["name"], "laptop");
+        std::fs::write(fx.clients_file(), "fake-t0ken").unwrap();
+        let (success, report) = list_envelope(&fx.list().await);
+        assert!(!success);
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains("mcp-clients.yaml") && !error.contains("fake-t0ken"));
     }
 
     #[tokio::test]

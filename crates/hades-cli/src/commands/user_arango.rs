@@ -70,8 +70,6 @@ pub(crate) trait UserBackend {
     async fn set_password(&self, account: &str, password: &Password) -> Result<()>;
     /// False when the account was already gone.
     async fn delete_account(&self, account: &str) -> Result<bool>;
-    /// Every database by name, sorted.
-    async fn databases(&self) -> Result<Vec<String>>;
     async fn database_exists(&self, database: &str) -> Result<bool>;
     async fn create_database(&self, database: &str) -> Result<()>;
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()>;
@@ -86,8 +84,6 @@ pub(crate) trait UserBackend {
     async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>>;
     /// Whether ArangoDB lets this login read `database`. False for a wrong
     /// password, and also for a right one without a grant there.
-    // Not called yet: it waits for `hades user list` (s35 Task 6).
-    #[allow(dead_code)]
     async fn login_works(&self, account: &str, password: &Password, database: &str)
     -> Result<bool>;
 }
@@ -234,29 +230,20 @@ impl UserBackend for RootArango {
         }
     }
 
-    async fn databases(&self) -> Result<Vec<String>> {
-        // `result` is an array of names. The vendor promises no order.
+    async fn database_exists(&self, database: &str) -> Result<bool> {
+        need_name("database", database)?;
+        // `result` is an array of names. The list stays here: nothing in this
+        // command may go over every database of the server (s35).
         let listing = self
             .system
             .get("database")
             .await
             .context("ArangoDB's databases could not be listed")?;
-        let mut names = listing["result"]
+        let names = listing["result"]
             .as_array()
-            .and_then(|names| {
-                names
-                    .iter()
-                    .map(|n| n.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-            })
+            .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
             .ok_or_else(|| anyhow!("ArangoDB's list of databases has no array of names"))?;
-        names.sort();
-        Ok(names)
-    }
-
-    async fn database_exists(&self, database: &str) -> Result<bool> {
-        need_name("database", database)?;
-        Ok(self.databases().await?.iter().any(|name| name == database))
+        Ok(names.contains(&database))
     }
 
     async fn create_database(&self, database: &str) -> Result<()> {
@@ -789,10 +776,6 @@ pub(crate) mod testing {
             Ok(state.accounts.remove(account).is_some())
         }
 
-        async fn databases(&self) -> Result<Vec<String>> {
-            Ok(self.0.borrow().databases.keys().cloned().collect())
-        }
-
         async fn database_exists(&self, database: &str) -> Result<bool> {
             need_name("database", database)?;
             Ok(self.has_database(database))
@@ -889,9 +872,8 @@ pub(crate) mod testing {
         }
     }
 
-    const READS: [&str; 6] = [
+    const READS: [&str; 5] = [
         "account_exists",
-        "databases",
         "database_exists",
         "read_mark",
         "explicit_grants",
@@ -899,12 +881,11 @@ pub(crate) mod testing {
     ];
 
     /// Every method of [`UserBackend`].
-    pub const METHODS: [&str; 14] = [
+    pub const METHODS: [&str; 13] = [
         "account_exists",
         "create_account",
         "set_password",
         "delete_account",
-        "databases",
         "database_exists",
         "create_database",
         "apply_schema",
@@ -1046,9 +1027,6 @@ pub(crate) mod testing {
         async fn delete_account(&self, account: &str) -> Result<bool> {
             let call = self.backend.delete_account(account);
             self.call("delete_account", &[account], call).await
-        }
-        async fn databases(&self) -> Result<Vec<String>> {
-            self.call("databases", &[], self.backend.databases()).await
         }
         async fn database_exists(&self, database: &str) -> Result<bool> {
             let call = self.backend.database_exists(database);
@@ -1537,13 +1515,10 @@ mod tests {
         let taken = arango.create_database(database).await.unwrap_err();
         assert!(name_is_taken(&taken), "{taken:#}");
         arango.create_database(other).await.unwrap();
-        assert!(arango.database_exists(database).await.unwrap());
-        assert!(!arango.database_exists(gone).await.unwrap());
-        let databases = arango.databases().await.unwrap();
         for name in [database.as_str(), other, "_system"] {
-            assert!(databases.iter().any(|d| d == name), "{name}: {databases:?}");
+            assert!(arango.database_exists(name).await.unwrap(), "{name}");
         }
-        assert!(databases.is_sorted(), "{databases:?}");
+        assert!(!arango.database_exists(gone).await.unwrap());
 
         // A new account holds nothing, and the listing names what is unset.
         let fresh = arango.explicit_grants(account).await.unwrap();

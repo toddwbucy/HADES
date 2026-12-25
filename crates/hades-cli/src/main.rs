@@ -1891,6 +1891,42 @@ mod user_parse_tests {
         }
     }
 
+    #[test]
+    fn user_rotate_needs_at_least_one_thing_to_rotate() {
+        let e = parse_user(&["rotate", "laptop"]).err().expect("an error");
+        assert_eq!(
+            e.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{e}"
+        );
+        for (flags, password, token) in [
+            (&["--password"][..], true, false),
+            (&["--token-file", "/t"], false, true),
+            (&["--password", "--token-file", "/t"], true, true),
+        ] {
+            let cli = parse_user(&[&["rotate", "laptop"][..], flags].concat()).unwrap();
+            let Commands::User(UserCmd::Rotate(args)) = cli.command else {
+                panic!("expected user rotate");
+            };
+            assert_eq!(args.name, "laptop");
+            assert_eq!(
+                (args.password, args.token_file.is_some()),
+                (password, token)
+            );
+        }
+    }
+
+    #[test]
+    fn user_list_takes_files_only() {
+        for (flags, files_only) in [(&["list"][..], false), (&["list", "--files-only"], true)] {
+            let cli = parse_user(flags).unwrap();
+            let Commands::User(UserCmd::List(args)) = cli.command else {
+                panic!("expected user list");
+            };
+            assert_eq!(args.files_only, files_only);
+        }
+    }
+
     /// Read off the clap definition, because setting a variable here would race
     /// other tests.
     #[test]

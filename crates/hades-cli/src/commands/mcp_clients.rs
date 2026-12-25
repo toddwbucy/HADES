@@ -415,6 +415,12 @@ impl ClientsDoc {
         })
     }
 
+    /// Whether the file was there. Only `load_or_new` gives a document of one
+    /// that was not.
+    pub fn existed(&self) -> bool {
+        self.existed
+    }
+
     pub fn entries(&self) -> &[FileEntry] {
         &self.entries
     }
@@ -453,8 +459,6 @@ impl ClientsDoc {
         Ok(())
     }
 
-    // Not called yet: it waits for `hades user rotate` (s35 Task 6).
-    #[allow(dead_code)]
     pub fn set_token_hash(&mut self, name: &str, token_sha256: &str) -> Result<()> {
         let at = self.position(name)?;
         self.entries[at].token_sha256 = token_sha256.to_string();

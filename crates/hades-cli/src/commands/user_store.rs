@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use hades_core::config::{Password, open_password_file};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -229,32 +229,53 @@ impl UsersDir {
 
     /// Every setup record in the folder, in the order of their names.
     ///
-    /// One that cannot be used is an error, not skipped: skipping it would hide
-    /// a setup that stopped part way, with an account nobody finished.
-    // Not called yet: it waits for `hades user list` (s35 Task 6).
-    #[allow(dead_code)]
-    pub fn records(&self) -> Result<Vec<SetupRecord>> {
+    /// One that cannot be used is an error in its place, not skipped: skipping
+    /// it would hide a setup that stopped part way, with an account nobody
+    /// finished. The outermost message of that error names the file and repeats
+    /// nothing that is in it.
+    pub fn records(&self) -> Result<Vec<Result<SetupRecord>>> {
+        self.every(RECORD_SUFFIX, |name| {
+            check_name(name)
+                .map_err(|e| anyhow!("setup record {}: {e}", self.record_path(name).display()))?;
+            self.record(name)
+        })
+    }
+
+    /// Every left-database record in the folder, as [`Self::records`] gives the
+    /// setup records.
+    pub fn left_databases(&self) -> Result<Vec<Result<LeftDatabase>>> {
+        self.every(LEFT_SUFFIX, |database| {
+            check_database_name(database).map_err(|e| {
+                let path = self.left_path(database);
+                anyhow!("left-database record {}: {e}", path.display())
+            })?;
+            self.left_database(database)
+        })
+    }
+
+    /// `read` for each file whose name ends in `suffix`, given the name without
+    /// it.
+    fn every<T>(
+        &self,
+        suffix: &str,
+        read: impl Fn(&str) -> Result<Option<T>>,
+    ) -> Result<Vec<Result<T>>> {
         let cannot = || format!("users folder {} cannot be listed", self.dir.display());
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir).with_context(cannot)? {
-            // Lossy, so that a name that is not UTF-8 is refused below.
+            // Lossy, so that `read` refuses a name that is not UTF-8.
             let file = entry.with_context(cannot)?.file_name();
-            if let Some(name) = file.to_string_lossy().strip_suffix(RECORD_SUFFIX) {
+            if let Some(name) = file.to_string_lossy().strip_suffix(suffix) {
                 names.push(name.to_string());
             }
         }
         names.sort();
         // `user list` takes no lock, so a record may go between the listing and
         // the read. That one is finished, not an error.
-        names
+        Ok(names
             .iter()
-            .filter_map(|name| {
-                check_name(name)
-                    .with_context(|| format!("setup record {}", self.record_path(name).display()))
-                    .and_then(|()| self.record(name))
-                    .transpose()
-            })
-            .collect()
+            .filter_map(|name| read(name).transpose())
+            .collect())
     }
 
     /// The record of `database`, or `None` when there is none. As with a setup
@@ -356,7 +377,7 @@ fn effective_uid_in(status: &str) -> Option<u32> {
 /// Refuse a name that is not a user name, before a path is built from it: `../x`
 /// or `/x` would have root write, read or remove a file outside the folder. The
 /// value is not repeated, since a secret may have been pasted in its place.
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     anyhow::ensure!(
         valid_name(name),
         "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
@@ -690,6 +711,11 @@ mod tests {
         }
     }
 
+    /// The setup records, or the first error among them.
+    fn all_records(users: &UsersDir) -> Result<Vec<SetupRecord>> {
+        users.records()?.into_iter().collect()
+    }
+
     /// True when the tests run as root, whom no file mode stops.
     fn is_root(dir: &Path) -> bool {
         std::fs::metadata(dir).unwrap().uid() == 0
@@ -891,7 +917,7 @@ mod tests {
         users
             .write_password("laptop", &Password::new("fake-s3cret"))
             .unwrap();
-        assert_eq!(users.records().unwrap(), std::slice::from_ref(&record));
+        assert_eq!(all_records(&users).unwrap(), std::slice::from_ref(&record));
 
         let other = raw.replace(RECORD_FORMAT, "x");
         // A copy first, for its mode: with some umasks a new file is writable by
@@ -901,7 +927,7 @@ mod tests {
         std::fs::write(&reader, other).unwrap();
         for m in [
             format!("{:#}", users.record("reader").unwrap_err()),
-            format!("{:#}", users.records().unwrap_err()),
+            format!("{:#}", all_records(&users).unwrap_err()),
         ] {
             assert!(
                 m.contains("reader.setup.json") && m.contains(RECORD_FORMAT),
@@ -949,6 +975,9 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600);
         // It is not a setup record.
         assert!(users.records().unwrap().is_empty());
+        let all = users.left_databases().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].as_ref().unwrap(), &left_of("Laptop_kb"));
 
         // A copy names another database, and another format is not read.
         std::fs::copy(&path, dir.path().join("other_kb.left.json")).unwrap();
@@ -1152,7 +1181,7 @@ mod tests {
         let refusals = |users: &UsersDir| {
             let all = [
                 (files[0], users.record("laptop").map(drop)),
-                (files[0], users.records().map(drop)),
+                (files[0], all_records(users).map(drop)),
                 (files[1], users.left_database("laptop_kb").map(drop)),
             ];
             all.map(|(file, result)| {
@@ -1267,7 +1296,7 @@ mod tests {
         .unwrap();
         for refused in [
             users.record("reader").map(|_| ()),
-            users.records().map(|_| ()),
+            all_records(&users).map(|_| ()),
         ] {
             let m = format!("{:#}", refused.unwrap_err());
             assert!(m.contains("reader.setup.json"), "{m}");
@@ -1281,7 +1310,7 @@ mod tests {
             dir.path().join("Reader.setup.json"),
         )
         .unwrap();
-        let m = format!("{:#}", users.records().unwrap_err());
+        let m = format!("{:#}", all_records(&users).unwrap_err());
         assert!(m.contains("Reader.setup.json"), "{m}");
     }
 
