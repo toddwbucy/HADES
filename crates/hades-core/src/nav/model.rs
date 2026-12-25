@@ -791,7 +791,7 @@ mod tests {
             }
         }
         // A reason that nobody writes, as long as the query lets it through.
-        let reason = name(super::super::overview::CLOSED_CHARS);
+        let reason = name(super::super::overview_aql::CLOSED_CHARS);
         children.push(folder_child(KEY, &name(255), false, Some(&reason), None));
         for child in &children {
             assert!(sent(child) <= CHILD_BYTES, "{} bytes", sent(child));
