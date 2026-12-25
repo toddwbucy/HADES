@@ -77,10 +77,13 @@ pub const MAX_DEPTH: u32 = 4_096;
 /// How many folders the climbs of one [`apply()`] batch pass, all together.
 ///
 /// It bounds the time under the exclusive locks and what is kept of the walk. A
-/// full batch passes on any tree up to 262 folders deep, even when its 2,000
-/// parents share no folder on the way up (2,000 x 262 = 524,000). A folder that
-/// several ways share is passed about once, so a map of 490,000 folders passes
-/// whatever its shape.
+/// way up starts at every folder that a batch names, as the subject of an op or
+/// as a parent, so a full batch has 4,000 at most. It passes on any tree up to
+/// 131 folders deep, even when no two ways share a folder (4,000 x 131 =
+/// 524,000), and up to 262 deep when no op has a folder as its subject. A folder
+/// that several ways share is passed about once, with 16 too many for each way at
+/// most (4,000 x 16 = 64,000), so a map of 460,000 folders passes whatever its
+/// shape.
 pub const MAX_WALK_FOLDERS: usize = 524_288;
 /// The most memory one [`apply()`] call holds in the daemon, beside its request,
 /// for any batch on a map whose documents are rows as [`apply()`] and the other

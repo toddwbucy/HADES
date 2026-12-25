@@ -10,7 +10,7 @@
 //! rows. So every read here is a stream of small responses, and what is kept of
 //! it is bounded: see [`APPLY_HELD_BYTES`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map as Fields, Value, json};
@@ -36,7 +36,7 @@ const MIB: usize = 1024 * 1024;
 /// before the rest is read.
 const RESPONSE_BYTES: usize = MIB;
 /// Rows of the map in one response. A row that this module can store is under
-/// 4 KiB of JSON, with a name in which every byte is written as `\u0001`.
+/// 5 KiB of JSON: see [`ROW_TEXT`].
 const ROWS_AT_ONCE: u32 = 100;
 /// What the server may hold for one read.
 const SERVER_BYTES: u64 = 64 * MIB as u64;
@@ -44,9 +44,6 @@ const SERVER_BYTES: u64 = 64 * MIB as u64;
 const CLIMB_STEP: usize = 16;
 /// Climbs in one query and in one response: 256 x 16 keys are 0.14 MiB of JSON.
 const CLIMBS_AT_ONCE: usize = 256;
-/// How many rows of one place are read. One row holds a place, and the limit is
-/// for a map that was damaged.
-const HOLDERS: usize = 16;
 
 /// The fields of a row that an op reads or writes. The rest of a row is not
 /// read, so a field that a later writer adds costs nothing here, and no op
@@ -61,12 +58,14 @@ const FIELDS: [&str; 18] = [
 const ROWS_HELD: usize = 2 * MAX_BATCH_OPS + 1;
 /// The rows that a batch writes.
 const ROWS_WRITTEN: usize = MAX_BATCH_OPS + 1;
-/// The links that a batch holds: one for each climb. A climb starts from a
-/// parent, or goes on from one that passed [`CLIMB_STEP`] folders, and the
+/// The links that a batch holds: one for each climb. A climb starts above a row
+/// that was read, or goes on from one that passed [`CLIMB_STEP`] folders, and the
 /// budget is looked at after each query.
-const LINKS_HELD: usize = MAX_BATCH_OPS + MAX_WALK_FOLDERS / CLIMB_STEP + CLIMBS_AT_ONCE;
-/// The most a parsed row costs: [`FIELDS`] holds less than the 22 fields for
-/// which `list.rs` counts the same number.
+const LINKS_HELD: usize = ROWS_HELD + MAX_WALK_FOLDERS / CLIMB_STEP + CLIMBS_AT_ONCE;
+/// The most a parsed row costs, its texts among it. A file has at most 16 of the
+/// [`FIELDS`]: a map of two leaves of 632 bytes and an inner node of 728, 32
+/// bytes for each field name, and 1.4 KB for the values with the longest name,
+/// 3.9 KB in all.
 const PARSED_ROW: usize = 4_096;
 /// The most a row costs in `taken` and `inside`: its place at most twice, its
 /// key and its parent, and a share of tables that are half empty.
@@ -77,24 +76,26 @@ const LINK: usize = 320;
 /// The most a write holds beside the row itself: the object around it, and the
 /// write of its edge.
 const WRITE: usize = 3_072;
-/// The most that one written row is as JSON.
-const ROW_TEXT: usize = 4_608;
+/// The most that one written row is as JSON, with the object around it. The
+/// largest one has a name of `a.` and 253 control characters, each of them six
+/// bytes, and holds them in its name, its place and its extension.
+const ROW_TEXT: usize = 5_120;
 
 // The sum behind `APPLY_HELD_BYTES`, for rows as this module and the other g13
 // writers store them:
 //   the rows as read and the working copy: 2 x 4,001 x 4,096   31.3 MiB
 //   the places and the counts of the working copy               5.9 MiB
-//   the links of the walk: 35,024 x 320                        10.7 MiB
+//   the links of the walk: 37,025 x 320                        11.3 MiB
 //   the writes: 2,001 x (4,096 + 3,072)                        13.7 MiB
 //   the largest write request, parsed: 2,001 x (4,096 + 1,024)  9.8 MiB
-//   its text: a buffer that doubles, and the copy that is sent 26.4 MiB
+//   its text, three times (a buffer that doubles, and the
+//     copy that is sent): 3 x 2,001 x 5,120                    29.3 MiB
 //   one response, its body twice                                2.0 MiB
 //   what 100 rows of that response cost parsed                  0.4 MiB
-//                                                             100.2 MiB
+//                                                             103.7 MiB
 // The reads are over before the writes begin. What only they hold is less than
 // what only the writes hold: the bind variables, at most 2,000 places in the
-// same three forms, and the holders of those places, at most 27 MiB on a map
-// with 16 folders and 16 files at every one of them.
+// same three forms.
 //
 // The assertion keeps the terms under the constant. It cannot tell whether a
 // term is missing. The request itself is not in the sum.
@@ -792,7 +793,17 @@ fn check_node(node: &Node) -> Result<(), String> {
 // The reads
 // ---------------------------------------------------------------------------
 
-/// Run a query that returns at most `max_rows` rows, `batch_size` in a response.
+/// The limits of a read of at most `max_rows` rows, `batch_size` in a response.
+fn limits(batch_size: u32, max_rows: usize) -> FoldLimits {
+    FoldLimits {
+        batch_size,
+        response_bytes: RESPONSE_BYTES,
+        max_rows: max_rows as u64,
+        server_memory_bytes: SERVER_BYTES,
+    }
+}
+
+/// Run a query and keep its rows.
 ///
 /// `query_fold` ends the cursor before it returns, so none is open inside the
 /// transaction when the next statement or the commit is sent.
@@ -800,20 +811,48 @@ async fn read(
     db: &ArangoPool,
     aql: &str,
     bind: Value,
-    batch_size: u32,
-    max_rows: usize,
+    limits: FoldLimits,
 ) -> Result<Vec<Value>, ArangoError> {
-    let limits = FoldLimits {
-        batch_size,
-        response_bytes: RESPONSE_BYTES,
-        max_rows: max_rows as u64,
-        server_memory_bytes: SERVER_BYTES,
-    };
     let keep = |rows: &mut Vec<Value>, row| {
         rows.push(row);
         Ok(())
     };
     query::query_fold(db, aql, bind, limits, Vec::new(), keep, ()).await
+}
+
+/// Who holds each of `places`, for those that are held.
+///
+/// The server may take two texts for equal that differ in their bytes, such as
+/// the two spellings of an accented letter, and on Linux those are two names. So
+/// the query compares the bytes as well, before it takes one row, and a row of
+/// other bytes is dropped here as it arrives: what is kept is one entry for each
+/// place at most, whatever the server returns.
+async fn read_holders(
+    db: &ArangoPool,
+    places: BTreeSet<String>,
+) -> Result<HashMap<String, String>, ArangoError> {
+    let held = |collection: &str| {
+        format!(
+            "(FOR d IN {collection} FILTER d.entry == p FILTER TO_HEX(d.entry) == TO_HEX(p) \
+             LIMIT 1 RETURN [d.entry, d._key])"
+        )
+    };
+    let aql = format!(
+        "FOR p IN @places FOR held IN APPEND({}, {}) RETURN held",
+        held(FOLDERS),
+        held(FILES)
+    );
+    let bind = json!({"places": places});
+    let limits = limits(ROWS_AT_ONCE, 2 * places.len());
+    let keep = move |holders: &mut HashMap<String, String>, row| {
+        let (entry, key): (String, String) = serde_json::from_value(row)
+            .map_err(|_| ArangoError::Request("a home map read returned no pair".into()))?;
+        if places.contains(&entry) {
+            holders.insert(entry, key);
+        }
+        Ok(())
+    };
+    query::query_fold(db, &aql, bind, limits, HashMap::new(), keep, ()).await
 }
 
 /// The keys of the first read: the root, and every key an op names as its
@@ -856,8 +895,7 @@ async fn read_rows(
             db,
             "FOR d IN @@rows FILTER d._key IN @keys RETURN KEEP(d, @fields)",
             json!({"@rows": kind.collection(), "keys": keys, "fields": FIELDS}),
-            ROWS_AT_ONCE,
-            keys.len(),
+            limits(ROWS_AT_ONCE, keys.len()),
         )
         .await?;
         for value in found {
@@ -909,24 +947,7 @@ async fn read_around(
     }
 
     if !places.is_empty() {
-        let found = read(
-            db,
-            "FOR p IN @places FOR held IN APPEND( \
-               (FOR d IN @@folders FILTER d.entry == p LIMIT @holders RETURN [d.entry, d._key]), \
-               (FOR d IN @@files FILTER d.entry == p LIMIT @holders RETURN [d.entry, d._key])) \
-             RETURN held",
-            json!({
-                "@folders": FOLDERS, "@files": FILES, "places": places, "holders": HOLDERS,
-            }),
-            ROWS_AT_ONCE,
-            2 * HOLDERS * places.len(),
-        )
-        .await?;
-        for held in found {
-            let (entry, key) = serde_json::from_value(held)
-                .map_err(|_| ArangoError::Request("a home map read returned no pair".into()))?;
-            map.taken.insert(entry, key);
-        }
+        map.taken.extend(read_holders(db, places).await?);
     }
 
     if !closing.is_empty() {
@@ -949,8 +970,7 @@ async fn read_around(
                    LIMIT 1 RETURN 1) \
                RETURN {key: f, rows, present}",
             json!({"@folders": FOLDERS, "@files": FILES, "closing": closing, "read": known}),
-            ROWS_AT_ONCE,
-            closing.len(),
+            limits(ROWS_AT_ONCE, closing.len()),
         )
         .await?;
         for held in found {
@@ -965,32 +985,28 @@ async fn read_around(
     Ok(())
 }
 
-/// The folders at which the ways up from the parents of a batch leave the rows
-/// that were read, at most one for each op.
+/// The folders at which the ways up leave the rows that were read: the unread
+/// parent of every folder that was read, one for each at most.
 ///
-/// A folder that an op moves goes to a parent that the op names, so the ways of
-/// every state in the middle of the batch are made of the same pieces.
+/// It is every folder, and not only the parents that the ops name. A climb ends
+/// at a row that was read, and that row may be there for a `change` or a `move`
+/// of its own, so the way has to go on from it. A folder that an op moves goes to
+/// a parent that was read too, so the ways of every state in the middle of the
+/// batch are made of the same pieces.
 fn ways_out(ops: &[Op], stored: &HashMap<String, Row>) -> BTreeSet<String> {
-    let mut ways = BTreeSet::new();
-    let mut seen = HashSet::new();
-    for op in ops {
-        let mut above = match op {
-            Op::Add { parent, .. } | Op::Move { parent, .. } => Some(parent.as_str()),
-            Op::Back { key, .. } => stored.get(key).and_then(Row::parent),
-            Op::Change { .. } | Op::Gone { .. } => None,
-        };
-        while let Some(row) = above.and_then(|at| stored.get(at)) {
-            above = row.parent().filter(|_| row.kind == Kind::Folder);
-            if !seen.insert(row.text("_key")) {
-                break;
-            }
-            // A text that is no key leads nowhere, and neither does this way.
-            if let Some(key) = above.filter(|at| valid_key(at) && !stored.contains_key(*at)) {
-                ways.insert(key.to_owned());
-            }
-        }
+    // Only these ops give a row a place, and only a place needs a way home.
+    let places = |op: &Op| matches!(op, Op::Add { .. } | Op::Move { .. } | Op::Back { .. });
+    if !ops.iter().any(places) {
+        return BTreeSet::new();
     }
-    ways
+    stored
+        .values()
+        .filter(|row| row.kind == Kind::Folder)
+        .filter_map(Row::parent)
+        // A text that is no key leads nowhere, and neither does this way.
+        .filter(|parent| valid_key(parent) && !stored.contains_key(*parent))
+        .map(String::from)
+        .collect()
 }
 
 /// Follow `ways` up through the folders that were not read, and give a link for
@@ -1081,7 +1097,7 @@ async fn read_climbs(db: &ArangoPool, starts: Vec<String>) -> Result<Vec<Value>,
         keys.join(", ")
     );
     let bind = json!({"starts": starts});
-    read(db, &aql, bind, CLIMBS_AT_ONCE as u32, starts.len()).await
+    read(db, &aql, bind, limits(CLIMBS_AT_ONCE as u32, starts.len())).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,6 +1330,232 @@ mod tests {
             map.put(&key, Some(row));
         }
         Ok(map)
+    }
+
+    fn change(n: u32, node: Node) -> Op {
+        Op::Change { key: key(n), node }
+    }
+
+    /// A batch may name a folder that lies on the way up from another op's
+    /// parent. The climb from below ends there, so the way has to go on from it.
+    #[test]
+    fn a_batch_may_name_any_folder_on_the_way_up() {
+        let store = chain(4);
+        let into_4 = || add(9, &key(4), "f", file(1));
+        let repo = |n| {
+            let mut node = folder(None);
+            if let Node::Folder { repo, .. } = &mut node {
+                *repo = true;
+            }
+            change(n, node)
+        };
+        let up = |n| move_to(n, ROOT_KEY, "moved");
+        let refused: Vec<&str> = [
+            ("add in 4", vec![into_4()]),
+            ("change 2, add in 4", vec![repo(2), into_4()]),
+            ("add in 4, change 2", vec![into_4(), repo(2)]),
+            ("add in 4, move 2", vec![into_4(), up(2)]),
+            ("move 2, add in 4", vec![up(2), into_4()]),
+            (
+                "change 1, change 2, add in 4",
+                vec![repo(1), repo(2), into_4()],
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, ops)| step_on_what_is_read(&store, ops) != vec![Ok(true); ops.len()])
+        .map(|(batch, _)| batch)
+        .collect();
+        assert!(refused.is_empty(), "refused: {refused:?}");
+
+        // A batch that places no row needs no way, and so meets no budget.
+        let stored = HashMap::from([(key(3), store.rows[&key(3)].clone())]);
+        assert!(ways_out(&[repo(3), gone(3)], &stored).is_empty());
+        assert_eq!(
+            ways_out(&[repo(3), into_4()], &stored),
+            BTreeSet::from([key(2)])
+        );
+    }
+
+    /// The ways to make a ring, most of them in a batch that also names a folder
+    /// between the moved one and its new parent.
+    #[test]
+    fn no_ring_is_accepted_when_the_batch_names_a_folder_on_the_way() {
+        let mut store = chain(60);
+        put_folder(&mut store, 100, ROOT_KEY);
+        // Damage: a ring of 40 folders, 40 that hang from a missing one, and a
+        // folder 500 that is gone and whose last place is below itself.
+        for n in 200..240 {
+            put_folder(&mut store, n, &key(if n == 200 { 239 } else { n - 1 }));
+            put_folder(&mut store, 100 + n, &key(99 + n));
+        }
+        put_folder(&mut store, 500, &key(540));
+        for n in 501..=540 {
+            put_folder(&mut store, n, &key(n - 1));
+        }
+        let row = store.rows.get_mut(&key(500)).unwrap();
+        row.set("present", json!(false));
+        row.fields.remove("entry");
+
+        let read = |n| change(n, folder(None));
+        let into = |n, parent: u32| move_to(n, &key(parent), "x");
+        let back = Op::Back {
+            key: key(500),
+            node: folder(None),
+        };
+        let itself = || Some(Err("a folder cannot move into itself".to_string()));
+        for (ops, refusal) in [
+            (vec![into(1, 1)], itself()),
+            (vec![read(30), into(1, 60)], itself()),
+            (vec![into(1, 60), read(30)], itself()),
+            (vec![read(45), into(30, 60)], itself()),
+            (vec![into(100, 60), into(1, 100)], itself()),
+            (
+                vec![add(9_000, &key(60), "x", folder(None)), into(1, 9_000)],
+                itself(),
+            ),
+            (vec![read(520), back], Some(too_far(540))),
+            (vec![read(220), into(100, 210)], Some(too_far(210))),
+            (vec![read(320), into(100, 339)], Some(too_far(339))),
+            // The same shape without a ring.
+            (vec![read(30), into(100, 60)], None),
+        ] {
+            let results = step_on_what_is_read(&store, &ops);
+            let first = results.into_iter().find(Result::is_err);
+            assert_eq!(first, refusal, "{ops:?}");
+        }
+    }
+
+    /// A sound tree for mixed batches. The trunk is a chain of folders 1 to
+    /// `depth`. In each trunk folder n are a folder 10,000 + n with a folder
+    /// 20,000 + n in it, a file 30,000 + n, a file 40,000 + n that was read and
+    /// is gone, and in 20,000 + n a file 50,000 + n of the same kind.
+    fn sound_tree(depth: u32) -> Map {
+        let mut store = chain(depth);
+        for n in 1..=depth {
+            put_folder(&mut store, 10_000 + n, &key(n));
+            put_folder(&mut store, 20_000 + n, &key(10_000 + n));
+            // By hand and not with `step`, which walks home for each of them.
+            for (n, parent, state) in [
+                (30_000 + n, n, "mapped"),
+                (40_000 + n, n, "gone"),
+                (50_000 + n, 20_000 + n, "gone"),
+            ] {
+                let mut row = Row {
+                    kind: Kind::File,
+                    fields: Fields::new(),
+                };
+                row.set("_key", json!(key(n)));
+                row.set_place(&key(parent), &format!("f{n}"));
+                row.set("present", json!(state != "gone"));
+                row.set("state", json!(state));
+                if state == "gone" {
+                    row.fields.remove("entry");
+                }
+                store.put(&key(n), Some(row));
+            }
+        }
+        store
+    }
+
+    /// Numbers that look mixed and are the same in every run.
+    struct Mixed(u64);
+
+    impl Mixed {
+        fn below(&mut self, end: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005);
+            self.0 = self.0.wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) % u64::from(end)) as u32
+        }
+
+        /// An op of any kind, on a row at any depth.
+        fn op(&mut self, depth: u32, fresh: u32) -> Op {
+            // Half of them near the bottom, where a move can pass the bound.
+            let level = |mixed: &mut Self| match mixed.below(2) {
+                0 => 1 + mixed.below(depth),
+                _ => depth - mixed.below(4),
+            };
+            let n = level(self);
+            // A folder of the tree, or one that this batch may have added.
+            let folder_at = |mixed: &mut Self| match mixed.below(4) {
+                3 => key(90_000 + mixed.below(12)),
+                side => key(side * 10_000 + level(mixed)),
+            };
+            let name = format!("new{fresh}");
+            match self.below(9) {
+                0 => add(fresh, &folder_at(self), &name, file(1)),
+                1 => add(fresh, &folder_at(self), &name, folder(None)),
+                2 => move_to(30_000 + n, &folder_at(self), &name),
+                3 => move_to(self.below(3) * 10_000 + n, &folder_at(self), &name),
+                4 => change(self.below(3) * 10_000 + n, folder(None)),
+                5 => change(30_000 + n, file(2)),
+                6 => gone(30_000 + n),
+                7 => gone(self.below(3) * 10_000 + n),
+                _ => Op::Back {
+                    key: key(40_000 + self.below(2) * 10_000 + n),
+                    node: file(3),
+                },
+            }
+        }
+    }
+
+    /// A batch sees only the rows it reads and the links between them. This runs
+    /// mixed batches on that and on the whole map, in which each way up is there
+    /// folder by folder, and every op has to get the same answer from both.
+    #[test]
+    fn mixed_batches_get_the_answers_of_the_whole_map() {
+        let mut mixed = Mixed(2_026);
+        let (mut applied, mut rings, mut too_deep) = (0, 0, 0);
+        // The second tree has parents on both sides of the bound.
+        for (depth, batches, size) in [(70, 1_500, 12), (4_096, 5, 60)] {
+            let store = sound_tree(depth);
+            for batch in 0..batches {
+                let ops: Vec<Op> = (0..size).map(|i| mixed.op(depth, 90_000 + i)).collect();
+                let mut part = read_from(&store, &ops, MAX_WALK_FOLDERS).unwrap();
+                // What `read_around` finds is not what is tested here.
+                part.taken = store.taken.clone();
+                part.inside = store.inside.clone();
+                let mut whole = Map::default();
+                for (key, row) in &store.rows {
+                    whole.put(key, Some(row.clone()));
+                }
+                for (i, op) in ops.iter().enumerate() {
+                    let expected = whole.step(op, LATER);
+                    match &expected {
+                        Ok(true) => applied += 1,
+                        Err(text) if text.contains("into itself") => rings += 1,
+                        Err(text) if text.contains("does not reach") => {
+                            assert!(depth > 4_000, "{text}");
+                            too_deep += 1;
+                        }
+                        _ => {}
+                    }
+                    let result = part.step(op, LATER);
+                    assert_eq!(
+                        result, expected,
+                        "depth {depth}, batch {batch}, op {i}: {ops:?}"
+                    );
+                }
+            }
+        }
+        // The batches were worth running.
+        assert!(applied > 7_000, "{applied} ops applied");
+        assert!(rings > 100, "{rings} rings");
+        assert!(too_deep > 5, "{too_deep} too deep");
+    }
+
+    /// The server may take two texts for equal that differ in their bytes. Only
+    /// a holder of a place that was asked about is kept.
+    #[tokio::test]
+    async fn a_holder_of_other_bytes_is_not_kept() {
+        let place = |name: &str| format!("root/{name}");
+        let (asked, other) = (place("\u{e9}.md"), place("e\u{301}.md"));
+        let held = vec![json!([asked, key(1)]), json!([other, key(2)])];
+        let mock = Mock::new(vec![answer(held)]).await;
+        let mut map = Map::default();
+        let ops = [add(9, ROOT_KEY, "\u{e9}.md", file(1))];
+        let read = read_around(&mock.pool, &ops, &HashMap::new(), &mut map).await;
+        assert!(read.is_ok());
+        assert_eq!(map.taken, HashMap::from([(asked, key(1))]));
     }
 
     /// docs/sub/ with a read file 3 that is gone and a file 4, and folder 5
@@ -1806,10 +2048,17 @@ mod tests {
         assert!(asked <= LINKS_HELD, "{asked} climbs");
     }
 
-    /// The tree shape that the bound promises: a full batch into 2,000 folders
-    /// that lie 262 deep and share nothing on the way up.
+    /// The tree shapes that the bound promises, with ways that share nothing: a
+    /// full batch into 2,000 folders that lie 262 deep, and one that also moves
+    /// or changes 2,000 folders, all of them 131 deep.
     #[test]
-    fn a_full_batch_passes_on_ways_of_262_folders_that_share_nothing() {
+    fn a_full_batch_passes_on_ways_that_share_nothing() {
+        for (ways, depth) in [(2_000, 262), (4_000, 131)] {
+            separate_ways(ways, depth);
+        }
+    }
+
+    fn separate_ways(count: u32, depth: u32) {
         let way = |n: u32| {
             let steps = (1..=16).map(move |step| {
                 // A key says which way it is on and how deep: 1 is the top one.
@@ -1822,7 +2071,7 @@ mod tests {
             }
             above
         };
-        let ways = (0..2_000).map(|n| key(n * 1_000 + 262)).collect();
+        let ways = (0..count).map(|n| key(n * 1_000 + depth)).collect();
         let links = climb_on(ways, &HashMap::new(), MAX_WALK_FOLDERS, |starts| {
             let answer =
                 |start: &String| json!([start, way(u32::from_str_radix(start, 16).unwrap())]);
@@ -1832,8 +2081,8 @@ mod tests {
             links: links.unwrap(),
             ..Default::default()
         };
-        for n in 0..2_000 {
-            assert_eq!(map.way_home(&key(n * 1_000 + 262), "x"), Way::Home);
+        for n in 0..count {
+            assert_eq!(map.way_home(&key(n * 1_000 + depth), "x"), Way::Home);
         }
     }
 
@@ -1841,7 +2090,9 @@ mod tests {
     /// the sum of [`APPLY_HELD_BYTES`] counts with.
     #[test]
     fn the_largest_row_stays_under_the_terms_of_the_sum() {
-        let name = "\u{1}".repeat(MAX_NAME_BYTES);
+        // Every control character is six bytes of JSON, and the row holds these
+        // three times: in its name, its place and its extension.
+        let name = format!("a.{}", "\u{1}".repeat(MAX_NAME_BYTES - 2));
         let mut store = map(&[add(1, "root", "p", folder(None))]);
         let node = Node::File {
             dev: "1".repeat(20),

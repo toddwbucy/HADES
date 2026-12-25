@@ -907,13 +907,16 @@ An op that gives a row a place needs a parent that reaches the home folder withi
 4,096 folders, the parent itself counted. This is checked with the ops before it
 applied. A chain that is longer, that is broken, or that runs in a ring is
 refused, so no batch can hide a ring behind a long chain. A path of 4,096 bytes
-holds at most 2,047 folders. What is below a moved folder is not looked at, so a
-row can lie deeper after a move, and `home.list` then shows it without a `path`.
+holds at most 2,047 folders. A move of a folder under a deep parent can leave rows
+deeper than 4,096 folders, and then `home.list` gives such a row no `path`, and
+nothing can be added, moved or returned below folder 4,096 of that chain.
 
-One batch passes at most 524,288 folders on the ways up from its parents, those
-between a parent and the home folder that no op names. A folder that several ways
-share counts about once. A full batch into folders up to 262 deep is always
-inside that, and so is any batch on a map of up to 490,000 folders.
+A batch that adds, moves or returns a row passes at most 524,288 folders on the
+ways up from the folders it names, as the subject of an op or as a parent, and
+from those that a `back` returns to. A folder that the batch names is not counted,
+and one that several ways share counts about once. A full batch on folders up to
+131 deep is always inside that, and so is any batch on a map of up to 460,000
+folders.
 
 A refused batch has written nothing. Its message ends with `Nothing was applied`.
 A text that is longer than its rule allows is refused before the database is

@@ -757,6 +757,94 @@ async fn a_ring_cannot_hide_behind_a_chain_past_the_bound() {
     .await;
 }
 
+/// A folder on the way up from one op's parent can be the subject of another op.
+#[tokio::test]
+async fn a_batch_may_name_a_folder_on_the_way_up() {
+    with_home("home_on_the_way", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, &key(1), "b", folder(2)),
+                add(3, &key(2), "c", folder(3)),
+                add(4, &key(3), "d", folder(4)),
+            ],
+        )
+        .await;
+        // Another inode number, so that the change of folder 2 is one.
+        let ops = vec![change(2, folder(20)), add(10, &key(4), "f1", file(10, 1))];
+        applied(&pool, 1, ops).await;
+        let ops = vec![add(11, &key(4), "f2", file(11, 1)), change(2, folder(21))];
+        applied(&pool, 2, ops).await;
+        let ops = vec![add(12, &key(4), "f3", file(12, 1)), move_to(2, "root", "b")];
+        applied(&pool, 3, ops).await;
+        for (n, path) in [(10, "b/c/d/f1"), (11, "b/c/d/f2"), (12, "b/c/d/f3")] {
+            let reply = listed(&pool, json!({"path": path})).await;
+            assert_eq!(column(&reply, "_key"), [key(n)]);
+        }
+        // Folder 4 is below folder 2, also with folder 3 named in between.
+        let ops = vec![change(3, folder(30)), move_to(2, &key(4), "b")];
+        let text = refusal(&pool, 4, ops).await;
+        let reason = "a folder cannot move into itself";
+        assert_eq!(text, op_refusal(1, "move", reason));
+    })
+    .await;
+}
+
+/// Two names that are equal by Unicode's rules and differ in their bytes are two
+/// names on Linux. The map keeps them apart whether or not the server's `==`
+/// does, and the test prints which it is.
+#[tokio::test]
+async fn two_spellings_of_one_accented_name_are_two_rows() {
+    with_home("home_spellings", |pool| async move {
+        // One letter, and the plain letter with a combining accent after it.
+        let (one, two) = ("caf\u{e9}.md", "cafe\u{301}.md");
+        applied(&pool, 0, vec![add(1, "root", one, file(1, 1))]).await;
+        // In a batch of its own, so the place is looked up in the database.
+        applied(&pool, 1, vec![add(2, "root", two, file(2, 1))]).await;
+
+        let aql = "FOR d IN @@c FILTER d.entry == @entry SORT d._key RETURN d._key";
+        let bind = json!({"@c": FILES, "entry": format!("root/{one}")});
+        let equal = rows(&pool, aql, bind).await;
+        println!(
+            "home map: == on entry returned {} for one of two names that are equal by \
+             Unicode's rules",
+            if equal.len() == 1 {
+                "one row"
+            } else {
+                "both rows"
+            }
+        );
+        assert!(equal.contains(&json!(key(1))), "{equal:?}");
+
+        // Each is found by its own bytes, and holds its own place.
+        for (name, holder) in [(one, 1), (two, 2)] {
+            let reply = listed(&pool, json!({"path": name})).await;
+            assert_eq!(column(&reply, "_key"), [key(holder)]);
+            assert_eq!(column(&reply, "path"), [name]);
+            let text = refusal(&pool, 2, vec![add(3, "root", name, file(3, 1))]).await;
+            let reason = format!("'{name}' is already in folder root as {}", key(holder));
+            assert_eq!(text, op_refusal(0, "add", &reason));
+        }
+        let reply = listed(&pool, json!({"folder": "root"})).await;
+        assert_eq!(column(&reply, "_key"), [key(1), key(2)]);
+
+        // When one goes, the other stays, and only the place of the first is free.
+        applied(&pool, 2, vec![gone(1)]).await;
+        not_found(
+            try_list(&pool, json!({"path": one})).await,
+            &format!("home map row at path '{one}'"),
+        );
+        let reply = listed(&pool, json!({"path": two})).await;
+        assert_eq!(column(&reply, "_key"), [key(2)]);
+        applied(&pool, 3, vec![add(4, "root", one, file(4, 1))]).await;
+        let reply = listed(&pool, json!({"path": one})).await;
+        assert_eq!(column(&reply, "_key"), [key(4)]);
+    })
+    .await;
+}
+
 /// How many files the big folder below holds.
 ///
 /// One transaction holds 32 MiB (`db/transaction.rs`). One of these rows is 784
