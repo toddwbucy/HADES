@@ -2235,12 +2235,32 @@ async fn no_tool_writes_a_palette() {
         .collect();
     assert_eq!(of_a_palette, ["workspace_state/kinds"]);
 
-    let filter = json!({"workspace": WS, "kinds": [{"label": "keepsake"}]});
+    // The same call twice, and only the value of `kinds` differs. So it is that
+    // value which is refused, and not the token or the workspace.
     let fake = ok_fake();
     let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
-    let person = "Bearer laptop-token";
-    let reply = call_tool_as(&router, person, 292, "workspace_state", filter).await;
+    let state = async |id: u64, kinds: Value| {
+        let arguments = json!({"workspace": WS, "kinds": kinds});
+        let person = "Bearer laptop-token";
+        call_tool_as(&router, person, id, "workspace_state", arguments).await
+    };
+    let reply = state(292, json!([{"label": "keepsake"}])).await;
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "failed to deserialize parameters: unknown variant `label`, expected one of `item`, \
+         `pin`, `note`",
+        "{reply}"
+    );
     assert!(fake.calls().is_empty(), "{reply}");
+
+    let reply = state(293, json!(["pin"])).await;
+    let recorded = fake.calls();
+    assert_eq!(recorded.len(), 1, "{reply}");
+    assert_eq!(
+        recorded[0].2["params"]["operation"]["kinds"],
+        json!(["pin"])
+    );
 }
 
 #[tokio::test]

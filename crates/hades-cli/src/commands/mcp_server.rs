@@ -2846,7 +2846,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Changes the palette of one workspace to one the database holds. palette is its name, and palette_version its version, the newest held when absent. Entries keep what they hold. Held for the credential that owns the database, so an agent's credential is refused. Refused: a palette or a version the database does not hold, with the ones it does, and a discarded workspace. The palette the workspace already has returns changed false and leaves no event."
+        description = "Changes the palette of one workspace to one the database holds. palette is its name, and palette_version its version, the newest held when absent. Entries keep what they hold. Held for the credential that owns the database, so an agent's credential is refused. Refused: a palette or a version the database does not hold, with the ones it does, and a discarded workspace. The palette the workspace already names returns changed false and leaves no event."
     )]
     async fn workspace_palette_set(
         &self,
