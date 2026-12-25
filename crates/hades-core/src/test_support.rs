@@ -36,8 +36,9 @@
 //! - `ARANGO_TESTS=1` turns every skip into a panic, so a run that exercised
 //!   nothing cannot report green.
 //!
-//! [`with_temp_accounts`] needs a server with logins on, which the one above
-//! is not, so it reads its own variables and never these (s34):
+//! [`with_temp_accounts`] and [`with_auth_server`] need a server with logins on,
+//! which the one above is not, so they read their own variables and never these
+//! (s34):
 //!
 //! - `ARANGO_AUTH_SOCKET` names that server's socket.
 //! - `ARANGO_AUTH_ROOT_PASSWORD` is its `root` password, required with the socket.
@@ -52,7 +53,9 @@ use serde_json::json;
 
 use crate::db::collections::CODEBASE;
 use crate::db::crud;
+use crate::db::segment::{collection_segment, name_segment};
 use crate::db::{ArangoClient, ArangoError, ArangoPool};
+use crate::workspace::{AGENT_GRANTS, AgentAccess, ensure_collections};
 
 /// Distinguishes databases created by tests running in one process.
 ///
@@ -260,10 +263,79 @@ impl AccountFixture {
         Ok(())
     }
 
-    /// Remove all six, returning what could not be removed. Every removal is
-    /// tried even when an earlier one fails.
+    /// `owner`'s agent account, `{owner.user}_agent`, with the grants of the
+    /// design's part 9 on `owner.database` (g8). Makes the workspace
+    /// collections first, as `root`. Removed with the fixture.
+    pub async fn make_agent(&self, owner: &TestAccount) -> TestAccount {
+        let user = agent_name(owner);
+        let agent = TestAccount {
+            password: format!("fake-pw-{user}"),
+            database: owner.database.clone(),
+            user,
+        };
+        let root_password = auth_root_password();
+        let root = |database: &str| {
+            ArangoClient::with_socket(self.socket.clone(), database, "root", &root_password)
+        };
+
+        // First, because ArangoDB refuses a grant on a collection that does
+        // not exist.
+        let inside = root(&owner.database);
+        ensure_collections(&ArangoPool::new(inside.clone(), inside))
+            .await
+            .unwrap_or_else(|e| panic!("making the workspace collections as root: {e}"));
+
+        let sys = root("_system");
+        sys.post(
+            "user",
+            &json!({ "user": agent.user, "passwd": agent.password, "active": true }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("making the account {} as root: {e}", agent.user));
+
+        // `_system` goes first, because access to it reaches every database
+        // with no grant of its own. `*` is ArangoDB's name for every database
+        // and for every collection.
+        let database = agent.database.as_str();
+        let mut grants = vec![
+            ("_system", None, "none"),
+            ("*", None, "none"),
+            (database, None, "ro"),
+            (database, Some("*"), "ro"),
+        ];
+        grants.extend(AGENT_GRANTS.iter().map(|(collection, access)| {
+            let grant = match access {
+                AgentAccess::ReadWrite => "rw",
+                AgentAccess::ReadOnly => "ro",
+            };
+            (database, Some(*collection), grant)
+        }));
+        for (database, collection, grant) in grants {
+            let path = grant_path(&agent.user, database, collection)
+                .unwrap_or_else(|e| panic!("the grant {grant} of {}: {e}", agent.user));
+            sys.put(&path, &json!({ "grant": grant }))
+                .await
+                .unwrap_or_else(|e| panic!("PUT {path} with grant {grant} as root: {e}"));
+        }
+        agent
+    }
+
+    /// Remove all six, and the agent accounts of `a` and `b` where a test made
+    /// them, returning what could not be removed. Every removal is tried even
+    /// when an earlier one fails.
     async fn remove(&self, sys: &ArangoClient) -> Vec<(String, ArangoError)> {
         let mut failed = Vec::new();
+        for owner in [&self.a, &self.b] {
+            let agent = agent_name(owner);
+            let deleted = match user_path(&agent) {
+                Ok(path) => sys.delete(&path).await,
+                Err(refused) => Err(refused),
+            };
+            match deleted {
+                Err(e) if !e.is_not_found() => failed.push((format!("user/{agent}"), e)),
+                _ => {}
+            }
+        }
         for account in self.accounts() {
             for path in [
                 format!("user/{}", account.user),
@@ -276,6 +348,78 @@ impl AccountFixture {
         }
         failed
     }
+}
+
+fn agent_name(owner: &TestAccount) -> String {
+    format!("{}_agent", owner.user)
+}
+
+fn user_path(user: &str) -> Result<String, ArangoError> {
+    Ok(format!("user/{}", name_segment("account name", user)?))
+}
+
+/// The path of `user`'s grant on `database`, or on one collection of it.
+fn grant_path(user: &str, database: &str, collection: Option<&str>) -> Result<String, ArangoError> {
+    let mut path = format!(
+        "{}/database/{}",
+        user_path(user)?,
+        name_segment("database name", database)?
+    );
+    if let Some(collection) = collection {
+        path = format!("{path}/{}", collection_segment(collection)?);
+    }
+    Ok(path)
+}
+
+/// The `root` password of the server with logins on. The panic never shows the
+/// variable's value.
+fn auth_root_password() -> String {
+    std::env::var("ARANGO_AUTH_ROOT_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| panic!("ARANGO_AUTH_SOCKET is set but ARANGO_AUTH_ROOT_PASSWORD is not"))
+}
+
+/// The server with logins on that the environment names, as its socket and its
+/// `root` password. `None` is a skip, already reported on stderr.
+///
+/// One definition for both fixtures below, so their skip and panic rules cannot
+/// drift apart (s35).
+fn auth_server_from_env(tag: &str) -> Option<(PathBuf, String)> {
+    assert!(
+        tag.len() <= 8
+            && tag.starts_with(|c: char| c.is_ascii_lowercase())
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+        "account fixture tag '{tag}' must be 1 to 8 of a-z and 0-9, starting with a letter"
+    );
+    let strict = switched_on("ARANGO_AUTH_TESTS");
+    let Some(socket) = std::env::var_os("ARANGO_AUTH_SOCKET").filter(|v| !v.is_empty()) else {
+        if strict {
+            panic!(
+                "ARANGO_AUTH_TESTS requires ARANGO_AUTH_SOCKET for a test server with logins on"
+            );
+        }
+        eprintln!("skipping: ARANGO_AUTH_SOCKET must name a test server with logins on");
+        return None;
+    };
+    let socket = PathBuf::from(socket);
+    let root_password = auth_root_password();
+    if !socket.exists() {
+        if strict {
+            panic!(
+                "ARANGO_AUTH_TESTS is set but socket not found at {}",
+                socket.display()
+            );
+        }
+        eprintln!(
+            "skipping: ArangoDB socket not found at {}",
+            socket.display()
+        );
+        return None;
+    }
+    Some((socket, root_password))
 }
 
 /// Create three accounts that own one database each, run `f` with them, then
@@ -294,44 +438,9 @@ where
     F: FnOnce(AccountFixture) -> Fut,
     Fut: Future<Output = ()>,
 {
-    assert!(
-        tag.len() <= 8
-            && tag.starts_with(|c: char| c.is_ascii_lowercase())
-            && tag
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
-        "account fixture tag '{tag}' must be 1 to 8 of a-z and 0-9, starting with a letter"
-    );
-    let strict = switched_on("ARANGO_AUTH_TESTS");
-    let Some(socket) = std::env::var_os("ARANGO_AUTH_SOCKET").filter(|v| !v.is_empty()) else {
-        if strict {
-            panic!(
-                "ARANGO_AUTH_TESTS requires ARANGO_AUTH_SOCKET for a test server with logins on"
-            );
-        }
-        eprintln!("skipping: ARANGO_AUTH_SOCKET must name a test server with logins on");
+    let Some((socket, root_password)) = auth_server_from_env(tag) else {
         return;
     };
-    let socket = PathBuf::from(socket);
-    let Some(root_password) = std::env::var("ARANGO_AUTH_ROOT_PASSWORD")
-        .ok()
-        .filter(|v| !v.is_empty())
-    else {
-        panic!("ARANGO_AUTH_SOCKET is set but ARANGO_AUTH_ROOT_PASSWORD is not");
-    };
-    if !socket.exists() {
-        if strict {
-            panic!(
-                "ARANGO_AUTH_TESTS is set but socket not found at {}",
-                socket.display()
-            );
-        }
-        eprintln!(
-            "skipping: ArangoDB socket not found at {}",
-            socket.display()
-        );
-        return;
-    }
 
     let run = format!(
         "{}-{}",
@@ -376,6 +485,118 @@ where
 
     for (path, e) in fixture.remove(&sys).await {
         eprintln!("warning: failed to remove test fixture '{path}': {e}");
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A server with logins on, for a test that makes its own accounts and
+/// databases (s35). No `Debug`, as for [`AccountFixture`].
+pub struct AuthServer {
+    pub socket: PathBuf,
+    pub root_password: String,
+    /// Starts every name the test may make: `{tag}-{pid}-{seq}-`.
+    pub prefix: String,
+}
+
+impl AuthServer {
+    /// `_system` as `root`.
+    pub fn root(&self) -> ArangoClient {
+        self.client("root", &self.root_password, "_system")
+    }
+
+    /// `{prefix}{role}`. `role` is at most 8 of a-z and 0-9, so the name
+    /// passes the client, account and database name rules.
+    pub fn name(&self, role: &str) -> String {
+        assert!(
+            (1..=8).contains(&role.len())
+                && role
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "fixture role '{role}' must be 1 to 8 of a-z and 0-9"
+        );
+        format!("{}{role}", self.prefix)
+    }
+
+    /// A client that logs in as `account` and targets `database`.
+    pub fn client(&self, account: &str, password: &str, database: &str) -> ArangoClient {
+        ArangoClient::with_socket(self.socket.clone(), database, account, password)
+    }
+
+    /// Delete every account and database whose name starts with the prefix,
+    /// returning what could not be listed or deleted. Every removal is tried
+    /// even when an earlier one fails.
+    async fn remove_all(&self) -> Vec<(String, ArangoError)> {
+        let sys = self.root();
+        let mut failed = Vec::new();
+        for (path, name) in [("user", "/user"), ("database", "")] {
+            let listing = match sys.get(path).await {
+                Ok(listing) => listing,
+                Err(e) => {
+                    failed.push((path.to_owned(), e));
+                    continue;
+                }
+            };
+            // An account is `{"user": name, ..}`, a database only its name.
+            let names = listing["result"].as_array().into_iter().flatten();
+            let ours = names
+                .filter_map(|entry| entry.pointer(name)?.as_str())
+                .filter(|name| name.starts_with(&self.prefix));
+            for name in ours {
+                let deleted = match name_segment("test fixture name", name) {
+                    Ok(segment) => sys.delete(&format!("{path}/{segment}")).await,
+                    Err(refused) => Err(refused),
+                };
+                if let Err(e) = deleted {
+                    failed.push((format!("{path}/{name}"), e));
+                }
+            }
+        }
+        failed
+    }
+}
+
+/// Run `f` with a server that has logins on, then remove what it made there,
+/// whether or not `f` panicked (s35).
+///
+/// For a test of code that makes accounts and databases itself. Every name it
+/// makes must come from [`AuthServer::name`]: only names with this run's prefix
+/// are removed. The prefix holds the process id and a counter, so no other
+/// test, and nothing that was on the server before, has one.
+///
+/// Skips and panics as [`with_temp_accounts`] does, and takes the same `tag`.
+pub async fn with_auth_server<F, Fut>(tag: &str, f: F)
+where
+    F: FnOnce(AuthServer) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let Some((socket, root_password)) = auth_server_from_env(tag) else {
+        return;
+    };
+    let prefix = format!(
+        "{tag}-{}-{}-",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let server = || AuthServer {
+        socket: socket.clone(),
+        root_password: root_password.clone(),
+        prefix: prefix.clone(),
+    };
+    let ours = server();
+    // Leftovers from a killed run with this process id are ours. A failure here
+    // is a refused `root`, which is never expected on a server a runner made.
+    if let Some((what, e)) = ours.remove_all().await.into_iter().next() {
+        panic!("clearing '{what}' as root before the test failed: {e}");
+    }
+
+    let outcome = AssertUnwindSafe(async { f(server()).await })
+        .catch_unwind()
+        .await;
+
+    for (what, e) in ours.remove_all().await {
+        eprintln!("warning: failed to remove test fixture '{what}': {e}");
     }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);

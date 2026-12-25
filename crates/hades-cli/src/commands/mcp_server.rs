@@ -66,11 +66,11 @@ use hades_core::workspace::{
     DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp, WriteRequest,
 };
 
-use super::mcp_accounts::{Account, AccountSet};
+use super::mcp_accounts::{Account, AccountSet, no_login_loaded, no_login_of_its_own};
 use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
-use super::mcp_clients::{ClientSet, policy_for};
+use super::mcp_clients::{ClientSet, Login, policy_for};
 
 /// Per-request execution timeout — matches the Unix daemon transport.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -146,41 +146,19 @@ impl ClientPolicies {
             .map(|client| {
                 // `None` in `Authority.account` means the shared login, so a
                 // client that names an account must never end up with it: that
-                // would read as `hades` without a word (s34). Checked here,
-                // where the authority is built, whatever the caller passed.
-                let account = match (&client.agent_of, &client.arango_user) {
-                    // An agent runs as its user (g8), so the login must be the
-                    // one of that entry's account.
-                    (Some(user), _) => {
-                        let login = clients
-                            .clients()
-                            .iter()
-                            .find(|c| c.name == *user)
-                            .and_then(|c| c.arango_user.as_deref());
-                        let account = accounts
+                // would read as `hades` without a word (s34). Nor may an agent
+                // end up with its user's (g8). Checked here, where the
+                // authority is built, whatever the caller passed. No catch-all
+                // arm, so that a new kind of login cannot become the shared one.
+                let account = match client.login() {
+                    Login::Shared => None,
+                    Login::Missing => return Err(no_login_of_its_own(client)),
+                    Login::Account(account) => {
+                        let login = accounts
                             .for_client(&client.name)
-                            .filter(|account| login == Some(account.user.as_str()));
-                        Some(account.with_context(|| {
-                            format!(
-                                "MCP client '{}' is an agent of '{user}', but no login was \
-                                 loaded for that user's account",
-                                client.name
-                            )
-                        })?)
+                            .filter(|login| login.user == account);
+                        Some(login.with_context(|| no_login_loaded(client, account))?)
                     }
-                    (None, Some(user)) => {
-                        let account = accounts
-                            .for_client(&client.name)
-                            .filter(|account| account.user == *user);
-                        Some(account.with_context(|| {
-                            format!(
-                                "MCP client '{}' has an arango_user, but no login was loaded \
-                                 for its account",
-                                client.name
-                            )
-                        })?)
-                    }
-                    (None, None) => None,
                 };
                 let mut policy = policy_for(endpoint, client)?;
                 // An account client and its agents are held to its own name by
@@ -3532,6 +3510,34 @@ mod tests {
         assert_eq!(shared.0.database.username, test_config().database.username);
     }
 
+    /// ArangoDB tells a person's calls from their agents' by the login, so a
+    /// shared pool would undo the agent account (g8).
+    #[tokio::test]
+    async fn a_person_and_its_agents_get_two_pools_on_one_database() {
+        let cache = wide_cache();
+        let of = async |user: &str| {
+            cache
+                .entry_for(&ta(None, Some("laptop_kb"), user))
+                .await
+                .unwrap()
+        };
+        let person = of("laptop").await;
+        let agent = of("laptop_agent").await;
+        assert!(!Arc::ptr_eq(&person.1, &agent.1));
+        for ((config, pool), user) in [(&person, "laptop"), (&agent, "laptop_agent")] {
+            assert_eq!(pool.database(), "laptop_kb");
+            assert_eq!(config.database.username, user);
+            assert_eq!(
+                config.database.password.as_ref().map(|p| p.expose()),
+                Some(format!("pw-{user}").as_str())
+            );
+        }
+        // The user's second agent has the same account, and with it the pool.
+        let second = of("laptop_agent").await;
+        assert!(Arc::ptr_eq(&second.1, &agent.1));
+        assert_eq!(cache.pools.read().await.len(), 2);
+    }
+
     #[tokio::test]
     async fn an_owned_database_is_refused_to_every_other_caller() {
         let owned = ["bident_burn", "weavertools_v2", "mcp_alpha"];
@@ -3924,8 +3930,8 @@ mod tests {
 
     // --- an agent of a user (g8) -------------------------------------------
 
-    /// The user `alpha` on the account `alpha-login`, its agent `reader`, and
-    /// `beta` with neither.
+    /// The user `alpha` on the account `alpha-login`, its agent `reader` on
+    /// `alpha_agent`, and `beta` with neither.
     fn a_user_and_its_agent() -> ClientSet {
         ClientSet::from_entries(vec![
             ("alpha".into(), ClientTier::Read, "tok-a".into()),
@@ -3937,12 +3943,17 @@ mod tests {
         .with_agent("reader", "alpha")
     }
 
+    /// The login of each client in [`a_user_and_its_agent`] that has one.
+    fn their_logins() -> AccountSet {
+        AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha_agent", "pw-agent"),
+        ])
+    }
+
     #[test]
     fn an_agent_gets_its_users_database_and_login() {
-        let accounts = AccountSet::from_entries(&[
-            ("alpha", "alpha-login", "pw-alpha"),
-            ("reader", "alpha-login", "pw-alpha"),
-        ]);
+        let accounts = their_logins();
         let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec!["/srv/hades-ingest".into()],
@@ -3951,8 +3962,11 @@ mod tests {
         let reader = policies.authorize("tok-r", None).unwrap();
         assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
         assert_eq!(
-            reader.account.as_ref().map(|a| a.user.as_str()),
-            Some("alpha-login")
+            reader
+                .account
+                .as_ref()
+                .map(|a| (a.user.as_str(), a.password.expose())),
+            Some(("alpha_agent", "pw-agent"))
         );
         // The agent is held by its scope, as its user is. The names are for the
         // client that has neither.
@@ -3987,7 +4001,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        for account in ["login-a", "login-b"] {
+        for account in ["login-a", "login-b", "agents-a", "agents-b"] {
             let path = dir.path().join(format!("{account}.password"));
             std::fs::write(&path, format!("pw-{account}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -4002,12 +4016,12 @@ mod tests {
         let entries = [
             entry(
                 "laptop",
-                "    arango_user: login-a\n    default_db: laptop_kb\n",
+                "    arango_user: login-a\n    agent_account: agents-a\n    default_db: laptop_kb\n",
             ),
             entry("reader", "    agent_of: laptop\n"),
             entry(
                 "desk",
-                "    arango_user: login-b\n    default_db: desk_kb\n",
+                "    arango_user: login-b\n    agent_account: agents-b\n    default_db: desk_kb\n",
             ),
             entry("scout", "    agent_of: desk\n"),
         ];
@@ -4018,8 +4032,8 @@ mod tests {
             std::fs::write(&file, format!("clients:\n{body}")).unwrap();
             let clients = ClientSet::load(&file).unwrap();
             let accounts = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
-            // Two accounts, whatever number of clients logs in to them.
-            assert_eq!(accounts.len(), 2);
+            // Each user's own account and its agents'.
+            assert_eq!(accounts.len(), 4);
             let policies =
                 ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
 
@@ -4027,9 +4041,9 @@ mod tests {
             use WorkspaceGrant::{Decide, Write};
             for (name, role, workspace, user, database, login) in [
                 ("laptop", Person, Decide, "laptop", "laptop_kb", "login-a"),
-                ("reader", Agent, Write, "laptop", "laptop_kb", "login-a"),
+                ("reader", Agent, Write, "laptop", "laptop_kb", "agents-a"),
                 ("desk", Person, Decide, "desk", "desk_kb", "login-b"),
-                ("scout", Agent, Write, "desk", "desk_kb", "login-b"),
+                ("scout", Agent, Write, "desk", "desk_kb", "agents-b"),
             ] {
                 let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
                 let at = format!("{name} in order {order:?}");
@@ -4047,43 +4061,56 @@ mod tests {
                 assert_eq!(account.user, login, "{at}");
                 assert_eq!(account.password.expose(), format!("pw-{login}"), "{at}");
             }
-
-            let held = |name: &str| {
-                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
-                (got.account.unwrap(), got.default_db)
-            };
-            let (reader, scout) = (held("reader"), held("scout"));
-            assert_eq!(reader, held("laptop"));
-            assert_eq!(scout, held("desk"));
-            assert_ne!(reader.0, scout.0);
-            assert_ne!(reader.1, scout.1);
         }
     }
 
-    /// Without this an agent would run on the shared login, which `None` means.
+    /// The last check before an authority exists. Without it an agent would
+    /// run on the shared login, which `None` means, or as its user (g8).
     #[test]
-    fn an_agent_with_no_loaded_login_stops_startup() {
-        for reader in [
-            None,
-            // Its user's entry name is not its user's account.
-            Some(("reader", "alpha", "pw-other")),
-            Some(("reader", "someone-else", "pw-other")),
-        ] {
-            let mut entries = vec![("alpha", "alpha-login", "pw-alpha")];
-            entries.extend(reader);
+    fn an_agent_without_its_own_login_stops_startup() {
+        let clients = || {
+            ClientSet::from_entries(vec![
+                ("laptop".into(), ClientTier::Read, "tok-l".into()),
+                ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ])
+            .with_account("laptop", "laptop")
+            .with_default_db("laptop", "laptop_kb")
+            .with_agent("reader", "laptop")
+        };
+        let person = ("laptop", "laptop", "pw-person");
+        let refusal = |clients: ClientSet, entries: &[(&str, &str, &str)]| {
             let error = ClientPolicies::new(
-                a_user_and_its_agent(),
-                &AccountSet::from_entries(&entries),
+                clients,
+                &AccountSet::from_entries(entries),
                 &ConnectionPolicy::agent_only(),
             )
             .err()
-            .expect("a missing login must stop startup");
+            .expect("an agent without its own login must stop startup");
+            format!("{error:#}")
+        };
+        let not_loaded = "MCP client 'reader' has no login loaded for account 'laptop_agent'";
+        // Its user's login, and none at all.
+        assert_eq!(
+            refusal(clients(), &[person, ("reader", "laptop", "pw-person")]),
+            not_loaded
+        );
+        assert_eq!(refusal(clients(), &[person]), not_loaded);
+        // An entry that names no account, whatever login was loaded for it.
+        let missing = "MCP client 'reader' is an agent and has no login of its own: its user's \
+                       entry names no agent_account";
+        for loaded in ["laptop", "laptop_agent"] {
             assert_eq!(
-                format!("{error:#}"),
-                "MCP client 'reader' is an agent of 'alpha', but no login was loaded for that \
-                 user's account"
+                refusal(
+                    clients().without_agent_account("reader"),
+                    &[person, ("reader", loaded, "pw")]
+                ),
+                missing
             );
         }
+        assert_eq!(
+            refusal(clients().without_agent_account("reader"), &[person]),
+            missing
+        );
     }
 
     /// A certificate selects an entry and not the user behind it (g8, g9), so an
@@ -4092,10 +4119,7 @@ mod tests {
     #[test]
     fn a_certificate_selects_the_agent_or_its_user_and_never_both() {
         let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
-        let accounts = AccountSet::from_entries(&[
-            ("alpha", "alpha-login", "pw-alpha"),
-            ("reader", "alpha-login", "pw-alpha"),
-        ]);
+        let accounts = their_logins();
         let resolve = |clients: ClientSet| {
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap()
         };
@@ -4104,13 +4128,14 @@ mod tests {
                 .with_cert("alpha", a)
                 .with_cert("reader", b),
         );
-        for (token, certificate, name, role, workspace) in [
+        for (token, certificate, name, role, workspace, login) in [
             (
                 "tok-r",
                 b,
                 "reader",
                 CallerRole::Agent,
                 WorkspaceGrant::Write,
+                "alpha_agent",
             ),
             (
                 "tok-a",
@@ -4118,6 +4143,7 @@ mod tests {
                 "alpha",
                 CallerRole::Person,
                 WorkspaceGrant::Decide,
+                "alpha-login",
             ),
         ] {
             let got = policies.authorize(token, Some(&certificate)).unwrap();
@@ -4129,7 +4155,7 @@ mod tests {
                 DatabaseScope::Own(Some("alpha_kb".into()))
             );
             assert_eq!(got.default_db.as_deref(), Some("alpha_kb"));
-            assert_eq!(got.account.unwrap().user, "alpha-login");
+            assert_eq!(got.account.unwrap().user, login);
         }
 
         let refusal = |policies: &ClientPolicies, token: &str, certificate: Option<&_>| {
@@ -4152,6 +4178,7 @@ mod tests {
         let policies = resolve(a_user_and_its_agent().with_cert("alpha", a));
         let got = policies.authorize("tok-r", None).unwrap();
         assert_eq!(got.policy.role, CallerRole::Agent);
+        assert_eq!(got.account.unwrap().user, "alpha_agent");
         for presented in [a, b] {
             assert_eq!(
                 refusal(&policies, "tok-r", Some(&presented)),
@@ -4163,15 +4190,12 @@ mod tests {
         }
     }
 
-    /// An agent runs in the pool its user runs in, `create_database` included:
-    /// that call never gets the `_system` context on the shared login, which
-    /// has no cached pool to be seen by (s34, g8).
+    /// Every call of an agent runs in the pool of its own account,
+    /// `create_database` included: that call never gets the `_system` context
+    /// on the shared login, which has no cached pool to be seen by (s34, g8).
     #[tokio::test]
-    async fn an_agent_shares_its_users_pool_and_never_gets_the_creation_context() {
-        let accounts = AccountSet::from_entries(&[
-            ("alpha", "alpha-login", "pw-alpha"),
-            ("reader", "alpha-login", "pw-alpha"),
-        ]);
+    async fn an_agent_runs_in_its_own_pool_and_never_gets_the_creation_context() {
+        let accounts = their_logins();
         let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
@@ -4211,7 +4235,7 @@ mod tests {
         );
         // The refused call went by the agent's own pool. The creation context
         // is never cached, so with it this would be empty.
-        let held = (Some("alpha-login".to_string()), "alpha_kb".to_string());
+        let held = (Some("alpha_agent".to_string()), "alpha_kb".to_string());
         assert_eq!(
             pools.pools.read().await.keys().cloned().collect::<Vec<_>>(),
             vec![held]
@@ -4227,8 +4251,10 @@ mod tests {
             };
             entries.push(pools.entry_for(&target).await.unwrap());
         }
-        assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
-        assert_eq!(pools.pools.read().await.len(), 1);
+        assert!(!Arc::ptr_eq(&entries[0].1, &entries[1].1));
+        assert_eq!(entries[0].0.database.username, "alpha-login");
+        assert_eq!(entries[1].0.database.username, "alpha_agent");
+        assert_eq!(pools.pools.read().await.len(), 2);
     }
 
     // --- database names ----------------------------------------------------

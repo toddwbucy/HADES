@@ -306,6 +306,8 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         .with_context(|| format!("invalid MCP bind address '{}'", opts.bind))?;
     mcp_server::ensure_private_bind(&addr)?;
     let clients = super::mcp_clients::ClientSet::load(&opts.clients_file)?;
+    // g8: here because the clients file does not know the daemon's own user.
+    clients.refuse_daemon_account(&config.database.username)?;
     // s34: read straight after the clients file, so that a login that cannot
     // be used stops startup before anything else is built.
     let accounts = super::mcp_accounts::AccountSet::load(
@@ -860,6 +862,55 @@ mod tests {
         std::fs::write(&password, "fake-password\n").unwrap();
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
         let prepared = prepare_mcp(&config, with(free_port()));
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g8: the clients file loader refuses `root` and `hades` by name, and this
+    /// daemon may be configured with another user. Every other part of the setup
+    /// is good, the password file included, so only the name can be at fault.
+    #[test]
+    fn an_agent_account_that_is_the_daemons_own_stops_prepare_mcp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let (user, agent) = ("a".repeat(64), "b".repeat(64));
+        std::fs::write(
+            &clients,
+            format!(
+                "clients:\n  - name: laptop\n    tier: read\n    arango_user: laptop\n    \
+                 agent_account: service\n    token_sha256: {user}\n  - name: reader\n    \
+                 tier: read\n    agent_of: laptop\n    token_sha256: {agent}\n"
+            ),
+        )
+        .unwrap();
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        for account in ["laptop", "service"] {
+            let password = users.join(format!("{account}.password"));
+            std::fs::write(&password, "fake-password\n").unwrap();
+            std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let prepare = |port: u16, daemon_user: &str| {
+            let mut config = HadesConfig::default();
+            config.database.name = Some("fixture".to_string());
+            config.database.username = daemon_user.to_string();
+            let mut opts = cert_opts(port, &clients, &cert, &key, false);
+            opts.users_dir = Some(users.clone());
+            prepare_mcp(&config, opts)
+        };
+
+        let port = free_port();
+        let error = prepare(port, "service")
+            .err()
+            .expect("the daemon's own account must stop startup");
+        assert_eq!(
+            format!("{error:#}"),
+            "MCP client 'laptop': agent_account 'service' is the ArangoDB user this daemon logs \
+             in as, so an agent's calls would run on the shared service account"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        let prepared = prepare(free_port(), "another-service");
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
     }
 

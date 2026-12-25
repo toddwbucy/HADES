@@ -522,6 +522,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** an MCP client that is an agent (`agent_of`) logs in to ArangoDB
+  as its user's `agent_account`, never as the user and never on the shared login
+  (g8). An agent entry whose user has no `agent_account` stops startup. So does a
+  missing or unsafe `<agent_account>.password` in `--mcp-users-dir`, also while
+  the user has no agent, and an `agent_account` that is the daemon's own ArangoDB
+  user.
 - The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
   handshake, with or without client certificates.
 - With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
