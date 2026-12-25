@@ -531,23 +531,14 @@ async fn apply_rule(
     }
     report.vectors = status.vectors;
 
-    // A build that ended during this call is the one kept, as long as the rule
-    // would keep it. It is kept by id: an older index with a larger trained count
-    // may be within the rule too, and going by the count would throw away the
-    // build that fits the rows as they are now. Under `force` it is the build
-    // that was asked for, so it is no reason to start another.
-    if let Some(built) = finished.and_then(|id| indexes.iter().find(|i| i.id == id))
-        && plan(status.vectors, cfg.min_vectors, trained_count(&built.name)) == Action::Keep
-    {
-        report.index = Some(built.name.clone());
-        report.n_lists = listed_n_lists(built);
-        for other in indexes.iter().filter(|i| i.id != built.id) {
-            drop_vector_index(pool, &other.id).await?;
-        }
-        return Ok(Outcome::Kept);
-    }
+    // Under `force`, a build that ended during this call is the one asked for, so
+    // where the rule would keep what is there now, no other one is started. Which
+    // index stays is not for this call to say by what it waited for: that is the
+    // newest ready one, as for every caller (s32).
+    let waited_for = finished.is_some_and(|id| indexes.iter().any(|i| i.id == id));
 
     let action = match status.action {
+        Action::Keep if waited_for => Action::Keep,
         // No rows, no shape to read and nothing to train on, whatever the bar
         // or `force` says.
         Action::Build | Action::Rebuild if status.vectors == 0 => Action::Leave,
@@ -590,7 +581,9 @@ async fn apply_rule(
 /// Build the index `report.vectors` calls for, then drop the ones it replaces.
 ///
 /// `standing` is what is on the field now. It stays until the new index is
-/// ready, unless the server will not make the new one beside it.
+/// ready, unless the server will not make the new one beside it. What goes then
+/// is read from the list that shows the new one ready, and not from `standing`,
+/// which is from before the build (s32).
 async fn build(
     pool: &ArangoPool,
     cfg: &VectorIndexConfig,
@@ -674,12 +667,19 @@ async fn build(
 
     match wait_until_settled(pool, &collection, &new.id, deadline).await? {
         Settled::Ready(indexes) => {
-            report.index = Some(new.name);
-            report.n_lists = Some(lists);
-            // Not one that appeared since: it is another caller's fresh build,
-            // and that caller may be dropping this one. A second ready index
-            // does no harm to a search, and the next call drops it (s32).
-            for old in indexes.iter().filter(|index| stood_before(index)) {
+            // The newest ready one stays, as for every caller. That is another
+            // caller's when its build began after this one and has ended too,
+            // and then this build's own index goes like any older one (s32).
+            let stays = survivor(&indexes).unwrap_or(&new);
+            report.index = Some(stays.name.clone());
+            report.n_lists = if stays.id == new.id {
+                Some(lists)
+            } else {
+                listed_n_lists(stays)
+            };
+            // Of those HADES did not name, only what stood before this build.
+            let replaced = |index: &&IndexInfo| !is_ours(index) && stood_before(index);
+            for old in superseded(&indexes).chain(indexes.iter().filter(replaced)) {
                 drop_vector_index(pool, &old.id).await?;
             }
             Ok(done)
@@ -1036,6 +1036,7 @@ mod tests {
     const SHAPE: &str = "POST cursor";
     /// The names `scripted` builds under.
     const OURS_64: &str = "hades_vec_64_0000000a";
+    const OURS_100: &str = "hades_vec_100_0000000a";
     const OURS_128: &str = "hades_vec_128_0000000a";
 
     fn cfg(min_vectors: u64) -> VectorIndexConfig {
@@ -1254,20 +1255,21 @@ mod tests {
         assert_ne!(names[0], names[1]);
     }
 
-    /// Another caller's index appears while this build runs. If each of two
-    /// callers dropped the other's, none would be left (s32).
+    /// An index another caller is still building belongs to that build, and one
+    /// HADES did not name goes only when it stood before this build (s32).
     #[tokio::test]
-    async fn a_build_drops_only_the_index_that_stood_before_it() {
+    async fn a_build_leaves_a_build_in_flight_and_a_new_index_it_did_not_name() {
         let old = vector(1, "hades_vec_64", json!({}));
         let ours = vector(2, "hades_vec_128", json!({}));
-        let theirs = vector(3, "hades_vec_130", json!({}));
+        let theirs = vector(3, "hades_vec_130", json!({"trainingState": "training"}));
+        let other = vector(4, "idx_4", json!({}));
         let (report, seen) = scripted(
             vec![
                 count(128),
                 listed(std::slice::from_ref(&old)),
                 one_shape(128),
                 created(2, "hades_vec_128", true),
-                listed(&[old, ours, theirs]),
+                listed(&[old, ours, theirs, other]),
                 dropped(),
             ],
             64,
@@ -1957,6 +1959,115 @@ mod tests {
                     assert_eq!(report.index.as_deref(), Some(OURS_64), "{y}");
                 }
             }
+        }
+    }
+
+    /// This caller's index is ready, and so is a newer one of another caller.
+    /// The newer one stays for both, so this caller's own goes (s32).
+    #[tokio::test]
+    async fn a_builder_gives_way_to_a_newer_ready_index() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let ours = vector(2, OURS_128, json!({}));
+        let theirs = vector(3, "hades_vec_130_0000000b", json!({}));
+        let (report, seen) = scripted(
+            vec![
+                count(128),
+                listed(std::slice::from_ref(&old)),
+                one_shape(128),
+                created(2, OURS_128, true),
+                listed(&[old, ours, theirs]),
+                dropped(),
+                dropped(),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await;
+        assert_eq!(told(&report), ("rebuilt", None));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_130_0000000b"));
+        assert_eq!(report.n_lists, Some(8)); // as listed, not this build's 11
+        assert_eq!(deletes(&seen), ["1", "2"]);
+    }
+
+    /// The same for a call that waited for one build while a newer one ended.
+    /// Forced, it still starts no build of its own (s32).
+    #[tokio::test]
+    async fn a_build_waited_for_gives_way_to_a_newer_ready_index() {
+        let waited = |state| vector(2, "hades_vec_64", json!({"trainingState": state}));
+        let newer = vector(3, "hades_vec_60", json!({}));
+        for force in [false, true] {
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(&[waited("training")]),
+                    listed(&[waited("ready")]),
+                    count(64),
+                    listed(&[waited("ready"), newer.clone()]),
+                    dropped(),
+                ],
+                64,
+                force,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("kept", None), "{force}");
+            assert_eq!(report.index.as_deref(), Some("hades_vec_60"), "{force}");
+            assert_eq!(seen[3..], [COUNT, LIST, "DELETE index/embeddings/2"]);
+        }
+    }
+
+    /// Two builds end close together and a plain call tidies between them. Each
+    /// caller sees one of the lists there can be at that time (s32).
+    #[tokio::test]
+    async fn a_plain_call_between_two_builds_leaves_one() {
+        let y = || vector(1, "hades_vec_200", json!({}));
+        let x = || vector(2, "hades_vec_100_0000000b", json!({}));
+        let z = |state| vector(3, OURS_100, json!({"trainingState": state}));
+        // What the first builder, the plain call and the second builder see.
+        for (first_sees, plain_sees, second_sees) in [
+            // All three once both are ready.
+            (
+                vec![y(), x(), z("ready")],
+                vec![y(), x(), z("ready")],
+                vec![y(), x(), z("ready")],
+            ),
+            // The first builder before the second index is ready.
+            (
+                vec![y(), x(), z("training")],
+                vec![y(), x(), z("ready")],
+                vec![x(), z("ready")],
+            ),
+            // The plain call before the second index is there.
+            (vec![y(), x()], vec![y(), x()], vec![y(), x(), z("ready")]),
+        ] {
+            let mut left = vec!["1", "2", "3"];
+            for (made, sees) in [(2, &first_sees), (3, &second_sees)] {
+                let name = sees
+                    .iter()
+                    .find(|i| i["id"] == format!("embeddings/{made}"));
+                let name = name.unwrap()["name"].as_str().unwrap();
+                let (report, seen) = scripted(
+                    vec![
+                        count(100),
+                        listed(&[y()]),
+                        one_shape(100),
+                        created(made, name, true),
+                        listed(sees),
+                    ],
+                    64,
+                    false,
+                    LONG,
+                )
+                .await;
+                assert_eq!(report.outcome, "rebuilt", "{report:?}");
+                left.retain(|id| !deletes(&seen).contains(id));
+            }
+            let (report, seen) =
+                scripted(vec![count(100), listed(&plain_sees)], 64, false, LONG).await;
+            assert_eq!(report.outcome, "kept", "{report:?}");
+            left.retain(|id| !deletes(&seen).contains(id));
+            assert_eq!(left, ["3"], "{first_sees:?} {plain_sees:?}");
         }
     }
 
