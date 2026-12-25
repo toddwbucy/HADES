@@ -323,12 +323,15 @@ Searches then scan until the new one is ready, and over 100,000 vectors they are
 refused. If that second build fails, there is no index. In every other rebuild the old
 index stays until the new one is ready, and a refused build leaves it in place.
 
-**Two builds at once.** When its index is ready, a build drops the vector indexes that
-were on the field when it started. When its request fails, it drops only what that
-request left behind, which it knows by the name. So neither build drops the index the
-other makes in the meantime. Two ready indexes can be left. Searches use them, and the
-next `hades db create-index` or tree ingest leaves one. When the server answers a
-request with the index another build has just made, the report names that index.
+**Several calls at once.** When more than one index that HADES named is ready, every call
+keeps the same one, the one with the greatest number in its id, and drops the others. So
+two calls do not each drop what the other keeps. A build can end after a newer one of
+another call. Then its own index goes, and its report names the index that stays. An index
+that is still being built is left to the call that builds it. When its request fails, a
+build drops only what that request left behind, which it knows by the name, and not an
+index that is ready. Two ready indexes can be left for a time. Searches use them, and the
+next `hades db create-index` or tree ingest keeps one. When the server answers a request
+with the index another build has just made, the report names that index.
 
 **`index-status` does not look at whether the database is managed.** There it can show
 the action `build` where `create-index` answers `skipped`.

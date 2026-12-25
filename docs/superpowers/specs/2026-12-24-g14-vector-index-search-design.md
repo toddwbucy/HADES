@@ -95,7 +95,7 @@ One index per vector collection, on the field `embedding`.
 | Metric | cosine | The exact scoring is cosine. |
 | Dimension | read from the stored rows | Every row carries `model` and `dimension` (`crates/hades-core/src/pipeline/orchestrator.rs:1146-1167`). |
 | List count | square root of the row count | 5.2. |
-| Name | `hades_vec_<row count at the build>` | It is the only state. |
+| Name | `hades_vec_<row count at the build>` | It is the only state. This was built differently: see 11.3. |
 | Built in the background | yes | The collection stays writable. |
 
 The name tells HADES two things from the index list alone: the index is its own, and how many rows it was trained on. No state document is needed.
@@ -266,7 +266,7 @@ s32 can stay one step with one plan. If it is split on the hub, these are the cu
 
 ## 11. Changed in the build
 
-Added on 2026-12-24, after the final review of the build (pull request 296). The text above is as the owner approved it. Two things were built differently, and each place above points here.
+Added on 2026-12-24, after the final review of the build (pull request 296). The text above is as the owner approved it. Three things were built differently, and each place above points here.
 
 ### 11.1 Two indexes on one field
 
@@ -283,3 +283,17 @@ This is a ruling of the build's controller, not of the owner. It is listed for t
 ### 11.2 What a build checks
 
 Section 5.9 says that the whole collection is checked once at each build. A build reads the model and the dimension of every row, and goes on only when all rows name one model and one usable dimension. It does not read a row's keys or its vector. So on the index path a row with a bad key or a bad vector is found only when the index returns it as a candidate.
+
+### 11.3 The name of an index, and which one stays
+
+Section 5.3 gives the name as `hades_vec_<row count at the build>`.
+
+What is built: the name is `hades_vec_<rows>_<8 hex>`. The hex digits are drawn once for each build. A name without them still counts as HADES's own.
+
+Why: two builds over the same rows wanted one name. When one of them failed, its cleanup dropped the index the other had just made. With a name of its own, a failed build drops only what its own request left behind, and not even that when the index is ready.
+
+Which one stays: of the ready indexes that HADES named, every call keeps the one with the greatest number in its id. The name decides when the numbers do not. Nothing that changes between two calls is part of this choice, so no two calls keep different ones of the same list. A call drops a ready index of HADES only when the same fresh list shows a ready one that ranks higher. The rule of 5.3 is applied to the index that stays. When it no longer fits the rows, a new one is built and takes its place.
+
+What it rests on: a forced rebuild wins over the index it replaces only when ArangoDB gives a later index a greater id. A database test checks that.
+
+This is a ruling of the build's controller, not of the owner. It is listed for the owner in pull request 296.
