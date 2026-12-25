@@ -702,10 +702,13 @@ async fn build(
 /// and keeps the index. Its name says it was trained, so the next call would
 /// keep it, and it can answer no search. The name is this build's alone, so what
 /// has it came from this build's own request. The state would not tell: another
-/// caller's index is listed as `unusable` too in its first second (s32).
+/// caller's index is listed as `unusable` too in its first second.
+///
+/// One listed as `ready` is no remains. Only the answer to the request was lost,
+/// and another caller may have dropped the old index for it already (s32).
 async fn drop_remains(pool: &ArangoPool, collection: &str, name: &str) -> Result<(), ArangoError> {
     for index in vector_indexes(pool, collection).await? {
-        if index.name == name {
+        if index.name == name && index.training_state.as_deref() != Some("ready") {
             drop_vector_index(pool, &index.id).await?;
         }
     }
@@ -1837,6 +1840,33 @@ mod tests {
         .await;
         assert_eq!(report.outcome, "failed", "{report:?}");
         assert_eq!(deletes(&seen), ["1", "2"]);
+    }
+
+    /// The create call made the index and only its answer was lost. Another
+    /// caller may have taken it over by the time this one looks, and dropped the
+    /// old one for it (s32).
+    #[tokio::test]
+    async fn drop_remains_leaves_a_ready_index() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        for (state, gone) in [("ready", vec![]), ("training", vec!["2"])] {
+            let made = vector(2, OURS_128, json!({"trainingState": state}));
+            let (report, seen) = scripted(
+                vec![
+                    count(128),
+                    listed(std::slice::from_ref(&old)),
+                    one_shape(128),
+                    refused(500, 4, "internal"),
+                    listed(&[old.clone(), made]),
+                    dropped(),
+                ],
+                64,
+                false,
+                LONG,
+            )
+            .await;
+            assert_eq!(report.outcome, "failed", "{state}");
+            assert_eq!(deletes(&seen), gone, "{state}");
+        }
     }
 
     /// The server answers a create of a definition it already has with the index
