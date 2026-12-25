@@ -118,8 +118,9 @@ pub struct ConnectionPolicy {
     /// The entry of the user this connection acts for (g8): its own for a
     /// person, the entry that owns the agent for an agent.
     pub acts_for: Option<String>,
-    /// What this connection may do to a workspace (g8). It grants nothing
-    /// outside the workspace collections.
+    /// What this connection may do to a workspace (g8). Only the grant to decide
+    /// reaches past the workspace collections: a commit writes the authored
+    /// graph.
     pub workspace: WorkspaceGrant,
 }
 
@@ -2630,6 +2631,62 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
     }
 
+    fn decide(operation: Value) -> Value {
+        json!({"command": "workspace.decide",
+            "params": {"request_id": "r3", "operation": operation}})
+    }
+
+    fn commit() -> Value {
+        decide(json!({"op": "commit", "proposal": "00000000000000aa-p1", "revision": 1}))
+    }
+
+    /// The call passed every gate, and its handler asked the database.
+    async fn reaches_the_database(policy: ConnectionPolicy, request: Value) {
+        let (code, reached) = code(policy, request).await;
+        assert_eq!(code, "QUERY_FAILED");
+        assert!(reached.is_some());
+    }
+
+    /// `delete`, the fourth decision, is in the test above.
+    #[tokio::test]
+    async fn an_agents_decision_never_reaches_the_database() {
+        for (op, extra) in [
+            ("commit", json!({})),
+            ("decline", json!({"reason": "no"})),
+            ("retract", json!({})),
+        ] {
+            let mut operation = json!({"op": op, "proposal": "00000000000000aa-p1", "revision": 1});
+            operation
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request = decide(operation);
+            assert_eq!(
+                refused(agent(), request.clone()).await,
+                format!(
+                    "workspace {op} is held for the credential that owns database 'fixture'. \
+                     This credential is an agent of 'laptop'."
+                )
+            );
+            reaches_the_database(person(), request).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_without_an_account_proposes_nothing() {
+        let propose = json!({"command": "workspace.write", "params": {"request_id": "r3",
+            "operation": {"op": "propose", "workspace": "00000000000000aa",
+                "draft": {"kind": "node", "label": "Claim"}}}});
+        for (request, holder) in [(propose, agent()), (commit(), person())] {
+            assert_eq!(
+                refused(ConnectionPolicy::agent_only(), request.clone()).await,
+                "workspace writes are held for a credential with its own database account. \
+                 This credential has none."
+            );
+            reaches_the_database(holder, request).await;
+        }
+    }
+
     /// A clients file entry at tier `provision` with neither `arango_user` nor
     /// `agent_of`, as the MCP endpoint builds it: a prefix that matches the
     /// mock's database, a root that is also the attach root, and the names that
@@ -2882,12 +2939,18 @@ pub(crate) mod workspace_gate_tests {
         admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
         for base in [scoped(Some("laptop_kb")), admin] {
             for policy in with_each_other_field(base) {
-                for request in [create(), delete()] {
-                    assert_eq!(
-                        refused(policy.clone(), request).await,
-                        "workspace writes land only in this credential's own database 'laptop_kb'. \
-                         'fixture' is not it."
-                    );
+                let own = "workspace writes land only in this credential's own database \
+                     'laptop_kb'. 'fixture' is not it.";
+                // No real agent holds the grant to decide. One that did meets
+                // the write scope first, which refuses it on every database.
+                let decision = if policy.role == CallerRole::Agent {
+                    "an agent credential writes only the workspace collections of database \
+                     'fixture'. 'workspace.decide' writes outside them."
+                } else {
+                    own
+                };
+                for (request, expected) in [(create(), own), (delete(), decision)] {
+                    assert_eq!(refused(policy.clone(), request).await, expected);
                 }
             }
         }
@@ -2935,6 +2998,28 @@ pub(crate) mod workspace_gate_tests {
             let refused = parse_request(&serde_json::to_vec(&smuggled).unwrap()).unwrap_err();
             assert_eq!(refused.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
             assert!(refused.error.unwrap().contains("caller"));
+        }
+    }
+
+    #[test]
+    fn a_decision_cannot_name_its_committer() {
+        let parsed = |request: &Value| parse_request(&serde_json::to_vec(request).unwrap());
+        assert!(parsed(&commit()).is_ok());
+
+        let person = json!({"name": "laptop", "role": "person", "user": "laptop"});
+        let mut caller = commit();
+        caller["params"]["caller"] = person.clone();
+        let mut committer = commit();
+        committer["params"]["operation"]["committed_by"] = person;
+        for (smuggled, field) in [(caller, "caller"), (committer, "committed_by")] {
+            let refused = parsed(&smuggled).unwrap_err();
+            assert_eq!(refused.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+            assert!(
+                refused
+                    .error
+                    .unwrap()
+                    .contains(&format!("unknown field `{field}`"))
+            );
         }
     }
 

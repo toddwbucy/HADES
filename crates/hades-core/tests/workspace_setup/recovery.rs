@@ -711,6 +711,9 @@ async fn ready_diagnostics_tolerate_data_owned_collections() {
                     ("hades_ws_entries", 2),
                     ("hades_ws_proposals", 2),
                     ("hades_ws_events", 2),
+                    ("notes_nodes", 2),
+                    ("notes_edges", 3),
+                    ("codebase_files", 2),
                 ],
             )
             .await;

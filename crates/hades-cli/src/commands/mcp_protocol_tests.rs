@@ -2136,7 +2136,6 @@ async fn workspace_refusals() -> Vec<String> {
     let note = json!({"kind": "note", "text": "t"});
     let big = json!({"kind": "note", "text": "x".repeat(12_000)});
     let item = |target: &str| json!([{"kind": "item", "target": target}]);
-    let size = "Maximal transaction size limit of 33554432 bytes is reached";
 
     // By the agent, which holds every write. (tool, arguments, answers, words)
     let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
@@ -2324,21 +2323,12 @@ async fn workspace_refusals() -> Vec<String> {
             "Agent session cannot invoke Provisioning-tier command on this endpoint",
         ),
     ];
-    let by_person = vec![
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(false, 1)]),
-            "is not discarded, and delete erases only a discarded workspace",
-        ),
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(true, 1), error(500, 32, size)]),
-            "one transaction holds at most 33554432 bytes of changes. \
-             This delete passed that size, was refused, and erased nothing",
-        ),
-    ];
+    let by_person = vec![(
+        "workspace_delete",
+        discard(),
+        transaction(vec![held(false, 1)]),
+        "is not discarded, and delete erases only a discarded workspace",
+    )];
     let mut texts = Vec::new();
     let mut conflicts = 0;
     for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {

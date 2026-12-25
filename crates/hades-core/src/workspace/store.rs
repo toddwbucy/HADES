@@ -2,12 +2,12 @@
 //! hash-chained history (g8).
 //!
 //! Every write is one transaction that changes its rows and appends its event,
-//! or does nothing. A string that came from a caller reaches ArangoDB only as
-//! an AQL bind variable, in a JSON body or through `db::crud`. The only request
-//! paths built here hold one of the four fixed collection names, and those go
-//! through `db::segment` too: s37's rule has no exception for a name of our own.
-//! A stored pointer always passes the segment helpers, so a later build can open
-//! its row by path.
+//! or does nothing. A `delete` is a series of such transactions. A string that
+//! came from a caller reaches ArangoDB only as an AQL bind variable, in a JSON
+//! body or through `db::crud`. The only request paths built here hold one of the
+//! four fixed collection names, and those go through `db::segment` too: s37's
+//! rule has no exception for a name of our own. A stored pointer always passes
+//! the segment helpers, so a later build can open its row by path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::decide::{DELETE_BUDGET, Deleting, delete, look_for_commit, look_for_retract};
+use super::draft::DEFAULT_GRAPH;
 use super::model::*;
+use super::proposals;
 use crate::db::query::{self, FoldLimits};
 use crate::db::segment::collection_segment;
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
-use crate::dispatch::HandlerError;
+use crate::dispatch::{HandlerError, db_graph_list, kg_create};
 use crate::reading::record_hash;
 
 /// The most one ArangoDB reply to a read may hold (g8).
@@ -42,13 +45,13 @@ const READ_SERVER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A workspace row, as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Workspace {
+pub(super) struct Workspace {
     #[serde(rename = "_key")]
-    key: String,
+    pub(super) key: String,
     format: u32,
     name: String,
     purpose: String,
-    discarded: bool,
+    pub(super) discarded: bool,
     created_by: Caller,
     created_at: String,
     updated_at: String,
@@ -56,8 +59,19 @@ struct Workspace {
     /// number is never used twice.
     entry_seq: u64,
     live_entries: u64,
+    /// As `entry_seq`, for proposals. A row made before proposals has none of
+    /// these three counters (g8).
+    #[serde(default)]
+    pub(super) proposal_seq: u64,
+    #[serde(default)]
+    pub(super) pending_proposals: u64,
+    #[serde(default)]
+    pub(super) committed_proposals: u64,
     event_seq: u64,
     last_event_hash: String,
+    /// Set from the first step of a delete to the last (g8).
+    #[serde(default)]
+    pub(super) deleting: Option<Deleting>,
 }
 
 impl Workspace {
@@ -68,15 +82,43 @@ impl Workspace {
             "name": self.name,
             "purpose": self.purpose,
             "discarded": self.discarded,
+            "deleting": self.deleting.is_some(),
             "created_by": self.created_by,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "live_entries": self.live_entries,
+            "pending_proposals": self.pending_proposals,
+            "committed_proposals": self.committed_proposals,
             "event_seq": self.event_seq,
         })
     }
 
-    fn receipt(&self, changed: bool, extra: Value) -> Value {
+    /// Refuse any change to a workspace whose delete has begun, `restore` too:
+    /// some of its rows are gone (g8).
+    fn check_kept(&self) -> Result<(), HandlerError> {
+        if self.deleting.is_some() {
+            return Err(HandlerError::Conflict(format!(
+                "workspace '{}' is being deleted and takes no other write. Another delete of it continues where the last one stopped",
+                self.key
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a write to a discarded workspace.
+    pub(super) fn check_writable(&self) -> Result<(), HandlerError> {
+        // First, because no `restore` would open such a workspace again.
+        self.check_kept()?;
+        if self.discarded {
+            return Err(HandlerError::Conflict(format!(
+                "workspace '{}' is discarded and takes no write until it is restored",
+                self.key
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn receipt(&self, changed: bool, extra: Value) -> Value {
         let mut receipt =
             json!({"workspace": self.key, "sequence": self.event_seq, "changed": changed});
         if let (Some(receipt), Value::Object(extra)) = (receipt.as_object_mut(), extra) {
@@ -87,7 +129,7 @@ impl Workspace {
 }
 
 /// What the write and decide commands have in common once their shapes passed.
-enum Operation {
+pub(super) enum Operation {
     Write(WriteOp),
     Decide(DecideOp),
 }
@@ -103,28 +145,53 @@ impl Operation {
                 | WriteOp::Change { workspace, .. }
                 | WriteOp::Remove { workspace, .. }
                 | WriteOp::Discard { workspace }
-                | WriteOp::Restore { workspace },
+                | WriteOp::Restore { workspace }
+                | WriteOp::Propose { workspace, .. },
             )
             | Self::Decide(DecideOp::Delete { workspace }) => Some(workspace),
+            // `check` has passed the id.
+            Self::Write(WriteOp::Revise { proposal, .. })
+            | Self::Decide(
+                DecideOp::Commit { proposal, .. }
+                | DecideOp::Decline { proposal, .. }
+                | DecideOp::Retract { proposal, .. },
+            ) => proposal_workspace(proposal).ok(),
         }
+    }
+
+    /// Whether the operation reads or writes a proposal. Every decision does.
+    fn has_proposal(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(WriteOp::Propose { .. } | WriteOp::Revise { .. }) | Self::Decide(_)
+        )
     }
 }
 
+/// What an operation learned before its transaction, and the collections the
+/// transaction declares beside the workspace's own.
+#[derive(Clone, Default)]
+pub(super) struct Prepared {
+    pub writes: Vec<String>,
+    pub reads: Vec<String>,
+}
+
 /// One accepted request: who sent it, and the identity a repeat is known by.
-struct Call {
+#[derive(Clone)]
+pub(super) struct Call {
     /// The event's key. It covers the caller's name, so two credentials can
     /// both send `r1`.
-    key: String,
+    pub(super) key: String,
     request_id: String,
-    operation: &'static str,
-    caller: Caller,
-    label: Option<String>,
+    pub(super) operation: &'static str,
+    pub(super) caller: Caller,
+    pub(super) label: Option<String>,
     request: Value,
     request_hash: String,
 }
 
 impl Call {
-    fn new(
+    pub(super) fn new(
         request: &impl Serialize,
         request_id: &str,
         label: Option<&str>,
@@ -161,7 +228,7 @@ impl Call {
 
     /// Count one more event on `workspace`, and return the receipt and the
     /// event that holds it.
-    fn seal(&self, workspace: &mut Workspace, at: &str, extra: Value) -> (Value, Value) {
+    pub(super) fn seal(&self, workspace: &mut Workspace, at: &str, extra: Value) -> (Value, Value) {
         workspace.event_seq += 1;
         workspace.updated_at = at.into();
         let receipt = workspace.receipt(true, extra);
@@ -201,14 +268,14 @@ pub fn event_hash(event: &Value) -> String {
     record_hash(&unsigned)
 }
 
-fn db_error(source: ArangoError) -> HandlerError {
+pub(super) fn db_error(source: ArangoError) -> HandlerError {
     HandlerError::Query {
         context: source.to_string(),
         source,
     }
 }
 
-fn json_error(error: serde_json::Error) -> HandlerError {
+pub(super) fn json_error(error: serde_json::Error) -> HandlerError {
     db_error(error.into())
 }
 
@@ -239,26 +306,7 @@ fn no_document(error: &ArangoError) -> bool {
         )
 }
 
-/// Whether ArangoDB refused a change because its transaction is full (g8).
-/// Error 32 alone does not say so: a query that needs too much memory gets the
-/// same number, and only the text tells them apart.
-fn too_large(error: &HandlerError) -> bool {
-    matches!(
-        error,
-        HandlerError::Query {
-            source: ArangoError::Api { error_num: 32, message, .. },
-            ..
-        } if names_transaction_size(message)
-    )
-}
-
-fn names_transaction_size(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("transaction size limit")
-}
-
-fn missing(collection: &str, key: &str) -> HandlerError {
+pub(super) fn missing(collection: &str, key: &str) -> HandlerError {
     HandlerError::DocumentNotFound {
         collection: collection.into(),
         key: key.into(),
@@ -297,13 +345,78 @@ pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
                 "collection '{name}' is not a document collection, and the workspace store writes only document collections"
             )));
         }
-        if made && [ENTRIES, EVENTS].contains(&name) {
-            index::ensure_lookup_index(pool, name, "workspace")
-                .await
-                .map_err(db_error)?;
+        let lookups: &[&str] = match name {
+            ENTRIES | EVENTS => &["workspace"],
+            PROPOSALS => &["workspace", "status"],
+            _ => &[],
+        };
+        if made {
+            for field in lookups {
+                index::ensure_lookup_index(pool, name, field)
+                    .await
+                    .map_err(db_error)?;
+            }
         }
     }
     Ok(())
+}
+
+/// The same pool, with every reply held to `READ_REPLY_BYTES`.
+///
+/// For calls that take a pool and set no bound of their own. Graph definitions,
+/// for one, are rows somebody else wrote, so their size is not ours to assume.
+/// The bound is on the clients, so it holds inside whatever the pool is given to.
+pub(super) fn bounded(pool: &ArangoPool) -> Result<ArangoPool, HandlerError> {
+    let bounded = |client: &ArangoClient| {
+        client
+            .clone()
+            .with_response_limit(READ_REPLY_BYTES)
+            .map_err(db_error)
+    };
+    Ok(ArangoPool::new(
+        bounded(pool.reader())?,
+        bounded(pool.writer())?,
+    ))
+}
+
+/// Make the default authored graph if it is missing. It asks first, so a login
+/// that may not create a collection can call it once the graph exists (s41).
+///
+/// A name that is taken is logged and passed over: a workspace is of use with
+/// no graph to commit into, and `kg_create` has changed nothing of what holds
+/// the name. The same answer comes when another call makes one of the
+/// collections or the graph at this moment. If that leaves no graph, the next
+/// call takes up the empty collections and makes it.
+pub async fn ensure_notes_graph(pool: &ArangoPool) -> Result<(), HandlerError> {
+    let pool = &bounded(pool)?;
+    let listed = db_graph_list(pool).await?;
+    if listed["graphs"]
+        .as_array()
+        .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == DEFAULT_GRAPH))
+    {
+        return Ok(());
+    }
+    match kg_create(pool, DEFAULT_GRAPH).await {
+        Ok(_) => Ok(()),
+        Err(HandlerError::Conflict(reason)) => {
+            tracing::warn!(
+                database = pool.database(),
+                graph = DEFAULT_GRAPH,
+                reason,
+                "the default authored graph was not made by this call"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Everything a workspace needs: `ensure_collections`, then
+/// `ensure_notes_graph`. The first `create` calls it, and s41's `hades user`
+/// calls it too.
+pub async fn ensure_store(pool: &ArangoPool) -> Result<(), HandlerError> {
+    ensure_collections(pool).await?;
+    ensure_notes_graph(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -321,23 +434,50 @@ pub async fn write(pool: &ArangoPool, request: WriteRequest) -> Result<Value, Ha
         request.operation.name(),
         request.caller.as_ref(),
     )?;
+    let mut prepared = Prepared::default();
     match &request.operation {
-        WriteOp::Create { .. } => ensure_collections(pool).await?,
+        WriteOp::Create { .. } => ensure_store(pool).await?,
         WriteOp::Add { entries, .. } => {
-            // A repeat is answered before its pointers are looked at: a row can
-            // have gone since the first call, and the first result still stands.
-            // The lookup inside the transaction remains the authority.
-            match crud::get_document(pool, EVENTS, &call.key).await {
-                Ok(event) => return call.replay(&event),
-                Err(error) if no_document(&error) => {}
-                Err(error) => return Err(db_error(error)),
+            if let Some(receipt) = replayed(pool, &call).await? {
+                return Ok(receipt);
             }
             check_targets(pool, entries).await?;
+        }
+        WriteOp::Propose { workspace, draft } => {
+            if let Some(receipt) = replayed(pool, &call).await? {
+                return Ok(receipt);
+            }
+            proposals::look_for_workspace(pool, workspace).await?;
+            prepared = draft.prepare(pool).await?;
+        }
+        WriteOp::Revise {
+            proposal,
+            revision,
+            draft,
+        } => {
+            if let Some(receipt) = replayed(pool, &call).await? {
+                return Ok(receipt);
+            }
+            proposals::look_for_pending(pool, proposal, *revision, call.operation).await?;
+            prepared = draft.prepare(pool).await?;
         }
         _ => {}
     }
     let operation = Operation::Write(request.operation);
-    transact(pool, call, operation, MAX_TRANSACTION_BYTES).await
+    transact(pool, call, operation, prepared, MAX_TRANSACTION_BYTES).await
+}
+
+/// The first result of a request whose id already has an event.
+///
+/// A write that looks at other rows before its transaction asks this before
+/// it does: a row can have gone since the first call, and the first result
+/// still stands. The lookup inside the transaction remains the authority.
+async fn replayed(pool: &ArangoPool, call: &Call) -> Result<Option<Value>, HandlerError> {
+    match crud::get_document(&bounded(pool)?, EVENTS, &call.key).await {
+        Ok(event) => call.replay(&event).map(Some),
+        Err(error) if no_document(&error) => Ok(None),
+        Err(error) => Err(db_error(error)),
+    }
 }
 
 /// Run one decision, which the service layer holds for the credential that owns
@@ -346,11 +486,10 @@ pub async fn decide(pool: &ArangoPool, request: DecideRequest) -> Result<Value, 
     decide_in(pool, request, MAX_TRANSACTION_BYTES).await
 }
 
-/// As `decide`, in a transaction that holds at most `transaction_bytes` of
-/// changes. For tests only (g8 step 1): a `delete` passes the real limit only
-/// with some 100,000 rows, which is more than a test database can be given. It
-/// goes away with the one-transaction `delete`, which s40 replaces with a
-/// staged one.
+/// As `decide`, in transactions that each hold at most `transaction_bytes` of
+/// changes. For tests only: they show that a `delete` passes a limit which one
+/// transaction over the same rows does not. The real limit would take some
+/// 200,000 rows, which is more than a test database can be given (g8).
 #[cfg(feature = "test-support")]
 pub async fn decide_within(
     pool: &ArangoPool,
@@ -373,8 +512,28 @@ async fn decide_in(
         request.operation.name(),
         request.caller.as_ref(),
     )?;
+    let mut prepared = Prepared::default();
+    match &request.operation {
+        // Its own series of transactions.
+        DecideOp::Delete { workspace } => {
+            return delete(pool, call, workspace, transaction_bytes, DELETE_BUDGET).await;
+        }
+        DecideOp::Commit { proposal, revision } => {
+            if let Some(receipt) = replayed(pool, &call).await? {
+                return Ok(receipt);
+            }
+            prepared = look_for_commit(pool, proposal, *revision, call.operation).await?;
+        }
+        DecideOp::Retract { proposal, revision } => {
+            if let Some(receipt) = replayed(pool, &call).await? {
+                return Ok(receipt);
+            }
+            prepared = look_for_retract(pool, proposal, *revision, call.operation).await?;
+        }
+        DecideOp::Decline { .. } => {}
+    }
     let operation = Operation::Decide(request.operation);
-    transact(pool, call, operation, transaction_bytes).await
+    transact(pool, call, operation, prepared, transaction_bytes).await
 }
 
 /// Refuse the first pointer whose row this database does not hold.
@@ -429,36 +588,47 @@ async fn check_targets(pool: &ArangoPool, entries: &[NewEntry]) -> Result<(), Ha
     }
 }
 
-/// Run one call in one transaction over the three collections it can touch.
-async fn transact(
+/// Run one call in one transaction over the workspace collections it can touch
+/// and those in `prepared`.
+pub(super) async fn transact(
     pool: &ArangoPool,
     call: Call,
     operation: Operation,
+    prepared: Prepared,
     transaction_bytes: u64,
 ) -> Result<Value, HandlerError> {
-    let workspace = operation.workspace().map(str::to_owned);
+    // With collections of a graph declared too, a missing one does not say that
+    // the workspace is missing.
+    let workspace = operation
+        .workspace()
+        .filter(|_| prepared.writes.is_empty() && prepared.reads.is_empty())
+        .map(str::to_owned);
     // `run_within` carries only an `ArangoError` out of its closure. The
     // typed refusal goes through this slot, and the error beside it makes the
     // transaction abort.
     let refusal = Arc::new(Mutex::new(None));
     let slot = refusal.clone();
-    let collections = vec![WORKSPACES.into(), ENTRIES.into(), EVENTS.into()];
-    let run = move |client| async move {
+    let mut writes = vec![WORKSPACES.into(), ENTRIES.into(), EVENTS.into()];
+    if operation.has_proposal() {
+        writes.push(PROPOSALS.into());
+    }
+    writes.extend(prepared.writes.iter().cloned());
+    let reads = prepared.reads.clone();
+    let run = move |client: ArangoClient| async move {
         let tx = Tx {
-            client,
+            client: client.with_response_limit(READ_REPLY_BYTES)?,
             call,
             // Taken under the lock, so the times of a workspace's events never
             // run against their sequence. A fixed width keeps them sortable.
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-            transaction_bytes,
+            prepared,
         };
         tx.apply(operation).await.map_err(|error| {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
             ArangoError::Request("workspace call refused".into())
         })
     };
-    let result =
-        transaction::run_within(pool, collections, Vec::new(), transaction_bytes, (), run).await;
+    let result = transaction::run_within(pool, writes, reads, transaction_bytes, (), run).await;
     result.map_err(|source| {
         let refused = refusal
             .lock()
@@ -475,18 +645,23 @@ async fn transact(
 }
 
 /// One call inside its transaction.
-struct Tx {
-    client: ArangoClient,
-    call: Call,
-    at: String,
-    /// The size limit this transaction began with.
-    transaction_bytes: u64,
+pub(super) struct Tx {
+    pub(super) client: ArangoClient,
+    pub(super) call: Call,
+    pub(super) at: String,
+    /// What this transaction declared beside the workspace's own collections.
+    pub(super) prepared: Prepared,
 }
 
 impl Tx {
     async fn apply(&self, operation: Operation) -> Result<Value, HandlerError> {
         if let Some(event) = self.row(EVENTS, &self.call.key).await? {
-            return self.call.replay(&event);
+            let receipt = self.call.replay(&event)?;
+            // The event of a delete that has not ended claims the request id and
+            // answers nothing yet: the same request goes on with it (g8).
+            if receipt["finished"] != false {
+                return Ok(receipt);
+            }
         }
         match operation {
             Operation::Write(WriteOp::Create { name, purpose }) => self.create(name, purpose).await,
@@ -534,7 +709,27 @@ impl Tx {
             Operation::Write(WriteOp::Restore { workspace }) => {
                 self.set_discarded(&workspace, false).await
             }
+            Operation::Write(WriteOp::Propose { workspace, draft }) => {
+                let workspace = self.writable(&workspace).await?;
+                self.propose(workspace, draft).await
+            }
+            Operation::Write(WriteOp::Revise {
+                proposal,
+                revision,
+                draft,
+            }) => self.revise(&proposal, revision, draft).await,
             Operation::Decide(DecideOp::Delete { workspace }) => self.delete(&workspace).await,
+            Operation::Decide(DecideOp::Commit { proposal, revision }) => {
+                self.commit(&proposal, revision).await
+            }
+            Operation::Decide(DecideOp::Decline {
+                proposal,
+                revision,
+                reason,
+            }) => self.decline(&proposal, revision, reason).await,
+            Operation::Decide(DecideOp::Retract { proposal, revision }) => {
+                self.retract(&proposal, revision).await
+            }
         }
     }
 
@@ -551,8 +746,12 @@ impl Tx {
             updated_at: self.at.clone(),
             entry_seq: 0,
             live_entries: 0,
+            proposal_seq: 0,
+            pending_proposals: 0,
+            committed_proposals: 0,
             event_seq: 0,
             last_event_hash: String::new(),
+            deleting: None,
         };
         let extra = json!({"name": workspace.name});
         let (receipt, event) = self.call.seal(&mut workspace, &self.at, extra);
@@ -697,6 +896,7 @@ impl Tx {
 
     async fn set_discarded(&self, id: &str, discarded: bool) -> Result<Value, HandlerError> {
         let mut workspace = self.workspace(id).await?;
+        workspace.check_kept()?;
         if workspace.discarded == discarded {
             return Ok(workspace.receipt(false, json!({})));
         }
@@ -704,57 +904,24 @@ impl Tx {
         self.finish(workspace, json!({})).await
     }
 
-    /// Erase the workspace, its entries and its history, then record that. The
-    /// one event left continues the erased chain, and it is what a repeat of
-    /// this request is answered from. The request ids of the erased events are
-    /// forgotten with them.
-    async fn delete(&self, id: &str) -> Result<Value, HandlerError> {
-        let workspace = self.workspace(id).await?;
-        if !workspace.discarded {
-            return Err(HandlerError::Conflict(format!(
-                "workspace '{id}' is not discarded, and delete erases only a discarded workspace"
-            )));
-        }
-        // Both are exact row counts: neither ever skips a number, and only a
-        // whole `delete` erases a row.
-        let (entries, events) = (workspace.entry_seq, workspace.event_seq);
-        // Removed entries and events have no cap, so a workspace can outgrow
-        // one transaction, and then every delete of it fails here. ArangoDB's
-        // own refusal is read and no count is checked first: what a row is
-        // charged varies, so a safe count would refuse workspaces that fit.
-        // A stopgap: s40 makes `delete` staged (g8).
-        self.erase_all(workspace).await.map_err(|error| {
-            if !too_large(&error) {
-                return error;
-            }
-            HandlerError::Conflict(format!(
-                "workspace '{id}' holds {entries} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most {} bytes of changes. This delete passed that size, was refused, and erased nothing",
-                self.transaction_bytes
-            ))
-        })
-    }
-
-    async fn erase_all(&self, mut workspace: Workspace) -> Result<Value, HandlerError> {
-        let id = &workspace.key;
-        let entries = self.erase(ENTRIES, "workspace", id).await?;
-        let events = self.erase(EVENTS, "workspace", id).await?;
-        self.erase(WORKSPACES, "_key", id).await?;
-        let extra = json!({"entries_erased": entries, "events_erased": events});
-        let (receipt, event) = self.call.seal(&mut workspace, &self.at, extra);
-        self.insert(EVENTS, &[event]).await?;
-        Ok(receipt)
-    }
-
     /// Append the event of a change and store the workspace it moved.
-    async fn finish(&self, mut workspace: Workspace, extra: Value) -> Result<Value, HandlerError> {
+    pub(super) async fn finish(
+        &self,
+        mut workspace: Workspace,
+        extra: Value,
+    ) -> Result<Value, HandlerError> {
         let (receipt, event) = self.call.seal(&mut workspace, &self.at, extra);
-        self.replace(WORKSPACES, &workspace.key, &to_row(&workspace)?)
-            .await?;
+        self.store_workspace(&workspace).await?;
         self.insert(EVENTS, &[event]).await?;
         Ok(receipt)
     }
 
-    async fn workspace(&self, id: &str) -> Result<Workspace, HandlerError> {
+    pub(super) async fn store_workspace(&self, workspace: &Workspace) -> Result<(), HandlerError> {
+        self.replace(WORKSPACES, &workspace.key, &to_row(workspace)?)
+            .await
+    }
+
+    pub(super) async fn workspace(&self, id: &str) -> Result<Workspace, HandlerError> {
         let row = self
             .row(WORKSPACES, id)
             .await?
@@ -762,13 +929,9 @@ impl Tx {
         serde_json::from_value(row).map_err(json_error)
     }
 
-    async fn writable(&self, id: &str) -> Result<Workspace, HandlerError> {
+    pub(super) async fn writable(&self, id: &str) -> Result<Workspace, HandlerError> {
         let workspace = self.workspace(id).await?;
-        if workspace.discarded {
-            return Err(HandlerError::Conflict(format!(
-                "workspace '{id}' is discarded and takes no write until it is restored"
-            )));
-        }
+        workspace.check_writable()?;
         Ok(workspace)
     }
 
@@ -793,7 +956,7 @@ impl Tx {
         Ok(entry)
     }
 
-    async fn row(
+    pub(super) async fn row(
         &self,
         collection: &'static str,
         key: &str,
@@ -810,30 +973,17 @@ impl Tx {
 
     /// Insert rows through the Document API, which answers for each row and
     /// reports a refused one inside a successful reply.
-    async fn insert(&self, collection: &'static str, rows: &[Value]) -> Result<(), HandlerError> {
+    pub(super) async fn insert(
+        &self,
+        collection: &'static str,
+        rows: &[Value],
+    ) -> Result<(), HandlerError> {
         let segment = collection_segment(collection).map_err(db_error)?;
         let reply = self
             .client
             .post(&format!("document/{segment}"), &json!(rows))
             .await
             .map_err(db_error)?;
-        // A row refused for the transaction's size keeps its number and text,
-        // which `delete` reads. The status is what ArangoDB answers with when
-        // error 32 refuses a whole statement: a row's own error carries none.
-        let oversized = reply.as_array().and_then(|acks| {
-            acks.iter().find_map(|ack| {
-                let message = ack["errorMessage"].as_str()?;
-                (ack["errorNum"] == 32 && names_transaction_size(message)).then_some((ack, message))
-            })
-        });
-        if let Some((ack, message)) = oversized {
-            return Err(db_error(ArangoError::Api {
-                status: 500,
-                error_num: 32,
-                message: message.into(),
-                body: ack.clone(),
-            }));
-        }
         let stored = reply.as_array().is_some_and(|acks| {
             acks.len() == rows.len()
                 && acks
@@ -849,7 +999,7 @@ impl Tx {
         Ok(())
     }
 
-    async fn replace(
+    pub(super) async fn replace(
         &self,
         collection: &'static str,
         key: &str,
@@ -863,30 +1013,13 @@ impl Tx {
         .map(drop)
     }
 
-    /// Remove every row whose `field` is `value`, and return how many.
-    async fn erase(
-        &self,
-        collection: &'static str,
-        field: &'static str,
-        value: &str,
-    ) -> Result<u64, HandlerError> {
-        let counts = self
-            .aql(
-                "LET erased = (FOR r IN @@collection FILTER r.@field == @value \
-                 REMOVE r IN @@collection RETURN 1) RETURN LENGTH(erased)",
-                json!({"@collection": collection, "field": field, "value": value}),
-            )
-            .await?;
-        counts.first().and_then(Value::as_u64).ok_or_else(|| {
-            db_error(ArangoError::Request(format!(
-                "{collection} returned no count of its erased rows"
-            )))
-        })
-    }
-
     /// Run AQL inside the transaction. No statement here returns more rows than
     /// one workspace has live entries, so the first batch is the whole answer.
-    async fn aql(&self, statement: &str, bind: Value) -> Result<Vec<Value>, HandlerError> {
+    pub(super) async fn aql(
+        &self,
+        statement: &str,
+        bind: Value,
+    ) -> Result<Vec<Value>, HandlerError> {
         let reply = self
             .client
             .post(
@@ -906,11 +1039,11 @@ fn to_row(workspace: &Workspace) -> Result<Value, HandlerError> {
     serde_json::to_value(workspace).map_err(json_error)
 }
 
-fn number(row: &Value, field: &str) -> Result<u64, HandlerError> {
+pub(super) fn number(row: &Value, field: &str) -> Result<u64, HandlerError> {
     row[field].as_u64().ok_or_else(|| malformed(field))
 }
 
-fn text<'a>(row: &'a Value, field: &str) -> Result<&'a str, HandlerError> {
+pub(super) fn text<'a>(row: &'a Value, field: &str) -> Result<&'a str, HandlerError> {
     row[field].as_str().ok_or_else(|| malformed(field))
 }
 
@@ -1030,7 +1163,7 @@ pub async fn read(pool: &ArangoPool, request: ReadRequest) -> Result<Value, Hand
             limit,
         } => {
             let limit = limit.unwrap_or(PAGE_DEFAULT);
-            state(pool, &workspace, &kinds, removed, after.unwrap_or(0), limit).await
+            state(pool, &workspace, &kinds, removed, after, limit).await
         }
         ReadOp::History {
             workspace,
@@ -1039,6 +1172,15 @@ pub async fn read(pool: &ArangoPool, request: ReadRequest) -> Result<Value, Hand
         } => {
             let limit = limit.unwrap_or(PAGE_DEFAULT);
             history(pool, &workspace, after.unwrap_or(0), limit).await
+        }
+        ReadOp::Proposals {
+            status,
+            workspace,
+            after,
+            limit,
+        } => {
+            let limit = limit.unwrap_or(PAGE_DEFAULT);
+            proposals::list(pool, status, workspace.as_deref(), after.as_deref(), limit).await
         }
     }
 }
@@ -1070,25 +1212,38 @@ async fn state(
     id: &str,
     kinds: &[EntryKind],
     removed: bool,
-    after: u64,
+    after: Option<u64>,
     limit: u32,
 ) -> Result<Value, HandlerError> {
+    let first = after.is_none();
     for _ in 0..PAGE_LOOKS {
-        // One statement, so the workspace's counts and which entries the page
-        // holds are of one moment. The entries themselves are read after it, so
-        // one that is changed or removed in between is returned as it then is.
+        // One statement, so the workspace's counts and which entries and
+        // proposals the page holds are of one moment. The rows themselves are
+        // read after it, so one that is changed, removed or decided in between
+        // is returned as it then is. A delete erases in batches, so of a
+        // workspace being deleted it finds the row alone (g8).
+        //
+        // The proposals are found and sorted by four short fields. One row is up
+        // to 200 KiB, and 500 of them carried through the sort would pass
+        // `READ_SERVER_BYTES` (g8).
         let found = fetch_or_empty(
             pool,
             "FOR w IN @@workspaces FILTER w._key == @workspace LIMIT 1 \
              LET keys = (FOR e IN @@entries \
-                 FILTER e.workspace == @workspace AND e.seq > @after \
+                 FILTER w.deleting == null AND e.workspace == @workspace AND e.seq > @after \
                  FILTER @removed OR e.removed == false \
                  FILTER LENGTH(@kinds) == 0 OR e.kind IN @kinds \
                  SORT e.seq ASC LIMIT @limit RETURN e._key) \
-             RETURN {workspace: w, keys: keys}",
+             LET pending = (FOR p IN @@proposals \
+                 FILTER @first AND w.deleting == null \
+                 FILTER p.workspace == @workspace AND p.status == @pending \
+                 SORT p.proposed_at ASC, p._key ASC LIMIT @heads RETURN p._key) \
+             RETURN {workspace: w, keys: keys, pending: pending}",
             json!({
-                "@workspaces": WORKSPACES, "@entries": ENTRIES, "workspace": id, "after": after,
-                "removed": removed, "kinds": kinds, "limit": limit + 1,
+                "@workspaces": WORKSPACES, "@entries": ENTRIES, "@proposals": PROPOSALS,
+                "workspace": id, "after": after.unwrap_or(0), "removed": removed, "kinds": kinds,
+                "limit": limit + 1, "first": first, "pending": ProposalStatus::Pending,
+                "heads": STATE_PROPOSALS + 1,
             }),
             1,
         )
@@ -1098,12 +1253,18 @@ async fn state(
             .next()
             .ok_or_else(|| missing(WORKSPACES, id))?;
         let keys = take_rows(&mut found, "keys")?;
-        let reply = json!({"workspace": view(found["workspace"].take())?});
+        let mut reply = json!({"workspace": view(found["workspace"].take())?});
+        if first {
+            let pending = take_rows(&mut found, "pending")?;
+            if !proposals::put_heads(pool, &pending, &mut reply).await? {
+                continue;
+            }
+        }
         if let Some(reply) = read_page(pool, &ENTRY_ROWS, &keys, limit, reply).await? {
             return Ok(reply);
         }
     }
-    Err(rows_missing(id))
+    Err(rows_missing(&format!("workspace '{id}'")))
 }
 
 async fn history(
@@ -1116,15 +1277,22 @@ async fn history(
         // Every workspace has an event from the moment it is made, and a
         // deleted one keeps one. So the events alone say whether the id is
         // known, and an empty page past the end is told apart from an unknown
-        // workspace.
+        // workspace. Once a delete has begun, its event is the only one that
+        // stays, so it is the only one shown (g8).
         let found = fetch_or_empty(
             pool,
             "LET known = (FOR e IN @@events FILTER e.workspace == @workspace LIMIT 1 RETURN 1) \
+             LET deletion = FIRST(FOR w IN @@workspaces \
+                 FILTER w._key == @workspace RETURN w.deleting.event) \
              LET keys = (FOR e IN @@events \
                  FILTER e.workspace == @workspace AND e.sequence > @after \
+                 FILTER deletion == null OR e._key == deletion \
                  SORT e.sequence ASC LIMIT @limit RETURN e._key) \
              RETURN {known: LENGTH(known), keys: keys}",
-            json!({"@events": EVENTS, "workspace": id, "after": after, "limit": limit + 1}),
+            json!({
+                "@events": EVENTS, "@workspaces": WORKSPACES, "workspace": id, "after": after,
+                "limit": limit + 1,
+            }),
             1,
         )
         .await?;
@@ -1141,48 +1309,84 @@ async fn history(
             return Ok(reply);
         }
     }
-    Err(rows_missing(id))
+    Err(rows_missing(&format!("workspace '{id}'")))
 }
 
 /// How one collection's rows are read into a page.
-struct PageRows {
-    collection: &'static str,
+pub(super) struct PageRows {
+    pub(super) collection: &'static str,
     /// The reply's field for the rows.
-    field: &'static str,
-    /// The row's field that orders them.
-    position: &'static str,
-    batch: usize,
+    pub(super) field: &'static str,
+    pub(super) cursor: PageCursor,
+    pub(super) batch: usize,
+}
+
+/// What `more` holds: where the next page starts.
+pub(super) enum PageCursor {
+    /// The last row's number in this field.
+    Number(&'static str),
+    /// The last row's `id`. For rows of several workspaces, whose numbers
+    /// repeat.
+    Id,
+}
+
+impl PageCursor {
+    /// The widest `more` there is.
+    fn widest(&self) -> Value {
+        match self {
+            Self::Number(_) => json!(u64::MAX),
+            Self::Id => json!(format!("{:016x}-p{}", u64::MAX, u64::MAX)),
+        }
+    }
+
+    fn after(&self, row: &Value) -> Result<Value, HandlerError> {
+        match self {
+            Self::Number(field) => number(row, field).map(Value::from),
+            Self::Id => text(row, "id").map(Value::from),
+        }
+    }
 }
 
 const ENTRY_ROWS: PageRows = PageRows {
     collection: ENTRIES,
     field: "entries",
-    position: "seq",
+    cursor: PageCursor::Number("seq"),
     batch: ENTRY_BATCH,
 };
 const EVENT_ROWS: PageRows = PageRows {
     collection: EVENTS,
     field: "events",
-    position: "sequence",
+    cursor: PageCursor::Number("sequence"),
     batch: EVENT_BATCH,
 };
 
 /// How often a read looks for its page. See `read_page`.
-const PAGE_LOOKS: usize = 2;
+pub(super) const PAGE_LOOKS: usize = 2;
 
-fn rows_missing(id: &str) -> HandlerError {
+pub(super) fn rows_missing(of: &str) -> HandlerError {
     db_error(ArangoError::Request(format!(
-        "rows of workspace '{id}' were listed and then not returned"
+        "rows of {of} were listed and then not returned"
     )))
+}
+
+/// The rows in the order of `keys`, each found by its `field`. `None` when one
+/// is not there. A key has one row, so AQL is not asked to sort bodies.
+pub(super) fn in_order(rows: Vec<Value>, field: &str, keys: &[Value]) -> Option<Vec<Value>> {
+    let mut held: HashMap<String, Value> = rows
+        .into_iter()
+        .filter_map(|row| Some((row[field].as_str()?.to_owned(), row)))
+        .collect();
+    keys.iter().map(|key| held.remove(key.as_str()?)).collect()
 }
 
 /// Fill `reply` with the rows of `keys`, a few at a time, until the page is
 /// full. `keys` holds one more than `limit` when there is a next page.
 ///
-/// `None` means a row was gone. Only `delete` erases rows and it erases them
-/// all, so the caller looks again and finds what a deleted workspace leaves. An
-/// id is never deleted twice, so a second look is enough.
-async fn read_page(
+/// `None` means a row was gone. Only `delete` erases rows, and it marks the
+/// workspace before the first. So the caller looks again and finds what a read
+/// shows of a workspace being deleted, or of one that is gone: nothing that a
+/// batch still erases. A second look is enough.
+pub(super) async fn read_page(
     pool: &ArangoPool,
     of: &PageRows,
     keys: &[Value],
@@ -1190,26 +1394,25 @@ async fn read_page(
     mut reply: Value,
 ) -> Result<Option<Value>, HandlerError> {
     reply[of.field] = json!([]);
-    // The widest `more` there is, so filling it in cannot pass the bound.
-    reply["more"] = json!(u64::MAX);
+    // The widest there is, so filling it in cannot pass the bound.
+    reply["more"] = of.cursor.widest();
     let mut page = Page::new(&reply)?;
     let wanted = &keys[..keys.len().min(limit as usize)];
     'full: for batch in wanted.chunks(of.batch) {
         let rows = fetch_or_empty(
             pool,
-            "FOR r IN @@collection FILTER r._key IN @keys SORT r.@position ASC \
-             RETURN UNSET(r, \"_id\", \"_rev\")",
-            json!({"@collection": of.collection, "keys": batch, "position": of.position}),
+            "FOR r IN @@collection FILTER r._key IN @keys RETURN UNSET(r, \"_id\", \"_rev\")",
+            json!({"@collection": of.collection, "keys": batch}),
             of.batch,
         )
         .await?;
-        if rows.len() != batch.len() {
+        let Some(rows) = in_order(rows, "_key", batch) else {
             return Ok(None);
-        }
+        };
         for mut row in rows {
-            // An entry's key is its public id. An event keeps `_key`, which its
-            // hash covers.
-            if of.collection == ENTRIES
+            // The key of an entry or a proposal is its public id. An event keeps
+            // `_key`, which its hash covers.
+            if of.collection != EVENTS
                 && let Some(fields) = row.as_object_mut()
                 && let Some(key) = fields.remove("_key")
             {
@@ -1221,7 +1424,7 @@ async fn read_page(
         }
     }
     reply["more"] = match page.rows.last() {
-        Some(last) if page.rows.len() < keys.len() => json!(number(last, of.position)?),
+        Some(last) if page.rows.len() < keys.len() => of.cursor.after(last)?,
         _ => Value::Null,
     };
     reply[of.field] = Value::Array(page.rows);
@@ -1229,14 +1432,14 @@ async fn read_page(
 }
 
 /// The rows of a reply, held to `MAX_REPLY_BYTES` with everything around them.
-struct Page {
+pub(super) struct Page {
     bytes: usize,
-    rows: Vec<Value>,
+    pub(super) rows: Vec<Value>,
 }
 
 impl Page {
     /// `envelope` is the reply with no row in it.
-    fn new(envelope: &Value) -> Result<Self, HandlerError> {
+    pub(super) fn new(envelope: &Value) -> Result<Self, HandlerError> {
         Ok(Self {
             bytes: serde_json::to_vec(envelope).map_err(json_error)?.len(),
             rows: Vec::new(),
@@ -1244,7 +1447,7 @@ impl Page {
     }
 
     /// Take the row, or say that it would pass the bound.
-    fn push(&mut self, row: Value) -> Result<bool, HandlerError> {
+    pub(super) fn push(&mut self, row: Value) -> Result<bool, HandlerError> {
         // The row and the comma before it.
         let bytes = self.bytes + serde_json::to_vec(&row).map_err(json_error)?.len() + 1;
         // One request holds 256 KiB, so one row always fits. Were one not to,
@@ -1295,7 +1498,7 @@ async fn fetch(
 
 /// As `fetch`, on the store's own collections. A database that has none of
 /// them holds no workspace, and a read does not make them.
-async fn fetch_or_empty(
+pub(super) async fn fetch_or_empty(
     pool: &ArangoPool,
     aql: &str,
     bind: Value,
@@ -1310,18 +1513,9 @@ async fn fetch_or_empty(
 
 #[cfg(test)]
 mod tests {
+    use super::super::mocks::*;
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
-
-    const WS: &str = "0123456789abcdef";
-
-    fn caller() -> Caller {
-        Caller {
-            name: "reader".into(),
-            role: CallerRole::Agent,
-            user: Some("laptop".into()),
-        }
-    }
 
     fn workspace() -> Workspace {
         Workspace {
@@ -1335,17 +1529,13 @@ mod tests {
             updated_at: "t0".into(),
             entry_seq: 0,
             live_entries: 0,
+            proposal_seq: 0,
+            pending_proposals: 0,
+            committed_proposals: 0,
             event_seq: 0,
             last_event_hash: String::new(),
+            deleting: None,
         }
-    }
-
-    fn request(request_id: &str, operation: Value) -> WriteRequest {
-        let mut request: WriteRequest =
-            serde_json::from_value(json!({"request_id": request_id, "operation": operation}))
-                .unwrap();
-        request.caller = Some(caller());
-        request
     }
 
     fn call(request: &WriteRequest) -> Call {
@@ -1577,20 +1767,59 @@ mod tests {
         }
     }
 
-    fn cursor(rows: Value) -> Reply {
-        Reply::page(json!({"result": rows, "hasMore": false}))
-    }
-
-    fn not_found(error_num: u32) -> Reply {
-        Reply {
-            status: 404,
-            body: json!({"error": true, "code": 404, "errorNum": error_num, "errorMessage": "x"}),
-            gate: None,
+    #[test]
+    fn a_step_one_workspace_row_still_reads() {
+        let mut row = to_row(&workspace()).unwrap();
+        for counter in ["proposal_seq", "pending_proposals", "committed_proposals"] {
+            assert!(
+                row.as_object_mut().unwrap().remove(counter).is_some(),
+                "{counter}"
+            );
         }
+        let held: Workspace = serde_json::from_value(row).unwrap();
+        assert_eq!(
+            (
+                held.proposal_seq,
+                held.pending_proposals,
+                held.committed_proposals
+            ),
+            (0, 0, 0)
+        );
+        let view = held.view();
+        assert_eq!(view["pending_proposals"], 0);
+        assert_eq!(view["committed_proposals"], 0);
+        assert!(view.get("proposal_seq").is_none());
     }
 
-    fn begun() -> Reply {
-        Reply::page(json!({"result": {"id": "123", "status": "running"}}))
+    #[test]
+    fn a_view_says_whether_a_workspace_is_being_deleted() {
+        let mut held = workspace();
+        assert_eq!(held.view()["deleting"], false);
+        held.deleting = Some(
+            serde_json::from_value(json!({
+                "event": "k", "entries_erased": 1, "proposals_erased": 0, "events_erased": 0,
+            }))
+            .unwrap(),
+        );
+        assert_eq!(held.view()["deleting"], true);
+    }
+
+    /// A row in the transaction can be somebody else's by the time of a commit,
+    /// so its size is not HADES's to assume.
+    #[tokio::test]
+    async fn a_reply_inside_a_transaction_is_bounded() {
+        let mock = Mock::new(vec![
+            begun(),
+            cursor(json!([{"text": "x".repeat(READ_REPLY_BYTES)}])),
+            Reply::page(json!({"result": {"id": "123", "status": "aborted"}})),
+        ])
+        .await;
+        let sent = request("r1", json!({"op": "discard", "workspace": WS}));
+        let error = write(&mock.pool, sent).await.unwrap_err();
+        assert!(
+            error.to_string().contains("response body rejected"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1662,129 +1891,31 @@ mod tests {
         mock.event("DELETE transaction/123").await;
     }
 
-    const SIZE: &str = "Maximal transaction size limit of 33554432 bytes is reached";
-
-    /// Send a `delete` of a discarded workspace with 7 entries and 9 events,
-    /// whose transaction answers with `answers` after the workspace row.
-    /// Returns the error and the requests from the first erase on.
-    async fn refused_delete(
-        answers: Vec<Reply>,
-        transaction_bytes: u64,
-    ) -> (HandlerError, Vec<String>) {
-        let mut held = workspace();
-        (held.discarded, held.entry_seq, held.live_entries) = (true, 7, 2);
-        held.event_seq = 9;
-        let mut replies = vec![
-            begun(),
-            cursor(json!([])),
-            cursor(json!([to_row(&held).unwrap()])),
-        ];
-        replies.extend(answers);
-        replies.push(Reply::page(
-            json!({"result": {"id": "123", "status": "aborted"}}),
-        ));
-        let mut mock = Mock::new(replies).await;
-        let mut request: DecideRequest = serde_json::from_value(
-            json!({"request_id": "r1", "operation": {"op": "delete", "workspace": WS}}),
-        )
-        .unwrap();
-        request.caller = Some(caller());
-        // The public door when the limit is the real one, so its constant is
-        // under test too.
-        let result = if transaction_bytes == MAX_TRANSACTION_BYTES {
-            decide(&mock.pool, request).await
-        } else {
-            decide_in(&mock.pool, request, transaction_bytes).await
-        };
-        let begin = mock.event("POST transaction/begin").await;
-        assert_eq!(begin["maxTransactionSize"], transaction_bytes);
-        mock.event("POST cursor").await;
-        mock.event("POST cursor").await;
-        let mut sent = Vec::new();
-        while let Ok((request, _)) = mock.events.try_recv() {
-            sent.push(request);
-        }
-        (result.unwrap_err(), sent)
-    }
-
-    fn error_32(message: &str) -> Reply {
-        Reply {
-            status: 500,
-            body: json!({"error": true, "code": 500, "errorNum": 32, "errorMessage": message}),
-            gate: None,
-        }
-    }
-
-    #[track_caller]
-    fn assert_too_large(error: &HandlerError, limit: &str) {
-        match error {
-            HandlerError::Conflict(message) => assert_eq!(
-                message,
-                &format!(
-                    "workspace '{WS}' holds 7 entries, removed ones included, and 9 events. A delete erases them in one transaction, and one transaction holds at most {limit} bytes of changes. This delete passed that size, was refused, and erased nothing"
-                )
-            ),
-            other => panic!("expected a conflict, got {other:?}"),
-        }
-    }
-
     #[tokio::test]
-    async fn a_delete_past_the_transaction_size_says_so_and_aborts() {
-        let abort = "DELETE transaction/123";
-        // The refusal can come at any of the three erases.
-        for done in 0..3 {
-            let mut answers: Vec<Reply> = (0..done).map(|_| cursor(json!([1]))).collect();
-            answers.push(error_32(SIZE));
-            let (error, sent) = refused_delete(answers, MAX_TRANSACTION_BYTES).await;
-            assert_too_large(&error, "33554432");
-            let mut expected = vec!["POST cursor"; done + 1];
-            expected.push(abort);
-            assert_eq!(sent, expected);
+    async fn a_repeat_is_answered_before_any_other_read() {
+        let draft = json!({
+            "kind": "node", "label": "Claim",
+            "links": [{"to": "documents/gone", "relation": "cites"}],
+        });
+        for operation in [
+            json!({"op": "add", "workspace": WS, "entries": [
+                {"kind": "item", "target": "documents/gone"},
+            ]}),
+            json!({"op": "propose", "workspace": WS, "draft": draft}),
+            json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": draft}),
+        ] {
+            let sent = request("r1", operation);
+            let hash = call(&sent).request_hash;
+            // One reply: any further request would fail the fixture.
+            let mock = Mock::new(vec![Reply::page(
+                json!({"request_hash": hash, "receipt": {"sequence": 2}}),
+            )])
+            .await;
+            assert_eq!(
+                write(&mock.pool, sent).await.unwrap(),
+                json!({"sequence": 2})
+            );
         }
-        // Any case, and the limit in force, not the constant.
-        let (error, _) = refused_delete(vec![error_32(&SIZE.to_uppercase())], 4_096).await;
-        assert_too_large(&error, "4096");
-        // The event insert reports it inside a successful reply.
-        let mut answers: Vec<Reply> = (0..3).map(|_| cursor(json!([1]))).collect();
-        answers.push(Reply::page(
-            json!([{"error": true, "errorNum": 32, "errorMessage": SIZE}]),
-        ));
-        let (error, sent) = refused_delete(answers, MAX_TRANSACTION_BYTES).await;
-        assert_too_large(&error, "33554432");
-        let insert = format!("POST document/{EVENTS}");
-        assert_eq!(
-            sent,
-            ["POST cursor", "POST cursor", "POST cursor", &insert, abort]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_delete_refused_for_query_memory_keeps_the_database_error() {
-        let memory = "query would use more memory than allowed";
-        let (error, sent) = refused_delete(vec![error_32(memory)], MAX_TRANSACTION_BYTES).await;
-        assert_eq!(
-            crate::service::handler_error_code(&error),
-            "QUERY_FAILED",
-            "{error:?}"
-        );
-        assert!(error.to_string().contains(memory), "{error}");
-        assert_eq!(sent, ["POST cursor", "DELETE transaction/123"]);
-    }
-
-    #[tokio::test]
-    async fn a_repeated_add_is_answered_before_its_pointers_are_looked_at() {
-        let item = json!([{"kind": "item", "target": "documents/gone"}]);
-        let sent = request("r1", json!({"op": "add", "workspace": WS, "entries": item}));
-        let hash = call(&sent).request_hash;
-        // One reply: any further request would fail the fixture.
-        let mock = Mock::new(vec![Reply::page(
-            json!({"request_hash": hash, "receipt": {"sequence": 2}}),
-        )])
-        .await;
-        assert_eq!(
-            write(&mock.pool, sent).await.unwrap(),
-            json!({"sequence": 2})
-        );
     }
 
     #[tokio::test]
@@ -1932,14 +2063,6 @@ mod tests {
         }
     }
 
-    async fn ask(pool: &ArangoPool, operation: Value) -> Result<Value, HandlerError> {
-        read(
-            pool,
-            serde_json::from_value(json!({"operation": operation})).unwrap(),
-        )
-        .await
-    }
-
     fn keys(n: usize) -> Vec<String> {
         (1..=n).map(|seq| format!("{WS}-{seq}")).collect()
     }
@@ -1952,6 +2075,11 @@ mod tests {
         .collect()
     }
 
+    /// What the first statement of a `state` finds.
+    fn state_of(keys: &[String], pending: &[String]) -> Value {
+        json!([{"workspace": to_row(&workspace()).unwrap(), "keys": keys, "pending": pending}])
+    }
+
     /// The bounds every read statement carries, whatever it asks for.
     fn assert_bounded(body: &Value, rows: usize) {
         assert_eq!(body["batchSize"], rows + 1);
@@ -1960,9 +2088,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_state_reads_its_entries_in_bounded_batches() {
+        // ArangoDB promises no order of its own.
+        let mut shuffled = rows(1..=40, "t").as_array().unwrap().clone();
+        shuffled.reverse();
         let mut mock = Mock::new(vec![
-            cursor(json!([{"workspace": to_row(&workspace()).unwrap(), "keys": keys(83)}])),
-            cursor(rows(1..=40, "t")),
+            cursor(state_of(&keys(83), &[])),
+            cursor(Value::Array(shuffled)),
             cursor(rows(41..=80, "t")),
             cursor(rows(81..=82, "t")),
         ])
@@ -1974,7 +2105,8 @@ mod tests {
         .await
         .unwrap();
         let held = reply["entries"].as_array().unwrap();
-        assert_eq!(held.len(), 82);
+        let seqs: Vec<u64> = held.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, (1..=82).collect::<Vec<u64>>());
         assert_eq!(
             held[81],
             json!({"id": format!("{WS}-82"), "seq": 82, "sequence": 82, "text": "t"})
@@ -1989,7 +2121,7 @@ mod tests {
             assert_bounded(&body, ENTRY_BATCH);
             assert_eq!(
                 body["bindVars"],
-                json!({"@collection": ENTRIES, "keys": batch, "position": "seq"})
+                json!({"@collection": ENTRIES, "keys": batch})
             );
         }
     }
@@ -2079,7 +2211,7 @@ mod tests {
     #[tokio::test]
     async fn a_workspace_deleted_during_a_read_is_looked_for_again() {
         let mock = Mock::new(vec![
-            cursor(json!([{"workspace": to_row(&workspace()).unwrap(), "keys": keys(2)}])),
+            cursor(state_of(&keys(2), &[])),
             cursor(json!([])),
             cursor(json!([])),
         ])
@@ -2142,5 +2274,150 @@ mod tests {
                 .await;
         }
         assert!(mock.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_create_makes_the_collections_and_then_asks_for_the_graph() {
+        let lookups = |name| match name {
+            ENTRIES | EVENTS => vec!["workspace"],
+            PROPOSALS => vec!["workspace", "status"],
+            _ => vec![],
+        };
+        let mut replies = Vec::new();
+        for name in COLLECTIONS {
+            replies.extend([
+                not_found(1203),
+                Reply::page(json!({})),
+                Reply::page(json!({"type": 2})),
+            ]);
+            replies.extend(lookups(name).iter().map(|_| Reply::page(json!({}))));
+        }
+        replies.push(not_found(1228));
+        let mut mock = Mock::new(replies).await;
+        let sent = request("r1", json!({"op": "create", "name": "n"}));
+        write(&mock.pool, sent).await.unwrap_err();
+        for name in COLLECTIONS {
+            let properties = format!("GET collection/{name}/properties");
+            mock.event(&properties).await;
+            assert_eq!(mock.event("POST collection").await["name"], name);
+            mock.event(&properties).await;
+            for field in lookups(name) {
+                let index = mock.event(&format!("POST index?collection={name}")).await;
+                assert_eq!(index["fields"], json!([field]));
+            }
+        }
+        mock.event("GET gharial").await;
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    fn no_graphs() -> Reply {
+        Reply::page(json!({"graphs": []}))
+    }
+
+    #[tokio::test]
+    async fn an_existing_notes_graph_is_asked_for_and_not_made() {
+        let listed = json!({"graphs": [{"_key": DEFAULT_GRAPH, "edgeDefinitions": []}]});
+        let mut mock = Mock::new(vec![Reply::page(listed)]).await;
+        ensure_notes_graph(&mock.pool).await.unwrap();
+        mock.event("GET gharial").await;
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    /// The name is taken, or another call makes the graph at this moment.
+    #[tokio::test]
+    async fn a_conflict_over_the_notes_graph_is_passed_over() {
+        let held = json!({"result": [{"name": "notes_nodes", "type": 2}]});
+        let raced = Reply {
+            status: 409,
+            body: json!({"error": true, "code": 409, "errorNum": 1207, "errorMessage": "x"}),
+            gate: None,
+        };
+        for (collections, last, request) in [
+            (
+                held,
+                Reply::page(json!({"count": 1})),
+                "GET collection/notes_nodes/count",
+            ),
+            (json!({"result": []}), raced, "POST collection"),
+        ] {
+            let replies = vec![no_graphs(), no_graphs(), Reply::page(collections), last];
+            let mut mock = Mock::new(replies).await;
+            ensure_notes_graph(&mock.pool).await.unwrap();
+            for expected in ["GET gharial", "GET gharial", "GET collection", request] {
+                mock.event(expected).await;
+            }
+            assert!(mock.events.try_recv().is_err());
+        }
+    }
+
+    /// Another call has made the collections and is making the graph. ArangoDB
+    /// has three answers for the one that comes second.
+    #[tokio::test]
+    async fn a_race_for_the_notes_graph_itself_is_passed_over() {
+        for error_num in [1925, 1210, 1200] {
+            let made = json!({"result": [
+                {"name": "notes_nodes", "type": 2}, {"name": "documents", "type": 2},
+                {"name": "codebase_files", "type": 2}, {"name": "notes_edges", "type": 3},
+            ]});
+            let empty = || Reply::page(json!({"count": 0}));
+            let mut mock = Mock::new(vec![
+                no_graphs(),
+                no_graphs(),
+                Reply::page(made),
+                empty(),
+                empty(),
+                Reply {
+                    status: 409,
+                    body: json!({"error": true, "code": 409, "errorNum": error_num, "errorMessage": "x"}),
+                    gate: None,
+                },
+            ])
+            .await;
+            let raced = ensure_notes_graph(&mock.pool).await;
+            assert!(raced.is_ok(), "{error_num}: {raced:?}");
+            for expected in [
+                "GET gharial",
+                "GET gharial",
+                "GET collection",
+                "GET collection/notes_nodes/count",
+                "GET collection/notes_edges/count",
+                "POST gharial",
+            ] {
+                mock.event(expected).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_of_the_notes_graph_is_returned() {
+        let denied = || Reply {
+            status: 403,
+            body: json!({"error": true, "code": 403, "errorNum": 11, "errorMessage": "forbidden"}),
+            gate: None,
+        };
+        let wide = json!({"graphs": [], "x": "x".repeat(READ_REPLY_BYTES)});
+        for (replies, expected) in [
+            // The question itself.
+            (vec![denied()], "forbidden"),
+            (vec![Reply::page(wide)], "response body rejected"),
+            // The first collection `kg_create` makes.
+            (
+                vec![
+                    no_graphs(),
+                    no_graphs(),
+                    Reply::page(json!({"result": []})),
+                    denied(),
+                ],
+                "forbidden",
+            ),
+        ] {
+            let mock = Mock::new(replies).await;
+            match ensure_notes_graph(&mock.pool).await {
+                Err(HandlerError::Query { source, .. }) => {
+                    assert!(source.to_string().contains(expected), "{source}");
+                }
+                other => panic!("expected the database's error, got {other:?}"),
+            }
+        }
     }
 }
