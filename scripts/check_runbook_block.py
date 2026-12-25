@@ -25,7 +25,8 @@ import sys
 COMMIT = re.compile(r'[0-9a-f]{40}')
 FENCE = re.compile(rb'^```([^\s`]*)[ \t]*$')
 STEP = re.compile(rb'^- \[[ xX]\] \*\*Step (\d+):')
-LABELS = ((b'**Rollback:**', 'rollback'), (b'**Last resort', 'last-resort'), (b'**Status look:**', 'status'))
+LABELS = ((b'**Rollback:**', 'rollback'), (b'**Last resort', 'last-resort'), (b'**Status look:**', 'status'),
+          (b'**Lost token', 'lost-token'))
 # A placeholder counts only as a whole word in single quotes. The quotes stay in
 # the file, so a value never meets the shell bare, and shell text such as
 # "< /dev/null" or "<<<" cannot be taken for a placeholder.
@@ -159,7 +160,7 @@ def main(argv=None, show=plan_at):
     parser.add_argument('--commit', required=True, help='the commit to deploy, 40 hex digits')
     parser.add_argument('--plan', required=True, help='the runbook, as a path from the top of the repository')
     parser.add_argument('--task', required=True, help='such as D3')
-    parser.add_argument('--block', required=True, help='a step number, "rollback", "last-resort" or "status"')
+    parser.add_argument('--block', required=True, help='a step number, "rollback", "last-resort", "status" or "lost-token"')
     parser.add_argument('--nth', type=int, help='which shell block, from 1, where a part has more than one')
     parser.add_argument('--file', type=Path, required=True, help='the block file')
     args = parser.parse_args(argv)

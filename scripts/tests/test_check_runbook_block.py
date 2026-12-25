@@ -79,6 +79,16 @@ last
 **Rollback:** not a label
 ```
 
+**Lost token: a new one.** Text.
+
+```bash
+new
+```
+
+```bash
+restart
+```
+
 **Rollback:** text.
 
 ```bash
@@ -217,6 +227,7 @@ class Address(Case):
                 ('first\n', 'D1', '2', ('--nth', '1')), ('second\n', 'D1', '2', ('--nth', '2')),
                 ('back\n', 'D1', 'rollback', ()), (FIRST, 'D1', '1', ('--nth', '1')),
                 ('look\n', 'D1', 'status', ()), ('flint\n', 'D10', '1', ()),
+                ('new\n', 'D1', 'lost-token', ('--nth', '1')), ('restart\n', 'D1', 'lost-token', ('--nth', '2')),
                 ('last\n### Task D9: not a heading\n**Rollback:** not a label\n', 'D1', 'last-resort', ())):
             with self.subTest(task=task, block=block, more=more):
                 self.assertEqual(self.run_check(text, task, block, *more), 0, self.err)
