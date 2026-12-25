@@ -964,10 +964,12 @@ before any wait.
 
 A call holds at most 128 MiB of the daemon's memory for its batch while it has its
 turn, beside its request, so the two calls with a turn hold at most 256 MiB for
-their batches. Every other call holds its request while it waits, and a request is
-at most 16 MiB as sent and takes more than that once it is read. A query that is
-still running when a batch reaches its time limit can hold up to 40 MiB more, for
-about 30 seconds at most.
+their batches. Both numbers hold for a map whose rows are as `home.apply` stores
+them, and not for a document of another shape that an admin stored by hand. Every
+other call holds its request while it waits, and a request is at most 16 MiB as
+sent and takes more than that once it is read. A query that is still running when
+a batch reaches its time limit can hold up to 40 MiB more, for about 30 seconds at
+most.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks

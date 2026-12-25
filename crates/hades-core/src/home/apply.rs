@@ -126,8 +126,8 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     apply_in_turn(pool, params, &APPLY_TURNS, APPLY_TURN_WAIT).await
 }
 
-/// The turns of the whole daemon (g13 step 1). Every way to write a home map comes
-/// through [`apply()`], so this counts all of them. Today that is the network
+/// The turns of the whole daemon (g13 step 1). Every `home.apply` comes through
+/// [`apply()`], so this counts all of them. Today they come from the network
 /// endpoint: the service refuses the home commands on the local Unix socket.
 static APPLY_TURNS: Semaphore = Semaphore::const_new(APPLIES_AT_ONCE);
 

@@ -1463,7 +1463,7 @@ async fn a_graph_load_holds_no_map_node() {
 }
 
 /// What a batch gets while another one holds the locks of its database for longer
-/// than the 5 seconds it waits. Costs about 6 seconds.
+/// than the 5 seconds it waits. Costs about 8 seconds.
 #[tokio::test]
 async fn a_batch_that_cannot_get_the_locks_fails_and_writes_nothing() {
     with_home("home_locks", |pool| async move {
@@ -1477,7 +1477,8 @@ async fn a_batch_that_cannot_get_the_locks_fails_and_writes_nothing() {
                 let collections = [FOLDERS, FILES, CONTAINS].map(String::from).to_vec();
                 transaction::run(&pool, collections, move |_| async move {
                     locked.send(()).expect("the test waits for the locks");
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    // 3 seconds to spare, for a begin that reaches a slow server late.
+                    tokio::time::sleep(Duration::from_secs(8)).await;
                     Ok(())
                 })
                 .await
