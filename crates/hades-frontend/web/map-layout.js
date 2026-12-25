@@ -1,7 +1,8 @@
 /* Where the map's nodes stand (g11, s57).
 
    The person finds their way by where things are. So a place comes from names and from a fixed number of
-   layout passes: the same names give the same picture, and a node that is placed once stays.
+   layout passes, then a fixed search that gives each node its room: the same names give the same picture, and
+   a node that is placed once stays.
 
    Names and not ids, because a map's ids are random: a fresh map of the same home would give another
    picture. Among a level's own nodes an id is used only to tell equal names apart, since two nodes with one
@@ -27,6 +28,42 @@
 
   // The room a node takes by its kind alone, and never its drawn radius, which follows the counts.
   const size = node => node.kind === "folder" || node.kind === "collection" ? 28 : 10;
+
+  /// Gives each node of `loose` its room, inside the square. Two nodes need half the sum of their sizes
+  /// between their middles: 28 for two folders, 10 for two files. The nodes of `taken` do not move. The loose
+  /// ones are taken in turn, and one that stands too close to a node before it goes to the nearest free point
+  /// on rings round its place. It then stays, so it is never pushed back.
+  ///
+  /// The passes and the cut to the square are not enough alone. The passes spread a crowded level wider than
+  /// its square, and the cut then presses the outer nodes onto its sides and corners, some almost on one
+  /// point. No setting of the passes keeps every list of names apart. Pushing pairs apart is not enough
+  /// either: a settled node does not give way, and can hold a new one against a side.
+  function separate(loose, taken, side) {
+    const placed = [...taken];
+    for (const node of loose) {
+      const free = (x, y) => placed.every(other => {
+        const dx = other.x - x, dy = other.y - y, need = (other.size + node.size) / 2;
+        return dx * dx + dy * dy >= need * need;
+      });
+      if (!free(node.x, node.y)) {
+        // The rings are a quarter of the node's size apart, with about that between their points, and the
+        // last one reaches across the square. With no free point at all the node stays where it is.
+        const step = node.size / 4, rings = Math.ceil(2 * Math.SQRT2 * side / step);
+        search: for (let ring = 1; ring <= rings; ring++) {
+          const points = Math.ceil(2 * Math.PI * ring);
+          for (let i = 0; i < points; i++) {
+            const angle = 2 * Math.PI * i / points;
+            const x = node.x + ring * step * Math.cos(angle), y = node.y + ring * step * Math.sin(angle);
+            if (Math.abs(x) > side || Math.abs(y) > side || !free(x, y)) continue;
+            node.x = x;
+            node.y = y;
+            break search;
+          }
+        }
+      }
+      placed.push(node);
+    }
+  }
 
   /// Half the side of the square of a level with `total` children. It grows as the root of the total, so
   /// that the room for each node stays about the same.
@@ -66,10 +103,13 @@
 
     // The camera of a level frames its square, so a node that the passes pushed past it comes back to the side.
     const cut = v => Math.min(side, Math.max(-side, v));
-    for (const {id} of added) {
-      const {x, y} = graph.getNodeAttributes(id);
-      places.set(id, {x: cut(x), y: cut(y)});
-    }
+    const loose = added.map(node => {
+      const {x, y} = graph.getNodeAttributes(node.id);
+      return {id: node.id, x: cut(x), y: cut(y), size: size(node)};
+    });
+    // The settled ones by their places as given: the graph may have rounded them.
+    separate(loose, held.map(node => ({x: node.x, y: node.y, size: size(node)})), side);
+    for (const {id, x, y} of loose) places.set(id, {x, y});
     return places;
   }
 
