@@ -21,6 +21,7 @@ include!("fixtures/ingest_vector_freshness.rs");
 include!("fixtures/db_insert_outcomes.rs");
 include!("fixtures/materialize_outcomes.rs");
 include!("fixtures/document_metadata_outcomes.rs");
+include!("fixtures/document_key_outcomes.rs");
 include!("fixtures/schema_apply_outcomes.rs");
 include!("fixtures/lsp_request_outcomes.rs");
 include!("fixtures/libclang_edge_ownership_outcomes.rs");
