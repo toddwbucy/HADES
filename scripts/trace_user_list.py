@@ -10,7 +10,8 @@ It serves a fake ArangoDB on a Unix socket in a temp folder. It runs
 Every name and password in it is made up.
 
 The exit code is 0 for a pass, 1 for a failed trace and 2 for a bad argument
-or a run that could not be set up.
+or a run that could not be set up. A run ended by SIGTERM or SIGHUP exits
+with 128 plus the signal number.
 """
 import argparse
 import base64
@@ -44,7 +45,10 @@ GRANTS = {(USER, OWN): 'rw', (USER, '_system'): 'none',
 # Stands for a database that a request does not clearly name (s36).
 UNREADABLE = '(unreadable)'
 # Recorded for a request the fake cannot parse. It is not a read, so it fails.
-BROKEN = ('UNREADABLE', UNREADABLE)
+BROKEN = ('UNREADABLE', UNREADABLE, 400)
+# The message of the 404 for a request that the fake has no answer for. A
+# command can take that 404 for "nothing there" and exit 0, so it fails (s36).
+NO_ANSWER = 'unknown path'
 MAX_BODY = 1 << 20
 
 
@@ -102,7 +106,7 @@ def answer(method, path, user):
     if database not in DATABASES:
         return _error(404, 1228, 'database not found')
     if parts[:1] != ['_api']:
-        return _error(404, 404, 'unknown path')
+        return _error(404, 404, NO_ANSWER)
     api = [part for part in parts[1:] if part]
     if api == ['version']:
         return _ok({'server': 'arango', 'version': '3.12.0', 'license': 'community'})
@@ -117,12 +121,13 @@ def answer(method, path, user):
         if database not in MARKS:
             return _error(404, 1203, 'collection or view not found')
         # The fields that HADES writes, so that its strict reader takes it.
-        return _ok({'_key': 'mark', '_id': 'hades_user_mark/mark', 'format': 'hades-user-database-v1',
+        return _ok({'_key': 'mark', '_id': 'hades_user_mark/mark', '_rev': '1',
+                    'format': 'hades-user-database-v1',
                     'made_by': 'hades user add', 'setup_id': 'cd' * 16, 'owner': MARKS[database],
                     'made_at': '2000-01-01T00:00:00Z'})
     if api[:1] == ['user']:
         return _user_answer(path, api[1:], user)
-    return _error(404, 404, 'unknown path')
+    return _error(404, 404, NO_ANSWER)
 
 
 def _user_answer(path, rest, user):
@@ -138,7 +143,7 @@ def _user_answer(path, rest, user):
         return _ok(_account(name))
     full = parse_qs(path.partition('?')[2]).get('full') == ['true']
     if rest[1:] != ['database'] or not full:
-        return _error(404, 404, 'unknown path')
+        return _error(404, 404, NO_ANSWER)
     # All four databases, held or not, as ArangoDB answers. A command that
     # opens what such a listing names is caught by this (s36).
     result = {}
@@ -149,15 +154,21 @@ def _user_answer(path, rest, user):
 
 
 def judge(exit_code, requests):
-    """The report dict for a finished run. requests: [(method, path)]."""
-    names = [split_path(path)[0] for _, path in requests]
+    """The report dict for a finished run.
+
+    requests: [(method, path, status)]. status is the HTTP status the fake
+    answered with, or None when the fake has no answer for the request."""
+    names = [split_path(path)[0] for _, path, _ in requests]
     opened = sorted({UNREADABLE if name is None else name for name in names})
     outside = [name for name in opened if name not in ('_system', OWN)]
-    writes = ['%s %s' % (method, path) for method, path in requests if method not in ('GET', 'HEAD')]
-    own_opened = OWN in opened
-    return {'success': exit_code == 0 and not outside and own_opened and not writes,
+    writes = ['%s %s' % (method, path) for method, path, _ in requests if method not in ('GET', 'HEAD')]
+    unserved = ['%s %s' % (method, path) for method, path, status in requests if status is None]
+    # A refused or missing read shows nothing. Only a served one counts (s36).
+    own_opened = any(name == OWN and status == 200
+                     for name, (_, _, status) in zip(names, requests))
+    return {'success': exit_code == 0 and not outside and own_opened and not writes and not unserved,
             'exit_code': exit_code, 'requests': len(requests), 'databases_opened': opened,
-            'outside': outside, 'own_opened': own_opened, 'writes': writes}
+            'outside': outside, 'own_opened': own_opened, 'writes': writes, 'unserved': unserved}
 
 
 def proven_user(header):
@@ -197,11 +208,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 entry = (self.command, self.raw_requestline.decode('iso-8859-1').split()[1])
         except OSError:
             pass
-        self.server.requests.append(entry)
         if entry == BROKEN:
+            self.server.requests.append(BROKEN)
             self.close_connection = True
             return
         status, body = answer(entry[0], entry[1], proven_user(self.headers.get('Authorization')))
+        # Recorded before it is sent, with what was answered.
+        self.server.requests.append(
+            entry + (None if body.get('errorMessage') == NO_ANSWER else status,))
         encoded = json.dumps(body).encode()
         head = 'HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n%s\r\n' % (
             status, len(encoded), 'Connection: close\r\n' if self.close_connection else '')
@@ -320,6 +334,35 @@ def _write(path, text, mode):
     path.chmod(mode)  # not left to the umask: hades checks these modes
 
 
+class Stopped(BaseException):
+    """A stop signal. Not an Exception, so that no handler takes it for a fault."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def stop_signals():
+    """Turn SIGTERM and SIGHUP into Stopped, so that every `finally` runs.
+
+    Without this the temp folder stays. The child also stays, because it is in
+    its own session and the signal does not reach it (s36)."""
+    signals = (signal.SIGTERM, signal.SIGHUP)
+
+    def stop(signum, frame):
+        for each in signals:  # a second signal must not cut the cleanup short
+            signal.signal(each, signal.SIG_IGN)
+        raise Stopped(signum)
+
+    before = {each: signal.signal(each, stop) for each in signals}
+    try:
+        yield
+    finally:
+        for each, handler in before.items():
+            signal.signal(each, handler)
+
+
 def run(hades, timeout=60):
     """Make the temp folder, serve the fake on a Unix socket in it, run
     `hades user list` against it, and return judge()'s report."""
@@ -330,7 +373,11 @@ def run(hades, timeout=60):
         # Short names: the path of a Unix socket holds about 100 characters.
         sock, config, clients, users, root, errors = (
             folder / short for short in ('a', 'hades.yaml', 'clients.yaml', 'users', 'root.pw', 'err'))
-        _write(config, '{}\n', 0o600)
+        # A call that goes through the config and not through --arango-socket
+        # must fail. These two sockets do not exist, and `fallback: false` stops
+        # HADES from looking for a real server in other places (s36).
+        _write(config, 'database:\n  sockets:\n    readonly: %s\n    readwrite: %s\n    fallback: false\n'
+                       % (json.dumps(str(folder / 'ro')), json.dumps(str(folder / 'rw'))), 0o600)
         _write(clients, 'clients:\n  - name: %s\n    tier: read\n    token_sha256: %s\n'
                         '    default_db: %s\n    arango_user: %s\n' % (USER, TOKEN_HASH, OWN, USER), 0o600)
         users.mkdir()
@@ -357,7 +404,11 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, metavar='FILE', help='also write the report to this file')
     args = parser.parse_args(argv)
     try:
-        report = run(args.hades)
+        with stop_signals():
+            report = run(args.hades)
+    except Stopped as stopped:
+        print('error: ended by signal %d. There is no report.' % stopped.signum, file=sys.stderr)
+        return 128 + stopped.signum
     except OSError as error:
         print('error: cannot set up the run (%s: %s). A long TMPDIR can cause this.'
               % (type(error).__name__, error.strerror or error), file=sys.stderr)

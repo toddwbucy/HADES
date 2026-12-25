@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -90,6 +92,12 @@ def alive(pid):
     return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
 
 
+def end_if_alive(pid):
+    """Cleanup for a test that failed. A process that is gone is left alone."""
+    if alive(pid):
+        os.kill(pid, signal.SIGKILL)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -163,6 +171,14 @@ class Trace(Base):
         names = trace.answer('GET', '/_db/_system/_api/database', root)[1]['result']
         self.assertEqual(sorted(names), ['_system', 'zz_trace_other', 'zz_trace_own', 'zz_trace_plain'])
 
+    def test_a_tolerated_request_that_the_fake_does_not_serve_fails(self):
+        for path in ('/_db/zz_trace_own/_api/nothing',
+                     '/_db/_system/_api/user/hades/database',
+                     '/_db/_system/_api/database/user'):
+            report = self.trace(HONEST + [('GET', path)])
+            self.assertEqual((report['exit_code'], report['own_opened']), (0, True), path)
+            self.assertEqual((report['unserved'], report['success']), (['GET ' + path], False), path)
+
     def test_the_child_gets_a_clean_environment(self):
         os.environ['HADES_DATABASE'] = 'must_not_leak'
         self.addCleanup(os.environ.pop, 'HADES_DATABASE')
@@ -177,7 +193,7 @@ class Trace(Base):
 
 class Judge(unittest.TestCase):
     def opened(self, path):
-        return trace.judge(0, [('GET', '/_db/zz_trace_own/_api/collection'), ('GET', path)])
+        return trace.judge(0, [('GET', '/_db/zz_trace_own/_api/collection', 200), ('GET', path, 200)])
 
     def test_an_encoded_or_absolute_path_is_read_as_its_database(self):
         for path in ('/_db/zz%5Ftrace%5Fother/_api/collection',
@@ -204,16 +220,29 @@ class Judge(unittest.TestCase):
 
     def test_only_get_and_head_are_reads(self):
         for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'get'):
-            report = trace.judge(0, [(method, '/_db/zz_trace_own/x')])
+            report = trace.judge(0, [(method, '/_db/zz_trace_own/x', 200)])
             self.assertEqual(report['writes'], [method + ' /_db/zz_trace_own/x'])
             self.assertFalse(report['success'], method)
-        self.assertTrue(trace.judge(0, [('HEAD', '/_db/zz_trace_own/x')])['success'])
+        self.assertTrue(trace.judge(0, [('HEAD', '/_db/zz_trace_own/x', 200)])['success'])
 
     def test_no_request_at_all_and_a_non_zero_exit_fail(self):
         self.assertFalse(trace.judge(0, [])['success'])
         for code in (-9, -1, 2):
-            report = trace.judge(code, [('GET', '/_db/zz_trace_own/x')])
+            report = trace.judge(code, [('GET', '/_db/zz_trace_own/x', 200)])
             self.assertEqual((report['success'], report['exit_code']), (False, code))
+
+    def test_only_a_200_on_its_own_database_shows_that_it_was_opened(self):
+        for status in (401, 403, 404, None):
+            report = trace.judge(0, [('GET', '/_db/zz_trace_own/x', status)])
+            self.assertEqual((report['own_opened'], report['success']), (False, False), status)
+
+    def test_a_request_with_no_answer_fails_and_a_documented_refusal_does_not(self):
+        own = ('GET', '/_db/zz_trace_own/x', 200)
+        report = trace.judge(0, [own, ('GET', '/_db/_system/_api/x', None)])
+        self.assertEqual((report['unserved'], report['success']), (['GET /_db/_system/_api/x'], False))
+        for status in (401, 403, 404):
+            report = trace.judge(0, [own, ('GET', '/_db/_system/_api/x', status)])
+            self.assertEqual((report['unserved'], report['success']), ([], True), status)
 
 
 class Answer(unittest.TestCase):
@@ -249,7 +278,7 @@ class Answer(unittest.TestCase):
     def test_the_mark_is_in_the_form_that_hades_reads(self):
         mark = trace.answer('GET', '/_db/zz_trace_own' + MARK, 'root')[1]
         self.assertEqual(mark['format'], 'hades-user-database-v1')
-        self.assertTrue(mark['setup_id'] and mark['made_at'])
+        self.assertTrue(mark['setup_id'] and mark['made_at'] and mark['_rev'])
 
 
 class Requests(Base):
@@ -266,8 +295,30 @@ assert read(link, stream)[0] == 404
 link.sendall(request(b'GET', OWN))
 assert read(link, stream)[0] == 200
 ''')
-        self.assertTrue(report['success'], (report, self.errors))
+        self.assertFalse(report['success'], (report, self.errors))
         self.assertEqual(report['requests'], 3)
+        self.assertEqual(report['unserved'], ['GET /_db/zz_trace_own/_api/nothing'])
+
+    def test_a_lone_refused_login_on_its_own_database_proves_nothing(self):
+        report = self.raw('''
+link = connect()
+link.sendall(b'GET ' + OWN + b' HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n')
+assert read(link, link.makefile('rb'))[0] == 401
+''')
+        self.assertEqual((report['exit_code'], report['own_opened'], report['success']), (0, False, False))
+
+    def test_an_honest_run_with_one_refused_login_probe_passes(self):
+        report = self.raw('''
+link = connect()
+stream = link.makefile('rb')
+link.sendall(request(b'GET', OWN))
+assert read(link, stream)[0] == 200
+auth = base64.b64encode(b'trace-a:a-wrong-password')
+link.sendall(b'GET ' + OWN + b' HTTP/1.1\\r\\nAuthorization: Basic ' + auth + b'\\r\\n\\r\\n')
+assert read(link, stream)[0] == 401
+''')
+        self.assertTrue(report['success'], (report, self.errors))
+        self.assertEqual((report['requests'], report['unserved']), (2, []))
 
     def test_the_password_file_of_the_user_opens_its_own_database(self):
         report = self.raw('''
@@ -284,7 +335,6 @@ assert read(link, link.makefile('rb'))[0] == 200
 folder = os.getcwd()
 mode = lambda path: os.stat(path).st_mode & 0o7777
 assert os.environ['HOME'] == folder
-assert open(os.environ['HADES_CONFIG']).read().strip() == '{}'
 assert mode(value('--users-dir')) == 0o750
 assert mode(value('--root-password-file')) == 0o600
 assert os.listdir(value('--users-dir')) == ['trace-a.password']
@@ -296,6 +346,21 @@ digest = text.split('token_sha256: ')[1].split()[0]
 assert len(digest) == 64 and not set(digest) - set('0123456789abcdef')
 for flag in ('--clients-file', '--users-dir', '--arango-socket', '--root-password-file'):
     assert os.path.dirname(value(flag)) == folder, flag
+link = connect()
+link.sendall(request(b'GET', OWN))
+assert read(link, link.makefile('rb'))[0] == 200
+''')
+        self.assertTrue(report['success'], (report, self.errors))
+
+    def test_the_config_leaves_no_way_to_a_real_server(self):
+        report = self.raw('''
+folder = os.getcwd()
+ro, rw = os.path.join(folder, 'ro'), os.path.join(folder, 'rw')
+text = open(os.environ['HADES_CONFIG']).read()
+assert text == ('database:\\n  sockets:\\n    readonly: "%s"\\n    readwrite: "%s"\\n'
+                '    fallback: false\\n') % (ro, rw), text
+assert not os.path.exists(ro) and not os.path.exists(rw)
+assert value('--arango-socket') not in (ro, rw)
 link = connect()
 link.sendall(request(b'GET', OWN))
 assert read(link, link.makefile('rb'))[0] == 200
@@ -384,7 +449,7 @@ for link in links:
                     link.connect(path)
                     link.sendall(b'DELETE /_db/_system/_api/database/x HTTP/1.1\r\n\r\n')
                     link.close()
-        self.assertEqual(requests, [('DELETE', '/_db/_system/_api/database/x')])
+        self.assertEqual(requests, [('DELETE', '/_db/_system/_api/database/x', 401)])
 
     def test_two_connections_are_served_at_once(self):
         report = self.raw('''
@@ -416,12 +481,41 @@ class Child(Base):
         pids = Path(self.tmp.name) / 'pids'
         program = self.program('#!/bin/sh\nsleep 60 &\necho $$ $! > %s\nsleep 60\n' % pids)
         started = time.monotonic()
-        report, errors = self.run_quiet(program, timeout=1)
+        report, errors = self.run_quiet(program, timeout=5)
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual((report['success'], report['exit_code']), (False, -1))
-        self.assertIn('ran past 1 seconds', errors)
+        self.assertIn('ran past 5 seconds', errors)
         for pid in pids.read_text().split():
             self.assert_gone(int(pid))
+
+    def test_a_stop_signal_ends_the_child_and_removes_the_temp_folder(self):
+        # The script runs as its own process, so the signal is a real one. The
+        # test sends it only after the child has said that it is running.
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                folder = Path(self.tmp.name) / ('t%d' % signum)
+                folder.mkdir()
+                pid = Path(self.tmp.name) / ('pid%d' % signum)
+                program = self.program('#!/bin/sh\necho $$ > %s.new\nmv %s.new %s\nexec sleep 60\n'
+                                       % (pid, pid, pid))
+                script = subprocess.Popen(
+                    [sys.executable, '-I', trace.__file__, '--hades', program],
+                    env=dict(os.environ, TMPDIR=str(folder)),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(script.communicate)
+                self.addCleanup(script.kill)
+                deadline = time.monotonic() + 30
+                while not pid.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                child = int(pid.read_text())
+                self.addCleanup(end_if_alive, child)
+                script.send_signal(signum)
+                out, errors = script.communicate(timeout=30)
+                self.assertEqual(script.returncode, 128 + signum, errors)
+                self.assertEqual(out, b'')
+                self.assertIn(b'ended by signal', errors)
+                self.assert_gone(child)
+                self.assertEqual(list(folder.iterdir()), [])
 
     def test_what_a_finished_child_left_running_is_ended(self):
         pids = Path(self.tmp.name) / 'pids'
