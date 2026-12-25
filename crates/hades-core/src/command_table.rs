@@ -95,7 +95,7 @@ const TABLE: &[Row] = &[
         "workspace.decide",
         r#"{"request_id":"r","operation":{"op":"delete","workspace":"00000000000000aa"}}"#,
         AccessTier::Commit,
-        WriteScope::Workspace,
+        WriteScope::Other,
     ),
     // System
     ("orient", "{}", AccessTier::Agent, WriteScope::None),
@@ -562,19 +562,21 @@ fn each_row_is_what_the_code_says() {
 fn no_command_that_writes_outside_a_workspace_is_agent_tier() {
     // Review Focus 2.
     for (name, _, tier, scope) in TABLE {
-        match scope {
-            WriteScope::Other if *tier == AccessTier::Agent => assert!(
+        if *tier == AccessTier::Agent && *scope == WriteScope::Other {
+            assert!(
                 AGENT_TIER_WRITES.contains(name),
                 "'{name}' writes outside a workspace at agent tier"
-            ),
-            WriteScope::Workspace => assert!(
-                matches!(tier, AccessTier::Workspace | AccessTier::Commit),
-                "{name}"
-            ),
-            _ => assert!(
-                !matches!(tier, AccessTier::Workspace | AccessTier::Commit),
-                "{name}"
-            ),
+            );
+        }
+        // The scope and the tier of a workspace write name each other.
+        assert_eq!(
+            *scope == WriteScope::Workspace,
+            *tier == AccessTier::Workspace,
+            "{name}"
+        );
+        // A decision can write the authored graph.
+        if *tier == AccessTier::Commit {
+            assert_eq!(*scope, WriteScope::Other, "{name}");
         }
     }
     for name in AGENT_TIER_WRITES {
@@ -592,16 +594,16 @@ async fn an_agent_is_refused_every_write_outside_a_workspace() {
     // Review Focus 2.
     for (name, params, tier) in writes_outside() {
         let text = refused(agent(), request(name, params)).await;
-        // The tier answers first. The scope gate answers for what the agent's
-        // tier would have let through.
-        if tier == AccessTier::Agent {
-            assert_eq!(text, outside(name));
-        } else {
-            assert_eq!(
-                text,
-                format!("Agent session cannot invoke {tier:?}-tier command on this endpoint")
-            );
-        }
+        // The tier answers first, and for a decision it says who holds it. The
+        // scope gate answers for what the agent's tier would have let through.
+        let expected = match tier {
+            AccessTier::Agent => outside(name),
+            AccessTier::Commit => "workspace delete is held for the credential that owns \
+                 database 'fixture'. This credential is an agent of 'laptop'."
+                .into(),
+            _ => format!("Agent session cannot invoke {tier:?}-tier command on this endpoint"),
+        };
+        assert_eq!(text, expected);
     }
 }
 

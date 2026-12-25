@@ -1099,14 +1099,16 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
-    /// Writes that land only in the four workspace collections (g8).
+    /// Writes whose rows land only in the four workspace collections (g8).
+    /// [`WriteScope::Workspace`] says what else such a write can make.
     ///
     /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
-    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// grant exactly this: a scratch surface to write on, and no row in the
     /// graph.
     Workspace,
-    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
-    /// holds only the second.
+    /// Deciding a proposal, and erasing a workspace (g8). A commit writes rows
+    /// to an authored graph and a retract removes them, so this tier reaches
+    /// past the workspace collections.
     ///
     /// Separated from [`AccessTier::Workspace`] because the two go to different
     /// credentials: an agent writes a workspace, and only the credential that
@@ -1121,7 +1123,11 @@ pub enum WriteScope {
     /// Changes nothing in any database. A read that calls the embedder or the
     /// extractor counts as this.
     None,
-    /// Writes only the `hades_ws_` collections.
+    /// Writes rows only in the `hades_ws_` collections.
+    ///
+    /// A `create` also makes the empty `notes` graph where it is missing, with
+    /// the collections it links, and so does a `propose` or `revise` of a draft
+    /// for that graph. None of them writes a row there.
     Workspace,
     /// Anything else: the graph, the task board, a schema, a collection, a database.
     /// Also work on the host, such as a scan of its files, by a command that
@@ -1148,10 +1154,11 @@ impl DaemonCommand {
     /// - `orient`, `codebase.stats`
     /// - `workspace.read`
     ///
-    /// **Workspace** — writes that land only in the four workspace collections:
+    /// **Workspace** — writes whose rows land only in the four workspace collections:
     /// - `workspace.write`
     ///
-    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// **Commit** — deciding a proposal, which can write the authored graph, and
+    /// erasing a workspace:
     /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
@@ -1300,7 +1307,10 @@ impl DaemonCommand {
     pub fn write_scope(&self) -> WriteScope {
         match self {
             // ── Workspaces (g8) ───────────────────────────────────
-            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+            Self::WorkspaceWrite(_) => WriteScope::Workspace,
+            // A commit writes the authored graph, and a retract removes rows
+            // from it.
+            Self::WorkspaceDecide(_) => WriteScope::Other,
 
             // ── Reading desk ──────────────────────────────────────
             Self::ReadingChat(_)
