@@ -1,0 +1,46 @@
+{
+  "tab": "t1",
+  "view": {
+    "workspace": {
+      "id": "5f0c2a9e7b1d4c3a",
+      "name": "Attention papers",
+      "pending_proposals": 2,
+      "palette": {
+        "name": "graph-relation",
+        "version": 1
+      }
+    },
+    "document": {
+      "key": "3b9f0c1d5e7a4c2281d0f6a94be07c15",
+      "title": "Lost in the Middle",
+      "content_hash": "9f2c41d000000000000000000000000000000000000000000000000000000000",
+      "total_bytes": 48211,
+      "selection": {
+        "start": 11818,
+        "end": 12102,
+        "text": "A model that reads a long input finds a fact more often when the fact stands near the start or near the end. When the same fact stands in the middle, a model misses it more often. The effect grows with the length of the input, and it is there for models that are made for long inputs."
+      },
+      "focus": {
+        "entry": "5f0c2a9e7b1d4c3a-17",
+        "label": "matches",
+        "palette": {
+          "name": "graph-relation",
+          "version": 1
+        },
+        "state": "staged",
+        "added_by": {
+          "name": "reader",
+          "role": "agent",
+          "user": "laptop"
+        }
+      },
+      "marks": {
+        "marked": 0,
+        "staged": 3,
+        "committed": 4,
+        "declined": 1,
+        "no_longer_matches": 1
+      }
+    }
+  }
+}

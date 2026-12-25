@@ -99,6 +99,8 @@ jobs:
           node crates/hades-frontend/web/tests/reading-desk.test.cjs
           node crates/hades-frontend/web/tests/reading-chat.test.cjs
           node crates/hades-frontend/web/tests/marks.test.cjs
+          node crates/hades-frontend/web/tests/arrivals.test.cjs
+          node crates/hades-frontend/web/tests/keys.test.cjs
 
       - name: cargo build
         run: cargo build --workspace --verbose
