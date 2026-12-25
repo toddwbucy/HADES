@@ -336,6 +336,15 @@ index that is ready. Two ready indexes can be left for a time. Searches use them
 next `hades db create-index` or tree ingest keeps one. When the server answers a request
 with the index another build has just made, the report names that index.
 
+**Known limit: a clean-up can meet an index that has just become ready.** A call drops an
+index that is still untrained at its deadline, or that a failed request left behind.
+ArangoDB cannot be asked to drop an index only while it is untrained. So the index can
+become ready between the last look and the drop. If another call drops the older index in
+that same moment, the collection has no vector index. Search then compares every vector,
+and over 100,000 vectors it is refused. No stored vector is lost. Run
+`hades db create-index`, or the next tree ingest, to build the index again. To avoid it,
+do not run two builds on one collection at once.
+
 **`index-status` does not look at whether the database is managed.** There it can show
 the action `build` where `create-index` answers `skipped`.
 
