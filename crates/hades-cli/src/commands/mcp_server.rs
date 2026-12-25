@@ -1388,8 +1388,9 @@ macro_rules! workspace_field_doc {
 macro_rules! request_id_field_doc {
     () => {
         "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential \
-         with the event of the call. A call that changes nothing leaves no event, and its \
-         request_id is not remembered."
+         with the event of the call. The same id with other arguments is refused with CONFLICT on \
+         every workspace tool and in every workspace. A call that changes nothing leaves no \
+         event, and its request_id is not remembered."
     };
 }
 macro_rules! label_field_doc {
@@ -1761,6 +1762,15 @@ fn figure_result(mut resp: DaemonResponse) -> Result<CallToolResult, McpError> {
 const _: () = assert!(
     hades_core::figures::FIGURE_BASE64_BUDGET + 32 * 1024 <= MAX_RESPONSE,
     "db_figure's base64 budget leaves no room for its text block"
+);
+
+// A workspace page must fit under the cap too (g8). The store bounds the page as
+// JSON, and `run` sends that JSON as a string, whose escaping at most doubles a
+// byte. The few bytes of the envelope around it need no room of their own: a
+// row's ids, times and field names are never escaped, so no page doubles whole.
+const _: () = assert!(
+    2 * hades_core::workspace::MAX_REPLY_BYTES <= MAX_RESPONSE,
+    "a full workspace page can pass the response cap once it is escaped"
 );
 
 #[tool_router]
@@ -2297,7 +2307,7 @@ impl HadesMcpServer {
     // which is the service's to say, so every client is shown all eleven.
 
     #[tool(
-        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
+        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
     )]
     async fn workspace_list(
         &self,
@@ -2409,7 +2419,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in any collection whose name does not start with _ or hades_. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries."
+        description = "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in any collection whose name does not start with _ or hades_. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries."
     )]
     async fn workspace_add(
         &self,
@@ -2430,7 +2440,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a field the entry's kind does not hold, and a removed entry."
+        description = "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry."
     )]
     async fn workspace_change(
         &self,
@@ -2456,7 +2466,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased. revision is the entry's revision, and a stale one is refused with CONFLICT."
+        description = "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT."
     )]
     async fn workspace_remove(
         &self,
