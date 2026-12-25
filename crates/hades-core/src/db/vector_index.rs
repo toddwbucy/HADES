@@ -1066,6 +1066,42 @@ mod tests {
         }
     }
 
+    /// The deployment notes give the way to another vector length by this. An
+    /// index HADES did not name goes while there are rows, by a forced build, and
+    /// never from an empty collection (s32).
+    #[tokio::test]
+    async fn an_index_hades_did_not_name_goes_only_while_there_are_rows() {
+        let other = vector(1, "idx_1", json!({}));
+        for force in [false, true] {
+            let replies = vec![count(0), listed(std::slice::from_ref(&other))];
+            let (report, seen) = scripted(replies, 64, force, LONG).await;
+            assert_eq!(told(&report), ("none", Some("below_threshold")), "{force}");
+            assert_eq!(seen, [COUNT, LIST], "{force}");
+        }
+
+        // Below the bar, at it, and over it.
+        for rows in [32, 64, 100] {
+            let ours = format!("hades_vec_{rows}_0000000a");
+            let (report, seen) = scripted(
+                vec![
+                    count(rows),
+                    listed(std::slice::from_ref(&other)),
+                    one_shape(rows),
+                    created(2, &ours, true),
+                    listed(&[other.clone(), vector(2, &ours, json!({}))]),
+                    dropped(),
+                ],
+                64,
+                true,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("built", None), "{rows}");
+            let drop_other = "DELETE index/embeddings/1";
+            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST, drop_other]);
+        }
+    }
+
     #[tokio::test]
     async fn a_rebuild_drops_the_old_index_only_after_the_new_one_is_ready() {
         let old = vector(1, "hades_vec_64", json!({}));

@@ -363,12 +363,23 @@ search through the index may miss more rows, and the answer does not say so.
 a vector index refuses a row whose vector has another length. So after a change to an
 embedder of another dimension, `hades ingest --force` fails on those rows, the stored
 rows stay, and the index is reported `kept`. `create-index --force` rebuilds at the
-stored dimension. No command only drops the index. What the commands do today:
+stored dimension. No command only drops the index.
+
+**Look for an index HADES did not name first, while the rows are still there.** The
+steps below drop only an index that HADES named. `hades db index-status -c <collection>`
+lists the others in `other_vector_indexes`. If it lists any, run
+`hades db create-index -c <collection> --force`. That builds an index of HADES's own and
+drops every other vector index that was on the field. Go on when `index-status` shows an
+index and an empty `other_vector_indexes`. On an empty collection no HADES command drops
+an index HADES did not name, also not with `--force`. Only ArangoDB's own tools remove
+it there, and until then step 3 fails on the new length.
+
+What the commands do today:
 
 1. `hades db truncate <collection> --force` deletes every row of the vector collection
    and leaves the index. It is a CLI command, with no daemon command or MCP tool.
-2. `hades db create-index -c <collection>` then drops the index, because there are no
-   rows.
+2. `hades db create-index -c <collection>` then drops the index HADES named, because
+   there are no rows.
 3. `hades ingest <directory> --force` stores vectors of the new length. Without
    `--force` the unchanged files are skipped.
 
