@@ -27,6 +27,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   4): `web/arrivals.js` counts the marks an agent added or answered since a
   document was opened, by name, and steps over them in text order.
   `web/keys.js` turns a key press into an action. No page loads them yet.
+- `hades_core::anchor` (s53): finds marked words in a stored text by bytes, also
+  when the text arrives in parts, and says whether an old mark is in place, found
+  elsewhere or no longer matches. Nothing calls it yet.
+- `web/marks.js` in the viewer (s53): turns a selection on the document page into a
+  byte range, and a mark into its color, its outline, the parts of each block it
+  covers and the lines a commit writes. No page loads it yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
