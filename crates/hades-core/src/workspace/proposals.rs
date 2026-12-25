@@ -548,7 +548,8 @@ pub(super) async fn put_heads(
             pool,
             "FOR p IN @@proposals FILTER p._key IN @keys \
              RETURN MERGE( \
-                 KEEP(p.draft, \"graph\", \"label\", \"from\", \"to\", \"relation\"), \
+                 KEEP(p.draft, \"graph\", \"label\", \"from\", \"to\", \"relation\", \"node\", \
+                 \"field\"), \
                  {id: p._key, kind: p.kind, revision: p.revision, status: p.status, \
                   proposed_by: p.proposed_by, proposed_at: p.proposed_at, \
                   revised_by: p.revised_by})",
@@ -1117,8 +1118,19 @@ mod tests {
             let scan = mock.event("POST cursor").await;
             assert_eq!(scan["bindVars"]["first"], true);
             assert_eq!(scan["bindVars"]["heads"], 101);
+            let read = mock.event("POST cursor").await;
+            // The fields that say what a draft of any kind is for.
             assert_eq!(
-                mock.event("POST cursor").await["bindVars"],
+                read["query"],
+                "FOR p IN @@proposals FILTER p._key IN @keys RETURN MERGE( \
+                 KEEP(p.draft, \"graph\", \"label\", \"from\", \"to\", \"relation\", \"node\", \
+                 \"field\"), \
+                 {id: p._key, kind: p.kind, revision: p.revision, status: p.status, \
+                 proposed_by: p.proposed_by, proposed_at: p.proposed_at, \
+                 revised_by: p.revised_by})"
+            );
+            assert_eq!(
+                read["bindVars"],
                 json!({"@proposals": PROPOSALS, "keys": ids[..100]})
             );
         }

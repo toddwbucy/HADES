@@ -683,7 +683,10 @@ impl Tx {
     /// the note, while that proposal still said it is in the graph (g10).
     ///
     /// ArangoDB looks through the lists and returns the first such proposal, cut
-    /// to more than an id's length, for the reason `stamped_rows` gives.
+    /// to more than an id's length, for the reason `stamped_rows` gives. A value
+    /// that is not a list expands to an empty one, so it holds no statement: it
+    /// would otherwise hold the retract, and with it a workspace's delete, back
+    /// for good (s53).
     async fn check_no_other_statement(
         &self,
         id: &str,
@@ -700,9 +703,7 @@ impl Tx {
         let lists = self
             .aql(
                 "FOR r IN @@collection FILTER r._key IN @keys FOR field IN @fields \
-                 LET statements = r[field] \
-                 RETURN {note: r._id, field, list: statements == null OR IS_ARRAY(statements), \
-                 other: FIRST(statements[* \
+                 RETURN {note: r._id, other: FIRST(r[field][* \
                  FILTER CURRENT.proposal != null AND CURRENT.proposal != @proposal \
                  LIMIT 1 RETURN LEFT(TO_STRING(CURRENT.proposal), 64)])}",
                 json!({
@@ -712,11 +713,10 @@ impl Tx {
             )
             .await?;
         for list in &lists {
-            let note = text(list, "note")?;
-            check_list(list, note, text(list, "field")?)?;
             if !list["other"].is_null() {
                 return Err(HandlerError::Conflict(format!(
-                    "note '{note}' holds a statement of proposal '{}', and retract removes no note that another proposal added to",
+                    "note '{}' holds a statement of proposal '{}', and retract removes no note that another proposal added to",
+                    text(list, "note")?,
                     text(list, "other")?
                 )));
             }
@@ -725,23 +725,19 @@ impl Tx {
     }
 
     /// Whether the note still holds the statement of the `field` proposal `id`.
-    /// A note that is gone does not.
+    /// A note that is gone does not, and neither does a value that is not a list,
+    /// as in `check_no_other_statement`.
     async fn holds_statement(&self, id: &str, draft: &FieldDraft) -> Result<bool, HandlerError> {
         let field = list_name(draft.field);
         let (collection, key) = note_place(&draft.node)?;
         let found = self
             .aql(
-                "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
-                 RETURN {list: statements == null OR IS_ARRAY(statements), \
-                 held: LENGTH(statements[* FILTER CURRENT.proposal == @proposal]) > 0}",
+                "FOR r IN @@collection FILTER r._key == @key LIMIT 1 \
+                 RETURN {held: LENGTH(r[@field][* FILTER CURRENT.proposal == @proposal]) > 0}",
                 json!({"@collection": collection, "key": key, "field": field, "proposal": id}),
             )
             .await?;
-        let Some(note) = found.first() else {
-            return Ok(false);
-        };
-        check_list(note, &draft.node, field)?;
-        Ok(note["held"] == true)
+        Ok(found.first().is_some_and(|note| note["held"] == true))
     }
 
     /// Take the statement of the `field` proposal `id` out of its list, and
@@ -2170,9 +2166,7 @@ mod tests {
         assert_eq!(
             sent[9].1["query"],
             "FOR r IN @@collection FILTER r._key IN @keys FOR field IN @fields \
-             LET statements = r[field] \
-             RETURN {note: r._id, field, list: statements == null OR IS_ARRAY(statements), \
-             other: FIRST(statements[* \
+             RETURN {note: r._id, other: FIRST(r[field][* \
              FILTER CURRENT.proposal != null AND CURRENT.proposal != @proposal \
              LIMIT 1 RETURN LEFT(TO_STRING(CURRENT.proposal), 64)])}"
         );
@@ -2223,20 +2217,16 @@ mod tests {
         assert_eq!(sent[16].1[0]["receipt"], receipt);
     }
 
-    /// The retract's look at the two lists of the note.
+    /// The retract's look at `is` and `is_not` of the note: for each, another
+    /// proposal that added to it. Null too when the value is not a list.
     fn lists(is: Value, is_not: Value) -> Reply {
-        let one = |field: &str, seen: Value| {
-            json!({
-                "note": note_row(), "field": field, "list": seen["list"], "other": seen["other"],
-            })
-        };
-        cursor(json!([one("is", is), one("is_not", is_not)]))
+        let one = |other: Value| json!({"note": note_row(), "other": other});
+        cursor(json!([one(is), one(is_not)]))
     }
 
-    /// Two lists with no statement of another proposal.
+    /// No statement of another proposal in either.
     fn own_lists() -> Reply {
-        let own = || json!({"list": true, "other": null});
-        lists(own(), own())
+        lists(Value::Null, Value::Null)
     }
 
     #[tokio::test]
@@ -2246,7 +2236,7 @@ mod tests {
             json!([]),
             json!({"status": "committed", "changed_ids": [target()]}),
         );
-        let found = |list: bool, held: bool| cursor(json!([{"list": list, "held": held}]));
+        let found = |held: bool| cursor(json!([{"held": held}]));
         let begin = |listing: Reply| {
             vec![
                 not_found(1202),
@@ -2274,7 +2264,7 @@ mod tests {
         };
 
         let mut replies = begin(listed());
-        replies.extend([found(true, true), cursor(json!([target()]))]);
+        replies.extend([found(true), cursor(json!([target()]))]);
         replies.extend(end());
         let mut mock = Mock::new(replies).await;
         assert_eq!(
@@ -2291,9 +2281,8 @@ mod tests {
         );
         assert_eq!(
             sent[7].1["query"],
-            "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
-             RETURN {list: statements == null OR IS_ARRAY(statements), \
-             held: LENGTH(statements[* FILTER CURRENT.proposal == @proposal]) > 0}"
+            "FOR r IN @@collection FILTER r._key == @key LIMIT 1 \
+             RETURN {held: LENGTH(r[@field][* FILTER CURRENT.proposal == @proposal]) > 0}"
         );
         assert_eq!(
             sent[8].1["query"],
@@ -2313,10 +2302,11 @@ mod tests {
         assert_eq!(sent[9].1["bindVars"]["row"]["status"], "retracted");
         assert_eq!(sent[10].1["bindVars"]["row"]["committed_proposals"], 0);
 
-        // The statement is gone, the note is gone, the graph is gone.
+        // The statement is gone, or its list is another value now. The note is
+        // gone. The graph is gone.
         let dropped = collections(json!([{"name": "documents", "type": 2}]));
         for (listing, answer) in [
-            (listed(), Some(found(true, false))),
+            (listed(), Some(found(false))),
             (listed(), Some(cursor(json!([])))),
             (dropped, None),
         ] {
@@ -2329,18 +2319,6 @@ mod tests {
                 receipt(json!([]), json!([target()]))
             );
         }
-
-        let mut replies = begin(listed());
-        replies.extend([found(false, false), ended("aborted")]);
-        let mut mock = Mock::new(replies).await;
-        conflict(
-            decide(&mock.pool, retract()).await,
-            &format!(
-                "the is_not field of note '{}' is not a list, and a statement is held only in a list",
-                target()
-            ),
-        );
-        assert_eq!(seen(&mut mock).last().unwrap(), "DELETE transaction/123");
     }
 
     #[tokio::test]
@@ -2352,8 +2330,7 @@ mod tests {
                 id()
             )
         };
-        let own = || json!({"list": true, "other": null});
-        let theirs = json!({"list": true, "other": format!("{WS}-p9")});
+        let theirs = json!(format!("{WS}-p9"));
         let held_by_other = format!(
             "note '{}' holds a statement of proposal '{WS}-p9', and retract removes no note that another proposal added to",
             note_row()
@@ -2366,23 +2343,16 @@ mod tests {
             ),
             (vec![link(), stamped(&id(), false)], stamp(note_row())),
             (
-                vec![link(), stamped(&id(), true), lists(own(), theirs.clone())],
-                held_by_other.clone(),
-            ),
-            (
-                vec![link(), stamped(&id(), true), lists(theirs, own())],
-                held_by_other,
-            ),
-            (
                 vec![
                     link(),
                     stamped(&id(), true),
-                    lists(own(), json!({"list": false, "other": null})),
+                    lists(Value::Null, theirs.clone()),
                 ],
-                format!(
-                    "the is_not field of note '{}' is not a list, and a statement is held only in a list",
-                    note_row()
-                ),
+                held_by_other.clone(),
+            ),
+            (
+                vec![link(), stamped(&id(), true), lists(theirs, Value::Null)],
+                held_by_other,
             ),
             (
                 vec![

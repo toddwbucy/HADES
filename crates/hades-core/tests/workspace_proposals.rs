@@ -755,6 +755,9 @@ async fn state_lists_what_is_pending() {
             node("Sharper"),
         )
         .await;
+        let mine = json!({"graph": "notes", "key": "mine", "data": {"label": "Mine"}});
+        call(&pool, "kg.add_node", mine).await;
+        propose(&pool, agent(), "p4", &ws, statement("mine", "is_not", "x")).await;
 
         let state = read(&pool, json!({"op": "state", "workspace": ws})).await;
         let mut heads = state["proposals"].as_array().unwrap().clone();
@@ -775,10 +778,15 @@ async fn state_lists_what_is_pending() {
                     "proposed_by": person(), "revised_by": null, "graph": "notes",
                     "from": "documents/paper-1", "to": "documents/paper-2", "relation": "matches",
                 }),
+                json!({
+                    "id": format!("{ws}-p3"), "kind": "field", "revision": 1, "status": "pending",
+                    "proposed_by": agent(), "revised_by": null, "graph": "notes",
+                    "node": "notes_nodes/mine", "field": "is_not",
+                }),
             ]
         );
         assert_eq!(state["proposals_partial"], false);
-        assert_eq!(state["workspace"]["pending_proposals"], 2);
+        assert_eq!(state["workspace"]["pending_proposals"], 3);
         assert_eq!(state["workspace"]["committed_proposals"], 0);
 
         let later = json!({"op": "state", "workspace": ws, "after": 0});
@@ -2088,7 +2096,6 @@ async fn a_statement_goes_only_into_a_list() {
         plant(&pool, &note, "is", json!("plain words")).await;
         let before = (note_row(&pool, &note).await, counts(&pool).await);
         conflict(commit(&pool, "c2", &id, 1).await, &no_list);
-        conflict(retract(&pool, "x1", &note, 1).await, &no_list);
         assert_eq!((note_row(&pool, &note).await, counts(&pool).await), before);
 
         plant(&pool, &note, "is", Value::Null).await;
@@ -2099,9 +2106,40 @@ async fn a_statement_goes_only_into_a_list() {
             json!([held_statement(&id, "small", Value::Null)])
         );
 
+    })
+    .await;
+}
+
+/// Nothing may hold a retract back for good, and with it a workspace's delete. A
+/// value that is not a list holds no statement, and the other list still counts.
+#[tokio::test]
+async fn a_value_that_is_no_list_does_not_hold_a_retract() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", node("Claim")).await;
+        let first = committed(&pool, &ws, "2", statement(&note, "is", "one")).await;
+        let second = committed(&pool, &ws, "3", statement(&note, "is_not", "two")).await;
+
         plant(&pool, &note, "is", json!({"0": "plain"})).await;
-        conflict(retract(&pool, "x2", &id, 1).await, &no_list);
-        assert_eq!(status(&pool, &id).await, "committed");
+        let row = note_row(&pool, &note).await;
+        let receipt = retract(&pool, "x1", &first, 1).await.unwrap();
+        assert_eq!(receipt["changed"], true);
+        assert_eq!(receipt["changed_ids"], json!([]));
+        assert_eq!(receipt["already_gone"], json!([row_of(&note)]));
+        assert_eq!(status(&pool, &first).await, "retracted");
+        assert_eq!(note_row(&pool, &note).await, row);
+
+        plant(&pool, &note, "is", json!("plain words")).await;
+        conflict(
+            retract(&pool, "x2", &note, 1).await,
+            &format!(
+                "note 'notes_nodes/{note}' holds a statement of proposal '{second}', and retract removes no note that another proposal added to"
+            ),
+        );
+        retract(&pool, "x3", &second, 1).await.unwrap();
+        let receipt = retract(&pool, "x2", &note, 1).await.unwrap();
+        assert_eq!(receipt["removed_ids"], json!([row_of(&note)]));
+        assert_eq!(count(&pool, "notes_nodes").await, 0);
     })
     .await;
 }

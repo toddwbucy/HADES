@@ -747,10 +747,15 @@ A `CONFLICT` refuses, and nothing is written:
 - a `field` commit for a note that no workspace commit made, such as one from
   `kg.add_node`,
 - a `field` commit into a list that holds 40 statements,
-- a `field` commit, or a `retract` that touches the note, when `is` or `is_not`
-  holds a value that is not a list. A list that is absent counts as empty,
+- a `field` commit when the `is` or `is_not` it names holds a value that is not
+  a list. A list that is absent counts as empty,
 - a `retract` of a note that holds a statement of another proposal. It passes
   once that `field` proposal is retracted.
+
+A `retract` takes a value that is not a list as holding no statement. The
+`retract` of a `field` proposal then leaves the note as it is and names it under
+`already_gone`. The `retract` of the note removes it, unless its other list holds
+a statement of another proposal.
 
 A proposal that its own proposer closed has the status `withdrawn`. It takes no
 `commit`, `decline`, `retract` or `revise`, and it does not hold back the delete
