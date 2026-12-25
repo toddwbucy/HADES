@@ -62,7 +62,7 @@ const READ_BYTES: usize = 5 * 1024 * 1024;
 /// - This process: the answer of [`read`] as text and parsed ([`READ_BYTES`]
 ///   twice, and about 2 MiB for the parsed structure), 500 paths of 4 KiB from
 ///   `home::paths` (2 MiB), and a page of [`LIST_PAGE_BYTES`] built once and
-///   copied into the reply (2 MiB): 16 MiB.
+///   moved into the reply (1 MiB): 15 MiB.
 pub async fn choose(pool: &ArangoPool, params: ChooseParams) -> Result<Value, HandlerError> {
     check(&params)?;
     if params.set.is_empty() && params.remove.is_empty() {

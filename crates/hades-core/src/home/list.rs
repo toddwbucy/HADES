@@ -94,14 +94,12 @@ const HELD_TEXT: usize = LIST_PAGE_BYTES + LIST_PAGE_BYTES + CLIMBS_AT_ONCE * MA
 // admin can store one, or someone who holds the password of the database
 // account, and no MCP client can: `home_apply` takes typed ops only, and refuses
 // a field it does not know.
-const _: () = assert!(
-    HELD_TEXT
-        + LIST_MAX_LIMIT as usize * PARSED_ROW
-        + 2 * RESPONSE_BYTES
-        + ROWS_AT_ONCE as usize * PARSED_ROW
-        + CLIMBS_AT_ONCE * CLIMB_KEYS
-        <= LIST_HELD_BYTES
-);
+pub(super) const PAGE_HELD_BYTES: usize = HELD_TEXT
+    + LIST_MAX_LIMIT as usize * PARSED_ROW
+    + 2 * RESPONSE_BYTES
+    + ROWS_AT_ONCE as usize * PARSED_ROW
+    + CLIMBS_AT_ONCE * CLIMB_KEYS;
+const _: () = assert!(PAGE_HELD_BYTES <= LIST_HELD_BYTES);
 
 /// One page of the map, filtered, with the revision it was read at.
 pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, HandlerError> {

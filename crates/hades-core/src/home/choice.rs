@@ -47,11 +47,12 @@ pub struct Choice {
     pub patterns: Vec<String>,
 }
 
-/// The choices at one node, each as its patterns.
+/// The choices at one node, each as its patterns with every character
+/// [folded](fold). A name meets up to 8,000 of them, so this is done once.
 #[derive(Debug, Clone, Default)]
 struct Place {
-    include: Option<Vec<String>>,
-    exclude: Option<Vec<String>>,
+    include: Option<Vec<Box<str>>>,
+    exclude: Option<Vec<Box<str>>>,
 }
 
 /// The choices of one map, by node.
@@ -68,9 +69,11 @@ impl Choices {
         let mut by_node: HashMap<String, Place> = HashMap::new();
         for choice in choices {
             let place = by_node.entry(choice.node).or_default();
+            let folded = |p: &String| p.chars().map(fold).collect::<String>().into();
+            let patterns = choice.patterns.iter().map(folded).collect();
             match choice.rule {
-                Rule::Include => place.include = Some(choice.patterns),
-                Rule::Exclude => place.exclude = Some(choice.patterns),
+                Rule::Include => place.include = Some(patterns),
+                Rule::Exclude => place.exclude = Some(patterns),
             }
         }
         Self { by_node }
@@ -89,21 +92,32 @@ impl Choices {
     /// `above`: the keys of the folders that hold the file, nearest first, the
     /// root last. g11's summary calls this (g13 design, "What later goals ask
     /// of the map").
+    ///
+    /// The work grows with the length of `name` and nothing here ends it, so
+    /// whoever reads the name from a stored row checks its length first.
     pub fn covers<'a>(
         &self,
         file: &str,
         name: &str,
         above: impl IntoIterator<Item = &'a str>,
     ) -> bool {
+        let name: Vec<char> = name.chars().map(fold).collect();
+        // One buffer for all patterns.
+        let mut one: Vec<char> = Vec::new();
         // The nearest place with something to say about this name decides.
         std::iter::once(self.by_node.get(file))
             .chain(above.into_iter().map(|node| self.by_node.get(node)))
             .flatten()
             .find_map(|place| {
-                let applies = |patterns: &Vec<String>| {
-                    patterns.is_empty() || patterns.iter().any(|p| matches(p, name))
+                let mut applies = |patterns: &Vec<Box<str>>| {
+                    patterns.is_empty()
+                        || patterns.iter().any(|pattern| {
+                            one.clear();
+                            one.extend(pattern.chars());
+                            matches_folded(&one, &name)
+                        })
                 };
-                if place.exclude.as_ref().is_some_and(applies) {
+                if place.exclude.as_ref().is_some_and(&mut applies) {
                     return Some(false);
                 }
                 // An include that does not match also stops the walk: it
@@ -121,8 +135,25 @@ impl Choices {
 /// Only the last `*` is ever gone back to, so the work is at most the length of
 /// the pattern times the length of the name, however many stars there are.
 pub fn matches(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let name: Vec<char> = name.chars().collect();
+    let folded = |text: &str| text.chars().map(fold).collect::<Vec<char>>();
+    matches_folded(&folded(pattern), &folded(name))
+}
+
+/// The one character that stands for the lowercase form of `c`.
+///
+/// Only U+0130 has a form of two characters. It stands for itself, and no other
+/// character has it as its form, so comparing two folded characters compares the
+/// whole forms. A test goes through all characters.
+fn fold(c: char) -> char {
+    let mut form = c.to_lowercase();
+    match (form.next(), form.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+/// [`matches`] for a pattern and a name that are folded already.
+fn matches_folded(pattern: &[char], name: &[char]) -> bool {
     let (mut p, mut n) = (0, 0);
     // The pattern position after the last star, and the name position up to
     // which that star has taken.
@@ -133,7 +164,7 @@ pub fn matches(pattern: &str, name: &str) -> bool {
                 p += 1;
                 star = Some((p, n));
             }
-            Some(&c) if c == '?' || c.to_lowercase().eq(name[n].to_lowercase()) => {
+            Some(&c) if c == '?' || c == name[n] => {
                 p += 1;
                 n += 1;
             }
@@ -314,6 +345,46 @@ mod tests {
         assert!(matches("a*", "a"));
         assert!(matches("*", ""));
         assert!(!matches("", "a"));
+    }
+
+    /// Two characters are the same to a pattern when their whole lowercase
+    /// forms are, and `*` and `?` stay what they are.
+    #[test]
+    fn one_folded_character_stands_for_the_whole_lowercase_form() {
+        let mut folds: HashMap<String, char> = HashMap::new();
+        let mut forms: HashMap<char, String> = HashMap::new();
+        for c in '\0'..=char::MAX {
+            let form: String = c.to_lowercase().collect();
+            assert_eq!(
+                *folds.entry(form.clone()).or_insert(fold(c)),
+                fold(c),
+                "{c:?}"
+            );
+            assert_eq!(*forms.entry(fold(c)).or_insert(form.clone()), form, "{c:?}");
+            assert_eq!(
+                matches!(fold(c), '*' | '?'),
+                matches!(c, '*' | '?'),
+                "{c:?}"
+            );
+        }
+        // The one character whose lowercase form is two.
+        assert!(matches("\u{130}.md", "\u{130}.MD"));
+        assert!(!matches("\u{130}", "i"));
+        assert!(!matches("\u{130}", "i\u{307}"));
+        assert!(matches("?", "\u{130}"));
+    }
+
+    #[test]
+    fn a_stored_pattern_ignores_letter_case_as_matches_does() {
+        let choices = Choices::new([include(FOLDER, &["*.P\u{c9}F", "A?\u{130}*"])]);
+        for (name, covered) in [
+            ("x.p\u{e9}f", true),
+            ("aB\u{130}c", true),
+            ("abi\u{307}c", false),
+            ("x.pdf", false),
+        ] {
+            assert_eq!(choices.covers(FILE, name, [FOLDER]), covered, "{name}");
+        }
     }
 
     #[test]

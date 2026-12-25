@@ -11,12 +11,13 @@ use serde_json::{Value, json};
 
 use super::choice::{Choices, not_taken};
 use super::list::{
-    CLIMB_KEYS, CLIMBS_AT_ONCE, Climbs, PARSED_ROW, Page, SERVER_BYTES, Way, climb_aql, climb_with,
-    folders_of, parent_of, read_error,
+    CLIMB_KEYS, CLIMBS_AT_ONCE, Climbs, PAGE_HELD_BYTES, PARSED_ROW, Page, SERVER_BYTES, Way,
+    climb_aql, climb_with, folders_of, parent_of, read_error,
 };
 use super::rules::valid_key;
 use super::{
-    LIST_HELD_BYTES, LIST_MAX_LIMIT, LIST_PAGE_BYTES, MAX_CHOICES, MAX_PATH_BYTES, ROOT_KEY,
+    LIST_HELD_BYTES, LIST_MAX_LIMIT, LIST_PAGE_BYTES, MAX_CHOICES, MAX_NAME_BYTES, MAX_PATH_BYTES,
+    ROOT_KEY,
 };
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
@@ -32,27 +33,37 @@ const RESPONSE_BYTES: usize = 512 * 1024;
 /// The nodes that the ways up of one group hold. Each is a pointer to the one
 /// copy of its key: 500 keys of its own for each of 256 folders would be 9 MiB.
 const WAYS_BYTES: usize = CLIMBS_AT_ONCE * (MAX_CHOICES + 1) * size_of::<Arc<str>>();
-/// What the choices of one map cost parsed: 8,000 patterns of 64 bytes at 104
-/// bytes each with their allocation, and 500 places with their keys, 0.9 MiB.
-const CHOICES_BYTES: usize = 1024 * 1024;
+/// What the choices of one map cost parsed: 8,000 patterns, and 500 places with
+/// their keys, 1.2 MiB. A pattern of 64 bytes can be 96 when it is folded, a
+/// character of two bytes having one of three, and 128 with its allocation.
+const CHOICES_BYTES: usize = 3 * 512 * 1024;
+/// The answer of one step parsed: 16 folders of 200 bytes for each climb.
+const PARSED_RESPONSE: usize = 1024 * 1024;
 
 // What one `home_list` call with `chosen` holds in the daemon. Its parts follow
 // each other, and the largest one counts:
 //   reading the choices, before any row is read (`home::choices`)   12 MiB
 //   reading the page and making its paths: the sum in `list.rs`,
-//     13.3 MiB, and the choices                                   14.3 MiB
+//     13.3 MiB, and the choices                                   14.8 MiB
 //   deciding the rows, which is between those two:
-//     the choices                                                  1.0 MiB
+//     the choices                                                  1.5 MiB
 //     the rows of the page, as text                                1.0 MiB
 //     what they cost parsed: 2,000 x 4,096                         7.8 MiB
 //     the ways up of one group: 256 x 501 x 16                     2.0 MiB
 //     the keys of one group: 256 x 512                             0.1 MiB
 //     one response: its body twice while the transport joins it    1.0 MiB
-//     that response parsed: 256 x 16 folders of 200 bytes          0.8 MiB
-//                                                                 13.7 MiB
+//     that response parsed                                         1.0 MiB
+//                                                                 14.4 MiB
 // The ways up are the part that 500 choices above each other make large. The next
 // group is read after the ways up of the last one are gone, so 2,000 rows in
 // 2,000 folders hold no more than 256 rows in 256 folders do.
+//
+// As in `list.rs`, the sum is for rows as `home::apply` and the other g13
+// writers store them, and a document of another shape breaks it: a page of them
+// can take about 260 MiB parsed. Such a row can also hold a `parent` of any
+// length. The group of folders and the climbs each hold a copy of it, so the
+// copies of one group are at most twice the text of the page, 2 MiB more. Only
+// an admin or the holder of the account's password can store one.
 //
 // The server runs one query at a time for the call and holds at most the memory
 // limit of that query: 32 MiB for the choices, 64 MiB for the page (256 MiB for a
@@ -65,9 +76,10 @@ const _: () = assert!(
         + WAYS_BYTES
         + CLIMBS_AT_ONCE * CLIMB_KEYS
         + 2 * RESPONSE_BYTES
-        + 1024 * 1024
+        + PARSED_RESPONSE
         <= LIST_HELD_BYTES
 );
+const _: () = assert!(PAGE_HELD_BYTES + CHOICES_BYTES <= LIST_HELD_BYTES);
 
 /// What the folders above a file say about it. No other folder can change the
 /// answer of [`Choices::covers`] or of [`not_taken`].
@@ -98,6 +110,11 @@ impl Way for Above {
 /// What an upload would do with a stored file row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Upload {
+    /// Nothing can be decided: the row's key or name is no text, the name is over
+    /// [`MAX_NAME_BYTES`], or its folder has no way up. An upload is refused as
+    /// for a file that is not chosen, and a list leaves the row out. A copy that
+    /// is held stays, because nobody took the choice of it back.
+    Unknown,
     /// No choice covers the file.
     NotChosen,
     /// Chosen, and never uploaded: `link`, `media` or `unrouted`.
@@ -117,24 +134,29 @@ fn nodes_of(choices: &Choices) -> Arc<Nodes> {
 /// What the choices need to know of the way up from each folder key.
 ///
 /// A folder has no entry when its way up does not end at the home folder, is
-/// broken, or is longer than any path can be. [`upload_of`] then answers that the
-/// file is not chosen, which is right for an upload and not for removing a copy:
-/// nobody took that choice back. So whoever removes looks for the entry first.
+/// broken, or is longer than any path can be. [`upload_of`] then answers
+/// [`Upload::Unknown`].
 ///
 /// Every way is read at one revision of the map: a file that moves from one
 /// folder without a choice to another must not look chosen in between. The row
 /// of the file is not read here. Its `parent` may be older than the ways, and
 /// whoever writes on this answer has to see that the row still names it.
 ///
-/// `folders` holds at most [`CLIMBS_AT_ONCE`] keys, and a caller with more rows
-/// decides one group of them before it asks for the next, see [`folders_of`]. The
-/// result of one group is up to 2 MiB.
+/// More than [`CLIMBS_AT_ONCE`] folders are an error and are not read: the result
+/// for that many is up to 2 MiB. A caller with more rows decides one group of
+/// them before it asks for the next, see [`folders_of`].
 pub(crate) async fn above(
     pool: &ArangoPool,
     folders: &BTreeSet<String>,
     choices: &Choices,
 ) -> Result<HashMap<String, Above>, HandlerError> {
-    debug_assert!(folders.len() <= CLIMBS_AT_ONCE);
+    if folders.len() > CLIMBS_AT_ONCE {
+        return Err(HandlerError::ServiceError(format!(
+            "the ways up of {} folders were asked for at once, and one group holds \
+             {CLIMBS_AT_ONCE}",
+            folders.len()
+        )));
+    }
     let aql = &above_query();
     let nodes = nodes_of(choices);
     above_with(folders, &nodes, |heads, climbs| {
@@ -224,8 +246,12 @@ impl Climbs<Above> {
 /// say that it is no link counts as one.
 pub(crate) fn upload_of(row: &Value, above: Option<&Above>, choices: &Choices) -> Upload {
     let text = |field: &str| row[field].as_str();
-    let (Some(above), Some(key), Some(name)) = (above, text("_key"), text("name")) else {
-        return Upload::NotChosen;
+    // Bounded before it is matched. A stored name can be put there by hand and be
+    // of any length, and 8,000 patterns on 1 MiB would run for hours without a
+    // pause in which a time limit could end them.
+    let name = text("name").filter(|name| name.len() <= MAX_NAME_BYTES);
+    let (Some(above), Some(key), Some(name)) = (above, text("_key"), name) else {
+        return Upload::Unknown;
     };
     if !choices.covers(key, name, above.nodes.iter().map(|node| &**node)) {
         return Upload::NotChosen;
@@ -280,8 +306,8 @@ pub(super) async fn keep_chosen(
                     return Ok(page);
                 }
             }
-            // One name against 8,000 patterns takes a while, and other users'
-            // calls run on this thread.
+            // One name against 8,000 patterns takes a while. Other calls run on
+            // this thread, and the time limit of this one can act only here.
             tokio::task::yield_now().await;
         }
     }
@@ -291,7 +317,7 @@ pub(super) async fn keep_chosen(
 /// The row as a `chosen` page shows it, `None` when no choice covers it.
 fn shown(mut row: Value, upload: Upload) -> Option<Value> {
     let (upload, why) = match upload {
-        Upload::NotChosen => return None,
+        Upload::Unknown | Upload::NotChosen => return None,
         Upload::NotTaken(why) => ("not_taken", Some(why)),
         Upload::Wanted => ("wanted", None),
         Upload::Kept => ("kept", None),
@@ -373,7 +399,31 @@ mod tests {
         for (case, changes, above, upload) in [
             ("a chosen file", vec![], Some(&inside), Upload::Wanted),
             ("no choice above", vec![], Some(&outside), Upload::NotChosen),
-            ("no way up", vec![kept.clone()], None, Upload::NotChosen),
+            ("no way up", vec![kept.clone()], None, Upload::Unknown),
+            (
+                "a name over the limit",
+                vec![kept.clone(), json!({"name": "n".repeat(256)})],
+                Some(&inside),
+                Upload::Unknown,
+            ),
+            (
+                "the longest name",
+                vec![json!({"name": "n".repeat(255)})],
+                Some(&inside),
+                Upload::Wanted,
+            ),
+            (
+                "a name that is no text",
+                vec![json!({"name": 7})],
+                Some(&inside),
+                Upload::Unknown,
+            ),
+            (
+                "a key that is no text",
+                vec![json!({"_key": 7})],
+                Some(&inside),
+                Upload::Unknown,
+            ),
             (
                 "excluded by its name, kept or not",
                 vec![kept.clone(), json!({"name": "a.log"})],
@@ -384,7 +434,7 @@ mod tests {
                 "a row without a name",
                 vec![json!({"name": null})],
                 Some(&inside),
-                Upload::NotChosen,
+                Upload::Unknown,
             ),
             (
                 "a link, before its stamp",
@@ -792,21 +842,19 @@ mod tests {
         let rows = |numbers: std::ops::Range<usize>| -> Vec<Value> {
             let row = |n| {
                 let mut row = json!({
-                    "_key": key(n), "parent": ROOT_KEY, "name": "", "ext": "md", "kind": "file",
+                    "_key": key(n), "parent": ROOT_KEY, "name": "a", "ext": "md", "kind": "file",
                     "route": "document", "size": 5, "mtime": T1, "link": false, "present": true,
+                    "btime": "",
                 });
-                row["name"] = json!("n".repeat(514 - row.to_string().len()));
+                row["btime"] = json!("0".repeat(514 - row.to_string().len()));
                 row
             };
             numbers.map(row).collect()
         };
         let mut first = vec![json!({"revision": 7, "known": true, "folders": 0})];
         first.extend(rows(0..1_000));
-        let choice = json!({
-            "key": "root-include", "node": ROOT_KEY, "rule": "include", "patterns": [],
-        });
         let mock = Mock::new(vec![
-            result(vec![choice]),
+            include_all_reply(),
             Reply::page(json!({"id": "123", "hasMore": true, "result": first})),
             result(rows(1_000..2_000)),
         ])
@@ -820,6 +868,68 @@ mod tests {
         assert!(shown > 1_900 && shown < 1_999, "{shown}");
         assert!(reply["rows"].to_string().len() <= LIST_PAGE_BYTES);
         assert_eq!(reply["next"], json!(format!("files:{}", key(shown - 1))));
+    }
+
+    /// The choices reply for an include of everything.
+    fn include_all_reply() -> Reply {
+        result(vec![json!({
+            "key": "root-include", "node": ROOT_KEY, "rule": "include", "patterns": [],
+        })])
+    }
+
+    #[tokio::test]
+    async fn a_page_with_more_folders_than_one_group_keeps_all_its_rows() {
+        let folders = 1..=CLIMBS_AT_ONCE + 1;
+        let mut store = Store::new();
+        for n in folders.clone() {
+            chain(&mut store, n, 1);
+        }
+        let ways = |numbers: std::ops::RangeInclusive<usize>| {
+            result(numbers.map(|n| answer(&store, &key(n), 7)).collect())
+        };
+        let files = folders.map(|n| (1_000 + n, key(n), format!("{n}.md")));
+        let mock = Mock::new(vec![
+            include_all_reply(),
+            files_reply(files),
+            ways(1..=CLIMBS_AT_ONCE),
+            ways(CLIMBS_AT_ONCE + 1..=CLIMBS_AT_ONCE + 1),
+        ])
+        .await;
+        let params = ListParams {
+            paths: Some(false),
+            ..chosen(1_000)
+        };
+        let reply = list(&mock.pool, params).await.unwrap();
+        let rows = reply["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), CLIMBS_AT_ONCE + 1);
+        assert_eq!(rows[CLIMBS_AT_ONCE]["_key"], json!(key(1_257)));
+        assert_eq!(reply["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn more_folders_than_one_group_are_refused_and_not_read() {
+        let mut mock = Mock::new(vec![]).await;
+        let folders = (0..=CLIMBS_AT_ONCE).map(key).collect();
+        let error = above(&mock.pool, &folders, &include([key(1)]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HandlerError::ServiceError(_)), "{error:?}");
+        assert!(mock.events.try_recv().is_err(), "a query was sent");
+    }
+
+    #[tokio::test]
+    async fn a_time_limit_can_end_a_page_between_two_rows() {
+        // Files in the home folder need no query, so only the pause between two
+        // rows hands the thread back. A time limit is looked at only then.
+        let mock = Mock::new(vec![]).await;
+        let row = |n| json!({"_key": key(n), "parent": ROOT_KEY, "name": "a", "present": true});
+        let choices = include([ROOT_KEY.to_owned()]);
+        let rows = vec![row(1), row(2)];
+        let mut page = std::pin::pin!(keep_chosen(&mock.pool, rows, 10, &choices));
+        let paused =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(page.as_mut().poll(cx).is_pending()));
+        assert!(paused.await, "the page was decided in one go");
+        assert_eq!(page.await.unwrap().rows.len(), 2);
     }
 
     #[tokio::test]
