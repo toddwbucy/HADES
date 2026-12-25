@@ -78,8 +78,9 @@ It runs three targets and no others:
   tests whose names start with `server_` run its steps against the server. They
   check each request it sends, `add` with a stop and a second run, `transfer`,
   `list` with a changed password, that ArangoDB keeps a grant set before its
-  database exists, and that an explicit `none` on a database wins over `rw` on `*`.
-  The others need no server.
+  database exists, that an explicit `none` on a database wins over `rw` on `*`, and
+  that a second `add` refuses a database that was dropped and made again. The others
+  need no server.
 - `account-wall-mcp` (the `account_wall_` tests of `hades-cli`'s
   `codebase_lifecycle`): the daemon and its MCP endpoint with one account per
   client. In `account_wall_over_mcp` the fixture makes the accounts. In

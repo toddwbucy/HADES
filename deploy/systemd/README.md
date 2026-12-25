@@ -397,8 +397,14 @@ folder says what is done, and the second run finishes the rest. Give it the same
 database, tier, schema and shared account: another one is refused, and the message
 gives the database, tier and shared account it was started with.
 
+The record also holds the id that ArangoDB gave the database. A database that was dropped
+and made again under the same name has another id. The second run refuses it, writes
+nothing into it and says that it `is not the one that this setup made`. The message also
+gives the command that clears the setup. Keep that database: this setup did not make it.
+
 One stop cannot be finished that way: the first run asked ArangoDB for the account or
-the database and never recorded the answer, and it exists now. The second run then says
+the database and never recorded the answer, or it could not read the id of the new
+database, and the account or database exists now. The second run then says
 `It exists now, and this command cannot tell who made it.` Clear the setup. Run this
 only when a message tells you to, because the same command also deletes a finished user:
 
@@ -658,7 +664,7 @@ Each one also has a line on stderr:
 | File | Mode | How long it stays |
 |---|---|---|
 | `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
-| `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared |
+| `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared. It holds the id of the database that the setup made, and no secret |
 | `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
 | `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs. Anything else with that name, such as a link or a folder, is refused too: if no `hades user` command is running, remove it by hand |
 | the clients file | `0640` and the users folder's group when it is new, else as it was | always |

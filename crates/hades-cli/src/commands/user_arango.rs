@@ -74,6 +74,9 @@ pub(crate) trait UserBackend {
     async fn delete_account(&self, account: &str) -> Result<bool>;
     async fn database_exists(&self, database: &str) -> Result<bool>;
     async fn create_database(&self, database: &str) -> Result<()>;
+    /// ArangoDB's own id of the database. One that is dropped and made again
+    /// under the same name gets another. An error when it does not exist.
+    async fn database_id(&self, database: &str) -> Result<String>;
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()>;
     async fn read_mark(&self, database: &str) -> Result<Option<Mark>>;
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()>;
@@ -275,6 +278,17 @@ impl UserBackend for RootArango {
             .await
             .with_context(|| format!("database '{database}' could not be made"))?;
         Ok(())
+    }
+
+    async fn database_id(&self, database: &str) -> Result<String> {
+        need_name("database", database)?;
+        let client = self.client(database, "root", &self.password)?;
+        client
+            .get("database/current")
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|current| parse_database_id(&current))
+            .with_context(|| format!("the id of database '{database}' could not be read"))
     }
 
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
@@ -602,6 +616,18 @@ pub fn parse_explicit_grants(listing: &Value) -> Result<BTreeMap<String, Grant>>
         .collect()
 }
 
+/// Read ArangoDB's answer to `GET database/current`: under `result`, the `id`,
+/// a text of digits. A whole number is taken as its text. Anything else is an
+/// error, because a wrong id would have a second `add` use a database that is
+/// not its own, or refuse the one that is (s35).
+fn parse_database_id(current: &Value) -> Result<String> {
+    match &current["result"]["id"] {
+        Value::String(id) if !id.is_empty() => Ok(id.clone()),
+        Value::Number(id) if id.is_u64() || id.is_i64() => Ok(id.to_string()),
+        other => bail!("ArangoDB answered with {other} as its id"),
+    }
+}
+
 /// What differs from the grants a user must hold. Empty when all is right.
 ///
 /// `database` is the one the account owns. `service` is the shared account,
@@ -711,10 +737,13 @@ pub(crate) mod testing {
         databases: BTreeMap<String, Database>,
         /// By account and database. No entry is `Unset`.
         grants: BTreeMap<(String, String), Grant>,
+        /// The id of the newest database. None is given twice.
+        last_id: u64,
     }
 
     #[derive(Default)]
     struct Database {
+        id: String,
         schema_applied: bool,
         mark: Option<Mark>,
         /// The mark document is there and is not one that HADES writes.
@@ -737,6 +766,16 @@ pub(crate) mod testing {
                 }
                 grant => gives_access(grant),
             }
+        }
+
+        /// A new and empty database, in place of one with that name.
+        fn make_database(&mut self, name: &str) {
+            self.last_id += 1;
+            let database = Database {
+                id: self.last_id.to_string(),
+                ..Database::default()
+            };
+            self.databases.insert(name.to_owned(), database);
         }
 
         fn need_account(&self, account: &str) -> Result<()> {
@@ -777,11 +816,15 @@ pub(crate) mod testing {
 
         /// A database that something else made, so it has no mark.
         pub fn with_database(self, name: &str) -> Self {
-            self.0
-                .borrow_mut()
-                .databases
-                .insert(name.to_owned(), Database::default());
+            self.0.borrow_mut().make_database(name);
             self
+        }
+
+        /// Something else drops the database and makes another under its name.
+        /// The command itself drops none, so this is no call of the trait.
+        pub fn remake_database(&self, name: &str) {
+            assert!(self.has_database(name));
+            self.0.borrow_mut().make_database(name);
         }
 
         pub fn has_account(&self, account: &str) -> bool {
@@ -867,11 +910,13 @@ pub(crate) mod testing {
                 }
                 .into());
             }
-            let mut state = self.0.borrow_mut();
-            state
-                .databases
-                .insert(database.to_owned(), Database::default());
+            self.0.borrow_mut().make_database(database);
             Ok(())
+        }
+
+        async fn database_id(&self, database: &str) -> Result<String> {
+            need_name("database", database)?;
+            Ok(self.0.borrow_mut().need_database(database)?.id.clone())
         }
 
         async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
@@ -948,22 +993,24 @@ pub(crate) mod testing {
         }
     }
 
-    const READS: [&str; 5] = [
+    const READS: [&str; 6] = [
         "account_exists",
         "database_exists",
+        "database_id",
         "read_mark",
         "explicit_grants",
         "login_works",
     ];
 
     /// Every method of [`UserBackend`].
-    pub const METHODS: [&str; 13] = [
+    pub const METHODS: [&str; 14] = [
         "account_exists",
         "create_account",
         "set_password",
         "delete_account",
         "database_exists",
         "create_database",
+        "database_id",
         "apply_schema",
         "read_mark",
         "write_mark",
@@ -1131,6 +1178,10 @@ pub(crate) mod testing {
         async fn create_database(&self, database: &str) -> Result<()> {
             let call = self.backend.create_database(database);
             self.call("create_database", &[database], call).await
+        }
+        async fn database_id(&self, database: &str) -> Result<String> {
+            let call = self.backend.database_id(database);
+            self.call("database_id", &[database], call).await
         }
         async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
             let call = self.backend.apply_schema(database, schema);
@@ -1744,6 +1795,12 @@ mod tests {
             assert!(arango.database_exists(name).await.unwrap(), "{name}");
         }
         assert!(!arango.database_exists(gone).await.unwrap());
+        // Each database has an id of its own, and keeps it.
+        let id = arango.database_id(database).await.unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(arango.database_id(database).await.unwrap(), id);
+        assert_ne!(arango.database_id(other).await.unwrap(), id);
+        assert!(arango.database_id(gone).await.is_err());
 
         // A new account holds nothing, and the listing names what is unset.
         let fresh = arango.explicit_grants(account).await.unwrap();
@@ -1857,6 +1914,7 @@ mod tests {
         arango.apply_schema(database, &schema).await.unwrap();
         arango.apply_schema(database, &schema).await.unwrap();
         assert!(arango.read_mark(database).await.unwrap().is_some());
+        assert_eq!(arango.database_id(database).await.unwrap(), id);
 
         // The grants go with the account. The database and its mark stay.
         assert!(arango.delete_account(account).await.unwrap());
@@ -1937,6 +1995,7 @@ mod tests {
                 DATABASE,
                 error(arango.create_database("").await),
             ),
+            ("database_id", DATABASE, error(arango.database_id("").await)),
             (
                 "apply_schema",
                 DATABASE,
@@ -2394,6 +2453,7 @@ mod tests {
                     "apply_schema",
                     arango.apply_schema(bad, &schema).await.err(),
                 ),
+                ("database_id", arango.database_id(bad).await.err()),
                 ("read_mark", arango.read_mark(bad).await.err()),
                 ("write_mark", arango.write_mark(bad, &mark).await.err()),
             ];
@@ -2431,6 +2491,44 @@ mod tests {
                 "GET /_db/a%20b%25/_api/document/hades_user_mark/mark",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_id_of_a_database_is_a_text_that_is_not_empty() {
+        let current = |id: Value| {
+            let result = json!({"name": "laptop_kb", "id": id, "isSystem": false});
+            (200, json!({"error": false, "code": 200, "result": result}))
+        };
+        let server = Scripted::new(vec![
+            ok(),
+            current(json!("4711")),
+            current(json!(4711)),
+            current(json!("")),
+            current(json!(1.5)),
+            current(Value::Null),
+            ok(),
+            error(404),
+        ]);
+        let arango = server.connect().await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(arango.database_id("laptop_kb").await.unwrap(), "4711");
+        }
+        for received in ["\"\"", "1.5", "null", "null"] {
+            let e = arango.database_id("laptop_kb").await.unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "the id of database 'laptop_kb' could not be read: ArangoDB answered with \
+                     {received} as its id"
+                )
+            );
+        }
+        // The database is gone.
+        arango.database_id("laptop_kb").await.unwrap_err();
+        let sent = server.seen().into_iter().skip(1);
+        for (request, _) in sent {
+            assert_eq!(request, "GET /_db/laptop_kb/_api/database/current");
+        }
     }
 
     /// `e` in every format holds no password, as it is or in the header that

@@ -1774,7 +1774,7 @@ mod tests {
         let request = fx.request("laptop", Some("laptop_kb"));
         let admin = fx.admin();
         // The last write of ArangoDB: everything but the client is there.
-        fx.arango.fail_on(11);
+        fx.arango.fail_on(12);
         let result = add(&admin, &request).await;
         let (success, report) = add_envelope(&admin, &request, &result);
         assert!(!success, "{report}");

@@ -5,9 +5,10 @@
 //! them are done, so a second run of the same command finishes a stopped one.
 //! It never adopts. An account is this command's when its `create_account` was
 //! answered, in this run or in the one that wrote the record. A database is,
-//! when `create_database` was answered, and on a second run its mark must not
-//! say otherwise. Every write rests on one of these proofs, but one: the shared
-//! account's `none` goes before the database (see `Setup::create_walled`).
+//! when `create_database` was answered. On a second run it must also have the id
+//! that the record holds, and its mark must not say otherwise. Every write rests
+//! on one of these proofs, but one: the shared account's `none` goes before the
+//! database (see `Setup::create_walled`).
 
 use std::path::{Path, PathBuf};
 
@@ -155,6 +156,9 @@ struct Setup<'a, B: UserBackend> {
     /// A create request was sent and its answer is not recorded, so what it
     /// made, if anything, stops the next run.
     create_sent: bool,
+    /// ArangoDB answered that it made the database, and its id is not read yet.
+    /// When a run stops here, the next one is refused.
+    id_missing: bool,
 }
 
 impl<'a, B: UserBackend> Setup<'a, B> {
@@ -168,6 +172,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 format: RECORD_FORMAT.into(),
                 name: request.name.clone(),
                 database: request.database.clone(),
+                database_id: None,
                 tier: request.tier,
                 schema_sha256: request.schema_sha256.clone(),
                 service_account: admin.service_account.clone(),
@@ -184,6 +189,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             resumed,
             password: None,
             create_sent: false,
+            id_missing: false,
         })
     }
 
@@ -213,7 +219,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 "Run the same `{command}` again to finish it, or `{remove}` to clear it. \
                  Neither drops a database"
             )
-        } else if name_is_taken(error) {
+        } else if self.id_missing || name_is_taken(error) {
             format!(
                 "`{command}` is refused for this user until the setup is cleared with \
                  `{remove}`"
@@ -252,6 +258,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             let exists = arango.database_exists(database).await?;
             self.check_ours("database", database, AddStep::Database, exists)?;
             if self.record.next > AddStep::Database {
+                self.check_id(database).await?;
                 self.check_mark(database).await?;
             }
         }
@@ -389,8 +396,42 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         Err(refusal(why))
     }
 
-    /// The database of an earlier run, asked itself. The record is a file on
-    /// this host, and a database may have been dropped and made again since.
+    /// Whether the database is the very one that the earlier run made. It may
+    /// have been dropped and made again under the name since, and before the
+    /// mark is written only the id shows that (s35).
+    ///
+    /// Asked before the mark, so nothing is read from a database that is not
+    /// this setup's.
+    async fn check_id(&self, database: &str) -> Result<()> {
+        let remove = self.remove_command();
+        let Some(made) = &self.record.database_id else {
+            return Err(refusal(format!(
+                "the setup record of user '{}' does not hold the id of database '{database}', so \
+                 nothing proves that this setup made it. Clear the setup with `{remove}`",
+                self.record.name
+            )));
+        };
+        // A server that did not answer is no reason to clear anything.
+        let found = self.admin.arango.database_id(database).await.map_err(|e| {
+            refusal(format!(
+                "database '{database}' could not be compared with the one that this setup made: \
+                 {e:#}. If ArangoDB did not answer, run the same command again. If it answered \
+                 without an id, clear the setup with `{remove}`"
+            ))
+        })?;
+        ensure!(
+            found == *made,
+            refusal(format!(
+                "database '{database}' is not the one that this setup made: its id is '{found}', \
+                 and the setup record has '{made}'. It was dropped and made again since. Clear \
+                 the setup with `{remove}`"
+            ))
+        );
+        Ok(())
+    }
+
+    /// What the database itself says. A `transfer` may have moved it, and the
+    /// user of the database can change its mark.
     ///
     /// Before the first write and not only before the mark's, so nothing goes
     /// into a database that carries another mark.
@@ -525,7 +566,9 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// `server_a_grant_set_before_its_database_exists` pins that (s35).
     ///
     /// The record is saved before the grant, because the server's listing does
-    /// not show a grant on a database that was then never made.
+    /// not show a grant on a database that was then never made. It gets the id
+    /// of the database in the save that ends this step, so a record past this
+    /// step always says which database it means (s35).
     async fn create_walled(&mut self, database: &str) -> Result<()> {
         self.announce()?;
         self.wall(database)
@@ -535,6 +578,15 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         if let Err(e) = self.admin.arango.create_database(database).await {
             return Err(self.not_made(database, e));
         }
+        // Without the id the record stays at this step, and the next run
+        // refuses the database: nothing would tell it from another of its name.
+        self.id_missing = true;
+        let id = self.admin.arango.database_id(database).await;
+        let id = id.with_context(|| {
+            format!("database '{database}' was made, and nothing recorded identifies it")
+        })?;
+        self.id_missing = false;
+        self.record.database_id = Some(id);
         self.done(AddStep::Schema)
     }
 
@@ -722,6 +774,7 @@ mod tests {
                 format: RECORD_FORMAT.into(),
                 name: "laptop".into(),
                 database: Some("laptop_kb".into()),
+                database_id: Some((*fx.arango).database_id("laptop_kb").await.unwrap()),
                 tier: ClientTier::Read,
                 schema_sha256,
                 service_account: "hades".into(),
@@ -841,8 +894,10 @@ mod tests {
 
     // ── a second run ───────────────────────────────────────────────
 
+    /// Any but the read of the new database's id.
     #[tokio::test]
     async fn a_stop_at_any_arangodb_call_is_finished_by_a_second_run() {
+        let mut cut_off = 0;
         for stop in 1..=clean_calls().await.len() {
             let fx = Fx::new();
             fx.arango.fail_on(stop);
@@ -853,11 +908,17 @@ mod tests {
             // database.
             let has_file = fx.admin().users.password_path("laptop").exists();
             assert_eq!(has_file, fx.arango.has_account("laptop"), "stop {stop}");
+            if stopped_before_the_id(&fx) {
+                cut_off += 1;
+                refusal(&fx, "laptop_kb").await;
+                continue;
+            }
             fx.add("laptop", "laptop_kb")
                 .await
                 .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
             fx.assert_finished("laptop", "laptop_kb");
         }
+        assert_eq!(cut_off, 1, "only the read of the id cannot be made up for");
     }
 
     #[tokio::test]
@@ -1044,11 +1105,18 @@ mod tests {
                 let fx = Fx::new();
                 fx.arango.fail_on(first);
                 failure(&fx, "laptop_kb").await;
+                if stopped_before_the_id(&fx) {
+                    break;
+                }
                 fx.arango.fail_on(second);
                 // The second run has fewer calls than `second`: no stop is left.
                 let finished = fx.add("laptop", "laptop_kb").await.is_ok();
                 assert!(second > 1 || !finished, "no second run was stopped");
                 if !finished {
+                    if stopped_before_the_id(&fx) {
+                        refusal(&fx, "laptop_kb").await;
+                        continue;
+                    }
                     fx.add("laptop", "laptop_kb")
                         .await
                         .unwrap_or_else(|e| panic!("third run, {first} then {second}: {e:#}"));
@@ -1096,8 +1164,8 @@ mod tests {
     #[tokio::test]
     async fn a_mark_that_cannot_be_read_names_the_way_out() {
         let (fx, _) = stopped_at("apply_schema laptop_kb").await;
-        // Two accounts and the database are looked up before it.
-        fx.arango.fail_on(4);
+        // Two accounts, the database and its id are looked up before it.
+        fx.arango.fail_on(5);
         let m = refusal(&fx, "laptop_kb").await;
         assert!(m.contains("stopped by the test before: read_mark"), "{m}");
         assert!(m.contains("run the same command again"), "{m}");
@@ -1221,6 +1289,126 @@ mod tests {
             assert!(!first.contains("again to finish it"), "{first}");
             assert!(first.contains("If it did, that is refused"), "{first}");
         }
+    }
+
+    /// Whether the run stopped between the answer that the database was made
+    /// and the read of its id. That one stop cannot be finished.
+    fn stopped_before_the_id(fx: &Fx) -> bool {
+        let record = fx.admin().users.record("laptop").unwrap();
+        fx.arango.has_database("laptop_kb")
+            && record.is_some_and(|r| r.next == AddStep::Database && r.in_flight)
+    }
+
+    #[tokio::test]
+    async fn the_id_of_the_database_is_recorded_when_it_is_made() {
+        let calls = clean_calls().await;
+        let made = calls.iter().position(|c| c == "create_database laptop_kb");
+        assert_eq!(calls[made.unwrap() + 1], "database_id laptop_kb");
+        let (fx, _) = stopped_at("apply_schema laptop_kb").await;
+        let id = (*fx.arango).database_id("laptop_kb").await.unwrap();
+        let record = record(&fx);
+        assert_eq!((record.next, record.in_flight), (AddStep::Schema, false));
+        assert_eq!(record.database_id, Some(id));
+    }
+
+    #[tokio::test]
+    async fn an_id_that_cannot_be_read_leaves_the_record_in_flight() {
+        let (fx, m) = stopped_at("database_id laptop_kb").await;
+        for part in [
+            "database 'laptop_kb' was made, and nothing recorded identifies it",
+            "stopped by the test before: database_id laptop_kb",
+            "is refused for this user until the setup is cleared",
+            "hades user remove laptop --force",
+        ] {
+            assert!(m.contains(part), "{part}: {m}");
+        }
+        assert!(!m.contains("finish"), "{m}");
+        let record = record(&fx);
+        assert_eq!((record.next, record.in_flight), (AddStep::Database, true));
+        assert_eq!(record.database_id, None);
+        assert!(stopped_before_the_id(&fx));
+        let m = refusal(&fx, "laptop_kb").await;
+        assert!(m.contains("cannot tell who made it"), "{m}");
+        // The way out works, and the database stays.
+        fx.remove("laptop").await.unwrap();
+        assert!(fx.arango.has_database("laptop_kb"));
+        fx.add("laptop", "second_kb").await.unwrap();
+        fx.assert_finished("laptop", "second_kb");
+    }
+
+    /// Something else dropped the database and made another under its name.
+    #[tokio::test]
+    async fn a_database_made_again_under_the_name_is_not_adopted() {
+        for call in [
+            "apply_schema laptop_kb",
+            "write_mark laptop_kb",
+            "set_grant laptop laptop_kb rw",
+        ] {
+            // Also with this setup's own mark in it, as in a restored copy.
+            for with_mark in [false, true] {
+                let (fx, _) = stopped_at(call).await;
+                let first = record(&fx);
+                fx.arango.remake_database("laptop_kb");
+                if with_mark {
+                    let mark = Mark {
+                        setup_id: first.setup_id.clone(),
+                        owner: Some("laptop".into()),
+                        made_at: "2026-12-24T00:00:00Z".into(),
+                    };
+                    (*fx.arango).write_mark("laptop_kb", &mark).await.unwrap();
+                }
+                let mark = fx.arango.mark("laptop_kb");
+                fx.arango.clear();
+                let m = refusal(&fx, "laptop_kb").await;
+                assert!(
+                    m.contains("database 'laptop_kb' is not the one that this setup made"),
+                    "{m}"
+                );
+                assert!(m.contains("hades user remove laptop --force"), "{m}");
+                // Nothing went into it, and it was not opened.
+                assert!(fx.arango.writes().is_empty(), "{:?}", fx.arango.writes());
+                let calls = fx.arango.calls();
+                assert!(!calls.contains(&"read_mark laptop_kb".into()), "{calls:?}");
+                assert!(!fx.arango.schema_applied("laptop_kb"));
+                assert_eq!(fx.arango.mark("laptop_kb"), mark);
+                assert_eq!(record(&fx), first);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_past_the_database_without_its_id_is_refused() {
+        for call in ["apply_schema laptop_kb", "explicit_grants hades"] {
+            let (fx, _) = stopped_at(call).await;
+            let without = SetupRecord {
+                database_id: None,
+                ..record(&fx)
+            };
+            save_record(&fx, &without);
+            fx.arango.clear();
+            let m = refusal(&fx, "laptop_kb").await;
+            assert!(
+                m.contains("does not hold the id of database 'laptop_kb'"),
+                "{m}"
+            );
+            assert!(m.contains("hades user remove laptop --force"), "{m}");
+            let calls = fx.arango.calls();
+            assert!(!calls.contains(&"read_mark laptop_kb".into()), "{calls:?}");
+        }
+    }
+
+    /// A server that does not answer is no reason to clear anything.
+    #[tokio::test]
+    async fn an_id_that_cannot_be_compared_names_both_ways_on() {
+        let (fx, _) = stopped_at("apply_schema laptop_kb").await;
+        // Two accounts and the database are looked up before it.
+        fx.arango.fail_on(4);
+        let m = refusal(&fx, "laptop_kb").await;
+        assert!(m.contains("stopped by the test before: database_id"), "{m}");
+        assert!(m.contains("run the same command again"), "{m}");
+        assert!(m.contains("hades user remove laptop --force"), "{m}");
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.assert_finished("laptop", "laptop_kb");
     }
 
     #[tokio::test]
@@ -1596,7 +1784,11 @@ mod tests {
             let fx = ServerFx::new(&server).await;
             let (name, database) = (server.name("u0"), server.name("kb0"));
             fx.add(&name, &database).await.unwrap();
-            for stop in 1..=fx.arango.calls().len() {
+            let calls = fx.arango.calls();
+            // Without the id nothing proves whose the database is, so that one
+            // stop is refused.
+            let id = calls.iter().position(|c| c.starts_with("database_id "));
+            for stop in (1..=calls.len()).filter(|stop| *stop != id.unwrap() + 1) {
                 let name = server.name(&format!("u{stop}"));
                 let database = server.name(&format!("kb{stop}"));
                 fx.arango.fail_on(stop);
@@ -1608,6 +1800,57 @@ mod tests {
                     .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
                 fx.assert_walled(&name, &database).await;
             }
+        })
+        .await;
+    }
+
+    /// The drop is this test's own. No code of the command drops a database.
+    #[tokio::test]
+    async fn server_a_database_made_again_under_the_name_is_not_adopted() {
+        with_auth_server("userid", |server| async move {
+            let fx = ServerFx::new(&server).await;
+            let (name, database) = (server.name("u0"), server.name("kb0"));
+            fx.add(&name, &database).await.unwrap();
+            let calls = fx.arango.calls();
+            let schema = calls.iter().position(|c| c.starts_with("apply_schema "));
+
+            // Stopped with the database made and nothing in it.
+            let (name, database) = (server.name("u"), server.name("kb"));
+            fx.arango.fail_on(schema.unwrap() + 1);
+            fx.add(&name, &database).await.expect_err("the run stops");
+            let made = fx.admin().users.record(&name).unwrap().unwrap();
+            assert_eq!(made.next, AddStep::Schema);
+            let first = (*fx.arango).database_id(&database).await.unwrap();
+            assert_eq!(made.database_id.as_deref(), Some(first.as_str()));
+
+            let root = server.root();
+            root.delete(&format!("database/{database}")).await.unwrap();
+            let body = serde_json::json!({ "name": database });
+            root.post("database", &body).await.unwrap();
+            let second = (*fx.arango).database_id(&database).await.unwrap();
+            assert_ne!(first, second, "ArangoDB gave the id a second time");
+
+            fx.arango.clear();
+            let m = format!("{:#}", fx.add(&name, &database).await.unwrap_err());
+            assert!(m.contains("is not the one that this setup made"), "{m}");
+            assert!(m.ends_with("Nothing was changed."), "{m}");
+            assert!(fx.arango.writes().is_empty(), "{:?}", fx.arango.writes());
+            let calls = fx.arango.calls();
+            assert!(
+                calls.iter().all(|c| !c.starts_with("read_mark ")),
+                "{calls:?}"
+            );
+            // Only ArangoDB's own collections are in it.
+            let client = server.client("root", &server.root_password, &database);
+            let listed = client.get("collection").await.unwrap();
+            let collections = listed["result"].as_array().unwrap();
+            assert!(
+                collections
+                    .iter()
+                    .all(|c| c["name"].as_str().unwrap().starts_with('_')),
+                "{listed}"
+            );
+            assert!(!fx.logs_in(&name, &database).await, "the user is let in");
         })
         .await;
     }

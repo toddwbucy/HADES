@@ -45,6 +45,12 @@ pub struct SetupRecord {
     pub name: String,
     /// `None`: a user made without a database.
     pub database: Option<String>,
+    /// ArangoDB's id of the database that this setup made, there from the step
+    /// after [`AddStep::Database`] on. One that was dropped and made again under
+    /// the name has another, and until the mark is written nothing else tells
+    /// the two apart (s35).
+    #[serde(default)]
+    pub database_id: Option<String>,
     pub tier: ClientTier,
     pub schema_sha256: Option<String>,
     /// The shared account that this setup shuts out of the database. A second
@@ -711,6 +717,7 @@ mod tests {
             format: RECORD_FORMAT.into(),
             name: name.into(),
             database: Some("laptop_kb".into()),
+            database_id: Some("4711".into()),
             tier: ClientTier::Read,
             schema_sha256: None,
             service_account: "hades".into(),
@@ -968,6 +975,7 @@ mod tests {
             fields,
             [
                 "database",
+                "database_id",
                 "format",
                 "in_flight",
                 "name",
@@ -1003,6 +1011,13 @@ mod tests {
                 "{m}"
             );
         }
+
+        // One without the id still loads. `add` decides what it proves.
+        let mut older = json.clone();
+        older.as_object_mut().unwrap().remove("database_id");
+        std::fs::write(&path, older.to_string()).unwrap();
+        let read = users.record("laptop").unwrap().unwrap();
+        assert_eq!(read.database_id, None);
 
         // Without the shared account the record is unusable: a default would
         // be a guess about which account the database is closed to.
