@@ -818,13 +818,20 @@ impl Tx {
     /// Its request id is free: `apply` found no event under it in this
     /// transaction, or refused the call. No batch follows that could erase the
     /// new event (g8).
+    ///
+    /// The key alone does not prove the event is this delete's. The removal
+    /// frees the request id too, and the same credential can have used it since
+    /// for a write on another workspace. That event is left as it is.
     async fn end_delete(
         &self,
         mut workspace: Workspace,
         deleting: &Deleting,
     ) -> Result<Value, HandlerError> {
         let extra = deleting.receipt(true);
-        let receipt = if let Some(mut event) = self.row(EVENTS, &deleting.event).await? {
+        let begun = self.row(EVENTS, &deleting.event).await?.filter(|event| {
+            event["workspace"] == workspace.key.as_str() && event["operation"] == "delete"
+        });
+        let receipt = if let Some(mut event) = begun {
             let receipt = workspace.receipt(true, extra);
             event["receipt"] = receipt.clone();
             event["event_hash"] = json!(event_hash(&event));
@@ -2244,6 +2251,65 @@ mod tests {
                 sent[8].1["bindVars"],
                 json!({"@collection": WORKSPACES, "key": WS})
             );
+        }
+    }
+
+    /// An outside tool removed the event of the delete `e1`, and another event
+    /// took its key: the same credential used the freed request id again. That
+    /// event is another write's history, so the delete leaves it alone.
+    #[tokio::test]
+    async fn a_delete_leaves_a_foreign_event_under_its_key_alone() {
+        let event = |workspace: &str, operation: &str| {
+            json!({
+                "_key": event_key("e1"), "workspace": workspace, "sequence": 9,
+                "operation": operation, "request_hash": "another",
+                "receipt": {"workspace": workspace, "sequence": 9, "changed": true},
+                "previous_hash": "p", "event_hash": "q",
+            })
+        };
+        let other = "fedcba9876543210";
+        // Each of the two fields is enough to tell it apart.
+        for foreign in [
+            event(other, "add"),
+            event(other, "delete"),
+            event(WS, "add"),
+        ] {
+            let none = || cursor(json!([]));
+            let mut mock = Mock::new(vec![
+                begun(),
+                none(),
+                cursor(json!([being_deleted(4, 1, 5)])),
+                cursor(json!([0])),
+                cursor(json!([0])),
+                cursor(json!([0])),
+                cursor(json!([foreign])),
+                stored_event("e2"),
+                none(),
+                ended("committed"),
+            ])
+            .await;
+            let receipt = decide(&mock.pool, erase("e2")).await.unwrap();
+            let mut expected = delete_receipt(4, 1, 5, true);
+            expected["sequence"] = json!(7);
+            assert_eq!(receipt, expected, "{foreign}");
+
+            let sent = sent(&mut mock);
+            assert_eq!(sent[6].1["bindVars"]["key"], event_key("e1"));
+            assert_eq!(sent[7].0, format!("POST document/{EVENTS}"));
+            let own = &sent[7].1[0];
+            assert_eq!(own["_key"], event_key("e2"));
+            assert_eq!(own["workspace"], WS);
+            assert_eq!(own["operation"], "delete");
+            assert_eq!(own["receipt"], receipt);
+            assert_eq!(own["event_hash"], event_hash(own));
+            // After the lookup nothing else is written but the workspace row's
+            // end, so the foreign event stays as it was.
+            assert_eq!(sent[8].1["query"], "REMOVE @key IN @@collection");
+            assert_eq!(
+                sent[8].1["bindVars"],
+                json!({"@collection": WORKSPACES, "key": WS})
+            );
+            assert_eq!(sent.len(), 10);
         }
     }
 
