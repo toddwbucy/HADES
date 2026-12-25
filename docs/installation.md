@@ -114,6 +114,9 @@ arangosh --server.endpoint unix:///run/arangodb3/arangodb.sock \
 
 Note the password you set for `hades` — you'll use it in step 5.
 
+Nightly backups use a read-only ArangoDB account of their own, which their
+[install section](operations/backend-backup-restore.md#2-install) makes.
+
 The `hades` account is the daemon's own. An MCP client can have its own: once the
 MCP endpoint is set up, `hades user add` makes one ArangoDB account and one private
 database for a client, and shuts `hades` out of that database. The steps are in

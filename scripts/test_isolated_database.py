@@ -12,12 +12,17 @@ import re
 import signal
 import resource
 import secrets
+import shlex
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[1]
+BACKUP_CONTRACT = REPO / "scripts/tests/backup_contract.py"
+DUMP_TOOLS = ("arangodump", "arangorestore")
 # hades-cli lifecycle targets selectable alone; the full run reaches them via cli-lifecycle.
 CLI_CONTRACTS = ["db_setup"]
 DATABASE_CONTRACTS = ["arango_crud", "arango_index", "arango_query", "arango_transport", "arango_cache",
@@ -89,6 +94,77 @@ def run_reading_e2e(argv, env, timeout, results):
         raise RuntimeError("guided reading end-to-end test failed")
 
 
+def tool_wrapper(tool: str, root: Path, image: str, uid: int, gid: int, docker: str = "docker") -> str:
+    """A shell script that stands in for a dump tool that only the image holds (s33).
+
+    hades-backup starts it with PATH, LANG and the password variable and nothing
+    else, so it needs no more than that; `docker` is best an absolute path. The
+    folder has the same path inside and outside, so the paths of the socket and
+    of the dump need no translation. --env with a bare name passes the value on
+    without writing it on a command line.
+    """
+    # --network none: the socket in the shared folder is the only way out.
+    return "#!/bin/sh\nexec " + shlex.join([
+        docker, "run", "--rm", "--network", "none", "--user", f"{uid}:{gid}",
+        "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+        "--cpus", "1", "--memory", "512m", "--pids-limit", "64",
+        "--mount", f"type=bind,src={root},dst={root}", "--env", "HADES_BACKUP_TOOL_PASSWORD",
+        "--entrypoint", tool, image]) + ' "$@"\n'
+
+
+def write_tool_wrappers(root, path):
+    """Both wrappers in <root>/bin. `path` is the PATH on which docker is looked for."""
+    docker = shutil.which("docker", path=path)
+    if docker is None:
+        raise RuntimeError("--backup --docker needs the docker client on PATH")
+    folder = root / "bin"
+    folder.mkdir(mode=0o700)
+    for tool in DUMP_TOOLS:
+        wrapper = folder / tool
+        wrapper.write_text(tool_wrapper(tool, root, IMAGE, os.getuid(), os.getgid(), docker))
+        wrapper.chmod(0o700)
+    return folder
+
+
+def tool_folder(arangod):
+    """Where the dump tools of an installed server are: beside it, or in the bin beside its folder."""
+    server = arangod.resolve().parent
+    for folder in (server, server.parent / "bin"):
+        if all(os.access(folder / tool, os.X_OK) for tool in DUMP_TOOLS):
+            return folder
+    raise RuntimeError(f"--backup needs {' and '.join(DUMP_TOOLS)} in {server} or in {server.parent / 'bin'}")
+
+
+def run_backup_contract(root, env, tools, root_password, timeout, results):
+    """Run the backup contract against the private server and record its outcome (s33)."""
+    # One level below the files that CI uploads: dumps and password files go in here.
+    folder = root / "backup-contract"
+    folder.mkdir(mode=0o700)
+    # A copy, so the root password stays out of what docker is called with.
+    contract_env = {**env, "ARANGO_AUTH_SOCKET": str(root / "arango.sock"),
+                    "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1",
+                    "HADES_BACKUP_CONTRACT_ROOT": str(folder),
+                    "PATH": f"{tools}:{env.get('PATH', '/usr/bin:/bin')}"}
+    argv = [sys.executable, str(BACKUP_CONTRACT)]
+    log_path = root / "backup-contract.log"
+    with log_path.open("w") as log:
+        # Not bounded_process: the wrappers start the docker client, which needs
+        # more address space than that allows.
+        child = subprocess.Popen(argv, cwd=REPO, env=contract_env, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True, preexec_fn=lower_priority)
+        try:
+            code = child.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, RuntimeError) as error:
+            results["backup-contract"] = {"passed": False, "command": argv, "error": str(error)}
+            raise
+        finally:
+            stop_group(child)
+    results["backup-contract"] = {"passed": code == 0, "exit_code": code, "command": argv}
+    print(f"backup-contract: {'PASS' if code == 0 else 'FAIL'}; {log_path}", flush=True)
+    if code:
+        raise RuntimeError(f"backup-contract failed; inspect {log_path}")
+
+
 def root_token(secret):
     """A short-lived ArangoDB root JWT, built as verify_database_acl.py builds its own."""
     def b64(raw):
@@ -117,6 +193,8 @@ def main():
                            help="run the authored-graph MCP roundtrip on the private server")
     benchmark.add_argument("--accounts", action="store_true",
                            help="run the per-account grant contracts on a private server with logins on")
+    benchmark.add_argument("--backup", action="store_true",
+                           help="run the hades-backup contract on a private server with logins on")
     benchmark.add_argument("--contract", choices=DATABASE_CONTRACTS + CLI_CONTRACTS,
                            help="run one database contract on the same strict private server")
     benchmark.add_argument("--verified-jina", type=Path,
@@ -209,7 +287,7 @@ def main():
                 "HADES_EMBEDDER_SOCKET": str(root / "absent-embedder.sock"),
                 "HADES_EXTRACTOR_SOCKET": str(root / "absent-extractor.sock")})
 
-    if args.accounts:
+    if args.accounts or args.backup:
         # s34: these name the server without logins that every other mode runs.
         # Without them a with_temp_db test cannot run here by mistake.
         for key in ("ARANGO_SOCKET", "ARANGO_PASSWORD", "ARANGO_TESTS", "HADES_TEST_USER"):
@@ -257,7 +335,7 @@ def main():
             connection.close()
 
     def first_contact():
-        if not args.accounts:
+        if not (args.accounts or args.backup):
             return api("/_api/version")["version"]
         version = signed("GET", "/_api/version")["version"]
         # Part of readiness, because the root user must exist for it to work.
@@ -307,7 +385,7 @@ def main():
     flags = ["--configuration", "none", "--log.output", "-", "--log.force-direct", "true",
              "--database.directory", directory + "/data",
              "--server.endpoint", "unix://" + directory + "/arango.sock",
-             "--server.authentication", "true" if args.accounts else "false", "--javascript.enabled", "false",
+             "--server.authentication", "true" if args.accounts or args.backup else "false", "--javascript.enabled", "false",
              "--experimental-vector-index", "true", "--foxx.queues", "false",
              "--server.statistics", "false", "--server.minimal-threads", "4",
              "--server.maximal-threads", "8", "--server.io-threads", "1",
@@ -316,7 +394,7 @@ def main():
              "--rocksdb.write-buffer-size", "16777216", "--rocksdb.max-background-jobs", "2",
              "--arangosearch.commit-threads", "1", "--arangosearch.consolidation-threads", "1",
              "--arangosearch.execution-threads-limit", "1"]
-    if args.accounts:
+    if args.accounts or args.backup:
         flags += ["--server.authentication-unix-sockets", "true",
                   "--server.jwt-secret-keyfile", directory + "/jwt.key"]
     container = f"hades-tests-{os.getpid()}-{root.name}"
@@ -347,6 +425,12 @@ def main():
             else:
                 raise RuntimeError(f"private server startup timed out; last error: {last_error}")
             print(f"Private ArangoDB {version} ready; no TCP listener", flush=True)
+            if args.backup:
+                # s33: a block of its own, so the account-wall targets below stay
+                # as they are.
+                tools = tool_folder(args.arangod) if args.arangod else write_tool_wrappers(root, env.get("PATH"))
+                run_backup_contract(root, env, tools, root_password, args.command_timeout, results)
+                return
             if args.accounts:
                 # A copy, so the root password reaches the tests and not the
                 # environment that the docker client is called with.
