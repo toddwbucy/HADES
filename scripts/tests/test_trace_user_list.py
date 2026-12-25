@@ -420,10 +420,15 @@ read(link, link.makefile('rb'))
         self.assertEqual(report['outside'], [trace.UNREADABLE])
 
     def test_a_request_that_cannot_be_read_fails_the_run(self):
-        for bad in (b'nonsense\\r\\n\\r\\n', b'\\r\\n', b'GET /a b HTTP/1.1\\r\\n\\r\\n',
-                    b'GET /' + b'a' * 70000 + b' HTTP/1.1\\r\\n\\r\\n',
-                    b'POST /_db/zz_trace_own/x HTTP/1.1\\r\\nContent-Length: nine\\r\\n\\r\\n',
+        # These are the bytes themselves. %r below writes them into the program.
+        for bad in (b'nonsense\r\n\r\n', b'\r\n', b'GET /a b HTTP/1.1\r\n\r\n',
+                    # A real server may pass over a blank line and serve what follows.
+                    # The trace does not guess, so the line alone fails the run.
+                    b'\r\nGET /_db/zz_trace_other/_api/collection HTTP/1.1\r\n\r\n',
+                    b'GET /' + b'a' * 70000 + b' HTTP/1.1\r\n\r\n',
+                    b'POST /_db/zz_trace_own/x HTTP/1.1\r\nContent-Length: nine\r\n\r\n',
                     b'GET /_db/zz_trace_own/x'):
+            self.assertNotIn(b'\\', bad, 'a line end that is no line end')
             report = self.raw('''
 link = connect()
 link.sendall(request(b'GET', OWN))
