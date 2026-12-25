@@ -21,7 +21,8 @@ use super::user::Admin;
 use super::user_arango::{Grant, Mark, UserBackend, grant_differences, name_is_taken};
 use super::user_secrets::{random_hex, random_secret, sha256_hex};
 use super::user_store::{
-    AddStep, RECORD_FORMAT, SetupRecord, check_database_name, token_file_hash, write_token_file,
+    AddStep, RECORD_FORMAT, SetupRecord, check_database_name, folder_of, token_file_hash,
+    write_token_file,
 };
 
 /// The schema of a new user database when `--schema` is not given. Built in, so
@@ -102,14 +103,6 @@ impl AddRequest {
             palettes,
             token_file: token_file.into(),
         })
-    }
-}
-
-fn folder_of(path: &Path) -> &Path {
-    match path.parent() {
-        // A bare file name has the empty path as its parent.
-        Some(parent) if parent != Path::new("") => parent,
-        _ => Path::new("."),
     }
 }
 
@@ -743,6 +736,9 @@ mod tests {
         std::fs::remove_dir(&folder).unwrap();
         let m = failure(&fx, "laptop_kb").await;
         std::fs::create_dir(&folder).unwrap();
+        // Set explicitly: with some umasks its group could write in it.
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&folder, mode).unwrap();
         assert!(token_path(&fx).exists(), "stopped before the token: {m}");
         assert!(!fx.clients_file().exists());
         (fx, m)
@@ -1422,6 +1418,9 @@ mod tests {
         let hash = "a".repeat(64);
         let content = format!("clients:\n  - tier: read\n    token_sha256: {hash}\n{entry}");
         std::fs::write(fx.clients_file(), content).unwrap();
+        // Set explicitly: with some umasks a new file is writable by its group.
+        let mode = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(fx.clients_file(), mode).unwrap();
     }
 
     #[tokio::test]

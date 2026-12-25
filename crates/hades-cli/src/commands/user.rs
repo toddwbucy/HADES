@@ -14,11 +14,13 @@ use serde_json::{Value, json};
 use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
 use super::output::{self, OutputFormat};
 use super::user_add::{AddOutcome, AddRequest, add};
-use super::user_arango::{RootArango, UserBackend, gives_access, holds, refuse_proxy_socket};
+use super::user_arango::{
+    Grant, MARK_COLLECTION, RootArango, UserBackend, gives_access, holds, refuse_proxy_socket,
+};
 use super::user_remove::{RemoveOutcome, remove};
 use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
 use super::user_store::UsersDir;
-use super::user_transfer::{TransferOutcome, TransferRequest, transfer};
+use super::user_transfer::{TransferOutcome, TransferRequest, check_names, transfer};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum UserCmd {
@@ -131,6 +133,14 @@ pub struct RemoveArgs {
     pub common: UserArgs,
 }
 
+/// Whether `name` may be the account of a user. The one rule for an entry of
+/// the clients file, for a setup record and for `--to`: `root`, the daemon's own
+/// account and the shared `service` account are never deleted, and never get a
+/// user's grants (s35).
+pub(crate) fn may_be_a_users_account(name: &str, service: &str) -> bool {
+    valid_name(name) && !["root", "hades", service].contains(&name)
+}
+
 /// What every subcommand works with. Holding one holds the lock of the users
 /// folder.
 pub(crate) struct Admin<'a, B: UserBackend> {
@@ -153,8 +163,7 @@ impl<B: UserBackend> Admin<'_, B> {
         for (name, account) in accounts() {
             // The account is not repeated: a password may have been pasted.
             ensure!(
-                valid_name(account)
-                    && !["root", "hades", &self.service_account].contains(&account.as_str()),
+                may_be_a_users_account(account, &self.service_account),
                 "the arango_user of client '{name}' in {file} is not an account of its own: it is \
                  not a user name, or it is root or a shared account"
             );
@@ -167,7 +176,7 @@ impl<B: UserBackend> Admin<'_, B> {
     }
 
     /// The accounts of the users in `doc` that hold a grant with access on
-    /// `database`, without the users in `keep`.
+    /// `database`, and that grant, without the users in `keep`.
     ///
     /// A transfer that stopped before the mark leaves its target with `rw`.
     /// When the database then goes elsewhere, no file says so any more, and
@@ -177,18 +186,17 @@ impl<B: UserBackend> Admin<'_, B> {
         doc: &ClientsDoc,
         database: &str,
         keep: &[&str],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, Grant)>> {
         let mut found = Vec::new();
         for entry in doc.entries() {
             if let Some(account) = &entry.arango_user
                 && !keep.contains(&entry.name.as_str())
                 && self.arango.account_exists(account).await?
-                && gives_access(holds(
-                    &self.arango.explicit_grants(account).await?,
-                    database,
-                ))
             {
-                found.push(account.clone());
+                let grant = holds(&self.arango.explicit_grants(account).await?, database);
+                if gives_access(grant) {
+                    found.push((account.clone(), grant));
+                }
             }
         }
         Ok(found)
@@ -238,6 +246,9 @@ pub async fn run(
                 "user transfer needs --db <database>, the database to move. HADES_DATABASE is \
                  not used here",
             )?;
+            // Here too, and not only in `transfer`: the report of a run repeats
+            // both, and a secret may have been pasted there (s35).
+            check_names(database, &args.to, &common.service_account)?;
             let new_user = match &args.token_file {
                 Some(token_file) if args.new => Some(AddRequest::new(
                     &args.to,
@@ -400,7 +411,9 @@ fn remove_envelope(name: &str, result: &Result<RemoveOutcome>) -> (bool, Value) 
             "account_deleted": outcome.account_deleted,
             "database_left": outcome.database_left,
             "unreadable_mark": outcome.unreadable_mark,
-            "left_for_the_operator": outcome.left_for_the_operator,
+            "mark_not_written": outcome.mark_not_written,
+            "named_by_no_file": outcome.named_by_no_file,
+            "left_for_the_operator": outcome.left(),
             "clients_left": outcome.clients_left,
             "restart_required": true,
         }),
@@ -418,10 +431,28 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
              not changed, and `hades user transfer` does not move the database."
         ));
     }
+    if let Some(database) = &outcome.mark_not_written {
+        notices.push(format!(
+            "The mark of database '{database}' still names '{name}' as its owner, because \
+             ArangoDB refused the write. `hades user transfer` can move the database after root \
+             has repaired the collection {MARK_COLLECTION} there, so that it takes writes again."
+        ));
+    }
+    if let Some(database) = &outcome.named_by_no_file {
+        let mark = if outcome.unreadable_mark.is_some() {
+            " Repairing its mark alone does not change that."
+        } else {
+            ""
+        };
+        notices.push(format!(
+            "No file of this command names database '{database}' any more, so `hades user \
+             transfer` does not open it.{mark}"
+        ));
+    }
     for left in &outcome.left_for_the_operator {
         notices.push(format!(
-            "Left as it is: {left}. Nothing proves that the stopped setup of user '{name}' made \
-             it. Check it by hand."
+            "Left as it is: {}. {}. Check it by hand.",
+            left.what, left.why
         ));
     }
     // The record of a setup does not hold the path of its token file.
@@ -802,6 +833,8 @@ mod tests {
 
     use super::testing::Fx;
     use super::*;
+    use crate::commands::user_arango::testing::FakeArango;
+    use crate::commands::user_remove::Left;
 
     /// Arguments that nothing is wrong with, over a users folder in `dir`.
     fn args(dir: &Path) -> AddArgs {
@@ -1013,6 +1046,8 @@ mod tests {
                 "account_deleted": false,
                 "database_left": "laptop_kb",
                 "unreadable_mark": null,
+                "mark_not_written": null,
+                "named_by_no_file": null,
                 "left_for_the_operator": [],
                 "clients_left": 0,
                 "restart_required": true,
@@ -1033,14 +1068,125 @@ mod tests {
     fn the_notices_of_a_removal_name_what_it_left() {
         let outcome = RemoveOutcome {
             unreadable_mark: Some("laptop_kb".into()),
-            left_for_the_operator: vec!["account 'laptop'".into()],
+            left_for_the_operator: vec![Left {
+                what: "account 'laptop'".into(),
+                why: "A reason".into(),
+            }],
             clients_left: 1,
             ..RemoveOutcome::default()
         };
         let notices = remove_notices("laptop", &outcome).join("\n");
         assert!(notices.contains("The mark of database 'laptop_kb' could not be read"));
-        assert!(notices.contains("account 'laptop'"), "{notices}");
+        let left = "Left as it is: account 'laptop'. A reason. Check it by hand.";
+        assert!(notices.contains(left), "{notices}");
         assert!(!notices.contains("names no client"), "{notices}");
+        assert!(!notices.contains("No file of this command"), "{notices}");
+        assert!(!notices.contains("still names"), "{notices}");
+    }
+
+    /// The report and the notices of `user remove laptop`.
+    async fn removal_of_laptop(fx: &Fx) -> (Value, String) {
+        let result = remove(&fx.admin(), "laptop").await;
+        let (success, report) = remove_envelope("laptop", &result);
+        assert!(success, "{report}");
+        (
+            report,
+            remove_notices("laptop", &result.unwrap()).join("\n"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_removal_says_that_arangodb_refused_the_mark() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.arango.refuse("write_mark laptop_kb");
+        let (report, notices) = removal_of_laptop(&fx).await;
+        assert_eq!(report["mark_not_written"], "laptop_kb");
+        assert_eq!(report["database_left"], "laptop_kb");
+        assert_eq!(report["named_by_no_file"], Value::Null);
+        let want = "The mark of database 'laptop_kb' still names 'laptop' as its owner, because \
+                    ArangoDB refused the write. `hades user transfer` can move the database after \
+                    root has repaired the collection hades_user_mark there";
+        assert!(notices.contains(want), "{notices}");
+    }
+
+    /// Without its mark, and with one that is not valid.
+    #[tokio::test]
+    async fn a_removal_says_when_no_file_names_the_database_any_more() {
+        let unnamed = "No file of this command names database 'laptop_kb' any more, so `hades \
+                       user transfer` does not open it.";
+        let not_enough = "Repairing its mark alone does not change that.";
+
+        let fx = Fx::with(FakeArango::new().with_database("laptop_kb"));
+        (*fx.arango)
+            .create_account("laptop", &Password::new("fake-pw"))
+            .await
+            .unwrap();
+        fx.write_entry("laptop", Some("laptop"), Some("laptop_kb"));
+        let (report, notices) = removal_of_laptop(&fx).await;
+        assert_eq!(report["named_by_no_file"], "laptop_kb");
+        assert!(notices.contains(unnamed), "{notices}");
+        assert!(!notices.contains(not_enough), "{notices}");
+
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.arango.break_mark("laptop_kb");
+        let (report, notices) = removal_of_laptop(&fx).await;
+        assert_eq!(report["named_by_no_file"], "laptop_kb");
+        assert!(notices.contains(unnamed), "{notices}");
+        assert!(notices.contains(not_enough), "{notices}");
+        // And so it is.
+        fx.add_without_database("desk").await.unwrap();
+        let m = format!("{:#}", fx.transfer("laptop_kb", "desk").await.unwrap_err());
+        assert!(m.contains("does not open it"), "{m}");
+
+        // A removal that leaves a record says nothing of the kind.
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let (report, notices) = removal_of_laptop(&fx).await;
+        assert_eq!(report["named_by_no_file"], Value::Null);
+        assert!(!notices.contains("No file"), "{notices}");
+    }
+
+    /// Of a stopped setup: a create that was acknowledged, and one that was not.
+    #[tokio::test]
+    async fn the_notice_of_a_left_database_says_what_is_missing() {
+        for acknowledged in [false, true] {
+            let fx = Fx::new();
+            if acknowledged {
+                fx.arango.lose_ack("apply_schema");
+            } else {
+                fx.arango.lose_ack("create_database");
+            }
+            fx.add("laptop", "laptop_kb").await.unwrap_err();
+            let (report, notices) = removal_of_laptop(&fx).await;
+            assert_eq!(
+                report["left_for_the_operator"],
+                json!(["database 'laptop_kb'"])
+            );
+            let unproven = "Nothing proves that the stopped setup of user 'laptop' made it";
+            let unmarked = "It carries no valid mark of the stopped setup of user 'laptop'";
+            assert_eq!(notices.contains(unproven), !acknowledged, "{notices}");
+            assert_eq!(notices.contains(unmarked), acknowledged, "{notices}");
+            assert!(notices.contains("No file of this command"), "{notices}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_names_who_still_reaches_the_database() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.add_without_database("desk").await.unwrap();
+        let stray = (*fx.arango).set_grant("desk", "laptop_kb", Grant::Rw);
+        stray.await.unwrap();
+        fx.arango.break_mark("laptop_kb");
+        let (report, notices) = removal_of_laptop(&fx).await;
+        let what = "account 'desk' holds rw on database 'laptop_kb'";
+        assert_eq!(report["left_for_the_operator"], json!([what]));
+        assert!(
+            notices.contains(&format!("Left as it is: {what}. The mark")),
+            "{notices}"
+        );
     }
 
     /// Run `command` over the users folder of `dir`. It must be refused before
@@ -1090,6 +1236,31 @@ mod tests {
         let m = refused_untouched(dir.path(), command, None).await;
         assert!(m.contains("user transfer needs --db <database>"), "{m}");
         assert!(m.contains("HADES_DATABASE is not used here"), "{m}");
+    }
+
+    /// The report of a run repeats `--to` and `--db`, so a value that is not a
+    /// name must stop the command before there is a run.
+    #[tokio::test]
+    async fn transfer_repeats_no_value_that_is_not_a_name() {
+        for (to, database, want) in [
+            ("Pasted-S3cret", "laptop_kb", "--to does not name a user"),
+            ("hades", "laptop_kb", "--to does not name a user"),
+            ("desk", "Pasted S3cret", "not a name for a user database"),
+            ("desk", "_system", "not a name for a user database"),
+        ] {
+            for new in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let command = UserCmd::Transfer(TransferArgs {
+                    to: to.into(),
+                    new,
+                    token_file: new.then(|| dir.path().join("t")),
+                    tier: ClientTier::Read,
+                    common: args(dir.path()).common,
+                });
+                let m = refused_untouched(dir.path(), command, Some(database)).await;
+                assert!(m.contains(want) && !m.contains("S3cret"), "{m}");
+            }
+        }
     }
 
     #[tokio::test]

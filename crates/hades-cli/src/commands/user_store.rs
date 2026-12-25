@@ -8,7 +8,7 @@
 //! the bits the operator's umask names. No message here carries a password or
 //! a token.
 
-use std::fs::{File, OpenOptions, Permissions, TryLockError};
+use std::fs::{File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -92,6 +92,8 @@ const NEW_ID_BYTES: usize = 8;
 pub struct UsersDir {
     dir: PathBuf,
     gid: u32,
+    /// The user this command runs as. It owns the folder and every record.
+    me: u32,
     lock: Option<File>,
 }
 
@@ -108,7 +110,15 @@ impl UsersDir {
     }
 
     /// Check the folder and take no lock. For `user list`.
+    ///
+    /// Only for `hades user`, whose user owns the folder. The daemon reads the
+    /// password files as another user, and never comes through here.
     pub fn read_only(dir: &Path) -> Result<Self> {
+        Self::read_only_as(dir, effective_uid()?)
+    }
+
+    /// [`Self::read_only`] for a command that runs as user `me`.
+    fn read_only_as(dir: &Path, me: u32) -> Result<Self> {
         // Rebuilt from its components to drop a trailing slash, which would
         // make the check below follow a link.
         let dir: PathBuf = dir.components().collect();
@@ -133,18 +143,21 @@ impl UsersDir {
             "{} is open to others: remove every permission for others (mode 0750)",
             at()
         );
-        // The folder's group is the daemon's. If it could write here, it could
-        // plant a setup record, the proof that `user add` made an account.
-        anyhow::ensure!(
-            meta.permissions().mode() & 0o022 == 0,
-            "{} can be written by more than its owner: make it root-owned, group hades, \
-             mode 0750 (deploy/systemd/README.md)",
-            at()
-        );
+        // The folder's group is the daemon's. Whoever can write here can plant a
+        // setup record, the proof that `user add` made an account. That is the
+        // folder's owner too, so it must be the user who runs this command.
+        check_writers(
+            &at(),
+            meta.uid(),
+            meta.mode(),
+            me,
+            "make it root-owned, group hades, mode 0750 (deploy/systemd/README.md)",
+        )?;
         let gid = meta.gid();
         Ok(Self {
             dir,
             gid,
+            me,
             lock: None,
         })
     }
@@ -188,7 +201,8 @@ impl UsersDir {
     pub fn record(&self, name: &str) -> Result<Option<SetupRecord>> {
         check_name(name)?;
         let path = self.record_path(name);
-        let record: Option<SetupRecord> = read_record("setup record", &path, RECORD_FORMAT)?;
+        let record: Option<SetupRecord> =
+            read_record("setup record", &path, RECORD_FORMAT, self.me)?;
         if let Some(record) = &record {
             anyhow::ensure!(
                 record.name == name,
@@ -248,7 +262,8 @@ impl UsersDir {
     pub fn left_database(&self, database: &str) -> Result<Option<LeftDatabase>> {
         check_database_name(database)?;
         let path = self.left_path(database);
-        let left: Option<LeftDatabase> = read_record("left-database record", &path, LEFT_FORMAT)?;
+        let left: Option<LeftDatabase> =
+            read_record("left-database record", &path, LEFT_FORMAT, self.me)?;
         if let Some(left) = &left {
             anyhow::ensure!(
                 left.database == database,
@@ -292,6 +307,50 @@ impl Drop for UsersDir {
             tracing::warn!(dir = %self.dir.display(), error = %e, "users folder lock not released");
         }
     }
+}
+
+/// Refuse `what`, a file or folder that `hades user` trusts, when anyone but
+/// user `me`, who runs the command, could have written it (s35). `fix` says what
+/// to do about it.
+///
+/// The owner is checked and not only the mode, because an owner writes whatever
+/// the mode says: it can change the mode. The numbers are parameters so that a
+/// test needs no file of another user, which only root can make.
+pub(crate) fn check_writers(what: &str, owner: u32, mode: u32, me: u32, fix: &str) -> Result<()> {
+    // What root owns has the owner it should have. Most likely the operator left
+    // out `sudo`, and `fix` would have them change a file that is right.
+    let advice = if owner == 0 {
+        "run this command as root"
+    } else {
+        fix
+    };
+    anyhow::ensure!(
+        owner == me,
+        "{what} is owned by user id {owner}, and this command, which is meant to run as root, \
+         runs as user id {me}: {advice}"
+    );
+    anyhow::ensure!(
+        mode & 0o022 == 0,
+        "{what} can be written by more than its owner: {fix}"
+    );
+    Ok(())
+}
+
+/// The user this command runs as.
+///
+/// From `/proc`, because the standard library has no call for it, and `libc`,
+/// which has one, is only a dev-dependency of this crate (s35).
+pub(crate) fn effective_uid() -> Result<u32> {
+    const STATUS: &str = "/proc/self/status";
+    let status =
+        std::fs::read_to_string(STATUS).with_context(|| format!("{STATUS} cannot be read"))?;
+    effective_uid_in(&status).with_context(|| format!("{STATUS} does not name the effective user"))
+}
+
+/// The `Uid:` line holds the real, effective, saved and file system user.
+fn effective_uid_in(status: &str) -> Option<u32> {
+    let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    uids.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Refuse a name that is not a user name, before a path is built from it: `../x`
@@ -386,11 +445,28 @@ fn take_lock(dir: &Path) -> Result<File> {
 }
 
 /// The record in `path`, or `None` when there is no file. `what` names its kind.
-fn read_record<T: DeserializeOwned>(what: &str, path: &Path, want: &str) -> Result<Option<T>> {
+///
+/// One that user `me` did not write is refused. The folder's own check says who
+/// can put a record there now, and not who could before the operator changed the
+/// owner of the folder (s35).
+fn read_record<T: DeserializeOwned>(
+    what: &str,
+    path: &Path,
+    want: &str,
+    me: u32,
+) -> Result<Option<T>> {
     let at = || format!("{what} {}", path.display());
-    let Some(raw) = read_regular(what, path)? else {
+    let Some((raw, meta)) = read_regular(what, path)? else {
         return Ok(None);
     };
+    // No chown is offered: that would make a planted record this command's own.
+    check_writers(
+        &at(),
+        meta.uid(),
+        meta.mode(),
+        me,
+        "do not trust what it says. Find out who wrote it, then remove it by hand",
+    )?;
     let invalid = || format!("{} is not valid", at());
     // The format is checked before the fields: a record of another version may
     // have other fields, and the version is what the operator must hear about.
@@ -428,31 +504,34 @@ pub fn write_token_file(path: &Path, token: &Password) -> Result<()> {
         .map_err(|e| discard(path, e))
 }
 
-/// The text of the regular file `path`, or `None` when nothing is there. `what`
-/// names its kind.
+/// The text of the regular file `path` and its metadata, or `None` when nothing
+/// is there. `what` names its kind.
 ///
 /// Checked and read through one handle that follows no link and waits on no
 /// FIFO, like a password file: root reads the path that an operator typed (s35).
-fn read_regular(what: &str, path: &Path) -> Result<Option<String>> {
+fn read_regular(what: &str, path: &Path) -> Result<Option<(String, Metadata)>> {
     let at = || format!("{what} {}", path.display());
     let cannot = || format!("{} cannot be read", at());
     let opened = match open_password_file(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         opened => opened.with_context(cannot)?,
     };
-    let mut raw = String::new();
-    match opened {
-        Some(mut file) if file.metadata().with_context(cannot)?.is_file() => {
+    if let Some(mut file) = opened {
+        let meta = file.metadata().with_context(cannot)?;
+        if meta.is_file() {
+            let mut raw = String::new();
             file.read_to_string(&mut raw).with_context(cannot)?;
+            return Ok(Some((raw, meta)));
         }
-        _ => anyhow::bail!("{} is not a regular file", at()),
     }
-    Ok(Some(raw))
+    anyhow::bail!("{} is not a regular file", at())
 }
 
 /// The `token_sha256` of the token in `path`, or `None` when there is no file.
 pub fn token_file_hash(path: &Path) -> Result<Option<String>> {
-    let Some(raw) = read_regular("token file", path)? else {
+    // Its owner is not checked: a token counts only when its hash is the one in
+    // the setup record, and another user cannot make a file that has it (s35).
+    let Some((raw, _)) = read_regular("token file", path)? else {
         return Ok(None);
     };
     let token = raw.strip_suffix('\n').unwrap_or(&raw);
@@ -556,12 +635,16 @@ fn remove_file(path: &Path) -> Result<bool> {
 
 /// A rename, a new name or a removal lasts only once the folder is synced.
 fn sync_folder_of(path: &Path) -> std::io::Result<()> {
-    let folder = match path.parent() {
+    File::open(folder_of(path))?.sync_all()
+}
+
+/// The folder that holds `path`.
+pub(crate) fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
         // A bare file name has the empty path as its parent.
         Some(parent) if parent != Path::new("") => parent,
         _ => Path::new("."),
-    };
-    File::open(folder)?.sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -811,7 +894,11 @@ mod tests {
         assert_eq!(users.records().unwrap(), std::slice::from_ref(&record));
 
         let other = raw.replace(RECORD_FORMAT, "x");
-        std::fs::write(dir.path().join("reader.setup.json"), other).unwrap();
+        // A copy first, for its mode: with some umasks a new file is writable by
+        // its group, and that is refused before the format is read.
+        let reader = dir.path().join("reader.setup.json");
+        std::fs::copy(&path, &reader).unwrap();
+        std::fs::write(&reader, other).unwrap();
         for m in [
             format!("{:#}", users.record("reader").unwrap_err()),
             format!("{:#}", users.records().unwrap_err()),
@@ -951,6 +1038,7 @@ mod tests {
         let users = UsersDir {
             dir: dir.path().to_path_buf(),
             gid: 54321,
+            me: effective_uid().unwrap(),
             lock: None,
         };
         let written = users.write_password("laptop", &Password::new("fake-s3cret"));
@@ -981,6 +1069,136 @@ mod tests {
         for mode in [0o750, 0o700] {
             UsersDir::open(users_folder(mode).path()).unwrap();
         }
+    }
+
+    #[test]
+    fn what_another_user_could_write_is_refused() {
+        // Numbers, because only root can give a file to another user.
+        check_writers("the thing", 0, 0o750, 0, "fix it").unwrap();
+        check_writers("the thing", 1000, 0o640, 1000, "fix it").unwrap();
+        // A mode that shuts everyone else out says nothing about the owner. What
+        // root owns is as it should be, so there only the command is at fault.
+        for (owner, me, advice) in [
+            (990, 0, "fix it"),
+            (990, 1000, "fix it"),
+            (0, 1000, "run this command as root"),
+        ] {
+            let refused = check_writers("the thing", owner, 0o700, me, "fix it");
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "the thing is owned by user id {owner}, and this command, which is meant \
+                     to run as root, runs as user id {me}: {advice}"
+                )
+            );
+        }
+        for mode in [0o720, 0o702, 0o722] {
+            let refused = check_writers("the thing", 0, mode, 0, "fix it");
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                "the thing can be written by more than its owner: fix it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_users_folder_that_another_user_owns_is_refused() {
+        let dir = users_folder(0o750);
+        let owner = std::fs::metadata(dir.path()).unwrap().uid();
+        // Its owner is the user of this test, so both ways in accept it.
+        UsersDir::read_only(dir.path()).unwrap();
+        drop(UsersDir::open(dir.path()).unwrap());
+        assert_eq!(effective_uid().unwrap(), owner);
+
+        // The same folder, for a command that runs as someone else.
+        let m = format!(
+            "{:#}",
+            UsersDir::read_only_as(dir.path(), owner + 1).unwrap_err()
+        );
+        assert!(m.contains(dir.path().to_str().unwrap()), "{m}");
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+        // When root runs the tests, the folder is root's.
+        let advice = if owner == 0 {
+            "run this command as root"
+        } else {
+            "root-owned, group hades, mode 0750"
+        };
+        assert!(m.contains(advice), "{m}");
+    }
+
+    /// Through the public function, so that the user it compares with is the one
+    /// the command runs as. `/root` passes every check of the mode.
+    #[test]
+    fn a_users_folder_of_root_is_refused_when_root_does_not_run_the_command() {
+        if effective_uid().unwrap() == 0 {
+            // Root owns `/root`, so there is nothing to refuse.
+            return;
+        }
+        let m = format!("{:#}", UsersDir::read_only(Path::new("/root")).unwrap_err());
+        assert!(
+            m.starts_with("users folder /root is owned by user id 0,"),
+            "{m}"
+        );
+        assert!(m.ends_with(": run this command as root"), "{m}");
+    }
+
+    #[test]
+    fn a_record_that_another_user_could_have_written_is_refused() {
+        let dir = users_folder(0o750);
+        let mut users = UsersDir::open(dir.path()).unwrap();
+        users.save_record(&record_of("laptop")).unwrap();
+        users.save_left_database(&left_of("laptop_kb")).unwrap();
+        let files = ["laptop.setup.json", "laptop_kb.left.json"];
+        let refusals = |users: &UsersDir| {
+            let all = [
+                (files[0], users.record("laptop").map(drop)),
+                (files[0], users.records().map(drop)),
+                (files[1], users.left_database("laptop_kb").map(drop)),
+            ];
+            all.map(|(file, result)| {
+                let m = format!("{:#}", result.unwrap_err());
+                assert!(m.contains(file), "{m}");
+                m
+            })
+        };
+
+        for file in files {
+            let path = dir.path().join(file);
+            std::fs::set_permissions(&path, Permissions::from_mode(0o620)).unwrap();
+        }
+        for m in refusals(&users) {
+            assert!(m.contains("written by more than its owner"), "{m}");
+            assert!(m.contains("remove it by hand"), "{m}");
+        }
+        for file in files {
+            let path = dir.path().join(file);
+            std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(users.record("laptop").unwrap().is_some());
+
+        // A folder that was the daemon's and is now root's still holds the files
+        // that the daemon made there. Here the command is the one that changes.
+        // When root runs the tests, the records are root's, and stay.
+        let advice = if users.me == 0 {
+            "run this command as root"
+        } else {
+            "remove it by hand"
+        };
+        users.me += 1;
+        for m in refusals(&users) {
+            assert!(m.contains("is owned by user id"), "{m}");
+            assert!(m.contains(advice), "{m}");
+        }
+    }
+
+    #[test]
+    fn the_effective_user_is_the_second_number_of_the_uid_line() {
+        // Real, effective, saved and file system user. A setuid program has a
+        // real user that is not the one its files are made by.
+        let status = "Name:\thades\nUid:\t1000\t7\t8\t9\nGid:\t1\t2\t3\t4\n";
+        assert_eq!(effective_uid_in(status), Some(7));
+        assert_eq!(effective_uid_in("Name:\tUid:\n"), None);
+        assert_eq!(effective_uid_in("Uid:\t1000\n"), None);
     }
 
     #[test]
