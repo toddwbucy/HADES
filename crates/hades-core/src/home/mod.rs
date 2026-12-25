@@ -3,23 +3,23 @@
 //!
 //! This module holds what every side of the map has to agree on: the names and
 //! limits below, the pure [`rules`] and [`choice`], and the wire types in
-//! [`model`]. [`apply()`] is the only writer of the map, and [`list()`] reads it
-//! page by page. [`choose()`] is the only writer of the choices of what is read,
-//! and [`choices()`] reads them (g13 step 2). [`files`] is the only code that
-//! touches the folder of kept copies on disk. The collections come from
-//! `config/schemas/home.yaml`, and the JSON in `testdata/home/` is the wire
-//! contract that the writer, the reader and the front end test against.
+//! [`model`]. [`apply()`] writes the map, and [`list()`] reads it page by page.
+//! [`choose()`] is the only writer of the choices of what is read, and
+//! [`choices()`] reads them (g13 step 2). [`put()`] takes the content of a chosen
+//! file and stamps its row, [`sweep()`] removes the copies that no choice covers,
+//! and [`files`] is the only code that touches their folder on disk. The
+//! collections come from `config/schemas/home.yaml`, and the JSON in
+//! `testdata/home/` is the wire contract that the writer, the reader and the
+//! front end test against.
 
 mod apply;
 pub mod choice;
 mod choose;
 mod covered;
-// The functions that open and write a user's folder have no caller until Task 5
-// of g13 step 2 (`home::put`, `home::sweep`). Task 5 takes this line off.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod files;
 mod list;
 pub mod model;
+mod put;
 pub mod rules;
 
 pub use apply::apply;
@@ -28,6 +28,7 @@ pub use choose::{choices, choose};
 #[doc(hidden)]
 pub use list::list_with_below_limit_for_test;
 pub use list::{list, paths, revision};
+pub use put::{SWEEP_BUDGET, put, sweep};
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

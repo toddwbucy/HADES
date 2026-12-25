@@ -2201,8 +2201,9 @@ impl HadesMcpServer {
             DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
                 revision: a.revision,
                 ops: a.ops,
-                // The service sets it from the credential (g13 step 1).
+                // The service sets both from the credential (g13).
                 caller: None,
+                files: None,
             }),
         )
         .await

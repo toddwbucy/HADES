@@ -1,20 +1,29 @@
-//! The choices of a home map against a real server, one fresh database per test
-//! (g13 step 2). Use a separate ArangoDB server; ARANGO_TESTS=1 makes
-//! prerequisites strict.
+//! The choices and the kept copies of a home map against a real server, one fresh
+//! database per test (g13 step 2). Use a separate ArangoDB server; ARANGO_TESTS=1
+//! makes prerequisites strict.
+use std::fs;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud};
 use hades_core::dispatch::HandlerError;
 use hades_core::home::{
     self, MAX_CHOICES, MAX_LOOSE_BYTES,
     choice::{Choice, Rule},
-    model::{ApplyParams, ChooseParams, ListParams, Unchoose},
+    files::{FileLimits, PART_BYTES, UserFiles},
+    model::{ApplyParams, ChooseParams, ListParams, PutParams, Unchoose},
     rules::valid_time,
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
+use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 
 const FOLDERS: &str = "home_folders";
 const FILES: &str = "home_files";
@@ -961,6 +970,719 @@ async fn a_choice_far_above_counts_and_a_file_without_a_way_up_is_not_chosen() {
             chosen(&pool, json!({})).await,
             uploads(&[(100, "wanted"), (101, "wanted")])
         );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The kept copies: `home::put` and `home::sweep`
+// ---------------------------------------------------------------------------
+
+const T2: &str = "2026-12-24T10:11:13.000000000Z";
+const LIMITS: FileLimits = FileLimits {
+    max_file: 1_000,
+    max_user: 1 << 20,
+    reserve: 0,
+};
+
+/// A folder of user files as the operator makes it, whatever the umask is.
+fn files_dir() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn user(dir: &TempDir, limits: FileLimits) -> UserFiles {
+    UserFiles::for_database(dir.path(), "laptop_kb", limits).unwrap()
+}
+
+/// What lies in the user's folder of copies.
+fn copies(files: &UserFiles) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(files.home())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sized(ino: u32, size: usize) -> Value {
+    let mut node = file(ino);
+    node["size"] = json!(size);
+    node
+}
+
+/// A call that asks whether the copy of file `n` with these bytes is held.
+fn question(files: &UserFiles, n: u32, whole: &[u8]) -> PutParams {
+    PutParams {
+        key: key(n),
+        sha256: sha(whole),
+        size: whole.len() as u64,
+        mtime: T1.into(),
+        offset: None,
+        data: None,
+        files: Some(files.clone()),
+    }
+}
+
+/// A call that brings the bytes from `from` to `to`.
+fn part(files: &UserFiles, n: u32, whole: &[u8], from: usize, to: usize) -> PutParams {
+    PutParams {
+        offset: Some(from as u64),
+        data: Some(STANDARD.encode(&whole[from..to])),
+        ..question(files, n, whole)
+    }
+}
+
+/// Bring a whole file in one part.
+async fn send(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    n: u32,
+    whole: &[u8],
+) -> Result<Value, HandlerError> {
+    home::put(pool, part(files, n, whole, 0, whole.len())).await
+}
+
+async fn kept(pool: &ArangoPool, files: &UserFiles, n: u32, whole: &[u8]) {
+    let reply = send(pool, files, n, whole).await.unwrap();
+    assert_eq!(reply["held"], true, "{reply}");
+}
+
+async fn sweep(pool: &ArangoPool, files: &UserFiles) -> u64 {
+    home::sweep(pool, files, None, None).await.unwrap()
+}
+
+/// The reason and the detail of a refused upload.
+fn upload_refusal(result: Result<Value, HandlerError>) -> String {
+    let error = result.unwrap_err();
+    assert_eq!(handler_error_code(&error), "UPLOAD_REFUSED", "{error:?}");
+    error.to_string()
+}
+
+fn row_of(rows: &[Value], n: u32) -> Value {
+    let found = rows.iter().find(|row| row["_key"] == json!(key(n)));
+    found.cloned().unwrap_or_default()
+}
+
+async fn file_row(pool: &ArangoPool, n: u32) -> Value {
+    row_of(&all(pool, FILES).await, n)
+}
+
+/// The row without `fields` and without the revision that each write changes.
+fn without(mut row: Value, fields: &[&str]) -> Value {
+    for field in fields.iter().chain(&["_rev"]) {
+        row.as_object_mut().unwrap().remove(*field);
+    }
+    row
+}
+
+const STAMP: [&str; 4] = ["content_hash", "hashed_size", "hashed_mtime", "kept_at"];
+
+/// Folder 1 in the home folder, chosen, with the files given in it.
+async fn chosen_folder(pool: &ArangoPool, inside: &[(u32, usize)]) {
+    let mut ops = vec![add(1, "root", "docs", folder(1))];
+    ops.extend(
+        inside
+            .iter()
+            .map(|(n, size)| add(*n, &key(1), &format!("{n}.md"), sized(*n, *size))),
+    );
+    applied(pool, 0, ops).await;
+    set(pool, vec![include(&key(1), &[])]).await;
+}
+
+#[tokio::test]
+async fn a_chosen_file_lands_with_its_hash_and_its_stamp() {
+    with_home("put_lands", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 12)]).await;
+        let before = file_row(&pool, 10).await;
+        let whole = b"hello, world";
+        for (from, to, held) in [(0, 5, false), (5, 9, false), (9, 12, true)] {
+            let reply = home::put(&pool, part(&files, 10, whole, from, to))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                json!({"key": key(10), "held": held, "received": to, "part_bytes": PART_BYTES})
+            );
+            // Nothing says that a copy is held before it is whole.
+            assert_eq!(file_row(&pool, 10).await["kept_at"].is_string(), held);
+        }
+        assert_eq!(copies(&files), [key(10)]);
+        assert_eq!(fs::read(files.home().join(key(10))).unwrap(), whole);
+
+        let row = file_row(&pool, 10).await;
+        assert_eq!(row["content_hash"], json!(sha(whole)));
+        assert_eq!(row["hashed_size"], 12);
+        assert_eq!(row["hashed_mtime"], T1);
+        assert!(valid_time(row["kept_at"].as_str().unwrap()));
+        assert_eq!(row["state"], "mapped");
+        assert_eq!(without(row, &STAMP), without(before, &[]));
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_that_no_choice_covers_is_refused_and_no_folder_is_made() {
+    with_home("put_not_chosen", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        applied(&pool, 1, vec![add(11, "root", "b.md", file(11))]).await;
+        let before = dump(&pool).await;
+        for params in [
+            question(&files, 11, b"hello"),
+            part(&files, 11, b"hello", 0, 5),
+        ] {
+            assert_eq!(
+                upload_refusal(home::put(&pool, params).await),
+                format!("not_chosen: no choice covers file {}", key(11))
+            );
+        }
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn every_refusal_of_the_table_writes_nothing() {
+    with_home("put_refusals", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        let mut link = file(12);
+        link["link"] = json!(true);
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "docs", folder(1)),
+                add(10, &key(1), "a.md", file(10)),
+                add(12, &key(1), "link.md", link),
+                add(13, &key(1), "song.mp3", file(13)),
+                add(14, &key(1), "Makefile", file(14)),
+            ],
+        )
+        .await;
+        insert_read_file(&pool, 15, &key(1), "gone.md").await;
+        applied(&pool, 1, vec![gone(15)]).await;
+        // In a folder that is not there, so nothing can be decided about it.
+        insert_read_file(&pool, 16, &key(99), "lost.md").await;
+        set(&pool, vec![include("root", &[]), include(&key(16), &[])]).await;
+
+        let not_mapped =
+            |n: u32| format!("not_mapped: no file with key {} is in the home map", key(n));
+        let not_taken = |n: u32, why: &str| {
+            format!(
+                "not_taken: file {} is chosen and not uploaded ({why})",
+                key(n)
+            )
+        };
+        let changed = format!(
+            "changed: the map holds another size or time for file {}",
+            key(10)
+        );
+        let before = dump(&pool).await;
+        for (n, size, mtime, text) in [
+            (9, 5, T1, not_mapped(9)),
+            // A folder's key.
+            (1, 5, T1, not_mapped(1)),
+            (
+                15,
+                10,
+                T1,
+                format!("gone: file {} is gone from the home folder", key(15)),
+            ),
+            (
+                16,
+                10,
+                T1,
+                format!("not_chosen: no choice covers file {}", key(16)),
+            ),
+            (12, 5, T1, not_taken(12, "link")),
+            (13, 5, T1, not_taken(13, "media")),
+            (14, 5, T1, not_taken(14, "unrouted")),
+            (10, 6, T1, changed.clone()),
+            (10, 5, T2, changed),
+            (
+                10,
+                1_001,
+                T1,
+                "too_large: one file holds at most 1000 bytes here and this one holds 1001".into(),
+            ),
+        ] {
+            for params in [
+                question(&files, n, b"hello"),
+                part(&files, n, b"hello", 0, 5),
+            ] {
+                let params = PutParams {
+                    size,
+                    mtime: mtime.into(),
+                    ..params
+                };
+                assert_eq!(upload_refusal(home::put(&pool, params).await), text);
+            }
+        }
+        let off = PutParams {
+            files: None,
+            ..question(&files, 10, b"hello")
+        };
+        assert_eq!(
+            upload_refusal(home::put(&pool, off).await),
+            "off: this endpoint keeps no copies of chosen files"
+        );
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_at_the_size_limit_is_accepted_and_one_byte_more_is_refused() {
+    with_home("put_size_limit", |pool| async move {
+        let dir = files_dir();
+        let files = user(
+            &dir,
+            FileLimits {
+                max_file: 8,
+                ..LIMITS
+            },
+        );
+        chosen_folder(&pool, &[(10, 8), (11, 9)]).await;
+        kept(&pool, &files, 10, b"12345678").await;
+        assert_eq!(
+            upload_refusal(send(&pool, &files, 11, b"123456789").await),
+            "too_large: one file holds at most 8 bytes here and this one holds 9"
+        );
+        assert_eq!(copies(&files), [key(10)]);
+    })
+    .await;
+}
+
+/// The one test that writes a large file: 8 MiB.
+#[tokio::test]
+async fn a_part_of_8_mib_is_accepted_and_one_byte_more_is_refused() {
+    with_home("put_full_part", |pool| async move {
+        let dir = files_dir();
+        let large = 16 << 20;
+        let files = user(
+            &dir,
+            FileLimits {
+                max_file: large,
+                max_user: large,
+                reserve: 0,
+            },
+        );
+        chosen_folder(&pool, &[(10, PART_BYTES), (11, PART_BYTES + 1)]).await;
+        let whole = vec![7; PART_BYTES + 1];
+        let error = send(&pool, &files, 11, &whole).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "INVALID_PARAMS");
+        assert_eq!(
+            error.to_string(),
+            "invalid parameter 'data': a part holds 1 byte to 8388608 bytes"
+        );
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+
+        let reply = send(&pool, &files, 10, &whole[..PART_BYTES]).await.unwrap();
+        assert_eq!(reply["held"], true);
+        assert_eq!(reply["received"], json!(PART_BYTES));
+        let copy = fs::metadata(files.home().join(key(10))).unwrap();
+        assert_eq!(copy.len(), PART_BYTES as u64);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_touched_file_is_taken_with_no_bytes() {
+    with_home("put_touched", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        let mut touched = file(10);
+        touched["mtime"] = json!(T2);
+        let change = json!({"op": "change", "key": key(10), "node": touched});
+        applied(&pool, 1, vec![change]).await;
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "wanted")]));
+
+        let ask = || PutParams {
+            mtime: T2.into(),
+            ..question(&files, 10, b"hello")
+        };
+        let reply = home::put(&pool, ask()).await.unwrap();
+        assert_eq!(
+            reply,
+            json!({"key": key(10), "held": true, "received": 5, "part_bytes": PART_BYTES})
+        );
+        let row = file_row(&pool, 10).await;
+        assert_eq!(row["hashed_mtime"], T2);
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+
+        // Other bytes with the same size and time are not held, and asking for
+        // them changes nothing.
+        let other = PutParams {
+            sha256: sha(b"other"),
+            ..ask()
+        };
+        let reply = home::put(&pool, other).await.unwrap();
+        assert_eq!(reply["held"], false);
+        assert_eq!(reply["received"], 0);
+        assert_eq!(file_row(&pool, 10).await, row);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_file_with_the_same_bytes_is_copied_on_the_backend() {
+    with_home("put_same_bytes", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        let reply = home::put(&pool, question(&files, 11, b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply["held"], true, "{reply}");
+        assert_eq!(copies(&files), [key(10), key(11)]);
+        assert_eq!(fs::read(files.home().join(key(11))).unwrap(), b"hello");
+        let row = file_row(&pool, 11).await;
+        assert_eq!(row["content_hash"], json!(sha(b"hello")));
+        assert_eq!(chosen(&pool, json!({})).await[1].1, "kept");
+
+        // Copies that no longer are what their rows say are not passed on.
+        for n in [10, 11] {
+            fs::write(files.home().join(key(n)), b"HELLO").unwrap();
+        }
+        let reply = home::put(&pool, question(&files, 12, b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply["held"], false, "{reply}");
+        assert_eq!(copies(&files), [key(10), key(11)]);
+        assert_eq!(file_row(&pool, 12).await.get("kept_at"), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_empty_file_is_kept_without_a_part() {
+    with_home("put_empty", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 0)]).await;
+        let wrong = PutParams {
+            sha256: sha(b"x"),
+            ..question(&files, 10, b"")
+        };
+        assert_eq!(
+            upload_refusal(home::put(&pool, wrong).await),
+            format!(
+                "hash_mismatch: the bytes received for file {} do not hash to the value named, \
+                 and none were kept",
+                key(10)
+            )
+        );
+        assert_eq!(copies(&files), [""; 0]);
+        let reply = home::put(&pool, question(&files, 10, b"")).await.unwrap();
+        assert_eq!(
+            reply,
+            json!({"key": key(10), "held": true, "received": 0, "part_bytes": PART_BYTES})
+        );
+        assert_eq!(copies(&files), [key(10)]);
+        assert_eq!(file_row(&pool, 10).await["hashed_size"], 0);
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_moved_file_keeps_its_copy() {
+    with_home("put_moved", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[]).await;
+        applied(
+            &pool,
+            1,
+            vec![
+                add(2, &key(1), "a", folder(2)),
+                add(3, &key(1), "b", folder(3)),
+                add(10, &key(2), "x.md", file(10)),
+            ],
+        )
+        .await;
+        kept(&pool, &files, 10, b"hello").await;
+        let copy = files.home().join(key(10));
+        let written = fs::metadata(&copy).unwrap().modified().unwrap();
+        let row = file_row(&pool, 10).await;
+
+        let to_b = json!({"op": "move", "key": key(2), "parent": key(3), "name": "a"});
+        applied(&pool, 2, vec![to_b]).await;
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+        assert_eq!(sweep(&pool, &files).await, 0);
+        assert_eq!(copies(&files), [key(10)]);
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), written);
+        assert_eq!(file_row(&pool, 10).await, row);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_choice_taken_back_between_two_parts_leaves_no_copy() {
+    with_home("put_taken_back", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 10)]).await;
+        let whole = b"helloworld";
+        let reply = home::put(&pool, part(&files, 10, whole, 0, 5))
+            .await
+            .unwrap();
+        assert_eq!(reply["received"], 5);
+        edit(&pool, vec![], vec![unchoose(&key(1), None)])
+            .await
+            .unwrap();
+        assert_eq!(
+            upload_refusal(home::put(&pool, part(&files, 10, whole, 5, 10)).await),
+            format!("not_chosen: no choice covers file {}", key(10))
+        );
+        // The part is young, so the first sweep leaves it for its upload.
+        let unfinished = format!("{}.part", key(10));
+        assert_eq!(sweep(&pool, &files).await, 0);
+        assert_eq!(copies(&files), std::slice::from_ref(&unfinished));
+
+        let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(files.home().join(&unfinished))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(sweep(&pool, &files).await, 0);
+        assert_eq!(copies(&files), [""; 0]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn taking_a_choice_back_deletes_nothing_and_a_sweep_does() {
+    with_home("put_unchoose", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        let row = file_row(&pool, 10).await;
+        edit(&pool, vec![], vec![unchoose(&key(1), None)])
+            .await
+            .unwrap();
+        assert_eq!(copies(&files), [key(10)]);
+        assert_eq!(file_row(&pool, 10).await, row);
+
+        assert_eq!(sweep(&pool, &files).await, 1);
+        assert_eq!(copies(&files), [""; 0]);
+        let after = file_row(&pool, 10).await;
+        assert_eq!(after.get("kept_at"), None);
+        assert_eq!(without(after, &[]), without(row, &["kept_at"]));
+        assert_eq!(sweep(&pool, &files).await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn choosing_again_before_a_sweep_sends_nothing() {
+    with_home("put_chosen_again", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        edit(&pool, vec![], vec![unchoose(&key(1), None)])
+            .await
+            .unwrap();
+        assert_eq!(chosen(&pool, json!({})).await, []);
+        set(&pool, vec![include(&key(1), &[])]).await;
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+/// Room for two small files, each of which counts 4 KiB.
+const TWO_FILES: FileLimits = FileLimits {
+    max_user: 2 * 4_096,
+    ..LIMITS
+};
+
+#[tokio::test]
+async fn a_full_quota_first_removes_what_is_no_longer_chosen() {
+    with_home("put_makes_room", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, TWO_FILES);
+        chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        kept(&pool, &files, 11, b"world").await;
+        set(&pool, vec![exclude(&key(10), &[])]).await;
+        kept(&pool, &files, 12, b"third").await;
+        assert_eq!(copies(&files), [key(11), key(12)]);
+        assert_eq!(file_row(&pool, 10).await.get("kept_at"), None);
+        assert_eq!(
+            chosen(&pool, json!({})).await,
+            uploads(&[(11, "kept"), (12, "kept")])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_quota_of_chosen_copies_is_refused() {
+    with_home("put_quota", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, TWO_FILES);
+        chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        kept(&pool, &files, 11, b"world").await;
+        let before = dump(&pool).await;
+        assert_eq!(
+            upload_refusal(send(&pool, &files, 12, b"third").await),
+            "quota: this user's copies hold 8192 bytes, and the most held for one user is 8192"
+        );
+        // A copy on the backend finds no room either, and the reply asks for the
+        // bytes, whose first part makes room.
+        let reply = home::put(&pool, question(&files, 12, b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply["held"], false, "{reply}");
+        assert_eq!(copies(&files), [key(10), key(11)]);
+        assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_that_is_no_longer_chosen_goes_and_its_reading_stays() {
+    with_home("put_reading_stays", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[]).await;
+        insert_read_file(&pool, 20, &key(1), "read.md").await;
+        kept(&pool, &files, 20, b"helloworld").await;
+        insert(&pool, "documents", &[json!({"_key": "doc", "title": "x"})]).await;
+        let reading = json!({
+            "_key": key(20), "_from": format!("{FILES}/{}", key(20)), "_to": "documents/doc",
+        });
+        insert(&pool, "home_reading_edges", &[reading]).await;
+        edit(&pool, vec![], vec![unchoose(&key(1), None)])
+            .await
+            .unwrap();
+        let row = file_row(&pool, 20).await;
+        assert_eq!(row["state"], "current");
+        let documents = all(&pool, "documents").await;
+        let edges = all(&pool, "home_reading_edges").await;
+
+        assert_eq!(sweep(&pool, &files).await, 1);
+        assert_eq!(copies(&files), [""; 0]);
+        let after = file_row(&pool, 20).await;
+        assert_eq!(without(after, &[]), without(row, &["kept_at"]));
+        assert_eq!(all(&pool, "documents").await, documents);
+        assert_eq!(all(&pool, "home_reading_edges").await, edges);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deleted_file_loses_its_copy_with_its_row() {
+    with_home("put_deleted", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5), (11, 5)]).await;
+        insert_read_file(&pool, 20, &key(1), "read.md").await;
+        kept(&pool, &files, 10, b"hello").await;
+        kept(&pool, &files, 11, b"world").await;
+        kept(&pool, &files, 20, b"helloworld").await;
+
+        let ops = json!({"revision": 1, "ops": [gone(10), gone(20)]});
+        let mut params: ApplyParams = serde_json::from_value(ops).unwrap();
+        params.files = Some(files.clone());
+        let reply = home::apply(&pool, params).await.unwrap();
+        assert_eq!(reply["applied"]["gone"], 2, "{reply}");
+
+        assert_eq!(copies(&files), [key(11), key(20)]);
+        assert_eq!(file_row(&pool, 10).await, Value::Null);
+        let read = file_row(&pool, 20).await;
+        assert_eq!(read["state"], "gone");
+        assert_eq!(read["present"], false);
+        assert!(read["kept_at"].is_string(), "{read}");
+        assert_eq!(sweep(&pool, &files).await, 0);
+
+        // Without its folder the batch deletes the row alone, and a later sweep
+        // finds the copy.
+        applied(&pool, 2, vec![gone(11)]).await;
+        assert_eq!(copies(&files), [key(11), key(20)]);
+        assert_eq!(sweep(&pool, &files).await, 1);
+        assert_eq!(copies(&files), [key(20)]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_damaged_choice_deletes_nothing() {
+    with_home("put_damaged", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        edit(&pool, vec![], vec![unchoose(&key(1), None)])
+            .await
+            .unwrap();
+        let bad = stored_choice(&key(1), "include", json!("*.md"));
+        insert(&pool, CHOICES, &[bad]).await;
+        let before = dump(&pool).await;
+        let damaged = damaged_text(&format!("{}-include", key(1)));
+        for error in [
+            home::sweep(&pool, &files, None, None).await.unwrap_err(),
+            send(&pool, &files, 10, b"other").await.unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), damaged);
+        }
+        assert_eq!(copies(&files), [key(10)]);
+        assert_eq!(fs::read(files.home().join(key(10))).unwrap(), b"hello");
+        assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_with_no_stamp_is_found_by_the_next_question() {
+    with_home("put_no_stamp", |pool| async move {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        query::query(
+            &pool,
+            "UPDATE @key WITH {content_hash: null, hashed_size: null, hashed_mtime: null, \
+               kept_at: null} IN home_files OPTIONS {keepNull: false}",
+            Some(&json!({"key": key(10)})),
+            None,
+            false,
+            ExecutionTarget::Writer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "wanted")]));
+        let reply = home::put(&pool, question(&files, 10, b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply["held"], true, "{reply}");
+        let row = file_row(&pool, 10).await;
+        assert_eq!(row["content_hash"], json!(sha(b"hello")));
+        assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
     })
     .await;
 }

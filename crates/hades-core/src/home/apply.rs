@@ -1,4 +1,5 @@
-//! The one function that writes the home folder map (g13 step 1).
+//! The one function that writes the home folder map (g13 step 1). Only the stamp
+//! of a kept copy, four fields of a file row, is `home::put`'s (g13 step 2).
 //!
 //! A batch is read, checked and written in one transaction that holds the three
 //! map collections exclusively. The reads are a few queries, however many ops
@@ -10,7 +11,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map as Fields, Value, json};
 
+use super::files::UserFiles;
 use super::model::{ApplyParams, Node, Op};
+use super::put::{SWEEP_BUDGET, sweep};
 use super::rules::{
     entry_of, ext_of, kept_when_gone, name_refusal, now_stamp, route_of, state_after_back,
     state_after_change, valid_key, valid_number, valid_time,
@@ -46,15 +49,48 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     }
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
+    let copies = params.files.map(|files| (files, gone_keys(&ops)));
 
-    in_transaction(
+    let reply = in_transaction(
         pool,
         &WRITTEN,
         &[],
         "applying a batch to the home map",
         move |db| async move { run_batch(&db, revision, &ops, &caller).await },
     )
-    .await
+    .await?;
+    if let Some((files, gone)) = copies
+        && !gone.is_empty()
+    {
+        remove_copies(pool, &files, &gone).await;
+    }
+    Ok(reply)
+}
+
+fn gone_keys(ops: &[Op]) -> Vec<String> {
+    let gone = ops.iter().filter_map(|op| match op {
+        Op::Gone { key } => Some(key.clone()),
+        _ => None,
+    });
+    gone.collect()
+}
+
+/// Remove the kept copies of files that a batch took off the map, once it is
+/// committed (g13 step 2). What is not removed here is for the next full sweep.
+///
+/// The batch is stored whatever happens here, so a failure is only logged, and a
+/// slow disk or database is left behind when the time is up: a call that is cut
+/// off would tell the mapper that its batch failed. The text of the error names
+/// no path.
+async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) {
+    let sweep = sweep(pool, files, Some(gone), Some(SWEEP_BUDGET));
+    match tokio::time::timeout(SWEEP_BUDGET, sweep).await {
+        Ok(Ok(removed)) => tracing::debug!(removed, "removed the copies of files that are gone"),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the copies of files that are gone were not all removed");
+        }
+        Err(_) => tracing::warn!("removing the copies of files that are gone took too long"),
+    }
 }
 
 fn refused(reason: String) -> HandlerError {

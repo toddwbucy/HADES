@@ -7,9 +7,12 @@
 //! An optional value of a [`Node`] is left out when there is none, never
 //! written as `null`, so that what is read is what is written.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::choice::{Choice, Rule};
+use super::files::UserFiles;
 
 /// What the mapper saw of one folder or file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +75,48 @@ pub struct ApplyParams {
     /// Set by the service from the transport, never read from a request (g13).
     #[serde(skip)]
     pub caller: Option<String>,
+    /// The caller's folder of kept copies, set like `caller` (g13 step 2). With
+    /// it, the copies of the files that the batch takes off the map go too.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// The arguments of one `home_put` call (g13 step 2).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutParams {
+    /// The key of the file's row. The only name a client can give a file.
+    pub key: String,
+    /// The hash of the whole file, 64 lowercase hex characters.
+    pub sha256: String,
+    /// The size of the whole file, as the map holds it.
+    pub size: u64,
+    /// The time the map holds.
+    pub mtime: String,
+    /// Where `data` starts in the file, 0 when it is left out.
+    pub offset: Option<u64>,
+    /// One part of the file in base64 with padding. Without it the call asks
+    /// whether the copy is held.
+    pub data: Option<String>,
+    /// The caller's folder of kept copies, set by the service from the
+    /// transport, never read from a request.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// By hand: a derived one would print the content of the file.
+impl fmt::Debug for PutParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data = self.data.as_ref().map(|data| data.len());
+        f.debug_struct("PutParams")
+            .field("key", &self.key)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .field("mtime", &self.mtime)
+            .field("offset", &self.offset)
+            .field("data_characters", &data)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The arguments of one `home_list` call.

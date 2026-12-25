@@ -277,12 +277,16 @@ async fn edit(
     Ok(())
 }
 
-/// Run one statement of the transaction, and give the one value it returns,
+/// Run one statement, here of the transaction, and give the one value it returns,
 /// `null` when it returns none.
 ///
 /// Sent straight to the cursor endpoint, because `query::query` sets no memory
 /// limit. One value is one batch, so no cursor stays open on the server.
-async fn statement(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
+pub(super) async fn statement(
+    db: &ArangoPool,
+    aql: &str,
+    bind: Value,
+) -> Result<Value, ArangoError> {
     let mut answer = db
         .writer()
         .clone()

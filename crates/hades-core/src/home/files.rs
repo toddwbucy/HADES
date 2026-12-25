@@ -18,8 +18,9 @@
 //!   link. So nothing that is planted in the folder leads out of it.
 //! - A [`Refusal`] says nothing of the path. The path is in the log, at `warn`.
 //!
-//! The calls block. An async caller runs them on a blocking thread, and moves
-//! the [`OpenHome`] there and back.
+//! The calls block. An async caller opens the folder with
+//! [`UserFiles::open_in_turn`] and works in it with [`OpenHome::run`], which moves
+//! the [`OpenHome`] to a blocking thread and back.
 //!
 //! What one call holds in memory: the part, which the caller owns (at most
 //! [`PART_BYTES`]), and one buffer of [`BUFFER_BYTES`]. No file is ever held
@@ -32,13 +33,15 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedMutexGuard;
+use tokio::task::{JoinError, spawn_blocking};
 
 use super::rules::valid_key;
 use crate::db::keys::hex_digest;
@@ -131,6 +134,17 @@ fn held_table() -> MutexGuard<'static, BTreeMap<PathBuf, Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Who may wait for the lock of a folder, and work in it: one call at a time.
+///
+/// The wait for the lock itself takes a blocking thread, and all users share
+/// those. Without this, the parallel calls of one user could take every thread
+/// and stop the others.
+///
+/// One small entry for each folder: it grows with the users, not with files.
+static TURNS: Mutex<BTreeMap<PathBuf, Arc<Turn>>> = Mutex::new(BTreeMap::new());
+
+type Turn = tokio::sync::Mutex<()>;
+
 /// A name a copy may have. The only way to make one is `parse`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MapKey(String);
@@ -198,6 +212,19 @@ fn unusable(folder: &Path, doing: &str, error: io::Error) -> Refusal {
     }
 }
 
+fn busy() -> Refusal {
+    Refusal {
+        reason: "busy",
+        detail: "another upload of this user is being written".into(),
+    }
+}
+
+/// The refusal when the work on a blocking thread did not end, by a panic or
+/// because the daemon stops.
+fn stopped(folder: &Path, error: JoinError) -> Refusal {
+    unusable(folder, "working in it", io::Error::other(error))
+}
+
 fn no_space() -> Refusal {
     Refusal {
         reason: "no_space",
@@ -244,7 +271,46 @@ impl UserFiles {
         }
     }
 
+    /// Open and lock the folder from async code, waiting for at most `wait`. With
+    /// `make` a folder that is not there is made, and without it the answer is
+    /// `None`.
+    ///
+    /// A caller that is dropped leaves the queue. When its turn had come already,
+    /// the blocking thread ends its work first, and then lets go of the folder.
+    pub(crate) async fn open_in_turn(
+        &self,
+        make: bool,
+        wait: Duration,
+    ) -> Result<Option<OpenHome>, Refusal> {
+        let start = Instant::now();
+        let folder = self.home();
+        let turn = TURNS
+            .lock()
+            // Each use is one insert at most, so a panic leaves nothing half done.
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(folder.clone())
+            .or_default()
+            .clone();
+        let turn = tokio::time::timeout(wait, turn.lock_owned())
+            .await
+            .map_err(|_| busy())?;
+        let files = self.clone();
+        let opened = spawn_blocking(move || {
+            // Only another process can hold the lock now. The turn goes along, so
+            // that this wait is never two threads for one user.
+            let opened = files.open_within(make, wait.saturating_sub(start.elapsed()))?;
+            Ok(opened.map(|home| OpenHome {
+                _turn: Some(turn),
+                ..home
+            }))
+        });
+        opened
+            .await
+            .unwrap_or_else(|error| Err(stopped(&folder, error)))
+    }
+
     /// Open and lock the folder, and make it when there is none.
+    #[cfg(test)]
     pub(crate) fn open(&self) -> Result<OpenHome, Refusal> {
         self.open_within(true, LOCK_WAIT)?.ok_or_else(|| {
             // Only when somebody removes the folder in the same moment.
@@ -274,10 +340,7 @@ impl UserFiles {
                     std::thread::sleep(LOCK_RETRY);
                 }
                 Err(Errno::WOULDBLOCK) => {
-                    return Err(Refusal {
-                        reason: "busy",
-                        detail: "another upload of this user is being written".into(),
-                    });
+                    return Err(busy());
                 }
                 Err(error) => return Err(unusable(error.into())),
             }
@@ -288,6 +351,7 @@ impl UserFiles {
             folder,
             limits: self.limits,
             max_copies: self.max_copies,
+            _turn: None,
         }))
     }
 
@@ -373,6 +437,9 @@ pub(crate) struct OpenHome {
     folder: PathBuf,
     limits: FileLimits,
     max_copies: usize,
+    /// Behind the lock, because fields are dropped in their order: whose turn is
+    /// next then finds the lock free.
+    _turn: Option<OwnedMutexGuard<()>>,
 }
 
 /// How far an upload has come.
@@ -399,6 +466,22 @@ struct Room {
 }
 
 impl OpenHome {
+    /// Run blocking `work` in the folder, and give the folder back with what it
+    /// returned. When the caller is dropped the work goes on, and the folder stays
+    /// locked until it has ended.
+    pub async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<(Self, T), Refusal> {
+        let folder = self.folder.clone();
+        spawn_blocking(move || {
+            let done = work(&self);
+            (self, done)
+        })
+        .await
+        .map_err(|error| stopped(&folder, error))
+    }
+
     /// Write one part of the file `key`, whose whole size is `size`. The last
     /// part checks the hash and puts the file in place of the old copy.
     ///
@@ -498,14 +581,15 @@ impl OpenHome {
         Ok(Progress::Kept)
     }
 
-    /// Whether the copy under `key` is there and its bytes hash to `sha256`. It
-    /// reads the whole file. What is not a plain file of its own is no copy.
-    pub fn holds(&self, key: &MapKey, sha256: &str) -> Result<bool, Refusal> {
+    /// Whether the copy under `key` is there with `size` bytes that hash to
+    /// `sha256`. It reads the whole file, but not one of another size, which most
+    /// changed files have. What is not a plain file of its own is no copy.
+    pub fn holds(&self, key: &MapKey, size: u64, sha256: &str) -> Result<bool, Refusal> {
         let held = || -> io::Result<bool> {
             let Some(file) = self.open_copy(key)? else {
                 return Ok(false);
             };
-            Ok(hash_of(&file, |_, _| Ok(()))?.0 == sha256)
+            Ok(file.metadata()?.len() == size && hash_of(&file, |_, _| Ok(()))?.0 == sha256)
         };
         held().map_err(|error| self.failed("reading a copy", error))
     }
@@ -1092,9 +1176,9 @@ mod tests {
         assert_eq!(mode(&files.home()), 0o700);
         assert_eq!(mode(&dir.path().join(DATABASE)), 0o700);
         assert_eq!(names(&files.home()), [KEY]);
-        assert_eq!(home.holds(&key(KEY), &hash), Ok(true));
-        assert_eq!(home.holds(&key(KEY), &sha(b"other")), Ok(false));
-        assert_eq!(home.holds(&key(OTHER), &hash), Ok(false));
+        assert_eq!(home.holds(&key(KEY), size, &hash), Ok(true));
+        assert_eq!(home.holds(&key(KEY), size, &sha(b"other")), Ok(false));
+        assert_eq!(home.holds(&key(OTHER), size, &hash), Ok(false));
     }
 
     #[test]
@@ -1225,7 +1309,7 @@ mod tests {
         symlink(&outside, &planted).unwrap();
 
         // The hash is right and the file is not the user's copy.
-        assert_eq!(home.holds(&key(KEY), &sha(b"outside")), Ok(false));
+        assert_eq!(home.holds(&key(KEY), 7, &sha(b"outside")), Ok(false));
         assert_eq!(
             home.copy_from(&key(KEY), &key(OTHER), &sha(b"outside")),
             Ok(false)
@@ -1260,7 +1344,7 @@ mod tests {
         fs::create_dir(files.home().join(KEY)).unwrap();
         assert_eq!(send(&home, KEY, b"copy").unwrap_err().reason, "unavailable");
         assert_eq!(names(&files.home()), [KEY]);
-        assert_eq!(home.holds(&key(KEY), &sha(b"")), Ok(false));
+        assert_eq!(home.holds(&key(KEY), 0, &sha(b"")), Ok(false));
         assert_eq!(home.remove(&key(KEY)).unwrap_err().reason, "unavailable");
         assert_eq!(home.keys(), Ok(vec![]));
     }
@@ -1482,13 +1566,13 @@ mod tests {
         rustix::fs::mkfifoat(&home.home, OTHER, OWNER_ONLY).unwrap();
 
         for text in [KEY, OTHER] {
-            assert_eq!(home.holds(&key(text), &sha(b"")), Ok(false));
+            assert_eq!(home.holds(&key(text), 0, &sha(b"")), Ok(false));
             assert_eq!(
                 home.copy_from(&key(text), &key(THIRD), &sha(b"")),
                 Ok(false)
             );
             assert_eq!(send(&home, text, b"copy"), Ok(Progress::Kept));
-            assert_eq!(home.holds(&key(text), &sha(b"copy")), Ok(true));
+            assert_eq!(home.holds(&key(text), 4, &sha(b"copy")), Ok(true));
         }
         assert_eq!(names(&files.home()), [KEY, OTHER]);
     }
@@ -1538,6 +1622,93 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(home);
         assert!(waiting.join().unwrap());
+    }
+
+    #[test]
+    fn the_calls_of_one_user_never_wait_on_two_threads() {
+        // Two blocking threads for everybody, and three calls of one user whose
+        // folder is taken.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        let (dir, files, home) = opened(LIMITS);
+        let other = UserFiles::for_database(dir.path(), "reader_kb", LIMITS).unwrap();
+        runtime.block_on(async {
+            let long = Duration::from_secs(20);
+            let calls: Vec<_> = (0..3)
+                .map(|_| {
+                    let files = files.clone();
+                    tokio::spawn(async move { files.open_in_turn(true, long).await.is_ok() })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let opened = tokio::time::timeout(
+                Duration::from_secs(5),
+                other.open_in_turn(true, Duration::from_secs(5)),
+            );
+            assert!(opened.await.expect("another user waits").unwrap().is_some());
+
+            // A call that cannot have its turn in time says what one says that
+            // waits for the lock itself.
+            let short = Duration::from_millis(20);
+            assert_eq!(files.open_in_turn(true, short).await.err(), Some(busy()));
+            assert_eq!(refused(&files), busy());
+
+            // Each of them comes to its turn, one after the other.
+            drop(home);
+            for call in calls {
+                assert!(call.await.unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn an_open_folder_keeps_its_turn() {
+        // One blocking thread for everybody. The folder is open and idle, as it is
+        // while the database is asked, and a second call of its user waits.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        let other = UserFiles::for_database(dir.path(), "reader_kb", LIMITS).unwrap();
+        runtime.block_on(async {
+            let home = files.open_in_turn(true, LOCK_WAIT).await.unwrap().unwrap();
+            let waiting = tokio::spawn({
+                let files = files.clone();
+                async move { files.open_in_turn(true, LOCK_WAIT).await.is_ok() }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let opened = other.open_in_turn(true, Duration::from_secs(5));
+            let opened = tokio::time::timeout(Duration::from_secs(5), opened).await;
+            assert!(opened.expect("another user waits").unwrap().is_some());
+            drop(home);
+            assert!(waiting.await.unwrap());
+        });
+    }
+
+    #[tokio::test]
+    async fn work_whose_caller_is_gone_keeps_the_folder_until_it_ends() {
+        let (_dir, files, home) = opened(LIMITS);
+        drop(home);
+        let short = Duration::from_millis(20);
+        let home = files.open_in_turn(true, short).await.unwrap().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let work = tokio::spawn(home.run(move |home| {
+            wait.recv().unwrap();
+            send(home, KEY, b"copy").unwrap();
+        }));
+        tokio::time::sleep(short).await;
+        work.abort();
+        assert!(work.await.is_err());
+        assert_eq!(files.open_in_turn(true, short).await.err(), Some(busy()));
+        go.send(()).unwrap();
+        let home = files.open_in_turn(true, LOCK_WAIT).await.unwrap().unwrap();
+        assert_eq!(home.keys(), Ok(vec![key(KEY)]));
     }
 
     #[test]

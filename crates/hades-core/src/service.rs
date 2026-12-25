@@ -665,6 +665,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
         HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
+        HandlerError::UploadRefused { .. } => "UPLOAD_REFUSED",
     }
 }
 
@@ -1363,6 +1364,7 @@ mod provisioning_target_tests {
             revision: 0,
             ops: Vec::new(),
             caller: Some("reader".to_string()),
+            files: None,
         });
         apply_transport_authority(&mut cmd, &policy);
         let DaemonCommand::HomeApply(params) = &cmd else {
