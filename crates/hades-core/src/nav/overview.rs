@@ -4,10 +4,14 @@
 //! [`Freshness`] says whether it still fits the map. Everything else is read live,
 //! in small responses.
 //!
-//! Every text of a stored row is cut by the query that reads it, because any
-//! client with an entry can store rows. A cut must not make two rows look like one
+//! Every text of a stored row is cut by the query that reads it, and a stored
+//! number comes back only when it is one, because any client with an entry can
+//! store rows. A cut must not make two rows look like one
 //! to a cursor: so the queries order by the cut name and then by the key, and the
 //! cursor carries exactly those two.
+//!
+//! A call takes several queries, and the map can change between them. So a last
+//! query looks at the map again, and [`verdict`] says whether the reply stands.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,15 +19,15 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     Asked, Counts, Cursor, Group, Part, add_reading, check, file_child, folder_child, may_be_group,
-    place_json,
+    number_aql, place_json,
 };
 use super::pass::{
     self, CODE_FILES, DOCUMENTS, KEY_SHAPE, PARENT_CHARS, Query, READINGS, reading_aql,
-    state_fields,
+    revision_number, state_fields,
 };
 use super::{
-    GROUPS, HEAD, HELD_ELSEWHERE, LINKS, MAX_FOLDERS, OverviewParams, RESPONSE_BYTES,
-    RESPONSE_ROWS, SERVER_BYTES, WATCHED,
+    GROUPS, HEAD, HELD_ELSEWHERE, LINKS, MAX_FOLDERS, OVERVIEW_TRIES, OverviewParams,
+    RESPONSE_BYTES, RESPONSE_ROWS, SERVER_BYTES, WATCHED,
 };
 use crate::db::crud::CollectionInfo;
 use crate::db::query::{self, FoldLimits};
@@ -54,7 +58,8 @@ const CLIMB_STEP: usize = 16;
 const COLLECTIONS_AT_ONCE: usize = 100;
 
 // The longest row of a page. A character takes at most six bytes of JSON, and
-// 1,024 bytes hold a key, the counts of a summary row, the field names and the rest.
+// 1,024 bytes hold a key, 16 counts of at most 24 bytes, the field names and the
+// rest.
 const _: () = assert!(
     RESPONSE_ROWS as usize * (6 * (NAME_CHARS + CLOSED_CHARS + TIME_CHARS + READING_CHARS) + 1_024)
         < RESPONSE_BYTES
@@ -71,6 +76,24 @@ pub struct Overview {
 /// Open one group: what it is, where it lies, and one page of what it holds.
 pub async fn overview(pool: &ArangoPool, params: OverviewParams) -> Result<Overview, HandlerError> {
     let asked = check(&params)?;
+    for left in (0..OVERVIEW_TRIES).rev() {
+        if let Some(overview) = attempt(pool, &asked, left == 0).await? {
+            return Ok(overview);
+        }
+    }
+    Err(HandlerError::Conflict(format!(
+        "the map or its summary changed while this group was read, in each of {OVERVIEW_TRIES} \
+         tries, and nothing was returned"
+    )))
+}
+
+/// Read the group once. `None` when the map changed meanwhile and what was read
+/// cannot be shown.
+async fn attempt(
+    pool: &ArangoPool,
+    asked: &Asked,
+    last: bool,
+) -> Result<Option<Overview>, HandlerError> {
     let there = pass::collections(pool).await.map_err(read_error)?;
     if let Group::Collection(name) = &asked.group {
         let shown = |c: &CollectionInfo| c.name == *name && may_be_group(name, is_edge(c));
@@ -92,7 +115,7 @@ pub async fn overview(pool: &ArangoPool, params: OverviewParams) -> Result<Overv
         links: there.iter().any(|c| c.name == LINKS),
     };
     let found = if held.has(FOLDERS) {
-        one(pool, group_query(&held, &asked)).await?
+        one(pool, group_query(&held, asked)).await?
     } else {
         Value::Null
     };
@@ -111,7 +134,7 @@ pub async fn overview(pool: &ArangoPool, params: OverviewParams) -> Result<Overv
             ),
         )),
         Group::File(_) | Group::Collection(_) => Err(not_opened(&asked.group)),
-        Group::Top | Group::Folder(_) => folder(pool, &asked, &there, &held, &found).await,
+        Group::Top | Group::Folder(_) => folder(pool, asked, &there, &held, &found, last).await,
     }
 }
 
@@ -131,35 +154,108 @@ async fn folder(
     there: &[CollectionInfo],
     held: &Held,
     found: &Value,
-) -> Result<Overview, HandlerError> {
-    let fresh = Freshness::of(found);
+    last: bool,
+) -> Result<Option<Overview>, HandlerError> {
+    let mut fresh = Freshness::of(found);
     if asked.states.is_some() && fresh.current.is_none() {
         return Err(HandlerError::Conflict(
             "state keeps folders by the stored summary, and this database has none yet".into(),
         ));
     }
 
-    let counts = Counts::from_json(&found["counts"]);
+    let read = match above(pool, asked, found).await? {
+        Some(above) => Some(page(pool, asked, there, held, found, &fresh, above).await?),
+        None => None,
+    };
+    let now = one(pool, last_look(held)).await?;
+    match verdict(found, &now, read.is_some(), last) {
+        Verdict::Stands => {}
+        Verdict::Old => fresh.outdate(),
+        Verdict::Again | Verdict::Nothing => return Ok(None),
+    }
+    let Some(mut reply) = read else {
+        return Err(invalid(
+            "group",
+            format!(
+                "the folders above {} do not reach the home folder within {MAX_PATH_BYTES} \
+                 bytes of path",
+                asked.group.id()
+            ),
+        ));
+    };
+    reply["summary"] = fresh.to_json();
+    Ok(Some(Overview {
+        reply,
+        wants_pass: fresh.wants_pass(held.groups && held.links),
+    }))
+}
+
+/// What becomes of what a try read.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// All of it is of one map, and its counts are of a summary that is kept.
+    Stands,
+    /// Read the group once more.
+    Again,
+    /// The last try: shown, with its summary as old.
+    Old,
+    /// The last try, and nothing of it can be shown.
+    Nothing,
+}
+
+/// Compare the first read of a try with its last one.
+///
+/// A new summary alone is no change: the one before it is kept, and its counts are
+/// still those of this map. Once that one is gone too, the pages after that moment
+/// found no counts. `complete` is false when the folders above did not lead home,
+/// which may be true only of two moments mixed.
+fn verdict(found: &Value, now: &Value, complete: bool, last: bool) -> Verdict {
+    let number = |value: &Value| value.as_u64().unwrap_or(0);
+    let head = &found["head"];
+    let same = number(&found["revision"]) == number(&now["revision"])
+        && number(&head["mark"]) == number(&now["mark"]);
+    let kept = head["current"].as_u64().is_none_or(|used| {
+        [&now["current"], &now["previous"]]
+            .iter()
+            .any(|number| number.as_u64() == Some(used))
+    });
+    match (same && kept, last) {
+        (true, _) => Verdict::Stands,
+        (false, false) => Verdict::Again,
+        (false, true) if kept && complete => Verdict::Old,
+        (false, true) => Verdict::Nothing,
+    }
+}
+
+/// The reply without its `summary`. `above` is what [`above`] gave.
+async fn page(
+    pool: &ArangoPool,
+    asked: &Asked,
+    there: &[CollectionInfo],
+    held: &Held,
+    found: &Value,
+    fresh: &Freshness,
+    mut above: Vec<(String, String)>,
+) -> Result<Value, HandlerError> {
+    let counts = Counts::from_list(&found["counts"]);
     let top = ("top".to_owned(), pool.database().to_owned());
-    let (mut group, above) = if let Group::Folder(key) = &asked.group {
-        let own = &found["own"];
-        let mut above = above(pool, asked, own["parent"].as_str().unwrap_or_default()).await?;
+    let mut group = if let Group::Folder(key) = &asked.group {
         above.push(top);
         above.reverse();
-        (folder_of(key, own, counts.as_ref()), above)
+        folder_of(key, &found["own"], counts.as_ref())
     } else {
         let mut group = json!({"id": top.0, "kind": "top", "name": top.1});
         if let Some(counts) = counts {
             group["counts"] = counts.to_json();
         }
-        (group, Vec::new())
+        group
     };
     let (place, groups) = place_json(&above);
     group["place"] = place;
 
     // Files are kept by their state, and a collection has none.
     let outside = if asked.group == Group::Top && asked.states.is_none() {
-        outside_the_map(pool, there, found, &fresh).await?
+        outside_the_map(pool, there, found, fresh).await?
     } else {
         Vec::new()
     };
@@ -175,7 +271,6 @@ async fn folder(
     let mut reply = json!({
         "database": pool.database(),
         "grouping": "map",
-        "summary": fresh.to_json(),
         "children_total": total,
         "order": order,
         "more": more,
@@ -184,10 +279,7 @@ async fn folder(
     reply["group"] = group;
     reply["groups"] = groups;
     reply["children"] = Value::Array(children);
-    Ok(Overview {
-        reply,
-        wants_pass: fresh.wants_pass(held.groups && held.links),
-    })
+    Ok(reply)
 }
 
 /// The collections that the statements of a call may name.
@@ -234,15 +326,14 @@ impl Freshness {
         let (mark, revision) = (number(&head["mark"]), number(&found["revision"]));
         let current = head["current"].as_u64();
         let refused = &head["refused"];
-        let reason = (refused.is_object()
-            && number(&refused["mark"]) == mark
-            && number(&refused["map_revision"]) == revision)
-            .then(|| {
-                format!(
-                    "the map holds {} folders, and a summary is made of at most {MAX_FOLDERS}",
-                    number(&refused["folders"])
-                )
-            });
+        let reason = (refused["mark"].as_u64() == Some(mark)
+            && refused["map_revision"].as_u64() == Some(revision))
+        .then(|| {
+            format!(
+                "the map holds {} folders, and a summary is made of at most {MAX_FOLDERS}",
+                number(&refused["folders"])
+            )
+        });
         Self {
             current,
             stale: current.is_none()
@@ -254,6 +345,12 @@ impl Freshness {
             computed_at: head["computed_at"].clone(),
             reason,
         }
+    }
+
+    /// The map changed after this was read. A refusal was for the map before.
+    fn outdate(&mut self) {
+        self.stale = true;
+        self.reason = None;
     }
 
     /// `can_store` is whether the collections of a summary are there.
@@ -281,20 +378,23 @@ impl Freshness {
 // The groups above
 // ---------------------------------------------------------------------------
 
-/// The folders above the group, nearest first, without the top.
+/// The folders above the group, nearest first, without the top. `None` when they do
+/// not lead home.
 ///
 /// It follows `parent`, which is one value, and not the containing edges: two edges
 /// that end at one folder would make a walk fan out. More than [`CLIMB_STEP`]
-/// folders take more than one query, so a folder that is moved meanwhile can show
-/// a place it never had. The move makes the summary old, and the reply after it
-/// is right.
+/// folders take more than one query, so a folder that is moved meanwhile can give
+/// a way that never was. [`verdict`] finds that, and also when this gives `None`.
 async fn above(
     pool: &ArangoPool,
     asked: &Asked,
-    parent: &str,
-) -> Result<Vec<(String, String)>, HandlerError> {
+    found: &Value,
+) -> Result<Option<Vec<(String, String)>>, HandlerError> {
     let mut above = Above::default();
-    let mut next = Some(parent.to_owned());
+    if asked.group == Group::Top {
+        return Ok(Some(above.groups));
+    }
+    let mut next = found["own"]["parent"].as_str().map(str::to_owned);
     while let Some(key) = next.as_deref().filter(|key| *key != ROOT_KEY) {
         next = if valid_key(key) {
             above.step(&one(pool, above_query(key)).await?)
@@ -302,17 +402,7 @@ async fn above(
             None
         };
     }
-    if next.is_none() {
-        return Err(invalid(
-            "group",
-            format!(
-                "the folders above {} do not reach the home folder within {MAX_PATH_BYTES} \
-                 bytes of path",
-                asked.group.id()
-            ),
-        ));
-    }
-    Ok(above.groups)
+    Ok(next.map(|_| above.groups))
 }
 
 #[derive(Default)]
@@ -491,7 +581,7 @@ fn folder_of(key: &str, row: &Value, counts: Option<&Counts>) -> Value {
 
 fn folder_row(row: Value) -> Result<Row, ArangoError> {
     let at = cursor_of(Part::Folders, &row)?;
-    let counts = Counts::from_json(&row["counts"]);
+    let counts = Counts::from_list(&row["counts"]);
     Ok(Row {
         child: folder_of(&at.key, &row, counts.as_ref()),
         at,
@@ -627,19 +717,56 @@ fn known_state() -> String {
     )
 }
 
+/// What a reader needs of the head row `h`. Each number is named, so nothing else
+/// that may stand there comes back.
+fn head_fields() -> String {
+    let numbers = |of: &str, names: &[&str]| {
+        let fields: Vec<String> = names
+            .iter()
+            .map(|name| format!("{name}: {}", number_aql(&format!("{of}.{name}"))))
+            .collect();
+        fields.join(", ")
+    };
+    format!(
+        "{}, refused: {{{}}}, rows: {{{}}}, outside: {{{}}}, \
+         computed_at: LEFT(h.computed_at, {TIME_CHARS})",
+        numbers("h", &["current", "mark", "made_mark", "map_revision"]),
+        numbers("h.refused", &["folders", "mark", "map_revision"]),
+        numbers("h.rows", &WATCHED),
+        numbers("h.outside", &[DOCUMENTS, CODE_FILES]),
+    )
+}
+
+/// The last query of a try: what [`verdict`] compares with the first one.
+pub(super) fn last_look(held: &Held) -> Query {
+    let head = if held.groups {
+        format!("FIRST(FOR d IN {GROUPS} FILTER d._key == \"{HEAD}\" RETURN d)")
+    } else {
+        "null".into()
+    };
+    let fields = ["mark", "current", "previous"]
+        .map(|name| format!("{name}: {}", number_aql(&format!("h.{name}"))));
+    (
+        format!(
+            "LET h = {head} RETURN {{revision: {}, {}}}",
+            revision_number(),
+            fields.join(", ")
+        ),
+        json!({}),
+    )
+}
+
 /// The state of the summary, the group's own row, and how much it holds: one
 /// query, so all of it is of one moment.
 pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
     let states = asked.states.is_some();
-    let (head, counts) = if held.groups {
+    let (head, stored) = if held.groups {
         (
             format!(
-                "FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN {{\
-                   current: h.current, mark: h.mark, made_mark: h.made_mark, \
-                   map_revision: h.map_revision, refused: h.refused, rows: h.rows, \
-                   outside: h.outside, computed_at: LEFT(h.computed_at, {TIME_CHARS})}})"
+                "FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN {{{}}})",
+                head_fields()
             ),
-            format!("DOCUMENT(CONCAT(\"{GROUPS}/\", head.current, \"_\", @folder)).counts"),
+            format!("DOCUMENT(CONCAT(\"{GROUPS}/\", head.current, \"_\", @folder))"),
         )
     } else {
         ("null".into(), "null".into())
@@ -685,9 +812,10 @@ pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
         format!("LENGTH({} RETURN 1)", inside(FILES))
     };
     let aql = format!(
-        "LET head = {head} RETURN {{{}, head, own: {own}, counts: {counts}, \
-           folders: {folders}, files: {files}}}",
-        state_fields(&held.watched)
+        "LET head = {head} LET stored = {stored} RETURN {{{}, head, own: {own}, \
+           counts: {}, folders: {folders}, files: {files}}}",
+        state_fields(&held.watched),
+        Counts::aql("stored.counts")
     );
     let mut bind = json!({"folder": home_key(&asked.group)});
     if let Some(states) = asked.states.as_ref().filter(|_| aql.contains("@states")) {
@@ -735,9 +863,9 @@ pub(super) fn folders_page(
         summary_row = in_summary("@summary");
     }
     let counts = if summary.is_some() {
-        "s.counts"
+        Counts::aql("s.counts")
     } else {
-        "null"
+        "null".into()
     };
     // The summary row is read before the sort only when it decides which folders
     // stay: else one read for each row of the page is enough.
@@ -936,6 +1064,7 @@ mod tests {
         };
         let mut queries = vec![
             above_query(&key(1)),
+            last_look(held),
             readings_query(&held.watched, &BTreeSet::from(["documents/a"])),
             counts_query(&["a", "b"]),
         ];
@@ -991,6 +1120,27 @@ mod tests {
         assert!(!aql.contains(GROUPS), "{aql}");
     }
 
+    /// A stored value of any length would fill the response, and then the call
+    /// fails and cannot ask for the pass that mends it.
+    #[test]
+    fn a_stored_number_leaves_the_server_only_as_a_number() {
+        let guarded = regex::Regex::new(r"IS_NUMBER\(([a-z_.]+)\) \? ([a-z_.]+) : null").unwrap();
+        for (aql, _) in statements(&held(&WATCHED, true)) {
+            let rest = guarded.replace_all(&aql, |found: &regex::Captures| {
+                assert_eq!(found[1], found[2], "{aql}");
+                ""
+            });
+            let rest = rest
+                .replace("s.counts.state[x] > 0", "")
+                .replace("LEFT(h.computed_at", "")
+                .replace("h._key", "");
+            for whole in ["h.", "s.counts", ".counts", "r.revision"] {
+                let names = regex::Regex::new(&format!(r"(^|[^a-z_]){}", regex::escape(whole)));
+                assert!(!names.unwrap().is_match(&rest), "{whole} in {rest}");
+            }
+        }
+    }
+
     /// The answer to `group_query` for a summary that fits its map.
     fn found() -> Value {
         let rows: Map<String, Value> = WATCHED
@@ -1028,6 +1178,48 @@ mod tests {
             assert!(!fresh.wants_pass(false), "{change}");
             assert_eq!(fresh.to_json()["stale"], true);
         }
+    }
+
+    #[test]
+    fn a_reply_stands_while_its_map_and_its_summary_do() {
+        use Verdict::{Again, Nothing, Old, Stands};
+        let now = |revision: u64, mark: u64, current: u64, previous: u64| json!({"revision": revision, "mark": mark, "current": current, "previous": previous});
+        // `found` is of revision 7, mark 5 and summary 3. The verdict before the
+        // last try and in it, for a try that read all and for one that lost its way.
+        for (now, before, in_last, lost) in [
+            (now(7, 5, 3, 2), Stands, Stands, Stands),
+            (now(7, 5, 4, 3), Stands, Stands, Stands),
+            (now(7, 5, 5, 4), Again, Nothing, Nothing),
+            (now(8, 5, 3, 2), Again, Old, Nothing),
+            (now(7, 6, 3, 2), Again, Old, Nothing),
+            (now(8, 6, 4, 3), Again, Old, Nothing),
+            (now(8, 6, 5, 4), Again, Nothing, Nothing),
+            // The head row is gone.
+            (json!({"revision": 7}), Again, Nothing, Nothing),
+        ] {
+            assert_eq!(verdict(&found(), &now, true, false), before, "{now}");
+            assert_eq!(verdict(&found(), &now, false, false), before, "{now}");
+            assert_eq!(verdict(&found(), &now, true, true), in_last, "{now}");
+            assert_eq!(verdict(&found(), &now, false, true), lost, "{now}");
+        }
+
+        // Without a summary there is no number that could go.
+        let mut none = found();
+        none["head"] = json!({"mark": 5});
+        assert_eq!(verdict(&none, &now(7, 5, 1, 0), true, true), Stands);
+        assert_eq!(verdict(&none, &now(8, 6, 2, 1), true, true), Old);
+    }
+
+    #[test]
+    fn a_map_that_changed_is_old_and_its_refusal_is_over() {
+        let mut found = found();
+        found["head"]["refused"] = json!({"folders": 500_001, "mark": 5, "map_revision": 7});
+        let mut fresh = Freshness::of(&found);
+        assert!(fresh.reason.is_some());
+        fresh.outdate();
+        assert!(fresh.stale);
+        assert!(fresh.wants_pass(true));
+        assert!(fresh.to_json().get("reason").is_none());
     }
 
     #[test]
@@ -1208,6 +1400,129 @@ mod tests {
             .unwrap_err();
         assert_eq!(handler_error_code(&error), "QUERY_FAILED");
     }
+
+    /// What the last query of a try answers, when nothing changed since `found`.
+    fn unchanged() -> Value {
+        json!({"revision": 7, "mark": 5, "current": 3, "previous": 2})
+    }
+
+    /// Call `overview` with these answers to the queries of each try. Returns what it
+    /// answered, and how many requests it made.
+    async fn scripted(
+        params: Value,
+        tries: Vec<Vec<Value>>,
+    ) -> (Result<Overview, HandlerError>, usize) {
+        let there = json!({"result": [
+            {"name": FOLDERS, "type": 2}, {"name": GROUPS, "type": 2}, {"name": LINKS, "type": 2},
+        ]});
+        let mut replies = Vec::new();
+        for queries in tries {
+            replies.push(Reply::page(there.clone()));
+            replies.extend(
+                queries
+                    .into_iter()
+                    .map(|rows| Reply::page(json!({"result": rows, "hasMore": false}))),
+            );
+        }
+        let mut mock = Mock::new(replies).await;
+        let params = serde_json::from_value(params).unwrap();
+        let answer = overview(&mock.pool, params).await;
+        let mut requests = 0;
+        while mock.events.try_recv().is_ok() {
+            requests += 1;
+        }
+        (answer, requests)
+    }
+
+    fn child(name: &str) -> Value {
+        json!({"key": key(1), "name": name, "present": true, "closed": null, "counts": null})
+    }
+
+    /// One try at the top: the state, a page with one folder, and the last look.
+    fn at_top(name: &str, now: Value) -> Vec<Value> {
+        vec![json!([found()]), json!([child(name)]), json!([now])]
+    }
+
+    fn with(field: &str, value: u64) -> Value {
+        let mut now = unchanged();
+        now[field] = json!(value);
+        now
+    }
+
+    #[tokio::test]
+    async fn a_page_is_read_again_when_the_map_or_its_summary_changed_meanwhile() {
+        let (answer, requests) = scripted(json!({}), vec![at_top("a", unchanged())]).await;
+        assert_eq!(answer.unwrap().reply["children"][0]["name"], "a");
+        assert_eq!(requests, 4);
+
+        // Two passes were published, so the number in use is not kept any more.
+        let mut replaced = with("current", 5);
+        replaced["previous"] = json!(4);
+        for now in [with("revision", 8), with("mark", 6), replaced] {
+            let tries = vec![at_top("a", now.clone()), at_top("b", unchanged())];
+            let (answer, requests) = scripted(json!({}), tries).await;
+            let answer = answer.unwrap();
+            assert_eq!(answer.reply["children"][0]["name"], "b", "{now}");
+            assert_eq!(answer.reply["summary"]["stale"], false);
+            assert_eq!(requests, 8);
+        }
+        // One pass was: the number in use is the one before.
+        let mut once = with("current", 4);
+        once["previous"] = json!(3);
+        let (answer, requests) = scripted(json!({}), vec![at_top("a", once)]).await;
+        assert!(answer.is_ok());
+        assert_eq!(requests, 4);
+    }
+
+    #[tokio::test]
+    async fn a_map_that_changes_in_every_try_is_shown_as_old_or_not_at_all() {
+        let tries = |now: Value| (0..3).map(|_| at_top("a", now.clone())).collect();
+        let (answer, requests) = scripted(json!({}), tries(with("revision", 8))).await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.reply["summary"]["stale"], true);
+        assert!(answer.wants_pass);
+        assert_eq!(requests, 12);
+
+        let mut replaced = with("current", 5);
+        replaced["previous"] = json!(4);
+        let (answer, requests) = scripted(json!({}), tries(replaced)).await;
+        let error = answer.unwrap_err();
+        assert_eq!(handler_error_code(&error), "CONFLICT");
+        assert_eq!(error.to_string(), CHANGED);
+        assert_eq!(requests, 12);
+    }
+
+    #[tokio::test]
+    async fn a_climb_that_fails_is_refused_only_when_nothing_changed() {
+        let params = json!({"group": format!("{FOLDERS}/{}", key(1))});
+        let mut state = found();
+        state["own"] = child("a");
+        state["own"]["parent"] = json!(key(2));
+        let lost = json!([{"chain": [[null, ""]], "next": ""}]);
+        let at = |now: Value| vec![json!([state]), lost.clone(), json!([now])];
+
+        let (answer, requests) = scripted(params.clone(), vec![at(unchanged())]).await;
+        let error = answer.unwrap_err();
+        assert_eq!(handler_error_code(&error), "INVALID_PARAMS");
+        assert!(error.to_string().contains("do not reach the home folder"));
+        assert_eq!(requests, 4);
+
+        let moved = with("revision", 8);
+        let home = json!([{"chain": [[key(2), "b"], [ROOT_KEY, ""]], "next": ""}]);
+        let good = vec![json!([state]), home, json!([]), json!([unchanged()])];
+        let (answer, _) = scripted(params.clone(), vec![at(moved.clone()), good]).await;
+        let place = &answer.unwrap().reply["group"]["place"];
+        assert_eq!(*place, json!(["top", format!("{FOLDERS}/{}", key(2))]));
+
+        let tries = (0..3).map(|_| at(moved.clone())).collect();
+        let (answer, _) = scripted(params, tries).await;
+        let error = answer.unwrap_err();
+        assert_eq!(handler_error_code(&error), "CONFLICT");
+        assert_eq!(error.to_string(), CHANGED);
+    }
+
+    const CHANGED: &str = "the map or its summary changed while this group was read, in each of 3 \
+                           tries, and nothing was returned";
 
     #[tokio::test]
     async fn what_a_database_without_a_map_does_not_hold_is_refused() {

@@ -304,33 +304,45 @@ impl Counts {
 
     /// Where [`Self::to_json`] puts each number.
     const PLACES: [&str; 16] = [
-        "/folders",
-        "/files",
-        "/bytes",
-        "/closed",
-        "/state/mapped",
-        "/state/current",
-        "/state/drifted",
-        "/state/gone",
-        "/route/code",
-        "/route/document",
-        "/route/unrouted",
-        "/documents",
-        "/code_files",
-        "/passages",
-        "/symbols",
-        "/figures",
+        "folders",
+        "files",
+        "bytes",
+        "closed",
+        "state.mapped",
+        "state.current",
+        "state.drifted",
+        "state.gone",
+        "route.code",
+        "route.document",
+        "route.unrouted",
+        "documents",
+        "code_files",
+        "passages",
+        "symbols",
+        "figures",
     ];
 
-    /// The counts of a stored row, `None` when a number is missing. A reply is made
-    /// from these numbers and not from the stored value, so its size is known.
-    pub(crate) fn from_json(stored: &Value) -> Option<Self> {
+    /// The numbers of a stored value as a list, for a query. It gives nothing else
+    /// that may stand there, so a response has a known size.
+    pub(crate) fn aql(stored: &str) -> String {
+        let numbers = Self::PLACES.map(|place| number_aql(&format!("{stored}.{place}")));
+        format!("[{}]", numbers.join(", "))
+    }
+
+    /// The counts from the list of [`Self::aql`], `None` when a number is missing.
+    pub(crate) fn from_list(numbers: &Value) -> Option<Self> {
         let mut counts = Self::default();
-        for (number, place) in counts.0.iter_mut().zip(Self::PLACES) {
-            *number = stored.pointer(place)?.as_u64()?;
+        for (at, number) in counts.0.iter_mut().enumerate() {
+            *number = numbers.get(at)?.as_u64()?;
         }
         Some(counts)
     }
+}
+
+/// A stored value in a query when it is a number, and null when it is not. A text
+/// of any length may stand there, and one that is too long fails the whole read.
+pub(super) fn number_aql(value: &str) -> String {
+    format!("IS_NUMBER({value}) ? {value} : null")
 }
 
 /// A folder as a child. `present` is shown only when it is false.
@@ -602,11 +614,19 @@ mod tests {
                 "documents": 12, "code_files": 13, "passages": 14, "symbols": 15, "figures": 16
             })
         );
-        assert_eq!(Counts::from_json(&counts.to_json()), Some(counts.clone()));
-        let mut damaged = counts.to_json();
-        damaged["route"]["code"] = json!("x".repeat(1_000));
-        assert_eq!(Counts::from_json(&damaged), None);
-        assert_eq!(Counts::from_json(&Value::Null), None);
+        let stored = counts.to_json();
+        let mut list = Value::from_iter(Counts::PLACES.map(|place| {
+            let place = format!("/{}", place.replace('.', "/"));
+            stored.pointer(&place).unwrap().clone()
+        }));
+        assert_eq!(Counts::from_list(&list), Some(counts));
+        assert!(
+            Counts::aql("s.counts")
+                .starts_with("[IS_NUMBER(s.counts.folders) ? s.counts.folders : null, IS_NUMBER(")
+        );
+        list[8] = Value::Null;
+        assert_eq!(Counts::from_list(&list), None);
+        assert_eq!(Counts::from_list(&Value::Null), None);
     }
 
     #[test]

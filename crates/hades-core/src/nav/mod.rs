@@ -98,6 +98,9 @@ pub const CHILD_BYTES: usize = 2_560;
 pub const PLACE_GROUPS: usize = MAX_PATH_BYTES / 2;
 /// The rows of a collection that are looked at for one page.
 pub const SCAN_ROWS: u32 = 5_000;
+/// How often a call reads its group while the map or the summary changes under it.
+/// A try sends one query more than its reads need, to look whether that happened.
+pub const OVERVIEW_TRIES: u32 = 3;
 /// What the database server may hold for one query, of a call and of the pass.
 pub const SERVER_BYTES: u64 = 64 * MIB as u64;
 /// The largest reply. The MCP endpoint refuses a tool result of more than 2 MiB
@@ -147,7 +150,8 @@ const DEFINITIONS_PARSED: usize = 16 * MIB;
 // The sum behind `OVERVIEW_HELD_BYTES`. Every figure is worked out and not
 // measured. The definitions are dropped before the children are read, so the two
 // parts are never held together. The list of collections is one response too, and
-// it is cut to their names before the next read:
+// it is cut to their names before the next read. A call that starts again has
+// dropped what the try before it read:
 //   the graph definitions, as text and parsed               17.0 MiB
 //
 //   one response, twice while the transport joins it         2.0 MiB

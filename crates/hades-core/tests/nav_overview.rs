@@ -1463,3 +1463,44 @@ async fn a_map_with_too_many_folders_says_so() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_damaged_summary_still_lists_and_the_next_pass_mends_it() {
+    with_nav("nav_damaged", |pool| async move {
+        insert_three_levels(&pool).await;
+        let number = summarize(&pool).await;
+        // Each is twice what one response may hold.
+        let long = "x".repeat(2 * 1024 * 1024);
+        let row = format!("{number}_{}", key(1));
+        for (key, damage) in [
+            (row.as_str(), json!({"counts": {"files": long}})),
+            (HEAD, json!({"rows": {"chunks": long}})),
+            (HEAD, json!({"outside": {"documents": long}})),
+            (HEAD, json!({"refused": {"mark": long}, "made_mark": long})),
+        ] {
+            crud::update_document(&pool, GROUPS, key, &damage)
+                .await
+                .unwrap();
+        }
+        let top = open(&pool, json!({})).await.unwrap();
+        assert_eq!(top.reply["summary"]["stale"], true);
+        assert!(top.wants_pass);
+        // The number outside the map is not known, as before the first pass.
+        assert_eq!(
+            each(&top.reply, "name"),
+            ["work", "x.zip", "y.zip", "documents"]
+        );
+        assert!(children(&top.reply)[0].get("counts").is_none());
+        assert_eq!(top.reply["group"]["counts"]["files"], 5);
+        let work = seen(&pool, json!({"group": folder_id(1)})).await;
+        assert!(work["group"].get("counts").is_none());
+
+        summarize(&pool).await;
+        let top = open(&pool, json!({})).await.unwrap();
+        assert_eq!(top.reply["summary"]["stale"], false);
+        assert!(!top.wants_pass);
+        assert_eq!(children(&top.reply)[0]["counts"]["files"], 3);
+        assert_eq!(each(&top.reply, "name"), ["work", "x.zip", "y.zip"]);
+    })
+    .await;
+}

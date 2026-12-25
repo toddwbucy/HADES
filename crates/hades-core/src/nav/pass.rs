@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, warn};
 
 use super::mark::{UNIQUE_VIOLATED, WRITE_CONFLICT};
-use super::model::Counts;
+use super::model::{Counts, number_aql};
 use super::tree::Tree;
 use super::{
     GROUPS, HEAD, LINKS, MAX_FOLDERS, PASS_DELETE_ROWS, PASS_READING_WINDOW, PASS_RESPONSE_ROWS,
@@ -26,7 +26,7 @@ use crate::db::crud::CollectionInfo;
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
 use crate::db::{ArangoError, ArangoPool, crud};
 use crate::home::rules::known_state;
-use crate::home::{FILES, FOLDERS, ROOT_KEY, revision_aql};
+use crate::home::{FILES, FOLDERS, ROOT_KEY};
 
 /// How long a lease holds without being renewed.
 const LEASE: Duration = Duration::from_secs(180);
@@ -837,6 +837,14 @@ async fn change(pool: &ArangoPool, (aql, bind): &Query) -> Result<Option<Value>,
     }
 }
 
+/// The map's revision as a number, null before its first batch.
+pub(super) fn revision_number() -> String {
+    format!(
+        "FIRST(FOR r IN {FOLDERS} FILTER r._key == \"{ROOT_KEY}\" RETURN {})",
+        number_aql("r.revision")
+    )
+}
+
 /// The map's revision, whether it has a home folder, and the number of rows of
 /// each of [`WATCHED`], as fields of an object. A pass stores them and a reader
 /// compares them, so both ask in these words. A collection that is missing is 0.
@@ -850,7 +858,7 @@ pub(super) fn state_fields(held: &[&str]) -> String {
     });
     let (revision, root) = if held.contains(&FOLDERS) {
         (
-            revision_aql(),
+            revision_number(),
             format!("LENGTH(FOR r IN {FOLDERS} FILTER r._key == \"{ROOT_KEY}\" RETURN 1)"),
         )
     } else {
@@ -864,10 +872,12 @@ pub(super) fn state_fields(held: &[&str]) -> String {
 
 fn state_query(held: &[&str]) -> Query {
     let fields = state_fields(held);
+    // A damaged mark must not stop the pass that mends the head row.
+    let mark = number_aql("h.mark");
     (
         format!(
             "RETURN {{{fields}, \
-               mark: FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN h.mark)}}"
+               mark: FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN {mark})}}"
         ),
         json!({}),
     )

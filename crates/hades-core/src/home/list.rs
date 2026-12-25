@@ -686,7 +686,7 @@ fn check(params: &ListParams) -> Result<usize, HandlerError> {
 }
 
 /// The revision as an AQL expression, to stand in the query that reads the rows.
-pub(crate) fn revision_aql() -> String {
+fn revision_aql() -> String {
     format!("FIRST(FOR r IN {FOLDERS} FILTER r._key == \"{ROOT_KEY}\" RETURN r.revision)")
 }
 
