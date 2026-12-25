@@ -14,6 +14,7 @@ Everything on the server is made here, under names that start with bk<pid>_.
 """
 import contextlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ import sys
 import time
 import traceback
 import unittest
+from unittest import mock
 
 from backup_fakes import SCRIPT, load_tool
 
@@ -80,10 +82,11 @@ class BackupContract(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        # The only DELETE calls of s33 (#118), on names made above. A name that
-        # was never made answers 404. Trouble is told and not raised, as
-        # with_temp_accounts does it: the server is thrown away after this, and
-        # the checks have already said what matters.
+        # These and the one in check 13 are the only DELETE calls of s33 (#118),
+        # all on names made above. A name that was never made answers 404.
+        # Trouble is told and not raised, as with_temp_accounts does it: the
+        # server is thrown away after this, and the checks have already said
+        # what matters.
         paths = [f"/_api/database/{name}" for name in (cls.a, cls.b, cls.c, cls.copy_a, cls.copy_b, cls.never)]
         paths += [f"/_api/user/{name}" for name in (cls.backup_user, cls.shared_user, cls.person)]
         for path in paths:
@@ -137,9 +140,8 @@ class BackupContract(unittest.TestCase):
     def count(self, database, collection):
         return self.ask(self.root, "GET", f"/_db/{database}/_api/collection/{collection}/count")["count"]
 
-    def backup(self, *args, expected=0, as_root=False, **settings):
-        """Run the script as a person or a timer would, and return its data."""
-        # Built from nothing, so no setting and no file of this host is read.
+    def environment(self, as_root, settings):
+        """Built from nothing, so no setting and no file of this host is read."""
         env = {"PATH": os.environ["PATH"],
                "HADES_BACKUP_CONF": str(self.folder / "backup.conf"),
                "HADES_BACKUP_DIR": str(self.backups),
@@ -152,6 +154,11 @@ class BackupContract(unittest.TestCase):
                "HADES_BACKUP_DUMP_TIMEOUT_MIN": "2", **settings}
         if as_root:
             env["ARANGO_ROOT_PASSWORD"] = os.environ["ARANGO_AUTH_ROOT_PASSWORD"]
+        return env
+
+    def backup(self, *args, expected=0, as_root=False, **settings):
+        """Run the script as a person or a timer would, and return its data."""
+        env = self.environment(as_root, settings)
         done = subprocess.run([sys.executable, str(SCRIPT), *args], env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False)
         with contextlib.suppress(FileNotFoundError):
@@ -162,6 +169,27 @@ class BackupContract(unittest.TestCase):
         print(f"    hades-backup {' '.join(args)} -> exit {done.returncode}", flush=True)
         self.assertEqual(done.returncode, expected, f"hades-backup {args[0]} said: {self.masked(said)}")
         return json.loads(done.stdout)["data"]
+
+    def cut_off_restore(self, database):
+        """Restore a database under its own name, stopped after the load and before the comparison.
+
+        In this process, because no signal could be timed to land there.
+        """
+        tool = load_tool()
+        out, err = io.StringIO(), io.StringIO()
+        mask = os.umask(0o077)
+        try:
+            with mock.patch.object(tool, "compare_copy", side_effect=KeyboardInterrupt), \
+                    mock.patch.dict(os.environ, self.environment(True, {}), clear=True), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = tool.main(["restore", "--database", database, "--as", database])
+        finally:
+            os.umask(mask)
+        said = out.getvalue() + err.getvalue()
+        self.outputs.append(("restore", said))
+        print(f"    a cut off restore of {database} -> exit {code}", flush=True)
+        self.assertEqual(code, 1, f"the cut off restore said: {self.masked(said)}")
+        return json.loads(out.getvalue())["data"]
 
     def newest(self, database):
         """The folder and manifest of the newest finished backup."""
@@ -353,7 +381,22 @@ class BackupContract(unittest.TestCase):
             stale = self.backup("check", "--max-age-hours", "0", expected=1)["stale"]
             self.assertEqual(stale, sorted([self.a, self.b, self.c, self.copy_a, self.copy_b]))
 
-        with self.check("12a", "no password is in any output or JSON file of the whole contract"):
+        with self.check(13, "a run leaves the good backup alone after a restore that was cut off"):
+            before, manifest = self.newest(self.c)
+            self.assertEqual(manifest["collections"]["late"]["documents"], 1)
+            self.ask(root, "DELETE", f"/_api/database/{self.c}")
+            self.assertIn("stopped before it finished", self.cut_off_restore(self.c)["error"])
+            # The load did run, so only the mark tells this copy from the database.
+            self.assertEqual(self.count(self.c, "late"), 1)
+            status = self.backup("run", expected=1)
+            self.assertIs(status["databases"][self.c]["ok"], False)
+            self.assertIn("did not finish", status["databases"][self.c]["error"])
+            self.assertIs(status["databases"][self.a]["ok"], True)
+            # Of one date with that run, so it would have been replaced.
+            self.assertEqual(self.newest(self.c), (before, manifest))
+            self.assertEqual(self.backup("verify", "--database", self.c)["run"], before.parent.name)
+
+        with self.check("13a", "no password is in any output or JSON file of the whole contract"):
             self.no_password_shows()
 
         if self.failures:

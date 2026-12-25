@@ -110,6 +110,8 @@ It proves what the fakes in `scripts/tests/backup_fakes.py` cannot:
   graph, and the copy is closed to an account with `rw` on `_system`.
 - A restore onto a name that exists changes nothing, and `init-account` resets
   only an account that it made.
+- After a restore that was cut off before its comparison, a run leaves the earlier
+  backup of that name in place and reports the name as failed.
 
 A vector index is not part of it.
 
