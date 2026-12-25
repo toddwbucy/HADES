@@ -34,9 +34,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   unless it is `/run/arangodb3/arangodb.sock`: the root password goes to no proxy
   that the config names. `transfer`, and `remove` when it can use the mark of the
   database, close it to every other user of the clients file, also to one that gets
-  in through a grant on `*` or `rw` on `_system`. The record of an unfinished setup
-  holds ArangoDB's id of the database, so a second `add` refuses one that was dropped
-  and made again under the name. The runbook is in `deploy/systemd/README.md`.
+  in through a grant, `ro` or `rw`, on `*` or on `_system`. The record of an unfinished
+  setup holds ArangoDB's id of the database, so a second `add` refuses one that was
+  dropped and made again under the name. The runbook is in `deploy/systemd/README.md`.
 - Search through an ArangoDB vector index (s32). Once a vector collection holds
   `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
   ingest builds an index on it, rebuilds it when the collection has doubled or

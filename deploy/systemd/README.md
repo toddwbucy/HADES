@@ -426,8 +426,8 @@ could not prove to be the setup's. An entry has one of four forms:
   when it cannot use the mark of the database, and then the grant stays `none`.
 - `account 'x' reaches database 'y': it holds ...` is also about another user's account.
   **Never delete it.** It has no grant on the database itself and gets in through its
-  grant on `*`, which covers every database without its own, or through `rw` on
-  `_system`. No `hades user` command gives such a grant. Set `none` for the account on
+  grant on `*` or on `_system`. Either one, `ro` or `rw`, covers every database without
+  its own. No `hades user` command gives such a grant. Set `none` for the account on
   this one database, in the same way.
 - `account 'x'` is an account that the stopped setup may have made.
 - `database 'y'` is a database that the stopped setup may have made.
@@ -639,7 +639,7 @@ HADES drops no database. `laptop_kb` stays with no owner, the shared account kee
 `none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
 unless the report names another account that does. When another user in the clients file
 reaches it, the command sets an explicit `none` for that account on this one database,
-also when the access comes from a grant on `*` or from `rw` on `_system`. It does so
+also when the access comes from a grant, `ro` or `rw`, on `*` or on `_system`. It does so
 only when it can read the mark and the mark names no other owner. If not, the report
 names the account. The grants on `*` and `_system` are not changed, and `list` shows them
 under `differs`. The command looks at no account that the clients file does not name. It
@@ -879,7 +879,9 @@ run as root; nothing here is automated.
 **Why the grants matter.** In ArangoDB 3.12, `rw` on `_system` is admin over
 every database that has no explicit grant for the user. A wildcard `*` grant of
 `none` does not stop it, and an explicit per-database `none` blocks reads but
-the user can still drop that database through `_system`. So give every database
+the user can still drop that database through `_system`. `ro` on `_system` reads
+every database that has no explicit grant for the user, and a `*` grant of `none`
+does not stop that either. So give every database
 HADES did not create an explicit `hades` grant (`ro` or `none`) when that
 database is created. What stops `hades` dropping a database is the proxy
 refusing database drop and every user or grant change, not the grant itself.
