@@ -43,6 +43,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - The text model of the front end's document page (g10 step 1, s51):
   `web/doc-text.js` turns a stored text, given part by part, into styled blocks
   and an outline, and finds any byte position in them. No page loads it yet.
+- The part of `hades-viewer` that reads an original file (g10 step 1, s51). It
+  opens a PDF, PNG, JPEG, GIF or WebP file of at most 256 MiB below a given
+  folder, follows no link below that folder, and gives the bytes only when their
+  SHA-256 is the one a stored document names. No route uses it yet.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
