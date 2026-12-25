@@ -41,6 +41,8 @@ SupplementaryGroups=arango-ro arango-rw
 EnvironmentFile=/etc/hades/daemon.conf
 EnvironmentFile=/etc/hades/viewer.conf
 
+# The port is fixed on purpose: the ssh tunnel must know it. The password file
+# guards it from other local users: the viewer serves nothing without it.
 ExecStart=/usr/local/bin/hades-viewer serve \
     --db ${HADES_VIEWER_DB} \
     --reading-db ${HADES_VIEWER_READING_DB} \

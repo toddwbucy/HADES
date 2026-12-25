@@ -523,6 +523,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
+  each start, where it took `127.0.0.1:8088` (g9 step 2). It prints the address on
+  stdout, with or without `--bind`. Another user's program can no longer know the
+  port ahead and leave a page there that acts as the viewer's own. After a restart,
+  old view links stop working and what the pages keep in the browser starts empty.
+  `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
+  `docs/frontend-workspace.md`. The systemd unit passes `--bind` and keeps its port.
+
 - **Breaking:** `reading_context` and `reading_propose` no longer fall back to
   the endpoint's own database (g9 step 2). A client on the shared login with no
   `default_db` names a database in `db`, or the call is refused with the list of
