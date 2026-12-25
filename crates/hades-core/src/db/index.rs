@@ -12,23 +12,8 @@ use tracing::{debug, instrument};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
+use super::segment::{collection_segment, index_id_path};
 use super::transport::ArangoClient;
-
-/// Percent-encode a string for use as a URL query parameter value.
-fn encode_query_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    out
-}
 
 /// Distance metric for a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,8 +100,8 @@ pub(crate) async fn list_indexes_via(
     client: &ArangoClient,
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
-    let encoded = encode_query_value(collection);
-    read_indexes(client, &format!("index?collection={encoded}")).await
+    let path = format!("index?collection={}", collection_segment(collection)?);
+    read_indexes(client, &path).await
 }
 
 /// [`list_indexes`], with the indexes the server is still building.
@@ -130,8 +115,8 @@ pub async fn list_indexes_with_building(
     pool: &ArangoPool,
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
-    let encoded = encode_query_value(collection);
-    let path = format!("index?collection={encoded}&withHidden=true");
+    let segment = collection_segment(collection)?;
+    let path = format!("index?collection={segment}&withHidden=true");
     read_indexes(pool.reader(), &path).await
 }
 
@@ -181,10 +166,12 @@ pub async fn create_vector_index(
     collection: &str,
     spec: &VectorIndexSpec<'_>,
 ) -> Result<IndexInfo, ArangoError> {
+    // First, so a refused name is answered before the admission check sends
+    // anything (s37).
+    let path = format!("index?collection={}", collection_segment(collection)?);
     crate::embedding_profile::admission::require_legacy(pool, "legacy vector index creation")
         .await?;
 
-    let path = format!("index?collection={}", encode_query_value(collection));
     let mut body = serde_json::json!({
         "type": "vector",
         "fields": [spec.field],
@@ -221,7 +208,7 @@ pub async fn ensure_lookup_index(
     collection: &str,
     field: &str,
 ) -> Result<(), ArangoError> {
-    let path = format!("index?collection={}", encode_query_value(collection));
+    let path = format!("index?collection={}", collection_segment(collection)?);
     pool.writer()
         .post(
             &path,
@@ -261,7 +248,7 @@ pub(crate) async fn require_owner_index(
         .with_response_limit(64 * 1024)?
         .get(&format!(
             "index?collection={}",
-            encode_query_value(collection)
+            collection_segment(collection)?
         ))
         .await?;
     response["indexes"]
@@ -283,7 +270,7 @@ pub(crate) async fn require_owner_index(
 /// Drop an index by its full ID (e.g. `"collection/12345"`).
 #[instrument(skip(pool), fields(db = %pool.database()))]
 pub async fn drop_index(pool: &ArangoPool, index_id: &str) -> Result<(), ArangoError> {
-    let path = format!("index/{index_id}");
+    let path = index_id_path(index_id)?;
     pool.writer().delete(&path).await?;
     debug!(index_id, "index dropped");
     Ok(())
@@ -314,4 +301,50 @@ pub async fn detect_vector_index(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::segment::harness::{assert_refused, assert_sent, unreachable_pool};
+
+    const SPEC: VectorIndexSpec<'_> = VectorIndexSpec {
+        name: None,
+        field: "f",
+        dimension: 1,
+        n_lists: 1,
+        default_n_probe: 1,
+        metric: VectorMetric::Cosine,
+        in_background: true,
+        request_timeout: None,
+    };
+
+    /// s37: the collection is checked before any request, including the ones
+    /// that ask whether the database is managed.
+    #[tokio::test]
+    async fn index_calls_check_the_collection() {
+        let (_dir, pool) = unreachable_pool();
+        for c in ["..", "a/b", "a\nb", ""] {
+            assert_refused(list_indexes(&pool, c).await);
+            assert_refused(create_vector_index(&pool, c, &SPEC).await);
+            assert_refused(ensure_lookup_index(&pool, c, "f").await);
+            assert_refused(require_owner_index(pool.writer(), c, "f").await.map(|_| ()));
+        }
+        assert_sent(list_indexes(&pool, "ok").await);
+        assert_sent(ensure_lookup_index(&pool, "ok", "f").await);
+        assert_sent(
+            require_owner_index(pool.writer(), "ok", "f")
+                .await
+                .map(|_| ()),
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_index_checks_both_halves_of_the_id() {
+        let (_dir, pool) = unreachable_pool();
+        for id in ["../1", "c/..", "c/1/2", "1", ""] {
+            assert_refused(drop_index(&pool, id).await);
+        }
+        assert_sent(drop_index(&pool, "c/1").await);
+    }
 }

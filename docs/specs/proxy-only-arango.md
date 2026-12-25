@@ -174,8 +174,12 @@ every segment match exactly. The query string is not part of the match.
 
 A path is refused before any route is tried when any of these is true.
 
-- `r.URL.RawPath` is set, which means the client sent an encoded character
-  such as `%2F`.
+- The path holds an encoded `/` (`%2F`) or NUL (`%00`) anywhere.
+- The path holds any other percent escape in `_db`, the database name, the API
+  root, or the handler name after `/_api/`. An escape in a later segment is
+  accepted and forwarded unchanged, so `%3A` in a document key or `%20` in a
+  collection name passes. (The first version of this rule refused every escape.
+  The proxy amended it before `v0.1.0`, its rulings S8 and S10.)
 - The path contains `//`, a `.` or `..` segment, or a trailing `/`.
 - The database name breaks the existing rule (letters, digits, `_` and `-`).
 

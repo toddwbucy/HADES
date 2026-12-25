@@ -209,7 +209,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | Code                   | Meaning                                                                                                                |
 |------------------------|------------------------------------------------------------------------------------------------------------------------|
 | `UNKNOWN_COMMAND`      | `command` field not recognized                                                                                         |
-| `INVALID_PARAMS`       | Missing, malformed, or out-of-range params                                                                             |
+| `INVALID_PARAMS`       | Missing, malformed, or out-of-range params, including a collection name or document key that cannot be part of a request path (s37) |
 | `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
 | `ACCESS_DENIED`        | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling    |
 | `MALFORMED_JSON`       | Payload is not valid JSON                                                                                              |
