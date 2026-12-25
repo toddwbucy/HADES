@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use hades_core::config::HadesConfig;
-use hades_core::db::{ArangoPool, crud};
+use hades_core::db::{ArangoPool, crud, keys};
 use hades_core::dispatch::{DispatchError, HandlerError, dispatch};
+use hades_core::persephone::passage_plan::TokenPassage;
 use hades_core::schema_apply::{self, ApplyOptions};
 use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
@@ -24,6 +25,10 @@ const CALLS: &str = include_str!("../testdata/viewer/calls.json");
 /// vector that names another one.
 const MODEL: &str = "jinaai/jina-embeddings-v4";
 const DIMENSION: usize = 2048;
+/// The stored text of `paper_a`. Its two chunks are the lines around the mark
+/// of its picture, so the second one starts at byte 61 (g10 step 1).
+const PAPER_A_TEXT: &str = "Late chunking reads the whole window first.\n\n<!-- image -->\n\n\
+                            Each passage is then pooled from its own tokens.";
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -143,13 +148,14 @@ async fn insert_chunk(
     pool: &ArangoPool,
     (chunks, embeddings, key_field): (&str, &str, &str),
     parent: &str,
-    (index, total): (usize, usize),
+    (index, total, start): (usize, usize, usize),
     text: &str,
     vector: Vec<f64>,
 ) {
-    let key = format!("{parent}_chunk_{index}");
+    let key = keys::chunk_key(parent, index);
     let mut chunk = json!({
         "_key": key, "chunk_index": index, "total_chunks": total, "text": text,
+        "start_char": start, "end_char": start + text.len(),
     });
     chunk[key_field] = json!(parent);
     if key_field == "parent_key" {
@@ -171,8 +177,9 @@ async fn insert(pool: &ArangoPool, collection: &str, row: Value) {
         .unwrap_or_else(|e| panic!("seeding {collection}: {e}"));
 }
 
-/// Two documents, one code file, their chunks, and the graph `papers` with one
-/// edge from the first document to its first chunk.
+/// Two documents, one code file, their chunks, one figure of the first
+/// document, and the graph `papers` with one edge from the first document to
+/// its first chunk.
 ///
 /// `paper_a` has the title that `--metadata` or an older ingest gave it.
 /// `paper_b` has what the native ingest writes and so has no title, no
@@ -191,9 +198,30 @@ async fn seed(pool: &ArangoPool) {
             "chunk_count": 2,
             "status": "PROCESSED",
             "processing_timestamp": "2026-12-20T09:14:03.120000+00:00",
+            "ingested_at": "2026-12-20T09:14:03.120000+00:00",
+            "content_hash": "sha256:example",
             // Absent from db_get.json: a bulk field is not sent unasked.
-            "full_text": "Late chunking reads the whole window first. \
-                          Each passage is then pooled from its own tokens.",
+            "full_text": PAPER_A_TEXT,
+        }),
+    )
+    .await;
+    // As `document_figure_rows` writes a picture for which all is known.
+    insert(
+        pool,
+        "figures",
+        json!({
+            "_key": keys::figure_key("paper_a", 0),
+            "parent_key": "paper_a",
+            "kind": "figure",
+            "index": 0,
+            "image_sha256": "example",
+            "width": 640,
+            "height": 480,
+            "mime_type": "image/png",
+            "page_no": 1,
+            "caption": "Figure 1: one window, two passages",
+            "text_offset": PAPER_A_TEXT.find("<!-- image -->"),
+            "chunk_key": keys::chunk_key("paper_a", 0),
         }),
     )
     .await;
@@ -242,35 +270,35 @@ async fn seed(pool: &ArangoPool) {
         (
             document,
             "paper_a",
-            (0, 2),
+            (0, 2, 0),
             "Late chunking reads the whole window first.",
             vector(1.0, 0.0),
         ),
         (
             document,
             "paper_a",
-            (1, 2),
+            (1, 2, 61),
             "Each passage is then pooled from its own tokens.",
             vector(0.6, 0.8),
         ),
         (
             document,
             "paper_b",
-            (0, 1),
+            (0, 1, 0),
             "A reader opens each page in order.",
             vector(0.8, 0.6),
         ),
         (
             code,
             "src_search_rs",
-            (0, 2),
+            (0, 2, 0),
             "pub fn window(text: &str) -> usize { text.len() }",
             vector(1.0, 0.0),
         ),
         (
             code,
             "src_search_rs",
-            (1, 2),
+            (1, 2, 51),
             "pub fn pool(rows: &[f32]) -> f32 { rows.iter().sum() }",
             vector(0.6, 0.8),
         ),
@@ -467,7 +495,96 @@ async fn graph_neighbors_has_the_shape_of_its_file() {
     .await;
 }
 
-/// Five calls have no reply file of their own: they share a tool with one that
+#[tokio::test]
+async fn doc_has_the_shape_of_its_file() {
+    check(
+        "viewer_doc",
+        include_str!("../testdata/viewer/replies/doc.json"),
+        command("doc"),
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn doc_text_has_the_shape_of_its_file() {
+    check(
+        "viewer_doc_text",
+        include_str!("../testdata/viewer/replies/doc_text.json"),
+        command("doc_text"),
+        // The text is shorter than one part, so no part follows.
+        &[".next"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn doc_figures_has_the_shape_of_its_file() {
+    check(
+        "viewer_doc_figures",
+        include_str!("../testdata/viewer/replies/doc_figures.json"),
+        command("doc_figures"),
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn doc_passage_has_the_shape_of_its_file() {
+    check(
+        "viewer_doc_passage",
+        include_str!("../testdata/viewer/replies/doc_passage.json"),
+        command("doc_passage"),
+        &[],
+    )
+    .await;
+}
+
+/// The model-bound pipeline gives its chunks a digest for a key and keeps the
+/// position in `span`. So the viewer's read by key finds none, and its lookup by
+/// document gives the position under that name (g10 step 1).
+#[tokio::test]
+async fn a_chunk_of_the_model_bound_pipeline_is_found_by_its_document() {
+    with_seed("viewer_bound", |pool| async move {
+        let span = TokenPassage {
+            start_byte: 6,
+            end_byte: 20,
+            body_tokens: 4,
+            input_tokens: 5,
+            overlap_tokens: 0,
+        };
+        insert(
+            &pool,
+            "chunks",
+            json!({"_key": "bc_example", "parent_key": "bd_example", "chunk_key": "bc_example",
+                "chunk_index": 0, "text": "fourteen bytes", "span": span}),
+        )
+        .await;
+
+        let mut by_key = command("doc_passage");
+        by_key["params"]["key"] = json!(keys::chunk_key("bd_example", 0));
+        let error = answer(&pool, by_key).await.unwrap_err();
+        let DispatchError::Handler(error) = error else {
+            panic!("not a handler error: {error}");
+        };
+        assert_eq!(handler_error_code(&error), "NOT_FOUND", "{error}");
+
+        let mut by_document = command("doc_passage_lookup");
+        by_document["params"]["value"] = json!("bd_example");
+        let reply = answer(&pool, by_document).await.unwrap();
+        // No `start_char` and no null for it.
+        assert_eq!(
+            reply["documents"],
+            json!([{"parent_key": "bd_example", "chunk_index": 0, "span": {
+                "start_byte": 6, "end_byte": 20,
+                "body_tokens": 4, "input_tokens": 5, "overlap_tokens": 0
+            }}])
+        );
+    })
+    .await;
+}
+
+/// Six calls have no reply file of their own: they share a tool with one that
 /// has. This is what shows that their collections, indexes and fields exist.
 #[tokio::test]
 async fn the_calls_without_a_file_are_answered_with_the_rows_they_name() {
@@ -500,6 +617,18 @@ async fn the_calls_without_a_file_are_answered_with_the_rows_they_name() {
             json!([
                 {"_id": "chunks/paper_a_chunk_0", "chunk_index": 0},
                 {"_id": "chunks/paper_a_chunk_1", "chunk_index": 1},
+            ])
+        );
+
+        // These chunks have no `span`, so the rows have none.
+        let mut places = answer(&pool, command("doc_passage_lookup")).await.unwrap();
+        let rows = places["documents"].as_array_mut().unwrap();
+        rows.sort_by_key(|row| row["chunk_index"].as_u64());
+        assert_eq!(
+            places["documents"],
+            json!([
+                {"parent_key": "paper_a", "chunk_index": 0, "start_char": 0, "end_char": 43},
+                {"parent_key": "paper_a", "chunk_index": 1, "start_char": 61, "end_char": 109},
             ])
         );
 
