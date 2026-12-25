@@ -72,8 +72,10 @@ arangorestore --version
 python3 --version
 ```
 
-The first two numbers of both tool versions must be those of the server. The
-script refuses to start otherwise.
+The first two numbers of both tool versions must be those of the server. Step 2.5
+reads the server's version. Compare both tools yourself: each run checks
+`arangodump`, but `arangorestore` is checked only when you restore. A wrong one
+shows on the bad day.
 
 ### 2.2 Install the script
 
@@ -134,18 +136,40 @@ It holds no secret. It must stay owned by root and writable by nobody else,
 because `HADES_BACKUP_NOTIFY` in it is a command that runs as root. The script
 reads the file itself and refuses it otherwise. No unit loads it.
 
-`HADES_BACKUP_USER` must be a plain account name. `root`, `hades`, and a name
-that holds a `/`, `@`, `:` or a control character are refused.
+`HADES_BACKUP_USER` must be a plain account name. An empty name, or one that holds
+an `@` or a `:`, is refused by every command but `alert`. `init-account` also
+refuses `root`, `hades`, `.`, `..`, and a name that holds a `/` or a control
+character. `restore` also refuses `hades`.
 
 ### 2.5 Make the backup account
 
 This needs the password of ArangoDB's root user, in a file that is owned by root
-with mode 0600. You choose the file. If you have none, make one with an editor
-and remove it afterwards. The password may not hold a space or an `@`, because
-ArangoDB's tools read `@` as a placeholder.
+with mode 0600. You choose the file. The password may not hold a space or an `@`,
+because ArangoDB's tools read `@` as a placeholder.
 
 ```sh
 ROOT_PW=/path/to/your/root-only-file
+```
+
+Only if you have no such file: make it empty first, so that nobody else can read
+it at any moment. This empties a file that exists. Then open it in an editor,
+write the password in it, and remove the file when you are done with this page.
+
+```sh
+install -m 0600 /dev/null "$ROOT_PW"
+```
+
+Define `rootcurl` as at the start of [section 4](#4-restore-one-database), and
+read the server's version, under `version` in the answer. Its first two numbers
+must be those of both tools in step 2.1:
+
+```sh
+rootcurl http://localhost/_api/version
+```
+
+Make the account:
+
+```sh
 hades-backup init-account --root-password-file "$ROOT_PW"
 ```
 
@@ -235,8 +259,9 @@ The new folder follows the rules of step 2.3.
 ## 3. Each day
 
 Two timers do the work. The backup runs at 03:15, or after the next boot if the
-host was off. The check runs at 09:00 and 20 minutes after a boot. If a backup is
-still running, the check waits for it.
+host was off. The check runs at 09:00 and 20 minutes after a boot. The unit is
+ordered so that the check waits for a backup that is still running. That is still
+to be tried on a real host (see the end of [the drill](#6-the-drill)).
 
 ### Look
 
@@ -346,7 +371,7 @@ What the middle sentence means:
 | `Last run <run> did not finish cleanly.` | it was stopped, or it could not write its record |
 | `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB, or an `arangodump` that is missing or of another version |
 | `No run is recorded.` | there is no `status.json`. You also get this when the backup disk is not mounted |
-| `The status file cannot be read.` | the file is damaged, or the settings were refused |
+| `The status file cannot be read.` | the file is damaged, the script refused the whole settings file (its owner, its mode, or it cannot be read), or `HADES_BACKUP_DIR` has a wrong value |
 
 Three things the line cannot tell:
 
@@ -354,10 +379,10 @@ Three things the line cannot tell:
   still show the last clean run. `check` then gives the run that was cut off as
   `newest_run`, with `"last_run_ok": false`. It exits 1 only once a backup is
   stale.
-- **After a refusal of the settings, of the backup folder, or because another run
-  holds the lock,** the line gives the facts of the last recorded run and not the
+- **After a refusal of any other setting, of the backup folder (its owner, its
+  mode, a link), or because another run holds the lock,** the line gives the facts of the last recorded run and not the
   reason. The journal of the failed unit has the reason.
-- **With a settings file that the script refuses,** no command runs at all. The
+- **With a settings file that the script refuses whole,** no command runs at all. The
   line is in the alert unit's journal only.
 
 It is not known whether an absent backup disk starts the alert that night: that
@@ -391,6 +416,10 @@ rootcurl() {
   sudo sh -c 'printf "user = \"root:%s\"\n" "$(cat "$0")" | curl -sS -K - --unix-socket /run/arangodb3/arangodb.sock "$@"' "$ROOT_PW" "$@"
 }
 ```
+
+**Read the answer to every `PUT` and `DELETE`.** It must hold `"error":false`.
+Anything else means that nothing was done: the grant was not set. `rootcurl` exits
+0 also then.
 
 ### 4.1 Pick the backup
 
@@ -456,7 +485,7 @@ says what is there:
 | `may be there, empty and closed to nobody` | perhaps an empty database |
 | `is empty and was not closed to every account` | an empty copy. A grant failed |
 | `is empty and is not confirmed as closed to every account` | an empty copy. The server did not confirm a grant |
-| `is closed to every account but 'root' and 'hades_backup'` | a copy, perhaps loaded in part or in full. If the command printed `differences`, they say what is wrong |
+| `is closed to every account but root and hades_backup` | a copy, perhaps loaded in part or in full. If the command printed `differences`, they say what is wrong |
 
 To try again, use another name after `--as`, or
 [remove the copy](#remove-a-copy) first.
@@ -485,7 +514,8 @@ use the `hades` commands on it:
 rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"ro"}'
 ```
 
-Close it again when you have looked:
+Close it again when you have looked. Without `"error":false` in the answer it is
+still open:
 
 ```sh
 rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"none"}'
@@ -500,7 +530,8 @@ yet: it arrives with s35. Until then, set the grants by hand as below.
 
 **Keep the copy.** The client moves to the new name.
 
-1. Give the owner `rw` on the copy. For the client account `laptop`:
+1. Give the owner `rw` on the copy, and look for `"error":false`. For the client
+   account `laptop`:
 
    ```sh
    rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb_check -d '{"grant":"rw"}'
@@ -543,10 +574,16 @@ old name. Between the two there is no such database.
    hades-backup restore --database alpha_kb --run 20261225T091500Z --as alpha_kb --root-password-file "$ROOT_PW"
    ```
 
-6. The new database is closed to its owner too. Open it, and start the daemon:
+6. The new database is closed to its owner too. Open it, for `hades` instead of
+   `laptop` if it is used on the shared login:
 
    ```sh
    rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb -d '{"grant":"rw"}'
+   ```
+
+   When the answer holds `"error":false`, start the daemon:
+
+   ```sh
    systemctl start hades-daemon
    ```
 
@@ -582,22 +619,43 @@ done: a copy takes space, and each night backs it up as a database of its own.
 
 For a host that is lost. These steps were not tried as a whole.
 
+**Until the restores are done, make no database and do not start the daemon.** A
+restore refuses a name that exists, and a client of a running daemon that may make
+databases could take a name before its restore.
+
 1. **Install ArangoDB,** with the same first two version numbers as before
    (`server_version` in a backup's `manifest.json`). Turn logins on.
-2. **Install HADES** ([installation](../installation.md)). Bring back your own
-   copies of the files in `/etc/hades` and of the drop-ins. Leave
-   `/etc/hades/backup-password` out: step 4 makes a new one.
+2. **Install HADES, but only in part.** Follow the
+   [installation page](../installation.md) through its step 6, and stop before
+   [step 7](../installation.md#7-enable-and-start-the-daemon), which starts the
+   daemon. In [step 6](../installation.md#6-set-the-daemon-environment), leave out
+   the two `hades` commands at its end: they make the endpoint's database
+   (`mcp_home` there), and yours comes from its backup. On a proxy-only host, also
+   leave out each command that restarts the daemon or the viewer.
+
+   Bring back your own copies of the files in `/etc/hades`, in place of the ones
+   that the page makes, and of the drop-ins. Leave `/etc/hades/backup-password`
+   out: step 4 makes a new one.
 3. **Make the accounts,** before you restore, so that each restore closes its
    database to them. `hades user` will do this. It does not exist yet: it arrives
-   with s35. By hand, as ArangoDB's root user on ArangoDB's own socket: make
-   `hades` as in [installation, step 2](../installation.md#2-create-the-arangodb-user),
-   and make each client account the same way, with
-   [the grants it needs](../mcp-deployment.md#what-the-account-needs-in-arangodb).
-   Each password must be the one in the client's password file.
+   with s35. By hand, as ArangoDB's root user on ArangoDB's own socket:
+
+   - `hades` you made in step 2 of the installation page. Its password must be the
+     one in `/etc/hades/daemon.conf`.
+   - Make each client account in `arangosh` with the `users.save` call of that
+     step, but **not with the grants of `hades`**. Its password must be the one in
+     the client's password file. Its own database does not exist yet, so the only
+     grant now is `none` on `_system`. With `rootcurl` from section 4:
+
+     ```sh
+     rootcurl -X PUT http://localhost/_api/user/laptop/database/_system -d '{"grant":"none"}'
+     ```
+
 4. **Install the backup script** by steps 2.1 to 2.5, and stop there.
    **Do not start the backup and do not enable a timer yet.** To a run on the new
-   host your databases are gone, and it deletes the backups of a gone database
-   whose newest one is more than 30 days old.
+   host your databases are gone. Where the newest good backup of one is more than
+   30 days old, that run deletes all its backups and its export. It also deletes
+   every failed backup.
 5. **Copy the backup folder over,** `runs` at least, with a tool that keeps modes,
    and over an encrypted connection. The files are not encrypted. Then make
    sure that root owns everything, and check each backup:
@@ -608,24 +666,46 @@ For a host that is lost. These steps were not tried as a whole.
    hades-backup verify --database alpha_kb
    ```
 
-6. **Restore each database under its own name,** which does not exist yet on a new
-   host:
+6. **Restore each database under its own name,** the endpoint's database too. No
+   such name exists yet, if you made none in step 2:
 
    ```sh
    hades-backup restore --database alpha_kb --as alpha_kb --root-password-file "$ROOT_PW"
    ```
 
    Read the result as in 4.2. The database `beta_kb` gets the same command with
-   its own name, and so does every other one in the list.
-7. **Give each owner `rw`** on their own database, with `rootcurl` from section 4:
+   its own name, and so does every other one in the list. If a name does exist, do
+   not remove that database unseen: restore under another name and swap as in
+   [4.5](#45-swap).
+7. **Open the databases again.** Each one is now closed to every account but
+   `root` and the backup account, and so to `hades` too. The old grants are in no
+   backup: the clients file and the daemon's settings say who uses which database.
+   Each answer must hold `"error":false`.
+
+   A client's own database, for the client's account:
 
    ```sh
    rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb -d '{"grant":"rw"}'
    ```
 
-   Then [check the grants](../mcp-deployment.md#check-the-grants), and start the
-   daemon.
-8. **Finish the install** with steps 2.6 to 2.8.
+   A database that the daemon opens on the shared login, for `hades`. The
+   endpoint's own database (`HADES_DATABASE`) is one of these:
+
+   ```sh
+   rootcurl -X PUT http://localhost/_api/user/hades/database/beta_kb -d '{"grant":"rw"}'
+   ```
+
+   `rw` is what the installation page gives `hades` on every new database. Write
+   `ro` for one that `hades` may only read. Give `hades` nothing on a client's own
+   database. Then [check the grants](../mcp-deployment.md#check-the-grants).
+8. **Start the daemon,** last. If `HADES_DATABASE` names a database that was in no
+   backup, make it now with the two commands you left out and its own name in place
+   of `mcp_home`. Then go on with step 7
+   of the installation page, and on a proxy-only host with the restarts you left
+   out.
+9. **Finish the install** with steps 2.6 to 2.8. The first run deletes old backups
+   as step 4 says, now only of databases that you did not restore. Copy those out
+   first if you want to keep them.
 
 ## 6. The drill
 
@@ -638,8 +718,15 @@ against the table below before you go on. If a step does not pass, stop there.
 
 `$ROOT_PW` is a file that holds the ArangoDB root password, owned by root with
 mode 0600. You name it before you start. The `hades` commands need a shell set up
-as in [installation, step 8](../installation.md#8-verify). Step 2 backs up every
-database on the host, and step 5 removes the database made in step 1. Do not run
+as in [installation, step 8](../installation.md#8-verify). On a proxy-only host
+the shell also needs `HADES_CONFIG` and the three socket lines, which are the
+exports near the end of
+[installation, step 6](../installation.md#6-set-the-daemon-environment). Take only
+its `export` lines, and not the `hades` commands under them.
+
+Step 2 backs up every database on the host. **Two steps delete a database,** both
+made by the drill: step 5 deletes `s33_drill`, and step 11 deletes the copy
+`s33_drill_restored`. The comment in the block names only the first. Do not run
 the drill when the nightly run is due.
 
 ```sh
