@@ -306,13 +306,15 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             return Err(refusal(format!("user '{name}' is already in {path}")));
         }
         // The account that every user's database is closed to is not a user's
-        // own: with a wrong one here the daemon's account would be let in.
+        // own: with a wrong one here the daemon's account would be let in. Nor
+        // is it the account of a user's agents (g8).
         let service = &self.admin.service_account;
-        if let Some(user) = doc
-            .entries()
-            .iter()
-            .find(|e| e.arango_user.as_ref() == Some(service))
-        {
+        let has_account = |e: &FileEntry, account: &str| {
+            [&e.arango_user, &e.agent_account]
+                .into_iter()
+                .any(|held| held.as_deref() == Some(account))
+        };
+        if let Some(user) = doc.entries().iter().find(|e| has_account(e, service)) {
             return Err(refusal(format!(
                 "--service-account '{service}' is not the shared account: it is the account of \
                  client '{}' in {path}",
@@ -320,7 +322,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             )));
         }
         for other in doc.entries().iter().filter(|e| e.name != *name) {
-            let held = if other.arango_user.as_ref() == Some(name) {
+            let held = if has_account(other, name) {
                 format!("the ArangoDB account '{name}'")
             } else if let Some(database) = &self.request.database
                 && other.default_db.as_ref() == Some(database)
@@ -600,6 +602,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             default_db: self.request.database.clone(),
             arango_user: Some(self.request.name.clone()),
             agent_of: None,
+            agent_account: None,
             cert_sha256: None,
             cert_not_after: None,
         })
@@ -1384,6 +1387,46 @@ mod tests {
         let m = format!("{:#}", add(&admin, &request).await.unwrap_err());
         assert!(
             m.contains("--service-account 'reader'") && m.contains("client 'desk'"),
+            "{m}"
+        );
+        assert!(m.ends_with("Nothing was changed."), "{m}");
+        assert!(fx.arango.writes().is_empty());
+    }
+
+    /// The user would log in as the account of another user's agents.
+    #[tokio::test]
+    async fn a_name_that_is_an_agent_account_is_refused() {
+        let fx = Fx::new();
+        write_clients(
+            &fx,
+            "    name: laptop\n    arango_user: laptop\n    agent_account: laptop_agent\n",
+        );
+        let m = format!(
+            "{:#}",
+            fx.add("laptop_agent", "agent_kb").await.unwrap_err()
+        );
+        assert!(
+            m.contains("client 'laptop' in")
+                && m.contains("already has the ArangoDB account 'laptop_agent'"),
+            "{m}"
+        );
+        assert!(m.ends_with("Nothing was changed."), "{m}");
+        assert!(fx.arango.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_account_is_not_the_shared_account() {
+        let fx = Fx::with(FakeArango::new().with_account("desk_agent"));
+        write_clients(
+            &fx,
+            "    name: desk\n    arango_user: desk\n    agent_account: desk_agent\n",
+        );
+        let mut admin = fx.admin();
+        admin.service_account = "desk_agent".into();
+        let request = fx.request("laptop", Some("laptop_kb"));
+        let m = format!("{:#}", add(&admin, &request).await.unwrap_err());
+        assert!(
+            m.contains("--service-account 'desk_agent'") && m.contains("client 'desk'"),
             "{m}"
         );
         assert!(m.ends_with("Nothing was changed."), "{m}");

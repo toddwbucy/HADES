@@ -1052,6 +1052,7 @@ mod tests {
             default_db: None,
             arango_user: Some(account.into()),
             agent_of: None,
+            agent_account: None,
             cert_sha256: None,
             cert_not_after: None,
         };

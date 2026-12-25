@@ -572,6 +572,7 @@ pub(crate) mod testing {
                 default_db: database.map(str::to_string),
                 arango_user: account.map(str::to_string),
                 agent_of: None,
+                agent_account: None,
                 cert_sha256: None,
                 cert_not_after: None,
             })

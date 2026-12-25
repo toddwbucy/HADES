@@ -10,6 +10,7 @@
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
 //!     # default_db: research_kg   # optional (s30): used when a call names no database
 //!     # arango_user: laptop       # optional (g7): the ArangoDB account its calls run as
+//!     # agent_account: laptop_agent   # optional (g8): the ArangoDB account of this user's agents
 //!     # cert_sha256: <64 lowercase hex>   # optional (g9): sha256 of its whole certificate, DER form
 //!     # cert_not_after: 2029-03-28        # optional (g9): startup warns when this date is near
 //!   - name: reader
@@ -67,6 +68,9 @@ pub struct Client {
     /// The entry of the user this client is an agent of (g8). The loader gives
     /// an agent its user's `default_db`.
     pub agent_of: Option<String>,
+    /// The ArangoDB account this user's agents log in as (g8). The loader
+    /// copies it onto each agent entry, as it copies `default_db`.
+    pub agent_account: Option<String>,
     /// The certificate this client's entry lists (g9).
     pub cert: Option<CertFingerprint>,
     /// The end date the operator states for `cert` (g9). It only drives the
@@ -103,6 +107,13 @@ pub(crate) struct FileEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_of: Option<String>,
+    /// The ArangoDB account of this user's agents (g8).
+    #[serde(
+        default,
+        deserialize_with = "text_or_empty",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_account: Option<String>,
     #[serde(
         default,
         deserialize_with = "present_text",
@@ -118,9 +129,10 @@ pub(crate) struct FileEntry {
 }
 
 /// A value that is present but is not text, read as an empty one, which the
-/// client name rule then refuses (g8). The parser would repeat a number in its
-/// own error, and would read a blank `agent_of:` as no field at all, which
-/// makes the agent an ordinary client on the shared login.
+/// name rule of the field then refuses (g8). The parser would repeat a number
+/// in its own error, and would read a blank value as no field at all: a blank
+/// `agent_of:` makes the agent an ordinary client on the shared login, and a
+/// blank `agent_account:` hides that the agents have no account.
 fn text_or_empty<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -288,12 +300,43 @@ impl ClientSet {
                     path.display()
                 );
             }
+            // After `arango_user`, so an entry with one name in both fields is
+            // refused for this one.
+            if let Some(account) = &entry.agent_account {
+                let at = || format!("MCP client '{}' in {}", entry.name, path.display());
+                anyhow::ensure!(
+                    entry.arango_user.is_some(),
+                    "{}: agent_account is set and arango_user is not: only a user has an agent \
+                     account",
+                    at()
+                );
+                // Not echoed, as for `arango_user` above.
+                anyhow::ensure!(
+                    valid_name(account),
+                    "{}: agent_account is not an account name: 1 to 32 characters of a-z, 0-9, \
+                     '-' and '_', starting with a letter or digit",
+                    at()
+                );
+                anyhow::ensure!(
+                    !matches!(account.as_str(), "root" | "hades"),
+                    "{}: agent_account '{account}' is reserved",
+                    at()
+                );
+                // One set for both fields: an account in both would give an
+                // agent the login of a user (g8).
+                anyhow::ensure!(
+                    accounts.insert(account.clone()),
+                    "{}: agent_account '{account}' is already the account of an entry",
+                    at()
+                );
+            }
             clients.push(Client {
                 name: entry.name,
                 tier: entry.tier,
                 default_db: entry.default_db,
                 arango_user: entry.arango_user,
                 agent_of: entry.agent_of,
+                agent_account: entry.agent_account,
                 cert,
                 cert_not_after,
             });
@@ -327,10 +370,10 @@ impl ClientSet {
             let Some(user) = &clients[i].agent_of else {
                 continue;
             };
-            let database = clients
+            let (database, account) = clients
                 .iter()
                 .find(|c| c.name == *user && c.arango_user.is_some())
-                .map(|c| c.default_db.clone())
+                .map(|c| (c.default_db.clone(), c.agent_account.clone()))
                 .with_context(|| {
                     format!(
                         "MCP client '{}' in {}: agent_of '{user}' names no entry with an \
@@ -340,6 +383,7 @@ impl ClientSet {
                     )
                 })?;
             clients[i].default_db = database;
+            clients[i].agent_account = account;
         }
         Ok(Self { clients, hashes })
     }
@@ -357,6 +401,7 @@ impl ClientSet {
                     default_db: None,
                     arango_user: None,
                     agent_of: None,
+                    agent_account: None,
                     cert: None,
                     cert_not_after: None,
                 };
@@ -561,6 +606,15 @@ impl ClientsDoc {
     pub fn set_default_db(&mut self, name: &str, database: Option<&str>) -> Result<()> {
         let at = self.position(name)?;
         self.entries[at].default_db = database.map(str::to_string);
+        Ok(())
+    }
+
+    // Not called yet: it waits for the command that makes a user's agent
+    // account (g8).
+    #[allow(dead_code)]
+    pub fn set_agent_account(&mut self, name: &str, account: Option<&str>) -> Result<()> {
+        let at = self.position(name)?;
+        self.entries[at].agent_account = account.map(str::to_string);
         Ok(())
     }
 
@@ -1043,6 +1097,7 @@ mod tests {
             default_db: None,
             arango_user: None,
             agent_of: None,
+            agent_account: None,
             cert: None,
             cert_not_after: None,
         }
@@ -1251,6 +1306,7 @@ mod tests {
             default_db: db.map(str::to_string),
             arango_user: account.then(|| name.to_string()),
             agent_of: None,
+            agent_account: None,
             cert_sha256: None,
             cert_not_after: None,
         }
@@ -1686,6 +1742,188 @@ mod tests {
                 && m.ends_with("agent_of 'reader' names no entry with an arango_user"),
             "{m}"
         );
+    }
+
+    // --- the account of a user's agents (g8) -------------------------------
+
+    /// The user `alpha` with `agent_account: {value}`.
+    fn with_agent_account(value: &str) -> String {
+        format!(
+            "{}    agent_account: {value}\n",
+            ACCOUNT.replace("{A}", ALPHA)
+        )
+    }
+
+    #[test]
+    fn a_user_may_name_an_agent_account() {
+        let (_dir, path) = write(&with_agent_account("alpha_agent"));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(
+            set.clients()[0].agent_account.as_deref(),
+            Some("alpha_agent")
+        );
+        assert_eq!(set.clients()[0].arango_user.as_deref(), Some("alpha"));
+    }
+
+    /// One body or more for each rule. A secret may have been pasted into the
+    /// field, and the error reaches the daemon's log.
+    #[test]
+    fn each_agent_account_rule_stops_the_load() {
+        const PASTED: &str = "Pasted-S3cret-Value!";
+        let no_user = "agent_account is set and arango_user is not: only a user has an agent \
+                       account";
+        let not_a_name = "agent_account is not an account name: 1 to 32 characters of a-z, 0-9, \
+                          '-' and '_', starting with a letter or digit";
+        let plain = |value: &str| {
+            format!(
+                "clients:\n{}    agent_account: {value}\n",
+                entry("reader", "read", BETA)
+            )
+        };
+        let on_agent = |value: &str| with_agent(&format!("    agent_account: {value}\n"));
+        let pasted = format!("'{PASTED}'");
+        for (body, client, want) in [
+            (plain("alpha_agent"), "reader", no_user),
+            (plain(&pasted), "reader", no_user),
+            // Left blank it is still set.
+            (plain(""), "reader", no_user),
+            (on_agent("alpha_agent"), "reader", no_user),
+            (on_agent(&pasted), "reader", no_user),
+            (with_agent_account(&pasted), "alpha", not_a_name),
+            (with_agent_account("Alpha_agent"), "alpha", not_a_name),
+            (with_agent_account(&"a".repeat(33)), "alpha", not_a_name),
+            (with_agent_account("''"), "alpha", not_a_name),
+            (with_agent_account(""), "alpha", not_a_name),
+            // Not text, which the parser's own error would repeat.
+            (with_agent_account("90210777"), "alpha", not_a_name),
+            (
+                with_agent_account(&format!("[{pasted}]")),
+                "alpha",
+                not_a_name,
+            ),
+            (
+                with_agent_account("root"),
+                "alpha",
+                "agent_account 'root' is reserved",
+            ),
+            (
+                with_agent_account("hades"),
+                "alpha",
+                "agent_account 'hades' is reserved",
+            ),
+        ] {
+            let (_dir, path) = write(&body);
+            let m = format!("{:#}", ClientSet::load(&path).unwrap_err());
+            assert_eq!(
+                m,
+                format!("MCP client '{client}' in {}: {want}", path.display()),
+                "{body}"
+            );
+            for secret in [PASTED, "90210777", ALPHA, BETA] {
+                assert!(!m.contains(secret), "{m}");
+            }
+        }
+    }
+
+    /// Over `arango_user` and `agent_account` together: with one account on
+    /// both sides, an agent's calls would log in as some user.
+    #[test]
+    fn no_account_name_appears_twice() {
+        let beta = |account: &str, agent_account: Option<&str>| {
+            let line =
+                agent_account.map_or_else(String::new, |a| format!("    agent_account: {a}\n"));
+            format!(
+                "{}    arango_user: {account}\n{line}",
+                entry("beta", "read", BETA)
+            )
+        };
+        let agent_account = "is already the account of an entry";
+        for (body, client, want) in [
+            // Both fields of one entry.
+            (
+                with_agent_account("alpha"),
+                "alpha",
+                format!("agent_account 'alpha' {agent_account}"),
+            ),
+            // An `agent_account`, then the same `arango_user`.
+            (
+                format!("{}{}", with_agent_account("beta"), beta("beta", None)),
+                "beta",
+                "arango_user 'beta' is already used by another entry".to_string(),
+            ),
+            // An `arango_user`, then the same `agent_account`.
+            (
+                format!(
+                    "{}{}",
+                    ACCOUNT.replace("{A}", ALPHA),
+                    beta("beta", Some("alpha"))
+                ),
+                "beta",
+                format!("agent_account 'alpha' {agent_account}"),
+            ),
+            // Two users with one `agent_account`.
+            (
+                format!(
+                    "{}{}",
+                    with_agent_account("shared_agent"),
+                    beta("beta", Some("shared_agent"))
+                ),
+                "beta",
+                format!("agent_account 'shared_agent' {agent_account}"),
+            ),
+        ] {
+            let (_dir, path) = write(&body);
+            assert_eq!(
+                format!("{:#}", ClientSet::load(&path).unwrap_err()),
+                format!("MCP client '{client}' in {}: {want}", path.display()),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_entry_gets_its_users_agent_account() {
+        let user = with_agent_account("alpha_agent").replace("clients:\n", "");
+        let agent = format!("{}    agent_of: alpha\n", entry("reader", "read", BETA));
+        for body in [format!("{user}{agent}"), format!("{agent}{user}")] {
+            let (_dir, path) = write(&format!("clients:\n{body}"));
+            let set = ClientSet::load(&path).unwrap();
+            let reader = set.clients().iter().find(|c| c.name == "reader").unwrap();
+            assert_eq!(
+                reader.agent_account.as_deref(),
+                Some("alpha_agent"),
+                "{body}"
+            );
+            assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+            // It is not a user, so its user's own account is not on it.
+            assert_eq!(reader.arango_user, None);
+        }
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_agent_account() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let gid = std::fs::metadata(&path).unwrap().gid();
+        // The second is a number to YAML unless the save quotes it.
+        for account in ["alpha_agent", "123"] {
+            let mut doc = ClientsDoc::load(&path).unwrap();
+            doc.set_agent_account("alpha", Some(account)).unwrap();
+            doc.save(gid).unwrap();
+            // A later command that changes another field.
+            let mut doc = ClientsDoc::load(&path).unwrap();
+            doc.set_default_db("alpha", Some("other_kb")).unwrap();
+            doc.save(gid).unwrap();
+            let doc = ClientsDoc::load(&path).unwrap();
+            let kept = doc.entry("alpha").unwrap().agent_account.as_deref();
+            assert_eq!(kept, Some(account));
+        }
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        doc.set_agent_account("alpha", None).unwrap();
+        doc.save(gid).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("agent_account"), "{text}");
+        let doc = ClientsDoc::load(&path).unwrap();
+        assert_eq!(doc.entry("alpha").unwrap().agent_account, None);
     }
 
     #[test]
