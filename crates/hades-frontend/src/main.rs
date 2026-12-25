@@ -19,6 +19,7 @@ mod pairing;
 mod payload;
 mod reading;
 mod server;
+mod settings_edit;
 mod transport_limits;
 
 use anyhow::Result;
