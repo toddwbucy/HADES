@@ -1757,6 +1757,35 @@ async fn another_caller_ends_a_broken_delete() {
     .await;
 }
 
+/// A tool other than HADES removed the event of a delete that had begun. The
+/// workspace takes no `restore` then, so the next delete has to end it.
+#[tokio::test]
+async fn a_delete_whose_event_was_removed_still_ends() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        broken_delete(&pool, &ws).await;
+        aql(
+            &pool,
+            "FOR e IN @@events FILTER e.workspace == @workspace AND e.operation == 'delete' \
+             REMOVE e IN @@events",
+            json!({"@events": EVENTS, "workspace": ws}),
+        )
+        .await;
+        let receipt = delete(&pool, "d2", &ws).await.unwrap();
+        assert_eq!(erased(&receipt), json!([2_500, 1, 3, true]));
+        assert_eq!(stored(&pool, &ws).await, [0, 0, 1, 0]);
+        let event = last_event(&pool, &ws).await;
+        assert_eq!(event["receipt"], receipt);
+        // The create, the propose, the discard, the delete that lost its event.
+        assert_eq!(event["sequence"], 5);
+        // The first request is answered too, and changes nothing.
+        let again = delete(&pool, "d1", &ws).await.unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(erased(&again), erased(&receipt));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_workspace_being_deleted_takes_no_other_write() {
     with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
@@ -1809,7 +1838,11 @@ async fn a_workspace_being_deleted_takes_no_other_write() {
             (&state["entries"], &state["proposals"], &state["more"]),
             (&json!([]), &json!([]), &Value::Null)
         );
-        for named in [json!({}), json!({"workspace": ws})] {
+        for named in [
+            json!({}),
+            json!({"workspace": ws}),
+            json!({"workspace": ws, "after": format!("{ws}-p9")}),
+        ] {
             assert_eq!(proposals(&pool, named).await["proposals"], json!([]));
         }
         let event = last_event(&pool, &ws).await;

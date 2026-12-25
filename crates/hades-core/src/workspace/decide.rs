@@ -800,7 +800,7 @@ impl Tx {
             }
         }
         if erased == 0 {
-            return self.end_delete(&workspace, &deleting).await;
+            return self.end_delete(workspace, &deleting).await;
         }
         let receipt = workspace.receipt(true, deleting.receipt(false));
         workspace.deleting = Some(deleting);
@@ -811,19 +811,30 @@ impl Tx {
     /// Put the final receipt into the event of the delete, and remove the
     /// workspace row. The event is the only one left and none follows it, so
     /// its hash can be made again without breaking the chain.
+    ///
+    /// Another tool can have removed that event. The workspace takes no
+    /// `restore` by then, so a refusal here would keep its row for good. This
+    /// call then appends an event of its own, in the next place of the chain.
+    /// Its request id is free: `apply` found no event under it in this
+    /// transaction, or refused the call. No batch follows that could erase the
+    /// new event (g8).
     async fn end_delete(
         &self,
-        workspace: &Workspace,
+        mut workspace: Workspace,
         deleting: &Deleting,
     ) -> Result<Value, HandlerError> {
-        let mut event = self
-            .row(EVENTS, &deleting.event)
-            .await?
-            .ok_or_else(|| missing(EVENTS, &deleting.event))?;
-        let receipt = workspace.receipt(true, deleting.receipt(true));
-        event["receipt"] = receipt.clone();
-        event["event_hash"] = json!(event_hash(&event));
-        self.replace(EVENTS, &deleting.event, &event).await?;
+        let extra = deleting.receipt(true);
+        let receipt = if let Some(mut event) = self.row(EVENTS, &deleting.event).await? {
+            let receipt = workspace.receipt(true, extra);
+            event["receipt"] = receipt.clone();
+            event["event_hash"] = json!(event_hash(&event));
+            self.replace(EVENTS, &deleting.event, &event).await?;
+            receipt
+        } else {
+            let (receipt, event) = self.call.seal(&mut workspace, &self.at, extra);
+            self.insert(EVENTS, &[event]).await?;
+            receipt
+        };
         self.aql(
             "REMOVE @key IN @@collection",
             json!({"@collection": WORKSPACES, "key": workspace.key}),
@@ -1833,6 +1844,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retract_in_a_discarded_workspace_is_refused() {
+        let mut replies = retract_begun();
+        replies.pop();
+        let counts = json!({"discarded": true, "committed_proposals": 1});
+        replies.extend([cursor(json!([workspace_row(counts)])), ended("aborted")]);
+        let mut mock = Mock::new(replies).await;
+        conflict(
+            decide(&mock.pool, retract()).await,
+            &format!("workspace '{WS}' is discarded and takes no write until it is restored"),
+        );
+        // The workspace is the last thing asked for, and nothing is written.
+        let sent = sent(&mut mock);
+        assert_eq!(sent.len(), 8);
+        assert_eq!(sent[6].1["bindVars"]["@collection"], WORKSPACES);
+        assert_eq!(sent[7].0, "DELETE transaction/123");
+    }
+
+    #[tokio::test]
     async fn a_look_that_refuses_a_retract_opens_no_transaction() {
         let id = id();
         for (fields, message) in [
@@ -2120,6 +2149,51 @@ mod tests {
                     .all(|(name, _)| !name.starts_with("POST document"))
             );
             assert_eq!(sent[5].1["bindVars"]["event"], event_key("e1"));
+        }
+    }
+
+    /// Something outside HADES removed the event of the delete `e1`. The call that
+    /// ends the delete records it, whether it is the same request or another.
+    #[tokio::test]
+    async fn a_delete_whose_event_is_gone_still_ends() {
+        for request_id in ["e1", "e2"] {
+            let none = || cursor(json!([]));
+            let mock = Mock::new(vec![
+                begun(),
+                none(),
+                cursor(json!([being_deleted(4, 1, 5)])),
+                cursor(json!([0])),
+                cursor(json!([0])),
+                cursor(json!([0])),
+                none(),
+                stored_event(request_id),
+                none(),
+                ended("committed"),
+            ]);
+            let mut mock = mock.await;
+            let request = erase(request_id);
+            let receipt = decide(&mock.pool, request.clone()).await.unwrap();
+            let mut expected = delete_receipt(4, 1, 5, true);
+            expected["sequence"] = json!(7);
+            assert_eq!(receipt, expected);
+
+            let sent = sent(&mut mock);
+            assert_eq!(sent[7].0, format!("POST document/{EVENTS}"));
+            let event = &sent[7].1[0];
+            assert_eq!(event["_key"], event_key(request_id));
+            assert_eq!(event["operation"], "delete");
+            assert_eq!(event["workspace"], WS);
+            assert_eq!(event["caller"], json!(request.caller));
+            assert_eq!(event["receipt"], receipt);
+            // The next place of the chain, after the hash the workspace holds.
+            assert_eq!(event["sequence"], 7);
+            assert_eq!(event["previous_hash"], "h");
+            assert_eq!(event["event_hash"], event_hash(event));
+            assert_eq!(sent[8].1["query"], "REMOVE @key IN @@collection");
+            assert_eq!(
+                sent[8].1["bindVars"],
+                json!({"@collection": WORKSPACES, "key": WS})
+            );
         }
     }
 

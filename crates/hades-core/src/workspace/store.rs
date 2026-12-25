@@ -225,7 +225,7 @@ impl Call {
 
     /// Count one more event on `workspace`, and return the receipt and the
     /// event that holds it.
-    fn seal(&self, workspace: &mut Workspace, at: &str, extra: Value) -> (Value, Value) {
+    pub(super) fn seal(&self, workspace: &mut Workspace, at: &str, extra: Value) -> (Value, Value) {
         workspace.event_seq += 1;
         workspace.updated_at = at.into();
         let receipt = workspace.receipt(true, extra);

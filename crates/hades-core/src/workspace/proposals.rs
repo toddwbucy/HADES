@@ -426,10 +426,17 @@ pub(super) async fn list(
     let scope = match workspace {
         Some(id) => {
             // An empty page for a mistyped id would read as "nothing pending".
-            held_workspace(pool, id).await?;
+            let held = held_workspace(pool, id).await?;
+            // A delete erases them in batches, so a page would show some. The
+            // one `after` names can be gone, so it is not looked up (g8).
+            if held.deleting.is_some() {
+                return Ok(json!({
+                    "database": pool.database(), "proposals": [], "more": null,
+                }));
+            }
             bind["workspace"] = json!(id);
             bind["@workspaces"] = json!(WORKSPACES);
-            // A delete erases them in batches, so a page would show some.
+            // A delete can begin after that look.
             "FILTER p.workspace == @workspace \
              FOR w IN @@workspaces FILTER w._key == @workspace AND w.deleting == null "
         }
@@ -976,6 +983,25 @@ mod tests {
                 "workspace": WS, "limit": 101,
             })
         );
+    }
+
+    /// A batch of the delete can have erased the proposal a page ended with, so
+    /// `after` is not looked up. One reply: any further request would fail.
+    #[tokio::test]
+    async fn a_page_of_a_workspace_being_deleted_is_empty_whatever_it_follows() {
+        let deleting = json!({
+            "event": "k", "entries_erased": 0, "proposals_erased": 1, "events_erased": 0,
+        });
+        let row = workspace_row(json!({"discarded": true, "deleting": deleting}));
+        for after in [None, Some(format!("{WS}-p1"))] {
+            let mut mock = Mock::new(vec![cursor(json!([row]))]).await;
+            let operation = json!({"op": "proposals", "workspace": WS, "after": after});
+            assert_eq!(
+                ask(&mock.pool, operation).await.unwrap(),
+                json!({"proposals": [], "more": null, "database": "fixture"})
+            );
+            assert_eq!(seen(&mut mock), ["POST cursor"]);
+        }
     }
 
     /// An empty page would read as "nothing pending". The workspace is asked
