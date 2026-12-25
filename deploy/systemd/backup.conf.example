@@ -35,4 +35,5 @@ HADES_BACKUP_DUMP_TIMEOUT_MIN=120
 # The command the alert runs, with one line on its stdin. Unset by default: a
 # failure then shows only on this host.
 # It is split into words as a shell would split them, and no shell runs it.
+# It runs in the alert unit's sandbox: nothing under /home, /root or /run/user, no write outside its private /tmp.
 # HADES_BACKUP_NOTIFY=/usr/local/bin/notify-owner

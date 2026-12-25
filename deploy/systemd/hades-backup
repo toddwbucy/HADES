@@ -2121,7 +2121,8 @@ def command_alert(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     log(line)
     if cfg.refused:
         # After the line, so the journal has it, and before any command: also one
-        # from the environment, where systemd may have put that same file's.
+        # from the environment. No unit loads the settings file, but a person who
+        # runs this by hand can name another file or carry a setting there.
         raise Refused(cfg.refused)
     if cfg.notify is None:
         return True, {"line": line, "sent": False}

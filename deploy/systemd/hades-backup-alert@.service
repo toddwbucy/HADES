@@ -11,9 +11,9 @@
 # this has to report. No PrivateNetwork= and no RestrictAddressFamilies=: the
 # notify command may need the network.
 #
-# The notify command runs inside the sandbox below: nothing under /home, no
-# writes outside its private /tmp, and no setuid or setgid helper, which rules
-# out a local mail queue.
+# The notify command runs inside the sandbox below: nothing under /home, /root
+# or /run/user, no writes outside its private /tmp, and no setuid or setgid
+# helper, which rules out a local mail queue.
 
 [Unit]
 Description=Report a failed HADES backup unit (%i)
@@ -24,6 +24,10 @@ Type=oneshot
 # looking at its owner or mode, and the environment wins over the file, so a
 # file the script refuses could still name the command that runs here as root.
 ExecStart=/usr/local/bin/hades-backup alert %i
+# The script limits the notify command to 60 seconds, but reading the status
+# from a disk that hangs has no limit of its own, and an alert that hangs says
+# nothing and absorbs the next one (s33).
+TimeoutStartSec=5min
 
 # It runs a command as root, so it gets no new privilege and cannot change the
 # system (s33).

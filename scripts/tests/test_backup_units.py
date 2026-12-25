@@ -99,6 +99,22 @@ class BackupUnitsTest(unittest.TestCase):
         self.assertEqual(alert["ProtectSystem"], "strict")
         for key in ("NoNewPrivileges", "ProtectHome", "PrivateTmp"):
             self.assertEqual(alert[key], "true", key)
+        # A oneshot has no limit by itself, and reading a hung disk has none either (s33).
+        self.assertEqual(alert["TimeoutStartSec"], "5min")
+
+    def test_the_alert_raises_no_alert_of_its_own_and_keeps_the_network(self):
+        keys = [line.partition("=")[0].strip() for line in lines("hades-backup-alert@.service")]
+        self.assertNotIn("OnFailure", keys)                    # no alert about an alert
+        self.assertNotIn("RestrictAddressFamilies", keys)      # the notify command may need the network
+        self.assertNotIn("PrivateNetwork", keys)
+
+    def test_no_unit_repeats_a_section_or_a_key(self):
+        # unit() keeps the last of a repeated key, while systemd adds to a list such
+        # as ReadWritePaths=: a wider line above the right one would pass unseen (s33).
+        for name in UNITS:
+            parser = configparser.ConfigParser(interpolation=None, strict=True)
+            parser.optionxform = str
+            parser.read_string((DEPLOY / name).read_text())
 
     def test_the_settings_have_one_reader_and_it_is_the_script(self):
         # systemd would load the file without its owner and mode check, and the
@@ -121,7 +137,8 @@ class BackupUnitsTest(unittest.TestCase):
         self.assertEqual(unit("hades-backup-check.timer")["Install"]["WantedBy"], "timers.target")
 
     def test_no_unit_hides_the_real_owners_of_the_folders(self):
-        # In a private user namespace root's folders read as nobody's, and every run refuses.
+        # In a private user namespace root has no capabilities on the host, so it could
+        # no longer pass file modes, for example on ArangoDB's socket (s33).
         for name in UNITS:
             self.assertFalse([line for line in lines(name) if line.startswith("PrivateUsers")], name)
 

@@ -17,8 +17,9 @@ Documentation=https://github.com/toddwbucy/HADES
 After=arangodb3.service hades-backup.service
 OnFailure=hades-backup-alert@%n.service
 
-# No PrivateUsers= (s33): the script checks who owns every folder from / to the
-# backup folder, and in a private user namespace they would read as nobody.
+# No PrivateUsers= (s33): root would still be root inside, but the process would
+# hold no capabilities on the host, so root could no longer pass file modes, for
+# example on ArangoDB's socket, which root does not own.
 [Service]
 Type=oneshot
 # No EnvironmentFile= (s33): it would pass by the script's owner and mode check

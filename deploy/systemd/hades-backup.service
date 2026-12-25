@@ -15,14 +15,25 @@
 # backup.conf.example.
 #
 # The backup folder has to exist before the first run: root, mode 0700, and by
-# default a mount point of its own. A HADES_BACKUP_DIR other than
-# /var/backups/hades also needs a drop-in here for RequiresMountsFor= and
-# ReadWritePaths=, because this unit cannot read them from the settings file.
+# default a mount point of its own.
 #
-# The script goes to /usr/local/bin/hades-backup. The units:
+# A HADES_BACKUP_DIR other than /var/backups/hades also needs a drop-in here,
+# because this unit cannot read it from the settings file. The drop-in sets
+# RequiresMountsFor= for the new path, and ReadWritePaths= first empty and then
+# the new path: it would otherwise add to the list, and the old path, if it
+# does not exist, fails the unit at start. A folder under /home or /root cannot
+# be used, because ProtectHome=true hides both.
+#
+# The script goes to /usr/local/bin/hades-backup. The units, in this order:
 #
 #   install -m 0644 hades-backup*.service hades-backup*.timer /etc/systemd/system/
-#   systemctl daemon-reload && systemctl enable --now hades-backup.timer hades-backup-check.timer
+#   systemctl daemon-reload
+#   systemctl enable --now hades-backup.timer
+#   systemctl start hades-backup.service      (then look at how it ended)
+#   systemctl enable --now hades-backup-check.timer
+#
+# The check timer comes last because, enabled on a host that has been up more
+# than 20 minutes, it fires at once and would find no backup.
 
 [Unit]
 Description=HADES backup of every ArangoDB database
@@ -34,8 +45,9 @@ RequiresMountsFor=/var/backups/hades
 # Any exit but 0, and a timeout, starts the alert: a partial run is a failure (s33).
 OnFailure=hades-backup-alert@%n.service
 
-# No PrivateUsers= (s33): the script checks who owns every folder from / to the
-# backup folder, and in a private user namespace they would read as nobody.
+# No PrivateUsers= (s33): root would still be root inside, but the process would
+# hold no capabilities on the host, so root could no longer pass file modes, for
+# example on ArangoDB's socket, which root does not own.
 [Service]
 Type=oneshot
 # No EnvironmentFile= for /etc/hades/backup.conf (s33): systemd would load it
