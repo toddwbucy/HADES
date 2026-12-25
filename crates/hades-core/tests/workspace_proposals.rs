@@ -1938,6 +1938,379 @@ async fn a_request_id_cannot_start_two_deletes() {
     .await;
 }
 
+/// A `field` draft: one statement for a list of the note `note` (s53).
+fn statement(note: &str, field: &str, text: &str) -> Value {
+    json!({"kind": "field", "node": row_of(note), "field": field, "text": text})
+}
+
+/// The statement as the note holds it, proposed by the agent and committed by
+/// the person.
+fn held_statement(proposal: &str, text: &str, entry: Value) -> Value {
+    json!({
+        "text": text, "entry": entry, "proposal": proposal,
+        "proposed_by": agent(), "committed_by": person(),
+    })
+}
+
+/// A whole row of the notes, `_rev` included, so a rewrite with equal fields
+/// shows.
+async fn note_row(pool: &ArangoPool, key: &str) -> Value {
+    crud::get_document(pool, "notes_nodes", key).await.unwrap()
+}
+
+/// Set one field of a note as somebody other than HADES would. Null takes it
+/// off the row.
+async fn plant(pool: &ArangoPool, note: &str, field: &str, value: Value) {
+    let planted = aql(
+        pool,
+        "FOR r IN @@collection FILTER r._key == @key \
+         UPDATE r WITH {[@field]: @value} IN @@collection OPTIONS {keepNull: false} RETURN 1",
+        json!({"@collection": "notes_nodes", "key": note, "field": field, "value": value}),
+    )
+    .await;
+    assert_eq!(planted, Some(json!(1)));
+}
+
+#[tokio::test]
+async fn a_field_commit_changes_one_list_and_nothing_else() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        add(&pool, "a1", &ws, json!([{"kind": "note", "text": "t"}])).await;
+        let entry = format!("{ws}-1");
+        let own = json!({
+            "kind": "node", "label": "Claim", "type": "claim", "text": "body",
+            "is": [{"text": "measured", "entry": entry}], "is_not": [{"text": "proven"}],
+            "evidence": [entry],
+            "links": [{"to": "documents/paper-1", "relation": "found_in"}],
+            "inferred": true, "rationale": "r",
+        });
+        let note = committed(&pool, &ws, "1", own).await;
+        let other = committed(&pool, &ws, "2", node("Other")).await;
+        let (mut before, others) = (note_row(&pool, &note).await, note_row(&pool, &other).await);
+        assert_eq!(before["type"], "claim");
+        assert!(others.get("type").is_none());
+
+        let mut draft = statement(&note, "is_not", "a proof");
+        draft["evidence"] = json!([entry]);
+        propose(&pool, agent(), "p3", &ws, draft).await;
+        let id = format!("{ws}-p3");
+        assert_eq!(note_row(&pool, &note).await, before);
+        let receipt = commit(&pool, "c3", &id, 1).await.unwrap();
+        assert_eq!(receipt["created_ids"], json!([]));
+        assert_eq!(receipt["changed_ids"], json!([row_of(&note)]));
+
+        let mut after = note_row(&pool, &note).await;
+        let list = after["is_not"].as_array_mut().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list.pop(),
+            Some(held_statement(&id, "a proof", json!(entry)))
+        );
+        assert_ne!(after["_rev"], before["_rev"]);
+        before["_rev"] = after["_rev"].clone();
+        assert_eq!(after, before);
+        assert_eq!(note_row(&pool, &other).await, others);
+        assert_eq!(count(&pool, "notes_nodes").await, 2);
+        assert_eq!(count(&pool, "notes_edges").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_field_commit_sent_twice_adds_one_statement() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", node("Claim")).await;
+        propose(&pool, agent(), "p2", &ws, statement(&note, "is", "one")).await;
+        propose(&pool, agent(), "p3", &ws, statement(&note, "is", "two")).await;
+        let (first, second) = (format!("{ws}-p2"), format!("{ws}-p3"));
+
+        let receipt = commit(&pool, "c2", &first, 1).await.unwrap();
+        assert_eq!(receipt["changed"], true);
+        let once = note_row(&pool, &note).await;
+        assert_eq!(commit(&pool, "c2", &first, 1).await.unwrap(), receipt);
+        let again = commit(&pool, "c9", &first, 1).await.unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["changed_ids"], receipt["changed_ids"]);
+        assert_eq!(note_row(&pool, &note).await, once);
+
+        let (one, other) = tokio::join!(
+            commit(&pool, "c3", &second, 1),
+            commit(&pool, "c4", &second, 1),
+        );
+        let (one, other) = (one.unwrap(), other.unwrap());
+        assert_ne!(one["changed"], other["changed"]);
+        assert_eq!(one["changed_ids"], other["changed_ids"]);
+        assert_eq!(
+            note_row(&pool, &note).await["is"],
+            json!([
+                held_statement(&first, "one", Value::Null),
+                held_statement(&second, "two", Value::Null),
+            ])
+        );
+        // The note, and each statement once.
+        assert_eq!(events(&pool, &ws, "commit").await, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_note_from_kg_add_node_takes_no_statement() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let mine = json!({"graph": "notes", "key": "mine", "data": {"label": "Mine", "is": []}});
+        call(&pool, "kg.add_node", mine).await;
+        propose(&pool, agent(), "p1", &ws, statement("mine", "is", "small")).await;
+        let id = format!("{ws}-p1");
+        let before = (note_row(&pool, "mine").await, counts(&pool).await);
+        conflict(
+            commit(&pool, "c1", &id, 1).await,
+            "note 'notes_nodes/mine' was not made by a workspace commit, and a field draft adds a statement only to one that was",
+        );
+        assert_eq!((note_row(&pool, "mine").await, counts(&pool).await), before);
+        assert_eq!(status(&pool, &id).await, "pending");
+    })
+    .await;
+}
+
+/// What somebody else put where a list belongs is not lost, and a list that is
+/// not there counts as an empty one.
+#[tokio::test]
+async fn a_statement_goes_only_into_a_list() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", node("Claim")).await;
+        propose(&pool, agent(), "p2", &ws, statement(&note, "is", "small")).await;
+        let id = format!("{ws}-p2");
+        let no_list = format!(
+            "the is field of note 'notes_nodes/{note}' is not a list, and a statement is held only in a list"
+        );
+        plant(&pool, &note, "is", json!("plain words")).await;
+        let before = (note_row(&pool, &note).await, counts(&pool).await);
+        conflict(commit(&pool, "c2", &id, 1).await, &no_list);
+        conflict(retract(&pool, "x1", &note, 1).await, &no_list);
+        assert_eq!((note_row(&pool, &note).await, counts(&pool).await), before);
+
+        plant(&pool, &note, "is", Value::Null).await;
+        assert!(note_row(&pool, &note).await.get("is").is_none());
+        commit(&pool, "c2", &id, 1).await.unwrap();
+        assert_eq!(
+            note_row(&pool, &note).await["is"],
+            json!([held_statement(&id, "small", Value::Null)])
+        );
+
+        plant(&pool, &note, "is", json!({"0": "plain"})).await;
+        conflict(retract(&pool, "x2", &id, 1).await, &no_list);
+        assert_eq!(status(&pool, &id).await, "committed");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_field_retract_takes_out_its_one_statement() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let own = json!({"kind": "node", "label": "Claim", "is": [{"text": "own"}]});
+        let note = committed(&pool, &ws, "1", own).await;
+        let mut before = note_row(&pool, &note).await;
+        let first = committed(&pool, &ws, "2", statement(&note, "is", "one")).await;
+        let second = committed(&pool, &ws, "3", statement(&note, "is", "two")).await;
+
+        let receipt = retract(&pool, "x1", &first, 1).await.unwrap();
+        assert_eq!(receipt["removed_ids"], json!([]));
+        assert_eq!(receipt["changed_ids"], json!([row_of(&note)]));
+        assert_eq!(receipt["already_gone"], json!([]));
+        let mut after = note_row(&pool, &note).await;
+        assert_eq!(
+            after["is"].as_array_mut().unwrap().pop(),
+            Some(held_statement(&second, "two", Value::Null))
+        );
+        before["_rev"] = after["_rev"].clone();
+        assert_eq!(after, before);
+
+        // A new request changes nothing.
+        let row = note_row(&pool, &note).await;
+        let again = retract(&pool, "x2", &first, 1).await.unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["changed_ids"], json!([]));
+        assert_eq!(again["already_gone"], json!([row_of(&note)]));
+        assert_eq!(note_row(&pool, &note).await, row);
+
+        // The statement was taken out by hand, and for a third the whole note.
+        plant(&pool, &note, "is", json!([])).await;
+        let receipt = retract(&pool, "x3", &second, 1).await.unwrap();
+        assert_eq!(receipt["changed_ids"], json!([]));
+        assert_eq!(receipt["already_gone"], json!([row_of(&note)]));
+        let third = committed(&pool, &ws, "4", statement(&note, "is_not", "three")).await;
+        crud::delete_document(&pool, "notes_nodes", &note)
+            .await
+            .unwrap();
+        let receipt = retract(&pool, "x4", &third, 1).await.unwrap();
+        assert_eq!(receipt["changed"], true);
+        assert_eq!(receipt["already_gone"], json!([row_of(&note)]));
+        assert_eq!(status(&pool, &third).await, "retracted");
+    })
+    .await;
+}
+
+/// The statement comes from another workspace, whose delete it holds back.
+#[tokio::test]
+async fn a_note_with_anothers_statement_is_not_retracted() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let second = create(&pool, "r2").await;
+        for (n, field) in [(1, "is"), (2, "is_not")] {
+            let request = |what: &str| format!("{what}{n}");
+            let own = json!({"kind": "node", "label": "Claim", field: [{"text": "own"}]});
+            let note = committed(&pool, &ws, &request("n"), own).await;
+            let draft = statement(&note, field, "small");
+            let added = committed(&pool, &second, &request("f"), draft).await;
+            let before = (note_row(&pool, &note).await, counts(&pool).await);
+            conflict(
+                retract(&pool, &request("x"), &note, 1).await,
+                &format!(
+                    "note 'notes_nodes/{note}' holds a statement of proposal '{added}', and retract removes no note that another proposal added to"
+                ),
+            );
+            assert_eq!((note_row(&pool, &note).await, counts(&pool).await), before);
+
+            discard(&pool, &request("d"), &second).await;
+            conflict(
+                delete(&pool, &request("e"), &second).await,
+                &format!(
+                    "workspace '{second}' holds committed proposal '{added}', and delete erases no history behind rows in the graph"
+                ),
+            );
+            let restore = json!({"op": "restore", "workspace": second});
+            write(&pool, person(), &request("o"), restore).await;
+
+            retract(&pool, &request("y"), &added, 1).await.unwrap();
+            let receipt = retract(&pool, &request("x"), &note, 1).await.unwrap();
+            assert_eq!(receipt["removed_ids"], json!([row_of(&note)]));
+            assert_eq!(receipt["changed_ids"], json!([]));
+        }
+        assert_eq!(count(&pool, "notes_nodes").await, 0);
+    })
+    .await;
+}
+
+/// As `a_commit_broken_part_way_leaves_no_row`: the event is the last write.
+#[tokio::test]
+async fn a_field_commit_broken_part_way_leaves_the_note() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", node("Claim")).await;
+        propose(&pool, agent(), "p2", &ws, statement(&note, "is", "small")).await;
+        let id = format!("{ws}-p2");
+        let before = (note_row(&pool, &note).await, counts(&pool).await);
+        refuse_events(&pool, "commit").await;
+        let broken = commit(&pool, "c2", &id, 1).await.unwrap_err();
+        assert!(
+            broken
+                .to_string()
+                .contains("hades_ws_events did not store every row"),
+            "{broken}"
+        );
+        assert_eq!((note_row(&pool, &note).await, counts(&pool).await), before);
+        assert_eq!(status(&pool, &id).await, "pending");
+
+        set_schema(&pool, EVENTS, Value::Null).await;
+        commit(&pool, "c2", &id, 1).await.unwrap();
+        assert_eq!(
+            note_row(&pool, &note).await["is"],
+            json!([held_statement(&id, "small", Value::Null)])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_forty_first_statement_is_refused() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", node("Claim")).await;
+        let own = json!({"text": "own", "proposal": note});
+        plant(&pool, &note, "is", json!(vec![own; 39])).await;
+        for n in [2, 3] {
+            let draft = statement(&note, "is", &format!("s{n}"));
+            propose(&pool, agent(), &format!("p{n}"), &ws, draft).await;
+        }
+        // One place is left, and two commits want it at once.
+        let ids = [format!("{ws}-p2"), format!("{ws}-p3")];
+        let (first, second) = tokio::join!(
+            commit(&pool, "c2", &ids[0], 1),
+            commit(&pool, "c3", &ids[1], 1),
+        );
+        let (won, lost, refused) = match (first, second) {
+            (Ok(_), refused) => (&ids[0], &ids[1], refused),
+            (refused, Ok(_)) => (&ids[1], &ids[0], refused),
+            (first, second) => panic!("neither commit passed: {first:?}, {second:?}"),
+        };
+        let full = format!(
+            "the is list of note 'notes_nodes/{note}' holds 40 statements, the most it can hold"
+        );
+        conflict(refused, &full);
+        let row = note_row(&pool, &note).await;
+        let list = row["is"].as_array().unwrap();
+        assert_eq!(list.len(), 40);
+        assert_eq!(list[39]["proposal"], json!(won));
+        assert_eq!(status(&pool, lost).await, "pending");
+        conflict(commit(&pool, "c4", lost, 1).await, &full);
+        assert_eq!(note_row(&pool, &note).await, row);
+
+        // Each list has its own limit, and a retract makes room.
+        committed(&pool, &ws, "5", statement(&note, "is_not", "other")).await;
+        retract(&pool, "x1", won, 1).await.unwrap();
+        commit(&pool, "c6", lost, 1).await.unwrap();
+        let row = note_row(&pool, &note).await;
+        assert_eq!(row["is"].as_array().unwrap().len(), 40);
+        assert_eq!(row["is"][39]["proposal"], json!(lost));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_proposal_takes_no_decision() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        propose(&pool, agent(), "p1", &ws, node("Claim")).await;
+        let id = format!("{ws}-p1");
+        aql(
+            &pool,
+            "UPDATE @key WITH {status: \"withdrawn\"} IN @@proposals RETURN 1",
+            json!({"@proposals": PROPOSALS, "key": id}),
+        )
+        .await
+        .unwrap();
+        let refusal = |operation: &str| {
+            format!("proposal '{id}' is withdrawn, and {operation} takes a pending proposal")
+        };
+        let before = counts(&pool).await;
+        conflict(commit(&pool, "c1", &id, 1).await, &refusal("commit"));
+        conflict(
+            decline(&pool, "x1", &id, 1, "no").await,
+            &refusal("decline"),
+        );
+        let other = node("Other");
+        conflict(
+            try_revise(&pool, agent(), "v1", &id, 1, other).await,
+            &refusal("revise"),
+        );
+        assert_eq!(counts(&pool).await, before);
+        assert_eq!(
+            pages(&pool, json!({"status": "withdrawn"})).await,
+            [[id.clone()]]
+        );
+        assert_eq!(proposals(&pool, json!({})).await["proposals"], json!([]));
+
+        // It does not hold back a delete.
+        discard(&pool, "d1", &ws).await;
+        let receipt = delete(&pool, "e1", &ws).await.unwrap();
+        assert_eq!(receipt["finished"], true);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_pending_edge_to_a_retracted_note_is_refused() {
     with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {

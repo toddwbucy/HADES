@@ -8,16 +8,21 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{check_entry_id, check_text, invalid, is_name_byte};
 use crate::dispatch::{HandlerError, kg_endpoint, kg_names};
+use crate::palette::Field;
 
 pub const DEFAULT_GRAPH: &str = "notes";
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
 pub const MAX_EVIDENCE: usize = 10;
 pub const MAX_LINKS: usize = 10;
 pub const MAX_STATEMENTS: usize = 20;
+/// Statements in one list of a committed note, its own and those that `field`
+/// commits added (s53).
+pub const MAX_NOTE_STATEMENTS: usize = 40;
 /// A statement, a rationale, a decline reason, a link's text.
 pub const MAX_LINE_BYTES: usize = 2_000;
 pub const MAX_NODE_LABEL_BYTES: usize = 200;
 pub const MAX_RELATION_BYTES: usize = 64;
+pub const MAX_TYPE_BYTES: usize = 64;
 
 /// What a proposal would write. Tagged by kind, and open: a later goal adds a
 /// variant and one arm in each method here and in `decide.rs` (g8).
@@ -26,6 +31,7 @@ pub const MAX_RELATION_BYTES: usize = 64;
 pub enum Draft {
     Node(NodeDraft),
     Edge(EdgeDraft),
+    Field(FieldDraft),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +40,10 @@ pub struct NodeDraft {
     #[serde(default = "default_graph")]
     pub graph: String,
     pub label: String,
+    /// Left out when absent, so a draft without one is stored, and compared by
+    /// a revise, as before this field (s53).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub note_type: Option<String>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -66,6 +76,21 @@ pub struct EdgeDraft {
     pub inferred: bool,
     #[serde(default)]
     pub rationale: Option<String>,
+}
+
+/// One statement for a note that a workspace commit made. It is the one draft
+/// whose commit changes a row in place of writing one (s53).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldDraft {
+    #[serde(default = "default_graph")]
+    pub graph: String,
+    /// The committed note, as `NAME_nodes/KEY`.
+    pub node: String,
+    pub field: Field,
+    pub text: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 // The doc comments on the fields of `DraftStatement` and `DraftLink` become
@@ -104,6 +129,7 @@ impl Draft {
         match self {
             Self::Node(_) => "node",
             Self::Edge(_) => "edge",
+            Self::Field(_) => "field",
         }
     }
 
@@ -112,6 +138,7 @@ impl Draft {
         match self {
             Self::Node(node) => &node.graph,
             Self::Edge(edge) => &edge.graph,
+            Self::Field(field) => &field.graph,
         }
     }
 
@@ -119,6 +146,7 @@ impl Draft {
         match self {
             Self::Node(node) => &node.evidence,
             Self::Edge(edge) => &edge.evidence,
+            Self::Field(field) => &field.evidence,
         }
     }
 
@@ -137,6 +165,7 @@ impl Draft {
         match self {
             Self::Node(node) => node.check(workspace),
             Self::Edge(edge) => edge.check(workspace),
+            Self::Field(field) => field.check(workspace),
         }
     }
 
@@ -154,6 +183,7 @@ impl Draft {
                 ("draft.from".into(), edge.from.clone()),
                 ("draft.to".into(), edge.to.clone()),
             ],
+            Self::Field(field) => vec![("draft.node".into(), field.node.clone())],
         }
     }
 }
@@ -162,6 +192,9 @@ impl NodeDraft {
     fn check(&self, workspace: &str) -> Result<(), HandlerError> {
         let nodes = check_graph(&self.graph)?;
         check_filled("draft.label", &self.label, MAX_NODE_LABEL_BYTES)?;
+        if let Some(note_type) = &self.note_type {
+            check_type(note_type)?;
+        }
         check_text("draft.text", &self.text)?;
         check_evidence(workspace, &self.evidence)?;
         check_statements("draft.is", &self.is, &self.evidence)?;
@@ -188,6 +221,27 @@ impl EdgeDraft {
         check_text("draft.text", &self.text)?;
         check_evidence(workspace, &self.evidence)?;
         check_rationale(self.inferred, self.rationale.as_deref())
+    }
+}
+
+impl FieldDraft {
+    fn check(&self, workspace: &str) -> Result<(), HandlerError> {
+        let nodes = check_graph(&self.graph)?;
+        // An edge may end at a document or a code file too. Only a note holds
+        // statements.
+        let is_note = self
+            .node
+            .split_once('/')
+            .is_some_and(|(collection, _)| collection == nodes)
+            && kg_endpoint(&self.graph, &nodes, "draft.node", &self.node).is_ok();
+        if !is_note {
+            return Err(invalid(
+                "draft.node",
+                format!("a field draft names a note as {nodes}/KEY"),
+            ));
+        }
+        check_filled("draft.text", &self.text, MAX_LINE_BYTES)?;
+        check_evidence(workspace, &self.evidence)
     }
 }
 
@@ -255,6 +309,17 @@ fn check_statements(
 fn check_filled(name: &str, text: &str, max: usize) -> Result<(), HandlerError> {
     if text.trim().is_empty() || text.len() > max {
         return Err(invalid(name, format!("1 to {max} bytes")));
+    }
+    Ok(())
+}
+
+fn check_type(note_type: &str) -> Result<(), HandlerError> {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+    if !(1..=MAX_TYPE_BYTES).contains(&note_type.len()) || !note_type.bytes().all(plain) {
+        return Err(invalid(
+            "draft.type",
+            format!("1 to {MAX_TYPE_BYTES} lowercase letters, digits and underscores"),
+        ));
     }
     Ok(())
 }
@@ -444,6 +509,7 @@ mod tests {
             let graph = match &draft {
                 Draft::Node(node) => &node.graph,
                 Draft::Edge(edge) => &edge.graph,
+                Draft::Field(field) => &field.graph,
             };
             assert_eq!(graph, "notes");
             assert_eq!(serde_json::to_value(&draft).unwrap()["graph"], "notes");
@@ -735,10 +801,135 @@ mod tests {
 
     #[test]
     fn a_kind_that_is_not_held_is_refused_at_parse() {
-        for kind in ["field", "workspace"] {
-            let error = check(json!({"kind": kind, "label": "Claim"})).unwrap_err();
+        let error = check(json!({"kind": "workspace", "label": "Claim"})).unwrap_err();
+        assert!(error.contains("unknown variant `workspace`"), "{error}");
+    }
+
+    #[test]
+    fn a_type_is_optional_and_checked() {
+        let typed = |note_type: &str| node(json!({"type": note_type}));
+        for good in ["claim", "a", "claim_2", "0", &"x".repeat(64)] {
+            assert_eq!(check(typed(good)), Ok(()), "{good}");
+            let draft: Draft = serde_json::from_value(typed(good)).unwrap();
+            assert_eq!(serde_json::to_value(&draft).unwrap()["type"], good);
+        }
+        assert_eq!(check(node(json!({}))), Ok(()));
+        for bad in ["", "Claim", "a b", "a-b", "é", &"x".repeat(65)] {
+            refused(
+                typed(bad),
+                "draft.type",
+                "1 to 64 lowercase letters, digits and underscores",
+            );
+        }
+        let error = check(edge(json!({"type": "claim"}))).unwrap_err();
+        assert!(error.contains("unknown field `type`"), "{error}");
+    }
+
+    /// A stored draft and an equal revise compare as they did before `type`.
+    #[test]
+    fn a_draft_with_no_type_serializes_as_before() {
+        for (draft, text) in [
+            (
+                node(json!({})),
+                r#"{"kind":"node","graph":"notes","label":"Claim","text":"","is":[],"is_not":[],"evidence":[],"links":[],"inferred":false,"rationale":null}"#,
+            ),
+            (
+                edge(json!({})),
+                r#"{"kind":"edge","graph":"notes","from":"documents/a","to":"documents/b","relation":"matches","text":"","evidence":[],"inferred":false,"rationale":null}"#,
+            ),
+        ] {
+            let draft: Draft = serde_json::from_value(draft).unwrap();
+            assert_eq!(serde_json::to_string(&draft).unwrap(), text);
+        }
+    }
+
+    fn field(extra: Value) -> Value {
+        let mut draft = json!({
+            "kind": "field", "node": "notes_nodes/n", "field": "is", "text": "small",
+        });
+        draft
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        draft
+    }
+
+    #[test]
+    fn a_field_draft_names_a_note_of_its_graph() {
+        for (list, held) in [("is", Field::Is), ("is_not", Field::IsNot)] {
+            let draft = field(json!({"field": list, "evidence": [entry(1)]}));
+            assert_eq!(check(draft.clone()), Ok(()));
+            let draft: Draft = serde_json::from_value(draft).unwrap();
+            assert_eq!(draft.kind(), "field");
+            assert_eq!(draft.graph(), "notes");
+            assert_eq!(draft.evidence(), [entry(1)]);
+            assert_eq!(
+                draft.ends(),
+                [("draft.node".to_string(), "notes_nodes/n".to_string())]
+            );
+            // The card on the page reads these names.
+            assert_eq!(
+                serde_json::to_string(&draft).unwrap(),
+                format!(
+                    r#"{{"kind":"field","graph":"notes","node":"notes_nodes/n","field":"{list}","text":"small","evidence":["{WS}-1"]}}"#
+                )
+            );
+            let Draft::Field(draft) = draft else {
+                panic!("a field draft parsed as another kind");
+            };
+            assert_eq!(draft.field, held);
+        }
+        for bad in [
+            "documents/a",
+            "other_nodes/n",
+            "notes_edges/e",
+            "notes_nodes",
+            "notes_nodes/",
+            "notes_nodes/a/b",
+            "",
+        ] {
+            refused(
+                field(json!({"node": bad})),
+                "draft.node",
+                "a field draft names a note as notes_nodes/KEY",
+            );
+        }
+        // The node collection follows the draft's own graph.
+        let other = json!({"graph": "other", "node": "other_nodes/n"});
+        assert_eq!(check(field(other)), Ok(()));
+        refused(
+            field(json!({"graph": "other"})),
+            "draft.node",
+            "a field draft names a note as other_nodes/KEY",
+        );
+        refused(
+            field(json!({"graph": "a-b"})),
+            "draft.graph",
+            "use 1–48 ASCII letters, digits, or underscores, starting with a letter",
+        );
+    }
+
+    #[test]
+    fn a_field_draft_holds_one_statement_and_nothing_else() {
+        assert_eq!(check(field(json!({"text": "x".repeat(2_000)}))), Ok(()));
+        for text in [String::new(), " \n".into(), "x".repeat(2_001)] {
+            refused(
+                field(json!({"text": text})),
+                "draft.text",
+                "1 to 2000 bytes",
+            );
+        }
+        refused(
+            field(json!({"evidence": [entry(1), entry(1)]})),
+            "draft.evidence",
+            "at most 10 entries, each named once",
+        );
+        let error = check(field(json!({"field": "label"}))).unwrap_err();
+        assert!(error.contains("unknown variant `label`"), "{error}");
+        for name in ["_key", "_hades", "proposal", "entry", "committed_by", "is"] {
+            let error = check(field(json!({name: "x"}))).unwrap_err();
             assert!(
-                error.contains(&format!("unknown variant `{kind}`")),
+                error.contains(&format!("unknown field `{name}`")),
                 "{error}"
             );
         }

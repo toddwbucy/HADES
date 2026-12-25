@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::draft::{Draft, DraftStatement, EdgeDraft, NodeDraft};
+use super::draft::{Draft, DraftStatement, EdgeDraft, FieldDraft, MAX_NOTE_STATEMENTS, NodeDraft};
 use super::model::*;
 use super::proposals::{Proposal, check_pending, check_standing, copy_entry};
 use super::store::{
@@ -20,16 +20,28 @@ use super::store::{
 use crate::db::crud::{self, CollectionInfo};
 use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::{HandlerError, kg_edge_row, kg_names, kg_node_row};
+use crate::palette::Field;
 
 // ---------------------------------------------------------------------------
 // The rows
 // ---------------------------------------------------------------------------
 
-/// The rows one commit writes, each a full document with its `_key`.
+/// What one commit writes: rows, each a full document with its `_key`, and
+/// statements for notes that are there already.
 #[derive(Debug)]
 pub(super) struct GraphRows {
     pub nodes: Vec<Value>,
     pub edges: Vec<Value>,
+    pub statements: Vec<Statement>,
+}
+
+/// One statement for a list of a committed note (s53).
+#[derive(Debug)]
+pub(super) struct Statement {
+    /// The note, as `NAME_nodes/KEY`.
+    pub node: String,
+    pub field: Field,
+    pub row: Value,
 }
 
 /// What a commit of `proposal` writes. Reads no database.
@@ -63,25 +75,33 @@ impl Draft {
         match self {
             Self::Node(node) => node.rows(proposal, committed_by, stamp),
             Self::Edge(edge) => edge.rows(proposal, stamp),
+            Self::Field(field) => Ok(field.rows(proposal, committed_by)),
         }
     }
 
     /// The collections this kind's commit writes and reads. Outside the
-    /// transaction. Both kinds write rows of one authored graph. A graph that
+    /// transaction. Every kind writes rows of one authored graph. A graph that
     /// was dropped is refused and not made again: the person read a proposal
     /// for the graph that was there.
     pub(super) async fn prepare_commit(&self, pool: &ArangoPool) -> Result<Prepared, HandlerError> {
         let (nodes, edges) = self.layout(pool).await?;
-        Ok(Prepared {
-            writes: vec![nodes, edges],
-            reads: vec!["documents".into(), "codebase_files".into()],
+        Ok(match self {
+            Self::Node(_) | Self::Edge(_) => Prepared {
+                writes: vec![nodes, edges],
+                reads: vec!["documents".into(), "codebase_files".into()],
+            },
+            Self::Field(_) => Prepared {
+                writes: vec![nodes],
+                reads: Vec::new(),
+            },
         })
     }
 
     /// The collections this kind's retract writes and reads. Outside the
     /// transaction. It writes those of the graph's two that still exist, and
     /// reads every other edge collection, because any of them can hold an edge
-    /// that ends at a row the commit wrote.
+    /// that ends at a row the commit wrote. A `field` commit wrote no row, so
+    /// its retract needs the notes alone.
     ///
     /// It does not ask for the graph. One that was dropped would otherwise hold
     /// its proposals back for good, and with them the delete of the workspace.
@@ -90,14 +110,18 @@ impl Draft {
         pool: &ArangoPool,
     ) -> Result<Prepared, HandlerError> {
         let (nodes, edges) = kg_names(self.graph())?;
+        let wrote_rows = match self {
+            Self::Node(_) | Self::Edge(_) => true,
+            Self::Field(_) => false,
+        };
         let mut prepared = Prepared::default();
         for held in crud::list_collections(&bounded(pool)?, true)
             .await
             .map_err(db_error)?
         {
-            if held.name == nodes || held.name == edges {
+            if held.name == nodes || (wrote_rows && held.name == edges) {
                 prepared.writes.push(held.name);
-            } else if held.collection_type == CollectionInfo::EDGE_TYPE {
+            } else if wrote_rows && held.collection_type == CollectionInfo::EDGE_TYPE {
                 prepared.reads.push(held.name);
             }
         }
@@ -113,22 +137,15 @@ impl NodeDraft {
         stamp: &Value,
     ) -> Result<GraphRows, HandlerError> {
         let key = &proposal.key;
-        // Each statement names its own source, because a later tool can put
-        // statements of several proposals on one node (g8).
         let statements = |list: &[DraftStatement]| -> Vec<Value> {
             list.iter()
                 .map(|statement| {
-                    json!({
-                        "text": statement.text,
-                        "entry": statement.entry,
-                        "proposal": key,
-                        "proposed_by": proposal.proposed_by,
-                        "committed_by": committed_by,
-                    })
+                    let entry = statement.entry.as_deref();
+                    statement_row(&statement.text, entry, proposal, committed_by)
                 })
                 .collect()
         };
-        let data = json!({
+        let mut data = json!({
             "label": self.label.trim(),
             "text": self.text,
             "is": statements(&self.is),
@@ -137,6 +154,9 @@ impl NodeDraft {
             "inferred": self.inferred,
             "rationale": self.rationale,
         });
+        if let Some(note_type) = &self.note_type {
+            data["type"] = json!(note_type);
+        }
         let (nodes, _) = kg_names(&self.graph)?;
         let from = format!("{nodes}/{key}");
         let edges = self
@@ -153,6 +173,7 @@ impl NodeDraft {
         Ok(GraphRows {
             nodes: vec![kg_node_row(key, &data, stamp.clone())?],
             edges,
+            statements: Vec::new(),
         })
     }
 }
@@ -165,7 +186,53 @@ impl EdgeDraft {
         Ok(GraphRows {
             nodes: Vec::new(),
             edges: vec![edge],
+            statements: Vec::new(),
         })
+    }
+}
+
+impl FieldDraft {
+    /// The statement alone. Its record of who and from what is its own, because
+    /// the stamp on the note is that of the note's commit (g10).
+    fn rows(&self, proposal: &Proposal, committed_by: &Caller) -> GraphRows {
+        // The highlight the proposal hangs on. A proposal that hangs on none
+        // came from the first entry it cites (s53).
+        let entry = proposal.entry.as_ref().or(self.evidence.first());
+        let entry = entry.map(String::as_str);
+        GraphRows {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            statements: vec![Statement {
+                node: self.node.clone(),
+                field: self.field,
+                row: statement_row(&self.text, entry, proposal, committed_by),
+            }],
+        }
+    }
+}
+
+/// One statement as a note holds it. It names its own source, because a note
+/// can hold statements of several proposals (g8).
+fn statement_row(
+    text: &str,
+    entry: Option<&str>,
+    proposal: &Proposal,
+    committed_by: &Caller,
+) -> Value {
+    json!({
+        "text": text,
+        "entry": entry,
+        "proposal": proposal.key,
+        "proposed_by": proposal.proposed_by,
+        "committed_by": committed_by,
+    })
+}
+
+/// The attribute of a note that holds the list, and its name in a refusal.
+fn list_name(field: Field) -> &'static str {
+    match field {
+        Field::Is => "is",
+        Field::IsNot => "is_not",
     }
 }
 
@@ -258,25 +325,35 @@ impl Tx {
         for (collection, rows) in &tables {
             self.check_free(id, collection, rows).await?;
         }
+        for statement in &rows.statements {
+            self.check_note(statement).await?;
+        }
 
         let mut created = Vec::new();
         for (collection, rows) in &tables {
             created.extend(self.insert_graph_rows(collection, rows).await?);
         }
+        let mut changed = Vec::new();
+        for statement in &rows.statements {
+            changed.push(self.add_statement(statement).await?);
+        }
         proposal.status = ProposalStatus::Committed;
         proposal.decided_by = Some(self.call.caller.clone());
         proposal.decided_at = Some(self.at.clone());
         proposal.created_ids = created;
+        proposal.changed_ids = changed;
         self.store_proposal(&proposal).await?;
         workspace.pending_proposals = workspace.pending_proposals.saturating_sub(1);
         workspace.committed_proposals += 1;
-        self.after_graph_change(&proposal.created_ids).await?;
+        let ids = [&proposal.created_ids[..], &proposal.changed_ids].concat();
+        self.after_graph_change(&ids).await?;
         self.finish(workspace, commit_receipt(&proposal)).await
     }
 
     /// The one place for work that follows a change of the graph (g8). It runs
     /// inside the transaction of a commit or a retract of any kind, after the
-    /// graph rows and before the event. `ids` are the rows written or removed.
+    /// graph rows and before the event. `ids` are the rows written, removed or
+    /// changed.
     /// g11's s56 marks its folder summary old here, and adds the collection it
     /// writes to `Prepared::writes`.
     pub(super) async fn after_graph_change(&self, ids: &[String]) -> Result<(), HandlerError> {
@@ -377,6 +454,93 @@ impl Tx {
         }
         Ok(ids)
     }
+
+    /// Refuse a statement for a note that no workspace commit made, or whose
+    /// list is full.
+    ///
+    /// ArangoDB judges the note and returns two yes or no and a number, because
+    /// a row somebody else wrote can be of any size. The transaction holds the
+    /// notes exclusively, so the number still stands when the statement goes in.
+    async fn check_note(&self, statement: &Statement) -> Result<(), HandlerError> {
+        let (node, field) = (&statement.node, list_name(statement.field));
+        let (collection, key) = note_place(node)?;
+        let found = self
+            .aql(
+                "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
+                 RETURN {ours: r._hades.source == \"workspace\" AND IS_STRING(r._hades.proposal), \
+                 list: statements == null OR IS_ARRAY(statements), \
+                 held: IS_ARRAY(statements) ? LENGTH(statements) : 0}",
+                json!({"@collection": collection, "key": key, "field": field}),
+            )
+            .await?;
+        let note = found.first().ok_or_else(|| missing(collection, key))?;
+        if note["ours"] != true {
+            return Err(HandlerError::Conflict(format!(
+                "note '{node}' was not made by a workspace commit, and a field draft adds a statement only to one that was"
+            )));
+        }
+        check_list(note, node, field)?;
+        if number(note, "held")? >= MAX_NOTE_STATEMENTS as u64 {
+            return Err(HandlerError::Conflict(format!(
+                "the {field} list of note '{node}' holds {MAX_NOTE_STATEMENTS} statements, the most it can hold"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append a statement to its list and return the note's id. `UPDATE` with
+    /// one attribute leaves every other one of the row as it is, and it replaces
+    /// a list and does not merge it.
+    async fn add_statement(&self, statement: &Statement) -> Result<String, HandlerError> {
+        let bind = json!({"field": list_name(statement.field), "statement": statement.row});
+        self.update_note(
+            &statement.node,
+            "PUSH(IS_ARRAY(r[@field]) ? r[@field] : [], @statement)",
+            bind,
+        )
+        .await
+    }
+
+    /// Set the list `@field` of a note to `list`, an expression over the note
+    /// `r`. `bind` holds the variables it uses.
+    async fn update_note(
+        &self,
+        node: &str,
+        list: &'static str,
+        mut bind: Value,
+    ) -> Result<String, HandlerError> {
+        let (collection, key) = note_place(node)?;
+        bind["@collection"] = json!(collection);
+        bind["key"] = json!(key);
+        let statement = format!(
+            "FOR r IN @@collection FILTER r._key == @key \
+             UPDATE r WITH {{[@field]: {list}}} IN @@collection RETURN NEW._id"
+        );
+        if self.aql(&statement, bind).await? != [json!(node)] {
+            return Err(db_error(ArangoError::Request(format!(
+                "{collection} did not store a statement of a workspace decision"
+            ))));
+        }
+        Ok(node.to_owned())
+    }
+}
+
+/// The collection and the key of a note. `check` has passed the id's shape.
+fn note_place(node: &str) -> Result<(&str, &str), HandlerError> {
+    node.split_once('/')
+        .ok_or_else(|| invalid("draft.node", "expected collection/key"))
+}
+
+/// Refuse a list that is another value. Adding to it would lose what somebody
+/// put there. `note` is what ArangoDB answered about it, where a list that is
+/// absent counts as an empty one (s53).
+fn check_list(note: &Value, node: &str, field: &str) -> Result<(), HandlerError> {
+    if note["list"] != true {
+        return Err(HandlerError::Conflict(format!(
+            "the {field} field of note '{node}' is not a list, and a statement is held only in a list"
+        )));
+    }
+    Ok(())
 }
 
 /// What a commit's receipt adds.
@@ -385,6 +549,7 @@ fn commit_receipt(proposal: &Proposal) -> Value {
         "proposal": proposal.key,
         "revision": proposal.revision,
         "created_ids": proposal.created_ids,
+        "changed_ids": proposal.changed_ids,
     })
 }
 
@@ -448,14 +613,14 @@ pub(super) async fn look_for_retract(
 }
 
 impl Tx {
-    /// Remove the rows a commit wrote, and no other. All of its reads that can
-    /// refuse come before the first write.
+    /// Remove the rows a commit wrote, or the statement it added, and no other.
+    /// All of its reads that can refuse come before the first write.
     pub(super) async fn retract(&self, id: &str, revision: u64) -> Result<Value, HandlerError> {
         let mut proposal = self.proposal(id).await?;
         let mut workspace = self.workspace(&proposal.workspace).await?;
         // As in `commit`.
         if proposal.status == ProposalStatus::Retracted && proposal.revision == revision {
-            return Ok(workspace.receipt(false, retract_receipt(&proposal, &[])));
+            return Ok(workspace.receipt(false, retract_receipt(&proposal, &[], &[])));
         }
         workspace.check_writable()?;
         check_standing(
@@ -475,8 +640,22 @@ impl Tx {
                 held.push((collection, self.stamped_rows(&proposal, collection).await?));
             }
         }
+        for (collection, ids) in &held {
+            if *collection == &nodes {
+                self.check_no_other_statement(id, collection, ids).await?;
+            }
+        }
         let rows: Vec<&String> = held.iter().flat_map(|(_, ids)| ids).collect();
         self.check_no_other_edge(&proposal, &edges, &rows).await?;
+        let added = match &proposal.draft {
+            Draft::Field(field)
+                if self.prepared.writes.contains(&nodes)
+                    && self.holds_statement(id, field).await? =>
+            {
+                Some(field)
+            }
+            Draft::Field(_) | Draft::Node(_) | Draft::Edge(_) => None,
+        };
 
         // The edges, and then the note they end at.
         let mut removed = Vec::new();
@@ -484,14 +663,96 @@ impl Tx {
             self.remove_graph_rows(collection, &ids).await?;
             removed.extend(ids);
         }
+        let mut changed = Vec::new();
+        if let Some(field) = added {
+            changed.push(self.take_statement(id, field).await?);
+        }
         proposal.status = ProposalStatus::Retracted;
         proposal.retracted_by = Some(self.call.caller.clone());
         proposal.retracted_at = Some(self.at.clone());
         self.store_proposal(&proposal).await?;
         workspace.committed_proposals = workspace.committed_proposals.saturating_sub(1);
-        self.after_graph_change(&removed).await?;
-        self.finish(workspace, retract_receipt(&proposal, &removed))
+        self.after_graph_change(&[&removed[..], &changed].concat())
+            .await?;
+        self.finish(workspace, retract_receipt(&proposal, &removed, &changed))
             .await
+    }
+
+    /// Refuse when one of `notes`, rows of `collection` that proposal `id` wrote,
+    /// holds a statement that another proposal added: its record would go with
+    /// the note, while that proposal still said it is in the graph (g10).
+    ///
+    /// ArangoDB looks through the lists and returns the first such proposal, cut
+    /// to more than an id's length, for the reason `stamped_rows` gives.
+    async fn check_no_other_statement(
+        &self,
+        id: &str,
+        collection: &str,
+        notes: &[String],
+    ) -> Result<(), HandlerError> {
+        if notes.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<&str> = notes
+            .iter()
+            .filter_map(|note| Some(note.split_once('/')?.1))
+            .collect();
+        let lists = self
+            .aql(
+                "FOR r IN @@collection FILTER r._key IN @keys FOR field IN @fields \
+                 LET statements = r[field] \
+                 RETURN {note: r._id, field, list: statements == null OR IS_ARRAY(statements), \
+                 other: FIRST(statements[* \
+                 FILTER CURRENT.proposal != null AND CURRENT.proposal != @proposal \
+                 LIMIT 1 RETURN LEFT(TO_STRING(CURRENT.proposal), 64)])}",
+                json!({
+                    "@collection": collection, "keys": keys, "proposal": id,
+                    "fields": [list_name(Field::Is), list_name(Field::IsNot)],
+                }),
+            )
+            .await?;
+        for list in &lists {
+            let note = text(list, "note")?;
+            check_list(list, note, text(list, "field")?)?;
+            if !list["other"].is_null() {
+                return Err(HandlerError::Conflict(format!(
+                    "note '{note}' holds a statement of proposal '{}', and retract removes no note that another proposal added to",
+                    text(list, "other")?
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the note still holds the statement of the `field` proposal `id`.
+    /// A note that is gone does not.
+    async fn holds_statement(&self, id: &str, draft: &FieldDraft) -> Result<bool, HandlerError> {
+        let field = list_name(draft.field);
+        let (collection, key) = note_place(&draft.node)?;
+        let found = self
+            .aql(
+                "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
+                 RETURN {list: statements == null OR IS_ARRAY(statements), \
+                 held: LENGTH(statements[* FILTER CURRENT.proposal == @proposal]) > 0}",
+                json!({"@collection": collection, "key": key, "field": field, "proposal": id}),
+            )
+            .await?;
+        let Some(note) = found.first() else {
+            return Ok(false);
+        };
+        check_list(note, &draft.node, field)?;
+        Ok(note["held"] == true)
+    }
+
+    /// Take the statement of the `field` proposal `id` out of its list, and
+    /// return the note's id.
+    async fn take_statement(&self, id: &str, draft: &FieldDraft) -> Result<String, HandlerError> {
+        self.update_note(
+            &draft.node,
+            "r[@field][* FILTER CURRENT.proposal != @proposal]",
+            json!({"field": list_name(draft.field), "proposal": id}),
+        )
+        .await
     }
 
     /// The ids of the rows of `collection` that this proposal's commit wrote and
@@ -592,18 +853,20 @@ impl Tx {
     }
 }
 
-/// What a retract's receipt adds. Every row the commit wrote is under one of
-/// the two lists.
-fn retract_receipt(proposal: &Proposal, removed: &[String]) -> Value {
+/// What a retract's receipt adds. Every row the commit wrote or changed is under
+/// one of the three lists.
+fn retract_receipt(proposal: &Proposal, removed: &[String], changed: &[String]) -> Value {
     let gone: Vec<&String> = proposal
         .created_ids
         .iter()
-        .filter(|id| !removed.contains(id))
+        .chain(&proposal.changed_ids)
+        .filter(|id| !removed.contains(id) && !changed.contains(id))
         .collect();
     json!({
         "proposal": proposal.key,
         "revision": proposal.revision,
         "removed_ids": removed,
+        "changed_ids": changed,
         "already_gone": gone,
     })
 }
@@ -1105,7 +1368,7 @@ mod tests {
             receipt,
             json!({
                 "workspace": WS, "sequence": 6, "changed": true, "proposal": id(),
-                "revision": 1, "created_ids": [note, link],
+                "revision": 1, "created_ids": [note, link], "changed_ids": [],
             })
         );
 
@@ -1188,40 +1451,239 @@ mod tests {
 
     #[tokio::test]
     async fn a_proposal_already_committed_answers_its_ids_and_writes_nothing() {
-        let ids = json!([format!("notes_edges/{}", id())]);
-        let committed = held(
-            edge(),
-            json!([]),
-            json!({"status": "committed", "created_ids": ids}),
-        );
-        let pending = held(edge(), json!([]), json!({}));
-        // Another commit landed before the look, or between it and the lock.
-        // The answer stands for a discarded workspace too.
-        for (looked, discarded) in [(&committed, false), (&committed, true), (&pending, false)] {
-            let raced = looked["status"] == "pending";
-            let mut replies = vec![not_found(1202), look(looked)];
-            if raced {
-                replies.push(graphs());
-            }
-            replies.extend([
-                begun(),
-                cursor(json!([])),
-                cursor(json!([committed])),
-                cursor(json!([workspace_row(json!({"discarded": discarded}))])),
-                ended("committed"),
-            ]);
-            let mut mock = Mock::new(replies).await;
-            assert_eq!(
-                decide(&mock.pool, commit(1)).await.unwrap(),
-                json!({
-                    "workspace": WS, "sequence": 5, "changed": false, "proposal": id(),
-                    "revision": 1, "created_ids": ids,
-                })
+        for (draft, created, changed) in [
+            (edge(), json!([format!("notes_edges/{}", id())]), json!([])),
+            (field_draft(), json!([]), json!([target()])),
+        ] {
+            let committed = held(
+                draft.clone(),
+                json!([]),
+                json!({"status": "committed", "created_ids": created, "changed_ids": changed}),
             );
-            let seen = seen(&mut mock);
-            assert_eq!(seen.contains(&"GET gharial".to_owned()), raced);
-            assert_eq!(seen.last().unwrap(), "PUT transaction/123");
+            let pending = held(draft, json!([]), json!({}));
+            // Another commit landed before the look, or between it and the
+            // lock. The answer stands for a discarded workspace too.
+            for (looked, discarded) in [(&committed, false), (&committed, true), (&pending, false)]
+            {
+                let raced = looked["status"] == "pending";
+                let mut replies = vec![not_found(1202), look(looked)];
+                if raced {
+                    replies.push(graphs());
+                }
+                replies.extend([
+                    begun(),
+                    cursor(json!([])),
+                    cursor(json!([committed])),
+                    cursor(json!([workspace_row(json!({"discarded": discarded}))])),
+                    ended("committed"),
+                ]);
+                let mut mock = Mock::new(replies).await;
+                assert_eq!(
+                    decide(&mock.pool, commit(1)).await.unwrap(),
+                    json!({
+                        "workspace": WS, "sequence": 5, "changed": false, "proposal": id(),
+                        "revision": 1, "created_ids": created, "changed_ids": changed,
+                    })
+                );
+                let seen = seen(&mut mock);
+                assert_eq!(seen.contains(&"GET gharial".to_owned()), raced);
+                assert_eq!(seen.last().unwrap(), "PUT transaction/123");
+            }
         }
+    }
+
+    /// The note a field draft of these tests adds to.
+    fn target() -> String {
+        format!("notes_nodes/{WS}-p7")
+    }
+
+    fn field_draft() -> Value {
+        json!({"kind": "field", "node": target(), "field": "is_not", "text": "a proof"})
+    }
+
+    /// What a field commit learns of the note's list.
+    fn note_list(ours: bool, list: bool, held: u64) -> Reply {
+        cursor(json!([{"ours": ours, "list": list, "held": held}]))
+    }
+
+    #[test]
+    fn a_typed_note_row_holds_its_type() {
+        let row = |draft| {
+            let rows = graph_rows(&proposal(draft, json!([])), &person(), "t9").unwrap();
+            rows.nodes[0].clone()
+        };
+        let typed = row(json!({"kind": "node", "label": "Claim", "type": "claim"}));
+        assert_eq!(typed["type"], "claim");
+        // Left out, and not null, when the draft has none.
+        let plain = row(json!({"kind": "node", "label": "Claim"}));
+        assert!(plain.get("type").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn a_field_commit_is_one_statement() {
+        let mut draft = field_draft();
+        draft["evidence"] = json!([entry(), format!("{WS}-2")]);
+        let mut held = proposal(draft, json!([copy()]));
+        let statement = |entry: Value| {
+            json!({
+                "text": "a proof", "entry": entry, "proposal": id(),
+                "proposed_by": {"name": "reader", "role": "agent", "user": "laptop"},
+                "committed_by": {"name": "laptop", "role": "person", "user": "laptop"},
+            })
+        };
+        let written = |held: &Proposal| {
+            let mut rows = graph_rows(held, &person(), "t9").unwrap();
+            assert!(rows.nodes.is_empty() && rows.edges.is_empty());
+            assert_eq!(rows.statements.len(), 1);
+            rows.statements.remove(0)
+        };
+        let one = written(&held);
+        assert_eq!((one.node, one.field), (target(), Field::IsNot));
+        assert_eq!(one.row, statement(json!(entry())));
+        // The highlight the proposal hangs on, wherever it is in the evidence.
+        held.entry = Some(format!("{WS}-2"));
+        assert_eq!(written(&held).row, statement(json!(format!("{WS}-2"))));
+        // It cites nothing.
+        let bare = proposal(field_draft(), json!([]));
+        assert_eq!(written(&bare).row, statement(Value::Null));
+    }
+
+    #[tokio::test]
+    async fn a_field_commit_adds_to_one_list_in_one_transaction() {
+        let row = held(field_draft(), json!([]), json!({}));
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            look(&row),
+            graphs(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([row])),
+            live_workspace(),
+            cursor(json!([target()])),
+            note_list(true, true, 39),
+            cursor(json!([target()])),
+            cursor(json!([])),
+            cursor(json!([])),
+            stored_event("c1"),
+            ended("committed"),
+        ])
+        .await;
+        let receipt = decide(&mock.pool, commit(1)).await.unwrap();
+        assert_eq!(
+            receipt,
+            json!({
+                "workspace": WS, "sequence": 6, "changed": true, "proposal": id(),
+                "revision": 1, "created_ids": [], "changed_ids": [target()],
+            })
+        );
+        let sent = sent(&mut mock);
+        let mut exclusive = own_collections().to_vec();
+        exclusive.push("notes_nodes");
+        assert_eq!(
+            sent[3].1["collections"],
+            json!({"exclusive": exclusive, "read": [], "allowImplicit": false})
+        );
+        // Two yes or no and a number: nothing of a row's own size comes back.
+        assert_eq!(
+            sent[8].1["query"],
+            "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
+             RETURN {ours: r._hades.source == \"workspace\" AND IS_STRING(r._hades.proposal), \
+             list: statements == null OR IS_ARRAY(statements), \
+             held: IS_ARRAY(statements) ? LENGTH(statements) : 0}"
+        );
+        let place = json!({
+            "@collection": "notes_nodes", "key": format!("{WS}-p7"), "field": "is_not",
+        });
+        assert_eq!(sent[8].1["bindVars"], place);
+        assert_eq!(
+            sent[9].1["query"],
+            "FOR r IN @@collection FILTER r._key == @key \
+             UPDATE r WITH {[@field]: PUSH(IS_ARRAY(r[@field]) ? r[@field] : [], @statement)} \
+             IN @@collection RETURN NEW._id"
+        );
+        let mut bind = place;
+        bind["statement"] = json!({
+            "text": "a proof", "entry": null, "proposal": id(),
+            "proposed_by": caller(), "committed_by": caller(),
+        });
+        assert_eq!(sent[9].1["bindVars"], bind);
+        let decided = &sent[10].1["bindVars"]["row"];
+        assert_eq!(
+            (
+                &decided["status"],
+                &decided["created_ids"],
+                &decided["changed_ids"]
+            ),
+            (&json!("committed"), &json!([]), &json!([target()]))
+        );
+        assert_eq!(sent[11].1["bindVars"]["row"]["committed_proposals"], 1);
+        assert_eq!(sent[12].1[0]["receipt"], receipt);
+    }
+
+    #[tokio::test]
+    async fn a_field_commit_refuses_a_note_it_may_not_add_to() {
+        let row = || held(field_draft(), json!([]), json!({}));
+        let note = target();
+        let full =
+            format!("the is_not list of note '{note}' holds 40 statements, the most it can hold");
+        for (list, message) in [
+            (
+                // The note's origin answers before its list.
+                note_list(false, false, 0),
+                format!(
+                    "note '{note}' was not made by a workspace commit, and a field draft adds a statement only to one that was"
+                ),
+            ),
+            (
+                note_list(true, false, 0),
+                format!(
+                    "the is_not field of note '{note}' is not a list, and a statement is held only in a list"
+                ),
+            ),
+            (note_list(true, true, 40), full.clone()),
+            // Somebody else wrote past the limit.
+            (note_list(true, true, 41), full),
+        ] {
+            let answers = vec![live_workspace(), cursor(json!([note])), list];
+            refused_inside(row(), answers, &message).await;
+        }
+        refused_inside(
+            row(),
+            vec![live_workspace(), cursor(json!([]))],
+            &format!(
+                "proposal '{}' names '{note}' in draft.node, and this database no longer holds that row",
+                id()
+            ),
+        )
+        .await;
+    }
+
+    /// The note answered the read and not the update.
+    #[tokio::test]
+    async fn a_statement_that_was_not_stored_aborts_the_commit() {
+        let row = held(field_draft(), json!([]), json!({}));
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            look(&row),
+            graphs(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([row])),
+            live_workspace(),
+            cursor(json!([target()])),
+            note_list(true, true, 0),
+            cursor(json!([])),
+            ended("aborted"),
+        ])
+        .await;
+        let error = decide(&mock.pool, commit(1)).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("notes_nodes did not store a statement"),
+            "{error}"
+        );
+        assert_eq!(seen(&mut mock).last().unwrap(), "DELETE transaction/123");
     }
 
     #[tokio::test]
@@ -1289,7 +1751,9 @@ mod tests {
         for (_, body) in &sent {
             let statement = body["query"].as_str().unwrap_or_default();
             assert!(
-                !statement.contains("INSERT") && !statement.contains("REPLACE"),
+                !["INSERT", "REPLACE", "UPDATE"]
+                    .iter()
+                    .any(|write| statement.contains(write)),
                 "{statement}"
             );
         }
@@ -1658,6 +2122,7 @@ mod tests {
         replies.extend([
             stamped(&format!("{}-l1", id()), true),
             stamped(&id(), true),
+            own_lists(),
             none(),
             none(),
             none(),
@@ -1673,7 +2138,7 @@ mod tests {
             receipt,
             json!({
                 "workspace": WS, "sequence": 6, "changed": true, "proposal": id(), "revision": 1,
-                "removed_ids": [link_row(), note_row()], "already_gone": [],
+                "removed_ids": [link_row(), note_row()], "changed_ids": [], "already_gone": [],
             })
         );
 
@@ -1701,7 +2166,24 @@ mod tests {
                 json!({"@collection": collection, "keys": [key], "proposal": id()})
             );
         }
-        for (n, collection) in [(9, "notes_edges"), (10, "other_edges")] {
+        // Whose statements the note holds, asked with no row of the note read.
+        assert_eq!(
+            sent[9].1["query"],
+            "FOR r IN @@collection FILTER r._key IN @keys FOR field IN @fields \
+             LET statements = r[field] \
+             RETURN {note: r._id, field, list: statements == null OR IS_ARRAY(statements), \
+             other: FIRST(statements[* \
+             FILTER CURRENT.proposal != null AND CURRENT.proposal != @proposal \
+             LIMIT 1 RETURN LEFT(TO_STRING(CURRENT.proposal), 64)])}"
+        );
+        assert_eq!(
+            sent[9].1["bindVars"],
+            json!({
+                "@collection": "notes_nodes", "keys": [id()], "fields": ["is", "is_not"],
+                "proposal": id(),
+            })
+        );
+        for (n, collection) in [(10, "notes_edges"), (11, "other_edges")] {
             assert_eq!(
                 sent[n].1["query"],
                 "FOR e IN @@edges FILTER (e._from IN @rows OR e._to IN @rows) \
@@ -1717,8 +2199,8 @@ mod tests {
             );
         }
         for (n, collection, key) in [
-            (11, "notes_edges", format!("{}-l1", id())),
-            (12, "notes_nodes", id()),
+            (12, "notes_edges", format!("{}-l1", id())),
+            (13, "notes_nodes", id()),
         ] {
             assert_eq!(
                 sent[n].1["query"],
@@ -1729,16 +2211,136 @@ mod tests {
                 json!({"@collection": collection, "keys": [key]})
             );
         }
-        let at = &sent[13].1["bindVars"]["row"]["retracted_at"];
+        let at = &sent[14].1["bindVars"]["row"]["retracted_at"];
         assert!(at.is_string());
         assert_eq!(
-            sent[13].1["bindVars"]["row"],
+            sent[14].1["bindVars"]["row"],
             committed_note(json!({
                 "status": "retracted", "retracted_by": caller(), "retracted_at": at,
             }))
         );
-        assert_eq!(sent[14].1["bindVars"]["row"]["committed_proposals"], 0);
-        assert_eq!(sent[15].1[0]["receipt"], receipt);
+        assert_eq!(sent[15].1["bindVars"]["row"]["committed_proposals"], 0);
+        assert_eq!(sent[16].1[0]["receipt"], receipt);
+    }
+
+    /// The retract's look at the two lists of the note.
+    fn lists(is: Value, is_not: Value) -> Reply {
+        let one = |field: &str, seen: Value| {
+            json!({
+                "note": note_row(), "field": field, "list": seen["list"], "other": seen["other"],
+            })
+        };
+        cursor(json!([one("is", is), one("is_not", is_not)]))
+    }
+
+    /// Two lists with no statement of another proposal.
+    fn own_lists() -> Reply {
+        let own = || json!({"list": true, "other": null});
+        lists(own(), own())
+    }
+
+    #[tokio::test]
+    async fn a_field_retract_takes_its_statement_out() {
+        let row = held(
+            field_draft(),
+            json!([]),
+            json!({"status": "committed", "changed_ids": [target()]}),
+        );
+        let found = |list: bool, held: bool| cursor(json!([{"list": list, "held": held}]));
+        let begin = |listing: Reply| {
+            vec![
+                not_found(1202),
+                look(&row),
+                listing,
+                begun(),
+                cursor(json!([])),
+                cursor(json!([row])),
+                committed_workspace(),
+            ]
+        };
+        let end = || {
+            vec![
+                cursor(json!([])),
+                cursor(json!([])),
+                stored_event("x1"),
+                ended("committed"),
+            ]
+        };
+        let receipt = |changed: Value, gone: Value| {
+            json!({
+                "workspace": WS, "sequence": 6, "changed": true, "proposal": id(), "revision": 1,
+                "removed_ids": [], "changed_ids": changed, "already_gone": gone,
+            })
+        };
+
+        let mut replies = begin(listed());
+        replies.extend([found(true, true), cursor(json!([target()]))]);
+        replies.extend(end());
+        let mut mock = Mock::new(replies).await;
+        assert_eq!(
+            decide(&mock.pool, retract()).await.unwrap(),
+            receipt(json!([target()]), json!([]))
+        );
+        let sent = sent(&mut mock);
+        // Only the notes: no edge is written, and none can hold a statement.
+        let mut exclusive = own_collections().to_vec();
+        exclusive.push("notes_nodes");
+        assert_eq!(
+            sent[3].1["collections"],
+            json!({"exclusive": exclusive, "read": [], "allowImplicit": false})
+        );
+        assert_eq!(
+            sent[7].1["query"],
+            "FOR r IN @@collection FILTER r._key == @key LIMIT 1 LET statements = r[@field] \
+             RETURN {list: statements == null OR IS_ARRAY(statements), \
+             held: LENGTH(statements[* FILTER CURRENT.proposal == @proposal]) > 0}"
+        );
+        assert_eq!(
+            sent[8].1["query"],
+            "FOR r IN @@collection FILTER r._key == @key \
+             UPDATE r WITH {[@field]: r[@field][* FILTER CURRENT.proposal != @proposal]} \
+             IN @@collection RETURN NEW._id"
+        );
+        for n in [7, 8] {
+            assert_eq!(
+                sent[n].1["bindVars"],
+                json!({
+                    "@collection": "notes_nodes", "key": format!("{WS}-p7"), "field": "is_not",
+                    "proposal": id(),
+                })
+            );
+        }
+        assert_eq!(sent[9].1["bindVars"]["row"]["status"], "retracted");
+        assert_eq!(sent[10].1["bindVars"]["row"]["committed_proposals"], 0);
+
+        // The statement is gone, the note is gone, the graph is gone.
+        let dropped = collections(json!([{"name": "documents", "type": 2}]));
+        for (listing, answer) in [
+            (listed(), Some(found(true, false))),
+            (listed(), Some(cursor(json!([])))),
+            (dropped, None),
+        ] {
+            let mut replies = begin(listing);
+            replies.extend(answer);
+            replies.extend(end());
+            let mock = Mock::new(replies).await;
+            assert_eq!(
+                decide(&mock.pool, retract()).await.unwrap(),
+                receipt(json!([]), json!([target()]))
+            );
+        }
+
+        let mut replies = begin(listed());
+        replies.extend([found(false, false), ended("aborted")]);
+        let mut mock = Mock::new(replies).await;
+        conflict(
+            decide(&mock.pool, retract()).await,
+            &format!(
+                "the is_not field of note '{}' is not a list, and a statement is held only in a list",
+                target()
+            ),
+        );
+        assert_eq!(seen(&mut mock).last().unwrap(), "DELETE transaction/123");
     }
 
     #[tokio::test]
@@ -1750,6 +2352,12 @@ mod tests {
                 id()
             )
         };
+        let own = || json!({"list": true, "other": null});
+        let theirs = json!({"list": true, "other": format!("{WS}-p9")});
+        let held_by_other = format!(
+            "note '{}' holds a statement of proposal '{WS}-p9', and retract removes no note that another proposal added to",
+            note_row()
+        );
         let other = cursor(json!([{"edge": "other_edges/e", "row": note_row()}]));
         for (answers, message) in [
             (
@@ -1758,7 +2366,32 @@ mod tests {
             ),
             (vec![link(), stamped(&id(), false)], stamp(note_row())),
             (
-                vec![link(), stamped(&id(), true), cursor(json!([])), other],
+                vec![link(), stamped(&id(), true), lists(own(), theirs.clone())],
+                held_by_other.clone(),
+            ),
+            (
+                vec![link(), stamped(&id(), true), lists(theirs, own())],
+                held_by_other,
+            ),
+            (
+                vec![
+                    link(),
+                    stamped(&id(), true),
+                    lists(own(), json!({"list": false, "other": null})),
+                ],
+                format!(
+                    "the is_not field of note '{}' is not a list, and a statement is held only in a list",
+                    note_row()
+                ),
+            ),
+            (
+                vec![
+                    link(),
+                    stamped(&id(), true),
+                    own_lists(),
+                    cursor(json!([])),
+                    other,
+                ],
                 format!(
                     "edge 'other_edges/e' ends at '{}', and retract removes no row that another edge ends at",
                     note_row()
@@ -1881,7 +2514,8 @@ mod tests {
                 decide(&mock.pool, retract()).await.unwrap(),
                 json!({
                     "workspace": WS, "sequence": 5, "changed": false, "proposal": id(),
-                    "revision": 1, "removed_ids": [], "already_gone": [note_row(), link_row()],
+                    "revision": 1, "removed_ids": [], "changed_ids": [],
+                    "already_gone": [note_row(), link_row()],
                 })
             );
         }

@@ -62,6 +62,17 @@ pub(super) struct Proposal {
     pub created_ids: Vec<String>,
     pub retracted_by: Option<Caller>,
     pub retracted_at: Option<String>,
+    // The three below came with g10 step 3. Each is left out of the row while it
+    // holds nothing, so an older row is written back as it was (s53).
+    /// The highlight the proposal hangs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The draft fields that the highlight's kind holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<String>,
+    /// The rows a commit changed and did not make.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +244,9 @@ impl Tx {
             created_ids: Vec::new(),
             retracted_by: None,
             retracted_at: None,
+            entry: None,
+            fixed: Vec::new(),
+            changed_ids: Vec::new(),
         };
         let row = serde_json::to_value(&proposal).map_err(json_error)?;
         self.insert(PROPOSALS, &[row]).await?;
@@ -266,6 +280,32 @@ impl Tx {
         proposal.revised_at = Some(self.at.clone());
         self.store_proposal(&proposal).await?;
         self.finish(workspace, proposal.receipt()).await
+    }
+
+    /// Close a pending proposal for its proposer. Writes the proposal row and
+    /// moves the counter on `workspace`.
+    ///
+    /// Its caller has found the proposal pending and the credential to be the
+    /// proposer's, and ends the transaction: this appends no event and does not
+    /// store the workspace.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "g10 step 3, Task 5 calls it when a mark is taken back"
+        )
+    )]
+    pub(super) async fn withdraw(
+        &self,
+        workspace: &mut Workspace,
+        mut proposal: Proposal,
+    ) -> Result<(), HandlerError> {
+        proposal.status = ProposalStatus::Withdrawn;
+        proposal.decided_by = Some(proposal.proposed_by.clone());
+        proposal.decided_at = Some(self.at.clone());
+        self.store_proposal(&proposal).await?;
+        workspace.pending_proposals = workspace.pending_proposals.saturating_sub(1);
+        Ok(())
     }
 
     /// Replace the stored row of a proposal that moved.
@@ -536,6 +576,7 @@ pub(super) async fn put_heads(
 #[cfg(test)]
 mod tests {
     use super::super::mocks::*;
+    use super::super::store::Call;
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
 
@@ -551,6 +592,57 @@ mod tests {
         json!({
             "op": "revise", "proposal": format!("{WS}-p1"), "revision": revision, "draft": draft,
         })
+    }
+
+    /// A proposal stored before g10 step 3 is read, and written back as it was.
+    #[test]
+    fn an_old_proposal_row_serializes_as_before() {
+        let row = concat!(
+            r#"{"_key":"0123456789abcdef-p1","format":1,"workspace":"0123456789abcdef","seq":1,"#,
+            r#""kind":"node","draft":{"kind":"node","graph":"notes","label":"Claim","text":"","#,
+            r#""is":[],"is_not":[],"evidence":[],"links":[],"inferred":false,"rationale":null},"#,
+            r#""evidence":[],"revision":1,"status":"pending","#,
+            r#""proposed_by":{"name":"reader","role":"agent","user":"laptop"},"label":null,"#,
+            r#""proposed_at":"t0","revised_by":null,"revised_at":null,"decided_by":null,"#,
+            r#""decided_at":null,"reason":null,"created_ids":[],"retracted_by":null,"#,
+            r#""retracted_at":null}"#,
+        );
+        let proposal: Proposal = serde_json::from_str(row).unwrap();
+        assert_eq!(proposal.entry, None);
+        assert!(proposal.fixed.is_empty() && proposal.changed_ids.is_empty());
+        assert_eq!(serde_json::to_string(&proposal).unwrap(), row);
+    }
+
+    #[tokio::test]
+    async fn a_withdraw_closes_the_proposal_for_its_proposer() {
+        let request = request("w1", propose(node()));
+        let row = proposal_row(stored(node()), json!([]));
+        // The second finds a counter that is at zero already.
+        for (held, left) in [(3, 2), (0, 0)] {
+            let mut mock = Mock::new(vec![cursor(json!([]))]).await;
+            let mut workspace: Workspace =
+                serde_json::from_value(workspace_row(json!({"pending_proposals": held}))).unwrap();
+            let proposal: Proposal = serde_json::from_value(row.clone()).unwrap();
+            let caller_of = request.caller.as_ref();
+            let tx = Tx {
+                client: mock.pool.writer().clone(),
+                call: Call::new(&request, "w1", None, "remove", caller_of).unwrap(),
+                at: "t9".into(),
+                prepared: Prepared::default(),
+            };
+            tx.withdraw(&mut workspace, proposal).await.unwrap();
+            assert_eq!(workspace.pending_proposals, left);
+            let mut withdrawn = row.clone();
+            withdrawn["status"] = json!("withdrawn");
+            withdrawn["decided_by"] = json!(caller());
+            withdrawn["decided_at"] = json!("t9");
+            assert_eq!(
+                mock.event("POST cursor").await["bindVars"],
+                json!({"@collection": PROPOSALS, "key": format!("{WS}-p1"), "row": withdrawn})
+            );
+            // No event, and not the workspace: its caller ends the transaction.
+            assert!(seen(&mut mock).is_empty());
+        }
     }
 
     #[test]

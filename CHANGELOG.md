@@ -19,6 +19,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A workspace proposal can add one statement to the `is` or `is_not` list of a
+  note that a workspace commit made (s53): the draft kind `field`. Its commit
+  changes that list and nothing else on the row, and the statement names its
+  proposal, its proposer and who committed it. A list holds at most 40. A retract
+  takes out the one statement, and a note that holds a statement of another
+  proposal is not retracted until that one is. The receipts of `commit` and
+  `retract` also give `changed_ids`. A `node` draft can carry a `type`, and a
+  proposal can have the status `withdrawn`, which nothing sets yet. No MCP tool
+  serves these yet.
 - `hades_core::anchor` (s53): finds marked words in a stored text by bytes, also
   when the text arrives in parts, and says whether an old mark is in place, found
   elsewhere or no longer matches. Nothing calls it yet.

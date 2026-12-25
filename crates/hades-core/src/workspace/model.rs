@@ -123,6 +123,9 @@ pub enum ProposalStatus {
     Committed,
     Declined,
     Retracted,
+    // Closed by its own proposer, and not by a decision (s53). No doc comment:
+    // one would turn the plain list in the schema an agent reads into `oneOf`.
+    Withdrawn,
 }
 
 impl ProposalStatus {
@@ -133,6 +136,7 @@ impl ProposalStatus {
             Self::Committed => "committed",
             Self::Declined => "declined",
             Self::Retracted => "retracted",
+            Self::Withdrawn => "withdrawn",
         }
     }
 }
@@ -871,7 +875,7 @@ mod tests {
             request.check().unwrap();
         }
         check_read(json!({"op": "proposals"})).unwrap();
-        for status in ["pending", "committed", "declined", "retracted"] {
+        for status in ["pending", "committed", "declined", "retracted", "withdrawn"] {
             check_read(json!({
                 "op": "proposals", "status": status, "workspace": WS, "after": id, "limit": 500,
             }))
@@ -983,12 +987,20 @@ mod tests {
         // The list of the schema, so a status added later is looked at too.
         let schema = schemars::schema_for!(ProposalStatus);
         let names = schema.as_value()["enum"].as_array().unwrap();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         for name in names {
             let status: ProposalStatus = serde_json::from_value(name.clone()).unwrap();
             assert_eq!(status.name(), name);
             assert_eq!(&serde_json::to_value(status).unwrap(), name);
         }
+    }
+
+    #[test]
+    fn withdrawn_has_its_wire_name() {
+        let status = ProposalStatus::Withdrawn;
+        assert_eq!(serde_json::to_value(status).unwrap(), json!("withdrawn"));
+        assert_eq!(status.name(), "withdrawn");
+        check_read(json!({"op": "proposals", "status": "withdrawn"})).unwrap();
     }
 
     #[test]
