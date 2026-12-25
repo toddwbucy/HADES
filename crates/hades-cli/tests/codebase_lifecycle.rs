@@ -1095,15 +1095,17 @@ async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str)
 }
 
 /// Two users, an agent of each, and one workspace (g8). An agent's calls log in
-/// to ArangoDB as its user's account, so the database would let `a-agent` do
-/// everything `a` can. The tier check and the agent's gate in `handle_request`
-/// are the only wall between an agent and its user's graph, and this test is
-/// the end-to-end proof of that wall. It needs a server with logins on, so only
-/// `test_isolated_database.py --accounts` runs it for real.
+/// to ArangoDB as its user's agent account, which may write the workspace
+/// collections and nothing else. HADES's own checks answer first for all that
+/// an agent may not do, so most steps here prove those, and the last one before
+/// the secret check shows ArangoDB's own refusal through the endpoint. It needs
+/// a server with logins on, so only `test_isolated_database.py --accounts` runs
+/// it for real.
 #[tokio::test]
 async fn account_wall_workspace_over_mcp() {
     use hades_core::db::crud;
-    use hades_core::workspace::COLLECTIONS;
+    use hades_core::test_support::TestAccount;
+    use hades_core::workspace::{COLLECTIONS, PROPOSALS, WORKSPACES};
     use sha2::Digest;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1146,6 +1148,7 @@ async fn account_wall_workspace_over_mcp() {
         let a_db = fx.client(&fx.a, &fx.a.database);
         let b_db = fx.client(&fx.b, &fx.b.database);
         let a_pool = ArangoPool::new(a_db.clone(), a_db.clone());
+        let b_pool = ArangoPool::new(b_db.clone(), b_db.clone());
         crud::create_collection(&a_pool, "documents", Some(2))
             .await
             .unwrap();
@@ -1162,18 +1165,22 @@ async fn account_wall_workspace_over_mcp() {
         std::fs::write(&token, "private-fixture-token\n").unwrap();
         let clients = private.path().join("wall-clients.yaml");
         let mut entries = String::from("clients:\n");
+        // Each makes the four workspace collections in its user's database too,
+        // because the agent's account cannot.
+        let a_login = fx.make_agent(&fx.a).await;
+        let b_login = fx.make_agent(&fx.b).await;
         // An agent's entry holds `agent_of` and nothing else of its own: its
         // database and its login come from its user's entry (g8).
-        let user = |account: &hades_core::test_support::TestAccount| {
+        let user = |account: &TestAccount, agents: &TestAccount| {
             format!(
-                "default_db: {}\n    arango_user: {}",
-                account.database, account.user
+                "default_db: {}\n    arango_user: {}\n    agent_account: {}",
+                account.database, account.user, agents.user
             )
         };
         for (name, secret, whose) in [
-            ("a", A_TOKEN, user(&fx.a)),
+            ("a", A_TOKEN, user(&fx.a, &a_login)),
             ("a-agent", A_AGENT_TOKEN, "agent_of: a".to_string()),
-            ("b", B_TOKEN, user(&fx.b)),
+            ("b", B_TOKEN, user(&fx.b, &b_login)),
             ("b-agent", B_AGENT_TOKEN, "agent_of: b".to_string()),
         ] {
             let hash: String = sha2::Sha256::digest(secret.as_bytes())
@@ -1188,7 +1195,7 @@ async fn account_wall_workspace_over_mcp() {
         let users = private.path().join("users");
         std::fs::create_dir(&users).unwrap();
         std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
-        for account in [&fx.a, &fx.b] {
+        for account in [&fx.a, &a_login, &fx.b, &b_login] {
             let path = users.join(format!("{}.password", account.user));
             std::fs::write(&path, format!("{}\n", account.password)).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1265,11 +1272,13 @@ async fn account_wall_workspace_over_mcp() {
         let person = json!({"name": "a", "role": "person", "user": "a"});
         let agent = json!({"name": "a-agent", "role": "agent", "user": "a"});
 
-        // 1. The agent makes a workspace, and with it the four collections, in
-        // its user's database and in no other.
-        for name in COLLECTIONS {
-            assert!(collection_is_absent(&a_db, name).await, "{name} came early");
-        }
+        // 1. The agent makes the first workspace, in its user's database and
+        // in no other. The four collections are there before it, so its account
+        // is asked to make none.
+        assert_eq!(
+            crud::count_collection(&a_pool, WORKSPACES).await.unwrap(),
+            0
+        );
         let created = done(
             &a_agent,
             &mut seen,
@@ -1278,10 +1287,14 @@ async fn account_wall_workspace_over_mcp() {
         )
         .await;
         let id = created["workspace"].as_str().unwrap().to_string();
-        for name in COLLECTIONS {
-            assert!(!collection_is_absent(&a_db, name).await, "A has no {name}");
-            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
-        }
+        assert_eq!(
+            crud::count_collection(&a_pool, WORKSPACES).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            crud::count_collection(&b_pool, WORKSPACES).await.unwrap(),
+            0
+        );
 
         // 2. The user and the agent write in one workspace.
         for (mcp, entry) in [
@@ -1303,8 +1316,8 @@ async fn account_wall_workspace_over_mcp() {
             assert_eq!(added["entries"][0]["added"], true, "{added}");
         }
 
-        // 3. Each event names the credential that made it, not the account
-        // that all three calls logged in as.
+        // 3. Each event names the credential that made it, not the account it
+        // logged in as, which a user's agents share.
         let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
         let events: Vec<_> = history["events"]
             .as_array()
@@ -1478,7 +1491,8 @@ async fn account_wall_workspace_over_mcp() {
         );
         // B's reads made nothing there either.
         for name in COLLECTIONS {
-            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
+            let rows = crud::count_collection(&b_pool, name).await.unwrap();
+            assert_eq!(rows, 0, "B has rows in {name}");
         }
 
         // 11. The agent discards the workspace, which is all that a delete asks
@@ -1550,8 +1564,8 @@ async fn account_wall_workspace_over_mcp() {
         .await;
         assert!(collection_is_absent(&a_db, "persephone_tasks").await);
 
-        // 13. The user deletes it, on the same login: three entries, and the
-        // five events above. One event is left, and it records the delete.
+        // 13. The user deletes it, on a login of its own: three entries, and
+        // the five events above. One event is left, and it records the delete.
         let deleted = done(
             &a,
             &mut seen,
@@ -1567,7 +1581,28 @@ async fn account_wall_workspace_over_mcp() {
         assert_eq!(events[0]["operation"], "delete", "{history}");
         assert_eq!(events[0]["caller"], person, "{history}");
 
-        // 14. No secret reached the log or a client. A failure names the kind
+        // 14. Which login B's agent has shows where HADES refuses nothing: with
+        // one collection gone, a create has to make it. ArangoDB refuses that
+        // to the agent's account and lets the user's do it, so this fails for
+        // an agent that runs as its user. The shared login cannot open this
+        // database at all, and step 8 needed that (g8).
+        b_db.delete(&format!("collection/{PROPOSALS}"))
+            .await
+            .unwrap();
+        let create = json!({"request_id": "create", "name": "needs a collection"});
+        let result = call(&b_agent, &mut seen, "workspace_create", create.clone()).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let envelope = tool_envelope(&result);
+        assert_eq!(envelope["error_code"], "QUERY_FAILED", "{envelope}");
+        assert!(collection_is_absent(&b_db, PROPOSALS).await);
+        assert_eq!(
+            crud::count_collection(&b_pool, WORKSPACES).await.unwrap(),
+            0
+        );
+        done(&b, &mut seen, "workspace_create", create).await;
+        assert!(!collection_is_absent(&b_db, PROPOSALS).await);
+
+        // 15. No secret reached the log or a client. A failure names the kind
         // of secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -1577,7 +1612,9 @@ async fn account_wall_workspace_over_mcp() {
         for (kind, secret) in [
             ("the shared account's password", fx.shared.password.as_str()),
             ("a's password", fx.a.password.as_str()),
+            ("the password of a's agents", a_login.password.as_str()),
             ("b's password", fx.b.password.as_str()),
+            ("the password of b's agents", b_login.password.as_str()),
             ("a's token", A_TOKEN),
             ("the token of a's agent", A_AGENT_TOKEN),
             ("b's token", B_TOKEN),

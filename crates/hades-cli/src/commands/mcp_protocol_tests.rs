@@ -1558,9 +1558,11 @@ fn workspace_clients(database: &str) -> Arc<ClientPolicies> {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let password = dir.path().join("laptop-login.password");
-    std::fs::write(&password, "pw-laptop-login\n").unwrap();
-    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    for account in ["laptop-login", "laptop_agent"] {
+        let password = dir.path().join(format!("{account}.password"));
+        std::fs::write(&password, format!("pw-{account}\n")).unwrap();
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
     let entry = |name: &str, rest: &str| {
         let hash: String = Sha256::digest(format!("{name}-token"))
             .iter()
@@ -1568,7 +1570,10 @@ fn workspace_clients(database: &str) -> Arc<ClientPolicies> {
             .collect();
         format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
     };
-    let account = format!("    arango_user: laptop-login\n    default_db: {database}\n");
+    let account = format!(
+        "    arango_user: laptop-login\n    agent_account: laptop_agent\n    \
+         default_db: {database}\n"
+    );
     let body = [
         entry("laptop", &account),
         entry("reader", "    agent_of: laptop\n"),
@@ -1702,9 +1707,21 @@ async fn a_person_and_its_agent_dispatch_as_two_callers_on_one_database() {
     for (target, policy, _) in &calls {
         assert_eq!(target.named, None);
         assert_eq!(target.client_default.as_deref(), Some("laptop_kb"));
-        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
         assert_eq!(policy.acts_for.as_deref(), Some("laptop"));
     }
+    // One database and two logins: the agent's call is never its user's (g8).
+    let login = |call: &Call| {
+        let account = call.0.account.as_ref().unwrap();
+        (account.user.clone(), account.password.expose().to_string())
+    };
+    assert_eq!(
+        login(&calls[0]),
+        ("laptop-login".into(), "pw-laptop-login".into())
+    );
+    assert_eq!(
+        login(&calls[1]),
+        ("laptop_agent".into(), "pw-laptop_agent".into())
+    );
     let who = |call: &Call| (call.1.caller.clone(), call.1.role, call.1.workspace);
     assert_eq!(
         who(&calls[0]),
@@ -1880,7 +1897,7 @@ async fn no_tool_argument_can_name_the_caller() {
         assert_eq!(recorded.len(), i + 1, "{}: {reply}", call.tool);
         let (target, policy, frame) = &recorded[i];
         assert_eq!(frame, &call.frame, "{}", call.tool);
-        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
+        assert_eq!(target.account.as_ref().unwrap().user, "laptop_agent");
         let stamp = serde_json::to_value(policy.caller_stamp()).unwrap();
         assert_eq!(
             stamp,
@@ -2063,9 +2080,10 @@ async fn workspace_refusal(
         Arc::new(HadesConfig::with_database("fixture")),
         Arc::new(mock.pool.clone()),
     );
-    // Both logins find their pool here, so no call ever opens another.
+    // Every login finds its pool here, so no call ever opens another.
     cache.pools.write().await.extend([
         ((Some("laptop-login".into()), own.into()), entry.clone()),
+        ((Some("laptop_agent".into()), own.into()), entry.clone()),
         ((None, "endpoint_kb".into()), entry),
     ]);
     let dispatcher = ArangoDispatcher {

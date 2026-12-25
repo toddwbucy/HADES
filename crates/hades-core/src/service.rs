@@ -529,8 +529,9 @@ async fn handle_request_in_span(
         // restrict itself below the ceiling, and it has to hold for this tier.
         AccessTier::Provisioning => policy.allow_provisioning && session == policy.max_tier,
         // As for provisioning: granted by the transport, and lost by a session
-        // that restricted itself (g8). Until agents hold database accounts of
-        // their own, this is the only wall between an agent and a decision.
+        // that restricted itself (g8). An agent's own database account may write
+        // the workspace collections, so ArangoDB would take a workspace delete
+        // from it: this is the only wall between an agent and that decision.
         AccessTier::Workspace => {
             policy.workspace >= WorkspaceGrant::Write && session == policy.max_tier
         }
@@ -546,10 +547,10 @@ async fn handle_request_in_span(
 
     // An agent's credential writes nothing but the workspace collections,
     // whatever tier a command was given (g8). The task board's writes are agent
-    // tier, so the check above lets them through, and until agents hold
-    // database accounts of their own ArangoDB would take them as the user's.
-    // It reads the role and nothing else: every other caller keeps what its
-    // tier gives it.
+    // tier, so the check above lets them through. ArangoDB refuses them to the
+    // agent's own account as well. This check comes first and says what is
+    // held, and it stands when a grant was set wrong. It reads the role and
+    // nothing else: every other caller keeps what its tier gives it.
     if policy.role == CallerRole::Agent && cmd.write_scope() == WriteScope::Other {
         let message = format!(
             "an agent credential writes only the workspace collections of database '{}'. \
@@ -2377,10 +2378,10 @@ mod db_figure_tests {
 #[cfg(test)]
 pub(crate) mod workspace_gate_tests {
     //! Who may write a workspace, who may decide, and as whom each is recorded
-    //! (g8). Until agents hold database accounts of their own, the tier check is
-    //! the only wall between an agent's credential and a decision, so every
-    //! refusal here is asserted word for word and happens before the database
-    //! is touched.
+    //! (g8). ArangoDB lets an agent's account write the workspace collections, so
+    //! the tier check is the only wall between an agent's credential and a
+    //! workspace delete. Every refusal here is asserted word for word and
+    //! happens before the database is touched.
     use super::*;
     use crate::cursor_mock;
     use crate::workspace;

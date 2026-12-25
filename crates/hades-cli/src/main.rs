@@ -243,7 +243,7 @@ enum Commands {
         mcp_tls_key: Option<std::path::PathBuf>,
 
         /// Folder of ArangoDB password files, one `<account>.password` for
-        /// each client with an `arango_user` in the clients file.
+        /// each `arango_user` and each `agent_account` in the clients file.
         #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
         mcp_users_dir: Option<std::path::PathBuf>,
 

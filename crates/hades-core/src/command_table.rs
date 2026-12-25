@@ -1,9 +1,9 @@
 //! One row for every command: its tier, and where its writes land (g8).
 //!
-//! Until agents hold database accounts of their own, an agent's calls log in as
-//! its user, and HADES's own checks are all that keeps them out of the user's
-//! graph. A command added without deciding both columns fails here, and so does
-//! one that changes either of them without its row.
+//! An agent's calls log in as an account that ArangoDB holds to reading its
+//! user's graph. HADES's own checks are the other wall, and they answer first. A
+//! command added without deciding both columns fails here, and so does one that
+//! changes either of them without its row.
 //!
 //! The policies and the request helpers are `service::workspace_gate_tests`'
 //! own, so there is one definition of what an agent's credential holds.

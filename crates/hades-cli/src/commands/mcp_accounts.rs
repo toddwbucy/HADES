@@ -1,9 +1,13 @@
 //! The ArangoDB login of each MCP client that has an account (g7).
 //!
 //! The clients file names the account; the password never sits in it. Each
-//! password has its own file, `<users dir>/<arango_user>.password`, which the
+//! password has its own file, `<users dir>/<account>.password`, which the
 //! operator makes root-owned with mode 0640. Its content is the password, less
 //! one trailing newline.
+//!
+//! A user has two accounts: its own `arango_user`, and the `agent_account` that
+//! every agent of it logs in as (g8). An agent never gets the first one, nor
+//! the shared login: without a login of its own it stops startup.
 //!
 //! Every file is read once at startup and every rule is checked then, so a bad
 //! one stops the daemon before the listener opens (s34). No message here
@@ -19,7 +23,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use hades_core::config::{Password, open_password_file};
 
-use super::mcp_clients::ClientSet;
+use super::mcp_clients::{Client, ClientSet, Login};
 
 /// One client's ArangoDB login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +39,12 @@ pub struct AccountSet {
 }
 
 impl AccountSet {
-    /// Read the password of every client that has an account. Fails closed on
-    /// the first one that cannot be used, naming its client. With
-    /// `require_accounts`, a client without an account fails too. An agent gets
-    /// its user's login, the same `Arc`, and has no file (g8). A relative
-    /// `users_dir` fails before any password file is read.
+    /// Read the password of every user's own account and of its agents'
+    /// account. Fails closed on the first one that cannot be used, naming the
+    /// user's entry. With `require_accounts`, a client without an account fails
+    /// too. The agents of one user get one login, the same `Arc`, and an agent
+    /// for which there is none is an error, whatever its user logs in as (g8).
+    /// A relative `users_dir` fails before any password file is read.
     pub fn load(
         clients: &ClientSet,
         users_dir: Option<&Path>,
@@ -56,19 +61,29 @@ impl AccountSet {
             );
         }
         let mut accounts = HashMap::new();
+        // The agents' logins, by account name and apart from the users' own, so
+        // that no lookup for an agent can find a user's (g8).
+        let mut agent_logins: HashMap<&str, Arc<Account>> = HashMap::new();
+        // The agents wait until every user is read, because one may come first
+        // in the file.
+        let mut agents: Vec<(&Client, &str)> = Vec::new();
         for client in clients.clients() {
             let name = &client.name;
-            // An agent's login is its user's, given below (g8).
-            if client.agent_of.is_some() {
-                continue;
-            }
-            let Some(user) = &client.arango_user else {
-                anyhow::ensure!(
-                    !require_accounts,
-                    "MCP client '{name}' has neither an arango_user nor an agent_of, and \
-                     --mcp-require-accounts requires one of them on every entry"
-                );
-                continue;
+            let user = match client.login() {
+                Login::Shared => {
+                    anyhow::ensure!(
+                        !require_accounts,
+                        "MCP client '{name}' has neither an arango_user nor an agent_of, and \
+                         --mcp-require-accounts requires one of them on every entry"
+                    );
+                    continue;
+                }
+                Login::Missing => return Err(no_login_of_its_own(client)),
+                Login::Account(account) if client.agent_of.is_some() => {
+                    agents.push((client, account));
+                    continue;
+                }
+                Login::Account(user) => user,
             };
             let dir = users_dir.with_context(|| {
                 format!(
@@ -76,27 +91,26 @@ impl AccountSet {
                      is set: give --mcp-users-dir or HADES_MCP_USERS_DIR"
                 )
             })?;
-            let password = read_secret_file(
-                &format!("MCP client '{name}'"),
-                &dir.join(format!("{user}.password")),
-                0o007,
-            )?;
-            let account = Account {
-                user: user.clone(),
-                password,
+            let read = |owner: &str, account: &str| -> Result<Arc<Account>> {
+                let path = dir.join(format!("{account}.password"));
+                Ok(Arc::new(Account {
+                    user: account.to_string(),
+                    password: read_secret_file(owner, &path, 0o007)?,
+                }))
             };
-            accounts.insert(name.clone(), Arc::new(account));
-        }
-        // After every user, because an agent may come first in the file. The
-        // clients file loader has checked that the user exists and has an
-        // account; `ClientPolicies::new` stops startup for an agent that gets
-        // no login here (g8).
-        for client in clients.clients() {
-            if let Some(user) = &client.agent_of
-                && let Some(account) = accounts.get(user).cloned()
-            {
-                accounts.insert(client.name.clone(), account);
+            accounts.insert(name.clone(), read(&format!("MCP client '{name}'"), user)?);
+            // Read also while the user has no agent, so that a bad file shows
+            // now and not at the start that follows the first agent (g8).
+            if let Some(account) = &client.agent_account {
+                let owner = format!("MCP client '{name}', agent account");
+                agent_logins.insert(account, read(&owner, account)?);
             }
+        }
+        for (client, account) in agents {
+            let login = agent_logins
+                .get(account)
+                .with_context(|| no_login_loaded(client, account))?;
+            accounts.insert(client.name.clone(), login.clone());
         }
         Ok(Self { accounts })
     }
@@ -106,7 +120,8 @@ impl AccountSet {
         self.accounts.get(client).cloned()
     }
 
-    /// How many accounts are logged in to. A user and its agents share one (g8).
+    /// How many accounts the clients log in to. The agents of one user share
+    /// one, and an agent account that no agent uses yet is not counted (g8).
     pub fn len(&self) -> usize {
         let users: HashSet<&str> = self.accounts.values().map(|a| a.user.as_str()).collect();
         users.len()
@@ -127,6 +142,23 @@ impl AccountSet {
             .collect();
         Self { accounts }
     }
+}
+
+/// Why startup stops on a client whose login is [`Login::Missing`] (g8).
+pub(super) fn no_login_of_its_own(client: &Client) -> anyhow::Error {
+    anyhow::anyhow!(
+        "MCP client '{}' is an agent and has no login of its own: its user's entry names no \
+         agent_account",
+        client.name
+    )
+}
+
+/// Why startup stops on a client whose `account` has no login in the set (g8).
+pub(super) fn no_login_loaded(client: &Client, account: &str) -> String {
+    format!(
+        "MCP client '{}' has no login loaded for account '{account}'",
+        client.name
+    )
 }
 
 /// The password in `path`, which belongs to `owner`: a client here, or the
@@ -411,50 +443,148 @@ mod tests {
         assert!(set.for_client("beta").is_none());
     }
 
+    // --- the account of a user's agents (g8) -------------------------------
+
+    /// The user `laptop` and `agents` of it, in the file order of `names`.
+    fn laptop_and(names: &[&str], agents: &[&str]) -> ClientSet {
+        let entries = names
+            .iter()
+            .map(|name| (name.to_string(), ClientTier::Read, format!("tok-{name}")))
+            .collect();
+        let set = ClientSet::from_entries(entries).with_account("laptop", "laptop");
+        agents
+            .iter()
+            .fold(set, |set, agent| set.with_agent(agent, "laptop"))
+    }
+
     #[test]
-    fn an_agent_logs_in_as_its_user() {
-        // One password file, the user's: a second one would be asked for by
-        // the name `reader.password` and stop the load.
-        let dir = users_dir(&[("alpha", "s3cret-value\n", 0o640)]);
-        let entries = |names: [&str; 2]| {
-            ClientSet::from_entries(
-                names
-                    .map(|name| (name.into(), ClientTier::Read, format!("tok-{name}")))
-                    .to_vec(),
-            )
-            .with_account("alpha", "alpha")
-            .with_agent("reader", "alpha")
-        };
-        // In either file order, and with an account required of every client.
-        for names in [["alpha", "reader"], ["reader", "alpha"]] {
-            let set = AccountSet::load(&entries(names), Some(dir.path()), true).unwrap();
-            let (agent, user) = (
-                set.for_client("reader").unwrap(),
-                set.for_client("alpha").unwrap(),
-            );
-            assert_eq!(agent.user, "alpha");
-            assert!(Arc::ptr_eq(&agent, &user));
+    fn an_agent_never_gets_its_users_login() {
+        let clients = ClientSet::from_entries(vec![
+            ("laptop".into(), ClientTier::Read, "t".into()),
+            ("reader".into(), ClientTier::Read, "u".into()),
+        ])
+        .with_account("laptop", "laptop")
+        .with_agent("reader", "laptop");
+        let dir = users_dir(&[
+            ("laptop", "pw-person\n", 0o640),
+            ("laptop_agent", "pw-agent\n", 0o640),
+        ]);
+        let set = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+        assert_eq!(set.for_client("laptop").unwrap().user, "laptop");
+        let agent = set.for_client("reader").unwrap();
+        assert_eq!(
+            (agent.user.as_str(), agent.password.expose()),
+            ("laptop_agent", "pw-agent")
+        );
+
+        // Without the agent's file the user's own is right there, and is not used.
+        std::fs::remove_file(dir.path().join("laptop_agent.password")).unwrap();
+        let m = load_err(&clients, Some(dir.path()), true);
+        assert!(
+            m.contains("'laptop', agent account") && m.contains("laptop_agent.password is missing"),
+            "{m}"
+        );
+    }
+
+    /// In any file order. A file that carries an agent's own name is never
+    /// opened: this one would stop the load if it were.
+    #[test]
+    fn the_agents_of_a_user_share_one_login() {
+        let dir = users_dir(&[
+            ("laptop", "pw-person\n", 0o640),
+            ("laptop_agent", "pw-agent\n", 0o640),
+            ("reader", "not-to-be-read\n", 0o644),
+        ]);
+        for names in [["laptop", "reader", "scout"], ["scout", "laptop", "reader"]] {
+            let clients = laptop_and(&names, &["reader", "scout"]);
+            let set = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+            let login = |name: &str| set.for_client(name).unwrap();
+            assert!(Arc::ptr_eq(&login("reader"), &login("scout")));
+            assert_eq!(login("reader").user, "laptop_agent");
+            assert_eq!(login("laptop").user, "laptop");
+            // Two logins for three clients.
+            assert_eq!(set.len(), 2);
         }
     }
 
-    /// A file that happens to carry an agent's name is never opened: this one
-    /// would stop the load if it were.
+    /// No clients file gives such an agent. `load` does not lean on that, and
+    /// it stops with or without `--mcp-require-accounts`.
     #[test]
-    fn no_password_file_is_read_for_an_agent() {
+    fn an_agent_entry_without_an_account_stops_the_load() {
         let dir = users_dir(&[
-            ("alpha", "s3cret-value\n", 0o640),
-            ("reader", "not-to-be-read\n", 0o644),
+            ("laptop", "pw-person\n", 0o640),
+            ("laptop_agent", "pw-agent\n", 0o640),
         ]);
-        let clients = ClientSet::from_entries(vec![
-            ("alpha".into(), ClientTier::Read, "tok-a".into()),
-            ("reader".into(), ClientTier::Read, "tok-r".into()),
-        ])
-        .with_account("alpha", "alpha")
-        .with_agent("reader", "alpha");
-        let set = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
-        assert_eq!(
-            set.for_client("reader").unwrap().password.expose(),
-            "s3cret-value"
+        let clients = laptop_and(&["laptop", "reader"], &["reader"]);
+        for require in [true, false] {
+            let m = load_err(
+                &clients.clone().without_agent_account("reader"),
+                Some(dir.path()),
+                require,
+            );
+            assert_eq!(
+                m,
+                "MCP client 'reader' is an agent and has no login of its own: its user's entry \
+                 names no agent_account"
+            );
+            // An account that no user's entry gives to its agents.
+            let m = load_err(
+                &clients.clone().without_agent_account("laptop"),
+                Some(dir.path()),
+                require,
+            );
+            assert_eq!(
+                m,
+                "MCP client 'reader' has no login loaded for account 'laptop_agent'"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsafe_agent_password_file_stops_startup() {
+        let clients = laptop_and(&["laptop", "reader"], &["reader"]);
+        let refused = |dir: &tempfile::TempDir, want: &str| {
+            let m = load_err(&clients, Some(dir.path()), true);
+            assert!(
+                m.contains("MCP client 'laptop', agent account")
+                    && m.contains("laptop_agent.password")
+                    && m.contains(want),
+                "{want}: {m}"
+            );
+            assert!(
+                !m.contains("s3cret-value") && !m.contains("pw-person"),
+                "{m}"
+            );
+        };
+        let person = ("laptop", "pw-person\n", 0o640);
+        refused(
+            &users_dir(&[person, ("laptop_agent", "s3cret-value\n", 0o644)]),
+            "readable by others",
+        );
+        refused(
+            &users_dir(&[person, ("laptop_agent", "\n", 0o640)]),
+            "is empty",
+        );
+        // The target alone would pass, so only the link is at fault.
+        let linked = users_dir(&[person, ("target", "s3cret-value\n", 0o640)]);
+        std::os::unix::fs::symlink(
+            linked.path().join("target.password"),
+            linked.path().join("laptop_agent.password"),
+        )
+        .unwrap();
+        refused(&linked, "is not a regular file");
+    }
+
+    #[test]
+    fn the_agent_password_is_read_with_no_agent_entry() {
+        // `reader` gives the user its agent account and is then no client.
+        let clients = laptop_and(&["laptop"], &["reader"]);
+        assert_eq!(clients.clients().len(), 1);
+        let dir = users_dir(&[("laptop", "pw-person\n", 0o640)]);
+        let m = load_err(&clients, Some(dir.path()), false);
+        assert!(
+            m.contains("'laptop', agent account") && m.contains("laptop_agent.password is missing"),
+            "{m}"
         );
     }
 

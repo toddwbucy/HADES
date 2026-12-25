@@ -10,7 +10,7 @@
 //!     token_sha256: <64 lowercase hex: sha256 of the exact token string>
 //!     # default_db: research_kg   # optional (s30): used when a call names no database
 //!     # arango_user: laptop       # optional (g7): the ArangoDB account its calls run as
-//!     # agent_account: laptop_agent   # optional (g8): the ArangoDB account of this user's agents
+//!     # agent_account: laptop_agent   # the ArangoDB account of this user's agents (g8): required once it has one
 //!     # cert_sha256: <64 lowercase hex>   # optional (g9): sha256 of its whole certificate, DER form
 //!     # cert_not_after: 2029-03-28        # optional (g9): startup warns when this date is near
 //!   - name: reader
@@ -69,7 +69,8 @@ pub struct Client {
     /// an agent its user's `default_db`.
     pub agent_of: Option<String>,
     /// The ArangoDB account this user's agents log in as (g8). The loader
-    /// copies it onto each agent entry, as it copies `default_db`.
+    /// copies it onto each agent entry, as it copies `default_db`, and refuses
+    /// an agent whose user has none.
     pub agent_account: Option<String>,
     /// The certificate this client's entry lists (g9).
     pub cert: Option<CertFingerprint>,
@@ -86,6 +87,29 @@ impl Client {
             .as_deref()
             .or_else(|| self.arango_user.as_ref().map(|_| self.name.as_str()))
     }
+
+    /// Which login this client's calls run as (g8). `agent_of` is read first,
+    /// so an entry that somehow had both fields is an agent and never logs in
+    /// as the user.
+    pub fn login(&self) -> Login<'_> {
+        match (&self.agent_of, &self.agent_account, &self.arango_user) {
+            (Some(_), Some(account), _) => Login::Account(account),
+            (Some(_), None, _) => Login::Missing,
+            (None, _, Some(account)) => Login::Account(account),
+            (None, _, None) => Login::Shared,
+        }
+    }
+}
+
+/// Which ArangoDB login a client's calls run as (g8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login<'a> {
+    /// The daemon's own. Only for an entry that is neither a user nor an agent.
+    Shared,
+    Account(&'a str),
+    /// An agent whose user has no agent account. Startup stops on it. It is a
+    /// value of its own so that no caller can read it as `Shared`.
+    Missing,
 }
 
 /// One entry of the clients file, as it is written there. [`ClientsDoc`] writes
@@ -382,10 +406,40 @@ impl ClientSet {
                         path.display()
                     )
                 })?;
+            // No agent runs on the login of its user or on the shared one, so
+            // one without a login of its own does not load (g8).
+            anyhow::ensure!(
+                account.is_some(),
+                "MCP client '{}' in {}: agent_of '{user}' has no agent_account, so this agent \
+                 has no login of its own. Take this entry out of the file, then make the agent \
+                 with hades user agent add",
+                clients[i].name,
+                path.display()
+            );
             clients[i].default_db = database;
             clients[i].agent_account = account;
         }
         Ok(Self { clients, hashes })
+    }
+
+    /// Refuse an `agent_account` that is `daemon_user`, the ArangoDB user the
+    /// daemon itself logs in as (g8). The loader refuses only the names `root`
+    /// and `hades`, because the file does not say which user the daemon is
+    /// configured with.
+    pub fn refuse_daemon_account(&self, daemon_user: &str) -> Result<()> {
+        // On the entry that sets the field, and not on an agent's copy of it.
+        let setter = self
+            .clients
+            .iter()
+            .find(|c| c.agent_of.is_none() && c.agent_account.as_deref() == Some(daemon_user));
+        if let Some(client) = setter {
+            anyhow::bail!(
+                "MCP client '{}': agent_account '{daemon_user}' is the ArangoDB user this daemon \
+                 logs in as, so an agent's calls would run on the shared service account",
+                client.name
+            );
+        }
+        Ok(())
     }
 
     /// Clients built from (name, tier, token), hashing each token. Test-only:
@@ -437,7 +491,8 @@ impl ClientSet {
 
     /// The same set with `client` made an agent of `user` (g8). Test-only, like
     /// [`Self::with_account`]. It copies the user's `default_db` as the loader
-    /// does, so call it after `with_default_db`.
+    /// does, so call it after `with_default_db`. The `agent_account` of both
+    /// entries becomes `{user}_agent`.
     #[cfg(test)]
     pub(crate) fn with_agent(mut self, client: &str, user: &str) -> Self {
         let database = self
@@ -449,6 +504,21 @@ impl ClientSet {
             if c.name == client {
                 c.agent_of = Some(user.to_string());
                 c.default_db = database.clone();
+            }
+            if c.name == client || c.name == user {
+                c.agent_account = Some(format!("{user}_agent"));
+            }
+        }
+        self
+    }
+
+    /// The same set with `client`'s `agent_account` taken away, which no
+    /// clients file with an agent can give (g8). Test-only.
+    #[cfg(test)]
+    pub(crate) fn without_agent_account(mut self, client: &str) -> Self {
+        for c in &mut self.clients {
+            if c.name == client {
+                c.agent_account = None;
             }
         }
         self
@@ -726,9 +796,10 @@ fn regular_file(path: &Path) -> Result<Option<Metadata>> {
 /// instead of surprising the client at its first ingest.
 ///
 /// It also says who the client is, and what it may do to a workspace (g8). An
-/// agent's calls log in as its user, so ArangoDB cannot tell the two apart:
-/// what is set here is all that keeps an agent's credential out of its user's
-/// graph.
+/// agent's calls log in as its user's `agent_account`, which ArangoDB lets
+/// write the workspace collections and nothing else, so its user's graph has
+/// two walls. ArangoDB would let that account erase a workspace, though: only
+/// what is set here holds the delete for the user.
 pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<ConnectionPolicy> {
     // The loader holds an agent entry to tier read. An agent provisions
     // nothing even if that rule is ever lost (g8).
@@ -1585,13 +1656,95 @@ mod tests {
 
     // --- an agent of a user (g8) -------------------------------------------
 
-    /// The user `alpha`, then `reader`, an agent of it, with `extra` lines.
+    /// The user `alpha` with an agent account, then `reader`, an agent of it,
+    /// with `extra` lines.
     fn with_agent(extra: &str) -> String {
         format!(
             "{}{}    agent_of: alpha\n{extra}",
-            ACCOUNT.replace("{A}", ALPHA),
+            with_agent_account("alpha_agent"),
             entry("reader", "read", BETA)
         )
+    }
+
+    #[test]
+    fn an_agent_without_an_agent_account_stops_the_load() {
+        // The rule that no agent ever falls back to its user's login.
+        let body = format!(
+            "{}{}    agent_of: alpha\n",
+            ACCOUNT.replace("{A}", ALPHA),
+            entry("reader", "read", BETA)
+        );
+        let m = load_err(&body);
+        assert!(
+            m.contains("'reader'") && m.contains("agent_of 'alpha' has no agent_account"),
+            "{m}"
+        );
+        assert!(
+            m.ends_with(
+                "so this agent has no login of its own. Take this entry out of the file, then \
+                 make the agent with hades user agent add"
+            ),
+            "{m}"
+        );
+        // An agent account on some other user does not stand in for it.
+        let other = format!(
+            "{}    arango_user: desk\n    agent_account: desk_agent\n",
+            entry("desk", "read", &"c".repeat(64))
+        );
+        let m = load_err(&format!("{body}{other}"));
+        assert!(m.contains("agent_of 'alpha' has no agent_account"), "{m}");
+        // The rule is about the agent: its user alone still loads.
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        assert!(ClientSet::load(&path).is_ok());
+    }
+
+    /// The login of every shape an entry can have. The loader lets none through
+    /// that is `Missing`, and `login` does not lean on that.
+    #[test]
+    fn a_login_is_the_entrys_own_account_and_an_agents_is_never_its_users() {
+        let login = |user: Option<&str>, of: Option<&str>, agents: Option<&str>| {
+            let mut client = client("reader", ClientTier::Read);
+            client.arango_user = user.map(str::to_string);
+            client.agent_of = of.map(str::to_string);
+            client.agent_account = agents.map(str::to_string);
+            match client.login() {
+                Login::Shared => "shared".to_string(),
+                Login::Account(account) => format!("account {account}"),
+                Login::Missing => "missing".to_string(),
+            }
+        };
+        assert_eq!(login(None, None, None), "shared");
+        assert_eq!(login(Some("laptop"), None, None), "account laptop");
+        // A user logs in as itself, whatever account its agents have.
+        let agents = Some("laptop_agent");
+        assert_eq!(login(Some("laptop"), None, agents), "account laptop");
+        assert_eq!(login(None, Some("laptop"), agents), "account laptop_agent");
+        assert_eq!(login(None, Some("laptop"), None), "missing");
+        // With both, which the loader refuses, it is an agent.
+        assert_eq!(login(Some("laptop"), Some("laptop"), None), "missing");
+        assert_eq!(
+            login(Some("laptop"), Some("laptop"), agents),
+            "account laptop_agent"
+        );
+    }
+
+    #[test]
+    fn an_agent_account_cannot_be_the_daemons_own() {
+        let user = with_agent_account("service").replace("clients:\n", "");
+        let agent = format!("{}    agent_of: alpha\n", entry("reader", "read", BETA));
+        // The entry that sets the field is named, also when an agent that got a
+        // copy of it comes first.
+        for body in [format!("{user}{agent}"), format!("{agent}{user}")] {
+            let (_dir, path) = write(&format!("clients:\n{body}"));
+            let set = ClientSet::load(&path).unwrap();
+            let error = set.refuse_daemon_account("service").unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                "MCP client 'alpha': agent_account 'service' is the ArangoDB user this daemon \
+                 logs in as, so an agent's calls would run on the shared service account"
+            );
+            set.refuse_daemon_account("hades").unwrap();
+        }
     }
 
     #[test]
@@ -1611,7 +1764,7 @@ mod tests {
 
     #[test]
     fn an_agent_may_come_before_its_user_in_the_file() {
-        let user = ACCOUNT.replace("{A}", ALPHA).replace("clients:\n", "");
+        let user = with_agent_account("alpha_agent").replace("clients:\n", "");
         let agent = format!("{}    agent_of: alpha\n", entry("reader", "read", BETA));
         let (_dir, path) = write(&format!("clients:\n{agent}{user}"));
         let set = ClientSet::load(&path).unwrap();
@@ -1973,9 +2126,9 @@ mod tests {
         ]
     }
 
-    /// Every field of every policy a clients file can lead to (g8). Until
-    /// agents hold database accounts of their own, HADES's checks on these
-    /// fields are the only wall between an agent and its user's graph. The
+    /// Every field of every policy a clients file can lead to (g8). HADES's
+    /// checks on these fields are one wall between an agent and its user's
+    /// graph, and the grants of the agent's account are the other. The
     /// policy wanted is written out in full, so a new field has to be decided
     /// here for each kind of entry.
     #[test]
@@ -2298,7 +2451,7 @@ mod tests {
     fn an_agent_cannot_list_its_users_certificate() {
         let user = format!(
             "{}    cert_sha256: {CERT_A}\n",
-            ACCOUNT.replace("{A}", ALPHA).replace("clients:\n", "")
+            with_agent_account("alpha_agent").replace("clients:\n", "")
         );
         let agent = format!(
             "{}    agent_of: alpha\n    cert_sha256: {CERT_A}\n",
