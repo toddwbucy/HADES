@@ -55,6 +55,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `smell_specs` | `smell_report` returns the name only | PARTIAL |
 | `compliance_edges` | `smell_report`, at most 100 rows, without `methods`, `summary`, `created_at` | PARTIAL |
 | `hades_workspace`, `hades_setup` | `db_get` by key only | PARTIAL |
+| `hades_user_mark` | `db_get` by key only | PARTIAL |
 | Batch and ingest checkpoint files | none: files on the host, not database rows | NO ROUTE |
 | graph-embed checkpoints and model files | none: files on the host (GraphEmbedEmbed and GraphEmbedNeighbors have no MCP tool) | NO ROUTE |
 

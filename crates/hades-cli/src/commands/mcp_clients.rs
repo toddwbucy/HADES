@@ -20,18 +20,24 @@
 //! deleting its entry.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs::Metadata;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use hades_core::service::{ConnectionPolicy, DatabaseScope};
 use sha2::{Digest, Sha256};
 
 use super::mcp_client_certs::CertFingerprint;
+use super::user_store::{check_writers, effective_uid, folder_of, write_atomic_checked};
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
 /// the agent ceiling (CLAUDE.md), so the most a credential grants is the
 /// endpoint's own provisioning limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientTier {
     /// The agent tier: read, search and fetch, no provisioning.
@@ -60,21 +66,42 @@ pub struct Client {
     pub cert_not_after: Option<chrono::NaiveDate>,
 }
 
-#[derive(serde::Deserialize)]
+/// One entry of the clients file, as it is written there. [`ClientsDoc`] writes
+/// it back, so a key that was not set stays out of the file (s35).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileEntry {
-    name: String,
-    tier: ClientTier,
-    token_sha256: String,
-    #[serde(default)]
-    default_db: Option<String>,
-    #[serde(default)]
-    arango_user: Option<String>,
-    #[serde(default, deserialize_with = "present_text")]
-    cert_sha256: Option<String>,
-    #[serde(default, deserialize_with = "present_text")]
-    cert_not_after: Option<String>,
+pub(crate) struct FileEntry {
+    pub name: String,
+    pub tier: ClientTier,
+    pub token_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_db: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arango_user: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_sha256: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_not_after: Option<String>,
 }
+
+/// The keys of a [`FileEntry`], for the message about an unknown one (s35).
+const KEYS: [&str; 7] = [
+    "name",
+    "tier",
+    "token_sha256",
+    "default_db",
+    "arango_user",
+    "cert_sha256",
+    "cert_not_after",
+];
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +129,7 @@ impl ClientSet {
                 path.display()
             )
         })?;
-        let file: ClientsFile = serde_yaml::from_str(&raw)
-            .with_context(|| format!("MCP clients file {} is not valid", path.display()))?;
+        let file = parse_file(&raw, path)?;
         anyhow::ensure!(
             !file.clients.is_empty(),
             "MCP clients file {} names no client: {UNAUTHENTICATED}",
@@ -115,20 +141,23 @@ impl ClientSet {
         let mut seen = HashSet::new();
         let mut accounts = HashSet::new();
         let mut certs = HashMap::new();
-        for value in file.clients {
+        for (at, value) in file.clients.into_iter().enumerate() {
             // Parse each entry alone so an error names the client it is about.
-            let label = value
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("<no name>")
-                .to_string();
-            let entry: FileEntry = serde_yaml::from_value(value)
-                .map_err(|e| anyhow::anyhow!("MCP client '{label}' in {}: {e}", path.display()))?;
+            // By its position when the name is not one: it may be a token
+            // pasted in the wrong place (s35).
+            let label = match value.get("name").and_then(|n| n.as_str()) {
+                Some(name) if valid_name(name) => format!("'{name}'"),
+                _ => format!("entry {}", at + 1),
+            };
+            // The parser's error is dropped, because it quotes what it found.
+            let entry: FileEntry = serde_yaml::from_value(value.clone()).map_err(|_| {
+                let why = why_not_an_entry(&value);
+                anyhow::anyhow!("MCP client {label} in {}: {why}", path.display())
+            })?;
             anyhow::ensure!(
                 valid_name(&entry.name),
-                "MCP client '{}' in {}: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
+                "MCP client {label} in {}: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
                  starting with a letter or digit",
-                entry.name,
                 path.display()
             );
             anyhow::ensure!(
@@ -161,7 +190,7 @@ impl ClientSet {
             if let Some(db) = &entry.default_db {
                 anyhow::ensure!(
                     super::mcp_server::is_valid_db_name(db),
-                    "MCP client '{}' in {}: default_db '{db}' is not a database name: \
+                    "MCP client '{}' in {}: default_db is not a database name: \
                      expected [A-Za-z0-9_-], 1 to 64 characters",
                     entry.name,
                     path.display()
@@ -171,15 +200,17 @@ impl ClientSet {
                 // The operator gives the account `rw` on this database, and on
                 // `_system` that grant reaches every database without an
                 // explicit one (s34).
-                if let Some(db) = entry.default_db.as_deref().filter(|db| db.starts_with('_')) {
-                    anyhow::bail!(
-                        "MCP client '{}' in {}: default_db '{db}' cannot be the database of a \
-                         client with an arango_user, because names that start with '_' are \
-                         ArangoDB's system databases",
-                        entry.name,
-                        path.display()
-                    );
-                }
+                // The name is not echoed, here and below: a pasted token can be a
+                // well-formed one (s35, ruling 41).
+                let system = |db: &String| db.starts_with('_');
+                anyhow::ensure!(
+                    !entry.default_db.as_ref().is_some_and(system),
+                    "MCP client '{}' in {}: its default_db starts with '_'. That cannot be the \
+                     database of a client with an arango_user, because such names are ArangoDB's \
+                     system databases",
+                    entry.name,
+                    path.display()
+                );
                 // The value is not echoed (s34): a password or token pasted
                 // into the wrong field would reach the daemon's log.
                 anyhow::ensure!(
@@ -226,8 +257,8 @@ impl ClientSet {
                 .find(|c| c.name != owner.name && c.default_db.as_ref() == Some(db))
             {
                 anyhow::bail!(
-                    "MCP client '{}' in {}: it has an arango_user, so client '{}' cannot also \
-                     name default_db '{db}'",
+                    "MCP client '{}' in {}: it has an arango_user, so client '{}' cannot have \
+                     the same default_db",
                     owner.name,
                     path.display(),
                     other.name
@@ -321,6 +352,250 @@ impl ClientSet {
     }
 }
 
+/// The head of a file that [`ClientsDoc::save`] wrote.
+const WRITTEN_BY: &str = "# MCP clients. Written by hades user. Comments are not kept.\n\
+     # Format: docs/mcp-deployment.md, \"Clients and credentials\".\n";
+
+/// The mode of a clients file that [`ClientsDoc::save`] makes: the daemon
+/// reads it through its group, and nobody else reads it (s35).
+const NEW_FILE_MODE: u32 = 0o640;
+
+/// The clients file as a document the `hades user` commands change (s35).
+#[derive(Debug)]
+pub struct ClientsDoc {
+    path: PathBuf,
+    entries: Vec<FileEntry>,
+    /// Whether the file was there when it was read.
+    existed: bool,
+}
+
+impl ClientsDoc {
+    /// The file must exist. With entries it must pass `ClientSet::load`. A
+    /// file this command left with no entry is an empty document.
+    pub fn load(path: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            regular_file(path)?.is_some(),
+            "MCP clients file {} does not exist",
+            path.display()
+        );
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("MCP clients file {} cannot be read", path.display()))?;
+        let file = parse_file(&raw, path)?;
+        // `ClientSet::load` refuses a file with no client, which is what
+        // removing the last one leaves.
+        let entries = if file.clients.is_empty() {
+            Vec::new()
+        } else {
+            // The daemon's loader first, so a bad entry gets its message.
+            ClientSet::load(path)?;
+            file.clients
+                .into_iter()
+                .map(serde_yaml::from_value)
+                .collect::<Result<_, _>>()
+                // Only a file changed since that load gets here. No cause, for
+                // the same reason as above.
+                .map_err(|_| anyhow::anyhow!("MCP clients file {} is not valid", path.display()))?
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries,
+            existed: true,
+        })
+    }
+
+    /// As `load`, but a missing file is an empty document. For the first `user add`.
+    pub fn load_or_new(path: &Path) -> Result<Self> {
+        if regular_file(path)?.is_some() {
+            return Self::load(path);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+            existed: false,
+        })
+    }
+
+    /// Whether the file was there. Only `load_or_new` gives a document of one
+    /// that was not.
+    pub fn existed(&self) -> bool {
+        self.existed
+    }
+
+    pub fn entries(&self) -> &[FileEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&FileEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// The entry with an `arango_user` whose `default_db` is `database`.
+    pub fn owner_of(&self, database: &str) -> Option<&FileEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.arango_user.is_some() && e.default_db.as_deref() == Some(database))
+    }
+
+    /// Append `entry`. The rules of the file are checked by `save`.
+    pub fn add(&mut self, entry: FileEntry) -> Result<()> {
+        anyhow::ensure!(
+            self.entry(&entry.name).is_none(),
+            "MCP clients file {}: there is already a client '{}'",
+            self.path.display(),
+            entry.name
+        );
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<FileEntry> {
+        let at = self.position(name)?;
+        Ok(self.entries.remove(at))
+    }
+
+    pub fn set_default_db(&mut self, name: &str, database: Option<&str>) -> Result<()> {
+        let at = self.position(name)?;
+        self.entries[at].default_db = database.map(str::to_string);
+        Ok(())
+    }
+
+    pub fn set_token_hash(&mut self, name: &str, token_sha256: &str) -> Result<()> {
+        let at = self.position(name)?;
+        self.entries[at].token_sha256 = token_sha256.to_string();
+        Ok(())
+    }
+
+    /// Replace the file. `new_file_gid` is used only when the file did not exist.
+    ///
+    /// The new file replaces the old one only after the daemon's own loader has
+    /// accepted it, so a save cannot leave a file the daemon would not start
+    /// with. A file with no entry is the exception: the daemon refuses it, and
+    /// it is what removing the last client has to leave.
+    ///
+    /// No lock is taken and no lock file is made here. The caller holds the
+    /// users folder's lock (`UsersDir::open`) for the whole command.
+    ///
+    /// A process killed inside this call can leave the new file beside the
+    /// clients file, as `.<file name>.<hex>.new`. It holds token hashes, not
+    /// tokens. The daemon never reads it, and nothing here removes it.
+    ///
+    /// A POSIX ACL on the old file is not carried over. With one, the group
+    /// bits of the mode are its mask, so the new file gives those bits to the
+    /// owning group and drops the named entries.
+    pub fn save(&self, new_file_gid: u32) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Written<'a> {
+            clients: &'a [FileEntry],
+        }
+
+        let (mode, uid, gid) = match regular_file(&self.path)? {
+            Some(meta) => (meta.mode() & 0o7777, Some(meta.uid()), meta.gid()),
+            // Writing it again would bring back every client in it.
+            None if self.existed => anyhow::bail!(
+                "MCP clients file {} was removed after it was read, so it is not written",
+                self.path.display()
+            ),
+            None => (NEW_FILE_MODE, None, new_file_gid),
+        };
+        let body = serde_yaml::to_string(&Written {
+            clients: &self.entries,
+        })
+        .with_context(|| format!("MCP clients file {} cannot be written", self.path.display()))?;
+        let content = format!("{WRITTEN_BY}{body}");
+        write_atomic_checked(
+            &self.path,
+            content.as_bytes(),
+            mode,
+            uid,
+            Some(gid),
+            |new| {
+                if self.entries.is_empty() {
+                    return Ok(());
+                }
+                // The loader's message names the new file, which is then removed.
+                ClientSet::load(new).map(drop).with_context(|| {
+                    format!(
+                        "the daemon would refuse the new clients file, so {} is not changed",
+                        self.path.display()
+                    )
+                })
+            },
+        )
+    }
+
+    /// Where `name` is. A name that is not a user name is not repeated: it may
+    /// be a token pasted in the wrong place.
+    fn position(&self, name: &str) -> Result<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| {
+                let what = if valid_name(name) {
+                    format!("there is no client '{name}'")
+                } else {
+                    "there is no client of that name, which is not a user name".to_string()
+                };
+                format!("MCP clients file {}: {what}", self.path.display())
+            })
+    }
+}
+
+/// The metadata of the clients file, or `None` when nothing is at `path`.
+///
+/// A link or anything else that is not a regular file is refused (s35): the
+/// save renames a new file over `path`, which would replace a link with a file
+/// without a word, and a command run as root must not write through one.
+///
+/// So is one that anyone but this command's user could have written, or whose
+/// folder they could write (s35). `hades user` takes the entries at their word:
+/// `remove` deletes the account an entry names, and `transfer` opens a database
+/// to it. The daemon's loader does not come through here: it runs as another
+/// user than the owner of the file.
+fn regular_file(path: &Path) -> Result<Option<Metadata>> {
+    let me = effective_uid()?;
+    check_folder(path, me)?;
+    regular_file_as(path, me)
+}
+
+/// Whoever can write the folder can put another file under the name `path`. A
+/// folder that is a link is followed: the one it leads to holds the file.
+fn check_folder(path: &Path, me: u32) -> Result<()> {
+    let folder = folder_of(path);
+    let what = || format!("the folder {} of the MCP clients file", folder.display());
+    match std::fs::metadata(folder) {
+        Ok(meta) => check_writers(
+            &what(),
+            meta.uid(),
+            meta.mode(),
+            me,
+            "make it root-owned, and writable by root alone",
+        ),
+        // Then the file is missing too, and the caller says so.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("{} cannot be read", what())),
+    }
+}
+
+fn regular_file_as(path: &Path, me: u32) -> Result<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            check_writers(
+                &format!("MCP clients file {}", path.display()),
+                meta.uid(),
+                meta.mode(),
+                me,
+                "check every entry in it, then make it root-owned, group hades, mode 0640",
+            )?;
+            Ok(Some(meta))
+        }
+        Ok(_) => anyhow::bail!("MCP clients file {} is not a regular file", path.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            Err(e).with_context(|| format!("MCP clients file {} cannot be read", path.display()))
+        }
+    }
+}
+
 /// The policy `client` runs under on an endpoint whose flags gave `endpoint`.
 ///
 /// The endpoint policy is the ceiling: a client never gets more than it, and
@@ -368,6 +643,81 @@ fn present_text<'de, D: serde::Deserializer<'de>>(
         serde_yaml::Value::String(text) => text,
         _ => String::new(),
     }))
+}
+
+/// The list in the file, with its entries not yet parsed.
+///
+/// The parser's message quotes what it found, and in the wrong file that is a
+/// whole token or password (`--token-file` given as `--clients-file`), so only
+/// the place is reported (s35).
+fn parse_file(raw: &str, path: &Path) -> Result<ClientsFile> {
+    serde_yaml::from_str(raw).map_err(|e| {
+        let place = e.location().map_or_else(String::new, |at| {
+            format!(" (line {}, column {})", at.line(), at.column())
+        });
+        anyhow::anyhow!(
+            "MCP clients file {} is not a YAML `clients:` list{place}. That is its only key, and \
+             no key may be there twice. Its content is not shown",
+            path.display()
+        )
+    })
+}
+
+/// Why `value` did not parse as a [`FileEntry`], in fixed words (s35). It looks
+/// again, field by field, because the parser tells which field it was only in a
+/// message that also quotes the value.
+fn why_not_an_entry(value: &serde_yaml::Value) -> String {
+    let Some(entry) = value.as_mapping() else {
+        return "an entry is a mapping of keys to values, and this is none".into();
+    };
+    let known = |key: &serde_yaml::Value| key.as_str().is_some_and(|key| KEYS.contains(&key));
+    if !entry.keys().all(known) {
+        return format!(
+            "it has an unknown key, which is not shown. An entry may hold only {}",
+            KEYS.join(", ")
+        );
+    }
+    for key in ["name", "tier", "token_sha256"] {
+        if !entry.contains_key(key) {
+            return format!("it has no {key}, which every entry needs");
+        }
+    }
+    // By the parser itself, so that this finds the field that it refused.
+    fn refused<T: serde::de::DeserializeOwned>(value: Option<&serde_yaml::Value>) -> bool {
+        value.is_some_and(|value| serde_yaml::from_value::<T>(value.clone()).is_err())
+    }
+    if refused::<ClientTier>(entry.get("tier")) {
+        return "tier must be read or provision".into();
+    }
+    let name = "1 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit";
+    let hash = "64 lowercase hex characters";
+    let database = "1 to 64 characters of [A-Za-z0-9_-]";
+    let texts = [
+        ("name", refused::<String>(entry.get("name")), name),
+        (
+            "token_sha256",
+            refused::<String>(entry.get("token_sha256")),
+            hash,
+        ),
+        (
+            "default_db",
+            refused::<Option<String>>(entry.get("default_db")),
+            database,
+        ),
+        (
+            "arango_user",
+            refused::<Option<String>>(entry.get("arango_user")),
+            name,
+        ),
+    ];
+    match texts.into_iter().find(|(_, refused, _)| *refused) {
+        Some((key, _, form)) => {
+            format!("{key} must be text (a number needs quotes) of this form: {form}")
+        }
+        // `present_text` takes any value for the other two keys. An entry that
+        // holds one field twice, as `name` and `!x name`, gets here.
+        None => "it is not a valid entry".into(),
+    }
 }
 
 /// The certificate rules of one entry (g9). `listed` holds the fingerprints of
@@ -430,7 +780,9 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn valid_name(name: &str) -> bool {
+/// The rule for a client's name and for its account's. `hades user` holds the
+/// names it builds paths from to it too (s35).
+pub(crate) fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=32).contains(&bytes.len())
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
@@ -470,15 +822,26 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     use super::*;
 
     const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const BETA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn write(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    fn private_folder() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        // Set explicitly: with some umasks its group could write in it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn write(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = private_folder();
         let path = dir.path().join("mcp-clients.yaml");
         std::fs::write(&path, body).unwrap();
+        // Set explicitly: with some umasks a new file is writable by its group.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         (dir, path)
     }
 
@@ -597,13 +960,16 @@ mod tests {
     }
 
     #[test]
-    fn a_name_outside_the_pattern_names_its_client() {
+    fn a_name_outside_the_pattern_names_its_entry_by_position() {
         for bad in ["Upper", "-lead", "has space", &"x".repeat(33)] {
             let m = load_err(&format!(
-                "clients:\n{}",
+                "clients:\n{}{}",
+                entry("reader", "read", BETA),
                 entry(&format!("'{bad}'"), "read", ALPHA)
             ));
-            assert!(m.contains(bad), "{m}");
+            assert!(m.contains("MCP client entry 2 in"), "{m}");
+            assert!(m.contains("a name is 1 to 32 characters"), "{m}");
+            assert!(!m.contains(bad), "{m}");
         }
     }
 
@@ -612,13 +978,17 @@ mod tests {
         let m = load_err(&format!(
             "clients:\n  - name: extra\n    tier: read\n    token_sha256: {ALPHA}\n    admin: true\n"
         ));
-        assert!(m.contains("'extra'") && m.contains("admin"), "{m}");
+        assert!(m.contains("'extra'") && m.contains("unknown key"), "{m}");
+        assert!(m.contains(&KEYS.join(", ")), "{m}");
+        assert!(!m.contains("admin"), "{m}");
     }
 
     #[test]
     fn an_unknown_tier_names_its_client() {
         let m = load_err(&format!("clients:\n{}", entry("tiered", "admin", ALPHA)));
-        assert!(m.contains("'tiered'") && m.contains("admin"), "{m}");
+        let want = "tier must be read or provision";
+        assert!(m.contains("'tiered'") && m.contains(want), "{m}");
+        assert!(!m.contains("admin"), "{m}");
     }
 
     #[test]
@@ -797,7 +1167,8 @@ mod tests {
                 m.contains("MCP client 'alpha' in") && m.contains("'beta'"),
                 "{m}"
             );
-            assert!(m.contains("alpha_kb"), "{m}");
+            assert!(m.contains("cannot have the same default_db"), "{m}");
+            assert!(!m.contains("alpha_kb"), "{m}");
         }
     }
 
@@ -815,7 +1186,8 @@ mod tests {
         for body in [format!("{alpha}{beta}"), format!("{beta}{alpha}")] {
             let m = load_err(&format!("clients:\n{body}"));
             assert!(m.contains("'alpha'") && m.contains("'beta'"), "{m}");
-            assert!(m.contains("alpha_kb"), "{m}");
+            assert!(m.contains("cannot have the same default_db"), "{m}");
+            assert!(!m.contains("alpha_kb"), "{m}");
         }
     }
 
@@ -826,10 +1198,11 @@ mod tests {
             .replace("default_db: alpha_kb", "default_db: _system");
         let m = load_err(&account);
         assert!(
-            m.contains("'alpha'") && m.contains("default_db '_system'"),
+            m.contains("'alpha'") && m.contains("default_db starts with '_'"),
             "{m}"
         );
         assert!(m.contains("system databases"), "{m}");
+        assert!(!m.contains("_system"), "{m}");
         // An entry without an account keeps the rule it had.
         let (_dir, path) = write(&account.replace("    arango_user: alpha\n", ""));
         assert_eq!(
@@ -874,6 +1247,678 @@ mod tests {
         );
     }
 
+    fn file_entry(name: &str, hash: &str, account: bool, db: Option<&str>) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            tier: ClientTier::Read,
+            token_sha256: hash.into(),
+            default_db: db.map(str::to_string),
+            arango_user: account.then(|| name.to_string()),
+            cert_sha256: None,
+            cert_not_after: None,
+        }
+    }
+
+    #[test]
+    fn a_rewrite_keeps_hand_made_entries_and_loads_as_the_daemon_loads_it() {
+        let (dir, path) = write(&format!(
+            "# hand-made\nclients:\n{}    default_db: research_kg\n",
+            entry("reader", "read", ALPHA)
+        ));
+        // A mode no umask gives, so a save that sets its own mode shows.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        doc.add(file_entry("laptop", BETA, true, Some("laptop_kb")))
+            .unwrap();
+        doc.save(before.gid()).unwrap();
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[0].name, "reader");
+        assert_eq!(set.clients()[0].default_db.as_deref(), Some("research_kg"));
+        assert_eq!(set.clients()[1].arango_user.as_deref(), Some("laptop"));
+        // The file keeps its mode, and no temporary file is left.
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn names_that_yaml_reads_as_numbers_or_words_survive() {
+        // Review Focus 2.
+        let dir = private_folder();
+        let path = dir.path().join("mcp-clients.yaml");
+        let names = ["123", "true", "null", "off", "1e3", "0"];
+        let mut doc = ClientsDoc::load_or_new(&path).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            // Database names start with a letter, and may still be a YAML word.
+            let db = ["no", "yes", "on", "y", "n", "inf"][i];
+            doc.add(file_entry(name, &format!("{i:064x}"), true, Some(db)))
+                .unwrap();
+        }
+        doc.save(std::fs::metadata(dir.path()).unwrap().gid())
+            .unwrap();
+        let set = ClientSet::load(&path).unwrap();
+        let got: Vec<_> = set.clients().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(got, names);
+        assert_eq!(set.clients()[0].default_db.as_deref(), Some("no"));
+        // Review Focus 1: a new file is exactly 0640.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn a_new_file_takes_the_group_it_is_given() {
+        // A group the test process is not in. With its own, a file that was
+        // never given a group would pass too.
+        let dir = private_folder();
+        let path = dir.path().join("mcp-clients.yaml");
+        let is_root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
+        let mut doc = ClientsDoc::load_or_new(&path).unwrap();
+        doc.add(file_entry("laptop", ALPHA, true, Some("laptop_kb")))
+            .unwrap();
+        let saved = doc.save(54321);
+        if is_root {
+            saved.unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().gid(), 54321);
+        } else {
+            let m = format!("{:#}", saved.expect_err("the group was not set"));
+            assert!(m.contains("mcp-clients.yaml"), "{m}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_save_that_breaks_a_load_rule_changes_nothing() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        // A second entry that names the account entry's database.
+        doc.add(file_entry("beta", BETA, false, Some("alpha_kb")))
+            .unwrap();
+        let m = format!("{:#}", doc.save(0).unwrap_err());
+        assert!(m.contains("'alpha'") && m.contains("'beta'"), "{m}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_document_only_for_load_or_new() {
+        let dir = private_folder();
+        let path = dir.path().join("mcp-clients.yaml");
+        let m = format!("{:#}", ClientsDoc::load(&path).unwrap_err());
+        assert!(m.contains(path.to_str().unwrap()), "{m}");
+        assert!(ClientsDoc::load_or_new(&path).unwrap().entries().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn add_refuses_a_name_that_is_there() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let before = doc.entries().to_vec();
+        let m = format!(
+            "{:#}",
+            doc.add(file_entry("alpha", BETA, false, None)).unwrap_err()
+        );
+        assert!(m.contains("'alpha'") && m.contains("already"), "{m}");
+        assert_eq!(doc.entries(), before);
+    }
+
+    #[test]
+    fn a_change_to_a_name_that_is_not_there_is_refused() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let before = doc.entries().to_vec();
+        for error in [
+            doc.remove("beta").unwrap_err(),
+            doc.set_default_db("beta", Some("beta_kb")).unwrap_err(),
+            doc.set_token_hash("beta", BETA).unwrap_err(),
+        ] {
+            let m = format!("{error:#}");
+            assert!(m.contains("'beta'"), "{m}");
+        }
+        assert_eq!(doc.entries(), before);
+        // What is not a user name may be a mis-pasted token.
+        let pasted = "Pasted-S3cret-Value!";
+        let m = format!("{:#}", doc.remove(pasted).unwrap_err());
+        assert!(!m.contains(pasted), "{m}");
+    }
+
+    #[test]
+    fn the_owner_of_a_database_is_the_entry_with_an_account() {
+        let (_dir, path) = write(&format!(
+            "{}{}    default_db: shared_kb\n",
+            ACCOUNT.replace("{A}", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        let doc = ClientsDoc::load(&path).unwrap();
+        assert_eq!(doc.owner_of("alpha_kb"), doc.entry("alpha"));
+        assert!(doc.entry("alpha").is_some());
+        // An entry without an account owns nothing.
+        assert_eq!(doc.owner_of("shared_kb"), None);
+        assert_eq!(doc.owner_of("other_kb"), None);
+    }
+
+    #[test]
+    fn the_last_entry_can_be_removed() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        assert_eq!(doc.remove("alpha").unwrap().name, "alpha");
+        doc.save(0).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            body,
+            "# MCP clients. Written by hades user. Comments are not kept.\n\
+             # Format: docs/mcp-deployment.md, \"Clients and credentials\".\n\
+             clients: []\n"
+        );
+        let m = format!("{:#}", ClientSet::load(&path).unwrap_err());
+        assert!(m.contains("names no client"), "{m}");
+        assert!(ClientsDoc::load(&path).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn one_entry_changes_and_the_rest_do_not() {
+        let (_dir, path) = write(&format!(
+            "{}{}    default_db: shared_kb\n",
+            ACCOUNT.replace("{A}", ALPHA),
+            entry("beta", "read", BETA)
+        ));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let beta = doc.entry("beta").unwrap().clone();
+        let new_hash = "c".repeat(64);
+        doc.set_token_hash("alpha", &new_hash).unwrap();
+        doc.set_default_db("alpha", None).unwrap();
+        doc.save(0).unwrap();
+        let after = ClientsDoc::load(&path).unwrap();
+        assert_eq!(after.entries()[0].token_sha256, new_hash);
+        assert_eq!(after.entries()[0].default_db, None);
+        assert_eq!(after.entry("beta"), Some(&beta));
+        // A cleared default_db leaves no key: beta's is the only one.
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.matches("default_db").count(), 1, "{body}");
+    }
+
+    #[test]
+    fn a_file_removed_after_the_load_is_not_written_again() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let doc = ClientsDoc::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // A group it can set, so only the removal can refuse the save.
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let m = format!("{:#}", doc.save(gid).unwrap_err());
+        assert!(m.contains("was removed"), "{m}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_clients_file_is_not_repeated() {
+        // `--token-file` or a password file given as `--clients-file`.
+        for content in ["fake-token-s3cret", "fake-password-s3cret\n"] {
+            let (_dir, path) = write(content);
+            for result in [ClientsDoc::load(&path), ClientsDoc::load_or_new(&path)] {
+                let error = result.unwrap_err();
+                for m in [format!("{error:#}"), format!("{error:?}")] {
+                    assert!(!m.contains("s3cret"), "{m}");
+                    assert!(m.contains(path.to_str().unwrap()), "{m}");
+                }
+            }
+        }
+    }
+
+    /// Obvious fakes. The first is no name of any kind. The second has the
+    /// shape of a token of `hades user`, which is that of a hash too.
+    const PLANTED: &str = "Planted-Fake-S3cret!";
+    const PLANTED_HEX: &str = "fa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4efa4e";
+
+    /// Files with `planted` in one place each, and what the error must name.
+    fn planted_files(planted: &str) -> Vec<(String, Vec<&'static str>)> {
+        let first = entry("reader", "read", ALPHA);
+        let mut files = Vec::new();
+        // The bad entry is the second, so that its position is seen to count.
+        let mut second = |lines: &[(&str, &str)], names: Vec<&'static str>| {
+            let lines: Vec<_> = lines.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            let body = format!("clients:\n{first}  - {}\n", lines.join("\n    "));
+            files.push((body, names));
+        };
+        let good = [("name", "laptop"), ("tier", "read"), ("token_sha256", BETA)];
+        let list = format!("[{planted}]");
+        let mapping = format!("{{x: {planted}}}");
+        let key = format!("{{{planted}: x}}");
+        for field in KEYS {
+            for value in [planted, &list, &mapping, &key] {
+                let mut lines = good.to_vec();
+                lines.retain(|(k, _)| *k != field);
+                lines.push((field, value));
+                let client = if field == "name" {
+                    "MCP client entry 2 "
+                } else {
+                    "MCP client 'laptop' "
+                };
+                second(&lines, vec![client, field]);
+            }
+        }
+        for unknown in [(planted, "x"), ("x-key", planted)] {
+            let mut lines = good.to_vec();
+            lines.push(unknown);
+            let mut names = vec!["MCP client 'laptop' ", "unknown key"];
+            names.extend(KEYS);
+            second(&lines, names);
+            // Without a name too.
+            second(&lines[1..], vec!["MCP client entry 2 ", "unknown key"]);
+        }
+        if planted == PLANTED_HEX {
+            // The other one cannot be a YAML tag.
+            let tag = format!("!{planted} read");
+            let lines = [good[0], ("tier", &tag), good[2]];
+            second(&lines, vec!["MCP client 'laptop' ", "tier"]);
+        }
+        for whole in [planted, &list] {
+            let body = format!("clients:\n{first}  - {whole}\n");
+            files.push((body, vec!["MCP client entry 2 ", "mapping"]));
+        }
+        for body in [
+            planted.to_string(),
+            format!("clients: {planted}\n"),
+            format!("clients: {{{planted}: x}}\n"),
+            format!("clients:\n{first}{planted}: x\n"),
+            format!("{planted}: x\n"),
+            format!("clients:\n{first}    {planted}: x\n    {planted}: x\n"),
+            format!("clients: [{planted}\n"),
+            format!("clients: *{planted}\n"),
+        ] {
+            files.push((body, vec!["`clients:`"]));
+        }
+        files
+    }
+
+    /// Ruling 36. The clients file is where hashes are pasted, so a token in
+    /// the wrong place is the likely mistake, and the errors go to the daemon's
+    /// log and to the output of `hades user`.
+    #[test]
+    fn no_error_repeats_what_the_file_holds() {
+        // All of them, so that a failure lists every place that leaks.
+        let mut wrong = Vec::new();
+        for planted in [PLANTED, PLANTED_HEX] {
+            for (body, names) in planted_files(planted) {
+                let (_dir, path) = write(&body);
+                // A token of `hades user` is a well-formed hash and a
+                // well-formed database name. Such a file loads, as before.
+                let loads = ["token_sha256", "cert_sha256", "default_db"]
+                    .iter()
+                    .any(|field| body.contains(&format!(" {field}: {PLANTED_HEX}\n")));
+                for (loader, result) in [
+                    ("daemon", ClientSet::load(&path).map(drop)),
+                    ("command", ClientsDoc::load(&path).map(drop)),
+                ] {
+                    let e = match result {
+                        Ok(()) if loads => continue,
+                        Ok(()) => {
+                            wrong.push(format!("{loader} loads:\n{body}"));
+                            continue;
+                        }
+                        Err(e) if loads => {
+                            wrong.push(format!("{loader} refuses:\n{body}{e:#}"));
+                            continue;
+                        }
+                        Err(e) => e,
+                    };
+                    for m in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+                        if m.contains(planted) || m.contains("x-key") {
+                            wrong.push(format!("{loader} repeats: {m}"));
+                        }
+                        if !names.iter().all(|name| m.contains(name))
+                            || !m.contains(path.to_str().unwrap())
+                        {
+                            wrong.push(format!("{loader} does not name {names:?}: {m}"));
+                        }
+                        // That message lists every field, so it would pass above.
+                        if m.contains("unknown key") && !names.contains(&"unknown key") {
+                            wrong.push(format!("{loader} calls {names:?} unknown: {m}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// 43 characters, the shape of a token made as `docs/mcp-deployment.md`
+    /// says. As [`PLANTED_HEX`] it is a well-formed database name.
+    const PLANTED_URLSAFE: &str = "fake-planted_fake-planted_fake-planted_fake";
+
+    /// Each way to read `path`, and every form of its error.
+    fn errors_of(path: &Path) -> Vec<String> {
+        [
+            ClientSet::load(path).map(drop),
+            ClientsDoc::load(path).map(drop),
+        ]
+        .into_iter()
+        .flat_map(|result| {
+            let e = result.expect_err("the file is refused");
+            [format!("{e}"), format!("{e:#}"), format!("{e:?}")]
+        })
+        .collect()
+    }
+
+    /// Ruling 41. A token pasted as `default_db` passes the rule for a name, so
+    /// a checked one is not repeated either.
+    #[test]
+    fn no_error_repeats_a_well_formed_database_name() {
+        assert_eq!(PLANTED_URLSAFE.len(), 43);
+        let mut wrong = Vec::new();
+        for planted in [PLANTED_HEX, PLANTED_URLSAFE] {
+            let owner = format!(
+                "{}    arango_user: laptop\n    default_db: {planted}\n",
+                entry("laptop", "read", ALPHA)
+            );
+            let plain = format!("{}    default_db: {planted}\n", entry("desk", "read", BETA));
+            let account = format!("{plain}    arango_user: desk\n");
+            // Its first character is replaced: with one more the hex would be
+            // too long for a name.
+            let system = format!("_{}", &planted[1..]);
+            let files = [
+                (format!("{owner}{plain}"), "'desk'"),
+                (format!("{plain}{owner}"), "'desk'"),
+                (format!("{owner}{account}"), "'desk'"),
+                (owner.replace(planted, &system), "starts with '_'"),
+            ];
+            for (body, other) in files {
+                let (_dir, path) = write(&format!("clients:\n{body}"));
+                for m in errors_of(&path) {
+                    if m.contains(&planted[1..]) {
+                        wrong.push(format!("repeats: {m}"));
+                    }
+                    let names = ["MCP client 'laptop' in", path.to_str().unwrap()];
+                    let names = [&names[..], &[other, "default_db"]].concat();
+                    if !names.iter().all(|name| m.contains(name)) {
+                        wrong.push(format!("does not name {names:?}: {m}"));
+                    }
+                }
+            }
+
+            // The save too.
+            let (_dir, path) = write(&format!("clients:\n{owner}{}", entry("desk", "read", BETA)));
+            let mut doc = ClientsDoc::load(&path).unwrap();
+            doc.set_default_db("desk", Some(planted)).unwrap();
+            let e = doc.save(0).unwrap_err();
+            for m in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+                if m.contains(planted) {
+                    wrong.push(format!("save repeats: {m}"));
+                }
+            }
+            // By the refusal that this is about. `{e}` alone does not show it.
+            for m in [format!("{e:#}"), format!("{e:?}")] {
+                if !m.contains("cannot have the same default_db") {
+                    wrong.push(format!("save refuses something else: {m}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// YAML keeps `name` and `!x name` as two keys, and the parser of an entry
+    /// takes both for the same field. No single field is wrong then.
+    #[test]
+    fn an_entry_with_a_tagged_key_twice_is_refused_and_not_repeated() {
+        for planted in [PLANTED, PLANTED_HEX, PLANTED_URLSAFE, "desk"] {
+            let good = entry("laptop", "read", BETA);
+            let (_dir, path) = write(&format!(
+                "clients:\n{}{good}    !x name: {planted}\n",
+                entry("reader", "read", ALPHA)
+            ));
+            let want = format!(
+                "MCP client 'laptop' in {}: it is not a valid entry",
+                path.display()
+            );
+            for forms in errors_of(&path).chunks(3) {
+                let [plain, chain, debug] = forms else {
+                    panic!("three forms of each error: {forms:?}");
+                };
+                assert!(forms.iter().all(|m| !m.contains(planted)), "{forms:?}");
+                assert_eq!((plain, chain), (&want, &want));
+                // With RUST_BACKTRACE set, a backtrace follows.
+                assert!(debug.starts_with(&want), "{debug}");
+            }
+        }
+    }
+
+    /// The save runs the same loader over what it is about to write.
+    #[test]
+    fn a_save_that_is_refused_does_not_repeat_a_value() {
+        let (_dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let mut by_hash = ClientsDoc::load(&path).unwrap();
+        by_hash.set_token_hash("alpha", PLANTED).unwrap();
+        let mut by_database = ClientsDoc::load(&path).unwrap();
+        by_database.set_default_db("alpha", Some(PLANTED)).unwrap();
+        for (doc, field) in [(by_hash, "token_sha256"), (by_database, "default_db")] {
+            let e = doc.save(0).unwrap_err();
+            for m in [format!("{e:#}"), format!("{e:?}")] {
+                assert!(!m.contains(PLANTED), "{m}");
+                assert!(m.contains("'alpha'") && m.contains(field), "{m}");
+            }
+        }
+    }
+
+    /// Without the parser's text the message still says what to put right.
+    #[test]
+    fn an_entry_that_does_not_parse_says_why() {
+        for (second, want) in [
+            (
+                format!("tier: read\n    token_sha256: {BETA}"),
+                "entry 2 in {}: it has no name, which every entry needs",
+            ),
+            (
+                format!("name: laptop\n    token_sha256: {BETA}"),
+                "'laptop' in {}: it has no tier, which every entry needs",
+            ),
+            (
+                "name: laptop\n    tier: read".into(),
+                "'laptop' in {}: it has no token_sha256, which every entry needs",
+            ),
+            (
+                format!("name: 123\n    tier: read\n    token_sha256: {BETA}"),
+                "entry 2 in {}: name must be text (a number needs quotes) of this form: 1 to 32 \
+                 characters of a-z, 0-9, '-' and '_', starting with a letter or digit",
+            ),
+            (
+                "name: laptop\n    tier: read\n    token_sha256: 8675309".into(),
+                "'laptop' in {}: token_sha256 must be text (a number needs quotes) of this form: \
+                 64 lowercase hex characters",
+            ),
+            (
+                format!(
+                    "name: laptop\n    tier: read\n    token_sha256: {BETA}\n    default_db: 8675309"
+                ),
+                "'laptop' in {}: default_db must be text (a number needs quotes) of this form: 1 \
+                 to 64 characters of [A-Za-z0-9_-]",
+            ),
+            (
+                format!(
+                    "name: laptop\n    tier: read\n    token_sha256: {BETA}\n    arango_user: [desk]"
+                ),
+                "'laptop' in {}: arango_user must be text (a number needs quotes) of this form: 1 \
+                 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit",
+            ),
+            (
+                "~".into(),
+                "entry 2 in {}: an entry is a mapping of keys to values, and this is none",
+            ),
+        ] {
+            let (_dir, path) = write(&format!(
+                "clients:\n{}  - {second}\n",
+                entry("reader", "read", ALPHA)
+            ));
+            let want = want.replace("{}", path.to_str().unwrap());
+            let e = ClientSet::load(&path).unwrap_err();
+            assert_eq!(format!("{e:#}"), format!("MCP client {want}"));
+        }
+    }
+
+    /// [`KEYS`] is what an error offers for an unknown key.
+    #[test]
+    fn the_keys_an_error_lists_are_those_of_an_entry() {
+        let full = FileEntry {
+            cert_sha256: Some(CERT_A.into()),
+            cert_not_after: Some("2029-03-28".into()),
+            ..file_entry("laptop", ALPHA, true, Some("laptop_kb"))
+        };
+        let written = serde_yaml::to_value(&full).unwrap();
+        let keys = written.as_mapping().unwrap().keys();
+        let keys: Vec<_> = keys.map(|k| k.as_str().unwrap()).collect();
+        assert_eq!(keys, KEYS);
+    }
+
+    #[test]
+    fn a_change_touches_the_named_entry_and_keeps_the_order() {
+        // Four, and the second removed: with three, `swap_remove` of the
+        // middle one leaves the same order as `remove`.
+        let (_dir, path) = write(&format!(
+            "clients:\n{}{}{}{}",
+            entry("one", "read", ALPHA),
+            entry("two", "read", BETA),
+            entry("three", "read", &"c".repeat(64)),
+            entry("four", "read", &"d".repeat(64)),
+        ));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let was = doc.entries().to_vec();
+        assert_eq!(doc.remove("two").unwrap(), was[1]);
+        assert_eq!(
+            doc.entries(),
+            [was[0].clone(), was[2].clone(), was[3].clone()]
+        );
+        let new_hash = "e".repeat(64);
+        doc.set_token_hash("four", &new_hash).unwrap();
+        doc.set_default_db("four", Some("four_kb")).unwrap();
+        let mut four = was[3].clone();
+        four.token_sha256 = new_hash;
+        four.default_db = Some("four_kb".into());
+        assert_eq!(doc.entries(), [was[0].clone(), was[2].clone(), four]);
+    }
+
+    #[test]
+    fn a_link_put_there_after_the_load_is_not_replaced() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let doc = ClientsDoc::load(&path).unwrap();
+        let moved = dir.path().join("moved.yaml");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        // A group it can set, so only the link can refuse the save.
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let m = format!("{:#}", doc.save(gid).unwrap_err());
+        assert!(m.contains("not a regular file"), "{m}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_regular_file_is_refused() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let link = dir.path().join("link.yaml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let folder = dir.path().join("folder.yaml");
+        std::fs::create_dir(&folder).unwrap();
+        // A link to nothing is not a missing file either.
+        let dangling = dir.path().join("dangling.yaml");
+        std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).unwrap();
+        for bad in [&link, &folder, &dangling] {
+            for result in [ClientsDoc::load(bad), ClientsDoc::load_or_new(bad)] {
+                let m = format!("{:#}", result.unwrap_err());
+                assert!(
+                    m.contains(bad.to_str().unwrap()) && m.contains("not a regular file"),
+                    "{m}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_clients_file_that_another_user_owns_is_refused() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        check_folder(&path, owner).unwrap();
+        assert!(regular_file_as(&path, owner).unwrap().is_some());
+
+        // The same two, for a command that runs as someone else. Each alone: a
+        // folder of root's may hold a file of another user.
+        let m = format!("{:#}", check_folder(&path, owner + 1).unwrap_err());
+        assert!(
+            m.contains(&format!("the folder {} of", dir.path().display())),
+            "{m}"
+        );
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+        let m = format!("{:#}", regular_file_as(&path, owner + 1).unwrap_err());
+        assert!(m.contains(path.to_str().unwrap()), "{m}");
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+    }
+
+    /// Through the public functions, so that the user they compare with is the
+    /// one the command runs as. The folder `/etc` passes the check of the mode.
+    #[test]
+    fn a_clients_file_of_root_is_refused_when_root_does_not_run_the_command() {
+        if effective_uid().unwrap() == 0 {
+            // Root owns `/etc`, so there is nothing to refuse.
+            return;
+        }
+        let path = Path::new("/etc/passwd");
+        for result in [ClientsDoc::load(path), ClientsDoc::load_or_new(path)] {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(
+                m.starts_with("the folder /etc of the MCP clients file is owned by user id 0,"),
+                "{m}"
+            );
+            assert!(m.ends_with(": run this command as root"), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_clients_file_that_its_group_or_others_could_write_is_refused() {
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let bytes = std::fs::read(&path).unwrap();
+        let absent = dir.path().join("absent.yaml");
+        let doc = ClientsDoc::load(&path).unwrap();
+        let new = ClientsDoc::load_or_new(&absent).unwrap();
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let refused = |result: Result<()>, named: &Path| {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(
+                m.contains(named.to_str().unwrap()) && m.contains("written by more than its owner"),
+                "{m}"
+            );
+        };
+
+        for bad in [0o660, 0o642] {
+            mode(&path, bad);
+            refused(ClientsDoc::load(&path).map(drop), &path);
+            refused(ClientsDoc::load_or_new(&path).map(drop), &path);
+            // The save looks again, and does not only trust the load's answer.
+            refused(doc.save(gid), &path);
+        }
+        mode(&path, 0o640);
+
+        // Whoever can write the folder can put another file under the name.
+        for bad in [0o770, 0o702, 0o1777] {
+            mode(dir.path(), bad);
+            refused(ClientsDoc::load(&path).map(drop), dir.path());
+            // Before the file is there too: the folder is where it is made.
+            refused(ClientsDoc::load_or_new(&absent).map(drop), dir.path());
+            refused(new.save(gid), dir.path());
+        }
+        mode(dir.path(), 0o755);
+        doc.save(gid).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!absent.exists());
+
+        // The daemon runs as another user than the file's owner, and its loader
+        // checks neither owner nor mode.
+        mode(&path, 0o664);
+        ClientSet::load(&path).unwrap();
+    }
+
     const CERT_A: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const CERT_B: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
@@ -915,6 +1960,68 @@ mod tests {
             ));
             for needle in ["'alpha'", "cert_sha256", "64 lowercase hex"] {
                 assert!(m.contains(needle), "{bad:?}: {needle}: {m}");
+            }
+        }
+    }
+
+    /// s35 meets g9: every change rewrites the whole file. A lost fingerprint
+    /// would leave the entry open to its token alone, without a word.
+    #[test]
+    fn every_change_of_the_clients_file_keeps_a_certificate() {
+        type Change = fn(&mut ClientsDoc) -> Result<()>;
+        let changes: [(&str, Change); 7] = [
+            ("no change", |_| Ok(())),
+            ("add another", |doc| {
+                doc.add(file_entry("desk", &"e".repeat(64), true, Some("desk_kb")))
+            }),
+            ("remove another", |doc| doc.remove("beta").map(drop)),
+            ("default_db of another", |doc| {
+                doc.set_default_db("beta", Some("beta_kb"))
+            }),
+            ("token of another", |doc| {
+                doc.set_token_hash("beta", &"e".repeat(64))
+            }),
+            ("its own default_db", |doc| {
+                doc.set_default_db("alpha", Some("alpha_kb"))
+            }),
+            ("its own token", |doc| {
+                doc.set_token_hash("alpha", &"f".repeat(64))
+            }),
+        ];
+        // The last two are numbers to YAML, so the writer must quote them.
+        for cert in [
+            CERT_A.to_string(),
+            "7".repeat(64),
+            format!("1e{}", "7".repeat(62)),
+        ] {
+            for (what, change) in changes {
+                let (dir, path) = write(&format!(
+                    "clients:\n{}    cert_sha256: '{cert}'\n    cert_not_after: 2029-03-28\n{}",
+                    entry("alpha", "read", ALPHA),
+                    entry("beta", "read", BETA)
+                ));
+                let mut doc = ClientsDoc::load(&path).unwrap();
+                change(&mut doc).unwrap();
+                doc.save(std::fs::metadata(dir.path()).unwrap().gid())
+                    .unwrap();
+
+                let after = ClientsDoc::load(&path).unwrap();
+                assert_eq!(after.entries(), doc.entries(), "{what}");
+                let alpha = after.entry("alpha").unwrap();
+                assert_eq!(alpha.cert_sha256.as_deref(), Some(&cert[..]), "{what}");
+                assert_eq!(alpha.cert_not_after.as_deref(), Some("2029-03-28"));
+
+                // The daemon reads the same, and no other entry gained one.
+                let set = ClientSet::load(&path).unwrap();
+                let fingerprint = CertFingerprint::parse(&cert).unwrap();
+                assert_eq!(set.by_cert(&fingerprint).unwrap().name, "alpha", "{what}");
+                assert_eq!(
+                    set.clients()[0].cert_not_after,
+                    chrono::NaiveDate::from_ymd_opt(2029, 3, 28)
+                );
+                assert_eq!(set.clients().iter().filter(|c| c.cert.is_some()).count(), 1);
+                let body = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(body.matches("cert_").count(), 2, "{what}: {body}");
             }
         }
     }
