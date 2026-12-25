@@ -16,7 +16,7 @@ context for the whole session, so the surface has to earn its size.
 | tool | what it does |
 |---|---|
 | `orient` | collections, counts, shape of a database |
-| `db_query` | semantic search — **embeds the query, needs the embedder** |
+| `db_query` | semantic search — **embeds the query, needs the embedder**. Ranks through a vector index where one is ready, by exact scan otherwise |
 | `db_get` / `db_list` / `db_count` | document access |
 | `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
@@ -163,6 +163,10 @@ Each client has its own entry in the clients file: a name, a tier and the
 SHA-256 of its bearer token. The file never holds a token, so a copy of it
 grants nothing.
 
+[`hades user`](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+writes the entry of a client that has its own ArangoDB account. An entry
+without one is written by hand, as here.
+
 ```yaml
 clients:
   - name: laptop
@@ -191,6 +195,14 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   account ([below](#client-accounts-one-database-for-each-client)).
 - A name is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, starting with a
   letter or digit. Names and hashes are unique. An unknown field is an error.
+- An error about the file does not repeat what the file holds, other than names
+  that follow the rule above. It names the file and the client, or `entry N`
+  (counted from 1) when the entry has no valid name. For a file that is no client
+  list it gives the line and the column where it can.
+- A token has its place in no field of this file: `token_sha256` takes its hash.
+  A token typed on another line is not always caught. As a `default_db` it can be a
+  valid database name. It then loads, `hades user list` shows it as one, and the
+  daemon's log can show it too.
 - Each tool call logs one `mcp tool call` line with `caller=<name>`, and every
   log line of the request carries the name in its `request` span.
 
@@ -228,7 +240,15 @@ printf '%s\n' "$t" > ~/.config/hades/<client>-token && chmod 600 ~/.config/hades
 
 Give the client its token and keep only the hash on the server. The file is
 read at startup: restart the daemon to add a client, and delete an entry to
-revoke one.
+revoke one. For a client with an account, `hades user add` and
+`hades user remove` do both, and the restart is still yours.
+
+`hades user` rewrites the file whole. It keeps the other entries and no comment.
+It refuses the file when another user than the one who runs it owns the file or the
+folder that holds it, or when the group or others can write either. So
+`sudo hades user` refuses the file in an operator's own `~/.config/hades` that the
+example above names, and leaves it as it is. The layout it takes is in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
 
 ### Client accounts: one database for each client
 
@@ -236,6 +256,11 @@ A client may name its own ArangoDB account. Its calls then log in as that
 account instead of the daemon's shared login, and it holds one database, its
 `default_db`. ArangoDB's grants are then what keeps it inside that database, and
 HADES checks the same thing before any login is used.
+
+`hades user add` makes all of it: the account, the database, the password file and
+the entry. `hades user` also lists, transfers, rotates and removes. The steps are in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+This section says what the daemon does with the result.
 
 ```yaml
 clients:
@@ -270,10 +295,12 @@ These rules are checked at startup, and an error names the client:
 The clients file never holds a password. Each account has its own file,
 `<dir>/<arango_user>.password`, and the daemon takes the folder from
 `--mcp-users-dir` or `HADES_MCP_USERS_DIR`. A relative path stops startup,
-because it would name a different folder from each working directory. Make each
-file root-owned, group `hades`, mode 0640, in a folder that is also root-owned,
-group `hades`, and of mode 0750. The content is the password. One
-trailing newline is removed, and everything else is part of the password.
+because it would name a different folder from each working directory. The operator
+makes the folder once: root-owned, group `hades`, mode 0750 (the layout is in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+`hades user`, run as root, writes each file into it: root-owned, with the folder's
+group, mode 0640. The content is the password. One trailing newline is removed, and
+everything else is part of the password.
 
 The daemon reads every file once, before the listener opens. It refuses to start
 when:
@@ -285,15 +312,16 @@ when:
 - the file holds no password
 
 Each refusal names the client, and each one about a file names its path. None of
-them shows the content. The daemon checks nothing else about the file: its owner
-and group, its group permissions, and the folder's owner, group and mode are
-yours to get right.
+them shows the content. The daemon checks nothing else about the file: not its owner
+and group, not its group permissions, and not the folder's owner, group and mode.
+`hades user` checks the folder's owner and mode each time it runs.
 
 Startup does not log in to ArangoDB. A wrong password, or a missing `rw` on the
 account's own database, shows on the client's first call, not at startup.
-Nothing in HADES checks the `none` grants or looks for extra grants
+The daemon does not check the `none` grants or look for extra grants
 ([below](#what-the-account-needs-in-arangodb)), so a call that succeeds does not
-show that they are right. [Check them yourself](#check-the-grants). Restart the daemon after changing a password.
+show that they are right. `hades user list` does [check them](#check-the-grants).
+Restart the daemon after changing a password.
 
 With `--mcp-require-accounts`, an entry without an `arango_user` stops startup.
 `HADES_MCP_REQUIRE_ACCOUNTS` sets it from the environment. `y`, `yes`, `t`,
@@ -363,7 +391,8 @@ while an entry with an `arango_user` names it. Remove that entry and restart, an
 HADES serves the database again to clients on the shared login if it is listed in
 `--mcp-dbs`, matches a prefix, is `HADES_DATABASE` or is another entry's
 `default_db`. Only the ArangoDB grant then stands. Give a client's database a name
-that is in none of those places.
+that is in none of those places. `hades user remove` removes the entry and leaves
+the database and that grant.
 
 #### What this does not cover
 
@@ -375,28 +404,47 @@ opening a database that an account client owns. The explicit `none` grant for
 
 #### What the account needs in ArangoDB
 
+`hades user add` sets these grants:
+
 - `rw` on its own database.
 - `none` on `_system`.
 - No other grant.
 - On that database, an explicit `none` for the shared `hades` account. `rw` on
   `_system` reaches every database that has no explicit grant.
 
-An operator sets these on ArangoDB's own socket, because both proxies refuse
-`/_api/user`.
+It runs as root against ArangoDB's own socket, because both proxies refuse
+`/_api/user` ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+It refuses a socket that the config names as a route, before it reads the root
+password, unless that is `/run/arangodb3/arangodb.sock`.
+It sets the shared account's `none` before it makes the database, so there is no
+moment at which that account can open it. A grant that is wrong later is put right
+by setting it (`PUT /_api/user/<account>/database/<database>`). Removing the shared
+account's grant instead would give that account full access through `_system`.
 
-Create the database as ArangoDB's `root`, not as `hades`. ArangoDB gives the
-login that creates a database `rw` on it, so after `hades db create-database` the
-`hades` login holds `rw` there until you replace that grant with `none`.
+The command makes the database as ArangoDB's `root` and never takes over one that
+exists. ArangoDB gives the login that creates a database `rw` on it, so a database
+made with `hades db create-database` is open to the `hades` login.
 
 The grants bind only while ArangoDB's `server.authentication` and
 `server.authentication-unix-sockets` are both on
 ([Proxy-only ArangoDB](../deploy/systemd/README.md#proxy-only-arangodb)). With
 either off, a login on the socket is not held to them.
 
+#### The mark
+
+Each database that `hades user add` makes holds one document, `hades_user_mark/mark`.
+It has the `setup_id` of the setup that made the database, the `owner` (the user's
+name, or null when no user owns it) and `made_at`. `hades user transfer` moves a
+database only when a file of the command names it and the mark agrees with that
+file. The mark alone proves nothing, because the user holds `rw` on the database
+and can rewrite it. It gives no access either: the grants decide that.
+
 #### Check the grants
 
-Run this on ArangoDB's own socket after you set the grants, and again after you
-change one. `curl` asks for each password, so none is on the command line.
+`hades user list` compares the grants of every client that has an account with the
+list above, tries each login on its own database, and exits non-zero when something
+differs. To ask ArangoDB yourself, run this on its own socket. `curl` asks for each
+password, so none is on the command line.
 
 First read what is configured, as ArangoDB's `root`:
 
@@ -590,8 +638,9 @@ have been made for HADES: a Claude Code that already carries one can offer it he
 too. List that certificate on the client's entry, or stop the client presenting it.
 
 With `--mcp-require-client-certs`, an entry without a `cert_sha256` stops startup,
-and the error names the client. `HADES_MCP_REQUIRE_CLIENT_CERTS` sets the flag
-from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
+and the error names the client. `hades user add` writes an entry without one, so add
+the `cert_sha256` by hand before the restart. `HADES_MCP_REQUIRE_CLIENT_CERTS` sets
+the flag from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
 `y`, `yes`, `t`, `true`, `on` and `1` turn it on, `n`, `no`, `f`, `false`, `off`
 and `0` turn it off, case does not matter, and any other value stops startup. It
 also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
@@ -1330,3 +1379,19 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### The vector index step of a tree ingest (s32)
+
+An `ingest_start` job over a directory ends by applying the vector index rule to each
+vector collection. The step runs in the ingest's own process, with the database login
+the ingest itself uses. `ingest_status` returns its reports at
+`result.data.vector_index`. A failed build does not fail the job. A job that is
+stopped during this step, by the six-hour job time limit or a daemon shutdown, is
+recorded as `failed` with no result, although its rows are stored. On a database
+that is not managed, running the ingest again skips the unchanged files and applies the
+rule. On a managed one a file that is already stored fails with `source already exists`
+unless the call sets `force`, which ingests it again, and the step answers `skipped`
+(`managed_database`). This step is the only way an MCP
+client changes an index: `db.create_index` is Admin tier and has no tool. The fields and outcomes are in
+[the daemon protocol](daemon-protocol.md#the-vector-index-step-of-a-tree-ingest-s32),
+and the rule is in [the deployment notes](../deploy/systemd/README.md#vector-index).

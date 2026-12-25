@@ -14,8 +14,9 @@ pub mod query;
 pub mod segment;
 pub mod transaction;
 mod transport;
-pub mod vector;
+pub mod vector_index;
+pub mod vector_rank;
 
 pub use error::{ArangoError, ArangoErrorKind, Route, UnavailableCause};
 pub use pool::{ArangoPool, HealthStatus, RouteEndpoint, RouteHealth};
-pub use transport::ArangoClient;
+pub use transport::{ArangoClient, DIRECT_SOCKET};

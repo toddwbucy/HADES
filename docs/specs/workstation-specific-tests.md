@@ -70,17 +70,35 @@ python3 scripts/test_isolated_database.py --arangod /path/to/test/arangod --acco
 python3 scripts/test_isolated_database.py --docker --accounts
 ```
 
-It runs two targets and no others:
+It runs three targets and no others:
 
 - `account-wall-core` (`cargo test -p hades-core --test account_wall`): bare
   clients against ArangoDB's own grants.
+- `user-admin` (the `commands::user` tests of the `hades` binary): `hades user`. The
+  tests whose names start with `server_` run its steps against the server. They
+  check each request it sends, `add` with a stop and a second run, `transfer`,
+  `list` with a changed password, that ArangoDB keeps a grant set before its
+  database exists, that an explicit `none` on a database wins over `rw` on `*`, what
+  each pair of grants on `_system` and `*` gives on a database without its own, and that
+  a second `add` refuses a database that was dropped and made again. The others need no
+  server.
 - `account-wall-mcp` (the `account_wall_` tests of `hades-cli`'s
   `codebase_lifecycle`): the daemon and its MCP endpoint with one account per
-  client. The runner fails this target if no test passed.
+  client. In `account_wall_over_mcp` the fixture makes the accounts. In
+  `account_wall_users_made_by_the_command` the built binary makes two users with
+  `hades user add`, and the daemon starts on the files it wrote. Each token must
+  reach its own database, one user's token must be refused the other's, and
+  ArangoDB must refuse the shared account on both. `hades user list` must find
+  nothing, no secret may be in any output or log, and after
+  `hades user rotate --password` ArangoDB must take the new password and refuse the
+  old one within 10 seconds.
 
-The tests create their accounts, databases and grants as `root` through
-`hades_core::test_support::with_temp_accounts`, and remove them afterwards. They
-read their own variables, which the runner sets for these two targets:
+The runner fails the last two targets if no test passed.
+
+The tests make their accounts, databases and grants as `root`, through
+`hades_core::test_support::with_temp_accounts`, or through `with_auth_server` where
+the code under test makes them. Both remove them afterwards. The tests
+read their own variables, which the runner sets for these three targets:
 `ARANGO_AUTH_SOCKET`, `ARANGO_AUTH_ROOT_PASSWORD` and `ARANGO_AUTH_TESTS=1`,
 which turns a skip into a failure. In this mode the runner leaves
 `ARANGO_SOCKET`, `ARANGO_PASSWORD`, `ARANGO_TESTS` and `HADES_TEST_USER` unset,

@@ -26,6 +26,7 @@ use hades_core::chunking::{ChunkingStrategy, TokenChunking};
 use hades_core::db::ArangoPool;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::keys;
+use hades_core::db::vector_index;
 use hades_core::persephone::embedding::EmbeddingClient;
 use hades_core::persephone::extraction::ExtractionClient;
 use hades_core::pipeline::{Pipeline, PipelineConfig};
@@ -322,6 +323,11 @@ pub async fn run_unified(
         .sum();
     let outcome = tree_outcome(success, document_setup_error.is_some(), stored);
 
+    // On every path that prints this envelope, whatever the phases returned, and
+    // on no other (s32). An early return above has nowhere to report the tail, and
+    // waiting on a build before an error exit would change the ingest.
+    let index_reports = index_tail(&db, config).await;
+
     let mut result_data = json!({
         "enrichment_degraded": failed_request_count > 0,
         "failed_request_count": failed_request_count,
@@ -341,6 +347,8 @@ pub async fn run_unified(
         "unrouted": found.unrouted,
         "document_phase_error": document_setup_error,
         "outcome": outcome,
+        "vector_index": index_reports,
+        // Covers the index tail: this is how long the command took.
         "duration_ms": cmd_start.elapsed().as_millis(),
     });
     if let Some(pin) = tree_pin {
@@ -375,6 +383,16 @@ pub async fn run_unified(
         return Err(anyhow::anyhow!(message));
     }
     Ok(())
+}
+
+/// One report per vector collection, for the envelope's `vector_index` (s32).
+///
+/// It has no error to return: a search still works by the scan without the index,
+/// so a build that fails must not turn a finished ingest into a failed one. The
+/// reports say what happened. Never forced: building below the bar stays with
+/// `hades db create-index --force`, an admin operation.
+async fn index_tail(db: &ArangoPool, config: &HadesConfig) -> Value {
+    json!(vector_index::ensure_all(db, &config.vector_index, false).await)
 }
 
 // Unified output owns one sample, not a copy of each analyzer's list (#185).
@@ -1109,6 +1127,42 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// A pool whose two sockets do not exist, and the config that made it.
+    fn dead_pool() -> (
+        tempfile::TempDir,
+        hades_core::db::ArangoPool,
+        hades_core::HadesConfig,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hades_core::HadesConfig::with_database("x");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = hades_core::db::ArangoPool::from_config(&config).unwrap();
+        (dir, pool, config)
+    }
+
+    /// The tail answers for every vector collection, in the order the profiles
+    /// name them, when the database answers nothing (s32).
+    #[tokio::test]
+    async fn a_dead_database_never_fails_the_ingest_tail() {
+        let (_dir, pool, config) = dead_pool();
+        let tail = super::index_tail(&pool, &config).await;
+        let reports = tail.as_array().unwrap();
+        let reported: Vec<_> = reports.iter().map(|r| r["collection"].as_str()).collect();
+        let expected: Vec<_> = hades_core::db::vector_index::vector_sources()
+            .iter()
+            .map(|source| Some(source.collection))
+            .collect();
+        assert_eq!(reported, expected, "{tail}");
+        assert!(
+            reports
+                .iter()
+                .all(|r| r["outcome"] == "failed" && r["reason"].is_string()),
+            "{tail}"
+        );
     }
 
     #[test]

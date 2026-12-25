@@ -3,10 +3,22 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use hades_core::db::vector_rank::MAX_VERIFY_PROBES;
+use hades_core::dispatch::MAX_LIMIT;
 
 // clap otherwise prefers Value::from(String), preserving quotes and losing JSON types (#173).
 fn parse_json_value(input: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(input).map_err(|error| format!("invalid JSON: {error}"))
+}
+
+/// A share of the scan's rows. `contains` is false for NaN, which would
+/// otherwise make every check fail without a word on why (s32).
+fn parse_share(input: &str) -> Result<f64, String> {
+    input
+        .parse()
+        .ok()
+        .filter(|share| (0.0..=1.0).contains(share))
+        .ok_or_else(|| "the overlap must be a number in 0.0..=1.0".to_string())
 }
 
 #[derive(Debug, Subcommand)]
@@ -43,6 +55,10 @@ pub enum DbCmd {
         /// the same query (0 to 10; 0 turns the list off).
         #[arg(long, default_value_t = hades_core::dispatch::DEFAULT_FIGURE_LIMIT)]
         figure_limit: u32,
+
+        /// Rank by the exact scan of every stored vector, not through the vector index.
+        #[arg(long)]
+        exact: bool,
 
         /// Verbose output.
         #[arg(short = 'V', long)]
@@ -247,26 +263,56 @@ pub enum DbCmd {
         limit: Option<u32>,
     },
 
-    /// Create a vector index on a collection.
+    /// Build, rebuild, drop or keep the vector indexes by the size rule.
+    ///
+    /// A collection gets an index once it holds `vector_index.min_vectors`
+    /// vectors, a new one when it has doubled or halved since, and none when it
+    /// has halved to under that bar. Exits non-zero when a build fails.
     CreateIndex {
-        /// Collection name.
+        /// Vector collection. Every one when left out.
         #[arg(short = 'c', long)]
         collection: Option<String>,
 
-        /// Vector dimension.
+        /// Build now, also below the bar, and replace an index that is there.
         #[arg(long)]
-        dimension: Option<u32>,
-
-        /// Distance metric (cosine, euclidean, dotproduct).
-        #[arg(long)]
-        metric: Option<String>,
+        force: bool,
     },
 
-    /// Show vector index status.
+    /// Show the vector index of each vector collection, and what
+    /// `create-index` would do next.
     IndexStatus {
-        /// Collection name.
+        /// Vector collection. Every one when left out.
         #[arg(short = 'c', long)]
         collection: Option<String>,
+    },
+
+    /// Compare the vector index's answers with the exact scan's.
+    ///
+    /// Takes stored vectors, spread through the collection, as queries and
+    /// ranks each one both ways. Needs no embedder and changes nothing. Exits
+    /// non-zero when the mean overlap is under the bar or when a probe was not
+    /// answered by the index. Refused without a usable index, and above the
+    /// 100,000 vectors a scan reads. Gives an error and no numbers when the
+    /// index changed during the check.
+    IndexVerify {
+        /// Vector collection. The default profile's text vectors when left out.
+        #[arg(short = 'c', long)]
+        collection: Option<String>,
+
+        /// Stored vectors to rank, 1 to 200. Each one costs a full scan.
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_VERIFY_PROBES)))]
+        probes: u32,
+
+        /// Rows to compare for each probe, 1 to 1,000.
+        #[arg(short = 'n', long, default_value_t = 10, allow_negative_numbers = true,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIMIT)))]
+        limit: u32,
+
+        /// Lowest mean overlap that passes, 0.0 to 1.0.
+        #[arg(long, default_value_t = 0.95, allow_negative_numbers = true,
+            value_parser = parse_share)]
+        min_overlap: f64,
     },
 
     /// Graph operations.

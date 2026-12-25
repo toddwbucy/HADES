@@ -19,7 +19,9 @@ database:
   # Connect as the dedicated `hades` ArangoDB user, not root. HADES is DBA
   # tooling — it gets broad grants by default (rw on _system, rw on new
   # databases). Restrictions on specific production databases are managed
-  # by the operator in arangosh, not by HADES code. Bootstrap the user with
+  # by the operator in arangosh. HADES code sets one itself: `hades user
+  # add` gives this account `none` on each user's database, and `hades user
+  # transfer` sets it again. Bootstrap the user with
   # scripts/install/setup-arangodb-user.sh (or the manual arangosh recipe in
   # docs/installation.md).
   username: hades
@@ -110,9 +112,11 @@ gpu:
 # Vector Index Settings
 # -----------------------------------------------------------------------------
 vector_index:
-  default_n_probe: 10
-  metric: cosine
-  auto_n_lists: true
+  # Vectors one collection must hold before it gets a vector index.
+  min_vectors: 2000
+  # Least share of the index's lists a query probes, in percent (1-100). A large
+  # limit on a small collection probes more.
+  probe_percent: 40
 
 # -----------------------------------------------------------------------------
 # Search Defaults

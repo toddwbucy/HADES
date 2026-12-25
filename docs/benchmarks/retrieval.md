@@ -32,7 +32,9 @@ admission, embedding inference, result hydration, or graph reranking. GPU memory
 reported baseline RSS alongside sampled peaks. Sampling can miss short peaks.
 Further corpus sizes, production-width vectors, end-to-end admission tests, and
 versioned query/relevance evaluation are required before setting final budgets
-or recommending an indexed production path.
+or recommending an indexed production path. Step s32 made the index the default
+path where one is ready, ahead of that work. Its measurement on the backend host
+is not yet run.
 
 The 1,024 × 2,048 pilot records 32 trials per case. Single-query median latency
 was 1,160 ms for streaming and 2.9 ms for four-probe indexed search. Both indexed

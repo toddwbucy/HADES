@@ -26,7 +26,7 @@ DUMP_TOOLS = ("arangodump", "arangorestore")
 # hades-cli lifecycle targets selectable alone; the full run reaches them via cli-lifecycle.
 CLI_CONTRACTS = ["db_setup"]
 DATABASE_CONTRACTS = ["arango_crud", "arango_index", "arango_query", "arango_transport", "arango_cache",
-                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "reading_chat", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "profiled_search", "profiled_files", "profiled_jobs"]
+                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "reading_chat", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "profiled_search", "profiled_files", "profiled_jobs", "vector_index_db"]
 # Official library/arangodb:3.12 manifest, resolved 2026-09-20.
 IMAGE = "arangodb@sha256:3ce7aa54ac9b0942a2b201cd47a397cb89c3d5ff5a087d701f3c785109d0dfb7"
 
@@ -437,6 +437,8 @@ def main():
                 account_env = {**env, "ARANGO_AUTH_SOCKET": str(sock),
                                "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1"}
                 command("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env)
+                command("user-admin", ["-p", "hades-cli", "--bin", "hades", "commands::user"],
+                        account_env, require_passed=True)
                 command("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
                                              "account_wall_"], account_env, require_passed=True)
                 return
