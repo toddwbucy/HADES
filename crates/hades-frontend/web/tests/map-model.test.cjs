@@ -463,6 +463,150 @@ test('a passage is shown by its file and does not change the file\'s badge', () 
   assert.equal(line(level, OTHER, a).count, 2);
 });
 
+test('a row that poses as the more node is left out', () => {
+  const posing = {id: ':more', kind: 'folder', name: 'posing', counts: {files: 1}};
+  const held = new Held(), level = held.enter(group('top', rows(599), {total: 700, more: 'c1'}));
+  assert.equal(held.count, 600);
+  refused(held, () => held.addPage({children: [...rows(1), posing], children_total: 700, more: 'c2'}), false);
+  assert.equal(held.addPage({children: [...rows(1), posing], children_total: 600, more: null}), true);
+  assert.equal(level.nodes.has(':more'), false);
+  within(held);
+  // With a next page, the real one stands.
+  const next = new Held(), open = next.enter(group('top', [...rows(2), posing], {total: 9, more: 'c1'}));
+  next.addPage({children: [sub('a'), posing], children_total: 9, more: 'c2'});
+  assert.deepEqual([open.nodes.get(':more').kind, open.nodes.get(':more').name], ['more', '6 more']);
+  within(next);
+  // Nor by an expansion or a jump, with a real one on the page or without.
+  for (const more of ['c1', null]) {
+    const a = 'codebase_symbols/a', page = new Held(), file = page.enter(codeFile([symbol(a)], {total: 5, more}));
+    const before = file.nodes.size;
+    assert.equal(page.addAround(a, around(a, [{...here(':more', 7), place: null}], [calls(1, ':more', a)])).nodes, 0);
+    assert.equal(file.lines.size, 0);
+    assert.equal(file.nodes.get(a).badge, 1);
+    refused(page, () => page.addMember({...here(':more'), place: null}, GROUPS), null);
+    assert.equal(file.nodes.size, before);
+    refused(page, () => page.addAround(null, around(a, [here('codebase_symbols/b')], [])), null);
+    within(page);
+  }
+  const odd = new Held();
+  odd.enter(group(':more', [], {place: ['top'], more: 'c1'}));
+  refused(odd, () => odd.addMember({id: ':more', place: ['top', ':more']}, {}), null);
+});
+
+test('a page takes over a node that stood elsewhere, and it stays the same node', () => {
+  const [a, d] = ['codebase_symbols/a', 'codebase_symbols/d'];
+  const held = new Held(), level = held.enter(codeFile([symbol(a)], {total: 2, more: 'c1'}));
+  held.addAround(a, around(a, [there(d)], [calls(1, d, a)]));
+  const node = level.nodes.get(d);
+  Object.assign(node, {x: 3, y: 4});
+  assert.equal(held.addPage({children: [symbol(d)], children_total: 3, more: 'c2'}), true);
+  assert.equal(level.nodes.get(d), node);
+  assert.deepEqual([node.elsewhere, node.x, node.y], [null, 3, 4]);
+  assert.deepEqual([...level.nodes.keys()], [a, d, ':more']);
+});
+
+test('a passage or a figure is never a node of its own', () => {
+  // Its own collection is open, and in the second case the collection of its document. Neither names a document.
+  for (const [open, id] of [['chunks', 'chunks/p'], ['documents', 'chunks/p'], ['documents', 'figures/f']]) {
+    const row = {id: `${open}/a`, kind: 'row', name: 'a'};
+    const held = new Held(), level = held.enter(group(open, [row], {parent: 'top'}));
+    const stray = {id, label: 'p', depth: 1, links: 4, place: ['top', open]};
+    const reply = {...around(row.id, [stray], [calls(1, id, row.id)]), groups: {}};
+    assert.deepEqual(held.addAround(row.id, reply), {nodes: 0, gone: 0, unindexed: [], more: null});
+    assert.deepEqual([...level.nodes.keys()], [row.id]);
+    assert.equal(level.lines.size, 0);
+    assert.equal(level.nodes.get(row.id).badge, 1);        // the link is still not on the page
+    refused(held, () => held.addMember(stray, {}), null);
+  }
+  // With the field, its document stands for it.
+  const held = new Held(), level = held.enter(group('documents', [{id: 'documents/a', kind: 'row', name: 'a'}], {parent: 'top'}));
+  const passage = {id: 'chunks/p', label: 'p', depth: 1, links: 4, place: ['top', 'documents'], fields: {parent_key: 'd'}};
+  held.addAround('documents/a', {...around('documents/a', [passage], [calls(1, 'chunks/p', 'documents/a')]), groups: {}});
+  assert.equal(level.nodes.get('documents/d').kind, 'row');
+  assert.equal(line(level, 'documents/a', 'documents/d').count, 1);
+  assert.equal(held.addMember(passage, {}), level.nodes.get('documents/d'));
+});
+
+test('the larger number is taken for each relation, and then added up', () => {
+  const [a, b] = ['codebase_symbols/a', 'codebase_symbols/b'];
+  const held = new Held(), level = held.enter(codeFile([symbol(a), symbol(b)], {links: [{from: a, to: b, relation: 'calls', count: 5}]}));
+  held.addAround(a, around(a, [here(b)], [1, 2].map(k => ({id: `uses/${k}`, from: a, to: b, relation: 'uses'}))));
+  assert.equal(line(level, a, b).count, 7);
+});
+
+test('a page alone drops the links and edges of the old rows', () => {
+  const [a, b] = ['codebase_symbols/a', 'codebase_symbols/b'];
+  const held = new Held(), level = held.enter(codeFile([symbol(a), symbol(b)], {links: [{from: a, to: b, relation: 'calls', count: 5}, {from: a, to: 'gone', relation: 'calls', count: 1}]}));
+  held.addAround(a, around(a, [here(b, 9)], [calls(1, a, b)]));
+  assert.equal(level.lines.size, 1);
+  held.replaceWith({children: [symbol(a), symbol(b)], children_total: 2, more: null}, null);
+  assert.equal(level.lines.size, 0);
+  assert.deepEqual(level.notes, []);
+  assert.equal(level.nodes.get(b).badge, null);
+});
+
+test('a badge keeps the exact total, says when it is a least, and counts a self-loop once', () => {
+  const [a, b] = ['codebase_symbols/a', 'codebase_symbols/b'];
+  const inbound = (total, more = {}) => ({relations: [{relation: 'codebase_calls_edges', direction: 'inbound', total, returned: 1, ...more}]});
+  const held = new Held(), level = held.enter(codeFile([symbol(a), symbol(b)]));
+  const badge = id => { const n = level.nodes.get(id); return [n.badge, n.least]; };
+  held.addAround(a, around(a, [], [calls(1, a, a)], inbound(150)));
+  assert.deepEqual(badge(a), [149, false]);
+  assert.equal(level.lines.size, 0);
+  held.addAround(b, around(b, [here(a, 100)], [calls(2, a, b)], inbound(10000, {total_is_least: true})));
+  assert.deepEqual(badge(a), [148, false]);
+  assert.deepEqual(badge(b), [9999, true]);
+});
+
+test('no group stands twice in the crumbs', () => {
+  const held = new Held();
+  held.enter(group('top', [sub('a')]));
+  held.enter(group('a', [sub('b')], {parent: 'top'}));
+  held.enter(group('b', [], {place: ['top', 'a']}));
+  held.enter(group('a', [], {place: ['top', 'b']}));       // it was moved into the group that is open
+  assert.deepEqual(held.levels.map(l => l.id), ['top', 'b', 'a']);
+});
+
+test('a next page keeps the summary and the counts of the first', () => {
+  const held = new Held(), level = held.enter(folder('top', 2, {total: 9}));
+  const {summary, counts} = level;
+  assert.equal(held.addPage({...folder('top', 2, {total: 9}), summary: {revision: 44, stale: false}, more: null}), true);
+  assert.equal(level.summary, summary);
+  assert.equal(level.summary.revision, 43);
+  assert.equal(level.counts, counts);
+});
+
+test('the rim shows the whole name that the parent knows', () => {
+  const whole = 'n'.repeat(200), held = new Held();
+  held.enter(group('top', [sub('a'), sub('b', {name: whole})]));
+  const level = held.enter(group('a', [], {parent: 'top', beside: [{group: 'b', relation: 'r', count: 1}], groups: {b: {name: whole.slice(0, 64)}}}));
+  assert.deepEqual(level.rim, [{id: 'b', name: whole, links: 1}]);
+});
+
+test('a bad reply throws before anything changed', () => {
+  const a = 'codebase_symbols/a';
+  const held = new Held();
+  held.enter(codeFile([symbol(a)], {total: 5, more: 'c1'}));
+  const throws = call => refused(held, () => { assert.throws(call, TypeError); return 'thrown'; }, 'thrown');
+  const next = more => ({children: [symbol('codebase_symbols/z')], children_total: 5, more: 'c2', ...more});
+  for (const bad of [{links: [null]}, {links: 7}, {links: [{relation: 'r', from_groups: 7, to_groups: ['a'], count: 1}]}, {children: [null]}]) {
+    throws(() => held.addPage(next(bad)));
+    throws(() => held.replaceWith(next(bad), 'c1'));
+    throws(() => held.enter(codeFile([], bad)));
+  }
+  const reply = around(a, [here('codebase_symbols/b')], [calls(1, a, 'codebase_symbols/b')], {more: 'm'});
+  for (const bad of [{edges: [null]}, {edges: 7}, {relations: [null]}, {nodes: [null]}]) throws(() => held.addAround(a, {...reply, ...bad}));
+});
+
+test('a collection may have the name of a built-in', () => {
+  const held = new Held(), level = held.enter(group('constructor', [{id: 'constructor/1', kind: 'row', name: 'one'}], {parent: 'top'}));
+  const row = (id, place) => ({id, label: 'two', depth: 1, links: 0, place});
+  held.addAround('constructor/1', {...around('constructor/1', [row('constructor/2', ['top', 'constructor']), row('notes/1', ['top', 'notes'])], []), groups: {}});
+  assert.equal(level.nodes.get('constructor/2').kind, 'row');
+  assert.equal(level.nodes.get('notes/1').elsewhere, 'notes');
+  assert.equal(new Held().enter({...group('x', [], {place: ['constructor']}), groups: {}}).place[0].name, 'constructor');
+});
+
 test('the count and the peak follow every step', () => {
   const held = new Held();
   held.enter(folder('top', 100, {total: 1000}));
