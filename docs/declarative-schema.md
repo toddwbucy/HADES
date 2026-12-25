@@ -142,6 +142,7 @@ hades --db <name> schema apply <file> --dry-run # show plan without executing
 hades --db <name> schema apply <file> --force   # apply even to in-use DB (dangerous)
 hades --db <name> schema export                 # write current DB schema to stdout
 hades --db <name> schema diff <file>            # show drift between file and DB
+hades --db <name> schema palette <file>         # add a palette (section 4.2)
 ```
 
 `--db` is mandatory (per the post-#80 policy; no implicit defaults).
@@ -159,6 +160,66 @@ heuristic for "in-use":
 The codebase universal layer (`codebase_files`, etc.) does **not** count
 as "in-use" — those collections may exist from prior `codebase ingest`
 runs and shouldn't block schema bootstrap.
+
+### 4.2 Palettes
+
+A palette is a named list of highlight kinds. It is data: HADES knows seven
+colors and four effects, and no palette, kind or label.
+
+```text
+hades --db <name> schema palette <file>            # add the palette in the file
+hades --db <name> schema palette <file> --default  # and make it the default
+```
+
+The command checks the file and writes one row of `hades_schema`, with
+`schema_type: palette`. It runs on a database in use, because it changes no
+schema. The database needs a schema first: one without a `schema_meta` row is
+refused. The command logs in to ArangoDB with the account of the config it runs
+with. It is in the CLI only, and no daemon or MCP call adds a palette.
+
+The file is YAML, at most 64 KiB. Three ship in `config/palettes/`.
+
+| Key | Value |
+| --- | --- |
+| `palette` | The name: 1 to 64 lowercase letters, digits and hyphens, from a letter on |
+| `version` | A whole number from 1 |
+| `kinds` | A list of 2 to 7 kinds |
+
+Each kind holds:
+
+| Key | Value |
+| --- | --- |
+| `label` | The name stored on a highlight: 1 to 32 lowercase letters, digits and underscores, from a letter on |
+| `shown_as` | The words on the page, 1 to 40 bytes |
+| `color` | `yellow`, `purple`, `blue`, `green`, `red`, `orange` or `teal` |
+| `meaning` | What the kind means, 1 to 300 bytes |
+| `effect` | `nothing`, `note`, `edge` or `field` |
+| `type` | Only with `note`, and optional |
+| `relation` | Only with `edge`, and optional |
+| `field` | Only with `field`, and required: `is` or `is_not` |
+
+`type` and `relation` are 1 to 64 lowercase letters, digits and underscores. No
+two kinds of a palette share a label or a color, and at least one kind has the
+effect `nothing`. An unknown key is refused. A file that breaks a rule is
+refused whole, with the reason, and nothing is written.
+
+- **A version never changes.** The same file again writes nothing and succeeds.
+  A file with other kinds, or the same kinds in another order, under a name and
+  version the database holds is refused. A change to a palette is a new version,
+  which is a new row beside the old one.
+- **One palette is the default.** The first palette of a database becomes it,
+  with or without `--default`. After that only `--default` moves the mark, to a
+  new palette or to one that is held. A higher version of the default palette
+  does not take the mark by itself.
+- **A database holds at most 50 palettes**, and each version counts as one.
+- **No schema command removes a palette.** `schema apply --force` and
+  `db schema init --force` both leave the rows as they are, because a workspace
+  names its palette by name and version. The general write commands, such as
+  `db delete` and `db truncate`, act on any row of any collection, and they do
+  not tell a palette from another row.
+
+The reply's `data` holds `palette`, `version`, `added` (the row is new),
+`default` (this row holds the mark now) and `changed` (something was written).
 
 ## 5. YAML Schema
 

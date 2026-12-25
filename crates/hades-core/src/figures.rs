@@ -240,8 +240,9 @@ pub fn chunk_for_offset(chunks: &[crate::chunking::TextChunk], offset: i64) -> O
 /// `image_sha256` is of the crop the extractor sent. `width`, `height` and
 /// `mime_type` describe it after `prepare_image`. `page_no` and `bbox` are what
 /// `db_figure` renders the picture from, so they are left out when the
-/// extractor reported none. `chunk_key` is left out when the picture's offset
-/// is unknown.
+/// extractor reported none. `text_offset` counts bytes of the document's
+/// `full_text`, as a chunk's `start_char` does. It and `chunk_key` are left out
+/// when the picture's offset is unknown.
 pub fn document_figure_rows(
     doc_key: &str,
     images: &[ImageRef],
@@ -286,6 +287,11 @@ pub fn document_figure_rows(
         if !picture.class_name.is_empty() {
             figure["class_name"] = json!(picture.class_name);
             figure["class_confidence"] = json!(picture.class_confidence);
+        }
+        // Kept beside `chunk_key`, which names a whole passage: a reader that
+        // shows the text puts the picture at its own mark (g10 step 1, s51).
+        if picture.text_offset >= 0 {
+            figure["text_offset"] = json!(picture.text_offset);
         }
         if let Some(chunk_index) = chunk_for_offset(chunks, picture.text_offset) {
             figure["chunk_key"] = json!(keys::chunk_key(doc_key, chunk_index));
@@ -1825,6 +1831,10 @@ mod tests {
         assert_eq!(figure["_key"], "paper_fig_1");
         assert_eq!(figure["index"], 1);
         assert_eq!(figure["chunk_key"], "paper_chunk_0");
+        // Each row keeps the offset of its own picture. The second row is the
+        // third picture, because the one between them was skipped.
+        assert_eq!(rows[0].0["text_offset"], 12);
+        assert_eq!(rows[1].0["text_offset"], 3);
     }
 
     #[test]
@@ -1843,6 +1853,7 @@ mod tests {
             "m",
         );
         assert!(rows[0].0.get("chunk_key").is_none());
+        assert!(rows[0].0.get("text_offset").is_none());
         assert!(rows[0].0.get("page_no").is_none());
         assert!(rows[0].0.get("bbox").is_none());
     }

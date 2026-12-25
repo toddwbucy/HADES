@@ -53,15 +53,18 @@ use hades_core::db::ArangoPool;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
-    IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams, KgCreateParams,
-    OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
-    TaskUpdateParams,
+    DbTextParams, IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams,
+    KgCreateParams, OrientParams, SmellReportParams, TaskCreateParams, TaskListParams,
+    TaskShowParams, TaskUpdateParams,
 };
 use hades_core::service::{self, ConnectionPolicy};
 #[cfg(test)]
 use hades_core::service::{DatabaseScope, WorkspaceGrant};
 #[cfg(test)]
 use hades_core::workspace::CallerRole;
+use hades_core::workspace::{
+    DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp, WriteRequest,
+};
 
 use super::mcp_accounts::{Account, AccountSet};
 use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
@@ -586,12 +589,24 @@ impl PoolCache {
     }
 
     /// The database of a client on the shared login: the one the call named,
-    /// else the client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, and an owned database to none of
-    /// these clients (s34).
+    /// else the client's default, else the endpoint's own (s30), except for a
+    /// call that takes no endpoint default (g9 step 2). A client's default is
+    /// served to that client only, and an owned database to none of these
+    /// clients (s34).
     fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
-        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
+        let name = match target.named.as_deref().or(own) {
+            Some(name) => name,
+            None if target.no_endpoint_default => {
+                return Err(format!(
+                    "this credential has no database of its own, and a reading call runs \
+                     only against a named one: `db` was empty (served: {}){}",
+                    self.served_list(None),
+                    self.prefix_hint()
+                ));
+            }
+            None => &self.default_db,
+        };
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -605,27 +620,38 @@ impl PoolCache {
         if served && !self.owned.contains(name) {
             return Ok(name);
         }
-        // What this client can read: the endpoint's set plus its own default,
-        // less every owned database. Another client's default is listed only
-        // when it is one of those, so a refusal never reveals one this client
-        // cannot read (s30).
+        Err(format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it{}",
+            self.served_list(own),
+            self.prefix_hint()
+        ))
+    }
+
+    /// What a client with the default `own` can read by name: the endpoint's
+    /// set plus that default, less every owned database. Another client's
+    /// default is listed only when it is one of those, so a refusal never
+    /// reveals one this client cannot read (s30). Both refusals of
+    /// [`Self::served_name`] list from here.
+    fn served_list(&self, own: Option<&str>) -> String {
         let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         served.extend(own);
         served.retain(|name| !self.owned.contains(*name));
         served.sort_unstable();
         served.dedup();
-        let mut message = format!(
-            "database '{name}' is not served by this endpoint (served: {}); \
-             add it to --mcp-dbs on the daemon to expose it",
-            served.join(", ")
-        );
-        if !self.provision_prefixes.is_empty() {
-            message.push_str(&format!(
-                ", or name it with one of the provisionable prefixes: {}",
-                self.provision_prefixes.join(", ")
-            ));
+        served.join(", ")
+    }
+
+    /// The end of a refusal on an endpoint with provisionable prefixes, which
+    /// also serves names that are in no list.
+    fn prefix_hint(&self) -> String {
+        if self.provision_prefixes.is_empty() {
+            return String::new();
         }
-        Err(message)
+        format!(
+            ", or name it with one of the provisionable prefixes: {}",
+            self.provision_prefixes.join(", ")
+        )
     }
 }
 
@@ -659,6 +685,8 @@ pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
     pub account: Option<Arc<Account>>,
+    /// The endpoint's own database is not a fallback for this call (g9 step 2).
+    pub no_endpoint_default: bool,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -871,10 +899,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1027,14 +1058,19 @@ macro_rules! db_field_doc {
     };
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
+/// Doc text for `db` on the two reading tools, whose default stops short of the
+/// endpoint's own database (g9 step 2).
+macro_rules! reading_db_field_doc {
+    () => {
+        "Database holding the readings (default: the database the operator set for this \
+         credential). A credential with none names one here: a reading call never falls back \
+         to the endpoint's own database."
+    };
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingReadArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: Option<String>,
     /// context gives bounded focus and decisions; state gives proposal details; export gives history.
@@ -1042,6 +1078,7 @@ struct ReadingReadArgs {
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingProposeArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: String,
     request_id: String,
@@ -1243,6 +1280,20 @@ struct DbGetArgs {
     key: String,
 }
 
+/// The arguments of `db_text` (g10 step 1, s51). The figures are literals here,
+/// and `the_figures_in_db_text_are_the_constants` holds them to the daemon's.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct DbTextArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "The document's id, such as documents/lake_report")]
+    document_id: String,
+    #[schemars(description = "First byte of the part. 0 when absent")]
+    offset: Option<u64>,
+    #[schemars(description = "Longest part in bytes, 1024 to 262144. 32768 when absent")]
+    size: Option<u32>,
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct DbFigureArgs {
     #[schemars(description = db_field_doc!())]
@@ -1395,6 +1446,268 @@ struct TaskUpdateArgs {
     remove_tags: Option<Vec<String>>,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Key of the folder whose rows are listed, `root` for the home folder. Refused together with `path`."
+    )]
+    folder: Option<String>,
+    #[schemars(
+        description = "Path of a folder or file below the home folder, an empty text for the home folder itself. Refused together with `folder`."
+    )]
+    path: Option<String>,
+    #[schemars(
+        description = "With a folder: everything below it, not only the rows directly in it. Default false."
+    )]
+    below: Option<bool>,
+    #[schemars(description = "Kind of row: `folder` or `file`")]
+    kind: Option<String>,
+    #[schemars(description = "Part of a name, letter case ignored; not a pattern")]
+    name: Option<String>,
+    #[schemars(
+        description = "Extension of a file, held in lower case without its dot: `md` finds `Notes.MD`, and `.md` finds nothing"
+    )]
+    ext: Option<String>,
+    #[schemars(description = "State of a file: `mapped`, `current`, `drifted` or `gone`")]
+    state: Option<String>,
+    #[schemars(
+        description = "The date that `from` and `to` bound: `first_seen`, `mtime` or `gone_at`. A row without that date is left out."
+    )]
+    date_field: Option<String>,
+    #[schemars(
+        description = "Lower bound of `date_field`, itself included: a UTC time or the start of one, e.g. `2026-12`"
+    )]
+    from: Option<String>,
+    #[schemars(
+        description = "Upper bound of `date_field`, itself not included: a UTC time or the start of one, e.g. `2026-12-24`"
+    )]
+    to: Option<String>,
+    #[schemars(description = "Whether each row carries its `path`. Default true.")]
+    paths: Option<bool>,
+    #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
+    limit: Option<u32>,
+    #[schemars(description = "The `next` value of the page before")]
+    cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeApplyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "The map revision the batch was made against, as `home_list` reports it; 0 before the first batch"
+    )]
+    revision: u64,
+    // Plain objects and not `Op`: the handler reads each one on its own, so a
+    // malformed op is refused by its number (g13 step 1).
+    #[schemars(
+        description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
+    )]
+    ops: Vec<serde_json::Value>,
+}
+
+// The workspace tools (g8). None of these types has a field for the caller:
+// the service layer sets it from the credential.
+
+/// Shared doc texts of the workspace arguments.
+macro_rules! workspace_field_doc {
+    () => {
+        "A workspace id, as workspace_list and workspace_create return it."
+    };
+}
+macro_rules! request_id_field_doc {
+    () => {
+        "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential \
+         with the event of the call. The same id with other arguments is refused with CONFLICT on \
+         every workspace tool and in every workspace. A call that changes nothing leaves no \
+         event, and its request_id is not remembered."
+    };
+}
+macro_rules! label_field_doc {
+    () => {
+        "Free text such as a model name, at most 200 bytes. Stored as a label on the event of \
+         the call and on each entry it adds, never as identity."
+    };
+}
+macro_rules! entry_field_doc {
+    () => {
+        "An entry id, as workspace_add and workspace_state return it."
+    };
+}
+macro_rules! revision_field_doc {
+    () => {
+        "The entry's revision, as workspace_state reports it."
+    };
+}
+macro_rules! after_field_doc {
+    () => {
+        "The more value of the page before. Omitted: the first page. more is null on the last page."
+    };
+}
+macro_rules! limit_field_doc {
+    () => {
+        "The most rows of one page, 1 to 500 (default 100)."
+    };
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "True returns the discarded workspaces in place of the live ones. Default false."
+    )]
+    discarded: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceStateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The kinds of entry returned. Omitted: every kind.")]
+    kinds: Option<Vec<EntryKind>>,
+    #[schemars(description = "True returns the removed entries too. Default false.")]
+    removed: Option<bool>,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceHistoryArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceCreateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(
+        description = "The workspace's name, 1 to 200 bytes. Spaces at its ends are dropped."
+    )]
+    name: String,
+    #[schemars(description = "What the workspace is for, at most 2000 bytes. Omitted: empty.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRenameArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(
+        description = "The new name, 1 to 200 bytes. Spaces at its ends are dropped. Omitted: unchanged."
+    )]
+    name: Option<String>,
+    #[schemars(description = "The new purpose, at most 2000 bytes. Omitted: unchanged.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceAddArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The entries, each an item, a pin or a note.")]
+    entries: Vec<NewEntry>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceChangeArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+    #[schemars(
+        description = "An item's new excerpt, at most 12000 bytes. Omitted: unchanged. Only an item holds one."
+    )]
+    excerpt: Option<String>,
+    #[schemars(
+        description = "A pin's new note, at most 12000 bytes. Omitted: unchanged. Only a pin holds one."
+    )]
+    note: Option<String>,
+    #[schemars(description = "A pin's seen flag. Omitted: unchanged. Only a pin holds one.")]
+    seen: Option<bool>,
+    #[schemars(
+        description = "A note's new text, 1 to 12000 bytes. Omitted: unchanged. Only a note holds one."
+    )]
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRemoveArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+}
+
+/// For discard, restore and delete, which name a workspace and nothing in it.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceOnlyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+}
+
+/// The command of a workspace write. The caller stays empty: the service layer
+/// sets it from this request's transport authority (g8).
+fn workspace_write(request_id: String, label: Option<String>, operation: WriteOp) -> DaemonCommand {
+    DaemonCommand::WorkspaceWrite(WriteRequest {
+        request_id,
+        label,
+        operation,
+        caller: None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // The MCP server
 // ---------------------------------------------------------------------------
@@ -1495,6 +1808,12 @@ impl HadesMcpServer {
             named: db,
             client_default: default_db,
             account,
+            // Set from the parsed command, so no request byte can clear it:
+            // a reading call names its database, or has a default (g9 step 2).
+            no_endpoint_default: matches!(
+                cmd,
+                DaemonCommand::ReadingRead(_) | DaemonCommand::ReadingPropose(_)
+            ),
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
@@ -1583,26 +1902,24 @@ const _: () = assert!(
     "db_figure's base64 budget leaves no room for its text block"
 );
 
+// The worst byte of a text is a control character: six bytes in the envelope,
+// and a seventh because the envelope is a JSON string itself (g10 step 1, s51).
+const _: () = assert!(
+    hades_core::dispatch::MAX_TEXT_PART as usize * 7 + 64 * 1024 <= MAX_RESPONSE,
+    "db_text's largest part could pass the reply limit"
+);
+
+// A workspace page must fit under the cap too (g8). The store bounds the page as
+// JSON, and `run` sends that JSON as a string, whose escaping at most doubles a
+// byte. The few bytes of the envelope around it need no room of their own: a
+// row's ids, times and field names are never escaped, so no page doubles whole.
+const _: () = assert!(
+    2 * hades_core::workspace::MAX_REPLY_BYTES <= MAX_RESPONSE,
+    "a full workspace page can pass the response cap once it is escaped"
+);
+
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -1908,6 +2225,27 @@ impl HadesMcpServer {
     }
 
     #[tool(
+        description = "Read a document's stored text in parts. `document_id` has the form documents/KEY. `offset` and `size` count bytes of UTF-8: offset 0 and size 32768 by default, and a size from 1024 to 262144. Returns document_id, content_hash, total_bytes, offset, next and text. `next` is the offset of the following part, and null at the end. The parts in order join to the whole text. A part ends between characters, so one before the last is at most 3 bytes under `size`. 32768 bytes of English is roughly 8,000 tokens. In a chunk of the document, start_char and end_char, or span.start_byte and span.end_byte, are byte positions in the same text, not character counts. content_hash is the hash of the file the document was read from, as stored when it was read, and null when the row holds none. Two parts with different hashes come from two readings. A new extraction of an unchanged file can change the text and not the hash. A text of more than 16777216 characters is stored, but db_text refuses it with TEXT_TOO_LARGE, and it is not available through db_text. A shorter one is refused the same way when the query's memory limit stops the cut. Only rows of documents are read. The text of a code file is in codebase_chunks, one row for each chunk, found by file_key."
+    )]
+    async fn db_text(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<DbTextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "db_text",
+            &parts,
+            a.db,
+            DaemonCommand::DbText(DbTextParams {
+                document_id: a.document_id,
+                offset: a.offset,
+                size: a.size,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
     )]
     async fn db_figure(
@@ -2112,6 +2450,307 @@ impl HadesMcpServer {
         )
         .await
     }
+
+    #[tool(
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
+    )]
+    async fn home_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_list",
+            &parts,
+            a.db,
+            DaemonCommand::HomeList(hades_core::home::model::ListParams {
+                folder: a.folder,
+                path: a.path,
+                below: a.below,
+                kind: a.kind,
+                name: a.name,
+                ext: a.ext,
+                state: a.state,
+                date_field: a.date_field,
+                from: a.from,
+                to: a.to,
+                paths: a.paths,
+                limit: a.limit,
+                cursor: a.cursor,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_apply(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeApplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_apply",
+            &parts,
+            a.db,
+            DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
+                revision: a.revision,
+                ops: a.ops,
+                // The service sets it from the credential (g13 step 1).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
+    // One tool for each workspace operation (g8). Which credential may call
+    // which is the service's to say, so every client is shown all eleven.
+
+    #[tool(
+        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
+    )]
+    async fn workspace_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_list",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::List {
+                    discarded: a.discarded.unwrap_or(false),
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database."
+    )]
+    async fn workspace_state(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceStateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_state",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::State {
+                    workspace: a.workspace,
+                    kinds: a.kinds.unwrap_or_default(),
+                    removed: a.removed.unwrap_or(false),
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The events of one workspace, oldest first: each write with the credential that made it, its role, the user it acts for, the time, the request and its result. Each event carries the hash of the one before it. At most limit events a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. A deleted workspace returns one event, the delete."
+    )]
+    async fn workspace_history(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceHistoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_history",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::History {
+                    workspace: a.workspace,
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT."
+    )]
+    async fn workspace_create(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceCreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Create {
+            name: a.name,
+            purpose: a.purpose.unwrap_or_default(),
+            palette: None,
+            palette_version: None,
+        };
+        self.run(
+            "workspace_create",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes a workspace's name, its purpose, or both. Refused: a discarded workspace, and a call that names neither."
+    )]
+    async fn workspace_rename(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Rename {
+            workspace: a.workspace,
+            name: a.name,
+            purpose: a.purpose,
+        };
+        self.run(
+            "workspace_rename",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in any collection whose name does not start with _ or hades_. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries."
+    )]
+    async fn workspace_add(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Add {
+            workspace: a.workspace,
+            entries: a.entries,
+        };
+        self.run(
+            "workspace_add",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry."
+    )]
+    async fn workspace_change(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceChangeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Change {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+            excerpt: a.excerpt,
+            note: a.note,
+            seen: a.seen,
+            text: a.text,
+        };
+        self.run(
+            "workspace_change",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT."
+    )]
+    async fn workspace_remove(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Remove {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+        };
+        self.run(
+            "workspace_remove",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it."
+    )]
+    async fn workspace_discard(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Discard {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_discard",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(description = "Brings a discarded workspace back into workspace_list.")]
+    async fn workspace_restore(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Restore {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_restore",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. A large workspace can take more than one call: finished is false while rows are left, and the next workspace_delete of that workspace goes on from there. Refused: a workspace that is not discarded, and one that holds a committed proposal."
+    )]
+    async fn workspace_delete(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_delete",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceDecide(DecideRequest {
+                request_id: a.request_id,
+                label: a.label,
+                operation: DecideOp::Delete {
+                    workspace: a.workspace,
+                },
+                caller: None,
+            }),
+        )
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2146,7 +2785,8 @@ impl ServerHandler for HadesMcpServer {
              Searching: `db_query` takes a collection *profile*, not a collection. \
              `codebase` holds code and the default profile holds documents. Each is \
              embedded with a different model adapter, and the two do not share a \
-             vector space.\n\n\
+             vector space. `db_text` reads a document's stored text in parts, and `db_get` \
+             leaves that text out of its default reply.\n\n\
              Traversal: `graph_traverse` and `graph_neighbors` resolve the graph \
              when the database has exactly one, and otherwise the error names the \
              graphs to choose from. A code graph built by ingest is \
@@ -2162,6 +2802,15 @@ impl ServerHandler for HadesMcpServer {
              into the same graph. It returns a job id at once, because ingests \
              run for minutes, and `ingest_status` reports progress. Files \
              nothing claims are listed under `unrouted` rather than skipped.\n\n\
+             Workspaces: a workspace is scratch space in a database, kept in the hades_ws_ \
+             collections. workspace_list, workspace_state and workspace_history read it. \
+             workspace_create, workspace_rename, workspace_add, workspace_change, \
+             workspace_remove, workspace_discard and workspace_restore write it, for a \
+             credential with its own database account and for an agent of one. \
+             workspace_delete is held for the credential that owns the database. Each write \
+             is recorded with the credential that made it and the user it acts for. An \
+             agent's credential writes workspaces only: task_create, task_update and every \
+             provisioning tool are refused to it.\n\n\
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
              purge, insert and graph drop are unavailable. `create_database`, \
              `db_schema_init`, `ingest_start`, and `kg_*` writes need provisioning, \
@@ -2177,6 +2826,13 @@ impl ServerHandler for HadesMcpServer {
              use), `MCP_SHUTTING_DOWN` and `DATABASE_UNAVAILABLE` report the \
              endpoint's state at that moment, and the same request can succeed \
              once it changes.\n\n\
+             Home map: a client with its own database account may hold a map of its home \
+             folder, one row for each folder and file. `home_list` pages it, takes a folder \
+             or a file by path, and gives each row's path. `db_get`, `db_lookup`, \
+             `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
+             rows, which hold a folder key and a name and no path. A traversal with no graph \
+             named is refused while the database holds two graphs. The map holds names, sizes \
+             and times, never file content. `home_apply` writes it and needs provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -2868,6 +3524,15 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: None,
+            no_endpoint_default: false,
+        }
+    }
+
+    /// The target of a reading call on the shared login (g9 step 2).
+    fn reading(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            no_endpoint_default: true,
+            ..t(named, own)
         }
     }
 
@@ -2884,6 +3549,7 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: account(user),
+            no_endpoint_default: false,
         }
     }
 
@@ -2996,6 +3662,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a reading call names its database (g9 step 2) ----------------------
+
+    #[tokio::test]
+    async fn a_reading_call_with_no_database_is_refused_and_lists_the_served_names() {
+        let cache = wide_cache();
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert_eq!(
+            err,
+            "this credential has no database of its own, and a reading call runs only \
+             against a named one: `db` was empty (served: bident_burn, weavertools_v2), \
+             or name it with one of the provisionable prefixes: mcp_"
+        );
+        assert!(cache.pools.read().await.is_empty());
+
+        // With no prefix there is nothing to add after the list.
+        let narrow = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = narrow.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(
+            err.ends_with("`db` was empty (served: bident_burn)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reading_call_database_name_is_refused_as_a_name() {
+        // `""` and blank text are names to this lookup, invalid ones, so
+        // neither can end up at the endpoint's own database.
+        let cache = wide_cache();
+        for named in ["", "  "] {
+            let err = cache
+                .entry_for(&reading(Some(named), None))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("invalid database name"), "{err}");
+        }
+        assert!(cache.pools.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_uses_the_clients_own_default() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(None, Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_may_name_the_endpoint_database() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(Some("bident_burn"), None))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_lists_no_owned_database() {
+        let cache = wide_cache().with_owned(["weavertools_v2".to_string()]);
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(err.contains("a reading call runs only"), "{err}");
+        assert!(!err.contains("weavertools_v2"), "{err}");
     }
 
     // --- a client's own account (s34) --------------------------------------
@@ -3757,6 +4489,7 @@ mod tests {
                 named: None,
                 client_default: authority.default_db,
                 account: authority.account,
+                no_endpoint_default: false,
             };
             entries.push(pools.entry_for(&target).await.unwrap());
         }
@@ -3952,7 +4685,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 26);
+        assert_eq!(listed.len(), 39);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3988,9 +4721,12 @@ mod tests {
                 "db_lookup",
                 "db_query",
                 "db_schema_init",
+                "db_text",
                 "graph_list",
                 "graph_neighbors",
                 "graph_traverse",
+                "home_apply",
+                "home_list",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -3998,13 +4734,25 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
                 "task_list",
                 "task_show",
                 "task_update",
+                // The workspace tools are listed for every client in the same
+                // way, and the service refuses by credential (g8).
+                "workspace_add",
+                "workspace_change",
+                "workspace_create",
+                "workspace_delete",
+                "workspace_discard",
+                "workspace_history",
+                "workspace_list",
+                "workspace_remove",
+                "workspace_rename",
+                "workspace_restore",
+                "workspace_state",
             ]
         );
     }
@@ -4332,7 +5080,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 39);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
@@ -4347,6 +5095,62 @@ mod tests {
             .unwrap();
         assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The texts of `db_text` give its limits as figures, because an attribute
+    /// holds a literal. They are the daemon's constants (g10 step 1, s51).
+    #[test]
+    fn the_figures_in_db_text_are_the_constants() {
+        use hades_core::dispatch::{
+            DEFAULT_TEXT_PART, MAX_TEXT_CHARACTERS, MAX_TEXT_PART, MIN_TEXT_PART,
+        };
+        let tool = HadesMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "db_text")
+            .expect("db_text is listed");
+        let description = tool.description.as_deref().unwrap();
+        for figure in [
+            format!(
+                "offset 0 and size {DEFAULT_TEXT_PART} by default, and a size from \
+                 {MIN_TEXT_PART} to {MAX_TEXT_PART}."
+            ),
+            format!("at most {} bytes under `size`", char::MAX.len_utf8() - 1),
+            // Four bytes of English to a token, in thousands.
+            format!(
+                "{DEFAULT_TEXT_PART} bytes of English is roughly {},000 tokens",
+                DEFAULT_TEXT_PART / 4 / 1000
+            ),
+            format!("more than {MAX_TEXT_CHARACTERS} characters"),
+        ] {
+            assert!(description.contains(&figure), "no '{figure}'");
+        }
+        assert_eq!(
+            tool.input_schema["properties"]["size"]["description"],
+            format!(
+                "Longest part in bytes, {MIN_TEXT_PART} to {MAX_TEXT_PART}. {DEFAULT_TEXT_PART} \
+                 when absent"
+            )
+        );
+    }
+
+    /// JSON writes a control character as six bytes, and the envelope is JSON
+    /// inside a JSON string, which makes it seven (g10 step 1, s51).
+    #[test]
+    fn the_worst_part_fits_the_reply() {
+        let size = hades_core::dispatch::MAX_TEXT_PART as usize;
+        let text = "\u{1}".repeat(size);
+        let reply = DaemonResponse::ok(serde_json::json!({
+            "document_id": format!("documents/{}", "k".repeat(254)),
+            "content_hash": "h".repeat(128),
+            "total_bytes": u64::MAX,
+            "offset": u64::MAX,
+            "next": u64::MAX,
+            "text": text,
+        }));
+        let result = envelope_result(&reply).expect("the largest part passes the reply limit");
+        assert_ne!(result.is_error, Some(true));
+        assert!(serde_json::to_string(&result).unwrap().len() > size * 7);
     }
 
     #[test]

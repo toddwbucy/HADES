@@ -1,0 +1,29 @@
+# What a marked passage is. Apply it with
+# `hades --db <database> schema palette config/palettes/content-kind.yaml`.
+# The kinds of a version never change. A change is a new version.
+palette: content-kind
+version: 1
+kinds:
+  - label: claim
+    shown_as: Claim
+    color: blue
+    meaning: The passage asserts something that can be checked.
+    effect: note
+    type: claim
+  - label: definition
+    shown_as: Definition
+    color: green
+    meaning: The passage says what a term means.
+    effect: note
+    type: definition
+  - label: question
+    shown_as: Question
+    color: purple
+    meaning: Something to ask or to check.
+    effect: nothing
+  # No relation: whoever marks the passage names it.
+  - label: link
+    shown_as: Link
+    color: orange
+    meaning: The passage ties this document to a node the graph holds.
+    effect: edge

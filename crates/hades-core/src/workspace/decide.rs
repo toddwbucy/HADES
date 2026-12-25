@@ -89,10 +89,12 @@ impl Draft {
             Self::Node(_) | Self::Edge(_) => Prepared {
                 writes: vec![nodes, edges],
                 reads: vec!["documents".into(), "codebase_files".into()],
+                picked: None,
             },
             Self::Field(_) => Prepared {
                 writes: vec![nodes],
                 reads: Vec::new(),
+                picked: None,
             },
         })
     }

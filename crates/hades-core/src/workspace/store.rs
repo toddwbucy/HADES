@@ -5,7 +5,8 @@
 //! or does nothing. A `delete` is a series of such transactions. A string that
 //! came from a caller reaches ArangoDB only as an AQL bind variable or through
 //! `db::crud`. The only request paths built here hold one of the four fixed
-//! collection names.
+//! collection names, and those go through `db::segment` too: s37's rule has no
+//! exception for a name of our own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,9 +19,11 @@ use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
 use crate::db::query::{self, FoldLimits};
+use crate::db::segment::collection_segment;
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
 use crate::dispatch::{HandlerError, db_graph_list, kg_create};
+use crate::palette::{self, Effect, Held, Kind};
 use crate::reading::record_hash;
 
 /// The most one ArangoDB reply to a read may hold (g8).
@@ -69,6 +72,10 @@ pub(super) struct Workspace {
     /// Set from the first step of a delete to the last (g8).
     #[serde(default)]
     pub(super) deleting: Option<Deleting>,
+    /// `None` on a row made before s52, and in a database that held no palette
+    /// when it was made. Both read as the database's default.
+    #[serde(default)]
+    palette: Option<PaletteRef>,
 }
 
 impl Workspace {
@@ -87,6 +94,7 @@ impl Workspace {
             "pending_proposals": self.pending_proposals,
             "committed_proposals": self.committed_proposals,
             "event_seq": self.event_seq,
+            "palette": self.palette,
         })
     }
 
@@ -145,7 +153,9 @@ impl Operation {
                 | WriteOp::Restore { workspace }
                 | WriteOp::Propose { workspace, .. },
             )
-            | Self::Decide(DecideOp::Delete { workspace }) => Some(workspace),
+            | Self::Decide(
+                DecideOp::Delete { workspace } | DecideOp::PaletteSet { workspace, .. },
+            ) => Some(workspace),
             // `check` has passed the id.
             Self::Write(WriteOp::Revise { proposal, .. })
             | Self::Decide(
@@ -156,11 +166,18 @@ impl Operation {
         }
     }
 
-    /// Whether the operation reads or writes a proposal. Every decision does.
+    /// Whether the operation reads or writes a proposal. Every decision does but
+    /// `palette_set`, which changes the workspace row alone (s52).
     fn has_proposal(&self) -> bool {
         matches!(
             self,
-            Self::Write(WriteOp::Propose { .. } | WriteOp::Revise { .. }) | Self::Decide(_)
+            Self::Write(WriteOp::Propose { .. } | WriteOp::Revise { .. })
+                | Self::Decide(
+                    DecideOp::Delete { .. }
+                        | DecideOp::Commit { .. }
+                        | DecideOp::Decline { .. }
+                        | DecideOp::Retract { .. }
+                )
         )
     }
 }
@@ -171,6 +188,8 @@ impl Operation {
 pub(super) struct Prepared {
     pub writes: Vec<String>,
     pub reads: Vec<String>,
+    /// What a `create` or a `palette_set` puts on its workspace. See `pick`.
+    pub picked: Option<PaletteRef>,
 }
 
 /// One accepted request: who sent it, and the identity a repeat is known by.
@@ -319,7 +338,8 @@ pub(super) fn missing(collection: &str, key: &str) -> HandlerError {
 /// may not create a collection can still call it once they exist (build step 3).
 pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
     for name in COLLECTIONS {
-        let path = format!("collection/{name}/properties");
+        let segment = collection_segment(name).map_err(db_error)?;
+        let path = format!("collection/{segment}/properties");
         let (properties, made) = match pool.writer().get(&path).await {
             Ok(properties) => (properties, false),
             Err(error) if no_collection(&error) => {
@@ -432,7 +452,14 @@ pub async fn write(pool: &ArangoPool, request: WriteRequest) -> Result<Value, Ha
     )?;
     let mut prepared = Prepared::default();
     match &request.operation {
-        WriteOp::Create { .. } => ensure_store(pool).await?,
+        WriteOp::Create {
+            palette,
+            palette_version,
+            ..
+        } => {
+            ensure_store(pool).await?;
+            prepared.picked = pick(pool, palette.as_deref(), *palette_version).await?;
+        }
         WriteOp::Add { entries, .. } => {
             if let Some(receipt) = replayed(pool, &call).await? {
                 return Ok(receipt);
@@ -527,9 +554,82 @@ async fn decide_in(
             prepared = look_for_retract(pool, proposal, *revision, call.operation).await?;
         }
         DecideOp::Decline { .. } => {}
+        DecideOp::PaletteSet {
+            palette,
+            palette_version,
+            ..
+        } => prepared.picked = pick(pool, Some(palette), *palette_version).await?,
     }
     let operation = Operation::Decide(request.operation);
     transact(pool, call, operation, prepared, transaction_bytes).await
+}
+
+/// The palette a call puts on its workspace (s52).
+///
+/// It is read before the transaction, whose collections stay the store's own. No
+/// apply changes a palette's kinds or removes one, so what is held here is still
+/// held in the transaction.
+async fn pick(
+    pool: &ArangoPool,
+    name: Option<&str>,
+    version: Option<u32>,
+) -> Result<Option<PaletteRef>, HandlerError> {
+    let held = palette::held(pool).await.map_err(db_error)?;
+    let row = choose(pool.database(), &held, name, version)?;
+    Ok(row.map(|row| PaletteRef {
+        name: row.palette.palette.clone(),
+        version: row.palette.version,
+    }))
+}
+
+/// The row that a name and a version, a name alone, or neither stands for.
+/// `None` when neither is given and the database has no default.
+///
+/// `held` is in the order of `palette::held`, so the first row of a name is its
+/// newest version.
+fn choose<'a>(
+    database: &str,
+    held: &'a [Held],
+    name: Option<&str>,
+    version: Option<u32>,
+) -> Result<Option<&'a Held>, HandlerError> {
+    let Some(name) = name else {
+        return Ok(held.iter().find(|row| row.default));
+    };
+    if held.is_empty() {
+        return Err(invalid(
+            "palette",
+            format!("database '{database}' holds no palette"),
+        ));
+    }
+    let named = || held.iter().filter(|row| row.palette.palette == name);
+    let Some(newest) = named().next() else {
+        let all: Vec<String> = held
+            .iter()
+            .map(|row| format!("{} version {}", row.palette.palette, row.palette.version))
+            .collect();
+        return Err(invalid(
+            "palette",
+            format!(
+                "database '{database}' holds no palette '{name}'. It holds {}",
+                all.join(", ")
+            ),
+        ));
+    };
+    let Some(version) = version else {
+        return Ok(Some(newest));
+    };
+    let row = named().find(|row| row.palette.version == version);
+    row.map(Some).ok_or_else(|| {
+        let versions: Vec<String> = named().map(|row| row.palette.version.to_string()).collect();
+        invalid(
+            "palette_version",
+            format!(
+                "database '{database}' holds palette '{name}' in version {}, and not in version {version}",
+                versions.join(", ")
+            ),
+        )
+    })
 }
 
 /// Refuse the first pointer whose row this database does not hold.
@@ -660,7 +760,9 @@ impl Tx {
             }
         }
         match operation {
-            Operation::Write(WriteOp::Create { name, purpose }) => self.create(name, purpose).await,
+            Operation::Write(WriteOp::Create { name, purpose, .. }) => {
+                self.create(name, purpose).await
+            }
             Operation::Write(WriteOp::Rename {
                 workspace,
                 name,
@@ -726,6 +828,10 @@ impl Tx {
             Operation::Decide(DecideOp::Retract { proposal, revision }) => {
                 self.retract(&proposal, revision).await
             }
+            Operation::Decide(DecideOp::PaletteSet { workspace, .. }) => {
+                let workspace = self.writable(&workspace).await?;
+                self.set_palette(workspace).await
+            }
         }
     }
 
@@ -748,8 +854,9 @@ impl Tx {
             event_seq: 0,
             last_event_hash: String::new(),
             deleting: None,
+            palette: self.prepared.picked.clone(),
         };
-        let extra = json!({"name": workspace.name});
+        let extra = json!({"name": workspace.name, "palette": workspace.palette});
         let (receipt, event) = self.call.seal(&mut workspace, &self.at, extra);
         self.insert(WORKSPACES, &[to_row(&workspace)?]).await?;
         self.insert(EVENTS, &[event]).await?;
@@ -770,6 +877,16 @@ impl Tx {
         workspace.name = name;
         workspace.purpose = purpose;
         self.finish(workspace, json!({})).await
+    }
+
+    /// Only the workspace row changes. An entry keeps what it holds.
+    async fn set_palette(&self, mut workspace: Workspace) -> Result<Value, HandlerError> {
+        let extra = json!({"palette": self.prepared.picked});
+        if workspace.palette == self.prepared.picked {
+            return Ok(workspace.receipt(false, extra));
+        }
+        workspace.palette = self.prepared.picked.clone();
+        self.finish(workspace, extra).await
     }
 
     async fn add(
@@ -974,9 +1091,10 @@ impl Tx {
         collection: &'static str,
         rows: &[Value],
     ) -> Result<(), HandlerError> {
+        let segment = collection_segment(collection).map_err(db_error)?;
         let reply = self
             .client
-            .post(&format!("document/{collection}"), &json!(rows))
+            .post(&format!("document/{segment}"), &json!(rows))
             .await
             .map_err(db_error)?;
         let stored = reply.as_array().is_some_and(|acks| {
@@ -1177,6 +1295,8 @@ pub async fn read(pool: &ArangoPool, request: ReadRequest) -> Result<Value, Hand
             let limit = limit.unwrap_or(PAGE_DEFAULT);
             proposals::list(pool, status, workspace.as_deref(), after.as_deref(), limit).await
         }
+        ReadOp::Palette { workspace } => palette_of(pool, &workspace).await,
+        ReadOp::PaletteList {} => palette_list(pool).await,
     }
 }
 
@@ -1200,6 +1320,77 @@ async fn list(pool: &ArangoPool, discarded: bool) -> Result<Value, HandlerError>
     reply["partial"] = json!(page.rows.len() < fetched);
     reply["workspaces"] = Value::Array(page.rows);
     Ok(reply)
+}
+
+/// The palette of one workspace, with its kinds (s52).
+async fn palette_of(pool: &ArangoPool, id: &str) -> Result<Value, HandlerError> {
+    let rows = fetch_or_empty(
+        pool,
+        "FOR w IN @@workspaces FILTER w._key == @workspace LIMIT 1 RETURN w",
+        json!({"@workspaces": WORKSPACES, "workspace": id}),
+        1,
+    )
+    .await?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| missing(WORKSPACES, id))?;
+    let workspace: Workspace = serde_json::from_value(row).map_err(json_error)?;
+    let held = palette::held(pool).await.map_err(db_error)?;
+    let row = match &workspace.palette {
+        Some(named) => held
+            .iter()
+            .find(|row| row.palette.palette == named.name && row.palette.version == named.version)
+            // No apply removes a row, but a general write command can.
+            .ok_or_else(|| {
+                let key = palette::row_key(&named.name, named.version);
+                missing(palette::COLLECTION, &key)
+            })?,
+        None => {
+            choose(pool.database(), &held, None, None)?.ok_or_else(|| HandlerError::NoPalette {
+                database: pool.database().into(),
+            })?
+        }
+    };
+    Ok(json!({
+        "workspace": id,
+        "palette": row.palette.palette,
+        "version": row.palette.version,
+        "kinds": kinds_view(&row.palette.kinds)?,
+    }))
+}
+
+/// Every palette of the database, in the order of `palette::held`. It is never
+/// cut: a database holds at most `MAX_PALETTES`, and those fit one reply.
+async fn palette_list(pool: &ArangoPool) -> Result<Value, HandlerError> {
+    let held = palette::held(pool).await.map_err(db_error)?;
+    let palettes = held
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "palette": row.palette.palette,
+                "version": row.palette.version,
+                "default": row.default,
+                "kinds": kinds_view(&row.palette.kinds)?,
+            }))
+        })
+        .collect::<Result<Vec<_>, HandlerError>>()?;
+    Ok(json!({"palettes": palettes, "database": pool.database()}))
+}
+
+/// The kinds as a read returns them. An `edge` kind that names no relation says
+/// so with a null, because whoever marks the passage then has to name one.
+fn kinds_view(kinds: &[Kind]) -> Result<Vec<Value>, HandlerError> {
+    kinds
+        .iter()
+        .map(|kind| {
+            let mut view = serde_json::to_value(kind).map_err(json_error)?;
+            if kind.effect == Effect::Edge {
+                view["relation"] = json!(kind.relation);
+            }
+            Ok(view)
+        })
+        .collect()
 }
 
 async fn state(
@@ -1530,10 +1721,22 @@ mod tests {
             event_seq: 0,
             last_event_hash: String::new(),
             deleting: None,
+            palette: None,
         }
     }
 
     fn call(request: &WriteRequest) -> Call {
+        Call::new(
+            request,
+            &request.request_id,
+            request.label.as_deref(),
+            request.operation.name(),
+            request.caller.as_ref(),
+        )
+        .unwrap()
+    }
+
+    fn call_of(request: &DecideRequest) -> Call {
         Call::new(
             request,
             &request.request_id,
@@ -1633,6 +1836,87 @@ mod tests {
             ),
             other => panic!("expected a conflict, got {other:?}"),
         }
+    }
+
+    const FOURTH: &str = include_str!("../../tests/fixtures/palette_fourth.yaml");
+
+    fn held(name: &str, version: u32, default: bool) -> Held {
+        let mut palette = palette::parse(FOURTH).unwrap();
+        (palette.palette, palette.version) = (name.into(), version);
+        Held { palette, default }
+    }
+
+    #[test]
+    fn a_pick_is_the_row_it_names_the_newest_or_the_default() {
+        // As `palette::held` orders them.
+        let rows = [
+            held("atlas", 1, false),
+            held("lab-notes", 10, false),
+            held("lab-notes", 2, true),
+            held("lab-notes", 1, false),
+        ];
+        let pick = |name, version| {
+            choose("lab", &rows, name, version)
+                .unwrap()
+                .map(|row| (row.palette.palette.as_str(), row.palette.version))
+        };
+        assert_eq!(pick(Some("lab-notes"), Some(1)), Some(("lab-notes", 1)));
+        assert_eq!(pick(Some("lab-notes"), None), Some(("lab-notes", 10)));
+        assert_eq!(pick(Some("atlas"), None), Some(("atlas", 1)));
+        // Neither, for a new workspace and for a row with no palette.
+        assert_eq!(pick(None, None), Some(("lab-notes", 2)));
+        // A database with no palette has no default, which is no refusal.
+        assert_eq!(choose("lab", &[], None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pick_that_is_not_held_is_refused_with_what_is() {
+        let rows = [
+            held("atlas", 1, true),
+            held("lab-notes", 2, false),
+            held("lab-notes", 1, false),
+        ];
+        for (rows, name, version, field, reason) in [
+            (
+                &rows[..],
+                "other",
+                None,
+                "palette",
+                "database 'lab' holds no palette 'other'. It holds atlas version 1, lab-notes version 2, lab-notes version 1",
+            ),
+            (
+                &rows[..],
+                "lab-notes",
+                Some(3),
+                "palette_version",
+                "database 'lab' holds palette 'lab-notes' in version 2, 1, and not in version 3",
+            ),
+            (
+                &[],
+                "lab-notes",
+                Some(1),
+                "palette",
+                "database 'lab' holds no palette",
+            ),
+        ] {
+            match choose("lab", rows, Some(name), version) {
+                Err(HandlerError::InvalidParameter {
+                    name: got_field,
+                    reason: got_reason,
+                }) => assert_eq!((got_field.as_str(), got_reason.as_str()), (field, reason)),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_workspace_row_still_parses() {
+        let mut row = to_row(&workspace()).unwrap();
+        assert_eq!(row["palette"], Value::Null);
+        assert!(row.as_object_mut().unwrap().remove("palette").is_some());
+        assert_eq!(view(row.clone()).unwrap()["palette"], Value::Null);
+        row["palette"] = json!({"name": "lab-notes", "version": 1});
+        assert_eq!(view(row.clone()).unwrap()["palette"], row["palette"]);
     }
 
     #[test]
@@ -1931,6 +2215,83 @@ mod tests {
         }
     }
 
+    /// s37: a pointer that would leave a request path if it were put into one is
+    /// refused by the pointer rule. The pool reaches no server, so a request that
+    /// was sent fails as `EndpointUnavailable` and cannot pass for a refusal.
+    #[tokio::test]
+    async fn a_pointer_that_would_leave_a_path_is_refused_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let add = |target: &str| {
+            let item = json!([{"kind": "item", "target": target}]);
+            write(
+                &pool,
+                request("r1", json!({"op": "add", "workspace": WS, "entries": item})),
+            )
+        };
+        for bad in [
+            "../k",
+            "./k",
+            "a?b/k",
+            "a#b/k",
+            "documents/../../_api/version",
+            "documents/a/b",
+            "documents/a\nb",
+            "documents/",
+        ] {
+            match add(bad).await {
+                Err(HandlerError::InvalidParameter { name, reason }) => {
+                    assert_eq!(name, "entries[0].target", "{bad:?}");
+                    assert_eq!(reason, format!("'{bad}' is not collection/key"));
+                }
+                other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
+            }
+        }
+        // Control: a legal pointer is sent.
+        match add("documents/p").await {
+            Err(HandlerError::Query {
+                source: ArangoError::EndpointUnavailable { .. },
+                ..
+            }) => {}
+            other => panic!("expected the request to be sent, got {other:?}"),
+        }
+    }
+
+    /// The pointer rule lets these keys pass although s37 refuses them in a
+    /// path. They are safe because the store never builds a path from a pointer:
+    /// they travel as bind variables, where they can only name a row.
+    #[tokio::test]
+    async fn a_pointer_key_no_path_can_hold_travels_only_as_a_bind_variable() {
+        let bad = ["..", "a#b", "a?b", "a\\b"];
+        for key in bad {
+            crate::db::segment::harness::assert_refused(crate::db::segment::key_segment(key));
+        }
+        let mut mock = Mock::new(vec![not_found(1202), cursor(json!([]))]).await;
+        let items: Vec<Value> = bad
+            .iter()
+            .map(|key| json!({"kind": "item", "target": format!("documents/{key}")}))
+            .collect();
+        let sent = request(
+            "r1",
+            json!({"op": "add", "workspace": WS, "entries": items}),
+        );
+        let event_key = call(&sent).key;
+        match write(&mock.pool, sent).await {
+            Err(HandlerError::InvalidParameter { name, reason }) => {
+                assert_eq!(name, "entries[0].target");
+                assert_eq!(reason, "no row 'documents/..' in database 'fixture'");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        mock.event(&format!("GET document/{EVENTS}/{event_key}"))
+            .await;
+        let look = mock.event("POST cursor").await;
+        assert_eq!(
+            look["bindVars"],
+            json!({"@collection": "documents", "keys": bad})
+        );
+        assert!(mock.events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn a_write_without_the_collections_names_the_missing_workspace() {
         let mock = Mock::new(vec![not_found(1203)]).await;
@@ -1940,6 +2301,148 @@ mod tests {
                 assert_eq!((collection.as_str(), key.as_str()), (WORKSPACES, WS));
             }
             other => panic!("expected a missing workspace, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_is_refused_before_any_read() {
+        let mut mock = Mock::new(Vec::new()).await;
+        let create = json!({"op": "create", "name": "n", "palette": "Lab"});
+        let set = json!({"op": "palette_set", "workspace": WS, "palette": "Lab"});
+        for result in [
+            write(&mock.pool, request("r1", create)).await,
+            decide(&mock.pool, decision("r1", set)).await,
+        ] {
+            match result {
+                Err(HandlerError::InvalidParameter { name, .. }) => assert_eq!(name, "palette"),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_palette_set_stores_the_pick_and_one_event() {
+        let committed = || Reply::page(json!({"result": {"id": "123", "status": "committed"}}));
+        let picked = json!({"name": "lab-notes", "version": 2});
+        let palettes = || {
+            cursor(json!([
+                held("lab-notes", 2, true),
+                held("lab-notes", 1, false)
+            ]))
+        };
+        let set = || {
+            decision(
+                "r1",
+                json!({"op": "palette_set", "workspace": WS, "palette": "lab-notes"}),
+            )
+        };
+        let mut mock = Mock::new(vec![
+            palettes(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([to_row(&workspace()).unwrap()])),
+            cursor(json!([])),
+            Reply::page(json!([{"_key": call_of(&set()).key}])),
+            committed(),
+        ])
+        .await;
+        assert_eq!(
+            decide(&mock.pool, set()).await.unwrap(),
+            json!({"workspace": WS, "sequence": 1, "changed": true, "palette": picked})
+        );
+        mock.event("POST cursor").await;
+        mock.event("POST transaction/begin").await;
+        mock.event("POST cursor").await;
+        mock.event("POST cursor").await;
+        let stored = mock.event("POST cursor").await;
+        assert_eq!(stored["bindVars"]["row"]["palette"], picked);
+        mock.event(&format!("POST document/{EVENTS}")).await;
+        mock.event("PUT transaction/123").await;
+
+        // The palette it already names: the transaction ends with no write.
+        let mut same = workspace();
+        same.palette = serde_json::from_value(picked.clone()).unwrap();
+        let mut mock = Mock::new(vec![
+            palettes(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([to_row(&same).unwrap()])),
+            committed(),
+        ])
+        .await;
+        assert_eq!(
+            decide(&mock.pool, set()).await.unwrap(),
+            json!({"workspace": WS, "sequence": 0, "changed": false, "palette": picked})
+        );
+        for event in [
+            "POST cursor",
+            "POST transaction/begin",
+            "POST cursor",
+            "POST cursor",
+            "PUT transaction/123",
+        ] {
+            mock.event(event).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_palette_read_says_what_its_row_holds() {
+        let mut list = held("lab-notes", 1, true);
+        list.palette.kinds[2].relation = None;
+        let kinds = json!([
+            {"label": "keepsake", "shown_as": "Keepsake", "color": "teal",
+                "meaning": "Kept for later.", "effect": "nothing"},
+            {"label": "hunch", "shown_as": "Hunch", "color": "orange",
+                "meaning": "A guess to test.", "effect": "note", "type": "hunch"},
+            {"label": "rests_on", "shown_as": "Rests on", "color": "blue",
+                "meaning": "The passage rests on a node the graph holds.",
+                "effect": "edge", "relation": null},
+        ]);
+        let row = |palette: Value| {
+            let mut row = to_row(&workspace()).unwrap();
+            row["palette"] = palette;
+            cursor(json!([row]))
+        };
+        let gone = json!({"name": "lab-notes", "version": 7});
+        let mut mock = Mock::new(vec![
+            row(Value::Null),
+            cursor(json!([list])),
+            cursor(json!([list])),
+            // A database with no palette, a pick whose row is gone, and an
+            // unknown workspace.
+            row(Value::Null),
+            not_found(1203),
+            row(gone),
+            cursor(json!([list])),
+            cursor(json!([])),
+        ])
+        .await;
+        let palette = || json!({"op": "palette", "workspace": WS});
+        assert_eq!(
+            ask(&mock.pool, palette()).await.unwrap(),
+            json!({"workspace": WS, "palette": "lab-notes", "version": 1, "kinds": kinds})
+        );
+        assert_bounded(&mock.event("POST cursor").await, 1);
+        assert_eq!(
+            ask(&mock.pool, json!({"op": "palette_list"}))
+                .await
+                .unwrap(),
+            json!({
+                "palettes": [
+                    {"palette": "lab-notes", "version": 1, "default": true, "kinds": kinds},
+                ],
+                "database": "fixture",
+            })
+        );
+        for text in [
+            "database 'fixture' holds no palette",
+            "document not found: hades_schema/palette__lab-notes__7",
+            "document not found: hades_ws_workspaces/0123456789abcdef",
+        ] {
+            let error = ask(&mock.pool, palette()).await.unwrap_err();
+            assert_eq!(crate::service::handler_error_code(&error), "NOT_FOUND");
+            assert_eq!(error.to_string(), text);
         }
     }
 

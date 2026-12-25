@@ -892,7 +892,7 @@ async fn a_rename_stores_a_trimmed_name_and_the_same_values_write_nothing() {
         let id = receipt["workspace"].as_str().unwrap().to_owned();
         assert_eq!(
             receipt,
-            json!({"workspace": id, "sequence": 1, "changed": true, "name": "papers"})
+            json!({"workspace": id, "sequence": 1, "changed": true, "name": "papers", "palette": null})
         );
         let same = json!({"op": "rename", "workspace": id, "name": " papers", "purpose": "p"});
         assert_eq!(

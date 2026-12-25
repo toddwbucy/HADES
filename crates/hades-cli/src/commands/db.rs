@@ -403,8 +403,8 @@ pub enum DbSchemaCmd {
         seed: String,
 
         /// Replace a `hades_schema` that already holds documents, discarding
-        /// its edge definitions and graph registrations. Without this a
-        /// populated schema is refused (#193).
+        /// its edge definitions and graph registrations. Palettes are kept
+        /// (s52). Without this a populated schema is refused (#193).
         #[arg(long)]
         force: bool,
     },

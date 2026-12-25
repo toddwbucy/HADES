@@ -62,6 +62,16 @@ pub enum ArangoError {
         text: Box<str>,
     },
 
+    /// A name, key or id that cannot be a segment of a request path. Nothing
+    /// was sent. Built only by `db::segment` (s37), which escapes `shown`, so
+    /// no control character a caller supplied is echoed back.
+    #[error("the {what} \"{shown}\" was refused because {reason}")]
+    InvalidSegment {
+        what: &'static str,
+        shown: Box<str>,
+        reason: &'static str,
+    },
+
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -84,12 +94,29 @@ impl ArangoError {
             Self::ProxyRefused { .. } => ArangoErrorKind::Forbidden,
             Self::Transport(_) => ArangoErrorKind::Transport,
             Self::Request(_) => ArangoErrorKind::Transport,
-            Self::Json(_) | Self::Config(_) => ArangoErrorKind::Client,
+            Self::Json(_) | Self::Config(_) | Self::InvalidSegment { .. } => {
+                ArangoErrorKind::Client
+            }
         }
     }
 
     pub fn is_not_found(&self) -> bool {
         self.kind() == ArangoErrorKind::NotFound
+    }
+
+    /// Whether a query was stopped by its own `memoryLimit` (g10 step 1, s51).
+    ///
+    /// ArangoDB gives error 32 (`ERROR_RESOURCE_LIMIT`) and HTTP 500 both for
+    /// this limit and for the server's global one, so only the message tells
+    /// them apart. The words are those of `ResourceMonitor::increaseMemoryUsage`
+    /// in `lib/Basics/ResourceUsage.cpp` of 3.12. Other words stay a plain
+    /// database failure, so a rewording costs a name and never gives a wrong one.
+    pub fn is_query_memory_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { error_num: 32, message, .. }
+                if message.contains("query would use more memory than allowed")
+        )
     }
 }
 

@@ -23,18 +23,6 @@ type Row = (&'static str, &'static str, AccessTier, WriteScope);
 /// its tier and where it writes.
 const TABLE: &[Row] = &[
     // Reading desk
-    (
-        "reading.chat",
-        r#"{"action":"config"}"#,
-        AccessTier::Admin,
-        WriteScope::Other,
-    ),
-    (
-        "reading.exchange_context",
-        r#"{"exchange_id":"e"}"#,
-        AccessTier::Agent,
-        WriteScope::None,
-    ),
     ("reading.read", "{}", AccessTier::Agent, WriteScope::None),
     (
         "reading.capabilities",
@@ -122,6 +110,12 @@ const TABLE: &[Row] = &[
     (
         "db.figure",
         r#"{"figure_key":"k"}"#,
+        AccessTier::Agent,
+        WriteScope::None,
+    ),
+    (
+        "db.text",
+        r#"{"document_id":"documents/k"}"#,
         AccessTier::Agent,
         WriteScope::None,
     ),
@@ -433,6 +427,14 @@ const TABLE: &[Row] = &[
         AccessTier::Agent,
         WriteScope::None,
     ),
+    // The home map. An empty batch still writes the first revision.
+    ("home.list", "{}", AccessTier::Agent, WriteScope::None),
+    (
+        "home.apply",
+        r#"{"revision":0,"ops":[]}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -457,7 +459,6 @@ const AGENT_TIER_WRITES: &[&str] = &[
 /// nothing: it only reads, or the handler refuses it. A scope belongs to the
 /// command and not to its params, so these are refused as the row is.
 const WRITING_FORMS: &[(&str, &str)] = &[
-    ("reading.chat", r#"{"action":"open","id":"b"}"#),
     (
         "reading.propose",
         r#"{"session":"s","request_id":"r","expected_revision":0,"actor":"a","action":{"action":"propose","id":"p","draft":{"title":"t","note":"n","standing":"s","highlight":"h","basis":"b","inferred":false}}}"#,
@@ -521,7 +522,7 @@ fn every_command_has_a_row() {
     // Review Focus 1.
     let names = every_wire_name();
     assert!(
-        names.len() >= 77,
+        names.len() >= 78,
         "serde listed only {} commands",
         names.len()
     );
@@ -639,6 +640,13 @@ async fn an_agent_reads_and_writes_its_workspace() {
             "POST cursor",
         ),
         (create(), CREATE_BEGINS),
+        (
+            request(
+                "workspace.write",
+                r#"{"request_id":"r","operation":{"op":"create","name":"n","palette":"lab-notes"}}"#,
+            ),
+            CREATE_BEGINS,
+        ),
     ] {
         assert_eq!(
             code(agent(), request.clone()).await,

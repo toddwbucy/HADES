@@ -1399,6 +1399,10 @@ async fn a_pdf_figure_is_stored_and_linked_to_its_passage() {
         assert_eq!(figure["_key"], "paper_fig_0");
         assert_eq!(figure["kind"], "figure");
         assert_eq!(figure["chunk_key"], "paper_chunk_1");
+        // The offset counts bytes of the stored text, and the picture's mark
+        // starts there (g10 step 1, s51).
+        assert_eq!(figure["text_offset"], 6);
+        assert!(PDF_TEXT[6..].starts_with("<!-- image -->"));
         assert_eq!(figure["page_no"], 2);
         assert_eq!(figure["bbox"]["l"], 10.0);
         assert_eq!(figure["bbox"]["b"], 220.0);

@@ -70,6 +70,65 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `documents` and `codebase_files` where they are missing. A database where that
   name is taken keeps what it holds and gets no graph. Workspace setup accepts
   the new collections in a managed database.
+- Three palettes under `config/palettes/` (s52): `graph-relation`, `reading-v1`
+  and `content-kind`. A palette is a named list of two to seven highlight kinds,
+  each with a label, a color, a meaning and one of four commit effects.
+  `hades_core::palette` checks a palette file and refuses a broken one whole,
+  with the reason.
+- `hades --db <name> schema palette <file> [--default]` (s52) adds a palette file
+  to a database as a row of `hades_schema`. The kinds of a version never change.
+  The first palette of a database is its default, and `--default` moves the
+  mark. A database holds at most 50. It is in the CLI only. See
+  `docs/declarative-schema.md`, section 4.2.
+- `hades user add` (s52) gives the database it makes the three palettes of
+  `config/palettes/`, with `graph-relation` as the default. They are built into
+  the binary and applied right after the schema. A database that exists already
+  gets them with `schema palette`.
+- A workspace names its palette (s52). `workspace.write` `create` takes an
+  optional `palette` and `palette_version`, and a workspace made without them
+  gets the database's default. `workspace.read` gains `palette` and
+  `palette_list`, and `workspace.decide` gains `palette_set`, which an agent's
+  credential is refused. `list`, `state` and the two receipts say the palette.
+  These are daemon operations, not MCP tools yet. See `docs/daemon-protocol.md`.
+- `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
+  stored text of a document in parts of 1,024 to 262,144 bytes. The database
+  server cuts the part, so each call costs the daemon one bounded reply.
+  Positions count bytes, as a chunk's `start_char` and `end_char` do, and a
+  part never ends inside a character. A text of more than 16,777,216
+  characters is refused with the new code `TEXT_TOO_LARGE`, and so is a shorter
+  one when the memory limit of the query stops the cut. `content_hash` is the
+  hash of the file the document was read from, for the documents of both
+  pipelines. See `docs/daemon-protocol.md`.
+- The MCP tool `db_text` (g10 step 1, s51) offers `db.text` to every client of
+  the endpoint. The largest part fits the endpoint's reply limit, whatever
+  characters the text holds.
+- The place of a figure in its document (g10 step 1, s51). Ingest keeps
+  `text_offset` on each `figures` row of a picture inside a document: the byte
+  in `full_text` where the picture's mark starts. It is left out when the
+  extractor does not know it. `config/schemas/codebase.yaml` and
+  `config/schemas/home.yaml` declare `figures` with a lookup index on
+  `parent_key`, so one `db_lookup` call lists the figures of a document. A
+  database that exists gets the index when its schema file is applied again with
+  `--force`. A row written before this change has no `text_offset` until its
+  document is read again, and an unchanged file is read again only with `--force`.
+- The text model of the front end's document page (g10 step 1, s51):
+  `web/doc-text.js` turns a stored text, given part by part, into styled blocks
+  and an outline, and finds any byte position in them. No page loads it yet.
+- The part of `hades-viewer` that reads an original file (g10 step 1, s51). It
+  opens a PDF, PNG, JPEG, GIF or WebP file of at most 256 MiB below a given
+  folder, follows no link below that folder, and gives the bytes only when their
+  SHA-256 is the one a stored document names. No route uses it yet.
+- The home folder map (g13 step 1): one row for each folder and file of a user's
+  home folder, in that user's own database, with names, sizes and times and no
+  file content. `config/schemas/home.yaml` is the schema file that makes its
+  collections and the graph `home_map`. The daemon command `home.list` (Agent
+  tier) pages the map with filters and makes each row's path on read.
+  `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
+  all, against the map revision it names. The MCP tools are `home_list` and
+  `home_apply`. Both are held only for a client with its own database account,
+  and only in its own database. The map relations are not in the file's
+  `relation_order`, so a graph load and training do not see the map. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - Client certificates on the MCP endpoint (g9): a clients file entry may list
   the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
   last day of its stated lifetime with `cert_not_after`. That client then needs
@@ -82,6 +141,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
   `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content. No `hades-viewer`
+  command uses this client yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -277,6 +342,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- Collection names, document keys, document and index ids, and database names
+  are checked and percent-encoded before they enter an ArangoDB request path, so
+  a caller's `..`, `/`, `?` or `#` cannot change which resource is addressed
+  (s37). Names refuse an empty value, `.`, `..`, `/` and ASCII control
+  characters; keys also refuse a backslash, `?`, `#` and a space, none of which
+  ArangoDB allows in a key. The keys `.` and `..` are refused although ArangoDB
+  admits them, because encoding cannot make them safe, HADES never generates
+  them, and the allowlist proxies already refuse them. The daemon and the MCP
+  endpoint answer `INVALID_PARAMS`, before any request is sent. A bad configured
+  database name is instead a configuration error when the client is built, so a
+  daemon with one stops at startup. A document whose key is refused fails before
+  it is extracted or embedded, and the rest of its batch goes on. A legal key
+  holding `%` now addresses its own document.
+- A request path that is not a valid URI, such as one built from a task key or
+  collection name holding a space or a newline, is an error on a Unix socket.
+  It used to panic the request task; TCP already returned the error (s37).
 - `services/systemd/hades-extractor.service` is hardened for a service that
   parses untrusted documents: no capabilities, devices, kernel or cgroup knobs,
   namespaces, or syscalls outside `@system-service`, plus
@@ -557,6 +638,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `hades db schema init --force` keeps palette rows (s52). It removes every other
+  row of `hades_schema` as before, and `documents_replaced` counts only what it
+  removed.
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
+
 - The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
   handshake, with or without client certificates.
 - With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
@@ -565,9 +655,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
-  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
-  `scripts/test_reading_chat.cjs` stops with that reason.
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
 - `kg.create` answers `CONFLICT` for every form of a lost race for one graph
   name (g8): ArangoDB's errors 1210 and 1200 beside 1925. Those two were a
@@ -740,6 +828,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 27 tools, the two of
+  the home map included), the `reading_chat` config block and
+  `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

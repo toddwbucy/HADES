@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use serde_yaml::Mapping;
 use tracing::{debug, info};
 
+use crate::db::segment::collection_segment;
 use crate::db::{ArangoError, ArangoErrorKind, ArangoPool};
 
 /// Placeholder used in plan ops and `_key` suffixes when an edge
@@ -732,8 +733,10 @@ async fn import_confirmed(
         .map(serde_json::to_string)
         .collect::<Result<Vec<_>, _>>()?
         .join("\n");
+    // Not `failure`: nothing was sent, so nothing is unconfirmed (s37).
+    let segment = collection_segment(collection)?;
     let path =
-        format!("import?collection={collection}&type=documents&complete=true&onDuplicate=replace");
+        format!("import?collection={segment}&type=documents&complete=true&onDuplicate=replace");
     let reply = pool
         .writer()
         .post_raw(&path, &body, "application/x-ndjson")
@@ -843,6 +846,31 @@ async fn check_not_in_use(pool: &ArangoPool, file: &SchemaFile) -> Result<(), Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// s37: a collection named in a schema file is checked before the import.
+    #[tokio::test]
+    async fn an_import_checks_the_collection_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let docs = [json!({"_key": "k"})];
+        // Nothing was sent, so the refusal is not an unconfirmed import, and the
+        // name is shown escaped.
+        let refused = import_confirmed(&pool, "a\nb", &docs, "seed").await;
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ApplyError::Arango(ArangoError::InvalidSegment { .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            r#"ArangoDB error during apply: the collection name "a\nb" was refused because it holds a control character"#
+        );
+        let sent = import_confirmed(&pool, "ok", &docs, "seed").await;
+        let message = sent.unwrap_err().to_string();
+        assert!(!message.contains("was refused because"), "{message}");
+    }
 
     #[test]
     fn parse_relation_order_and_feature_dim() {
@@ -1192,6 +1220,19 @@ edge_definitions:
     /// checked without a database (g13 step 1).
     const CODEBASE_YAML: &str = include_str!("../../../config/schemas/codebase.yaml");
     const HOME_YAML: &str = include_str!("../../../config/schemas/home.yaml");
+
+    /// A document's figures are listed with one `db.lookup`, and that refuses a
+    /// field without an index (g10 step 1, s51).
+    #[test]
+    fn both_schema_files_index_figures_by_document() {
+        for (name, yaml) in [("codebase.yaml", CODEBASE_YAML), ("home.yaml", HOME_YAML)] {
+            let file = parse(yaml).unwrap();
+            let figures = file.collections.iter().find(|c| c.name == "figures");
+            let figures = figures.unwrap_or_else(|| panic!("{name} does not declare figures"));
+            assert_eq!(figures.collection_type, CollectionType::Document, "{name}");
+            assert_eq!(figures.lookup_fields, ["parent_key"], "{name}");
+        }
+    }
 
     #[test]
     fn home_yaml_parses_and_validates() {

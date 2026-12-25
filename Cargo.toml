@@ -156,5 +156,9 @@ tar = "0.4"
 # already locks; stored entries only, so no compression feature of its own.
 zip = { version = "9", default-features = false }
 
+# Opens a file folder by folder from a handle, which std cannot do (g10 step 1,
+# s51). The major version that tempfile already locks.
+rustix = { version = "1", features = ["fs"] }
+
 # Test utilities
 tempfile = "3"

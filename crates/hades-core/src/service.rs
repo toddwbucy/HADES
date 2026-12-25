@@ -301,14 +301,18 @@ impl ConnectionPolicy {
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope, and the caller that a workspace
-/// write or decision is recorded as (g8). Their params skip the field on the
-/// wire, so a request cannot name one, and this overwrites whatever the
-/// command held, so a command built in-process cannot carry one past here
-/// either.
+/// Today that is `db.figure`'s attach scope, `home.apply`'s caller (g13 step 1),
+/// and the caller that a workspace write or decision is recorded as (g8). Their
+/// params skip the field on the wire, so a request cannot name one, and this
+/// overwrites whatever the command held, so a command built in-process cannot
+/// carry one past here either.
+///
+/// A skipped field is lost when a command is serialized, so this has to run
+/// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
         DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
+        DaemonCommand::HomeApply(params) => params.caller = policy.caller.clone(),
         DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
         _ => {}
@@ -585,6 +589,26 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
+    // The home map is one user's own, so only a client with its own database
+    // account reaches one, and only in that database (g13 step 1). The rule has
+    // three pieces. This one comes before the provisioning limits, because their
+    // refusal names prefixes: a prefix-scoped client would read there that a
+    // prefix-named database helps, and none does. The limits then hold
+    // `home.apply` to the own database, and the piece after them holds
+    // `home.list` to it.
+    let home_command = matches!(
+        cmd,
+        DaemonCommand::HomeList(_) | DaemonCommand::HomeApply(_)
+    );
+    if home_command && policy.database_scope == DatabaseScope::Transport {
+        return DaemonResponse::err(
+            "ACCESS_DENIED",
+            "the home map is held only for a client with its own database account, and this \
+             connection has none",
+        )
+        .with_request_id(request_id);
+    }
+
     // Provisioning limits. The tier check above says the connection may
     // provision; these say what it may name. Enforced here rather than in the
     // handler because it is authorization, and authorization belongs beside the
@@ -606,6 +630,7 @@ async fn handle_request_in_span(
             | DaemonCommand::KgAddNode(_)
             | DaemonCommand::KgAddEdge(_)
             | DaemonCommand::ReadingPropose(_)
+            | DaemonCommand::HomeApply(_)
     ) {
         let targets = [Some(pool.database()), config.database.name.as_deref()];
         if let Some(name) = targets
@@ -638,6 +663,23 @@ async fn handle_request_in_span(
             };
             return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
         }
+    }
+    // The last piece of the home map rule (g13 step 1). `home.list` is Agent
+    // tier, so the limits above never look at it. `home.apply` was judged there
+    // and is named here too, so that this piece alone keeps both commands in the
+    // own database. Both commands reach the database through the pool only.
+    if home_command
+        && let DatabaseScope::Own(own) = &policy.database_scope
+        && own.as_deref() != Some(pool.database())
+    {
+        let message = match own {
+            None => "this client holds no database, so it holds no home map".to_string(),
+            Some(own) => format!(
+                "the home map of this client is in its own database '{own}', and '{}' is not it",
+                pool.database(),
+            ),
+        };
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
     match &cmd {
         // Replacing a populated schema is an operator decision, taken at the
@@ -726,11 +768,16 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
     if let Some(code) = arango_code_in_chain(e) {
         return code;
     }
+    if segment_refusal(e).is_some() {
+        return "INVALID_PARAMS";
+    }
     match e {
         HandlerError::InvalidNodeId { .. }
         | HandlerError::InvalidLimit { .. }
         | HandlerError::InvalidParameter { .. } => "INVALID_PARAMS",
-        HandlerError::NodeNotFound(_) | HandlerError::DocumentNotFound { .. } => "NOT_FOUND",
+        HandlerError::NodeNotFound(_)
+        | HandlerError::DocumentNotFound { .. }
+        | HandlerError::NoPalette { .. } => "NOT_FOUND",
         HandlerError::NoEmbedding { .. } | HandlerError::InvalidEmbedding { .. } => "QUERY_FAILED",
         // A query that failed because something was not there is a different
         // answer from a query that broke, and a caller surveying a graph needs
@@ -745,6 +792,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
         HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
+        HandlerError::TextTooLarge { .. } => "TEXT_TOO_LARGE",
     }
 }
 
@@ -765,6 +813,19 @@ pub fn arango_code_in_chain(e: &(dyn std::error::Error + 'static)) -> Option<&'s
             }
             Some(crate::db::ArangoError::ProxyRefused { .. }) => return Some("PROXY_REFUSED"),
             _ => {}
+        }
+        current = err.source();
+    }
+    None
+}
+
+/// The refusal of a name or key that cannot be part of a request path, from
+/// anywhere in an error's source chain (s37).
+fn segment_refusal(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = Some(e);
+    while let Some(err) = current {
+        if let Some(refusal @ crate::db::ArangoError::InvalidSegment { .. }) = err.downcast_ref() {
+            return Some(refusal.to_string());
         }
         current = err.source();
     }
@@ -794,7 +855,13 @@ pub fn error_code_from_stderr(text: &str) -> Option<&'static str> {
 /// 'codebase_files/x'", which restates the request, while the cause it already
 /// held said `graph 'default' not found`. Walking the chain costs nothing and
 /// turns a restatement into an answer.
+///
+/// A refused path segment is reported alone: the contexts above it quote the
+/// caller's value as it came, control characters included (s37).
 pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(refusal) = segment_refusal(e) {
+        return refusal;
+    }
     let mut message = e.to_string();
     let mut cause = e.source();
     while let Some(next) = cause {
@@ -846,6 +913,13 @@ mod tests {
                 node_id: "x".into(),
             }),
             "QUERY_FAILED",
+        );
+        assert_eq!(
+            handler_error_code(&HandlerError::TextTooLarge {
+                collection: "documents".into(),
+                key: "x".into(),
+            }),
+            "TEXT_TOO_LARGE",
         );
     }
 
@@ -1363,6 +1437,112 @@ mod provisioning_target_tests {
                  'fixture' is not one"
             );
         }
+    }
+
+    // ── The home map (g13 step 1) ───────────────────────────────────────
+
+    const NO_ACCOUNT: &str = "the home map is held only for a client with its own database \
+                              account, and this connection has none";
+
+    fn home_list() -> Value {
+        json!({"command":"home.list","params":{}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command":"home.apply","params":{"revision":0,"ops":[]}})
+    }
+
+    #[tokio::test]
+    async fn home_commands_are_refused_without_an_own_database() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(bident_only(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_socket_cannot_reach_a_home_map() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(ConnectionPolicy::local_admin(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_list_is_refused_to_a_client_that_holds_no_database() {
+        let error = refused(own(None), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "this client holds no database, so it holds no home map"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_list_reads_only_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "the home map of this client is in its own database 'other', and 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_lands_only_in_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "provisioning writes land only in this client's own database 'other'; \
+             'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_needs_the_provisioning_tier() {
+        // The database is this client's own, so only the tier refuses.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+        let error = refused(policy, Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_caller_on_home_apply() {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        // A name already on a command built in-process is overwritten too.
+        let mut cmd = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+            revision: 0,
+            ops: Vec::new(),
+            caller: Some("reader".to_string()),
+        });
+        apply_transport_authority(&mut cmd, &policy);
+        let DaemonCommand::HomeApply(params) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(params.caller.as_deref(), Some("laptop"));
+
+        // The same policy and database, so only the extra field refuses.
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let mut request = home_apply();
+        request["params"]["caller"] = json!("reader");
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        assert!(resp.error.unwrap_or_default().contains("caller"));
+        assert!(
+            mock.events.try_recv().is_err(),
+            "a request naming its caller reached the database"
+        );
     }
 }
 
@@ -1989,6 +2169,16 @@ mod compliance_outcome_tests {
         .await;
     }
 
+    /// `TEXT_TOO_LARGE` names one failure of the database, not every one.
+    #[tokio::test]
+    async fn db_text_maps_unavailable_and_refused() {
+        assert_proxy_codes(json!({
+            "command": "db.text",
+            "params": {"document_id": "documents/a"}
+        }))
+        .await;
+    }
+
     #[tokio::test]
     async fn create_database_maps_unavailable_not_service_error() {
         assert_proxy_codes(json!({
@@ -2043,6 +2233,119 @@ mod compliance_outcome_tests {
         )
         .await;
         assert_eq!(resp.error_code.as_deref(), Some("QUERY_FAILED"), "{resp:?}");
+    }
+
+    /// s37: a database name the caller never sent is not the caller's
+    /// parameter. The pool is built by hand because `from_config` refuses the
+    /// name; the socket does not exist, so nothing can be sent either way.
+    #[tokio::test]
+    async fn a_bad_configured_database_name_is_not_the_callers_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["", "a/b"] {
+            let client = crate::db::ArangoClient::with_socket(
+                dir.path().join("absent.sock"),
+                name,
+                "fixture",
+                "fixture",
+            );
+            let pool = ArangoPool::new(client.clone(), client);
+            for command in [
+                json!({"command":"db.count","params":{"collection":"docs"}}),
+                json!({"command":"task.show","params":{"key":"t"}}),
+                json!({"command":"db.insert","params":{"collection":"docs","data":{}}}),
+            ] {
+                let resp = handle_request(
+                    &pool,
+                    &HadesConfig::with_database(name),
+                    ConnectionPolicy::local_admin(),
+                    &serde_json::to_vec(&command).unwrap(),
+                    Duration::from_secs(5),
+                )
+                .await;
+                assert_eq!(
+                    resp.error_code.as_deref(),
+                    Some("QUERY_FAILED"),
+                    "{name:?} {command}: {resp:?}"
+                );
+                assert!(
+                    resp.error
+                        .as_deref()
+                        .is_some_and(|text| text.contains("the configured database name ")),
+                    "{name:?} {command}: {resp:?}"
+                );
+            }
+        }
+    }
+
+    /// s37, through the real request path: a bad key or collection is answered
+    /// `INVALID_PARAMS` before anything is sent. The sockets do not exist, so a
+    /// request that was sent answers `DATABASE_UNAVAILABLE` instead.
+    #[tokio::test]
+    async fn a_bad_path_segment_is_invalid_params_and_is_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::db::segment::harness::unreachable_config(&dir);
+        let traversal = "../../../_system/_api/user";
+        for bad in [traversal, "..", "a?returnOld=true", "a b", "a\nb"] {
+            for command in [
+                json!({"command":"task.show","params":{"key":bad}}),
+                json!({"command":"task.update","params":{"key":bad,"title":"t"}}),
+                json!({"command":"task.close","params":{"key":bad}}),
+                json!({"command":"task.start","params":{"key":bad}}),
+                json!({"command":"task.review","params":{"key":bad}}),
+                json!({"command":"task.approve","params":{"key":bad}}),
+                json!({"command":"task.unblock","params":{"key":bad}}),
+                json!({"command":"task.handoff","params":{"key":bad,"message":"m"}}),
+                json!({"command":"task.dep","params":{"key":bad}}),
+                json!({"command":"task.block","params":{"key":"t","message":"m","blocker":bad}}),
+                json!({"command":"db.update","params":{"collection":"c","key":bad,"data":{}}}),
+            ] {
+                assert_segment_refused(&config, command).await;
+            }
+        }
+        for bad in [traversal, "..", "a\nb"] {
+            for command in [
+                json!({"command":"db.count","params":{"collection":bad}}),
+                json!({"command":"orient","params":{"collection":bad}}),
+                json!({"command":"db.insert","params":{"collection":bad,"data":{}}}),
+            ] {
+                assert_segment_refused(&config, command).await;
+            }
+        }
+        for command in [
+            json!({"command":"db.check","params":{"document_id":"c/.."}}),
+            json!({"command":"db.check","params":{"document_id":"c/a\nb"}}),
+            json!({"command":"link_code_smell","params":{"source_id":"../k","smell_id":"CS-01","enforcement":"static"}}),
+        ] {
+            assert_segment_refused(&config, command).await;
+        }
+        // Control: legal values are sent.
+        for command in [
+            json!({"command":"task.show","params":{"key":"task_1:a"}}),
+            json!({"command":"db.count","params":{"collection":"abc? <> 123!"}}),
+        ] {
+            let resp = code_for(&config, command).await;
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("DATABASE_UNAVAILABLE"),
+                "{resp:?}"
+            );
+        }
+    }
+
+    async fn assert_segment_refused(config: &HadesConfig, command: Value) {
+        let shown = command.to_string();
+        let resp = code_for(config, command).await;
+        assert_eq!(
+            resp.error_code.as_deref(),
+            Some("INVALID_PARAMS"),
+            "{shown}: {resp:?}"
+        );
+        let message = resp.error.unwrap();
+        assert!(
+            message.contains("was refused because"),
+            "{shown}: {message}"
+        );
+        assert!(!message.chars().any(char::is_control), "{message:?}");
     }
 
     /// Ruling S19, request path: with fallback on, create_database answers
@@ -2481,6 +2784,7 @@ pub(crate) mod workspace_gate_tests {
     /// The first request each handler makes.
     pub(crate) const CREATE_BEGINS: &str = "GET collection/hades_ws_workspaces/properties";
     pub(crate) const DELETE_BEGINS: &str = "POST transaction/begin";
+    const PALETTES_READ: &str = "POST cursor";
 
     #[tokio::test]
     async fn an_agent_writes_a_workspace_and_decides_nothing() {
@@ -2493,6 +2797,41 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(agent(), create()).await, passed(CREATE_BEGINS));
         assert_eq!(code(person(), create()).await, passed(CREATE_BEGINS));
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
+    }
+
+    fn palette_set() -> Value {
+        json!({"command": "workspace.decide", "params": {"request_id": "r3",
+            "operation": {"op": "palette_set", "workspace": "00000000000000aa",
+                "palette": "lab-notes"}}})
+    }
+
+    /// The palette of a workspace is a field of a row that an agent's own
+    /// account may write, so the tier check is the only wall in front of it
+    /// (s52). `refused` holds the call to no request at all: the palettes are not
+    /// read for it either.
+    #[tokio::test]
+    async fn an_agent_changes_no_palette() {
+        assert_eq!(
+            refused(agent(), palette_set()).await,
+            "workspace palette_set is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'."
+        );
+        assert_eq!(
+            code(person(), palette_set()).await,
+            passed(PALETTES_READ),
+            "the person's call reaches the database"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_a_palette() {
+        for operation in [
+            json!({"op": "palette", "workspace": "00000000000000aa"}),
+            json!({"op": "palette_list"}),
+        ] {
+            let read = json!({"command": "workspace.read", "params": {"operation": operation}});
+            assert_eq!(code(agent(), read).await, passed("POST cursor"));
+        }
     }
 
     /// A clients file entry at tier `provision` with neither `arango_user` nor

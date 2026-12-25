@@ -193,6 +193,7 @@ impl Draft {
         Ok(Prepared {
             writes: Vec::new(),
             reads: vec![nodes, "documents".into(), "codebase_files".into()],
+            picked: None,
         })
     }
 
