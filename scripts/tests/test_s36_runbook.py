@@ -3,18 +3,34 @@
 A runner writes each block of the deploy part to a file and starts that file
 (s36). A here-document inside a block would carry a second script through a
 shell, so the three host scripts are files in the repository, and no block may
-hold one.
+hold one. The runner has no terminal and goes by the last line of a block. So
+each block stops at the first error, asks for no password, and says what it
+proved.
+
+Each rule is a function with a small failing example of its own. A rule that
+was never seen to fail says nothing about the plan.
 """
 from pathlib import Path
 import re
-import stat
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / 'docs' / 'superpowers' / 'plans' / '2026-12-24-s36-deploy-g7.md'
 DEPLOY_HEADING = '## Deploy tasks'
+TASKS = tuple('D%d' % number for number in range(11))
 HOST_SCRIPTS = ('deploy/s36/rollback.sh', 'deploy/s36/switch.sh', 'deploy/s36/run.sh')
-FENCE = re.compile(r'^[ \t]*(`{3,}|~{3,})[ \t]*(\S*)')
+FENCE = re.compile(r'^[ \t>]*(`{3,}|~{3,})[ \t]*(\S*)')
+FIRST_LINE = 'set -euo pipefail'
+LABELS = ('**Gate:** go-ahead on the hub for this task.', '**Rollback:**', '**The owner is shown:**')
+ENDING = re.compile(r'(?:^|[;)|&{]|\bthen|\belse|\bdo)[ \t]*echo "(?:PROVED|SHOWN): [^\s"]')
+# What shows that a block with root runs on the backend host. The second is for
+# the two blocks that must run while ArangoDB is down, and the third is for the
+# status look, which changes nothing.
+GUARDS = ('if systemctl is-active --quiet arangodb3; then',
+          'if [ -e /usr/local/bin/hades.pre-s36 ]',
+          'if [ -d "$HOME/s36-blocks" ]; then')
+GUARD_END = re.compile(r'else echo "STOP: [^"]*Nothing ran\."; exit 1; fi')
 
 
 def deploy_part(text):
@@ -25,14 +41,16 @@ def deploy_part(text):
     return lines[lines.index(DEPLOY_HEADING) + 1:]
 
 
-def fenced_blocks(lines):
-    """Return (language, lines) for each fenced block. None at all is an error."""
-    blocks, fence, language, body = [], None, '', []
+def split_fences(lines):
+    """Return ([(language, lines)], [line outside every block])."""
+    blocks, outside, fence, language, body = [], [], None, '', []
     for line in lines:
         found = FENCE.match(line)
         if fence is None:
             if found:
                 fence, language, body = found.group(1), found.group(2), []
+            else:
+                outside.append(line)
         elif found and not found.group(2) and found.group(1).startswith(fence):
             blocks.append((language, body))
             fence = None
@@ -40,6 +58,12 @@ def fenced_blocks(lines):
             body.append(line)
     if fence is not None:
         raise ValueError('a fenced block has no end')
+    return blocks, outside
+
+
+def fenced_blocks(lines):
+    """Return (language, lines) for each fenced block. None at all is an error."""
+    blocks = split_fences(lines)[0]
     if not blocks:
         raise ValueError('there is no fenced block')
     return blocks
@@ -49,7 +73,8 @@ def without_arithmetic(line):
     """Drop each $(( )) that ends on its line, so that its shifts do not count.
 
     $((cat <<X) | y) is a subshell in a command substitution and stays: its two
-    outer brackets do not close side by side.
+    outer brackets do not close side by side. Arithmetic that runs a command of
+    its own stays too, because that command could hold a here-document.
     """
     start = line.find('$((')
     while start != -1:
@@ -64,7 +89,8 @@ def without_arithmetic(line):
                 if depth < 2:
                     depth = 0
             at += 1
-        if at < len(line) and depth == 2:
+        inner = line[start + 3:at]
+        if at < len(line) and depth == 2 and '$(' not in inner and '`' not in inner:
             line = line[:start] + line[at + 2:]
             start = line.find('$((', start)
         else:
@@ -91,11 +117,72 @@ def task_part(lines, task):
     return rest[:ends[0]] if ends else rest
 
 
+def task_names(lines):
+    """Return the name of each task heading, in order."""
+    return tuple(re.findall(r'^### Task ([^:]*):', '\n'.join(lines), re.M))
+
+
+def stops_at_an_error(body):
+    return body[:1] == [FIRST_LINE]
+
+
+def loose_sudo(lines):
+    """Return the lines with a sudo that could ask for a password.
+
+    The word in a message counts as well, so that the rule needs no reader of
+    shell text.
+    """
+    return [line for line in lines if re.search(r'\bsudo\b(?! -n(?![\w-]))', line)]
+
+
+def has_ending(body):
+    """Whether a command of the block prints the line that the runner looks for."""
+    return any(ENDING.search(line) for line in body if not line.lstrip().startswith('#'))
+
+
+def guard_fault(body):
+    """Say what is wrong with the guard of a block, or return None.
+
+    A block that calls the backend host over ssh runs on the laptop, and has no
+    guard.
+    """
+    at = [n for n, line in enumerate(body) if line.startswith(GUARDS)]
+    if not at:
+        root = [line for line in body if 'sudo' in line and 'ssh "$BACKEND"' not in line]
+        return 'root with no guard' if root else None
+    allowed = {FIRST_LINE, 'set +e', "trap '' HUP INT TERM PIPE"}
+    if not set(body[:at[0]]) <= allowed:
+        return 'a command before the guard'
+    # The last resort ends every bad way with one exit in its last line.
+    if body[-1] == 'exit 1' and body[-2].startswith('else echo "STOP: ') and body[-2].endswith('Nothing ran."; fi'):
+        return None
+    return None if GUARD_END.fullmatch(body[-1]) else 'no exit when the guard is false'
+
+
+def label_faults(part):
+    """Return what is wrong with the labels of a task: each once, in order."""
+    outside = split_fences(part)[1]
+    places = [[n for n, line in enumerate(outside) if line.startswith(label)] for label in LABELS]
+    faults = [label for label, found in zip(LABELS, places) if len(found) != 1]
+    if not faults and places != sorted(places):
+        faults.append('the labels are not in order')
+    return faults
+
+
+def commands_in_text(lines):
+    """Return the root commands that stand in the text and in no block.
+
+    The checker cannot compare them, so the runner may not run them.
+    """
+    code = re.findall(r'`([^`]*)`', '\n'.join(split_fences(lines)[1]))
+    return [text for text in code if text.startswith('sudo ') and text != 'sudo -n']
+
+
 class Finders(unittest.TestCase):
     def test_each_form_of_a_here_document_is_found(self):
         for line in ('cat <<END', "tee f <<'END'", 'cat <<"END"', 'cat <<-END', 'cat << END',
                      'cat 3<<\\END', 'read -r a <<<"$b"', 'x=$((cat <<END) | wc -l)',
-                     'n=$((1 << 2)); cat <<END'):
+                     'n=$((1 << 2)); cat <<END', 'n=$(( $(cat <<END) + 1 ))'):
             self.assertEqual(here_documents([line]), [line])
 
     def test_other_text_is_not_taken_for_a_here_document(self):
@@ -112,8 +199,9 @@ class Finders(unittest.TestCase):
         self.assertEqual(deploy_part('cat <<A\n## Deploy tasks\nafter\n'), ['after'])
 
     def test_blocks_are_split_with_their_language(self):
-        lines = ['text', '```bash', 'one', '', 'two', '```', '  ~~~', 'three', '  ~~~']
-        self.assertEqual(fenced_blocks(lines), [('bash', ['one', '', 'two']), ('', ['three'])])
+        lines = ['text', '```bash', 'one', '', 'two', '```', '  ~~~', 'three', '  ~~~', '> ```sh', '> four', '> ```']
+        self.assertEqual(split_fences(lines), ([('bash', ['one', '', 'two']), ('', ['three']),
+                                                ('sh', ['> four'])], ['text']))
 
     def test_no_block_and_a_block_with_no_end_are_errors(self):
         for lines in ([], ['only text'], ['```bash', 'one']):
@@ -124,28 +212,109 @@ class Finders(unittest.TestCase):
         lines = ['### Task D3: a', 'in', '### Task D4: b', 'out', '## End']
         self.assertEqual(task_part(lines, 'D3'), ['in'])
         self.assertEqual(task_part(lines, 'D4'), ['out'])
+        self.assertEqual(task_names(lines), ('D3', 'D4'))
         with self.assertRaises(ValueError):
             task_part(lines, 'D5')
+
+    def test_a_block_must_start_with_the_stop_at_the_first_error(self):
+        self.assertTrue(stops_at_an_error(['set -euo pipefail', 'plum']))
+        for body in ([], ['plum'], ['set -eu', 'plum'], ['', 'set -euo pipefail'],
+                     ['plum', 'set -euo pipefail']):
+            self.assertFalse(stops_at_an_error(body), body)
+
+    def test_a_sudo_that_could_ask_is_found(self):
+        for line in ('sudo plum', 'sudo -v', 'x=$(sudo plum)', 'sudo -n plum | sudo pear',
+                     "ssh there 'sudo plum'", 'sudo', 'sudo -nv', 'sudo -u kiwi -n plum'):
+            self.assertEqual(loose_sudo([line]), [line])
+        for line in ('sudo -n plum', "ssh there 'sudo -n plum'", 'pseudo plum', 'sudo -n'):
+            self.assertEqual(loose_sudo([line]), [])
+
+    def test_an_ending_must_be_printed_by_a_command(self):
+        for line in ('echo "PROVED: plum"', '  echo "SHOWN: the owner judges"', '401) echo "PROVED: plum" ;;',
+                     'if a; then echo "PROVED: plum"; fi'):
+            self.assertTrue(has_ending(['a', line]), line)
+        for line in ('# echo "PROVED: plum"', 'echo "STOP: not PROVED: plum"', 'echo "PROVED"',
+                     'x=PROVED: ', "note 'echo \"PROVED: plum\"'", 'echo "PROVED: "'):
+            self.assertFalse(has_ending(['a', line]), line)
+
+    def test_a_block_with_root_needs_a_guard_that_ends_with_an_error(self):
+        end = 'else echo "STOP: not here. Nothing ran."; exit 1; fi'
+        for guard in GUARDS:
+            self.assertIsNone(guard_fault([FIRST_LINE, guard, 'sudo -n plum', end]))
+        self.assertIsNone(guard_fault([FIRST_LINE, 'plum']))
+        self.assertIsNone(guard_fault([FIRST_LINE, 'ssh "$BACKEND" \'sudo -n plum\'']))
+        for body in ([FIRST_LINE, 'sudo -n plum'],
+                     [FIRST_LINE, 'sudo -n plum', GUARDS[0], end],
+                     [FIRST_LINE, GUARDS[0], 'sudo -n plum', 'else echo "STOP: not here. Nothing ran."; fi'],
+                     [FIRST_LINE, GUARDS[0], 'sudo -n plum', 'fi']):
+            self.assertIsNotNone(guard_fault(body), body)
+
+    def test_a_task_needs_each_label_once_and_in_order(self):
+        good = [LABELS[0] + ' More.', 'text', '**Rollback:** none.', '**The owner is shown:**']
+        self.assertEqual(label_faults(good), [])
+        self.assertEqual(label_faults(good[1:]), [LABELS[0]])
+        self.assertEqual(label_faults(['**Gate:** later.'] + good[1:]), [LABELS[0]])
+        self.assertEqual(label_faults(good + good[2:3]), [LABELS[1]])
+        self.assertEqual(label_faults(good[:3] + ['```', good[3], '```']), [LABELS[2]])
+        self.assertTrue(label_faults([good[0], good[3], good[2]]))
+
+    def test_a_root_command_in_the_text_is_found(self):
+        self.assertEqual(commands_in_text(['Run `sudo plum` and', 'then `sudo -n pear`.']), ['sudo plum', 'sudo -n pear'])
+        self.assertEqual(commands_in_text(['Each `sudo` is `sudo -n`.', '```bash', '`sudo plum`', '```']), [])
 
 
 class Runbook(unittest.TestCase):
     def setUp(self):
         self.deploy = deploy_part(PLAN.read_text(encoding='utf-8'))
 
+    def each_block(self):
+        """Yield (name, lines) for each shell block of each of the eleven tasks."""
+        for task in TASKS:
+            blocks = [body for language, body in fenced_blocks(task_part(self.deploy, task)) if language == 'bash']
+            self.assertTrue(blocks, 'no shell block in task ' + task)
+            for number, body in enumerate(blocks, 1):
+                yield '%s, shell block %d' % (task, number), body
+
+    def test_the_deploy_part_has_the_eleven_tasks(self):
+        self.assertEqual(task_names(self.deploy), TASKS)
+
     def test_no_deploy_block_holds_a_here_document(self):
         found = [line for _, body in fenced_blocks(self.deploy) for line in here_documents(body)]
         self.assertEqual(found, [])
 
+    def test_a_block_is_a_shell_block_or_plain_text(self):
+        self.assertEqual({language for language, _ in fenced_blocks(self.deploy)}, {'bash', 'text'})
+
+    def test_every_block_stops_at_the_first_error(self):
+        self.assertEqual([name for name, body in self.each_block() if not stops_at_an_error(body)], [])
+
+    def test_no_block_can_ask_for_a_password(self):
+        self.assertEqual([name for name, body in self.each_block() if loose_sudo(body)], [])
+
+    def test_every_block_says_what_it_proved_or_who_judges(self):
+        self.assertEqual([name for name, body in self.each_block() if not has_ending(body)], [])
+
+    def test_every_block_with_root_has_its_guard(self):
+        self.assertEqual([(name, guard_fault(body)) for name, body in self.each_block() if guard_fault(body)], [])
+
+    def test_every_task_has_its_gate_its_way_back_and_what_the_owner_sees(self):
+        faults = {task: label_faults(task_part(self.deploy, task)) for task in TASKS}
+        self.assertEqual({task: found for task, found in faults.items() if found}, {})
+
+    def test_no_root_command_stands_outside_a_block(self):
+        self.assertEqual(commands_in_text(self.deploy), [])
+
     def test_the_host_scripts_are_files_that_task_d3_names(self):
         task = '\n'.join(task_part(self.deploy, 'D3'))
+        listed = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-s', '--', *HOST_SCRIPTS],
+                                capture_output=True, text=True, check=True).stdout.splitlines()
+        # Nobody starts them from the repository, so git holds them as plain files.
+        modes = {line.split('\t')[1]: line.split()[0] for line in listed}
+        self.assertEqual(modes, dict.fromkeys(HOST_SCRIPTS, '100644'))
         for name in HOST_SCRIPTS:
             with self.subTest(name=name):
                 self.assertIn(name, task)
-                path = ROOT / name
-                self.assertTrue(path.is_file(), 'the file is missing')
-                # Nobody starts them from the repository. A checkout carries
-                # git's executable bit, so the file's mode shows it.
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o111, 0)
+                self.assertTrue((ROOT / name).is_file(), 'the file is missing')
 
 
 if __name__ == '__main__':
