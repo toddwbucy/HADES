@@ -318,8 +318,8 @@ and the report is `failed` with the server's message, or `untrained` without one
 
 **`--force` can leave a time with no index.** The definition of an index is its list
 count, its default probe count, the metric and the dimension. The row count is not part
-of it. So a forced rebuild can ask for the definition of the old index again, always at
-an unchanged row count and often after a small change. When the server hands back the old
+of it. So a forced rebuild can ask for the definition of the old index again, at an
+unchanged row count and also after a small change of it. When the server hands back the old
 index in place of a new one, HADES drops the old one and asks again. Searches then scan
 until the new one is ready, and over 100,000 vectors they are refused. If that second
 build fails, there is no index. When the new definition differs, the old index stays
