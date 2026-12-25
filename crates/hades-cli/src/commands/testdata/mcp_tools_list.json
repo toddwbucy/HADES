@@ -1264,7 +1264,7 @@
     "name": "task_update"
   },
   {
-    "description": "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in any collection whose name does not start with _ or hades_. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries.",
+    "description": "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in any collection whose name does not start with _ or hades_. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries.",
     "inputSchema": {
       "$defs": {
         "NewEntry": {
@@ -1374,7 +1374,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "workspace": {
@@ -1392,7 +1392,7 @@
     "name": "workspace_add"
   },
   {
-    "description": "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a field the entry's kind does not hold, and a removed entry.",
+    "description": "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1429,7 +1429,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "revision": {
@@ -1498,7 +1498,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         }
       },
@@ -1530,7 +1530,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "workspace": {
@@ -1566,7 +1566,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "workspace": {
@@ -1625,7 +1625,7 @@
     "name": "workspace_history"
   },
   {
-    "description": "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none.",
+    "description": "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1649,7 +1649,7 @@
     "name": "workspace_list"
   },
   {
-    "description": "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased. revision is the entry's revision, and a stale one is refused with CONFLICT.",
+    "description": "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1672,7 +1672,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "revision": {
@@ -1730,7 +1730,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "workspace": {
@@ -1766,7 +1766,7 @@
           ]
         },
         "request_id": {
-          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
           "type": "string"
         },
         "workspace": {

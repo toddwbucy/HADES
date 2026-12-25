@@ -4,7 +4,8 @@
 //! Every write is one transaction that changes its rows and appends its event,
 //! or does nothing. A string that came from a caller reaches ArangoDB only as
 //! an AQL bind variable or through `db::crud`. The only request paths built
-//! here hold one of the four fixed collection names.
+//! here hold one of the four fixed collection names, and those go through
+//! `db::segment` too: s37's rule has no exception for a name of our own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::model::*;
 use crate::db::query::{self, FoldLimits};
+use crate::db::segment::collection_segment;
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
 use crate::dispatch::HandlerError;
@@ -270,7 +272,8 @@ fn missing(collection: &str, key: &str) -> HandlerError {
 /// may not create a collection can still call it once they exist (build step 3).
 pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
     for name in COLLECTIONS {
-        let path = format!("collection/{name}/properties");
+        let segment = collection_segment(name).map_err(db_error)?;
+        let path = format!("collection/{segment}/properties");
         let (properties, made) = match pool.writer().get(&path).await {
             Ok(properties) => (properties, false),
             Err(error) if no_collection(&error) => {
@@ -806,9 +809,10 @@ impl Tx {
     /// Insert rows through the Document API, which answers for each row and
     /// reports a refused one inside a successful reply.
     async fn insert(&self, collection: &'static str, rows: &[Value]) -> Result<(), HandlerError> {
+        let segment = collection_segment(collection).map_err(db_error)?;
         let reply = self
             .client
-            .post(&format!("document/{collection}"), &json!(rows))
+            .post(&format!("document/{segment}"), &json!(rows))
             .await
             .map_err(db_error)?;
         // A row refused for the transaction's size keeps its number and text,
@@ -1797,6 +1801,83 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// s37: a pointer that would leave a request path if it were put into one is
+    /// refused by the pointer rule. The pool reaches no server, so a request that
+    /// was sent fails as `EndpointUnavailable` and cannot pass for a refusal.
+    #[tokio::test]
+    async fn a_pointer_that_would_leave_a_path_is_refused_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let add = |target: &str| {
+            let item = json!([{"kind": "item", "target": target}]);
+            write(
+                &pool,
+                request("r1", json!({"op": "add", "workspace": WS, "entries": item})),
+            )
+        };
+        for bad in [
+            "../k",
+            "./k",
+            "a?b/k",
+            "a#b/k",
+            "documents/../../_api/version",
+            "documents/a/b",
+            "documents/a\nb",
+            "documents/",
+        ] {
+            match add(bad).await {
+                Err(HandlerError::InvalidParameter { name, reason }) => {
+                    assert_eq!(name, "entries[0].target", "{bad:?}");
+                    assert_eq!(reason, format!("'{bad}' is not collection/key"));
+                }
+                other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
+            }
+        }
+        // Control: a legal pointer is sent.
+        match add("documents/p").await {
+            Err(HandlerError::Query {
+                source: ArangoError::EndpointUnavailable { .. },
+                ..
+            }) => {}
+            other => panic!("expected the request to be sent, got {other:?}"),
+        }
+    }
+
+    /// The pointer rule lets these keys pass although s37 refuses them in a
+    /// path. They are safe because the store never builds a path from a pointer:
+    /// they travel as bind variables, where they can only name a row.
+    #[tokio::test]
+    async fn a_pointer_key_no_path_can_hold_travels_only_as_a_bind_variable() {
+        let bad = ["..", "a#b", "a?b", "a\\b"];
+        for key in bad {
+            crate::db::segment::harness::assert_refused(crate::db::segment::key_segment(key));
+        }
+        let mut mock = Mock::new(vec![not_found(1202), cursor(json!([]))]).await;
+        let items: Vec<Value> = bad
+            .iter()
+            .map(|key| json!({"kind": "item", "target": format!("documents/{key}")}))
+            .collect();
+        let sent = request(
+            "r1",
+            json!({"op": "add", "workspace": WS, "entries": items}),
+        );
+        let event_key = call(&sent).key;
+        match write(&mock.pool, sent).await {
+            Err(HandlerError::InvalidParameter { name, reason }) => {
+                assert_eq!(name, "entries[0].target");
+                assert_eq!(reason, "no row 'documents/..' in database 'fixture'");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        mock.event(&format!("GET document/{EVENTS}/{event_key}"))
+            .await;
+        let look = mock.event("POST cursor").await;
+        assert_eq!(
+            look["bindVars"],
+            json!({"@collection": "documents", "keys": bad})
+        );
+        assert!(mock.events.try_recv().is_err());
     }
 
     #[tokio::test]
