@@ -56,7 +56,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   in `full_text` where the picture's mark starts. It is left out when the
   extractor does not know it. `config/schemas/codebase.yaml` and
   `config/schemas/home.yaml` declare `figures` with a lookup index on
-  `parent_key`, so one `db_lookup` call lists the figures of a document. A
+  `parent_key`, so one `db_lookup` call with a `limit` of 100, the most figures
+  a document has, lists them all. Without `limit` it returns 10 rows. A
   database that exists gets the index when its schema file is applied again with
   `--force`. A row written before this change has no `text_offset` until its
   document is read again, and an unchanged file is read again only with `--force`.

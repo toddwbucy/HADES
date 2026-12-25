@@ -173,37 +173,94 @@ test('a long heading or image line stays one heading or one image', () => {
   assert.equal(kinds(image).filter(kind => kind === 'image').length, 1);
 });
 
-test('three MiB take less than two seconds', t => {
-  const unit = MIXED + '\n';
-  const text = unit.repeat(Math.ceil(3 * 1024 * 1024 / bytes(unit)));
-  const begin = performance.now();
-  const model = parse(text, 256 * 1024);
-  const outline = model.outline();
-  for (const heading of outline) assert.ok(model.locate(heading.start));
-  const took = performance.now() - begin;
-  t.diagnostic(`${bytes(text)} bytes, ${model.blocks.length} blocks, ${took.toFixed(0)} ms`);
+/* Work is counted and not timed, because a time also measures the other programs
+   of the machine. The model does all its reading through these methods of
+   strings, patterns and lists, so while `run` runs each adds the characters it
+   reads or copies. */
+function counted(run) {
+  let count = 0;
+  const undo = [];
+  const wrap = (owner, name, cost) => {
+    const original = owner[name];
+    undo.push(() => { owner[name] = original; });
+    owner[name] = function (...given) {
+      const result = original.apply(this, given);
+      count += cost(result, this, given);
+      return result;
+    };
+  };
+  try {
+    wrap(String.prototype, 'indexOf', (at, text, [, from = 0]) => (at < 0 ? text.length : at + 1) - from);
+    wrap(String.prototype, 'slice', result => result.length);
+    wrap(String.prototype, 'codePointAt', () => 1);
+    // `test` and `replace` call `exec` too. The whole line is the most it reads.
+    wrap(RegExp.prototype, 'exec', (_, pattern, [text]) => text.length);
+    wrap(Array.prototype, 'join', result => result.length);
+    run();
+  } finally {
+    for (const restore of undo) restore();
+  }
+  return count;
+}
+
+// `blocks` of a model, with a count of the entries that are read from it.
+function watched(model) {
+  const seen = {reads: 0};
+  model.blocks = new Proxy(model.blocks, {
+    get(list, name) {
+      if (typeof name === 'string' && /^\d+$/.test(name)) seen.reads += 1;
+      return list[name];
+    },
+  });
+  return seen;
+}
+
+// All the work of a text that comes in parts of `size`: its blocks and its outline.
+function work(text, size) {
+  const parts = [];
+  for (let at = 0; at < text.length; at += size) parts.push(text.slice(at, at + size));
+  const model = new TextModel(), seen = watched(model);
+  const characters = counted(() => {
+    for (const part of parts) model.push(part);
+    model.finish();
+    model.outline();
+  });
+  const reads = seen.reads;
   assert.equal(joined(model), text);
-  assert.ok(took < 2000, `${took} ms`);
+  return characters + reads;
+}
+
+test('the work grows with the text and not with its square', t => {
+  const texts = {
+    'every kind': [MIXED + '\n', 256],
+    'one long line in small parts': ['x', 16],
+    'line ends': ['\n', 256],
+    'very many blocks': ['# h\n', 16],
+  };
+  for (const [name, [unit, size]] of Object.entries(texts)) {
+    const make = length => unit.repeat(Math.ceil(length / unit.length));
+    const small = work(make(64 * 1024), size), large = work(make(256 * 1024), size);
+    const growth = large / small, each = large / (256 * 1024);
+    t.diagnostic(`${name}: ${growth.toFixed(2)} times the work, ${each.toFixed(1)} for a character`);
+    // Four times the text is 4 times the work, and 16 times when it is squared.
+    assert.ok(growth < 5, `${name}: four times the text takes ${growth} times the work`);
+    // This stops a block, which has a limit, from being read again for each line.
+    assert.ok(each < 40, `${name}: ${each} for a character`);
+  }
 });
 
-test('a long line in small parts and a text of line ends take time by their length', t => {
-  const begin = performance.now();
-  // A model that reads the waiting line again for each part reads over 100 GB here.
-  const line = 'x'.repeat(2 * 1024 * 1024) + '\n';
-  assert.equal(joined(parse(line, 16)), line);
-  const ends = '\n'.repeat(3 * 1024 * 1024);
-  assert.equal(joined(parse(ends, 1024)), ends);
-  const took = performance.now() - begin;
-  t.diagnostic(`${took.toFixed(0)} ms`);
-  assert.ok(took < 2000, `${took} ms`);
-});
-
-test('a position is found among very many blocks without a walk over them', t => {
+test('a position is found among very many blocks without a walk over them', () => {
   const model = parse('# h\n'.repeat(200000), 65536);
   assert.equal(model.blocks.length, 200000);
-  const begin = performance.now();
-  for (let k = 0; k < 200000; k += 4) assert.equal(model.locate(k * 4 + 2).block, k);
-  const took = performance.now() - begin;
-  t.diagnostic(`${took.toFixed(0)} ms`);
-  assert.ok(took < 2000, `${took} ms`);
+  const seen = watched(model);
+  let most = 0;
+  for (let k = 0; k < 200000; k += 1000) {
+    seen.reads = 0;
+    const found = model.locate(k * 4 + 2);
+    most = Math.max(most, seen.reads);
+    assert.equal(found.block, k);
+  }
+  // Halving 200,000 blocks takes 18 steps.
+  assert.ok(most < 40, `${most} blocks were read for one position`);
 });
+

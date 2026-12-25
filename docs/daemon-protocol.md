@@ -317,8 +317,10 @@ attach roots when `db.figure` runs.
 and `config/schemas/home.yaml` declare the index for it. A database that exists
 gets the index when its schema file is applied again with `--force`. Until then
 the lookup is refused with `INVALID_PARAMS`, or with `NOT_FOUND` when the
-database has no `figures` collection. The rows come in no fixed order, and
-`index` is the number of a figure among the stored figures of its document.
+database has no `figures` collection. The lookup returns 10 rows unless `limit`
+is given, and ingest stores at most 100 figures for a document, so a `limit` of
+100 returns them all. The rows come in no fixed order, and `index` is the number
+of a figure among the stored figures of its document.
 
 A row of kind `figure` holds `text_offset`, the place of the picture's mark
 `<!-- image -->` in the document's stored text. It counts bytes of UTF-8, as an

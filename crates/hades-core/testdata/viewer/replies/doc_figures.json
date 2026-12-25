@@ -1,0 +1,17 @@
+{
+  "collection": "figures",
+  "documents": [
+    {
+      "_key": "paper_a_fig_0",
+      "kind": "figure",
+      "index": 0,
+      "page_no": 1,
+      "caption": "Figure 1: one window, two passages",
+      "text_offset": 45,
+      "chunk_key": "paper_a_chunk_0",
+      "width": 640,
+      "height": 480
+    }
+  ],
+  "count": 1
+}

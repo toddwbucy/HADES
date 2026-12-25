@@ -2983,3 +2983,16 @@ async fn every_viewer_call_reaches_dispatch_as_written() {
         assert_eq!(frame, &entry["command"], "{name}");
     }
 }
+
+/// The viewer cannot use `db::keys`, so it makes the key of a chunk itself.
+/// Its own test pins that key to the file, and this one pins the file to the
+/// key the ingest writes (g10 step 1).
+#[test]
+fn the_viewers_chunk_key_is_the_ingest_key() {
+    let entries: Vec<Value> = serde_json::from_str(VIEWER_CALLS).unwrap();
+    let passage = entries.iter().find(|entry| entry["name"] == "doc_passage");
+    assert_eq!(
+        passage.expect("calls.json has no doc_passage")["arguments"]["key"],
+        hades_core::db::keys::chunk_key("paper_a", 0)
+    );
+}

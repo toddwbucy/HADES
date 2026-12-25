@@ -40,7 +40,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_text` (the stored text of a `documents` row, in parts), `db_lookup`, `db_count`, `orient` | ROUTE |
 | `chunks`, `codebase_chunks` | `db_query` hits, `db_get`, `db_lookup` by parent | ROUTE |
 | `embeddings`, `codebase_embeddings` | `db_get` or `db_lookup` with `fields: ["embedding"]` | ROUTE |
-| `figures` | `db_query` figures list, `db_figure`, `db_get`, `db_lookup` by `parent_key` (all figures of one document, each with its `text_offset`, a count of bytes in the stored text, when that is known). A database that exists gets the index when its schema file is applied again with `--force`. A row written before g10 step 1 has no `text_offset` until its document is read again | ROUTE |
+| `figures` | `db_query` figures list, `db_figure`, `db_get`, `db_lookup` by `parent_key` (the figures of one document, each with its `text_offset`, a count of bytes in the stored text, when that is known). The lookup returns 10 rows unless `limit` is given, and a document has at most 100 figures. A database that exists gets the index when its schema file is applied again with `--force`. A row written before g10 step 1 has no `text_offset` until its document is read again | ROUTE |
 | `figure_embeddings` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
