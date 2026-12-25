@@ -641,7 +641,7 @@ Each one also has a line on stderr:
 | `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
 | `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared |
 | `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
-| `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs |
+| `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs. Anything else with that name, such as a link or a folder, is refused too: if no `hades user` command is running, remove it by hand |
 | the clients file | `0640` and the users folder's group when it is new, else as it was | always |
 | the token file | `0600` | until you delete it |
 

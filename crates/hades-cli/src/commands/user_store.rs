@@ -442,15 +442,25 @@ fn is_temporary_name(name: &str) -> bool {
 
 /// The lock file is made once and never removed: a command that removed it
 /// would let the next two lock two different files.
+///
+/// One that is there is opened like a password file, which follows no link and
+/// waits on no FIFO, and its kind is checked on that handle (s35). It is opened
+/// to be read: the lock does not need more, and nothing is written into it.
 fn take_lock(dir: &Path) -> Result<File> {
     let path = dir.join(LOCK_FILE);
     let cannot = || format!("lock file {} cannot be opened", path.display());
     let file = match new_private_file(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .with_context(cannot)?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            match open_password_file(&path).with_context(cannot)? {
+                Some(file) if file.metadata().with_context(cannot)?.is_file() => file,
+                _ => anyhow::bail!(
+                    "lock file {} is not a regular file: if no `hades user` command is running, \
+                     remove what has that name by hand",
+                    path.display()
+                ),
+            }
+        }
         Err(e) => return Err(e).with_context(cannot),
     };
     match file.try_lock() {
@@ -779,6 +789,65 @@ mod tests {
         drop(copy);
         // The lock file stays: removing it would let two commands lock two files.
         assert_eq!(names_in(dir.path()), [".lock"]);
+    }
+
+    /// On a thread, so a version that waits for a reader of the FIFO fails this
+    /// test instead of stopping the run (s35).
+    #[test]
+    fn a_lock_that_is_not_a_regular_file_is_refused() {
+        for kind in ["fifo", "link", "dangling", "folder"] {
+            let (dir, elsewhere) = (users_folder(0o750), tempfile::tempdir().unwrap());
+            let (lock, target) = (dir.path().join(".lock"), elsewhere.path().join("target"));
+            match kind {
+                "link" => {
+                    std::fs::write(&target, "").unwrap();
+                    std::os::unix::fs::symlink(&target, &lock).unwrap();
+                }
+                "dangling" => std::os::unix::fs::symlink(&target, &lock).unwrap(),
+                "fifo" => {
+                    let c_path = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+                    // SAFETY: `c_path` is a valid NUL-terminated string for the
+                    // whole call.
+                    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+                }
+                _ => std::fs::create_dir(&lock).unwrap(),
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let path = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = send.send(UsersDir::open(&path).err().map(|e| format!("{e:#}")));
+            });
+            let refused = receive
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{kind}: the open of the lock file waited"));
+            let want = format!(
+                "lock file {} is not a regular file: if no `hades user` command is running, \
+                 remove what has that name by hand",
+                lock.display()
+            );
+            assert_eq!(refused.as_deref(), Some(want.as_str()), "{kind}");
+            // Nothing is removed, and nothing is made where the link points.
+            assert!(std::fs::symlink_metadata(&lock).is_ok(), "{kind}");
+            assert_eq!(target.exists(), kind == "link", "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_lock_file_that_is_there_is_kept_and_locked() {
+        let dir = users_folder(0o750);
+        let lock = dir.path().join(".lock");
+        std::fs::write(&lock, "").unwrap();
+        let before = std::fs::metadata(&lock).unwrap().ino();
+        let first = UsersDir::open(dir.path()).unwrap();
+        // The same file, so two commands cannot lock two of them.
+        assert_eq!(std::fs::metadata(&lock).unwrap().ino(), before);
+        let m = format!("{:#}", UsersDir::open(dir.path()).err().unwrap());
+        assert!(
+            m.contains("another hades user command holds the lock"),
+            "{m}"
+        );
+        drop(first);
+        UsersDir::open(dir.path()).unwrap();
     }
 
     #[test]
