@@ -10,7 +10,9 @@ The HADES daemon exposes the CLI's query, CRUD, and management surface over a
 persistent Unix domain socket. Local agents (weaver-tools, Persephone sessions)
 connect once and issue commands without fork-per-call overhead.
 
-**47 commands** across 9 logical groups, gated by a four-tier access model.
+**77 commands**, gated by a six-tier access model. The ten `reading.*` commands,
+`db.create_database`, `ingest.start` and `ingest.status` have no section of their
+own below.
 
 ## Wire Format
 
@@ -87,13 +89,13 @@ JSON payload that follows.
 
 ## Sessions and Access Tiers
 
-The daemon implements four access tiers. Each command is classified
+The daemon implements six access tiers. Each command is classified
 into exactly one tier.
 
 | Session    | Can Execute         | Use Case                    |
 |------------|---------------------|-----------------------------|
-| `"admin"`  | Agent + Internal + Admin | Human operator, CLI, harness |
-| `"agent"`  | Agent only          | AI model agents              |
+| `"admin"`  | Agent + Internal + Admin, and Provisioning + Workspace + Commit, which the Unix socket grants | Human operator, CLI, harness |
+| `"agent"`  | Agent only on the Unix socket. On the MCP endpoint also the tiers its client's entry grants (see [below](#who-holds-which-tier)) | AI model agents |
 
 The session ceiling is a property of the **transport**, not the request.
 Each transport grants its connections a connection policy — the highest
@@ -124,10 +126,46 @@ request content can elevate a connection above what its transport grants.
 | **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`. Creating and filling a graph. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`. Creating and filling a graph. |
+| **Workspace** | `workspace.write`. Writes that land only in the four workspace collections (g8). |
+| **Commit** | `workspace.decide`. Erasing a workspace (g8). |
 
 An `"agent"` session attempting an Internal or Admin command receives
 error code `ACCESS_DENIED`.
+
+#### Who holds which tier
+
+The transport decides, and on the MCP endpoint the client's entry in the clients
+file (see [MCP deployment](mcp-deployment.md#agent-entries)):
+
+| Caller | Agent tier | Workspace tier | Commit tier | Provisioning tier |
+|--------|------------|----------------|-------------|-------------------|
+| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision`, except `db.create_database` |
+| Agent: an entry with `agent_of` | yes, except the commands that write | yes | no | no |
+| Shared: an entry with neither | yes | no | no | with `tier: provision` |
+| Unix socket | yes | yes | yes | yes |
+
+Only the Unix socket reaches the Internal and Admin tiers. A socket request that
+declares `"session": "agent"` gives up every tier but Agent.
+
+**An agent's credential writes only workspaces.** It is refused every command that
+writes outside the workspace collections, whatever the tier of that command. Eleven
+Agent-tier commands write elsewhere: `task.create`, `task.update`, `task.close`,
+`task.start`, `task.review`, `task.approve`, `task.block`, `task.unblock`,
+`task.handoff`, `task.dep` and `link_code_smell`. Each gets `ACCESS_DENIED` with
+`an agent credential writes only the workspace collections of database '{database}'. '{command}' writes outside them.`
+`task.dep` is refused even when it only shows blockers, because the rule reads the
+command and not its params.
+
+**A workspace write lands only in the caller's own database.** That holds for a
+person and for an agent, whose own database is its user's. On the Unix socket it
+lands in the daemon's database. The refusals are under
+[Commands — Workspace](#commands--workspace).
+
+**Guided reading.** On an endpoint started with `--mcp-guided-reading`, the
+guided-reading check refuses the Provisioning commands except `reading.propose`.
+`workspace.write` and `workspace.decide` are not Provisioning, so they pass that
+check and meet the tier check as on any other endpoint.
 
 **Provisioning is its own tier so a transport can grant exactly it.** An agent
 that builds its own graph needs to create a database, seed its schema and ingest
@@ -142,10 +180,12 @@ bounds:
   and all `kg.*` commands are checked against
   the database they would write, including the transport's default, so a
   database served only for reading is never seeded or ingested into (#193).
-  Agent-tier task writes are not provisioning and are not held to the prefix.
+  Agent-tier task writes are not provisioning and are not held to the prefix,
+  and an agent entry is refused them (above).
   A network client with its own database account is held to that account's one
   database instead of the prefixes and creates none, and a database such a client
-  owns is refused to every other network client (s34)
+  owns is refused to every other network client except its own agents (s34, g8).
+  An agent entry holds no provisioning at all
 - an ingest path must exist and canonicalize to somewhere inside one of the
   permitted roots, so `..` and symlinks cannot walk out
 
@@ -208,10 +248,10 @@ ingestion-only; it places no credentials in command arguments or temporary files
 
 | Code                   | Meaning                                                                                                                |
 |------------------------|------------------------------------------------------------------------------------------------------------------------|
-| `UNKNOWN_COMMAND`      | `command` field not recognized                                                                                         |
+| `UNKNOWN_COMMAND`      | `command` field not recognized, or `params` that do not parse as that command's: an unknown field, a required field left out, or a value of the wrong type |
 | `INVALID_PARAMS`       | Missing, malformed, or out-of-range params, including a collection name or document key that cannot be part of a request path (s37) |
 | `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
-| `ACCESS_DENIED`        | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling    |
+| `ACCESS_DENIED`        | The connection does not hold the command's tier, the command writes outside what the connection may write, or a request claimed a session above its transport's policy ceiling |
 | `MALFORMED_JSON`       | Payload is not valid JSON                                                                                              |
 | `PAYLOAD_TOO_LARGE`    | Payload exceeds 16 MiB limit                                                                                           |
 | `NOT_FOUND`            | Requested document/collection/node does not exist                                                                      |
@@ -220,7 +260,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8) |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
@@ -706,6 +746,202 @@ inserts an edge after checking both endpoints exist and belong to the graph.
 Duplicate keys are refused. A later ingest may remove an endpoint, leaving
 its authored edge dangling; query the graph to inspect those links.
 
+## Commands — Workspace
+
+A workspace is scratch space in a database (g8). It holds entries, and nothing in
+it is in the graph. Three commands cover eleven operations, one MCP tool for each:
+
+| Operation | Command and tier | MCP tool |
+|-----------|------------------|----------|
+| `list`    | `workspace.read`, Agent | `workspace_list` |
+| `state`   | `workspace.read`, Agent | `workspace_state` |
+| `history` | `workspace.read`, Agent | `workspace_history` |
+| `create`  | `workspace.write`, Workspace | `workspace_create` |
+| `rename`  | `workspace.write`, Workspace | `workspace_rename` |
+| `add`     | `workspace.write`, Workspace | `workspace_add` |
+| `change`  | `workspace.write`, Workspace | `workspace_change` |
+| `remove`  | `workspace.write`, Workspace | `workspace_remove` |
+| `discard` | `workspace.write`, Workspace | `workspace_discard` |
+| `restore` | `workspace.write`, Workspace | `workspace_restore` |
+| `delete`  | `workspace.decide`, Commit | `workspace_delete` |
+
+The rows are in four collections: `hades_ws_workspaces`, `hades_ws_entries`,
+`hades_ws_proposals` and `hades_ws_events`. `create` makes the ones that are
+missing. A read makes none, and a database without them has no workspace.
+
+**A request cannot name its caller.** The service records on each write the name
+of the credential, its role and the user it acts for, all from the transport. The
+role is `person`, `agent` or `operator`. The user is the person's own
+entry, or the entry that `agent_of` names. On the Unix socket the name is `local`,
+the role is `operator` and the user is null. A `caller` field in the params is an
+unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument for it.
+
+### `workspace.read` (Agent)
+
+`{"operation": {"op": "state", "workspace": "0123456789abcdef"}}`
+
+| Operation | Param       | Type       | Default  | Description |
+|-----------|-------------|------------|----------|-------------|
+| `list`    | `discarded` | `bool`     | false    | `true` lists the discarded workspaces in place of the live ones |
+| `state`   | `workspace` | `string`   | required | Workspace id, 16 characters of `0-9` and `a-f` |
+|           | `kinds`     | `string[]` | `[]`     | `item`, `pin`, `note`. Empty: every kind |
+|           | `removed`   | `bool`     | false    | `true` returns the removed entries too |
+|           | `after`     | `int`      | null     | The `more` value of the page before |
+|           | `limit`     | `int`      | 100      | Rows of one page, 1 to 500 |
+| `history` | `workspace`, `after`, `limit` | | | As for `state` |
+
+- `list` returns `{workspaces, partial, database}`, last changed first and at most
+  100. `partial` is `true` when more exist, and no param returns the rest. Each has
+  `id`, `name`, `purpose`, `discarded`, `created_by`, `created_at`, `updated_at`,
+  `live_entries` and `event_seq`.
+- `state` returns `{workspace, entries, more}`, oldest entry first. Each entry has
+  `id`, `format`, `workspace`, `seq`, `kind`, the fields of its kind, `added_by`,
+  `label`, `added_at`, `revision`, `removed`, `removed_by`, `removed_at`,
+  `changed_by` and `changed_at`.
+- `history` returns `{workspace, events, more}`, oldest event first. Each event has
+  `_key`, `format`, `workspace`, `sequence`, `operation`, `caller`, `label`, `at`,
+  `request`, `request_hash`, `receipt`, `previous_hash` and `event_hash`.
+  A deleted workspace has one event, the delete.
+
+A reply ends early at 1 MiB. `list` then says `partial: true`. `state` and
+`history` give in `more` the `after` value of the next page, and null on the last.
+
+### `workspace.write` (Workspace)
+
+`{"request_id": "r1", "label": "a model name", "operation": {"op": "create", "name": "Lake papers"}}`
+
+| Param        | Type     | Default  | Description |
+|--------------|----------|----------|-------------|
+| `request_id` | `string` | required | 1 to 96 ASCII letters, digits, `_` or `-`. Not the frame's own `request_id` |
+| `label`      | `string` | null     | Free text, at most 200 bytes. Stored as a label, never as identity |
+| `operation`  | `object` | required | One of the operations below |
+
+| Operation | Fields |
+|-----------|--------|
+| `create`  | `name` (1 to 200 bytes, spaces at its ends dropped), `purpose` (at most 2,000 bytes, default empty) |
+| `rename`  | `workspace`, and `name`, `purpose` or both |
+| `add`     | `workspace`, `entries` (1 to 100, all or none) |
+| `change`  | `workspace`, `entry`, `revision`, and one or more of `excerpt`, `note`, `seen`, `text` |
+| `remove`  | `workspace`, `entry`, `revision` |
+| `discard` | `workspace` |
+| `restore` | `workspace` |
+
+An entry of `add` is one of three kinds:
+
+| `kind` | Fields |
+|--------|--------|
+| `item` | `target`, `excerpt` (at most 12,000 bytes, default null) |
+| `pin`  | `target`, `note` (at most 12,000 bytes, default empty). It also has a `seen` flag, `false` at first |
+| `note` | `text` (1 to 12,000 bytes), `on` (the id of a live entry of the same workspace, default null) |
+
+`target` is a pointer, `collection/key`, to an existing row of the same database.
+The collection's name is at most 256 ASCII letters, digits, `_` and `-`, and does
+not start with `_` or `hades_`. A key is at most 254 bytes. A collection or a key
+that cannot be a segment of a request path is refused when the pointer is written,
+which adds the keys `.` and `..` to what ArangoDB itself refuses. A pointer is
+stored as written.
+
+An `item` with no excerpt whose pointer the workspace already holds, live and with
+no excerpt, is not added again. A removed entry does not come back: no operation
+restores one. A discarded workspace takes no write but `restore`, and `delete`
+erases it.
+
+Every write returns `{workspace, sequence, changed}` and:
+
+| Operation | Also returns |
+|-----------|--------------|
+| `create`  | `name`. `workspace` is the new id |
+| `add`     | `entries`, one `{id, seq, added}` for each entry in the order sent. `added` is `false` for an item that was already there |
+| `change`, `remove` | `entry`, `revision` (the entry's revision after the call) |
+
+A call that changes nothing returns `changed: false` and writes no event.
+
+**Request ids.** Each call that changes something writes one event, and its
+`request_id` is remembered with that event, for the credential that sent it. The
+same call again returns the first result. The same id with anything else changed,
+the label included, is refused with `CONFLICT`, whichever operation, tool or
+workspace it names. A call that changes nothing leaves its id unremembered. A
+`delete` erases the workspace's events, so the ids of its earlier writes are
+forgotten, and only the delete's own is remembered.
+
+### `workspace.decide` (Commit)
+
+`{"request_id": "r2", "operation": {"op": "delete", "workspace": "0123456789abcdef"}}`
+
+`request_id` and `label` are as for `workspace.write`. The one operation is
+`delete`. It erases a discarded workspace with its entries and its events, and
+leaves one event that records the delete. It returns
+`{workspace, sequence, changed, entries_erased, events_erased}`.
+
+A delete is one transaction of at most 33554432 bytes of changes. One that passes
+that size is refused and erases nothing, and the workspace stays as it was.
+
+### Workspace refusals
+
+`ACCESS_DENIED`, checked in this order:
+
+| Case | Message |
+|------|---------|
+| An agent's `delete` | `workspace delete is held for the credential that owns database '{database}'. This credential is an agent of '{user}'.` |
+| A write or a delete by an entry with neither `arango_user` nor `agent_of` | `workspace writes are held for a credential with its own database account. This credential has none.` |
+| A write on the Unix socket under `"session": "agent"` | `Agent session cannot invoke Workspace-tier command on this endpoint`, and `Commit-tier` for a delete |
+| Another database than the caller's own | `workspace writes land only in this credential's own database '{own}'. '{name}' is not it.` |
+| A caller whose user holds no database | `this credential holds no database, so no workspace write can land. '{name}' was refused.` |
+
+Over MCP the last two are a second check. The endpoint refuses the call first, with
+`database '{name}' is not held for this client (held: {own})` or
+`this client holds no database`, and that applies to reads too.
+
+`INVALID_PARAMS`. All but the last begin `invalid parameter '{param}': `. For an
+entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
+
+| Param | Message after the lead-in |
+|-------|---------------------------|
+| `request` | `one call holds at most 262144 bytes, got {n}` |
+| `request_id` | `1 to 96 ASCII letters, digits, underscores or hyphens` |
+| `label` | `at most 200 bytes` |
+| `workspace` | `a workspace id is 16 hexadecimal characters` |
+| `entry`, `entries[N].on` | `an entry id of workspace '{workspace}' is that id, a hyphen and a number` |
+| `name` | `1 to 200 bytes` |
+| `purpose` | `at most 2000 bytes` |
+| `excerpt`, `note`, `text` | `at most 12000 bytes` |
+| `text` | `a note holds some text` |
+| `operation` (`rename`) | `rename changes a name, a purpose or both, and this call names neither` |
+| `operation` (`change`) | `change names no field` |
+| `excerpt`, `note`, `seen`, `text` (`change`) | `a {kind} holds no {field}` |
+| `entries` | `1 to 100 entries in one call, got {n}` |
+| `entries[N].target` | `'{target}' is not collection/key` |
+| `entries[N].target` | `collection '{collection}' holds HADES's own records and no entry points into it` |
+| `entries[N].target` | `the document key ".." was refused because it is a relative path segment`. Other endings: `it holds '?'`, `it holds '#'`, `it holds a backslash` |
+| `entries[N].target` | `no row '{target}' in database '{database}'` |
+| `entries[N].on` | `no live entry '{id}' in workspace '{workspace}'` |
+| `limit` | The whole message is `limit must be 1..=500, got {limit}` |
+
+`NOT_FOUND`:
+
+- `document not found: hades_ws_workspaces/{id}`
+- `document not found: hades_ws_entries/{id}`
+
+`CONFLICT`:
+
+- `request_id '{id}' was used by this credential with a different payload`
+- `workspace '{id}' is discarded and takes no write until it is restored`
+- `workspace '{id}' is not discarded, and delete erases only a discarded workspace`
+- `entry '{id}' was removed`
+- `entry '{id}' is at revision {held}, not {revision}`
+- `workspace '{id}' holds {live} live entries and one workspace holds at most 5000. This call adds {n}`
+- `workspace '{id}' holds {entries} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most 33554432 bytes of changes. This delete passed that size, was refused, and erased nothing`
+- `collection '{name}' is not a document collection, and the workspace store writes only document collections`
+
+### What later steps build on
+
+- A stored pointer always passes `key_segment`, and its collection passes `collection_segment`: both are asked when it is written, and no operation changes a pointer.
+- When a pointer is written, its row existed and its collection's name starts with neither `_` nor `hades_`. Nothing checks it again, so the row can be gone later.
+- An event's key is the hash of the credential's name and the request id, so in one database a request id names at most one event for a credential.
+- `create` makes the four collections. This build writes three of them. It makes `hades_ws_proposals` and never writes a row to it.
+- An agent's calls log in to ArangoDB as its user's account. The tier check and the check on what an agent's credential writes are the only wall between an agent and its user's graph.
+- `delete` runs as one transaction with a limit of 33554432 bytes of changes, so a workspace that passes it cannot be deleted.
+
 ## Commands — Schema
 
 Runtime ontology management. Schema definitions are stored per-database
@@ -781,7 +1017,8 @@ Find k-nearest structural neighbors of a node.
 ## Commands — Task Management
 
 All task commands are **Agent** tier. They operate on the Persephone
-kanban system in the configured database.
+kanban system in the configured database. An agent entry's credential is refused
+the ten that write, listed under [Who holds which tier](#who-holds-which-tier).
 
 ### `task.list` (Agent)
 
@@ -959,7 +1196,8 @@ Agent callers that previously scanned files must use stored graph reports.
 
 ### `link_code_smell` (Agent)
 
-Link a code smell to a source node.
+Link a code smell to a source node. An agent entry's credential is refused this
+command ([Who holds which tier](#who-holds-which-tier)).
 
 | Param         | Type       | Default  | Description            |
 |---------------|------------|----------|------------------------|

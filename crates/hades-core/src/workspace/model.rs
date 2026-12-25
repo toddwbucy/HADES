@@ -797,7 +797,7 @@ mod tests {
     }
 
     /// s37's helpers own both the rule and its words. The value is shown escaped
-    /// and cut, so a refusal never repeats the caller's bytes raw.
+    /// and cut, so these refusals never repeat the caller's bytes raw.
     #[test]
     fn a_pointer_the_request_path_would_refuse_is_refused() {
         let long = format!("{}?", "k".repeat(80));
