@@ -1397,7 +1397,9 @@ mod tests {
         let root = json!({"_key": "root", "name": "", "present": true, "revision": 1});
         vec![
             Reply::page(json!({"result": {"id": "1", "status": "running"}})),
-            page(vec![json!({"folders": [root], "files": [stored]})]),
+            // The folders of the batch and its files, then three writes.
+            page(vec![root]),
+            page(vec![stored]),
             page(vec![]),
             page(vec![]),
             page(vec![]),
@@ -1433,7 +1435,7 @@ mod tests {
             assert_eq!(names(&files), [key(1)]);
 
             mock.event("POST transaction/begin").await;
-            for _ in 0..4 {
+            for _ in 0..5 {
                 mock.event("POST cursor").await;
             }
             mock.event("PUT transaction/1").await;
@@ -1471,7 +1473,7 @@ mod tests {
             };
             assert_eq!(names(&files), left);
             mock.event("POST transaction/begin").await;
-            for _ in 0..4 {
+            for _ in 0..5 {
                 mock.event("POST cursor").await;
             }
             mock.event("PUT transaction/1").await;
