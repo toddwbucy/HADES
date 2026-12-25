@@ -31,6 +31,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - The MCP tool `db_text` (g10 step 1, s51) offers `db.text` to every client of
   the endpoint. The largest part fits the endpoint's reply limit, whatever
   characters the text holds.
+- The place of a figure in its document (g10 step 1, s51). Ingest keeps
+  `text_offset` on each `figures` row of a picture inside a document: the byte
+  in `full_text` where the picture's mark starts. It is left out when the
+  extractor does not know it. `config/schemas/codebase.yaml` and
+  `config/schemas/home.yaml` declare `figures` with a lookup index on
+  `parent_key`, so one `db_lookup` call lists the figures of a document. A
+  database that exists gets the index when its schema file is applied again with
+  `--force`. A row written before this change has no `text_offset` until its
+  document is read again, and an unchanged file is read again only with `--force`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its

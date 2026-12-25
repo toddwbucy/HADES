@@ -60,6 +60,11 @@ collections:
   - name: embeddings
     type: document
     lookup_fields: [parent_key]
+  # The index lists the figures of one document (g10 step 1, s51). The ingest
+  # also makes `figure_embeddings`, which nothing looks up by a field.
+  - name: figures
+    type: document
+    lookup_fields: [parent_key]
   # The map of the home folder (g13 step 1).
   - name: home_folders
     type: document

@@ -293,8 +293,10 @@ change `results` only.
 
 - `ok`: the figure scan ran. An empty list means no figure matched.
 - `off`: the request set `figure_limit` to `0`.
-- `absent`: the database has no figure collections. A database ingested before
-  s15 has none, and the `codebase` profile stores no figures.
+- `absent`: the database lacks one or both of the figure collections, `figures`
+  and `figure_embeddings`. A database ingested before s15 has neither, one with
+  `codebase.yaml` or `home.yaml` applied and no document ingested has `figures`
+  only, and the `codebase` profile stores no figures.
 - `failed`: the figure part failed. The passages in `results` are unchanged,
   and `figures_error` names the cause. This includes a figure search that ran
   out of time: over the daemon or MCP, the figures stop 2 seconds before the
@@ -309,6 +311,22 @@ a `figure` whose document has a `content_hash`. When it is `false`,
 s16). Otherwise `not_openable` is `null`. `openable` reads only the stored
 rows. The source file can still be gone, changed or outside this endpoint's
 attach roots when `db.figure` runs.
+
+**All figures of one document** come from [`db.lookup`](#dblookup-agent) on
+`figures` by `parent_key`, the key of the document. `config/schemas/codebase.yaml`
+and `config/schemas/home.yaml` declare the index for it. A database that exists
+gets the index when its schema file is applied again with `--force`. Until then
+the lookup is refused with `INVALID_PARAMS`, or with `NOT_FOUND` when the
+database has no `figures` collection. The rows come in no fixed order, and
+`index` is the number of a figure among the stored figures of its document.
+
+A row of kind `figure` holds `text_offset`, the place of the picture's mark
+`<!-- image -->` in the document's stored text. It counts bytes of UTF-8, as an
+`offset` of `db.text` and a chunk's `start_char` do. The row has no `text_offset`
+when the extractor could not pair the picture with a mark, or when it was
+written before g10 step 1. A row gets the field when its document is read again:
+an ingest skips an unchanged file, and one with `force` reads it. A row of kind
+`file` is the whole document and never has the field.
 
 ### `db.figure` (Agent)
 

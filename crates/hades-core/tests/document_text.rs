@@ -10,9 +10,10 @@ use hades_core::config::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud, keys};
 use hades_core::dispatch::{
-    DB_TEXT_AQL_FOR_TEST, DaemonCommand, DbTextParams, DispatchError, HandlerError, MAX_TEXT_PART,
-    db_text_for_test, dispatch,
+    DB_TEXT_AQL_FOR_TEST, DaemonCommand, DbLookupParams, DbTextParams, DispatchError, HandlerError,
+    MAX_TEXT_PART, db_text_for_test, dispatch,
 };
+use hades_core::schema_apply::{self, ApplyOptions};
 use hades_core::service::{error_chain, handler_error_code};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
@@ -188,11 +189,12 @@ async fn a_text_over_the_reply_limit_is_read_whole() {
     .await;
 }
 
-/// A measurement: which answer the server gives for a text of this size is not
-/// known from its documentation, so both the cut and the named refusal pass.
-/// The isolated runner keeps the printed lines in the log of its CI artifact.
+/// The server's documentation does not say whether a text of this size fits the
+/// memory limit of the query. The CI server cut all three parts, so a refusal
+/// is a regression. The isolated runner keeps the printed lines in the log of
+/// its CI artifact.
 #[tokio::test]
-async fn a_text_of_16_mib_is_cut_or_refused_by_name() {
+async fn a_text_of_16_mib_is_cut() {
     let text = mixed_text(16 * 1024 * 1024);
     let row = json!({"_key": "large", "full_text": text});
     with_documents("text_16_mib", vec![row], |pool| async move {
@@ -211,35 +213,23 @@ async fn a_text_of_16_mib_is_cut_or_refused_by_name() {
             let started = Instant::now();
             let answer = ask(&pool, "documents/large", offset as u64, Some(MAX_TEXT_PART)).await;
             let ms = started.elapsed().as_millis();
-            match answer {
-                Ok(reply) => {
-                    let end = (0..4)
-                        .map(|back| (offset + size).min(text.len()) - back)
-                        .find(|at| text.is_char_boundary(*at))
-                        .unwrap();
-                    let part = reply["text"].as_str().unwrap();
-                    assert_eq!(part.len(), end - offset, "{name} part");
-                    // Not `assert_eq!`: a failure would print both texts.
-                    assert!(
-                        part == &text[offset..end],
-                        "the {name} part is not the text"
-                    );
-                    assert_eq!(reply["total_bytes"], text.len(), "{name} part");
-                    let next = (name != "last").then_some(end);
-                    assert_eq!(reply["next"], json!(next), "{name} part");
-                    println!("16 MiB text, {name} part: cut in {ms} ms");
-                }
-                Err(error) => {
-                    let code = handler_error_code(&error);
-                    assert_eq!(
-                        code,
-                        "TEXT_TOO_LARGE",
-                        "{name} part: {}",
-                        error_chain(&error)
-                    );
-                    println!("16 MiB text, {name} part: refused with {code} in {ms} ms");
-                }
-            }
+            let reply =
+                answer.unwrap_or_else(|error| panic!("{name} part: {}", error_chain(&error)));
+            let end = (0..4)
+                .map(|back| (offset + size).min(text.len()) - back)
+                .find(|at| text.is_char_boundary(*at))
+                .unwrap();
+            let part = reply["text"].as_str().unwrap();
+            assert_eq!(part.len(), end - offset, "{name} part");
+            // Not `assert_eq!`: a failure would print both texts.
+            assert!(
+                part == &text[offset..end],
+                "the {name} part is not the text"
+            );
+            assert_eq!(reply["total_bytes"], text.len(), "{name} part");
+            let next = (name != "last").then_some(end);
+            assert_eq!(reply["next"], json!(next), "{name} part");
+            println!("16 MiB text, {name} part: cut in {ms} ms");
         }
     })
     .await;
@@ -430,6 +420,55 @@ async fn a_missing_row_and_a_missing_collection_are_not_found() {
     .await;
     with_temp_db("text_no_col", Fixtures::Empty, move |pool| async move {
         assert_eq!(refused(&pool, "documents/gone", 0).await, expected());
+    })
+    .await;
+}
+
+/// A document ingest makes `figures` with no index, so a database that exists
+/// lists the figures of a document only after its schema file is applied again
+/// with `force`. The shipped file is applied, because the index is declared
+/// there and nowhere else.
+#[tokio::test]
+async fn figures_are_listed_by_document() {
+    with_temp_db("text_figures", Fixtures::Empty, |pool| async move {
+        let row = json!({
+            "_key": keys::figure_key("paper", 0), "parent_key": "paper",
+            "kind": "figure", "index": 0, "text_offset": 6,
+        });
+        insert(&pool, "figures", &[row]).await;
+        let config = HadesConfig::with_database(pool.database());
+        let list = || {
+            DaemonCommand::DbLookup(DbLookupParams {
+                collection: "figures".into(),
+                field: "parent_key".into(),
+                value: json!("paper"),
+                limit: Some(100),
+                fields: Some(vec!["_key".into(), "text_offset".into()]),
+            })
+        };
+        let error = dispatch(&pool, &config, list()).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no persistent leading-field index for 'parent_key'"),
+            "{error}"
+        );
+
+        let schema = schema_apply::parse(include_str!("../../../config/schemas/codebase.yaml"))
+            .expect("codebase.yaml must parse");
+        let options = ApplyOptions {
+            dry_run: false,
+            force: true,
+        };
+        schema_apply::apply(&pool, &schema, options).await.unwrap();
+
+        assert_eq!(
+            dispatch(&pool, &config, list()).await.unwrap(),
+            json!({
+                "collection": "figures", "count": 1,
+                "documents": [{"_key": "paper_fig_0", "text_offset": 6}]
+            })
+        );
     })
     .await;
 }

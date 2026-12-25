@@ -376,7 +376,7 @@ The shared `hades` login cannot do this: it must hold `none` on that database
 ([below](#what-the-account-needs-in-arangodb)).
 
 The command refuses a database that is in use. That means one of these
-collections already holds a row: `documents`, `chunks`, `embeddings`,
+collections already holds a row: `documents`, `chunks`, `embeddings`, `figures`,
 `home_folders`, `home_files`, `home_choices`, `home_contains_edges` or
 `home_reading_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs
