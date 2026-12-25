@@ -543,8 +543,10 @@ pub(super) async fn put_heads(
 #[cfg(test)]
 mod tests {
     use super::super::mocks::*;
+    use super::super::store::decide;
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
+    use crate::db::ArangoError;
 
     fn node() -> Value {
         json!({"kind": "node", "label": "Claim"})
@@ -558,6 +560,91 @@ mod tests {
         json!({
             "op": "revise", "proposal": format!("{WS}-p1"), "revision": revision, "draft": draft,
         })
+    }
+
+    /// s37: no name a caller gives a proposal or a decision comes into a request
+    /// path, and one that would leave a path is refused before anything is sent.
+    /// The pool reaches no server, so a request that was sent fails as
+    /// `EndpointUnavailable` and cannot pass for a refusal.
+    #[tokio::test]
+    async fn a_name_that_would_leave_a_path_is_refused_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let of_proposal = |op: &str, id: &str| json!({"op": op, "proposal": id, "revision": 1});
+        let edge = |from: &str| {
+            propose(json!({
+                "kind": "edge", "from": from, "to": "documents/b", "relation": "cites",
+            }))
+        };
+        let with = |field: &str, value: Value| {
+            let mut draft = node();
+            draft[field] = value;
+            propose(draft)
+        };
+        let link = |to: &str| with("links", json!([{"to": to, "relation": "cites"}]));
+
+        let mut writes = Vec::new();
+        let mut decisions = Vec::new();
+        let mut reads = Vec::new();
+        for bad in ["../../_api/version", "..", "a\nb", ""] {
+            writes.extend([
+                json!({"op": "propose", "workspace": bad, "draft": node()}),
+                json!({"op": "revise", "proposal": bad, "revision": 1, "draft": node()}),
+                with("graph", json!(bad)),
+                with("evidence", json!([bad])),
+            ]);
+            decisions.extend(["commit", "decline", "retract"].map(|op| of_proposal(op, bad)));
+            decisions.push(json!({"op": "delete", "workspace": bad}));
+            reads.extend([
+                json!({"op": "proposals", "workspace": bad}),
+                json!({"op": "proposals", "after": bad}),
+            ]);
+        }
+        for bad in [
+            "../k",
+            "documents/../../_api/version",
+            "documents/a\nb",
+            "documents/",
+        ] {
+            writes.extend([edge(bad), link(bad)]);
+        }
+        #[track_caller]
+        fn not_sent(result: Result<Value, HandlerError>, operation: &Value) {
+            assert!(
+                matches!(result, Err(HandlerError::InvalidParameter { .. })),
+                "{operation}: {result:?}"
+            );
+        }
+        for operation in writes {
+            not_sent(send(&pool, operation.clone()).await, &operation);
+        }
+        for operation in decisions {
+            let request = decision("d1", operation.clone());
+            not_sent(decide(&pool, request).await, &operation);
+        }
+        for operation in reads {
+            not_sent(ask(&pool, operation.clone()).await, &operation);
+        }
+
+        // Control: legal names are sent.
+        #[track_caller]
+        fn sent(result: Result<Value, HandlerError>) {
+            match result {
+                Err(HandlerError::Query {
+                    source: ArangoError::EndpointUnavailable { .. },
+                    ..
+                }) => {}
+                other => panic!("expected the request to be sent, got {other:?}"),
+            }
+        }
+        let id = format!("{WS}-p1");
+        sent(send(&pool, edge("documents/a")).await);
+        sent(send(&pool, revise(1, node())).await);
+        for op in ["commit", "decline", "retract"] {
+            sent(decide(&pool, decision("d1", of_proposal(op, &id))).await);
+        }
+        let delete = json!({"op": "delete", "workspace": WS});
+        sent(decide(&pool, decision("d1", delete)).await);
+        sent(ask(&pool, json!({"op": "proposals", "after": id})).await);
     }
 
     #[test]

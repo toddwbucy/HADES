@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
+use hades_core::db::segment::{collection_segment, name_segment};
 use hades_core::db::{ArangoError, ArangoPool, crud, index};
 use hades_core::dispatch::{DaemonCommand, DaemonResponse, HandlerError, dispatch};
 use hades_core::service::{
@@ -210,7 +211,8 @@ async fn counts(pool: &ArangoPool) -> [u64; 4] {
 /// Set the schema ArangoDB holds the rows of one of HADES's collections to.
 /// Null takes it off.
 async fn set_schema(pool: &ArangoPool, collection: &'static str, schema: Value) {
-    let path = format!("collection/{collection}/properties");
+    let segment = collection_segment(collection).unwrap();
+    let path = format!("collection/{segment}/properties");
     pool.writer()
         .put(&path, &json!({"schema": schema}))
         .await
@@ -1499,8 +1501,9 @@ async fn a_dropped_graph_does_not_hold_a_retract_or_a_delete() {
     with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
         let ws = setup(&pool).await;
         let note = committed(&pool, &ws, "1", linked_node("documents/paper-1")).await;
+        let graph = name_segment("graph name", DEFAULT_GRAPH).unwrap();
         pool.writer()
-            .delete("gharial/notes?dropCollections=true")
+            .delete(&format!("gharial/{graph}?dropCollections=true"))
             .await
             .unwrap();
         // No edge collection is left in the database either.

@@ -1083,6 +1083,56 @@ mod tests {
         assert_eq!(seen(&mut mock), [REPLAY]);
     }
 
+    /// ArangoDB holds rows under the keys `.` and `..`, and `kg_endpoint` admits
+    /// them, but no request path can (s37). An end travels in bind variables
+    /// alone, from the look to the row. Every request is compared, so a path
+    /// built from an end would show here.
+    #[tokio::test]
+    async fn an_end_no_path_can_hold_travels_only_as_a_bind_variable() {
+        for key in [".", ".."] {
+            crate::db::segment::harness::assert_refused(crate::db::segment::key_segment(key));
+        }
+        let draft = json!({
+            "kind": "edge", "from": "documents/.", "to": "documents/..", "relation": "matches",
+        });
+        let row = held(draft, json!([]), json!({}));
+        let edge = format!("notes_edges/{}", id());
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            look(&row),
+            graphs(),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([row])),
+            live_workspace(),
+            cursor(json!(["documents/.", "documents/.."])),
+            cursor(json!([])),
+            cursor(json!([edge])),
+            cursor(json!([])),
+            cursor(json!([])),
+            stored_event("c1"),
+            ended("committed"),
+        ])
+        .await;
+        decide(&mock.pool, commit(1)).await.unwrap();
+        let sent = sent(&mut mock);
+        let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+        let replay = format!("GET document/{EVENTS}/{}", event_key("c1"));
+        let mut expected = vec![
+            replay.as_str(),
+            "POST cursor",
+            "GET gharial",
+            "POST transaction/begin",
+        ];
+        expected.extend(["POST cursor"; 8]);
+        expected.extend(["POST document/hades_ws_events", "PUT transaction/123"]);
+        assert_eq!(names, expected);
+        assert_eq!(sent[7].1["bindVars"]["keys"], json!([".", ".."]));
+        let stored = &sent[9].1["bindVars"]["rows"][0];
+        assert_eq!(stored["_from"], "documents/.");
+        assert_eq!(stored["_to"], "documents/..");
+    }
+
     #[tokio::test]
     async fn a_commit_writes_everything_in_one_transaction() {
         let row = held(cited_note(), json!([copy()]), json!({}));
