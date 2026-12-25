@@ -2117,10 +2117,35 @@ async fn bookkeeping_and_vector_collections_are_refused_as_groups() {
                 let answer = refused(&pool, json!({"group": name})).await;
                 assert_eq!(answer, ("INVALID_PARAMS", text.into()), "{name}");
             }
-            send(&pool, revision, vec![add_folder(revision as u32 + 1, "a")])
-                .await
-                .unwrap();
+            let folder = add_folder(revision as u32 + 1, &format!("folder {revision}"));
+            send(&pool, revision, vec![folder]).await.unwrap();
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_of_long_documents_does_not_load_their_text() {
+    // Guards the memory limit of a query, 64 MiB. A page needs a name of each row.
+    // If the statement makes the server load whole documents, the page holds about
+    // 98 MiB of text here, and the call is refused.
+    with_code("nav_long_docs", |pool| async move {
+        let text = "x".repeat(200 * 1024);
+        for batch in 0..20 {
+            // About 5 MiB for each request, because the test server is small.
+            let documents: Vec<Value> = (0..25)
+                .map(|n| {
+                    json!({
+                        "_key": format!("d{:03}", batch * 25 + n), "title": "t",
+                        "full_text": text,
+                    })
+                })
+                .collect();
+            insert(&pool, "documents", &documents).await;
+        }
+        let reply = seen(&pool, json!({"group": "documents", "limit": 500})).await;
+        assert_eq!(each(&reply, "name"), vec!["t"; 500]);
+        assert!(reply["more"].is_null());
     })
     .await;
 }

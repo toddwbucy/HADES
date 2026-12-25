@@ -194,8 +194,8 @@ pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
         )
     } else if is_file {
         format!(
-            "FIRST(FOR d IN {FILES} FILTER d._key == @folder {} RETURN {{\
-               key: d._key, parent: LEFT(d.parent, {PARENT_CHARS}), \
+            "FIRST(FOR d IN {FILES} FILTER d._key == @folder {} LET key = d._key RETURN {{\
+               key, parent: LEFT(d.parent, {PARENT_CHARS}), \
                name: LEFT(d.name, {NAME_CHARS}), {}}})",
             known_state(),
             file_fields(held.has(READINGS))
@@ -330,7 +330,7 @@ pub(super) fn files_page(
     }
     let aql = format!(
         "{} LET name = LEFT(d.name, {NAME_CHARS}) {behind} {} {in_states} \
-         SORT name, d._key LIMIT @n RETURN {{key: d._key, name, {}}}",
+         SORT name, d._key LIMIT @n LET key = d._key RETURN {{key, name, {}}}",
         inside(FILES),
         known_state(),
         file_fields(readings)
@@ -358,17 +358,20 @@ fn held_by_id(held: &[&str]) -> String {
 /// A file is read into one row. If a damaged map has more than one edge for it,
 /// the first by key counts, wherever the file is shown: so the reading of a child
 /// is the one that opens.
+///
+/// It needs `key`, the key of `d`, before it. A loop inside another one that reads
+/// a field of its row can make the server load all of that row.
 fn reading_of(readings: bool) -> String {
     if !readings {
         return "null".into();
     }
     format!(
-        "FIRST(FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", d._key) \
+        "FIRST(FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", key) \
          SORT e._key LIMIT 1 RETURN LEFT(e._to, {READING_CHARS}))"
     )
 }
 
-/// What is read of a file besides its key and its name. It needs
+/// What is read of a file besides its key and its name. It needs `key` and
 /// [`known_state`] before it.
 fn file_fields(readings: bool) -> String {
     format!(
@@ -479,6 +482,9 @@ pub(super) fn inside_page(what: &Inside, owner: &str, after: Option<&Cursor>, n:
 /// The filter by key is always there, for `""` too. So one index serves the
 /// filter and the sort, and they agree on the order of keys that differ in
 /// capitals or marks.
+///
+/// The texts are taken out of the row before the loop over them. If that loop read
+/// the row, the server could load each whole document of the page, with its text.
 pub(super) fn rows_page(collection: &str, unread: bool, after: Option<&Cursor>, n: usize) -> Query {
     let after = after.map_or("", |cursor| cursor.key.as_str());
     let scan = if unread { SCAN_ROWS as usize } else { n };
@@ -497,8 +503,10 @@ pub(super) fn rows_page(collection: &str, unread: bool, after: Option<&Cursor>, 
                RETURN d._key) \
              RETURN {{looked: LENGTH(looked), last: LAST(looked), rows: (\
                FOR k IN looked {only} LIMIT @n \
-                 FOR d IN @@rows FILTER d._key == k RETURN {{key: k, name: FIRST(\
-                   FOR v IN [d.name, d.title, d.label, d.caption] \
+                 FOR d IN @@rows FILTER d._key == k \
+                 LET texts = [d.name, d.title, d.label, d.caption] \
+                 RETURN {{key: k, name: FIRST(\
+                   FOR v IN texts \
                      FILTER IS_STRING(v) FILTER v != \"\" LIMIT 1 \
                      RETURN LEFT(v, {TITLE_CHARS}))}})}}"
         ),
@@ -712,6 +720,37 @@ mod tests {
         for aql in [opened, child] {
             assert_eq!(aql.matches(&reading_of(true)).count(), 1, "{aql}");
             assert_eq!(aql.matches("e._from").count(), 1, "{aql}");
+        }
+    }
+
+    /// The server may load the whole row `d` for a loop inside it that reads a field
+    /// of `d`. The text of 501 documents could pass the memory limit of the query.
+    #[test]
+    fn no_inner_loop_of_a_page_reads_the_row() {
+        let states = ["gone".to_owned()];
+        for (aql, _) in [
+            rows_page("documents", true, None, 501),
+            rows_page("notes_nodes", false, None, 501),
+            files_page("root", true, Some(&states), None, 501),
+            folders_page("root", Some(1), Some(&states), None, 501),
+            inside_page(&SYMBOLS, "a", None, 501),
+            inside_page(&PASSAGES, "a", None, 501),
+            inside_page(&FIGURES, "a", None, 501),
+        ] {
+            for (at, start) in aql.match_indices("(FOR ") {
+                let inner = &aql[at + start.len()..];
+                // Up to the bracket that closes it, or to a loop over rows of its own.
+                let mut open = 1;
+                let end = inner.find(|c| {
+                    open += i32::from(c == '(') - i32::from(c == ')');
+                    open == 0
+                });
+                let inner = &inner[..end.unwrap()];
+                let inner = inner.split("FOR d IN").next().unwrap();
+                if !inner.starts_with("d IN") {
+                    assert!(!inner.contains("d."), "{inner} in {aql}");
+                }
+            }
         }
     }
 }
