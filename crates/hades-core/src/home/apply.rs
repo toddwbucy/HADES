@@ -151,25 +151,26 @@ async fn take_turn(
     }
 }
 
-/// Run `operation` in a transaction that locks the map, and keep `turn` until
-/// that transaction has ended.
+/// Run `work` in a turn. It is called with the locks of the database held.
 ///
-/// The turn moves into the task that owns the transaction, not into the caller's
-/// future. A caller that is dropped at its time limit leaves that task behind to
-/// abort, and the memory is only free after it. The task drops the turn when it
-/// ends, whether by a commit, an abort, an error or a panic.
-async fn locked<T, F, Fut>(
-    pool: &ArangoPool,
-    turn: SemaphorePermit<'static>,
-    operation: F,
-) -> Result<T, ArangoError>
-where
-    T: Send + 'static,
-    F: FnOnce(ArangoClient) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, ArangoError>> + Send + 'static,
-{
-    let collections = WRITTEN.map(String::from).to_vec();
-    transaction::run_retaining(pool, collections, Vec::new(), turn, operation).await
+/// Calls on one database so queue on its locks without a turn, and use one turn
+/// between them. Taken before the locks, both turns could wait for the locks of
+/// one busy database, and one client would keep every other one out.
+///
+/// The turn is the first local of this future, so it is dropped after `work` and
+/// all that `work` holds: when the batch returns, is refused or fails, when it
+/// panics, and when the transaction drops it at its time limit or for a caller
+/// that has left. What a batch holds are locals of `work`, with one exception: a
+/// query that is under way when `work` is dropped belongs to a task of its own
+/// (`db::query`), and keeps its request and the rows of that one read until the
+/// server has answered or 30 seconds are over.
+async fn in_turn<T>(
+    turns: &'static Semaphore,
+    wait: Duration,
+    work: impl Future<Output = Result<T, Stop>>,
+) -> Result<T, Stop> {
+    let _turn = take_turn(turns, wait).await.map_err(Stop::Refused)?;
+    work.await
 }
 
 /// [`apply()`] with the turns and the wait given, so a test has turns of its own.
@@ -199,16 +200,16 @@ async fn apply_in_turn(
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
 
-    // A call that waits here holds its parsed request and nothing else. The bytes
-    // of `APPLY_HELD_BYTES` are held only by a call that has its turn.
-    let turn = take_turn(turns, wait).await?;
-
-    // The transaction aborts only on an `ArangoError`, which cannot carry a
+    // `transaction::run` aborts only on an `ArangoError`, which cannot carry a
     // refusal. So the refusal is handed out through this slot.
     let refusal = Arc::new(Mutex::new(None));
     let slot = refusal.clone();
-    let result = locked(pool, turn, move |client| async move {
-        run_batch(client, revision, &ops, &caller)
+    let collections = WRITTEN.map(String::from).to_vec();
+    let result = transaction::run(pool, collections, move |client| async move {
+        // A call that waits, for its locks or then for its turn, holds its parsed
+        // request and nothing else. The bytes of `APPLY_HELD_BYTES` are held only
+        // by a call that has its turn.
+        in_turn(turns, wait, run_batch(client, revision, &ops, &caller))
             .await
             .map_err(|stop| match stop {
                 Stop::Database(error) => error,
@@ -1989,8 +1990,8 @@ mod tests {
         Box::leak(Box::new(Semaphore::new(APPLIES_AT_ONCE)))
     }
 
-    /// The task that owns the transaction answers its caller just before it ends,
-    /// so the turn may come back a moment after the answer.
+    /// The turn of a caller that was dropped comes back a moment later, when the
+    /// task that owns the transaction has seen it.
     async fn all_turns_are_free(turns: &'static Semaphore, after: &str) {
         let all = turns.acquire_many(APPLIES_AT_ONCE as u32);
         let all = tokio::time::timeout(Duration::from_secs(2), all).await;
@@ -2023,10 +2024,10 @@ mod tests {
     const LONG: Duration = Duration::from_secs(5);
 
     #[tokio::test]
-    async fn a_third_batch_is_refused_after_its_wait_and_asks_nothing() {
+    async fn a_third_batch_is_refused_after_its_wait_and_reads_nothing() {
         let turns = own_turns();
         let _held = turns.acquire_many(2).await.unwrap();
-        let mut mock = Mock::new(vec![]).await;
+        let mut mock = Mock::new(vec![Reply::page(begun())]).await;
         let call = apply_in_turn(&mock.pool, batch(vec![]), turns, SHORT);
         let error = tokio::time::timeout(LONG, call)
             .await
@@ -2038,6 +2039,9 @@ mod tests {
             "at most 2 batches are applied at once, and no turn came free within 5 seconds. \
              Nothing was applied"
         );
+        // It asked for its transaction and gave it up, and nothing between.
+        mock.event("POST transaction/begin").await;
+        mock.event("DELETE transaction/123").await;
         // A batch that no turn could help is refused for what is wrong with it.
         let call = apply_in_turn(&mock.pool, batch(vec![json!({})]), turns, LONG);
         let error = tokio::time::timeout(Duration::from_secs(1), call)
@@ -2046,6 +2050,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(crate::service::handler_error_code(&error), "INVALID_PARAMS");
         assert!(mock.events.try_recv().is_err(), "a request was sent");
+    }
+
+    /// The mock takes no locks. The server answers a begin only when it has them,
+    /// so a call that waits for them is a call whose begin is not answered yet.
+    #[tokio::test]
+    async fn calls_on_one_database_use_one_turn_between_them() {
+        let turns = own_turns();
+        let (read, locks) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let root = json!({"_key": "root", "name": "", "present": true, "revision": 1});
+        let first_read = json!({"error": false, "hasMore": false, "result": [root]});
+        let mut replies = vec![
+            Reply::page(begun()),
+            Reply::blocked(first_read, read.clone()),
+            Reply::blocked(begun(), locks.clone()),
+            answer(vec![]),
+            committed(),
+        ];
+        // What the second call reads, once it has its locks.
+        replies.extend(no_ops_at(1).into_iter().skip(1));
+        replies.push(committed());
+        let mut mock = Mock::new(replies).await;
+        let start = |pool: &ArangoPool| {
+            let pool = pool.clone();
+            tokio::spawn(async move { apply_in_turn(&pool, batch(vec![]), turns, SHORT).await })
+        };
+
+        let first = start(&mock.pool);
+        mock.event("POST transaction/begin").await;
+        mock.event("POST cursor").await;
+        let second = start(&mock.pool);
+        mock.event("POST transaction/begin").await;
+        assert_eq!(turns.available_permits(), 1, "the waiting call has a turn");
+
+        // A call on another database gets that turn and goes through.
+        let mut replies = no_ops_at(1);
+        replies.push(committed());
+        let other = Mock::new(replies).await;
+        let reply = start(&other.pool).await.unwrap().unwrap();
+        assert_eq!(reply["revision"], 1);
+
+        read.notify_one();
+        assert_eq!(first.await.unwrap().unwrap()["revision"], 1);
+        locks.notify_one();
+        assert_eq!(second.await.unwrap().unwrap()["revision"], 1);
+        all_turns_are_free(turns, "three batches").await;
     }
 
     #[tokio::test]
@@ -2060,7 +2112,8 @@ mod tests {
         let mut call = Box::pin(apply_in_turn(&pool, batch(vec![]), turns, LONG));
         let early = tokio::time::timeout(SHORT, &mut call).await;
         assert!(early.is_err(), "it did not wait: {early:?}");
-        assert!(mock.events.try_recv().is_err(), "a request was sent");
+        mock.event("POST transaction/begin").await;
+        assert!(mock.events.try_recv().is_err(), "a read was sent");
         drop(first);
         assert_eq!(call.await.unwrap()["revision"], 1);
     }
@@ -2070,11 +2123,12 @@ mod tests {
         // The only test that holds these. Another test that applies a batch at
         // this moment waits, far less than the 5 seconds it has.
         let held = APPLY_TURNS.acquire_many(2).await.unwrap();
-        let mut mock = Mock::new(vec![]).await;
+        let mut mock = Mock::new(vec![Reply::page(begun())]).await;
         let early = tokio::time::timeout(SHORT, apply(&mock.pool, batch(vec![]))).await;
         drop(held);
         assert!(early.is_err(), "it did not wait: {early:?}");
-        assert!(mock.events.try_recv().is_err(), "a request was sent");
+        mock.event("POST transaction/begin").await;
+        mock.event("DELETE transaction/123").await;
     }
 
     #[tokio::test]
@@ -2109,37 +2163,47 @@ mod tests {
             all_turns_are_free(turns, end).await;
         }
 
-        async fn panics(_: ArangoClient) -> Result<(), ArangoError> {
-            panic!("fixture")
-        }
+        // No answer of the mock makes a batch panic, so this work does.
         let turns = own_turns();
+        let work = async move {
+            assert_eq!(turns.available_permits(), 1);
+            panic!("fixture")
+        };
         let mock = Mock::new(vec![Reply::page(begun())]).await;
-        let turn = take_turn(turns, LONG).await.unwrap();
-        let error = locked(&mock.pool, turn, panics).await.unwrap_err();
+        let run = transaction::run(&mock.pool, vec![FOLDERS.into()], move |_| async move {
+            let done: Result<(), Stop> = in_turn(turns, LONG, work).await;
+            done.map_err(|_| ArangoError::Request("no panic".into()))
+        });
+        let error = run.await.unwrap_err();
         assert!(error.to_string().contains("panicked"), "{error}");
         all_turns_are_free(turns, "a panic").await;
     }
 
     #[tokio::test]
-    async fn a_dropped_call_keeps_its_turn_until_its_transaction_is_aborted() {
+    async fn a_dropped_call_gives_its_turn_back_and_aborts() {
         let turns = own_turns();
-        let begin = Arc::new(tokio::sync::Notify::new());
-        let mut mock = Mock::new(vec![Reply::blocked(begun(), begin.clone())]).await;
+        // The first read is never answered, so the batch is dropped inside it.
+        let never = Arc::new(tokio::sync::Notify::new());
+        let replies = vec![Reply::page(begun()), Reply::blocked(json!({}), never)];
+        let mut mock = Mock::new(replies).await;
         let pool = mock.pool.clone();
         let call =
             tokio::spawn(async move { apply_in_turn(&pool, batch(vec![]), turns, LONG).await });
         mock.event("POST transaction/begin").await;
+        mock.event("POST cursor").await;
+        assert_eq!(turns.available_permits(), 1);
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
-        assert_eq!(turns.available_permits(), 1);
-        begin.notify_one();
         mock.event("DELETE transaction/123").await;
         all_turns_are_free(turns, "a dropped call").await;
 
-        // One that is dropped while it waits takes no turn along.
+        // One that is dropped while it waits for a turn takes none along.
         let held = turns.acquire_many(2).await.unwrap();
+        let mut mock = Mock::new(vec![Reply::page(begun())]).await;
         let call = apply_in_turn(&mock.pool, batch(vec![]), turns, LONG);
         assert!(tokio::time::timeout(SHORT, call).await.is_err());
+        mock.event("POST transaction/begin").await;
+        mock.event("DELETE transaction/123").await;
         drop(held);
         all_turns_are_free(turns, "a dropped wait").await;
     }

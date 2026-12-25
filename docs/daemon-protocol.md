@@ -954,11 +954,13 @@ checked:
 
 At most two batches are applied at once in the daemon, for all clients and all
 databases together. A call holds at most 128 MiB in the daemon while its batch is
-applied, so batches on different databases hold 256 MiB together at most. A third
-call waits up to 5 seconds for its turn, holding only its request, and is then
-refused with `CONFLICT`. The number of the ops and the shape of each are checked
-before that wait. A call that waits for the locks of its database has its turn
-already.
+applied, so batches on different databases hold 256 MiB together at most. A call
+takes its turn once it has the locks of its database, so calls on one database
+use one turn between them. A third call waits up to 5 seconds for its turn,
+holding only its request and those locks, and is then refused with `CONFLICT`.
+Another call on the same database waits for the locks meanwhile, and gets
+`QUERY_FAILED` when it cannot get them within 5 seconds. The number of the ops
+and the shape of each are checked before any wait.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks

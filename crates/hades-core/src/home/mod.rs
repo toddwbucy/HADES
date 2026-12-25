@@ -100,11 +100,12 @@ pub const MAX_WALK_FOLDERS: usize = 524_288;
 pub const APPLY_HELD_BYTES: usize = 128 * 1024 * 1024;
 /// How many [`apply()`] calls hold [`APPLY_HELD_BYTES`] at once in one daemon,
 /// whatever databases they are for (g13 step 1). Calls on one database queue on
-/// its locks, and calls on different databases would add up: the network
-/// endpoint lets 64 calls in, which would be 8 GiB.
+/// its locks and use one turn between them. Calls on different databases would
+/// add up: the network endpoint lets 64 calls in, which would be 8 GiB.
 pub const APPLIES_AT_ONCE: usize = 2;
-/// How long an [`apply()`] call waits for its turn before it is refused. A batch
-/// is usually over sooner, and a call has 60 seconds in all.
+/// How long an [`apply()`] call waits for its turn before it is refused. It has
+/// the locks of its database by then, so the wait is part of the 60 seconds that
+/// `db::transaction` gives a batch, and other calls on that database wait too.
 pub const APPLY_TURN_WAIT: Duration = Duration::from_secs(5);
 /// The longest path a row is shown with, in bytes: the Linux path limit.
 ///
