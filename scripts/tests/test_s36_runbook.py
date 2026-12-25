@@ -194,6 +194,50 @@ def commands_in_text(lines):
     return [text for text in code if text.startswith('sudo ') and text != 'sudo -n']
 
 
+SOURCED = ('"$HOME/.cache/hades-s36/vars"', '"$HOME/s36-vars"')
+VARS_WRITE = re.compile(r'>\s*"[^"]*vars"')
+VARS_PRINTF = re.compile(r"\s*printf '(?:[A-Z0-9_]+=%q\\n)+' ")
+
+
+def vars_writers(body):
+    """Return each line of a block that writes text to a vars file.
+
+    For a group in braces these are the lines of the group. A group whose start
+    is not found is an error.
+    """
+    found = []
+    for n, line in enumerate(body):
+        if not VARS_WRITE.search(line):
+            continue
+        if line.startswith('}'):
+            start = max(at for at in range(n) if body[at] == '{')
+            found += body[start + 1:n]
+        else:
+            found.append(line)
+    return found
+
+
+def loose_vars(blocks):
+    """Return the lines that write a value to a vars file as it stands.
+
+    A block sources the file, so a blank or a dollar sign in such a value would
+    be read as shell text. No writer at all is an error.
+    """
+    lines = [line for body in blocks for line in vars_writers(body)]
+    if not lines:
+        raise ValueError('no block writes a vars file')
+    return [line for line in lines if not VARS_PRINTF.match(line)]
+
+
+def sourced(lines):
+    """Return each file that a line reads with the dot command.
+
+    A lone dot is common in a jq filter too. There an operator or "else" follows.
+    """
+    return set(re.findall(r'(?:^|[;&|{(]|\bthen|\bdo)[ \t]*(?:\.|source)[ \t]+(?!else\b)("[^"]*"|[$/~.\w]\S*)',
+                          '\n'.join(lines), re.M))
+
+
 def syntax_fault(shell, content):
     """Say why `shell -n` does not take these bytes, or return None.
 
@@ -378,6 +422,44 @@ class Finders(unittest.TestCase):
         self.assertEqual(label_faults(good[:3] + ['```', good[3], '```']), [LABELS[2]])
         self.assertTrue(label_faults([good[0], good[3], good[2]]))
 
+    def test_a_value_that_is_written_as_it_stands_is_found(self):
+        good = ['{', "  printf 'PLUM=%q\\n' \"$a\"", "  printf 'PEAR=%q\\nKIWI_2=%q\\n' a b", '} > "$S36/vars"']
+        self.assertEqual(loose_vars([good, ["printf 'PLUM=%q\\n' \"$a\" >> \"$HOME/s36-vars\""]]), [])
+        for line in ("printf 'PLUM=%s\\n' \"$a\"", "printf 'PLUM=%q\\nPEAR=%s\\n' a b", 'echo "PLUM=$a"'):
+            self.assertEqual(loose_vars([good[:1] + [line] + good[1:]]), [line])
+            self.assertEqual(loose_vars([[line + ' >> "$S36/vars"']]), [line + ' >> "$S36/vars"'])
+        for blocks in ([], [['printf plum > "$S36/pear"']]):
+            with self.assertRaises(ValueError):
+                loose_vars(blocks)
+
+    def test_each_file_that_a_line_sources_is_found(self):
+        self.assertEqual(sourced(['. "$A/plum"', 'x=1; . pear', 'a && source "kiwi"', 'if a; then . ~/lime; fi',
+                                  'cat . "fig"', "jq 'if .a then . else (. == 1) end'"]),
+                         {'"$A/plum"', 'pear', '"kiwi"', '~/lime;'})
+
+    def test_a_value_written_with_q_comes_back_whole(self):
+        # A made-up text in the form of Task D0 step 2, in the shell that runs the blocks.
+        values = {'ONE': 'two words', 'TWO': "a 'quote' and \"another\"", 'THREE': '$HOME $(echo plum) `echo pear`',
+                  'FOUR': 'plain-name_1', 'FIVE': 'https://192.0.2.1:1/mcp', 'SIX': 'a\nb\\', 'SEVEN': ''}
+        text = ('set -euo pipefail\nfile=$1\nshift\n{\n'
+                + ''.join("  printf '%s=%%q\\n' \"$%d\"\n" % (name, n) for n, name in enumerate(values, 1))
+                + '} > "$file"\nunset ' + ' '.join(values) + '\n. "$file"\n'
+                + 'printf \'%s\\0\' ' + ' '.join('"$%s"' % name for name in values) + '\n')
+        with tempfile.TemporaryDirectory() as folder:
+            script, written = Path(folder, 'made-up.sh'), Path(folder, 'vars')
+            script.write_text(text)
+            done = subprocess.run([bash(), str(script), str(written), *values.values()], stdin=subprocess.DEVNULL,
+                                  capture_output=True, env={'PATH': SHELL_PATH}, cwd=folder, timeout=20)
+            lines = written.read_text().splitlines()
+        self.assertEqual((done.returncode, done.stderr), (0, b''))
+        self.assertEqual(done.stdout.decode().split('\0')[:-1], list(values.values()))
+        # A plain value stands as it is, so the patterns of the blocks still match
+        # it. An empty one is two quotes, which "=." would take for a value.
+        self.assertEqual(len(lines), len(values))
+        self.assertIn('FOUR=plain-name_1', lines)
+        self.assertIn('FIVE=https://192.0.2.1:1/mcp', lines)
+        self.assertIn("SEVEN=''", lines)
+
     def test_a_root_command_in_the_text_is_found(self):
         self.assertEqual(commands_in_text(['Run `sudo plum` and', 'then `sudo -n pear`.']), ['sudo plum', 'sudo -n pear'])
         self.assertEqual(commands_in_text(['Each `sudo` is `sudo -n`.', '```bash', '`sudo plum`', '```']), [])
@@ -458,6 +540,28 @@ class Runbook(unittest.TestCase):
         self.assertEqual(places, sorted(places))
         # Nothing between the two branches of that test and the loop.
         self.assertEqual(places[-1], places[-2] + 1)
+
+    def test_every_value_in_a_file_that_a_block_sources_is_quoted(self):
+        blocks = [body for _, body in self.each_block()]
+        self.assertEqual(loose_vars(blocks), [])
+        self.assertEqual(sorted(re.findall(r'([A-Z0-9_]+)=%q', '\n'.join(line for body in blocks for line in vars_writers(body)))),
+                         ['BACKEND', 'CHECKOUT', 'CLONE', 'DEPLOY_REV', 'HADES_CA', 'HADES_MCP_URL', 'LAPTOP_DB',
+                          'LAPTOP_USER', 'OLD_DEFAULT', 'S36'])
+        # No block sources a file that these writers do not make.
+        self.assertEqual(sourced([line for _, body in fenced_blocks(self.deploy) for line in body]), set(SOURCED))
+
+    def test_an_empty_or_unfit_value_stops_before_the_vars_file_is_written(self):
+        # The count of names cannot see an empty value, because %q writes quotes.
+        block = task_block('D0', '2')
+        write = block.index('} > "$S36/vars"')
+        tested = block.index('for v in "$S36" "$BACKEND" "$top" "$DEPLOY_REV" "$url" "$ca"; do')
+        self.assertLess(tested, write)
+        self.assertTrue(block[tested + 1].startswith('  [ -n "$v" ] || { echo "STOP: '))
+        for start in ('case "$HOME" in *[!', 'case "$url" in *[[:space:]]*) '):
+            at = [n for n, line in enumerate(block) if line.startswith(start)]
+            self.assertEqual(len(at), 1, start)
+            self.assertLess(at[0], write)
+            self.assertTrue(block[at[0]].endswith('Nothing was written."; exit 1 ;; esac'), start)
 
     def test_both_looks_at_the_code_name_the_commit_and_the_files_of_the_table(self):
         # Two blocks and one table hold the same list. A file that one of them
