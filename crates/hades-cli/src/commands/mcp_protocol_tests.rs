@@ -1863,8 +1863,8 @@ async fn a_workspace_argument_left_out_takes_its_stated_default() {
 
 #[tokio::test]
 async fn no_tool_argument_can_name_the_caller() {
-    // Review Focus 3. The argument types do not refuse an unknown name, as on
-    // every other tool: it is dropped, and the frame is the one without it.
+    // The argument types do not refuse an unknown name, as on every other tool:
+    // it is dropped, and the frame is the one without it.
     let fake = ok_fake();
     let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
     let person = json!({"name": "laptop", "role": "person", "user": "laptop"});
@@ -2044,16 +2044,17 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
     }
 }
 
-/// The refusal a caller over MCP reads: the tool, the real dispatcher and the
-/// real service, over a database that gives `answers` in order. `own` is the
-/// user's database in the clients file. The pool's is always `fixture`.
+/// The error code and the text a caller over MCP is refused with: the tool, the
+/// real dispatcher and the real service, over a database that gives `answers`
+/// in order. `own` is the user's database in the clients file. The pool's is
+/// always `fixture`.
 async fn workspace_refusal(
     own: &str,
     client: &str,
     tool: &str,
     arguments: Value,
     answers: Vec<cursor_mock::Reply>,
-) -> String {
+) -> (String, String) {
     let mock = cursor_mock::Mock::new(answers).await;
     let clients = workspace_clients(own);
     let cache = PoolCache::new(HadesConfig::with_database("endpoint_kb"), &[], Vec::new())
@@ -2075,16 +2076,23 @@ async fn workspace_refusal(
     let token = format!("Bearer {client}-token");
     let reply = call_tool_as(&router, &token, 270, tool, arguments).await;
     assert_eq!(reply["result"]["isError"], json!(true), "{tool}: {reply}");
-    envelope(&reply["result"])["error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{tool}: no refusal in {reply}"))
-        .to_string()
+    let refusal = envelope(&reply["result"]);
+    let field = |name: &str| {
+        refusal[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool}: no {name} in {reply}"))
+            .to_string()
+    };
+    (field("error_code"), field("error"))
 }
 
 /// Every refusal of the workspace operations, each from the code that makes it
 /// and each held to the words that tell it from any other failure.
 async fn workspace_refusals() -> Vec<String> {
     use cursor_mock::Reply;
+
+    const REUSED_ID: &str = "request_id 'r1' was used by this credential with a different payload";
+    const STALE: &str = "is at revision 2, not 1";
 
     fn error(status: u16, number: u32, message: &str) -> Reply {
         Reply {
@@ -2260,7 +2268,7 @@ async fn workspace_refusals() -> Vec<String> {
                 Reply::page(json!({"result": {"id": "123", "status": "running"}})),
                 rows(json!([{"request_hash": "of another payload"}])),
             ],
-            "request_id 'r1' was used by this credential with a different payload",
+            REUSED_ID,
         ),
         (
             "workspace_rename",
@@ -2278,7 +2286,7 @@ async fn workspace_refusals() -> Vec<String> {
             "workspace_change",
             change(json!({"seen": true, "revision": 1})),
             transaction(vec![held(false, 1), pin(false)]),
-            "is at revision 2, not 1",
+            STALE,
         ),
         (
             "workspace_remove",
@@ -2330,15 +2338,22 @@ async fn workspace_refusals() -> Vec<String> {
         ),
     ];
     let mut texts = Vec::new();
+    let mut conflicts = 0;
     for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {
         for (tool, arguments, answers, words) in cases {
-            let text = workspace_refusal("fixture", client, tool, arguments, answers).await;
+            let (code, text) = workspace_refusal("fixture", client, tool, arguments, answers).await;
             assert!(text.contains(words), "{tool}: no '{words}' in: {text}");
+            // The tool texts promise this code by name for these two.
+            if [REUSED_ID, STALE].contains(&words) {
+                assert_eq!(code, "CONFLICT", "{tool}: {text}");
+                conflicts += 1;
+            }
             texts.push(text);
         }
     }
+    assert_eq!(conflicts, 2);
     for tool in ["workspace_discard", "workspace_delete"] {
-        let text = workspace_refusal("fixture", "guest", tool, discard(), vec![]).await;
+        let (_, text) = workspace_refusal("fixture", "guest", tool, discard(), vec![]).await;
         assert_eq!(
             text,
             "workspace writes are held for a credential with its own database account. \
@@ -2346,7 +2361,7 @@ async fn workspace_refusals() -> Vec<String> {
         );
         texts.push(text);
         // The pool is on another database than the credential's own.
-        let text = workspace_refusal("laptop_kb", "laptop", tool, discard(), vec![]).await;
+        let (_, text) = workspace_refusal("laptop_kb", "laptop", tool, discard(), vec![]).await;
         assert_eq!(
             text,
             "workspace writes land only in this credential's own database 'laptop_kb'. \
