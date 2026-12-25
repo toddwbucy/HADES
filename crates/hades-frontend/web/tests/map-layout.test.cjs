@@ -69,7 +69,9 @@ test('a new node starts on a seed from its name, in a disc of the side', () => {
 
 test('the same names give the same places', () => {
   const nodes = HOME.map(name => node(name));
-  const old = [{...node('old'), x: 90, y: -40}, {...node('older'), x: -70, y: 60}];
+  // The two settled ones share a name, as two folders of one tree can. Their new ids below are in the other
+  // order, so only their places put them in the same order both times.
+  const old = [{...node('old', 'home_folders/a'), x: 90, y: -40}, {...node('old', 'home_folders/b'), x: -70, y: 60}];
   const pull = [[nodes[0].id, nodes[1].id], [nodes[2].id, old[0].id], [nodes[3].id, nodes[1].id]];
   const options = {reach: reach(25), pull};
   const first = place(nodes, old, options);
@@ -90,7 +92,7 @@ test('siblings that share a name get different places, the same ones each time',
   const seen = given(() => { first = place(twins, [], {reach: reach(3)}); });
   // Their seeds are apart already: on one point the passes could not push them apart.
   assert.ok(closest(Object.values(seen.nodes)) > 1, `${closest(Object.values(seen.nodes))}`);
-  assert.ok(closest(first.values()) >= 10, `${closest(first.values())}`);
+  assert.ok(closest(first.values()) >= 20, `${closest(first.values())}`);
   assert.deepEqual(place([...twins].reverse(), [], {reach: reach(3)}), first);
 });
 
@@ -115,7 +117,7 @@ test('one more sibling is another picture, and that is allowed', () => {
 });
 
 test('a square with no room left still takes every node', () => {
-  // Far more folders than the square holds 28 apart: the search gives up, and they overlap inside it.
+  // Far more folders than the square holds 56 apart: the search gives up, and they overlap inside it.
   const places = place(many(200, 'f', 'folder'), [], {reach: reach(12)});
   assert.equal(places.size, 200);
   for (const p of places.values()) assert.ok(inside(p, reach(12)), `${p.x}, ${p.y}`);
@@ -161,7 +163,58 @@ test('the groups of a home folder do not overlap', t => {
   const spacing = closest(places.values());
   t.diagnostic(`smallest distance ${spacing.toFixed(1)}`);
   assert.equal(places.size, 25);
-  assert.ok(spacing >= 28, `${spacing}`);
+  assert.ok(spacing >= 56, `${spacing}`);
+});
+
+// The room of a node is a radius: the page draws a folder with up to 28 and a file with up to 7. So two nodes
+// are clear of each other when their middles are the two radii apart.
+const radius = kind => kind === 'folder' || kind === 'collection' ? 28 : 10;
+// The least gap between the rims of two nodes, one of them of `fresh`. Under zero they cover each other.
+function gap(fresh, others = []) {
+  let least = Infinity;
+  fresh.forEach((a, i) => {
+    for (const b of [...fresh.slice(i + 1), ...others]) least = Math.min(least, apart(a, b) - radius(a.kind) - radius(b.kind));
+  });
+  return least;
+}
+
+test('a folder and a file are clear of each other too', () => {
+  for (let set = 0; set < 10; set++) {
+    const nodes = [...many(30, `d${set}-`, 'folder'), ...many(70, `e${set}-`)];
+    const placed = settle(nodes, place(nodes, [], {reach: reach(100)}));
+    assert.ok(gap(placed) >= 0, `${set}: ${gap(placed)}`);
+  }
+});
+
+test('nodes are taken in the order of their names by code units, never by a locale', () => {
+  const real = String.prototype.localeCompare;
+  String.prototype.localeCompare = () => { throw new Error('a comparison by locale'); };
+  let seen;
+  try {
+    // By code units: Z, then a, then É. A locale gives a, É, Z.
+    const fresh = ['a', 'É', 'Z'].map(name => node(name, `home_folders/new-${name}`));
+    const old = ['a', 'É', 'Z'].map((name, i) => ({...node(name, `home_folders/old-${name}`), x: 100 * i, y: 0}));
+    seen = given(() => place(fresh, old, {reach: reach(6)}));
+  } finally {
+    String.prototype.localeCompare = real;
+  }
+  assert.deepEqual(Object.keys(seen.nodes), ['old-Z', 'old-a', 'old-É', 'new-Z', 'new-a', 'new-É'].map(id => `home_folders/${id}`));
+});
+
+test('a settled node that was dragged out of the square is still kept clear', () => {
+  const side = reach(12);
+  // One just past a corner and one far off: a person can drag a node anywhere.
+  const dragged = [{...node('near'), x: side + 5, y: side + 5}, {...node('far'), x: -20 * side, y: 7 * side}];
+  for (let set = 0; set < 10; set++) {
+    const nodes = many(12, `d${set}-`, 'folder');
+    const pull = nodes.map((n, i) => [n.id, dragged[i % 2].id]);
+    const places = place(nodes, dragged, {reach: side, pull});
+    const placed = settle(nodes, places);
+    for (const p of places.values()) {
+      assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y) && inside(p, side), `${set}: ${p.x}, ${p.y}`);
+    }
+    assert.ok(gap(placed, dragged) >= 0, `${set}: ${gap(placed, dragged)}`);
+  }
 });
 
 // One list of names says little: the same settings keep one home folder apart and pile up another. So the
@@ -199,8 +252,8 @@ function room(fresh, others) {
   return least;
 }
 
-for (const [kind, n, need] of [['folder', 3, 28], ['folder', 25, 28], ['folder', 40, 28], ['folder', 100, 28],
-  ['file', 100, 10], ['symbol', 100, 10]]) {
+for (const [kind, n, need] of [['folder', 3, 56], ['folder', 25, 56], ['folder', 40, 56], ['folder', 100, 56],
+  ['file', 100, 20], ['symbol', 100, 20]]) {
   test(`${n} ${kind}s are at least ${need} apart, whatever their names`, t => {
     for (const [style, names] of Object.entries(STYLES)) {
       let least = Infinity;
@@ -229,7 +282,28 @@ test('a second page of 100 folders keeps its room beside the first', t => {
       least = Math.min(least, room(places, settled));
     }
     t.diagnostic(`${style}: smallest distance ${least.toFixed(1)} over ${SETS} name sets`);
-    assert.ok(least >= 28, `${style}: ${least}`);
+    assert.ok(least >= 56, `${style}: ${least}`);
+  }
+});
+
+// The page fills up a page of 100 at a time, to 600. A total of 5,000 has the square of 500, the largest.
+test('six pages of 100 folders each keep their room beside those before', t => {
+  for (const total of [600, 5000]) {
+    const side = reach(total);
+    for (const [style, names] of Object.entries(STYLES)) {
+      // One list of each style: six calls with up to 500 settled nodes take seconds.
+      const all = level(names(0, 600, 0), 'folder');
+      let settled = [], least = Infinity;
+      for (let from = 0; from < 600; from += 100) {
+        const later = all.slice(from, from + 100);
+        const places = place(later, settled, {reach: side});
+        assert.ok([...places.values()].every(p => inside(p, side)), `${style} leaves the square`);
+        least = Math.min(least, room([...places.values()], settled));
+        settled = settled.concat(settle(later, places));
+      }
+      t.diagnostic(`total ${total}, ${style}: smallest distance ${least.toFixed(1)}`);
+      assert.ok(least >= 56, `${total} ${style}: ${least}`);
+    }
   }
 });
 
@@ -288,5 +362,5 @@ test('600 nodes take under two seconds', t => {
   t.diagnostic(`${seconds.toFixed(3)} s of CPU`);
   assert.equal(places.size, 600);
   assert.ok(seconds < 2, `${seconds}`);
-  assert.ok(closest(places.values()) >= 10, `${closest(places.values())}`);
+  assert.ok(gap(settle(nodes, places)) >= 0, `${gap(settle(nodes, places))}`);
 });

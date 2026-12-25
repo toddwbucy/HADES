@@ -26,11 +26,14 @@
   // By code units and never by locale: every machine takes the nodes in the same order.
   const plain = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
-  // The room a node takes by its kind alone, and never its drawn radius, which follows the counts.
+  // The radius of the room a node takes, for the passes and for the search after them. It goes by the kind
+  // alone, and never by the drawn radius, which follows the counts. It is the largest that the page draws: a
+  // folder is drawn with up to 28, any other node with less than 10.
   const size = node => node.kind === "folder" || node.kind === "collection" ? 28 : 10;
 
-  /// Gives each node of `loose` its room, inside the square. Two nodes need half the sum of their sizes
-  /// between their middles: 28 for two folders, 10 for two files. The nodes of `taken` do not move. The loose
+  /// Gives each node of `loose` its room, inside the square. Two nodes need the sum of their radii between
+  /// their middles, so that neither covers the other: 56 for two folders, 20 for two files, 38 for a folder
+  /// and a file. The nodes of `taken` do not move. The loose
   /// ones are taken in turn, and one that stands too close to a node before it goes to the nearest free point
   /// on rings round its place. It then stays, so it is never pushed back.
   ///
@@ -42,11 +45,11 @@
     const placed = [...taken];
     for (const node of loose) {
       const free = (x, y) => placed.every(other => {
-        const dx = other.x - x, dy = other.y - y, need = (other.size + node.size) / 2;
+        const dx = other.x - x, dy = other.y - y, need = other.size + node.size;
         return dx * dx + dy * dy >= need * need;
       });
       if (!free(node.x, node.y)) {
-        // The rings are a quarter of the node's size apart, with about that between their points, and the
+        // The rings are a quarter of the node's radius apart, with about that between their points, and the
         // last one reaches across the square. With no free point at all the node stays where it is.
         const step = node.size / 4, rings = Math.ceil(2 * Math.SQRT2 * side / step);
         search: for (let ring = 1; ring <= rings; ring++) {
@@ -70,7 +73,8 @@
   const reach = total => 40 * Math.sqrt(Math.min(500, Math.max(12, total ?? 100)));
 
   /// A place for each node of `fresh`, as a Map from id. `settled` are the nodes that have one, with their x
-  /// and y: they push and pull, and do not move. `pull` holds pairs of ids that a link draws together.
+  /// and y: they push and pull, and do not move. `pull` holds pairs of ids that a link draws together. No id
+  /// is in `fresh` or `settled` twice, or in both.
   function place(fresh, settled, {reach: side, pull = []}) {
     const places = new Map();
     if (!fresh.length) return places;
