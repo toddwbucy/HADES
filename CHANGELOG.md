@@ -23,8 +23,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   account and one private database for each MCP client. It is a CLI command only,
   run as root on the backend host against ArangoDB's own socket, and it refuses
   files and folders that anyone else could have written. `add` shuts the shared
-  account out before it makes the database, and the same command finishes a run
-  that stopped. It takes over no account or database that it did not make, and it
+  account out before it makes the database, and the same command usually finishes a
+  run that stopped. It takes over no account or database that it did not make, and it
   drops no database. In the users folder it writes the password files, a record of
   an unfinished setup and a record of a database whose user was removed. It also
   writes the token file and rewrites the clients file, without its comments.

@@ -296,10 +296,11 @@ The clients file never holds a password. Each account has its own file,
 `<dir>/<arango_user>.password`, and the daemon takes the folder from
 `--mcp-users-dir` or `HADES_MCP_USERS_DIR`. A relative path stops startup,
 because it would name a different folder from each working directory. The operator
-makes the folder once: root-owned, group `hades`, mode 0750. `hades user`, run as
-root, writes each file into it: root-owned, with the folder's group, mode 0640. The
-content is the password. One trailing newline is removed, and everything else is
-part of the password.
+makes the folder once: root-owned, group `hades`, mode 0750 (the layout is in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+`hades user`, run as root, writes each file into it: root-owned, with the folder's
+group, mode 0640. The content is the password. One trailing newline is removed, and
+everything else is part of the password.
 
 The daemon reads every file once, before the listener opens. It refuses to start
 when:

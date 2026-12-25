@@ -264,8 +264,9 @@ and nobody else may write them.
 Everything belongs to the user who runs the command. That is root here. A daemon that
 runs as an ordinary user works too, when that user also owns the files, runs
 `hades user` and can open ArangoDB's own socket. A mix does not: `sudo hades user`
-refuses files that an ordinary user owns. When an ordinary user runs the command on
-root's files, the message ends in `run this command as root`.
+refuses files that an ordinary user owns. An ordinary user who runs the command on
+root's files is refused too. The message ends in `run this command as root`, or says
+that the folder `cannot be read` when its mode keeps that user out.
 
 **Set up once.**
 
@@ -276,9 +277,14 @@ root's files, the message ends in `run this command as root`.
    ```
 
    If root does not own it, run `chown root /etc/hades`. If its group or others can
-   write it, run `chmod g-w,o-w /etc/hades`. If a clients file is there already, read
-   every entry in it, then give it `chown root:hades` and `chmod 0640`. If none is
-   there, the first `hades user add` makes it.
+   write it, run `chmod g-w,o-w /etc/hades`.
+
+   If the daemon reads a clients file in another place today, move that file to
+   `/etc/hades/mcp-clients.yaml` now, and do step 3 before the daemon starts again.
+   Without the move, the first `hades user add` makes a new file, and after the restart
+   the daemon refuses every client that is only in the old one. Read every entry in a
+   file that is there already, then give it `chown root:hades` and `chmod 0640`. If
+   there is none anywhere, the first `hades user add` makes it.
 
 2. Make the users folder. The command never makes it:
 
@@ -310,7 +316,7 @@ Give the root password without leaving it in the shell history. `read` shows not
 while you type:
 
 ```sh
-read -rs ARANGO_ROOT_PASSWORD
+IFS= read -rs ARANGO_ROOT_PASSWORD
 export ARANGO_ROOT_PASSWORD
 ```
 
@@ -364,7 +370,9 @@ It makes these, in this order:
 It never takes over an account or a database that it did not make. One that is there
 already is refused, and nothing is changed. So is a name that the clients file holds
 already. To make a user of a client that is on the shared login today, take its entry
-out of the clients file by hand first. It gets a new token and a new, empty database.
+out of the clients file by hand first. If it was the only entry, leave the line
+`clients: []` or delete the file: a file with nothing in it is refused. The client gets
+a new token and a new, empty database.
 
 The token file is the only copy of the token, because the clients file holds a hash.
 Carry it to the client, then delete it. Then restart the daemon, which reads these
@@ -385,16 +393,69 @@ gives the database, tier and shared account it was started with.
 
 One stop cannot be finished that way: the first run asked ArangoDB for the account or
 the database and never recorded the answer, and it exists now. The second run then says
-`It exists now, and this command cannot tell who made it.` Clear the setup:
+`It exists now, and this command cannot tell who made it.` Clear the setup. Run this
+only when a message tells you to, because the same command also deletes a finished user:
 
 ```sh
 hades user remove laptop --force
 ```
 
-The other refusals of a second run that need this say so and print the command. The
-clearing drops no database. Its report names under `left_for_the_operator` what it
-could not prove to be the setup's. Look at what that holds. If it is the stopped
-setup's, delete it by hand as ArangoDB's root. `curl` asks for the password:
+Most other refusals of a second run that need this say so and print the command.
+`exists and this command did not make it` does not: something else has taken that name
+since. Clear the setup the same way, keep what has the name, and use another one.
+
+The clearing drops no database. Its report names under `left_for_the_operator` what it
+could not prove to be the setup's. An entry has one of three forms:
+
+- `account 'x' holds ... on database 'y'` is about a grant. The account belongs to
+  another user. **Never delete it.** If a `transfer` to that user stopped, run it again.
+  If not, set the grant to `none` (see **Put a grant right** below).
+- `account 'x'` is an account that the stopped setup may have made.
+- `database 'y'` is a database that the stopped setup may have made.
+
+For the last two, find out whose it is before you do anything. **Nothing proves that the
+setup made it.** You can only find signs that it did not. First look in the clients
+file: when an entry has the account as its `arango_user`, or the database as its
+`default_db`, keep it. Then ask ArangoDB. These lines only read, and `curl` asks for
+root's password.
+
+The grants of the account:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_api/user/<account>/database?full=true"
+```
+
+The setup stopped before it set a grant for the account. So each `permission` directly
+under a database or under `*` must be `undefined` or `none`. With an `rw` or `ro`
+there, somebody uses the account: keep it.
+
+The mark and the collections of the database:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/document/hades_user_mark/mark"
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/collection"
+```
+
+The first must answer with code 404. A mark that is there is not this setup's: keep the
+database. In the second, look at each `name`. What it must show depends on the reason
+that stderr gives for the entry:
+
+- `Nothing proves that the stopped setup ... made it`: the setup stopped before the
+  schema, so every name starts with `_`. With any other name there, keep the database.
+- `It carries no valid mark of the stopped setup ...`: `hades_schema`, `hades_user_mark`
+  and the collections that the schema file names may be there too. With any other name,
+  or with documents in one that the schema file names, keep the database.
+  (`hades_schema` holds some by itself.) This line counts the documents of one
+  collection:
+
+  ```sh
+  curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/collection/<collection>/count"
+  ```
+
+An empty answer is no proof either: somebody may have made the thing a moment ago. When
+in doubt, keep it, and run `add` with another name. A delete cannot be undone. HADES never
+runs the next two lines itself, and no HADES command drops a database. Only when you know
+that the stopped setup made the thing, delete it as ArangoDB's root:
 
 ```sh
 curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X DELETE "http://localhost/_api/user/<account>"
@@ -429,20 +490,35 @@ it needs the same user as the other commands. The report holds:
 | `problems` | a missing clients file, or a record in the users folder that cannot be used |
 | `arango_checked` | `false` with `--files-only` |
 
-Each line in `differs` is one thing that is not as it must be. The usual ones:
+Each line in `differs` is one thing that is not as it must be. A `transfer` or a
+`remove` that stopped leaves lines of several kinds. If one did, run the same command
+again and list again, before you set a grant or a password by hand. The usual lines:
 
 | The line says | What it means |
 |---|---|
-| `holds ..., expected ...` | a grant is wrong. For the shared account on a user's database, that means the database is open to the daemon's own login. Put the grant right, below |
-| `login refused with the password in ...` | ArangoDB does not take the password in that file. `hades user rotate <name> --password` makes a new one |
+| `holds ..., expected ...` | a grant is wrong. For the shared account on a user's database, that means the database is open to the daemon's own login. If no `transfer` stopped, put the grant right, below |
+| `login refused with the password in ...` | the password in that file is wrong, or the account has no access to its database. If a `holds` line says that the account does not hold `rw` there, put that right first: a new password does not help. If not, `hades user rotate <name> --password` makes a new one |
 | `password file ... is missing`, or cannot be used | the daemon will not start with it. The same `rotate` writes a new file |
-| `account ... does not exist` | the account was deleted outside this command. `remove` clears the rest of the user, and a `transfer` can then give its database to a new one |
-| `the mark of ...`, or `carries no user mark` | the mark names somebody else or nobody, or cannot be read. A `transfer` or a `remove` that stopped can leave such a state: run it again |
+| `account ... does not exist` | a `remove` stopped, or the account was deleted outside this command. `remove` clears the rest of the user, and a `transfer` can then give its database to a new one |
+| `the mark of ...`, or `carries no user mark` | the mark names somebody else or nobody, is missing or cannot be read. If no command stopped, see below |
 
-The command exits non-zero, with `success: false`, when any line is in `differs` or
-`problems`, and also when it could not run (`error` in the report). So a script under
-`set -e` stops at a listing that found something. An unfinished setup or a database
-without an owner alone does not do that.
+A line about the mark that no stopped command explains usually has one of two causes. The
+database was dropped by hand: then `hades user remove <name> --force` clears the user. Or
+the user, who holds `rw`, changed the mark. That gives nobody access, but a `transfer` can
+refuse the database. When the mark only names the wrong owner or none, root can set its
+`owner` back to the user's name. No `hades user` command repairs a mark that is missing or
+cannot be read.
+
+The command exits with 0 only when the listing is complete and every `differs` and
+`problems` is empty. An unfinished setup or a database without an owner alone does not
+change that. In every other case the exit code is not 0, so a script can go by it:
+
+- It found something: the report is on stdout, with `success: false` in the JSON formats.
+- It could not begin: nothing is on stdout, and the reason is on stderr. That is so with
+  a missing or wrong root password, a socket that does not answer or is a proxy's, and a
+  users folder that is missing or refused.
+- It stopped while listing, as at a clients file that is refused: the report on stdout
+  holds only `error`, and the reason is on stderr too.
 
 `-f table` prints the `users` rows only. Every difference, problem, unfinished setup and
 database without an owner is also one line on stderr, in every format. For the
@@ -459,7 +535,9 @@ of `laptop_kb` again:
 curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X PUT -H 'Content-Type: application/json' -d '{"grant":"none"}' "http://localhost/_api/user/hades/database/laptop_kb"
 ```
 
-The other grants are `ro` and `rw`. Where a line says `expected no grant`, set `none`.
+The path names the account, then the database. `hades` is the shared account here: with
+another `--service-account`, put that name there. The other grants are `ro` and `rw`.
+Where a line says `expected no grant`, set `none`.
 Always set a grant and never remove the shared account's: without an explicit grant it
 has full access through `_system`.
 
@@ -481,9 +559,20 @@ no database.
 left-database record names (see **Remove a user**). For any other it says
 `so this command does not open it. Nothing was changed.`
 
-A transfer that stopped is finished by the same command. If it stopped at the mark, the
-message says who holds the database now. Where the move can be taken back it gives the
-command: `To take the move back, run ...`.
+A transfer that stopped is finished by the same command, with one exception. With
+`--new`, it can stop while the account is being made. The second run then says
+`It exists now, and this command cannot tell who made it.` The database has not moved.
+Clear the setup with `hades user remove desk --force`. That leaves the account `desk`,
+and the name is refused while it is there. Check it as under **An `add` that stopped**,
+or run the transfer with another new name.
+
+If the transfer stopped at the mark, the message says who holds the database now. Where
+the move can be taken back it gives the command: `To take the move back, run ...`.
+
+**An entry written by hand counts as a user.** `remove` and `rotate` do not ask who wrote
+an entry with an `arango_user`: they delete that account, or change its password. They
+refuse `root`, `hades` and the account that `--service-account` names. A shared account
+under any other name is not protected.
 
 **A lost token, or a reinstalled client.** This makes a new token. It needs no root
 password:
@@ -492,7 +581,9 @@ password:
 hades user rotate laptop --token-file ./laptop-2.token
 ```
 
-The old token works until the daemon restarts, so after a theft restart it at once.
+Carry the new token over, delete the file and restart the daemon, as after `add`. Until
+the restart the old token works and the new one does not, so after a theft restart at
+once.
 
 **A new password.** The client gets nothing new, because only the daemon uses the
 password:
@@ -533,16 +624,11 @@ Each one also has a line on stderr:
 
 | Field | What it means when it is not empty |
 |---|---|
-| `left_for_the_operator` | accounts, databases or grants it did not touch, because nothing proves they were this user's. Check each by hand |
+| `left_for_the_operator` | accounts, databases or grants it did not touch, because nothing proves they were this user's. Check each as under **An `add` that stopped**, before you delete anything |
 | `mark_not_written` | ArangoDB refused to change the mark of this database, so it still names the removed user. Root must repair the collection `hades_user_mark` there before a `transfer` |
-| `mark_write_unknown` | ArangoDB answered that write with a server error, so the mark may still name the removed user. `transfer` can move the database in both cases |
+| `mark_write_unknown` | ArangoDB answered that write with a server error, so the mark may still name the removed user. `transfer` can move the database whether or not the write was stored. If the transfer stops at the mark too, root must repair that collection first |
 | `unreadable_mark` | the mark of this database is not one of this command's. `transfer` does not move it |
 | `named_by_no_file` | no file names this database any more, so `transfer` does not open it |
-
-**An entry written by hand counts as a user.** `remove` and `rotate` do not ask who wrote
-an entry with an `arango_user`: they delete that account, or change its password. They
-refuse `root`, `hades` and the account that `--service-account` names. A shared account
-under any other name is not protected.
 
 **What it writes.**
 
@@ -556,7 +642,11 @@ under any other name is not protected.
 | the token file | `0600` | until you delete it |
 
 A record that another user owns, or that group or others can write, is refused by name.
-Do not trust it. Find out who wrote it, then remove it by hand.
+Do not trust it. Find out who wrote it, then remove it by hand. After that no command
+knows what it named. For a setup record without a client entry, `add` refuses the names
+that exist and `remove` finds no user: check the account and the database as under
+**An `add` that stopped**. For a left-database record, `transfer` does not open the
+database any more.
 
 The clients file is written whole each time. Entries made by hand are kept, with their
 certificate fields. Comments are not. Do not edit the file while a `hades user` command

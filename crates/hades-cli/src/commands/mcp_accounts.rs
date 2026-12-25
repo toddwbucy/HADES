@@ -1,9 +1,9 @@
 //! The ArangoDB login of each MCP client that has an account (g7).
 //!
 //! The clients file names the account; the password never sits in it. Each
-//! password has its own file, `<users dir>/<arango_user>.password`, which the
-//! operator makes root-owned with mode 0640. Its content is the password, less
-//! one trailing newline.
+//! password has its own file, `<users dir>/<arango_user>.password`, which
+//! `hades user`, run as root, writes with mode 0640. Its content is the password,
+//! less one trailing newline.
 //!
 //! Every file is read once at startup and every rule is checked then, so a bad
 //! one stops the daemon before the listener opens (s34). No message here
