@@ -477,11 +477,15 @@ async fn probe_at(
     })
 }
 
-/// The mean, without the last digits that adding floats leaves behind. Overlaps
-/// that average exactly the required value would otherwise fail by 2e-16.
+/// How far under the bar a mean overlap may be and still meet it.
+///
+/// Adding floats can leave a mean that is exactly the bar a hair under it, 2e-16
+/// or so. Two different means are at least 5e-6 apart (200 probes of 1,000 rows),
+/// so this lets no mean pass that is really lower (s32).
+const MEAN_TOLERANCE: f64 = 1e-9;
+
 fn mean(values: &[f64]) -> f64 {
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    (mean * 1e12).round() / 1e12
+    values.iter().sum::<f64>() / values.len() as f64
 }
 
 fn median_ms(mut times: Vec<Duration>) -> u64 {
@@ -579,12 +583,13 @@ pub async fn verify(
         limit,
         identical,
         fallbacks,
-        mean_overlap,
+        // Rounded for the reader only. `pass` is judged on the mean itself.
+        mean_overlap: (mean_overlap * 1e12).round() / 1e12,
         min_overlap: overlaps.iter().copied().fold(1.0, f64::min),
         index_ms_median: median_ms(index_times),
         scan_ms_median: median_ms(scan_times),
         required_overlap,
-        pass: mean_overlap >= required_overlap && fallbacks == 0,
+        pass: mean_overlap + MEAN_TOLERANCE >= required_overlap && fallbacks == 0,
     })
 }
 
@@ -1101,9 +1106,19 @@ mod tests {
 
     /// [`verify`] on a mock whose read-only route is down.
     async fn verified_on(
+        mock: Mock,
+        probes: u32,
+        limit: u32,
+    ) -> (Result<VerifyReport, VerifyError>, Vec<(String, Value)>) {
+        verified_at(mock, probes, limit, 0.95).await
+    }
+
+    /// [`verified_on`] with a bar of its own.
+    async fn verified_at(
         mut mock: Mock,
         probes: u32,
         limit: u32,
+        required_overlap: f64,
     ) -> (Result<VerifyReport, VerifyError>, Vec<(String, Value)>) {
         let absent = mock._dir.path().join("absent.sock");
         let reader = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
@@ -1115,7 +1130,7 @@ mod tests {
             &source,
             probes,
             limit,
-            0.95,
+            required_overlap,
         )
         .await;
         let mut seen = Vec::new();
@@ -1394,6 +1409,28 @@ mod tests {
         let report = report.unwrap();
         assert_eq!((report.mean_overlap, report.min_overlap), (0.95, 0.9));
         assert!(report.pass, "{report:?}");
+    }
+
+    /// A bar that no short decimal gives: the share one probe in three earns.
+    /// Every digit of it counts, so the mean must not lose any before it is
+    /// compared (s32).
+    #[tokio::test]
+    async fn a_bar_with_every_digit_of_a_third_is_met_by_a_third() {
+        for (bar, pass) in [(0.333_333_333_333_333_3, true), (0.333_4, false)] {
+            let mut replies = vec![count(3)];
+            for i in 0..3 {
+                replies.push(probe("m", [1.0, 0.0]));
+                if i == 0 {
+                    replies.push(listed(3));
+                }
+                let found = if i == 0 { "a" } else { "x" };
+                replies.extend([listed(3), page(best(1, found)), page(best(1, "a"))]);
+            }
+            let (report, _) = verified_at(Mock::new(replies).await, 3, 1, bar).await;
+            let report = report.unwrap();
+            assert_eq!(report.pass, pass, "{report:?}");
+            assert_eq!(report.required_overlap, bar);
+        }
     }
 
     #[tokio::test]
