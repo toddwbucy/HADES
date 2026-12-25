@@ -72,7 +72,9 @@ an embedding provider. Standalone `embed text` remains a legacy provider diagnos
 and its output is not a database-bound storage receipt.
 
 The response preserves the existing query/results envelope and adds
-`embedding_profile_state: ready`, `embedding_binding`, and `scanned`. Each hit
+`embedding_profile_state: ready`, `embedding_binding`, and `scanned`. It also says
+`ranking: exact` with `ranking_reason: managed_database`, whatever `ranking` the
+request sent: a managed database is never searched through a vector index (s32). Each hit
 includes `parent_key`, `chunk_key`, `text`, `source_id`, `chunk_index`,
 `total_chunks`, `span`, and cosine `score`. The binding carries the profile
 revision, corpus generation, provider, model, dimension, artifact MD5, space, and
@@ -106,8 +108,11 @@ services or writes:
   code ingest. Foreground document files now use the verified profile-aware path.
 - Unpinned/legacy background workers. New document jobs carry the verified
   admission through their sealed handoff; unsupported code jobs remain refused.
-- Legacy vector-index creation, structural training/loading/update/export and
+- Structural training/loading/update/export and
   structural similarity, and semantic smell reports.
+
+The vector index rule does not refuse. `db.create_index` answers with a report per
+collection, `skipped` with the reason `managed_database`, and builds nothing (s32).
 
 The core legacy document pipeline checks admission too. Source reads, stored
 structural-vector inspection, and nonsemantic smell inspection stay available.

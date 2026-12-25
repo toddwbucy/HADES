@@ -283,30 +283,43 @@ pub async fn run_create_database(config: &HadesConfig, name: &str) -> Result<()>
     Ok(())
 }
 
-/// `hades db create-index [--collection C] [--dimension D] [--metric M]`
+/// `hades db create-index [--collection C] [--force]`
 pub async fn run_create_index(
     config: &HadesConfig,
     collection: Option<&str>,
-    dimension: Option<u32>,
-    metric: Option<&str>,
+    force: bool,
 ) -> Result<()> {
-    let collection = collection.unwrap_or_else(|| {
-        hades_core::db::collections::CollectionProfile::default_profile().embeddings
-    });
-    let dimension = dimension.context("--dimension is required for create-index")?;
-    let metric = metric.unwrap_or("cosine");
-
     let pool = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
     let result = dispatch::dispatch(
         &pool,
         config,
         DaemonCommand::DbCreateIndex(dispatch::DbCreateIndexParams {
-            collection: collection.to_string(),
-            dimension,
-            metric: metric.to_string(),
+            collection: collection.map(str::to_string),
+            force,
         }),
     )
     .await?;
-    output::print_output("db.create-index", result, &OutputFormat::Json);
+    let failed: Vec<String> = result["indexes"]
+        .as_array()
+        .context("db.create_index returned no 'indexes' array")?
+        .iter()
+        .filter(|report| report["outcome"] == "failed")
+        .map(|report| {
+            format!(
+                "{}: {}",
+                report["collection"].as_str().unwrap_or_default(),
+                report["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    output::print_output_with_success(
+        "db.create-index",
+        result,
+        &OutputFormat::Json,
+        failed.is_empty(),
+    );
+    if !failed.is_empty() {
+        anyhow::bail!("vector index not built: {}", failed.join("; "));
+    }
     Ok(())
 }

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
 use hades_core::db::segment::name_segment;
-use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
+use hades_core::db::{
+    ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, DIRECT_SOCKET, UnavailableCause, crud,
+};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use serde_json::{Value, json};
@@ -70,10 +72,11 @@ pub(crate) trait UserBackend {
     async fn set_password(&self, account: &str, password: &Password) -> Result<()>;
     /// False when the account was already gone.
     async fn delete_account(&self, account: &str) -> Result<bool>;
-    /// Every database by name, sorted.
-    async fn databases(&self) -> Result<Vec<String>>;
     async fn database_exists(&self, database: &str) -> Result<bool>;
     async fn create_database(&self, database: &str) -> Result<()>;
+    /// ArangoDB's own id of the database. One that is dropped and made again
+    /// under the same name gets another. An error when it does not exist.
+    async fn database_id(&self, database: &str) -> Result<String>;
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()>;
     async fn read_mark(&self, database: &str) -> Result<Option<Mark>>;
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()>;
@@ -86,8 +89,6 @@ pub(crate) trait UserBackend {
     async fn explicit_grants(&self, account: &str) -> Result<BTreeMap<String, Grant>>;
     /// Whether ArangoDB lets this login read `database`. False for a wrong
     /// password, and also for a right one without a grant there.
-    // Not called yet: it waits for `hades user list` (s35 Task 6).
-    #[allow(dead_code)]
     async fn login_works(&self, account: &str, password: &Password, database: &str)
     -> Result<bool>;
 }
@@ -170,6 +171,24 @@ impl RootArango {
     }
 }
 
+/// Whether the request that failed with `e` may have reached ArangoDB.
+///
+/// It did not when the name was refused before there was a request, or when no
+/// connection was made. Every other failure counts as sent, one that this
+/// function does not know too: a caller that says "nothing was changed" must be
+/// right (s35).
+pub(crate) fn may_have_been_sent(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ArangoError>() {
+        Some(ArangoError::InvalidSegment { .. }) => false,
+        Some(ArangoError::Transport(e)) => !e.is_connect(),
+        // A proxy that answered is not a missing connection.
+        Some(ArangoError::EndpointUnavailable { cause, .. }) => {
+            matches!(cause, UnavailableCause::Upstream(_))
+        }
+        _ => true,
+    }
+}
+
 /// The path of an account. `root` sends these requests, so a name that would
 /// change which one is sent is refused, and nothing is sent (s35, s37).
 fn user_path(account: &str) -> Result<String, ArangoError> {
@@ -234,29 +253,20 @@ impl UserBackend for RootArango {
         }
     }
 
-    async fn databases(&self) -> Result<Vec<String>> {
-        // `result` is an array of names. The vendor promises no order.
+    async fn database_exists(&self, database: &str) -> Result<bool> {
+        need_name("database", database)?;
+        // `result` is an array of names. The list stays here: nothing in this
+        // command may go over every database of the server (s35).
         let listing = self
             .system
             .get("database")
             .await
             .context("ArangoDB's databases could not be listed")?;
-        let mut names = listing["result"]
+        let names = listing["result"]
             .as_array()
-            .and_then(|names| {
-                names
-                    .iter()
-                    .map(|n| n.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-            })
+            .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
             .ok_or_else(|| anyhow!("ArangoDB's list of databases has no array of names"))?;
-        names.sort();
-        Ok(names)
-    }
-
-    async fn database_exists(&self, database: &str) -> Result<bool> {
-        need_name("database", database)?;
-        Ok(self.databases().await?.iter().any(|name| name == database))
+        Ok(names.contains(&database))
     }
 
     async fn create_database(&self, database: &str) -> Result<()> {
@@ -268,6 +278,17 @@ impl UserBackend for RootArango {
             .await
             .with_context(|| format!("database '{database}' could not be made"))?;
         Ok(())
+    }
+
+    async fn database_id(&self, database: &str) -> Result<String> {
+        need_name("database", database)?;
+        let client = self.client(database, "root", &self.password)?;
+        client
+            .get("database/current")
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|current| parse_database_id(&current))
+            .with_context(|| format!("the id of database '{database}' could not be read"))
     }
 
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
@@ -474,6 +495,9 @@ impl std::error::Error for MarkNotStored {}
 /// A request without an answer is not: it may have been stored, and the next
 /// run can tell. 503 is not either: a server that is starting or stopping sends
 /// it, whatever the request (s35).
+///
+/// This decides whether a removal goes on. What a message may state about the
+/// mark is [`mark_is_known_unwritten`].
 pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<MarkNotStored>()
@@ -481,6 +505,22 @@ pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
                 cause.downcast_ref::<ArangoError>(),
                 Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
                     if *status != 503
+            )
+    })
+}
+
+/// Whether `error`, of [`UserBackend::write_mark`], says that the mark is as it
+/// was. For what a message states, and not for what a run does.
+///
+/// After a 5xx nobody knows: the server may have stored the mark before it
+/// failed (s35, ruling 38).
+pub(crate) fn mark_is_known_unwritten(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<MarkNotStored>()
+            || matches!(
+                cause.downcast_ref::<ArangoError>(),
+                Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
+                    if (400..500).contains(status)
             )
     })
 }
@@ -513,15 +553,20 @@ fn parse_mark(database: &str, document: &Value) -> Result<Mark> {
     })
 }
 
-/// Refuse `socket` when the config names it as a proxy socket.
+/// Refuse `socket` when the config names it as a route, because a route may be
+/// a proxy, and the root password goes to ArangoDB's own socket only (s35).
 ///
-/// Only with `database.sockets.fallback` off are the configured sockets known
-/// to be proxies. With it on, one may be ArangoDB's own.
+/// With `database.sockets.fallback` on as with it off: the mode does not say
+/// what listens there. One path is not refused, [`DIRECT_SOCKET`], which the
+/// install template names for both routes.
 pub fn refuse_proxy_socket(config: &HadesConfig, socket: &Path) -> Result<()> {
+    refuse_routes(config, socket, Path::new(DIRECT_SOCKET))
+}
+
+/// [`refuse_proxy_socket`], where `direct` is ArangoDB's own socket path. A
+/// parameter so that a test needs no socket in `/run`.
+fn refuse_routes(config: &HadesConfig, socket: &Path, direct: &Path) -> Result<()> {
     let sockets = &config.database.sockets;
-    if sockets.fallback {
-        return Ok(());
-    }
     // A path that cannot be resolved is compared as it is written.
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     for (key, proxy) in [
@@ -531,9 +576,14 @@ pub fn refuse_proxy_socket(config: &HadesConfig, socket: &Path) -> Result<()> {
         let Some(proxy) = proxy.as_deref().map(Path::new) else {
             continue;
         };
+        // `direct` itself is not resolved: were it a link to a proxy, that
+        // proxy's own path would pass here.
+        if proxy == direct || real(proxy) == direct {
+            continue;
+        }
         ensure!(
             proxy != socket && real(proxy) != real(socket),
-            "{} is a proxy socket: the config names it as database.sockets.{key}. \
+            "{} is taken for a proxy socket: the config names it as database.sockets.{key}. \
              Give ArangoDB's own socket with --arango-socket",
             socket.display()
         );
@@ -564,6 +614,18 @@ pub fn parse_explicit_grants(listing: &Value) -> Result<BTreeMap<String, Grant>>
             Ok((database.clone(), grant))
         })
         .collect()
+}
+
+/// Read ArangoDB's answer to `GET database/current`: under `result`, the `id`,
+/// a text of digits. A whole number is taken as its text. Anything else is an
+/// error, because a wrong id would have a second `add` use a database that is
+/// not its own, or refuse the one that is (s35).
+fn parse_database_id(current: &Value) -> Result<String> {
+    match &current["result"]["id"] {
+        Value::String(id) if !id.is_empty() => Ok(id.clone()),
+        Value::Number(id) if id.is_u64() || id.is_i64() => Ok(id.to_string()),
+        other => bail!("ArangoDB answered with {other} as its id"),
+    }
 }
 
 /// What differs from the grants a user must hold. Empty when all is right.
@@ -626,20 +688,66 @@ pub(crate) fn gives_access(grant: Grant) -> bool {
     matches!(grant, Grant::Rw | Grant::Ro)
 }
 
+/// The grant through which an account reaches a database (s35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Its explicit one there.
+    Own(Grant),
+    /// The one on `*`.
+    Default(Grant),
+    /// The one on `_system`, `ro` as well as `rw`.
+    System(Grant),
+}
+
+/// Through which grant an account gets into a database, or `None` when it does
+/// not: from its explicit grant there, the one on `*` and the one on `_system`.
+///
+/// The explicit grant decides alone, so an explicit `none` always closes the
+/// database. Without one, the account gets the higher of the other two:
+///
+/// | `_system` | `*` unset | `*` none | `*` ro | `*` rw |
+/// | --- | --- | --- | --- | --- |
+/// | unset | none | none | ro | rw |
+/// | none | none | none | ro | rw |
+/// | ro | ro | ro | ro | rw |
+/// | rw | rw | rw | rw | rw |
+///
+/// ArangoDB 3.12 gave these answers, and
+/// `server_what_an_account_reaches_without_its_own_grant` holds it to them. When
+/// both give the same level, the one on `*` is named.
+///
+/// This is the only place with the rule. The tests' fake uses it too (s35).
+fn access(own: Grant, every: Grant, system: Grant) -> Option<Reach> {
+    match (own, every, system) {
+        (Grant::Unset, Grant::Rw, _) => Some(Reach::Default(Grant::Rw)),
+        (Grant::Unset, _, Grant::Rw) => Some(Reach::System(Grant::Rw)),
+        (Grant::Unset, Grant::Ro, _) => Some(Reach::Default(Grant::Ro)),
+        (Grant::Unset, _, Grant::Ro) => Some(Reach::System(Grant::Ro)),
+        (own, _, _) => gives_access(own).then_some(Reach::Own(own)),
+    }
+}
+
+/// How an account with these grants reaches `database`, by [`access`].
+pub(crate) fn reach(grants: &BTreeMap<String, Grant>, database: &str) -> Option<Reach> {
+    let grant = |on| holds(grants, on);
+    access(grant(database), grant(EVERY_DATABASE), grant(SYSTEM))
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use std::cell::RefCell;
     use std::ops::Deref;
+
+    use hades_core::db::Route;
 
     use super::*;
 
     /// ArangoDB in memory. What it does is what the contract walk in this
     /// file's tests shows the server doing.
     ///
-    /// What the walk does not pin, so this fake's answer is unproven: access
-    /// through `*`. The walk pins that a grant on `*` is stored and read back.
-    /// It never logs in through one, and it never tries `*` = `none` beside `rw`
-    /// on `_system`, which gives access here.
+    /// Who gets into a database is the rule of the command itself, [`access`].
+    /// `server_what_an_account_reaches_without_its_own_grant` measures the
+    /// server's answers for every pair of grants on `_system` and `*`.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -648,10 +756,13 @@ pub(crate) mod testing {
         databases: BTreeMap<String, Database>,
         /// By account and database. No entry is `Unset`.
         grants: BTreeMap<(String, String), Grant>,
+        /// The id of the newest database. None is given twice.
+        last_id: u64,
     }
 
     #[derive(Default)]
     struct Database {
+        id: String,
         schema_applied: bool,
         mark: Option<Mark>,
         /// The mark document is there and is not one that HADES writes.
@@ -664,16 +775,20 @@ pub(crate) mod testing {
             self.grants.get(&key).copied().unwrap_or(Grant::Unset)
         }
 
-        /// The grant with that name, else the default one. `rw` on `_system`
-        /// is `rw` on every database without a grant of its own (g7).
+        /// By [`access`], at either level.
         fn has_access(&self, account: &str, database: &str) -> bool {
-            match self.grant(account, database) {
-                Grant::Unset => {
-                    gives_access(self.grant(account, EVERY_DATABASE))
-                        || self.grant(account, SYSTEM) == Grant::Rw
-                }
-                grant => gives_access(grant),
-            }
+            let grant = |on| self.grant(account, on);
+            access(grant(database), grant(EVERY_DATABASE), grant(SYSTEM)).is_some()
+        }
+
+        /// A new and empty database, in place of one with that name.
+        fn make_database(&mut self, name: &str) {
+            self.last_id += 1;
+            let database = Database {
+                id: self.last_id.to_string(),
+                ..Database::default()
+            };
+            self.databases.insert(name.to_owned(), database);
         }
 
         fn need_account(&self, account: &str) -> Result<()> {
@@ -714,11 +829,15 @@ pub(crate) mod testing {
 
         /// A database that something else made, so it has no mark.
         pub fn with_database(self, name: &str) -> Self {
-            self.0
-                .borrow_mut()
-                .databases
-                .insert(name.to_owned(), Database::default());
+            self.0.borrow_mut().make_database(name);
             self
+        }
+
+        /// Something else drops the database and makes another under its name.
+        /// The command itself drops none, so this is no call of the trait.
+        pub fn remake_database(&self, name: &str) {
+            assert!(self.has_database(name));
+            self.0.borrow_mut().make_database(name);
         }
 
         pub fn has_account(&self, account: &str) -> bool {
@@ -789,10 +908,6 @@ pub(crate) mod testing {
             Ok(state.accounts.remove(account).is_some())
         }
 
-        async fn databases(&self) -> Result<Vec<String>> {
-            Ok(self.0.borrow().databases.keys().cloned().collect())
-        }
-
         async fn database_exists(&self, database: &str) -> Result<bool> {
             need_name("database", database)?;
             Ok(self.has_database(database))
@@ -808,11 +923,13 @@ pub(crate) mod testing {
                 }
                 .into());
             }
-            let mut state = self.0.borrow_mut();
-            state
-                .databases
-                .insert(database.to_owned(), Database::default());
+            self.0.borrow_mut().make_database(database);
             Ok(())
+        }
+
+        async fn database_id(&self, database: &str) -> Result<String> {
+            need_name("database", database)?;
+            Ok(self.0.borrow_mut().need_database(database)?.id.clone())
         }
 
         async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
@@ -891,8 +1008,8 @@ pub(crate) mod testing {
 
     const READS: [&str; 6] = [
         "account_exists",
-        "databases",
         "database_exists",
+        "database_id",
         "read_mark",
         "explicit_grants",
         "login_works",
@@ -904,9 +1021,9 @@ pub(crate) mod testing {
         "create_account",
         "set_password",
         "delete_account",
-        "databases",
         "database_exists",
         "create_database",
+        "database_id",
         "apply_schema",
         "read_mark",
         "write_mark",
@@ -926,8 +1043,9 @@ pub(crate) mod testing {
         /// The arguments of the `set_grant` calls that do nothing.
         ignored: RefCell<Option<String>>,
         lose: RefCell<Option<String>>,
-        /// The call that ArangoDB refuses every time.
-        refused: RefCell<Option<String>>,
+        /// The call that ArangoDB answers with an error every time, the
+        /// status, and whether it takes effect first.
+        refused: RefCell<Option<(String, u16, bool)>>,
     }
 
     impl<B> Counted<B> {
@@ -962,7 +1080,13 @@ pub(crate) mod testing {
         /// Every call that is logged as `call` gets an error as ArangoDB's
         /// answer and has no effect, until [`Self::allow_all`].
         pub fn refuse(&self, call: &str) {
-            *self.refused.borrow_mut() = Some(call.to_owned());
+            self.answer_with(call, 400, false);
+        }
+
+        /// As [`Self::refuse`], with this status. With `stored` the call takes
+        /// effect first: after a 5xx nobody knows which of the two it was (s35).
+        pub fn answer_with(&self, call: &str, status: u16, stored: bool) {
+            *self.refused.borrow_mut() = Some((call.to_owned(), status, stored));
         }
 
         pub fn allow_all(&self) {
@@ -1003,13 +1127,26 @@ pub(crate) mod testing {
             self.log.borrow_mut().push(line.clone());
             let mut lost = self.lose.borrow_mut().take_if(|m| m == method).is_some();
             match self.fail_in.take() {
-                Some((1, false)) => bail!("stopped by the test before: {line}"),
+                // The kind of error that says that nothing was sent.
+                Some((1, false)) => {
+                    return Err(ArangoError::EndpointUnavailable {
+                        route: Route::Writer,
+                        socket: "/absent.sock".into(),
+                        cause: UnavailableCause::Refused,
+                        fallback_off: true,
+                    })
+                    .with_context(|| format!("stopped by the test before: {line}"));
+                }
                 Some((1, true)) => lost = true,
                 left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
             }
-            if self.refused.borrow().as_ref() == Some(&line) {
+            let refused = self.refused.borrow().clone();
+            if let Some((_, status, stored)) = refused.filter(|(call, ..)| *call == line) {
+                if stored {
+                    call.await?;
+                }
                 return Err(ArangoError::Http {
-                    status: 400,
+                    status,
                     message: "refused by the test".into(),
                 })
                 .context(line);
@@ -1047,9 +1184,6 @@ pub(crate) mod testing {
             let call = self.backend.delete_account(account);
             self.call("delete_account", &[account], call).await
         }
-        async fn databases(&self) -> Result<Vec<String>> {
-            self.call("databases", &[], self.backend.databases()).await
-        }
         async fn database_exists(&self, database: &str) -> Result<bool> {
             let call = self.backend.database_exists(database);
             self.call("database_exists", &[database], call).await
@@ -1057,6 +1191,10 @@ pub(crate) mod testing {
         async fn create_database(&self, database: &str) -> Result<()> {
             let call = self.backend.create_database(database);
             self.call("create_database", &[database], call).await
+        }
+        async fn database_id(&self, database: &str) -> Result<String> {
+            let call = self.backend.database_id(database);
+            self.call("database_id", &[database], call).await
         }
         async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
             let call = self.backend.apply_schema(database, schema);
@@ -1110,6 +1248,50 @@ mod tests {
 
     const SCHEMA: &str = include_str!("../../../../config/schemas/codebase.yaml");
 
+    /// With the client's own errors: one socket that is not there, and one
+    /// that closes each connection without an answer.
+    #[tokio::test]
+    async fn only_a_request_that_never_left_counts_as_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let set_password = async |socket: PathBuf| {
+            let password = Password::new("fake-root");
+            let arango = RootArango {
+                system: ArangoClient::with_socket(socket.clone(), SYSTEM, "root", "fake-root"),
+                socket,
+                password,
+                config: HadesConfig::default(),
+            };
+            let new = Password::new("fake-new");
+            arango.set_password("laptop", &new).await.unwrap_err()
+        };
+        let e = set_password(dir.path().join("absent.sock")).await;
+        assert!(!may_have_been_sent(&e), "{e:#}");
+
+        let socket = dir.path().join("closes.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let closes = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut some = [0; 16];
+                // The request has left when a part of it is here.
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut some).await;
+            }
+        });
+        let e = set_password(socket).await;
+        assert!(may_have_been_sent(&e), "{e:#}");
+        closes.abort();
+
+        let refused = user_path("../root").unwrap_err();
+        assert!(!may_have_been_sent(&refused.into()));
+        // An answer was sent for, and so was what nobody knows.
+        let http = ArangoError::Http {
+            status: 500,
+            message: "fake".into(),
+        };
+        assert!(may_have_been_sent(&anyhow::Error::new(http)));
+        assert!(may_have_been_sent(&anyhow!("something else")));
+    }
+
     #[test]
     fn explicit_grants_are_read_from_the_full_listing() {
         // The shape in ArangoDB's HTTP API documentation for `full=true`.
@@ -1130,46 +1312,88 @@ mod tests {
         assert!(parse_explicit_grants(&json!({"error": false})).is_err());
     }
 
-    #[test]
-    fn a_configured_proxy_socket_is_refused_by_name() {
+    // ── which socket gets the root password ────────────────────────
+
+    fn routes(readonly: &Path, readwrite: &Path, fallback: bool) -> HadesConfig {
         let mut config = HadesConfig::default();
-        config.database.sockets.readonly = Some("/run/arango-roproxy/readonly.sock".into());
-        config.database.sockets.readwrite = Some("/run/arango-rwproxy/readwrite.sock".into());
-        config.database.sockets.fallback = false;
-        for proxy in [
-            "/run/arango-roproxy/readonly.sock",
-            "/run/arango-rwproxy/readwrite.sock",
-        ] {
-            let m = format!(
-                "{:#}",
-                refuse_proxy_socket(&config, Path::new(proxy)).unwrap_err()
-            );
-            assert!(m.contains(proxy) && m.contains("--arango-socket"), "{m}");
-        }
-        refuse_proxy_socket(&config, Path::new(hades_core::db::DIRECT_SOCKET)).unwrap();
-        // With the fallback on, a configured socket may be ArangoDB's own.
-        config.database.sockets.fallback = true;
-        refuse_proxy_socket(&config, Path::new("/run/arango-rwproxy/readwrite.sock")).unwrap();
+        let text = |path: &Path| Some(path.to_str().unwrap().to_owned());
+        config.database.sockets.readonly = text(readonly);
+        config.database.sockets.readwrite = text(readwrite);
+        config.database.sockets.fallback = fallback;
+        config
     }
 
     #[test]
-    fn a_link_to_a_proxy_socket_is_refused_too() {
+    fn a_configured_proxy_socket_is_refused_by_name_in_both_modes() {
+        let ro = Path::new("/run/arango-roproxy/readonly.sock");
+        let rw = Path::new("/run/arango-rwproxy/readwrite.sock");
+        for fallback in [false, true] {
+            let config = routes(ro, rw, fallback);
+            for (proxy, key) in [(ro, "readonly"), (rw, "readwrite")] {
+                let refused = refuse_proxy_socket(&config, proxy);
+                let refused = refused.expect_err("a configured proxy socket is refused");
+                assert_eq!(
+                    format!("{refused:#}"),
+                    format!(
+                        "{} is taken for a proxy socket: the config names it as \
+                         database.sockets.{key}. Give ArangoDB's own socket with --arango-socket",
+                        proxy.display()
+                    ),
+                    "fallback {fallback}"
+                );
+            }
+            refuse_proxy_socket(&config, Path::new(DIRECT_SOCKET)).unwrap();
+            // One route of its own does not cover for the other.
+            let mixed = routes(Path::new(DIRECT_SOCKET), rw, fallback);
+            assert!(refuse_proxy_socket(&mixed, rw).is_err(), "{fallback}");
+            refuse_proxy_socket(&mixed, Path::new(DIRECT_SOCKET)).unwrap();
+        }
+    }
+
+    /// The install template names ArangoDB's own socket for both routes.
+    #[test]
+    fn the_direct_socket_is_accepted_when_the_config_names_it() {
+        let direct = Path::new(DIRECT_SOCKET);
+        for fallback in [false, true] {
+            refuse_proxy_socket(&routes(direct, direct, fallback), direct)
+                .unwrap_or_else(|e| panic!("fallback {fallback}: {e:#}"));
+        }
+        refuse_proxy_socket(&HadesConfig::default(), direct).unwrap();
+    }
+
+    #[test]
+    fn a_link_does_not_hide_a_proxy_socket_or_the_direct_one() {
         let dir = tempfile::tempdir().unwrap();
-        let (proxy, link) = (dir.path().join("proxy.sock"), dir.path().join("link.sock"));
-        // A plain file stands in for the socket: only its path is compared.
+        let dir = dir.path().canonicalize().unwrap();
+        let path = |name: &str| dir.join(name);
+        let (proxy, link) = (path("proxy.sock"), path("link.sock"));
+        let (direct, to_direct) = (path("direct.sock"), path("to-direct.sock"));
+        // Plain files stand in for the sockets: only the paths are compared.
         std::fs::write(&proxy, "").unwrap();
+        std::fs::write(&direct, "").unwrap();
         std::os::unix::fs::symlink(&proxy, &link).unwrap();
-        let mut config = HadesConfig::default();
-        config.database.sockets.fallback = false;
-        config.database.sockets.readwrite = Some(proxy.to_str().unwrap().into());
-        let m = format!("{:#}", refuse_proxy_socket(&config, &link).unwrap_err());
-        assert!(
-            m.contains(link.to_str().unwrap()) && m.contains("database.sockets.readwrite"),
-            "{m}"
-        );
-        // The other way round: the config names the link.
-        config.database.sockets.readwrite = Some(link.to_str().unwrap().into());
-        assert!(refuse_proxy_socket(&config, &proxy).is_err());
+        std::os::unix::fs::symlink(&direct, &to_direct).unwrap();
+        for fallback in [false, true] {
+            let check = |route: &Path, socket: &Path| {
+                refuse_routes(&routes(route, route, fallback), socket, &direct)
+            };
+            let m = format!("{:#}", check(&proxy, &link).unwrap_err());
+            assert!(
+                m.contains(link.to_str().unwrap()) && m.contains("database.sockets.readonly"),
+                "{m}"
+            );
+            // The other way round: the config names the link.
+            assert!(check(&link, &proxy).is_err(), "{fallback}");
+            // A route that is a link to ArangoDB's own socket leads there too.
+            for socket in [&direct, &to_direct] {
+                check(&to_direct, socket).unwrap();
+                check(&direct, socket).unwrap();
+            }
+            // The path of the direct socket is no proof when it is itself a
+            // link to a configured proxy.
+            let refused = refuse_routes(&routes(&proxy, &proxy, fallback), &link, &link);
+            assert!(refused.is_err(), "{fallback}");
+        }
     }
 
     #[test]
@@ -1432,6 +1656,49 @@ mod tests {
         arango.create_database("kb").await.unwrap();
     }
 
+    /// Ruling 38. A 5xx does not stop a removal, and it does not say that the
+    /// mark is as it was: ArangoDB may have stored it before it failed.
+    #[test]
+    fn only_a_4xx_or_a_document_not_stored_leaves_the_mark_known() {
+        let http = |status| {
+            anyhow::Error::from(ArangoError::Http {
+                status,
+                message: "from the test".into(),
+            })
+        };
+        let api = |status| {
+            anyhow::Error::from(ArangoError::Api {
+                status,
+                error_num: 1,
+                message: "from the test".into(),
+                body: Value::Null,
+            })
+        };
+        let no_answer = || anyhow::Error::from(ArangoError::Request("timeout".into()));
+        let mut cases = vec![
+            ("not stored", MarkNotStored.into(), true, true),
+            ("no answer", no_answer(), false, false),
+            ("anything else", anyhow!("anything else"), false, false),
+        ];
+        for (status, refused, unwritten) in [
+            (400, true, true),
+            (404, true, true),
+            (409, true, true),
+            (500, true, false),
+            (502, true, false),
+            (504, true, false),
+            (503, false, false),
+        ] {
+            cases.push(("http", http(status), refused, unwritten));
+            cases.push(("api", api(status), refused, unwritten));
+        }
+        for (what, e, refused, unwritten) in cases {
+            let e = e.context("the mark");
+            assert_eq!(mark_write_was_refused(&e), refused, "{what}: {e:#}");
+            assert_eq!(mark_is_known_unwritten(&e), unwritten, "{what}: {e:#}");
+        }
+    }
+
     /// Only ArangoDB's own answer counts. After any other failure the write may
     /// have been stored, or a later one may be.
     #[test]
@@ -1537,13 +1804,16 @@ mod tests {
         let taken = arango.create_database(database).await.unwrap_err();
         assert!(name_is_taken(&taken), "{taken:#}");
         arango.create_database(other).await.unwrap();
-        assert!(arango.database_exists(database).await.unwrap());
-        assert!(!arango.database_exists(gone).await.unwrap());
-        let databases = arango.databases().await.unwrap();
         for name in [database.as_str(), other, "_system"] {
-            assert!(databases.iter().any(|d| d == name), "{name}: {databases:?}");
+            assert!(arango.database_exists(name).await.unwrap(), "{name}");
         }
-        assert!(databases.is_sorted(), "{databases:?}");
+        assert!(!arango.database_exists(gone).await.unwrap());
+        // Each database has an id of its own, and keeps it.
+        let id = arango.database_id(database).await.unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(arango.database_id(database).await.unwrap(), id);
+        assert_ne!(arango.database_id(other).await.unwrap(), id);
+        assert!(arango.database_id(gone).await.is_err());
 
         // A new account holds nothing, and the listing names what is unset.
         let fresh = arango.explicit_grants(account).await.unwrap();
@@ -1657,6 +1927,7 @@ mod tests {
         arango.apply_schema(database, &schema).await.unwrap();
         arango.apply_schema(database, &schema).await.unwrap();
         assert!(arango.read_mark(database).await.unwrap().is_some());
+        assert_eq!(arango.database_id(database).await.unwrap(), id);
 
         // The grants go with the account. The database and its mark stay.
         assert!(arango.delete_account(account).await.unwrap());
@@ -1737,6 +2008,7 @@ mod tests {
                 DATABASE,
                 error(arango.create_database("").await),
             ),
+            ("database_id", DATABASE, error(arango.database_id("").await)),
             (
                 "apply_schema",
                 DATABASE,
@@ -1898,6 +2170,389 @@ mod tests {
             let arango = as_root(&fx).await;
             let (svc, pre, plain) = (fx.name("svc"), fx.name("pre"), fx.name("plain"));
             grant_before_database(&arango, &svc, &pre, &plain).await;
+        })
+        .await;
+    }
+
+    /// `remove` and `transfer` shut out an account that gets in through `*` with
+    /// an explicit `none` on the one database. That rests on these answers (s35).
+    async fn none_beats_the_default<B: UserBackend>(arango: &B, account: &str, dbs: [&str; 2]) {
+        let password = Password::new("fake-pw-default");
+        arango.create_account(account, &password).await.unwrap();
+        for database in dbs {
+            arango.create_database(database).await.unwrap();
+        }
+        let [closed, open] = dbs;
+        arango.set_grant(account, "*", Grant::Rw).await.unwrap();
+        for database in dbs {
+            let reached = arango.login_works(account, &password, database).await;
+            assert!(reached.unwrap(), "`*` does not open '{database}'");
+        }
+        let set = arango.set_grant(account, closed, Grant::None).await;
+        set.unwrap();
+        let reached = arango.login_works(account, &password, closed).await;
+        assert!(!reached.unwrap(), "`none` does not close '{closed}'");
+        // Only that one: the default grant is as it was.
+        let reached = arango.login_works(account, &password, open).await;
+        assert!(reached.unwrap(), "'{open}' is closed too");
+        let grants = arango.explicit_grants(account).await.unwrap();
+        assert_eq!(holds(&grants, "*"), Grant::Rw);
+        assert_eq!(holds(&grants, closed), Grant::None);
+        assert_eq!(holds(&grants, open), Grant::Unset);
+    }
+
+    #[tokio::test]
+    async fn the_fake_lets_an_explicit_none_win_over_the_default() {
+        none_beats_the_default(&FakeArango::new(), "reader", ["closed_kb", "open_kb"]).await;
+    }
+
+    #[tokio::test]
+    async fn server_an_explicit_none_wins_over_the_default_grant() {
+        with_auth_server("nonewins", |fx| async move {
+            let arango = as_root(&fx).await;
+            let (closed, open) = (fx.name("closed"), fx.name("open"));
+            none_beats_the_default(&arango, &fx.name("u"), [&closed, &open]).await;
+        })
+        .await;
+    }
+
+    /// What ArangoDB answered: `ok`, `refused` for a 401 or a 403, and the kind,
+    /// status and error number of anything else. No spaces and no message text.
+    fn answer(result: Result<Value, ArangoError>) -> String {
+        match result {
+            Ok(_) => "ok".into(),
+            Err(
+                ArangoError::Api {
+                    status: 401 | 403, ..
+                }
+                | ArangoError::Http {
+                    status: 401 | 403, ..
+                },
+            ) => "refused".into(),
+            Err(e) => {
+                let kind = e.kind();
+                match e {
+                    ArangoError::Api {
+                        status, error_num, ..
+                    } => format!("{kind:?}:{status}:{error_num}"),
+                    ArangoError::Http { status, .. } => format!("{kind:?}:{status}"),
+                    _ => format!("{kind:?}"),
+                }
+            }
+        }
+    }
+
+    /// The answers for one pair of grants on `_system` and `*`, as text.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct Probe {
+        reported: String,
+        listed: String,
+        /// The list of collections, then the document.
+        read: [String; 2],
+        /// A document into root's collection, then a new collection.
+        write: [String; 2],
+        code: String,
+        /// How often the answers were asked for until they stood still.
+        asked: usize,
+    }
+
+    fn probe_line(system: Grant, every: Grant, before: &Probe, after: &Probe) -> String {
+        format!(
+            "PROBE reach: _system={system} *={every} | reported={} listed={} read={} write={} \
+             code={} | after none: reported={} read={} | asked={}+{}",
+            before.reported,
+            before.listed,
+            before.read.join("/"),
+            before.write.join("/"),
+            before.code,
+            after.reported,
+            after.read.join("/"),
+            before.asked,
+            after.asked,
+        )
+    }
+
+    #[test]
+    fn a_probe_line_holds_every_answer_in_one_form() {
+        let pair = |first: &str, second: &str| [first.to_string(), second.to_string()];
+        let before = Probe {
+            reported: "ro".into(),
+            listed: "unset".into(),
+            read: pair("ok", "ok"),
+            write: pair("refused", "NotFound:404:1203"),
+            code: "system:ro".into(),
+            asked: 2,
+        };
+        let after = Probe {
+            reported: "none".into(),
+            read: pair("refused", "refused"),
+            asked: 1,
+            ..Probe::default()
+        };
+        assert_eq!(
+            probe_line(Grant::Ro, Grant::None, &before, &after),
+            "PROBE reach: _system=ro *=none | reported=ro listed=unset read=ok/ok \
+             write=refused/NotFound:404:1203 code=system:ro | after none: reported=none \
+             read=refused/refused | asked=2+1"
+        );
+        let failed = |status| ArangoError::Http {
+            status,
+            message: "x".into(),
+        };
+        for (status, want) in [(401, "refused"), (403, "refused"), (404, "NotFound:404")] {
+            assert_eq!(answer(Err(failed(status))), want);
+        }
+        assert_eq!(answer(Ok(Value::Null)), "ok");
+    }
+
+    /// The rows and the columns of [`MEASURED`], in this order.
+    const GRANTS: [Grant; 4] = [Grant::Unset, Grant::None, Grant::Ro, Grant::Rw];
+
+    /// What ArangoDB 3.12 gives an account on a database where it has no grant
+    /// of its own. A row for each grant on `_system`, a column for each on `*`.
+    /// Measured on a server, and not derived from the code (s35).
+    const MEASURED: [[Grant; 4]; 4] = [
+        [Grant::None, Grant::None, Grant::Ro, Grant::Rw],
+        [Grant::None, Grant::None, Grant::Ro, Grant::Rw],
+        [Grant::Ro, Grant::Ro, Grant::Ro, Grant::Rw],
+        [Grant::Rw, Grant::Rw, Grant::Rw, Grant::Rw],
+    ];
+
+    /// All sixteen: the grant on `_system`, the one on `*`, and the level.
+    fn measured() -> impl Iterator<Item = (Grant, Grant, Grant)> {
+        GRANTS.into_iter().zip(MEASURED).flat_map(|(system, row)| {
+            let row = GRANTS.into_iter().zip(row);
+            row.map(move |(every, level)| (system, every, level))
+        })
+    }
+
+    /// `none`, or the kind of the grant and its level.
+    fn reach_text(reach: Option<Reach>) -> String {
+        match reach {
+            None => "none".into(),
+            Some(Reach::Own(grant)) => format!("own:{grant}"),
+            Some(Reach::Default(grant)) => format!("default:{grant}"),
+            Some(Reach::System(grant)) => format!("system:{grant}"),
+        }
+    }
+
+    /// The level in a [`reach_text`].
+    fn level_of(text: &str) -> &str {
+        text.rsplit(':').next().unwrap()
+    }
+
+    #[test]
+    fn the_rule_gives_what_arangodb_gives() {
+        let mut wrong = Vec::new();
+        for (system, every, level) in measured() {
+            let mut grants = BTreeMap::from([
+                (SYSTEM.to_string(), system),
+                (EVERY_DATABASE.to_string(), every),
+            ]);
+            let got = reach_text(reach(&grants, "kb"));
+            if level_of(&got) != level.to_string() {
+                wrong.push(format!("_system={system} *={every}: {got}, not {level}"));
+            }
+            grants.insert("kb".into(), Grant::None);
+            assert_eq!(reach(&grants, "kb"), None, "_system={system} *={every}");
+            // A grant of its own decides alone, also a lower one.
+            grants.insert("kb".into(), Grant::Ro);
+            assert_eq!(reach(&grants, "kb"), Some(Reach::Own(Grant::Ro)));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The one on `*` is named when both give the same.
+        for grant in [Grant::Ro, Grant::Rw] {
+            let same = access(Grant::Unset, grant, grant);
+            assert_eq!(same, Some(Reach::Default(grant)));
+        }
+    }
+
+    /// Whether the server's answers are the ones of the table, and the rule of
+    /// the command gives the same level as the server reports.
+    fn agrees(level: Grant, before: &Probe, after: &Probe) -> bool {
+        let all = |answers: &[String; 2], allowed: bool| {
+            let want = if allowed { "ok" } else { "refused" };
+            answers.iter().all(|answer| answer == want)
+        };
+        before.reported == level.to_string()
+            && before.listed == "unset"
+            && all(&before.read, gives_access(level))
+            && all(&before.write, level == Grant::Rw)
+            && level_of(&before.code) == before.reported
+            && closed(after)
+    }
+
+    /// Whether the explicit `none` closed the database.
+    fn closed(after: &Probe) -> bool {
+        after.reported == "none" && after.read.iter().all(|read| read == "refused")
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_tables_is_found() {
+        let pair = |answer: &str| [answer.to_string(), answer.to_string()];
+        let before = Probe {
+            reported: "ro".into(),
+            listed: "unset".into(),
+            read: pair("ok"),
+            write: pair("refused"),
+            code: "system:ro".into(),
+            asked: 2,
+        };
+        let after = Probe {
+            reported: "none".into(),
+            read: pair("refused"),
+            ..Probe::default()
+        };
+        assert!(agrees(Grant::Ro, &before, &after));
+        for level in [Grant::None, Grant::Rw] {
+            assert!(!agrees(level, &before, &after), "{level}");
+        }
+        let changes: [fn(&mut Probe, &mut Probe); 7] = [
+            |before, _| before.reported = "rw".into(),
+            |before, _| before.listed = "ro".into(),
+            |before, _| before.read[1] = "refused".into(),
+            |before, _| before.write[0] = "ok".into(),
+            |before, _| before.code = "none".into(),
+            |_, after| after.reported = "ro".into(),
+            |_, after| after.read[0] = "ok".into(),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let (mut before, mut after) = (before.clone(), after.clone());
+            change(&mut before, &mut after);
+            assert!(!agrees(Grant::Ro, &before, &after), "change {n}");
+        }
+    }
+
+    /// Root's collection in the probed database, and its one document.
+    const PROBED: (&str, &str) = ("notes", "one");
+
+    /// Ask once. `write` stays empty.
+    async fn probe_reads(
+        fx: &AuthServer,
+        arango: &RootArango,
+        account: &str,
+        password: &str,
+        database: &str,
+    ) -> Probe {
+        let path = grant_path(account, database).unwrap();
+        let reported = match fx.root().get(&path).await {
+            Ok(found) => found["result"]
+                .as_str()
+                .map_or_else(|| found["result"].to_string(), str::to_owned),
+            Err(e) => answer(Err(e)),
+        };
+        let (listed, code) = match arango.explicit_grants(account).await {
+            Ok(grants) => (
+                holds(&grants, database).to_string(),
+                reach_text(reach(&grants, database)),
+            ),
+            Err(_) => ("error".into(), "error".into()),
+        };
+        let client = fx.client(account, password, database);
+        let document = format!("document/{}/{}", PROBED.0, PROBED.1);
+        Probe {
+            reported,
+            listed,
+            read: [
+                answer(client.get("collection").await),
+                answer(client.get(&document).await),
+            ],
+            code,
+            ..Probe::default()
+        }
+    }
+
+    /// Ask until `settled` accepts an answer and the one before it, for about
+    /// two seconds at most. The last answer counts, settled or not.
+    async fn probe_until(
+        ask: impl AsyncFn() -> Probe,
+        settled: impl Fn(Option<&Probe>, &Probe) -> bool,
+    ) -> Probe {
+        let (mut asked, mut last) = (0, None);
+        loop {
+            asked += 1;
+            let now = ask().await;
+            if settled(last.as_ref(), &now) || asked == 20 {
+                return Probe { asked, ..now };
+            }
+            last = Some(now);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// What an account without a grant of its own on a database reaches there,
+    /// for every pair of grants on `_system` and `*`: the answers of
+    /// [`MEASURED`], and [`reach`] gives the same.
+    ///
+    /// Then `remove` and `transfer` send an explicit `none` on the database, and
+    /// that closes it for all sixteen (s35).
+    #[tokio::test]
+    async fn server_what_an_account_reaches_without_its_own_grant() {
+        with_auth_server("reach", |fx| async move {
+            const PASSWORD: &str = "fake-pw-reach";
+            let arango = as_root(&fx).await;
+            let database = fx.name("kb");
+            arango.create_database(&database).await.unwrap();
+            let root = fx.client("root", &fx.root_password, &database);
+            let (collection, key) = PROBED;
+            let into = format!("document/{collection}");
+            root.post("collection", &json!({ "name": collection }))
+                .await
+                .unwrap();
+            root.post(&into, &json!({ "_key": key })).await.unwrap();
+
+            let (mut lines, mut wrong) = (Vec::new(), Vec::new());
+            for (n, (system, every, level)) in measured().enumerate() {
+                // A fresh account for each pair, so that no state carries over.
+                let account = fx.name(&format!("u{n}"));
+                let answers: Result<(Probe, Probe)> = async {
+                    let password = Password::new(PASSWORD);
+                    arango.create_account(&account, &password).await?;
+                    for (on, grant) in [(SYSTEM, system), (EVERY_DATABASE, every)] {
+                        if grant != Grant::Unset {
+                            arango.set_grant(&account, on, grant).await?;
+                        }
+                    }
+                    let ask = || probe_reads(&fx, &arango, &account, PASSWORD, &database);
+                    // Two in a row that are the same count. It does not wait for
+                    // the answer of the table, which would hide a late one.
+                    let mut before = probe_until(&ask, |last, now| last == Some(now)).await;
+                    // After the reads. ArangoDB may give the account a grant on
+                    // a collection that it makes, so that comes last.
+                    let client = fx.client(&account, PASSWORD, &database);
+                    let made = json!({ "name": format!("made{n}") });
+                    before.write = [
+                        answer(client.post(&into, &json!({ "by": n })).await),
+                        answer(client.post("collection", &made).await),
+                    ];
+                    // The call that `remove` and `transfer` make.
+                    let none = arango.set_grant(&account, &database, Grant::None);
+                    none.await?;
+                    let after = probe_until(&ask, |_, now| closed(now)).await;
+                    Ok((before, after))
+                }
+                .await;
+                // A failed request of the setup must not lose the other lines.
+                let (line, right) = match answers {
+                    Ok((before, after)) => (
+                        probe_line(system, every, &before, &after),
+                        agrees(level, &before, &after),
+                    ),
+                    Err(e) => (
+                        format!("PROBE reach: _system={system} *={every} | not measured: {e:#}"),
+                        false,
+                    ),
+                };
+                if !right {
+                    wrong.push(format!("{line} | expected {level}"));
+                }
+                lines.push(line);
+            }
+            // Test output that is read in the CI log. It starts on a new line,
+            // because the test's name stands on this one.
+            eprintln!("\n{}", lines.join("\n"));
+            assert_eq!(lines.len(), 16);
+            assert!(wrong.is_empty(), "not as in the table: {wrong:#?}");
         })
         .await;
     }
@@ -2152,6 +2807,7 @@ mod tests {
                     "apply_schema",
                     arango.apply_schema(bad, &schema).await.err(),
                 ),
+                ("database_id", arango.database_id(bad).await.err()),
                 ("read_mark", arango.read_mark(bad).await.err()),
                 ("write_mark", arango.write_mark(bad, &mark).await.err()),
             ];
@@ -2189,6 +2845,44 @@ mod tests {
                 "GET /_db/a%20b%25/_api/document/hades_user_mark/mark",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_id_of_a_database_is_a_text_that_is_not_empty() {
+        let current = |id: Value| {
+            let result = json!({"name": "laptop_kb", "id": id, "isSystem": false});
+            (200, json!({"error": false, "code": 200, "result": result}))
+        };
+        let server = Scripted::new(vec![
+            ok(),
+            current(json!("4711")),
+            current(json!(4711)),
+            current(json!("")),
+            current(json!(1.5)),
+            current(Value::Null),
+            ok(),
+            error(404),
+        ]);
+        let arango = server.connect().await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(arango.database_id("laptop_kb").await.unwrap(), "4711");
+        }
+        for received in ["\"\"", "1.5", "null", "null"] {
+            let e = arango.database_id("laptop_kb").await.unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "the id of database 'laptop_kb' could not be read: ArangoDB answered with \
+                     {received} as its id"
+                )
+            );
+        }
+        // The database is gone.
+        arango.database_id("laptop_kb").await.unwrap_err();
+        let sent = server.seen().into_iter().skip(1);
+        for (request, _) in sent {
+            assert_eq!(request, "GET /_db/laptop_kb/_api/database/current");
+        }
     }
 
     /// `e` in every format holds no password, as it is or in the header that

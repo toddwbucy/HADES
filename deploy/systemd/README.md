@@ -206,6 +206,8 @@ To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
 folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
 client; set neither without `HADES_MCP_BIND`, and see
 [Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
+`hades user` makes the accounts and the files
+([Users](#users-one-account-and-one-database-for-each-client)).
 `HADES_MCP_REQUIRE_CLIENT_CERTS` requires a client certificate on every
 connection, `/healthz` included, and stops startup while any client in the clients
 file lists none; do not set it without `HADES_MCP_BIND` either, and see
@@ -219,6 +221,468 @@ subnet only, never globally, with whatever your distribution provides (`ufw`,
 `firewall-cmd`, `nft`). Then verify from the machine that will actually
 connect, not from the server.
 
+## Users: one account and one database for each client
+
+`hades user` gives an MCP client its own ArangoDB account and its own database, and
+writes the files the daemon reads for it. Each user has exactly one account and holds
+one database at most. What the daemon does with them is in
+[Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
+
+| Command | What it does |
+|---|---|
+| `hades user add` | makes a user: the account, the database, the files |
+| `hades user list` | shows every user, and what differs from what ArangoDB holds |
+| `hades user transfer` | gives a user's database to another user |
+| `hades user rotate` | gives a user a new token, a new password, or both |
+| `hades user remove` | deletes a user. Its database stays |
+
+These are manual steps. They are CLI commands only: the daemon and the MCP endpoint
+have none of them.
+
+**Who runs it, and against what.** Run it as root, on the backend host, against
+ArangoDB's own socket. That is `/run/arangodb3/arangodb.sock` unless `--arango-socket`
+names another. A socket that the config names as `database.sockets.readonly` or
+`database.sockets.readwrite` (or `ARANGO_RO_SOCKET`, `ARANGO_RW_SOCKET`) is refused
+before the root password is read, with `fallback` on or off, because it may be a
+proxy's. A link to one is refused too. Only `/run/arangodb3/arangodb.sock`, or a link to
+it, may be named there and still be used here. If ArangoDB's own socket is somewhere else
+and the config names it, run the command with a config that does not. The command cannot tell a proxy
+that the config does not name: it sends the root password to whatever listens on the
+socket and does not check who owns it. Both proxies refuse `/_api/user`, and the command
+then tells you to give ArangoDB's own socket. The grants it sets
+bind only while ArangoDB's logins are on for the socket (see **Order** in
+[Proxy-only ArangoDB](#proxy-only-arangodb)).
+
+**Files and folders it trusts.** What these files say decides which account is deleted
+and which database is opened, so the command refuses to run when somebody else could
+have written them:
+
+| Path | Owner and group | Mode | Refused when |
+|---|---|---|---|
+| the folder that holds the clients file, here `/etc/hades` | `root`, any group | `0750` or `0755` | root does not own it, or its group or others can write it (`0770`, `0775`) |
+| the clients file, here `/etc/hades/mcp-clients.yaml` | `root:hades` | `0640` | the same, or it is a link |
+| the users folder, `/etc/hades/users` | `root:hades` | `0750` | the same, or others have any permission, or it is a link |
+
+The daemon runs as `hades`, so with mode `0750` the group of `/etc/hades` must be
+`hades`. The command does not check the folders above these. Root must own them too,
+and nobody else may write them.
+
+Everything belongs to the user who runs the command. That is root here. A daemon that
+runs as an ordinary user works too, when that user also owns the files, runs
+`hades user` and can open ArangoDB's own socket. A mix does not: `sudo hades user`
+refuses files that an ordinary user owns. An ordinary user who runs the command on
+root's files is refused too. The message ends in `run this command as root`, or says
+that the folder `cannot be read` when its mode keeps that user out.
+
+**Set up once.**
+
+1. Look at the folder of the clients file, before the first `hades user add`:
+
+   ```sh
+   stat -c '%U:%G %a' /etc/hades
+   ```
+
+   If root does not own it, run `chown root /etc/hades`. If its group or others can
+   write it, run `chmod g-w,o-w /etc/hades`.
+
+   If the daemon reads a clients file in another place today, move that file to
+   `/etc/hades/mcp-clients.yaml` now, and do step 3 before the daemon starts again.
+   Without the move, the first `hades user add` makes a new file, and after the restart
+   the daemon refuses every client that is only in the old one. Read every entry in a
+   file that is there already, then give it `chown root:hades` and `chmod 0640`. If
+   there is none anywhere, the first `hades user add` makes it.
+
+2. Make the users folder. The command never makes it:
+
+   ```sh
+   install -d -o root -g hades -m 0750 /etc/hades/users
+   ```
+
+3. In the daemon's environment file, beside `HADES_MCP_BIND` and the rest of the MCP
+   settings:
+
+   ```sh
+   HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
+   HADES_MCP_USERS_DIR=/etc/hades/users
+   ```
+
+   Add `HADES_MCP_REQUIRE_ACCOUNTS=true` once every entry of the clients file has an
+   account. With it, one entry without an `arango_user` stops the daemon at startup.
+
+**Before each use, open one root shell** (`bash`) and stay in it, because `sudo` does not
+normally pass exported variables on. Name the config, so that a `hades.yaml` in the
+folder you stand in is not read instead of it. If `/etc/hades/hades.yaml` does not
+exist, leave that line out and stand in a folder that holds no `hades.yaml`:
+
+```sh
+export HADES_CONFIG=/etc/hades/hades.yaml
+```
+
+Give the root password without leaving it in the shell history. `read` shows nothing
+while you type:
+
+```sh
+IFS= read -rs ARANGO_ROOT_PASSWORD
+export ARANGO_ROOT_PASSWORD
+```
+
+Or name a file that holds it with `--root-password-file`. The file must give group and
+others no permission (mode `0600`). Give one of the two: both together are refused. A
+password typed as an argument is refused too, and then has to be changed, because it is
+in the history. Run `unset ARANGO_ROOT_PASSWORD` when you are done.
+
+**Add a user.** Stand in a folder that only root can write, because the token file is
+written there:
+
+```sh
+hades user add laptop --db laptop_kb --tier provision --token-file ./laptop.token --clients-file /etc/hades/mcp-clients.yaml --users-dir /etc/hades/users
+```
+
+Every `hades user` command needs the two path flags. These variables stand in for them,
+and the commands below leave the flags out:
+
+```sh
+export HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
+export HADES_MCP_USERS_DIR=/etc/hades/users
+```
+
+- The name is the client's name and the account's name. It is 1 to 32 characters of
+  `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. `root`, `hades` and the
+  shared account are refused.
+- `--db` must be typed. `HADES_DATABASE` is not used here. A database name starts with a
+  letter and is 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`.
+- `--tier` is `read` unless you give it. A `provision` user stops the daemon at startup
+  on an endpoint without `--mcp-db-prefix` and `--mcp-ingest-root`.
+- The database gets the built-in schema for code. `--schema` names another schema file.
+- `--service-account` names the ArangoDB account the daemon itself uses, when that is
+  not `hades`. Give it to every `hades user` command then: it is the account that is
+  shut out of the new database.
+
+It makes these, in this order:
+
+1. The ArangoDB account, with a random password.
+2. The password file, `/etc/hades/users/laptop.password`.
+3. An explicit `none` for the shared account on `laptop_kb`, and only then the database.
+   The shared account holds `rw` on `_system`, which in ArangoDB 3.12 reaches every
+   database without an explicit grant, so the other order would leave it open for a
+   moment.
+4. The schema.
+5. The mark, a document in the database that says this command made it and for whom
+   ([The mark](../../docs/mcp-deployment.md#the-mark)).
+6. The grants: `none` for the shared account again, `rw` for the user on its database
+   and `none` on `_system`. It then reads them back, and stops if one is not right.
+7. The token file, then the user's entry in the clients file.
+
+It never takes over an account or a database that it did not make. One that is there
+already is refused, and nothing is changed. So is a name that the clients file holds
+already. To make a user of a client that is on the shared login today, take its entry
+out of the clients file by hand first. If it was the only entry, leave the line
+`clients: []` or delete the file: a file with nothing in it is refused. The client gets
+a new token and a new, empty database.
+
+The token file is the only copy of the token, because the clients file holds a hash.
+Carry it to the client, then delete it. Then restart the daemon, which reads these
+files only when it starts (`systemctl --user` for a user unit):
+
+```sh
+systemctl restart hades-daemon
+```
+
+With `HADES_MCP_REQUIRE_CLIENT_CERTS` on, first add the client's `cert_sha256` to the
+new entry by hand. The command writes none, and the daemon would refuse to start and
+name the client.
+
+**An `add` that stopped.** Run the same command again. The setup record in the users
+folder says what is done, and the second run finishes the rest. Give it the same
+database, tier, schema and shared account: another one is refused, and the message
+gives the database, tier and shared account it was started with.
+
+The record also holds the id that ArangoDB gave the database. A database that was dropped
+and made again under the same name has another id. The second run refuses it, writes
+nothing into it and says that it `is not the one that this setup made`. The message also
+gives the command that clears the setup. Keep that database: this setup did not make it.
+
+One stop cannot be finished that way: the first run asked ArangoDB for the account or
+the database and never recorded the answer, or it could not read the id of the new
+database, and the account or database exists now. The second run then says
+`It exists now, and this command cannot tell who made it.` Clear the setup. Run this
+only when a message tells you to, because the same command also deletes a finished user:
+
+```sh
+hades user remove laptop --force
+```
+
+Most other refusals of a second run that need this say so and print the command.
+`exists and this command did not make it` does not: something else has taken that name
+since. Clear the setup the same way, keep what has the name, and use another one.
+
+The clearing drops no database. Its report names under `left_for_the_operator` what it
+could not prove to be the setup's. An entry has one of four forms:
+
+- `account 'x' holds ... on database 'y'` is about a grant. The account belongs to
+  another user. **Never delete it.** Set the grant to `none` (see **Put a grant right**
+  below). A `transfer` that stopped may have left it. If that user is to have the
+  database, run that transfer again after this: it sets the grant itself. It is refused
+  when it cannot use the mark of the database, and then the grant stays `none`.
+- `account 'x' reaches database 'y': it holds ...` is also about another user's account.
+  **Never delete it.** It has no grant on the database itself and gets in through its
+  grant on `*` or on `_system`. Either one, `ro` or `rw`, covers every database without
+  its own. No `hades user` command gives such a grant. Set `none` for the account on
+  this one database, in the same way.
+- `account 'x'` is an account that the stopped setup may have made.
+- `database 'y'` is a database that the stopped setup may have made.
+
+For the last two, find out whose it is before you do anything. **Nothing proves that the
+setup made it.** You can only find signs that it did not. First look in the clients
+file: when an entry has the account as its `arango_user`, or the database as its
+`default_db`, keep it. Then ask ArangoDB. These lines only read, and `curl` asks for
+root's password.
+
+The grants of the account:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_api/user/<account>/database?full=true"
+```
+
+The setup stopped before it set a grant for the account. So each `permission` directly
+under a database or under `*` must be `undefined` or `none`. With an `rw` or `ro`
+there, somebody uses the account: keep it.
+
+The mark and the collections of the database:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/document/hades_user_mark/mark"
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/collection"
+```
+
+The first must answer with code 404. A mark that is there is not this setup's: keep the
+database. In the second, look at each `name`. What it must show depends on the reason
+that stderr gives for the entry:
+
+- `Nothing proves that the stopped setup ... made it`: the setup stopped before the
+  schema, so every name starts with `_`. With any other name there, keep the database.
+- `It carries no valid mark of the stopped setup ...`: `hades_schema`, `hades_user_mark`
+  and the collections that the schema file names may be there too. Without `--schema`,
+  that file is `config/schemas/codebase.yaml` of the repository. With any other name, or
+  with documents in one that the schema file names, keep the database.
+  (`hades_schema` holds some by itself.) This line counts the documents of one
+  collection:
+
+  ```sh
+  curl -s --unix-socket /run/arangodb3/arangodb.sock -u root "http://localhost/_db/<database>/_api/collection/<collection>/count"
+  ```
+
+An empty answer is no proof either: somebody may have made the thing a moment ago. When
+in doubt, keep it, and run `add` with another name. A delete cannot be undone. HADES never
+runs the next two lines itself, and no HADES command drops a database. Only when you know
+that the stopped setup made the thing, delete it as ArangoDB's root:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X DELETE "http://localhost/_api/user/<account>"
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X DELETE "http://localhost/_api/database/<database>"
+```
+
+If the database is somebody else's, keep it. The stopped run may have set `none` for the
+shared account on it. If the daemon needs that database, set the grant it must have
+(see **Put a grant right** below).
+
+Delete the token file of the cleared setup, if there is one, before you run `add` again:
+a token file that is there already is refused. If the database is still there,
+`add` refuses its name until you drop it. When the report has it in `database_left`,
+a `transfer` can also give it to a user.
+
+**List the users.**
+
+```sh
+hades user list
+```
+
+It changes nothing and takes no lock. It opens only the databases that the entries with
+an account name. `--files-only` checks the files alone and needs no root password, but
+it needs the same user as the other commands. The report holds:
+
+| Field | What it holds |
+|---|---|
+| `users` | each user's name, tier, account and database, and `differs` |
+| `other_clients` | the entries without an account, which this command does not manage |
+| `unfinished_setups` | setups that stopped, or that are running now |
+| `ownerless_databases` | databases whose user was removed |
+| `problems` | a missing clients file, or a record in the users folder that cannot be used |
+| `arango_checked` | `false` with `--files-only` |
+
+Each line in `differs` is one thing that is not as it must be. A `transfer` or a
+`remove` that stopped leaves lines of several kinds. If one did, run the same command
+again and list again, before you set a grant or a password by hand. The usual lines:
+
+| The line says | What it means |
+|---|---|
+| `holds ..., expected ...` | a grant is wrong. For the shared account on a user's database, that means the database is open to the daemon's own login. If no `transfer` stopped, put the grant right, below |
+| `login refused with the password in ...` | the password in that file is wrong, or the account has no access to its database. If a `holds` line says that the account does not hold `rw` there, put that right first: a new password does not help. If not, `hades user rotate <name> --password` makes a new one |
+| `password file ... is missing`, or cannot be used | the daemon will not start with it. The same `rotate` writes a new file |
+| `account ... does not exist` | a `remove` stopped, or the account was deleted outside this command. `remove` clears the rest of the user, and a `transfer` can then give its database to a new one |
+| `the mark of ...`, or `carries no user mark` | the mark names somebody else or nobody, is missing or cannot be read. If no command stopped, see below |
+
+A line about the mark that no stopped command explains usually has one of two causes. The
+database was dropped by hand: then `hades user remove <name> --force` clears the user. Or
+the user, who holds `rw`, changed the mark. That gives nobody access, but a `transfer` can
+refuse the database. When the mark only names the wrong owner or none, root can set its
+`owner` back to the user's name. No `hades user` command repairs a mark that is missing or
+cannot be read.
+
+The command exits with 0 only when the listing is complete and every `differs` and
+`problems` is empty. An unfinished setup or a database without an owner alone does not
+change that. In every other case the exit code is not 0, so a script can go by it:
+
+- It found something: the report is on stdout, with `success: false` in the JSON formats.
+- It could not begin: nothing is on stdout, and the reason is on stderr. That is so with
+  a missing or wrong root password, a socket that does not answer, that is a proxy's or
+  that the config names as a route, and a users folder that is missing or refused.
+- It stopped while listing, as at a clients file that is refused: the report on stdout
+  holds only `error`, and the reason is on stderr too.
+
+`-f table` prints the `users` rows only. Every difference, problem, unfinished setup and
+database without an owner is also one line on stderr, in every format. For the
+`other_clients`, use `-f json`.
+
+An unfinished setup is not always a stopped one. A `hades user add` or a
+`hades user transfer --new` that is running now shows the same way. Check that none is
+running before you clear it. A user that holds no database gets no login check.
+
+**Put a grant right.** Set it as ArangoDB's root. This one shuts the shared account out
+of `laptop_kb` again:
+
+```sh
+curl -s --unix-socket /run/arangodb3/arangodb.sock -u root -X PUT -H 'Content-Type: application/json' -d '{"grant":"none"}' "http://localhost/_api/user/hades/database/laptop_kb"
+```
+
+The path names the account, then the database. `hades` is the shared account here: with
+another `--service-account`, put that name there. The other grants are `ro` and `rw`.
+Where a line says `expected no grant`, set `none`. An explicit `none` on one database
+closes it also to an account that gets in through a grant on `*` or on `_system`.
+Always set a grant and never remove the shared account's: without an explicit grant it
+has full access through `_system`.
+
+**A new machine takes over.** This makes the user `desk` and gives it the database of
+`laptop`. Without `--tier` the new user gets `read`:
+
+```sh
+hades user transfer --db laptop_kb --to desk --new --tier provision --token-file ./desk.token
+```
+
+Then carry the token over, delete the file and restart the daemon, as after `add`. The
+new user is made first. Then the old one loses its access before the new one gets any.
+The old user keeps its account and its entry and holds no database, so every call it
+makes is refused. Remove it when it is no longer needed. Any other user in the clients
+file whose account reaches the database gets an explicit `none` on it.
+Leave out `--new`, `--tier` and `--token-file` when `desk` is already a user that holds
+no database.
+
+`transfer` opens only a database that the clients file gives to a user, or that a
+left-database record names (see **Remove a user**). For any other it says
+`so this command does not open it. Nothing was changed.`
+
+A transfer that stopped is finished by the same command, with one exception. With
+`--new`, it can stop while the account is being made. The second run then says
+`It exists now, and this command cannot tell who made it.` The database has not moved.
+Clear the setup with `hades user remove desk --force`. That leaves the account `desk`,
+and the name is refused while it is there. Check it as under **An `add` that stopped**,
+or run the transfer with another new name.
+
+If the transfer stopped at the mark, the message says who holds the database now. Where
+the move can be taken back it gives the command: `To take the move back, run ...`.
+
+**An entry written by hand counts as a user.** `remove` and `rotate` do not ask who wrote
+an entry with an `arango_user`: they delete that account, or change its password. They
+refuse `root`, `hades` and the account that `--service-account` names. A shared account
+under any other name is not protected.
+
+**A lost token, or a reinstalled client.** This makes a new token. It needs no root
+password:
+
+```sh
+hades user rotate laptop --token-file ./laptop-2.token
+```
+
+Carry the new token over, delete the file and restart the daemon, as after `add`. Until
+the restart the old token works and the new one does not, so after a theft restart at
+once.
+
+**A new password.** The client gets nothing new, because only the daemon uses the
+password:
+
+```sh
+hades user rotate laptop --password
+```
+
+Restart the daemon right after it. ArangoDB takes only the new password, and the daemon
+logs in with the old one until it restarts, so the user's calls fail until then.
+
+Both flags work in one run, and the password goes first. In the report,
+`password_rotated` and `token_rotated` are `true`, `false` or `"unknown"`. `"unknown"`
+means that the old secret may no longer work and that the new one may be lost. Run the
+same command again, then restart the daemon. If the message names a token file to delete,
+delete it first. A user whose setup is unfinished is refused.
+
+**Remove a user.**
+
+```sh
+hades user remove laptop --force
+```
+
+Without `--force` it refuses, and says what it would delete. The ArangoDB account goes
+first, then the password file and the entry. A removal that stopped is finished by the
+same command. Do not restart the daemon before it is finished: with the password file
+gone and the entry still there, the daemon does not start, for any client. Then restart
+the daemon. If no client is left, it does not start until one is added.
+
+HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
+`none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
+unless the report names another account that does. When another user in the clients file
+reaches it, the command sets an explicit `none` for that account on this one database,
+also when the access comes from a grant, `ro` or `rw`, on `*` or on `_system`. It does so
+only when it can read the mark and the mark names no other owner. If not, the report
+names the account. The grants on `*` and `_system` are not changed, and `list` shows them
+under `differs`. The command looks at no account that the clients file does not name. It
+writes
+`/etc/hades/users/laptop_kb.left.json`, the left-database record. It is how `transfer`
+and `list` find the database later, so do not delete it while the database is there. If
+you drop the database by hand, delete the record too, or `list` goes on naming it.
+
+`remove` can finish and still leave something to you. Read these fields of its report.
+Each one also has a line on stderr:
+
+| Field | What it means when it is not empty |
+|---|---|
+| `left_for_the_operator` | accounts, databases or grants it did not touch, because nothing proves they were this user's. Check each as under **An `add` that stopped**, before you delete anything |
+| `mark_not_written` | ArangoDB refused to change the mark of this database, so it still names the removed user. Root must repair the collection `hades_user_mark` there before a `transfer` |
+| `mark_write_unknown` | ArangoDB answered that write with a server error, so the mark may still name the removed user. `transfer` can move the database whether or not the write was stored. If the transfer stops at the mark too, root must repair that collection first |
+| `unreadable_mark` | the mark of this database is not one of this command's. `transfer` does not move it |
+| `named_by_no_file` | no file names this database any more, so `transfer` does not open it |
+
+**What it writes.**
+
+| File | Mode | How long it stays |
+|---|---|---|
+| `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
+| `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared. It holds the id of the database that the setup made, and no secret |
+| `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
+| `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs. Anything else with that name, such as a link or a folder, is refused too: if no `hades user` command is running, remove it by hand |
+| the clients file | `0640` and the users folder's group when it is new, else as it was | always |
+| the token file | `0600` | until you delete it |
+
+A record that another user owns, or that group or others can write, is refused by name.
+Do not trust it. Find out who wrote it, then remove it by hand. After that no command
+knows what it named. For a setup record without a client entry, `add` refuses the names
+that exist and `remove` finds no user: look at the account and the database with the
+reads under **An `add` that stopped**. The signs there do not settle it here, because
+this setup may have stopped at a later step, with its grants and its mark in place. When
+in doubt, keep both. For a left-database record, `transfer` does not open the
+database any more.
+
+The clients file is written whole each time. Entries made by hand are kept, with their
+certificate fields. Comments are not. Do not edit the file while a `hades user` command
+runs, because the edit can be lost.
+
 ## Configuration traps worth knowing before you hit them
 
 **`EnvironmentFile` wants bare `KEY=value`.** systemd silently discards any
@@ -229,8 +693,15 @@ a separate shell-sourced file with `export` lines if you want one for
 interactive use.
 
 **`experimental-vector-index = true`** must be set in `arangod.conf` or the
-faiss-backed vector index is unavailable. That capability is much of why
-ArangoDB is the store, so it is not optional in practice.
+faiss-backed vector index is unavailable. Without it HADES reports each build as
+`failed` with the server's message, search stays on the exact scan, and a search of
+more than 100,000 vectors is refused. ArangoDB 3.12.11 still accepts this spelling
+and logs at startup that the option has been renamed to `vector-index`. The template
+here and the test runner use the old spelling. The
+[install notes](../../docs/installation-thinkpad.md#database-initialization) for a
+3.12.12.1 build use `vector-index`, and so does `scripts/verify_workspace_backup.py`.
+Which release brought the new one is not recorded here. The s32 plan says that
+ArangoDB does not let the option be switched off again once it is on. HADES has not tested that.
 
 **The embedder's token ceiling is hardware, not preference.** See
 `services/embedding/jina_v4.py` for the measurements. jina v4 advertises
@@ -248,6 +719,154 @@ CUDA_VISIBLE_DEVICES=2
 HADES_EMBEDDER_DEVICE=cuda:0    # relative to the above
 ```
 
+## Vector index
+
+Search goes through an ArangoDB vector index once a collection holds enough vectors
+(s32). There is one index per vector collection (`embeddings`, `figure_embeddings`,
+`codebase_embeddings`), on the field `embedding`, with the cosine metric. Its
+dimension is read from the stored rows. Its name is `hades_vec_` plus the row count
+at the build, then `_` and eight hex digits drawn for that one build, as in
+`hades_vec_2048_5f0c91ab`. An index whose name ends after the row count, from an earlier
+version, counts as HADES's own too. What a search does with it is in
+[bounded retrieval](../../docs/bounded-retrieval.md#which-path-a-search-takes).
+
+**Who builds it.** The last step of a tree ingest (`hades ingest <directory>`, and an
+MCP `ingest_start` job over one) applies this rule to every vector collection, with
+the login the ingest uses. `hades db create-index` applies it by hand. An ingest of
+named files and `hades codebase ingest` do not. A managed database is skipped.
+
+| State of the collection | What happens |
+|---|---|
+| No index, fewer rows than `vector_index.min_vectors` | Nothing |
+| No index, that many rows or more | Build |
+| Twice the rows of the last build, or more | Rebuild |
+| Half the rows of the last build or fewer, still at or over the bar | Rebuild |
+| Half the rows of the last build or fewer, under the bar | Drop |
+| No rows | Drop |
+| Anything else | Keep, and drop any other vector index on the field |
+
+A vector index that HADES did not name does not count as an index here. It is
+replaced at the next build, and until then searches scan with `index_mismatch`.
+
+| Command | What it does |
+|---|---|
+| `hades db create-index [-c C] [--force]` | Applies the rule to one vector collection, or to all. `--force` builds now, also under the bar, but never over zero rows |
+| `hades db index-status [-c C]` | Shows for each collection the rows, the index, the rows it was trained on, its lists, dimension and training state, any other vector index on the field, and the action the rule would take. Changes nothing |
+| `hades db index-verify [-c C] [--probes N] [-n N] [--min-overlap X]` | Ranks stored vectors of one collection both ways and compares the answers. Without `-c` that is `embeddings`, see below. Changes nothing |
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `vector_index.min_vectors` | 2000 | The bar: vectors one collection must hold before it gets an index |
+| `vector_index.probe_percent` | 40 | Least share of the index's lists a query probes, held to 1-100. A large limit on a small collection probes more |
+
+**Access.** The create and drop calls go through the read-write route. The s32 design
+quotes the ArangoDB documentation: creating an index needs Administrate access to the
+database, which is the `rw` grant.
+
+**`pending`.** A call waits up to 110 seconds for a build. When the build takes longer
+the report says `pending`, and the server keeps building. `hades db index-status`
+shows the training state. If there was an older index, it stays beside the new one
+until `hades db create-index` runs again or the next tree ingest ends.
+
+**One collection can take about 330 seconds.** A call that finds an unfinished build
+waits for it first, for up to 110 seconds. Before its own build it reads the model and
+the dimension of every row, for up to 110 seconds more. Then it waits up to 110 seconds
+for that build. When the read takes longer than its 110 seconds, the report is `failed`
+with `request timed out after 110s`, and no build starts.
+
+**An index listed as `unusable` is not yet a failure.** ArangoDB 3.12.11 lists every
+new index that way at first (one to two seconds in the test runs), with the message
+`not enough training data for vector index`, and then trains it by itself.
+HADES waits it out. An index that a later call finds, waits for, and still sees as `unusable` at the end of its wait is dropped,
+and the report is `failed` with the server's message, or `untrained` without one.
+
+**`--force` can leave a time with no index.** The definition of an index is its list
+count, its default probe count, the metric and the dimension. The row count is not part
+of it. So a forced rebuild can ask for the definition of the old index again, at an
+unchanged row count and also after a small change of it. When the server hands back the old
+index in place of a new one, HADES drops the old one and asks again. Searches then scan
+until the new one is ready, and over 100,000 vectors they are refused. If that second
+build fails, there is no index. When the new definition differs, the old index stays
+until the new one is ready. A refused build leaves it in place.
+
+**Several calls at once.** When more than one index that HADES named is ready, every call
+keeps the same one, the one with the greatest number in its id, and drops the others. So
+two calls do not each drop what the other keeps. A build can end after a newer one of
+another call. Then its own index goes, and its report names the index that stays, also
+when the other call has dropped it already. An index
+that is still being built is left to the call that builds it. When its request fails, a
+build drops only what that request left behind, which it knows by the name, and not an
+index that is ready. Two ready indexes can be left for a time. Searches use them, and the
+next `hades db create-index` or tree ingest keeps one. When the server answers a request
+with the index another build has just made, the report names that index.
+
+**Known limit: a clean-up can meet an index that has just become ready.** A call drops an
+index that is still untrained at its deadline, or that a failed request left behind.
+ArangoDB cannot be asked to drop an index only while it is untrained. So the index can
+become ready between the last look and the drop. If another call drops the older index in
+that same moment, the collection has no vector index. Search then compares every vector,
+and over 100,000 vectors it is refused. No stored vector is lost. Run
+`hades db create-index`, or the next tree ingest, to build the index again. To avoid it,
+do not run two builds on one collection at once.
+
+**`index-status` does not look at whether the database is managed.** There it can show
+the action `build` where `create-index` answers `skipped`.
+
+**`index-verify`** takes stored vectors, spread evenly in key order, as queries, so it
+needs no embedder. It checks one collection per call. When `-c` is left out that is
+`embeddings`, or the text vectors of the profile that `HADES_DEFAULT_COLLECTION` names
+(`codebase_embeddings` for `codebase`). `--probes` is 1 to 200
+(default 20) and is cut to the number of vectors. `--limit` is 1 to 1,000 (default 10). `--min-overlap` is 0.0 to 1.0 (default
+0.95). Each probe costs one index query and one full scan. It exits non-zero when the
+mean overlap is under the bar, or when the scan answered for the index on any probe,
+and it leaves the index as it is. It is refused for a managed database
+(`managed_database`), an empty collection (`no_vectors`), more than 100,000 vectors,
+and a collection with no index a search would use, with the reason a search gives.
+After the last probe it reads the index list again. When the vector indexes on the field
+are not the ones it began with, it ends with an error that says the index changed during
+the check, and gives no numbers. Run it again then.
+
+**Known gap: searches scan while a new index trains.** During a rebuild both indexes
+are listed. A search scans (`index_not_ready`) until the new one is ready. Over 100,000
+vectors it is refused for that time. A scan that does not end in 60 seconds fails too, so
+search can stop below 100,000 vectors. The size where that starts is not measured. When
+both indexes are ready, searches use the index again, also while the old one is still
+there.
+
+**Known gap: the rule sees the row count, not the vectors.** After a change to another
+model of the same vector length and a forced re-ingest, the rule answers `kept`, and
+`hades db create-index --force` retrains the index on the new vectors. Until then a
+search through the index may miss more rows, and the answer does not say so.
+
+**Known gap: an index fixes the vector length.** On ArangoDB 3.12.11 a collection with
+a vector index refuses a row whose vector has another length. So after a change to an
+embedder of another dimension, `hades ingest --force` fails on those rows, the stored
+rows stay, and the index is reported `kept`. `create-index --force` rebuilds at the
+stored dimension. No command only drops the index.
+
+**Look for an index HADES did not name first, while the rows are still there.** The
+steps below drop only an index that HADES named. `hades db index-status -c <collection>`
+lists the others in `other_vector_indexes`. If it lists any, run
+`hades db create-index -c <collection> --force`. That builds an index of HADES's own and
+drops every other vector index that was on the field. Go on when `index-status` shows an
+index and an empty `other_vector_indexes`. On an empty collection no HADES command drops
+an index HADES did not name, also not with `--force`. Only ArangoDB's own tools remove
+it there, and until then step 3 fails on the new length.
+
+What the commands do today:
+
+1. `hades db truncate <collection> --force` deletes every row of the vector collection
+   and leaves the index. It is a CLI command, with no daemon command or MCP tool.
+2. `hades db create-index -c <collection>` then drops the index HADES named, because
+   there are no rows.
+3. `hades ingest <directory> --force` stores vectors of the new length. Without
+   `--force` the unchanged files are skipped.
+
+This holds for each vector collection apart. Searches of it find nothing from step 1
+until its rows are back, and the vectors of a source that is no longer on disk are not
+rebuilt. A database test truncates a collection, applies the rule as step 2 does, and
+writes one row of another length. No test runs the three commands against a server.
+
 ## Proxy-only ArangoDB
 
 By default HADES reaches ArangoDB directly. This section pins it to two proxy
@@ -260,7 +879,9 @@ run as root; nothing here is automated.
 **Why the grants matter.** In ArangoDB 3.12, `rw` on `_system` is admin over
 every database that has no explicit grant for the user. A wildcard `*` grant of
 `none` does not stop it, and an explicit per-database `none` blocks reads but
-the user can still drop that database through `_system`. So give every database
+the user can still drop that database through `_system`. `ro` on `_system` reads
+every database that has no explicit grant for the user, and a `*` grant of `none`
+does not stop that either. So give every database
 HADES did not create an explicit `hades` grant (`ro` or `none`) when that
 database is created. What stops `hades` dropping a database is the proxy
 refusing database drop and every user or grant change, not the grant itself.

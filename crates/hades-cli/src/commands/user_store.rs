@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use hades_core::config::{Password, open_password_file};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,12 @@ pub struct SetupRecord {
     pub name: String,
     /// `None`: a user made without a database.
     pub database: Option<String>,
+    /// ArangoDB's id of the database that this setup made, there from the step
+    /// after [`AddStep::Database`] on. One that was dropped and made again under
+    /// the name has another, and until the mark is written nothing else tells
+    /// the two apart (s35).
+    #[serde(default)]
+    pub database_id: Option<String>,
     pub tier: ClientTier,
     pub schema_sha256: Option<String>,
     /// The shared account that this setup shuts out of the database. A second
@@ -229,32 +235,53 @@ impl UsersDir {
 
     /// Every setup record in the folder, in the order of their names.
     ///
-    /// One that cannot be used is an error, not skipped: skipping it would hide
-    /// a setup that stopped part way, with an account nobody finished.
-    // Not called yet: it waits for `hades user list` (s35 Task 6).
-    #[allow(dead_code)]
-    pub fn records(&self) -> Result<Vec<SetupRecord>> {
+    /// One that cannot be used is an error in its place, not skipped: skipping
+    /// it would hide a setup that stopped part way, with an account nobody
+    /// finished. The outermost message of that error names the file and repeats
+    /// nothing that is in it.
+    pub fn records(&self) -> Result<Vec<Result<SetupRecord>>> {
+        self.every(RECORD_SUFFIX, |name| {
+            check_name(name)
+                .map_err(|e| anyhow!("setup record {}: {e}", self.record_path(name).display()))?;
+            self.record(name)
+        })
+    }
+
+    /// Every left-database record in the folder, as [`Self::records`] gives the
+    /// setup records.
+    pub fn left_databases(&self) -> Result<Vec<Result<LeftDatabase>>> {
+        self.every(LEFT_SUFFIX, |database| {
+            check_database_name(database).map_err(|e| {
+                let path = self.left_path(database);
+                anyhow!("left-database record {}: {e}", path.display())
+            })?;
+            self.left_database(database)
+        })
+    }
+
+    /// `read` for each file whose name ends in `suffix`, given the name without
+    /// it.
+    fn every<T>(
+        &self,
+        suffix: &str,
+        read: impl Fn(&str) -> Result<Option<T>>,
+    ) -> Result<Vec<Result<T>>> {
         let cannot = || format!("users folder {} cannot be listed", self.dir.display());
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir).with_context(cannot)? {
-            // Lossy, so that a name that is not UTF-8 is refused below.
+            // Lossy, so that `read` refuses a name that is not UTF-8.
             let file = entry.with_context(cannot)?.file_name();
-            if let Some(name) = file.to_string_lossy().strip_suffix(RECORD_SUFFIX) {
+            if let Some(name) = file.to_string_lossy().strip_suffix(suffix) {
                 names.push(name.to_string());
             }
         }
         names.sort();
         // `user list` takes no lock, so a record may go between the listing and
         // the read. That one is finished, not an error.
-        names
+        Ok(names
             .iter()
-            .filter_map(|name| {
-                check_name(name)
-                    .with_context(|| format!("setup record {}", self.record_path(name).display()))
-                    .and_then(|()| self.record(name))
-                    .transpose()
-            })
-            .collect()
+            .filter_map(|name| read(name).transpose())
+            .collect())
     }
 
     /// The record of `database`, or `None` when there is none. As with a setup
@@ -356,7 +383,7 @@ fn effective_uid_in(status: &str) -> Option<u32> {
 /// Refuse a name that is not a user name, before a path is built from it: `../x`
 /// or `/x` would have root write, read or remove a file outside the folder. The
 /// value is not repeated, since a secret may have been pasted in its place.
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     anyhow::ensure!(
         valid_name(name),
         "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
@@ -421,15 +448,25 @@ fn is_temporary_name(name: &str) -> bool {
 
 /// The lock file is made once and never removed: a command that removed it
 /// would let the next two lock two different files.
+///
+/// One that is there is opened like a password file, which follows no link and
+/// waits on no FIFO, and its kind is checked on that handle (s35). It is opened
+/// to be read: the lock does not need more, and nothing is written into it.
 fn take_lock(dir: &Path) -> Result<File> {
     let path = dir.join(LOCK_FILE);
     let cannot = || format!("lock file {} cannot be opened", path.display());
     let file = match new_private_file(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .with_context(cannot)?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            match open_password_file(&path).with_context(cannot)? {
+                Some(file) if file.metadata().with_context(cannot)?.is_file() => file,
+                _ => anyhow::bail!(
+                    "lock file {} is not a regular file: if no `hades user` command is running, \
+                     remove what has that name by hand",
+                    path.display()
+                ),
+            }
+        }
         Err(e) => return Err(e).with_context(cannot),
     };
     match file.try_lock() {
@@ -680,6 +717,7 @@ mod tests {
             format: RECORD_FORMAT.into(),
             name: name.into(),
             database: Some("laptop_kb".into()),
+            database_id: Some("4711".into()),
             tier: ClientTier::Read,
             schema_sha256: None,
             service_account: "hades".into(),
@@ -688,6 +726,11 @@ mod tests {
             in_flight: true,
             token_sha256: Some(sha256_hex(&Password::new("fake-t0ken"))),
         }
+    }
+
+    /// The setup records, or the first error among them.
+    fn all_records(users: &UsersDir) -> Result<Vec<SetupRecord>> {
+        users.records()?.into_iter().collect()
     }
 
     /// True when the tests run as root, whom no file mode stops.
@@ -753,6 +796,65 @@ mod tests {
         drop(copy);
         // The lock file stays: removing it would let two commands lock two files.
         assert_eq!(names_in(dir.path()), [".lock"]);
+    }
+
+    /// On a thread, so a version that waits for a reader of the FIFO fails this
+    /// test instead of stopping the run (s35).
+    #[test]
+    fn a_lock_that_is_not_a_regular_file_is_refused() {
+        for kind in ["fifo", "link", "dangling", "folder"] {
+            let (dir, elsewhere) = (users_folder(0o750), tempfile::tempdir().unwrap());
+            let (lock, target) = (dir.path().join(".lock"), elsewhere.path().join("target"));
+            match kind {
+                "link" => {
+                    std::fs::write(&target, "").unwrap();
+                    std::os::unix::fs::symlink(&target, &lock).unwrap();
+                }
+                "dangling" => std::os::unix::fs::symlink(&target, &lock).unwrap(),
+                "fifo" => {
+                    let c_path = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+                    // SAFETY: `c_path` is a valid NUL-terminated string for the
+                    // whole call.
+                    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+                }
+                _ => std::fs::create_dir(&lock).unwrap(),
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let path = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = send.send(UsersDir::open(&path).err().map(|e| format!("{e:#}")));
+            });
+            let refused = receive
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{kind}: the open of the lock file waited"));
+            let want = format!(
+                "lock file {} is not a regular file: if no `hades user` command is running, \
+                 remove what has that name by hand",
+                lock.display()
+            );
+            assert_eq!(refused.as_deref(), Some(want.as_str()), "{kind}");
+            // Nothing is removed, and nothing is made where the link points.
+            assert!(std::fs::symlink_metadata(&lock).is_ok(), "{kind}");
+            assert_eq!(target.exists(), kind == "link", "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_lock_file_that_is_there_is_kept_and_locked() {
+        let dir = users_folder(0o750);
+        let lock = dir.path().join(".lock");
+        std::fs::write(&lock, "").unwrap();
+        let before = std::fs::metadata(&lock).unwrap().ino();
+        let first = UsersDir::open(dir.path()).unwrap();
+        // The same file, so two commands cannot lock two of them.
+        assert_eq!(std::fs::metadata(&lock).unwrap().ino(), before);
+        let m = format!("{:#}", UsersDir::open(dir.path()).err().unwrap());
+        assert!(
+            m.contains("another hades user command holds the lock"),
+            "{m}"
+        );
+        drop(first);
+        UsersDir::open(dir.path()).unwrap();
     }
 
     #[test]
@@ -873,6 +975,7 @@ mod tests {
             fields,
             [
                 "database",
+                "database_id",
                 "format",
                 "in_flight",
                 "name",
@@ -891,7 +994,7 @@ mod tests {
         users
             .write_password("laptop", &Password::new("fake-s3cret"))
             .unwrap();
-        assert_eq!(users.records().unwrap(), std::slice::from_ref(&record));
+        assert_eq!(all_records(&users).unwrap(), std::slice::from_ref(&record));
 
         let other = raw.replace(RECORD_FORMAT, "x");
         // A copy first, for its mode: with some umasks a new file is writable by
@@ -901,13 +1004,20 @@ mod tests {
         std::fs::write(&reader, other).unwrap();
         for m in [
             format!("{:#}", users.record("reader").unwrap_err()),
-            format!("{:#}", users.records().unwrap_err()),
+            format!("{:#}", all_records(&users).unwrap_err()),
         ] {
             assert!(
                 m.contains("reader.setup.json") && m.contains(RECORD_FORMAT),
                 "{m}"
             );
         }
+
+        // One without the id still loads. `add` decides what it proves.
+        let mut older = json.clone();
+        older.as_object_mut().unwrap().remove("database_id");
+        std::fs::write(&path, older.to_string()).unwrap();
+        let read = users.record("laptop").unwrap().unwrap();
+        assert_eq!(read.database_id, None);
 
         // Without the shared account the record is unusable: a default would
         // be a guess about which account the database is closed to.
@@ -949,6 +1059,9 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600);
         // It is not a setup record.
         assert!(users.records().unwrap().is_empty());
+        let all = users.left_databases().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].as_ref().unwrap(), &left_of("Laptop_kb"));
 
         // A copy names another database, and another format is not read.
         std::fs::copy(&path, dir.path().join("other_kb.left.json")).unwrap();
@@ -1152,7 +1265,7 @@ mod tests {
         let refusals = |users: &UsersDir| {
             let all = [
                 (files[0], users.record("laptop").map(drop)),
-                (files[0], users.records().map(drop)),
+                (files[0], all_records(users).map(drop)),
                 (files[1], users.left_database("laptop_kb").map(drop)),
             ];
             all.map(|(file, result)| {
@@ -1267,7 +1380,7 @@ mod tests {
         .unwrap();
         for refused in [
             users.record("reader").map(|_| ()),
-            users.records().map(|_| ()),
+            all_records(&users).map(|_| ()),
         ] {
             let m = format!("{:#}", refused.unwrap_err());
             assert!(m.contains("reader.setup.json"), "{m}");
@@ -1281,7 +1394,7 @@ mod tests {
             dir.path().join("Reader.setup.json"),
         )
         .unwrap();
-        let m = format!("{:#}", users.records().unwrap_err());
+        let m = format!("{:#}", all_records(&users).unwrap_err());
         assert!(m.contains("Reader.setup.json"), "{m}");
     }
 
