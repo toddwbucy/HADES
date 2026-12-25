@@ -143,9 +143,10 @@ impl RootArango {
 
     /// `root` on `database`, for the calls that take a pool.
     fn pool(&self, database: &str) -> ArangoPool {
+        // The name as it is: the client encodes it (s37).
         let client = ArangoClient::with_socket(
             self.socket.clone(),
-            &segment(database),
+            database,
             "root",
             self.password.expose(),
         );
@@ -360,12 +361,8 @@ impl UserBackend for RootArango {
     ) -> Result<bool> {
         need_name("account", account)?;
         need_name("database", database)?;
-        let client = ArangoClient::with_socket(
-            self.socket.clone(),
-            &segment(database),
-            account,
-            password.expose(),
-        );
+        let client =
+            ArangoClient::with_socket(self.socket.clone(), database, account, password.expose());
         match client.get("collection").await {
             Ok(_) => Ok(true),
             // ArangoDB answers a missing grant with either one.
