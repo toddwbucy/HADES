@@ -2386,6 +2386,9 @@ pub(crate) mod workspace_gate_tests {
     use crate::workspace;
     use serde_json::json;
 
+    /// A user's own entry of the clients file, at tier `read` on an endpoint
+    /// with no figure folder: field for field what `policy_for` in
+    /// `mcp_clients.rs` returns for it, but for the names.
     pub(crate) fn person() -> ConnectionPolicy {
         let mut policy = ConnectionPolicy::agent_only();
         policy.caller = Some("laptop".into());
@@ -2396,6 +2399,9 @@ pub(crate) mod workspace_gate_tests {
         policy
     }
 
+    /// That user's agent, on the same endpoint. On a provisioning endpoint
+    /// without guided reading it differs only in its attach roots, which are
+    /// the endpoint's.
     pub(crate) fn agent() -> ConnectionPolicy {
         let mut policy = person();
         policy.caller = Some("reader".into());
@@ -2489,9 +2495,9 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
     }
 
-    /// A provisioning client without an account, as the MCP endpoint builds it
-    /// from its flags and its clients file: a prefix that matches the mock's
-    /// database, a root that is also the attach root, and the names that
+    /// A clients file entry at tier `provision` with neither `arango_user` nor
+    /// `agent_of`, as the MCP endpoint builds it: a prefix that matches the
+    /// mock's database, a root that is also the attach root, and the names that
     /// account clients own. `permits_database` holds for it on `fixture`, so a
     /// tier arm that asked that helper would let it through.
     fn provisioner() -> ConnectionPolicy {
@@ -2505,13 +2511,39 @@ pub(crate) mod workspace_gate_tests {
         policy
     }
 
-    /// The same endpoint's provisioning client with an account, which owns the
-    /// mock's database. The reserved names are for clients without one.
+    /// The same client holding the mock's database as its own, with the role of
+    /// a client that has no account. It models no real client: an entry with an
+    /// account is a person, [`person_provisioner`]. It stays as a guard, so that
+    /// a scope and provisioning together never stand in for the grant.
     fn account_provisioner() -> ConnectionPolicy {
         let mut policy = provisioner();
         policy.reserved_databases = Vec::new();
         policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
         policy
+    }
+
+    /// The real provisioning client with an account: a user's own entry at tier
+    /// `provision`, which owns the mock's database. The reserved names are for
+    /// clients without an account.
+    fn person_provisioner() -> ConnectionPolicy {
+        let mut policy = account_provisioner();
+        policy.caller = Some("laptop".into());
+        policy.role = CallerRole::Person;
+        policy.acts_for = Some("laptop".into());
+        policy.workspace = WorkspaceGrant::Decide;
+        policy
+    }
+
+    #[tokio::test]
+    async fn a_person_holds_both_tiers_on_every_endpoint() {
+        for policy in [
+            person_provisioner(),
+            guided(person_provisioner()),
+            guided(person()),
+        ] {
+            assert_eq!(code(policy.clone(), create()).await, passed(CREATE_BEGINS));
+            assert_eq!(code(policy, delete()).await, passed(DELETE_BEGINS));
+        }
     }
 
     /// `client` on a guided reading endpoint, which provisions with a prefix
@@ -2524,8 +2556,10 @@ pub(crate) mod workspace_gate_tests {
         client
     }
 
-    /// The read tier clients as the MCP endpoint builds them: without an
-    /// account and with one, each on a plain and on a guided endpoint.
+    /// Read tier clients, each on a plain and on a guided endpoint. The first
+    /// has no account and is as the MCP endpoint builds it. The second holds a
+    /// database with the role of a client that has none. It models no real
+    /// client, which would be [`person`], and stays as a guard.
     fn readers() -> [ConnectionPolicy; 4] {
         let mut shared = ConnectionPolicy::agent_only();
         shared.caller = Some("desk".into());
@@ -2611,8 +2645,10 @@ pub(crate) mod workspace_gate_tests {
             for mut client in [
                 provisioner(),
                 account_provisioner(),
+                person_provisioner(),
                 guided(provisioner()),
                 guided(account_provisioner()),
+                guided(person_provisioner()),
             ] {
                 assert!(client.permits_database("fixture"));
                 client.workspace = grant;
