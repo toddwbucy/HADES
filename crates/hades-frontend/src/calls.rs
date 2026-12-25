@@ -236,6 +236,9 @@ pub struct Doc {
 }
 
 /// One part of a document's stored text. Every position counts bytes of UTF-8.
+/// When the document is read again between two calls, a part of each reading can
+/// be valid alone, so a caller that joins parts compares `content_hash` and
+/// `total_bytes` with those of the first part.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TextPart {
     /// The hash of the file the document was read from, when one is stored.

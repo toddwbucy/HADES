@@ -396,6 +396,19 @@ async fn check(tag: &str, file: &str, frame: Value, open: &[&str]) {
     .await;
 }
 
+/// As [`check`], and every value is the one in the file. Only for a reply that
+/// holds nothing the server makes, such as a `_rev`.
+async fn check_values(tag: &str, file: &str, frame: Value, open: &[&str]) {
+    let want: Value = serde_json::from_str(file).unwrap();
+    let open: BTreeSet<String> = open.iter().map(|path| path.to_string()).collect();
+    assert_eq!(gaps(&want), open, "gaps in the file");
+    with_seed(tag, |pool| async move {
+        // Equal values have equal shapes and gaps, so one comparison is enough.
+        assert_eq!(answer(&pool, frame).await.unwrap(), want);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn orient_has_the_shape_of_its_file() {
     check(
@@ -496,8 +509,8 @@ async fn graph_neighbors_has_the_shape_of_its_file() {
 }
 
 #[tokio::test]
-async fn doc_has_the_shape_of_its_file() {
-    check(
+async fn doc_equals_its_file() {
+    check_values(
         "viewer_doc",
         include_str!("../testdata/viewer/replies/doc.json"),
         command("doc"),
@@ -507,8 +520,8 @@ async fn doc_has_the_shape_of_its_file() {
 }
 
 #[tokio::test]
-async fn doc_text_has_the_shape_of_its_file() {
-    check(
+async fn doc_text_equals_its_file() {
+    check_values(
         "viewer_doc_text",
         include_str!("../testdata/viewer/replies/doc_text.json"),
         command("doc_text"),
@@ -519,8 +532,8 @@ async fn doc_text_has_the_shape_of_its_file() {
 }
 
 #[tokio::test]
-async fn doc_figures_has_the_shape_of_its_file() {
-    check(
+async fn doc_figures_equals_its_file() {
+    check_values(
         "viewer_doc_figures",
         include_str!("../testdata/viewer/replies/doc_figures.json"),
         command("doc_figures"),
@@ -530,8 +543,8 @@ async fn doc_figures_has_the_shape_of_its_file() {
 }
 
 #[tokio::test]
-async fn doc_passage_has_the_shape_of_its_file() {
-    check(
+async fn doc_passage_equals_its_file() {
+    check_values(
         "viewer_doc_passage",
         include_str!("../testdata/viewer/replies/doc_passage.json"),
         command("doc_passage"),
