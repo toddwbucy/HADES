@@ -40,6 +40,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   database that exists gets the index when its schema file is applied again with
   `--force`. A row written before this change has no `text_offset` until its
   document is read again, and an unchanged file is read again only with `--force`.
+- The text model of the front end's document page (g10 step 1, s51):
+  `web/doc-text.js` turns a stored text, given part by part, into styled blocks
+  and an outline, and finds any byte position in them. No page loads it yet.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
