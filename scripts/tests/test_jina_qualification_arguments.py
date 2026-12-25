@@ -20,17 +20,6 @@ class QualificationArguments(unittest.TestCase):
             text=True, capture_output=True, timeout=10,
         )
 
-    def test_reading_chat_browser_is_refused_until_the_chat_speaks_https(self):
-        """Since s11 the chat cannot reach the MCP endpoint, so the run must say so up front."""
-        with tempfile.TemporaryDirectory() as directory:
-            present = Path(directory) / "present"
-            present.write_text("x")
-            result = self.runner("--reading-chat-browser", "--reading-playwright", present,
-                                 "--reading-chromium", present)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("blocked since s11", result.stderr)
-        self.assertIn("https", result.stderr)
-
     def test_context_and_report_must_be_explicit_and_new(self):
         """Reject missing pairs, missing context, and any existing evidence file."""
         with tempfile.TemporaryDirectory() as directory:

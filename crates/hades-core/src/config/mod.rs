@@ -43,8 +43,7 @@ pub fn load_config() -> Result<HadesConfig> {
             debug!("loading config from {}", path.display());
             let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file: {}", path.display()))?;
-            serde_yaml::from_str(&contents)
-                .with_context(|| format!("failed to parse config file: {}", path.display()))?
+            parse_config(&contents, path)?
         }
         None => {
             debug!("no config file found, using defaults");
@@ -54,6 +53,35 @@ pub fn load_config() -> Result<HadesConfig> {
 
     config.apply_env_overrides()?;
     Ok(config)
+}
+
+/// Parse one YAML file. `load_config` calls it, and so do its tests.
+fn parse_config(contents: &str, path: &Path) -> Result<HadesConfig> {
+    let parse_failed = || format!("failed to parse config file: {}", path.display());
+    let config = serde_yaml::from_str(contents).with_context(parse_failed)?;
+
+    // `HadesConfig` ignores keys it does not know, so without this check a
+    // config that turned the chat on would start with it silently off (g9
+    // step 2). Only this one key is read as a `Value`: a `Value` of the whole
+    // file refuses a repeated key inside a block the typed parse skips, and
+    // such a file loads today.
+    let removed: RemovedKeys = serde_yaml::from_str(contents).with_context(parse_failed)?;
+    if removed.reading_chat["enabled"] == serde_yaml::Value::Bool(true) {
+        anyhow::bail!(
+            "{}: reading_chat.enabled is true, and the reading chat was removed (g9). \
+             The conversation now runs in Claude Code, and Claude Code hooks connect it \
+             to the front end. Remove the reading_chat block to start.",
+            path.display()
+        );
+    }
+    Ok(config)
+}
+
+/// Keys that left the schema and that must not be ignored in silence.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RemovedKeys {
+    reading_chat: serde_yaml::Value,
 }
 
 /// Search for hades.yaml in standard locations.
@@ -382,6 +410,66 @@ search:
         );
 
         unsafe { env::remove_var("HADES_USE_GPU") };
+    }
+
+    #[test]
+    fn a_config_that_turns_the_chat_on_is_refused_and_names_hooks() {
+        let error = parse_config(
+            "reading_chat:\n  enabled: true\n",
+            Path::new("/etc/example/hades.yaml"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "/etc/example/hades.yaml: reading_chat.enabled is true, and the reading chat was \
+             removed (g9). The conversation now runs in Claude Code, and Claude Code hooks \
+             connect it to the front end. Remove the reading_chat block to start."
+        );
+    }
+
+    #[test]
+    fn a_config_with_the_chat_off_still_loads() {
+        for yaml in [
+            "reading_chat:\n  enabled: false\nsearch:\n  limit: 7\n",
+            "reading_chat:\n  model: x\nsearch:\n  limit: 7\n",
+            "reading_chat:\nsearch:\n  limit: 7\n",
+            "search:\n  limit: 7\n",
+        ] {
+            let config = parse_config(yaml, Path::new("hades.yaml"))
+                .unwrap_or_else(|e| panic!("{yaml}: {e:#}"));
+            assert_eq!(config.search.limit, 7, "{yaml}");
+        }
+    }
+
+    /// The check for the removed chat must not become a stricter parser: the
+    /// typed parse skips keys it does not know without reading them, while a
+    /// whole-file `Value` refuses a repeated key anywhere (g9 step 2).
+    #[test]
+    fn the_chat_check_refuses_no_file_that_loaded_before() {
+        for yaml in [
+            "",
+            "# only a comment\n",
+            "---\n",
+            "unknown:\n  twice: 1\n  twice: 2\n",
+            "unknown: !tagged {a: 1}\n",
+        ] {
+            let typed: Result<HadesConfig, _> = serde_yaml::from_str(yaml);
+            typed.unwrap_or_else(|e| panic!("{yaml:?} did not load before: {e}"));
+            parse_config(yaml, Path::new("hades.yaml"))
+                .unwrap_or_else(|e| panic!("{yaml:?}: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn bad_yaml_keeps_its_error_text() {
+        for yaml in ["search: [", "search:\n  limit: many\n"] {
+            let cause = serde_yaml::from_str::<HadesConfig>(yaml).unwrap_err();
+            let error = parse_config(yaml, Path::new("hades.yaml")).unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                format!("failed to parse config file: hades.yaml: {cause}")
+            );
+        }
     }
 
     #[test]

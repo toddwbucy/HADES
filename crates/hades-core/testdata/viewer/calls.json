@@ -1,0 +1,203 @@
+[
+  {
+    "name": "graphs",
+    "tool": "graph_list",
+    "arguments": {},
+    "command": {"command": "db.graph.list", "params": {}}
+  },
+  {
+    "name": "collections",
+    "tool": "db_collections",
+    "arguments": {},
+    "command": {"command": "db.collections", "params": {}}
+  },
+  {
+    "name": "list_documents",
+    "tool": "db_list",
+    "arguments": {
+      "collection": "default",
+      "limit": 200,
+      "fields": ["_id", "_key", "title", "external_id"]
+    },
+    "command": {
+      "command": "db.list",
+      "params": {
+        "collection": "default",
+        "limit": 200,
+        "paper": null,
+        "fields": ["_id", "_key", "title", "external_id"]
+      }
+    }
+  },
+  {
+    "name": "list_files",
+    "tool": "db_list",
+    "arguments": {
+      "collection": "codebase",
+      "limit": 200,
+      "fields": ["_id", "_key", "path", "language"]
+    },
+    "command": {
+      "command": "db.list",
+      "params": {
+        "collection": "codebase",
+        "limit": 200,
+        "paper": null,
+        "fields": ["_id", "_key", "path", "language"]
+      }
+    }
+  },
+  {
+    "name": "search_documents",
+    "tool": "db_query",
+    "arguments": {
+      "text": "how late chunking works",
+      "collection": "default",
+      "limit": 10,
+      "figure_limit": 0
+    },
+    "command": {
+      "command": "db.query",
+      "params": {
+        "text": "how late chunking works",
+        "collection": "default",
+        "limit": 10,
+        "hybrid": null,
+        "rerank": false,
+        "structural": false,
+        "figure_limit": 0
+      }
+    }
+  },
+  {
+    "name": "search_code",
+    "tool": "db_query",
+    "arguments": {
+      "text": "how late chunking works",
+      "collection": "codebase",
+      "limit": 10,
+      "figure_limit": 0
+    },
+    "command": {
+      "command": "db.query",
+      "params": {
+        "text": "how late chunking works",
+        "collection": "codebase",
+        "limit": 10,
+        "hybrid": null,
+        "rerank": false,
+        "structural": false,
+        "figure_limit": 0
+      }
+    }
+  },
+  {
+    "name": "passage",
+    "tool": "db_lookup",
+    "arguments": {
+      "collection": "chunks",
+      "field": "parent_key",
+      "value": "paper_a",
+      "limit": 1000,
+      "fields": ["_id", "chunk_index"]
+    },
+    "command": {
+      "command": "db.lookup",
+      "params": {
+        "collection": "chunks",
+        "field": "parent_key",
+        "value": "paper_a",
+        "limit": 1000,
+        "fields": ["_id", "chunk_index"]
+      }
+    }
+  },
+  {
+    "name": "node",
+    "tool": "db_get",
+    "arguments": {"collection": "documents", "key": "paper_a"},
+    "command": {
+      "command": "db.get",
+      "params": {"collection": "documents", "key": "paper_a", "fields": null}
+    }
+  },
+  {
+    "name": "node_text",
+    "tool": "db_get",
+    "arguments": {
+      "collection": "chunks",
+      "key": "paper_a_chunk_0",
+      "fields": ["_id", "text", "body"]
+    },
+    "command": {
+      "command": "db.get",
+      "params": {
+        "collection": "chunks",
+        "key": "paper_a_chunk_0",
+        "fields": ["_id", "text", "body"]
+      }
+    }
+  },
+  {
+    "name": "neighbors",
+    "tool": "graph_neighbors",
+    "arguments": {
+      "vertex": "documents/paper_a",
+      "direction": "any",
+      "limit": 100,
+      "graph": "papers"
+    },
+    "command": {
+      "command": "db.graph.neighbors",
+      "params": {
+        "vertex": "documents/paper_a",
+        "direction": "any",
+        "limit": 100,
+        "graph": "papers",
+        "fields": null
+      }
+    }
+  },
+  {
+    "name": "text_document",
+    "tool": "db_lookup",
+    "arguments": {
+      "collection": "chunks",
+      "field": "parent_key",
+      "value": "paper_a",
+      "limit": 1000,
+      "fields": ["chunk_index", "text"]
+    },
+    "command": {
+      "command": "db.lookup",
+      "params": {
+        "collection": "chunks",
+        "field": "parent_key",
+        "value": "paper_a",
+        "limit": 1000,
+        "fields": ["chunk_index", "text"]
+      }
+    }
+  },
+  {
+    "name": "text_file",
+    "tool": "db_lookup",
+    "arguments": {
+      "collection": "codebase_chunks",
+      "field": "file_key",
+      "value": "src_search_rs",
+      "limit": 1000,
+      "fields": ["chunk_index", "text"]
+    },
+    "command": {
+      "command": "db.lookup",
+      "params": {
+        "collection": "codebase_chunks",
+        "field": "file_key",
+        "value": "src_search_rs",
+        "limit": 1000,
+        "fields": ["chunk_index", "text"]
+      }
+    }
+  }
+]

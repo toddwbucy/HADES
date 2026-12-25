@@ -26,12 +26,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Version, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
@@ -60,6 +62,7 @@ use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_accounts::{Account, AccountSet};
+use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
@@ -198,10 +201,46 @@ impl ClientPolicies {
     }
 
     /// The authority (policy, default database and account) of the client
-    /// whose token is `presented`, if any.
-    pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
-        let client = self.clients.authenticate(presented)?;
-        self.authorities.get(&client.name).cloned()
+    /// whose token is `presented`, when `certificate`, the one the connection
+    /// proved, selects the same clients file entry (g9). An entry that lists a
+    /// certificate needs it, and one that lists none works only without one.
+    pub(crate) fn authorize(
+        &self,
+        presented: &str,
+        certificate: Option<&CertFingerprint>,
+    ) -> Result<Authority, Refused> {
+        let Some(client) = self.clients.authenticate(presented) else {
+            let holder = certificate.and_then(|cert| self.clients.by_cert(cert));
+            return Err(Refused::UnknownToken {
+                certificate_of: holder.map(|c| c.name.clone()),
+            });
+        };
+        let name = client.name.clone();
+        match (client.cert.as_ref(), certificate) {
+            (None, None) => {}
+            (Some(listed), Some(proved)) if listed == proved => {}
+            (Some(_), None) => return Err(Refused::CertificateMissing { client: name }),
+            (Some(_), Some(proved)) => {
+                return Err(Refused::CertificateOfAnother {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+            (None, Some(proved)) => {
+                return Err(Refused::CertificateNotListed {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+        }
+        // `new` resolved an authority for every client, so this always finds
+        // one. If it ever did not, the request is refused, as before g9.
+        self.authorities
+            .get(&name)
+            .cloned()
+            .ok_or(Refused::UnknownToken {
+                certificate_of: None,
+            })
     }
 
     /// The client names, in file order, for the startup log.
@@ -237,8 +276,74 @@ fn account_databases(clients: &ClientSet) -> Vec<String> {
         .collect()
 }
 
+/// Why a request was refused at the token check (g9). It holds no token, so
+/// its text can go to the log. The client is told none of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refused {
+    UnknownToken {
+        /// The client whose certificate the connection proved, if it proved one.
+        certificate_of: Option<String>,
+    },
+    CertificateMissing {
+        client: String,
+    },
+    CertificateOfAnother {
+        client: String,
+        presented: CertFingerprint,
+    },
+    CertificateNotListed {
+        client: String,
+        presented: CertFingerprint,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownToken {
+                certificate_of: Some(name),
+            } => write!(
+                f,
+                "a connection that proved the certificate of MCP client '{name}' sent a token \
+                 that is no client's"
+            ),
+            Self::UnknownToken {
+                certificate_of: None,
+            } => f.write_str("the token is no client's"),
+            Self::CertificateMissing { client } => write!(
+                f,
+                "the token of MCP client '{client}' came with no certificate, and its entry \
+                 lists one"
+            ),
+            Self::CertificateOfAnother { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists another"
+            ),
+            Self::CertificateNotListed { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists none"
+            ),
+        }
+    }
+}
+
+/// The one reply to every request that fails the token check, whatever failed,
+/// so it cannot tell a caller which half was right (g9).
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [("www-authenticate", "Bearer")],
+        "missing or invalid bearer token\n",
+    )
+        .into_response()
+}
+
 /// Axum middleware: require `Authorization: Bearer <token>` naming a known
-/// client, then attach the [`Authority`] that client's requests run under.
+/// client, over a connection that proved that client's certificate if its entry
+/// lists one (g9), then attach the [`Authority`] that client's requests run
+/// under.
 ///
 /// This is the only writer of that extension. Extensions are server-side
 /// request state, not headers, so no byte a client sends can supply or widen
@@ -249,25 +354,39 @@ async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let authority = request
+    // Written by `serve_on` from the connection's own handshake. A request
+    // without it counts as one with no certificate, never as one to let by (g9).
+    let certificate = request
+        .extensions()
+        .get::<ConnectInfo<PeerCertificate>>()
+        .and_then(|ConnectInfo(peer)| peer.0);
+    let token = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .and_then(|(_, token)| clients.authorize(token));
+        .map(|(_, token)| token);
+    let Some(token) = token else {
+        return unauthorized();
+    };
 
-    match authority {
-        Some(authority) => {
+    match clients.authorize(token, certificate.as_ref()) {
+        Ok(authority) => {
             request.extensions_mut().insert(authority);
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Bearer")],
-            "missing or invalid bearer token\n",
-        )
-            .into_response(),
+        Err(refused) => {
+            // Any stranger can send a wrong token, and that must not fill the
+            // journal. Each other refusal took a real token or a listed key.
+            let stranger = Refused::UnknownToken {
+                certificate_of: None,
+            };
+            if refused != stranger {
+                tracing::warn!(reason = %refused, "MCP request refused at the token check");
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -445,12 +564,24 @@ impl PoolCache {
     }
 
     /// The database of a client on the shared login: the one the call named,
-    /// else the client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, and an owned database to none of
-    /// these clients (s34).
+    /// else the client's default, else the endpoint's own (s30), except for a
+    /// call that takes no endpoint default (g9 step 2). A client's default is
+    /// served to that client only, and an owned database to none of these
+    /// clients (s34).
     fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
-        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
+        let name = match target.named.as_deref().or(own) {
+            Some(name) => name,
+            None if target.no_endpoint_default => {
+                return Err(format!(
+                    "this credential has no database of its own, and a reading call runs \
+                     only against a named one: `db` was empty (served: {}){}",
+                    self.served_list(None),
+                    self.prefix_hint()
+                ));
+            }
+            None => &self.default_db,
+        };
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -464,27 +595,38 @@ impl PoolCache {
         if served && !self.owned.contains(name) {
             return Ok(name);
         }
-        // What this client can read: the endpoint's set plus its own default,
-        // less every owned database. Another client's default is listed only
-        // when it is one of those, so a refusal never reveals one this client
-        // cannot read (s30).
+        Err(format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it{}",
+            self.served_list(own),
+            self.prefix_hint()
+        ))
+    }
+
+    /// What a client with the default `own` can read by name: the endpoint's
+    /// set plus that default, less every owned database. Another client's
+    /// default is listed only when it is one of those, so a refusal never
+    /// reveals one this client cannot read (s30). Both refusals of
+    /// [`Self::served_name`] list from here.
+    fn served_list(&self, own: Option<&str>) -> String {
         let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         served.extend(own);
         served.retain(|name| !self.owned.contains(*name));
         served.sort_unstable();
         served.dedup();
-        let mut message = format!(
-            "database '{name}' is not served by this endpoint (served: {}); \
-             add it to --mcp-dbs on the daemon to expose it",
-            served.join(", ")
-        );
-        if !self.provision_prefixes.is_empty() {
-            message.push_str(&format!(
-                ", or name it with one of the provisionable prefixes: {}",
-                self.provision_prefixes.join(", ")
-            ));
+        served.join(", ")
+    }
+
+    /// The end of a refusal on an endpoint with provisionable prefixes, which
+    /// also serves names that are in no list.
+    fn prefix_hint(&self) -> String {
+        if self.provision_prefixes.is_empty() {
+            return String::new();
         }
-        Err(message)
+        format!(
+            ", or name it with one of the provisionable prefixes: {}",
+            self.provision_prefixes.join(", ")
+        )
     }
 }
 
@@ -517,6 +659,8 @@ pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
     pub account: Option<Arc<Account>>,
+    /// The endpoint's own database is not a fallback for this call (g9 step 2).
+    pub no_endpoint_default: bool,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -729,10 +873,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -885,14 +1032,19 @@ macro_rules! db_field_doc {
     };
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
+/// Doc text for `db` on the two reading tools, whose default stops short of the
+/// endpoint's own database (g9 step 2).
+macro_rules! reading_db_field_doc {
+    () => {
+        "Database holding the readings (default: the database the operator set for this \
+         credential). A credential with none names one here: a reading call never falls back \
+         to the endpoint's own database."
+    };
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingReadArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: Option<String>,
     /// context gives bounded focus and decisions; state gives proposal details; export gives history.
@@ -900,6 +1052,7 @@ struct ReadingReadArgs {
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingProposeArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: String,
     request_id: String,
@@ -1415,6 +1568,12 @@ impl HadesMcpServer {
             named: db,
             client_default: default_db,
             account,
+            // Set from the parsed command, so no request byte can clear it:
+            // a reading call names its database, or has a default (g9 step 2).
+            no_endpoint_default: matches!(
+                cmd,
+                DaemonCommand::ReadingRead(_) | DaemonCommand::ReadingPropose(_)
+            ),
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
@@ -1505,24 +1664,6 @@ const _: () = assert!(
 
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -2494,13 +2635,17 @@ pub async fn serve_app(
 /// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
 /// they do not take slots from the process-wide connection cap, which another
 /// test fills on purpose.
-async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+pub(super) async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Display + std::fmt::Debug,
+    PeerCertificate: for<'a> Connected<IncomingStream<'a, L>>,
 {
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
+    // Each request carries the certificate its connection proved, which is
+    // where `require_bearer` reads it (g9).
+    let app = app.into_make_service_with_connect_info::<PeerCertificate>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
@@ -2844,6 +2989,15 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: None,
+            no_endpoint_default: false,
+        }
+    }
+
+    /// The target of a reading call on the shared login (g9 step 2).
+    fn reading(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            no_endpoint_default: true,
+            ..t(named, own)
         }
     }
 
@@ -2860,6 +3014,7 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: account(user),
+            no_endpoint_default: false,
         }
     }
 
@@ -2972,6 +3127,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a reading call names its database (g9 step 2) ----------------------
+
+    #[tokio::test]
+    async fn a_reading_call_with_no_database_is_refused_and_lists_the_served_names() {
+        let cache = wide_cache();
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert_eq!(
+            err,
+            "this credential has no database of its own, and a reading call runs only \
+             against a named one: `db` was empty (served: bident_burn, weavertools_v2), \
+             or name it with one of the provisionable prefixes: mcp_"
+        );
+        assert!(cache.pools.read().await.is_empty());
+
+        // With no prefix there is nothing to add after the list.
+        let narrow = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = narrow.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(
+            err.ends_with("`db` was empty (served: bident_burn)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reading_call_database_name_is_refused_as_a_name() {
+        // `""` and blank text are names to this lookup, invalid ones, so
+        // neither can end up at the endpoint's own database.
+        let cache = wide_cache();
+        for named in ["", "  "] {
+            let err = cache
+                .entry_for(&reading(Some(named), None))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("invalid database name"), "{err}");
+        }
+        assert!(cache.pools.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_uses_the_clients_own_default() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(None, Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_may_name_the_endpoint_database() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(Some("bident_burn"), None))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_lists_no_owned_database() {
+        let cache = wide_cache().with_owned(["weavertools_v2".to_string()]);
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(err.contains("a reading call runs only"), "{err}");
+        assert!(!err.contains("weavertools_v2"), "{err}");
     }
 
     // --- a client's own account (s34) --------------------------------------
@@ -3150,7 +3371,9 @@ mod tests {
         );
         let create = async |token: &str, name: &str| {
             let (mut parts, ()) = HttpRequest::new(()).into_parts();
-            parts.extensions.insert(policies.authorize(token).unwrap());
+            parts
+                .extensions
+                .insert(policies.authorize(token, None).unwrap());
             let args = CreateDatabaseArgs { name: name.into() };
             let result = server
                 .create_database(Extension(parts), Parameters(args))
@@ -3214,7 +3437,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
 
-        let alpha = policies.authorize("tok-a").unwrap();
+        let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
             alpha.account.as_ref().map(|a| a.user.as_str()),
             Some("alpha-login")
@@ -3225,9 +3448,114 @@ mod tests {
             DatabaseScope::Own(Some("alpha_kb".into()))
         );
 
-        let beta = policies.authorize("tok-b").unwrap();
+        let beta = policies.authorize("tok-b", None).unwrap();
         assert_eq!(beta.account, None);
         assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    /// `alpha` lists the first fingerprint, `beta` the second and `gamma` none
+    /// (g9). Every token holds `S3cret`, so one search finds any that leaks.
+    fn certificate_policies() -> (ClientPolicies, CertFingerprint, CertFingerprint) {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let entry = |name: &str| {
+            let token = format!("{name}-token-S3cret");
+            (name.to_string(), ClientTier::Read, token)
+        };
+        let clients = ClientSet::from_entries(vec![entry("alpha"), entry("beta"), entry("gamma")])
+            .with_cert("alpha", a)
+            .with_cert("beta", b);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        (policies, a, b)
+    }
+
+    #[test]
+    fn a_token_and_a_certificate_must_select_the_same_entry() {
+        let (policies, a, b) = certificate_policies();
+        let select = |token: &str, certificate: Option<CertFingerprint>| {
+            policies
+                .authorize(token, certificate.as_ref())
+                .map(|authority| authority.policy.caller.unwrap())
+        };
+        assert_eq!(select("alpha-token-S3cret", Some(a)), Ok("alpha".into()));
+        assert_eq!(select("beta-token-S3cret", Some(b)), Ok("beta".into()));
+        assert_eq!(select("gamma-token-S3cret", None), Ok("gamma".into()));
+        assert_eq!(
+            select("alpha-token-S3cret", None),
+            Err(Refused::CertificateMissing {
+                client: "alpha".into()
+            })
+        );
+        assert_eq!(
+            select("alpha-token-S3cret", Some(b)),
+            Err(Refused::CertificateOfAnother {
+                client: "alpha".into(),
+                presented: b
+            })
+        );
+        assert_eq!(
+            select("gamma-token-S3cret", Some(a)),
+            Err(Refused::CertificateNotListed {
+                client: "gamma".into(),
+                presented: a
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", Some(a)),
+            Err(Refused::UnknownToken {
+                certificate_of: Some("alpha".into())
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", None),
+            Err(Refused::UnknownToken {
+                certificate_of: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_client_and_the_fingerprint_and_never_the_token() {
+        let (policies, a, b) = certificate_policies();
+        for (token, certificate, want) in [
+            (
+                "alpha-token-S3cret",
+                None,
+                "the token of MCP client 'alpha' came with no certificate, and its entry lists one"
+                    .to_string(),
+            ),
+            (
+                "alpha-token-S3cret",
+                Some(b),
+                format!(
+                    "the token of MCP client 'alpha' came with certificate {b}, and its entry \
+                     lists another"
+                ),
+            ),
+            (
+                "gamma-token-S3cret",
+                Some(a),
+                format!(
+                    "the token of MCP client 'gamma' came with certificate {a}, and its entry \
+                     lists none"
+                ),
+            ),
+            (
+                "wrong-S3cret",
+                Some(a),
+                "a connection that proved the certificate of MCP client 'alpha' sent a token \
+                 that is no client's"
+                    .to_string(),
+            ),
+            ("wrong-S3cret", None, "the token is no client's".to_string()),
+        ] {
+            let refused = policies
+                .authorize(token, certificate.as_ref())
+                .err()
+                .unwrap();
+            assert_eq!(refused.to_string(), want);
+            assert!(!format!("{refused} {refused:?}").contains("S3cret"));
+        }
     }
 
     #[test]
@@ -3247,7 +3575,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
         let mut reserved = policies
-            .authorize("tok-b")
+            .authorize("tok-b", None)
             .unwrap()
             .policy
             .reserved_databases;
@@ -3259,7 +3587,7 @@ mod tests {
         // An account client is held by its Own scope instead.
         assert!(
             policies
-                .authorize("tok-a")
+                .authorize("tok-a", None)
                 .unwrap()
                 .policy
                 .reserved_databases
@@ -3284,7 +3612,7 @@ mod tests {
             ingest_roots: vec![],
         });
         let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
-        let beta = policies.authorize("tok-b").unwrap().policy;
+        let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
         assert!(beta.permits_database("alpha_other"));
@@ -3512,7 +3840,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 28);
+        assert_eq!(listed.len(), 27);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3560,7 +3888,6 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
@@ -3894,7 +4221,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 27);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

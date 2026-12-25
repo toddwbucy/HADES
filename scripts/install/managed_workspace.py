@@ -402,7 +402,8 @@ def collection_digest(path, chunk_size=DIGEST_CHUNK):
     time and the result list is never held in memory. `_rev` is dropped here too: it
     differs between a database and its restored copy, while `_key` and `_id` do not.
     Comparing contents, not counts, is what catches a desk record updated in place, as
-    reading::chat::reconcile does (#225). Returns (sha256, document count).
+    extracting an archived source updates its row (#225). Returns (sha256, document
+    count).
     """
     name = Path(path).name
     digest, count = hashlib.sha256(b"["), 0
