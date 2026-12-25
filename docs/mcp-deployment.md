@@ -477,6 +477,75 @@ endpoint serves on the shared login. A wrong password also answers 401, so a
 refusal counts only when the same login and password got the 200. If a refusal
 line answers 200, the grant is wrong or authentication is off.
 
+**Without a password prompt.** `scripts/arango_login.py` reads each password from
+a file that others cannot read. Its `get` mode reads the configured grants. The
+root password file is one that you make, with mode 0600:
+
+```bash
+python3 -I scripts/arango_login.py get --user root --password-file <root-password-file> \
+  --path '/_api/user/hades/database?full=true'
+```
+
+Its `wall` mode tries the wall. Each account has its password file in the users
+folder. This example needs `reader` to have an account and a database
+`reader_kb` too:
+
+```bash
+python3 -I scripts/arango_login.py wall \
+  --socket direct=/run/arangodb3/arangodb.sock \
+  --login laptop=/etc/hades/users/laptop.password=laptop_kb \
+  --login reader=/etc/hades/users/reader.password=reader_kb
+```
+
+Each login must get 200 on its own database, and 401 or 403 on each other listed
+one. A refusal by a proxy does not count, and a login that fails on its own
+database fails all its rows on that socket. Give `--socket` once more for each
+proxy socket. It exits 0 only when every row passes.
+
+`wall` does not try `_system`, or any database that no `--login` names. Try those
+with `get --status-only` and the account's own password file.
+
+#### Check the wall over MCP
+
+`scripts/check_mcp_account_wall.py` asks the endpoint itself, with each client's
+token:
+
+```bash
+python3 scripts/check_mcp_account_wall.py --url https://<lan-ip>:10443/mcp \
+  --ca-file <endpoint-certificate> \
+  --client laptop=laptop_kb=<laptop-token-file> \
+  --client reader=reader_kb=<reader-token-file>
+```
+
+Here `reader` has an account and a database too. A token file must give group and
+others no read permission. After it connects, the script calls two tools only,
+`orient` and `db_collections`. It writes nothing and runs no embedding.
+
+For each client, a call with no database and a call that names its own database
+must be served from that database. Both tools must refuse each other client's
+database. Only this text counts as a refusal:
+
+```text
+database '<another-db>' is not held for this client (held: <own-db>)
+```
+
+HADES says it only to a client that has an account. Any other error fails the
+check, and so does an answer.
+
+- `--also-refused <db> ...` adds databases that every client must be refused. With
+  it, one client is enough.
+- `--expect-empty <name> ...` also requires that the client's database holds no
+  documents, apart from HADES's own collections.
+- `--retired-token-file <file> ...` requires a 401 for each token that must no
+  longer work.
+
+The report holds no URL, path or token. The exit code is 0 for a pass, 1 for a
+failed check and 2 for a bad argument or file.
+
+The script presents no [client certificate](#client-certificates). The entry of
+each token it uses must list no `cert_sha256`, and
+`--mcp-require-client-certs` must be off.
+
 #### Check an account client
 
 This check creates no database and writes nothing. It uses the example entries
@@ -646,9 +715,10 @@ and `0` turn it off, case does not matter, and any other value stops startup. It
 also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
 (even to `false`) stops the daemon at startup.
 
-`scripts/check_mcp_workflow.py` and `scripts/check_retrieval_eval.py` present no
-certificate. The entry whose token they use must list no `cert_sha256`, and the
-flag must stay off, until the scripts can present one.
+`scripts/check_mcp_workflow.py`, `scripts/check_retrieval_eval.py` and
+`scripts/check_mcp_account_wall.py` present no certificate. Each entry whose token
+they use must list no `cert_sha256`, and the flag must stay off, until the scripts
+can present one.
 
 #### What a refused client sees
 
@@ -925,13 +995,27 @@ Verify from the machine that will actually connect, never from the host.
 launches Claude Code (for example your shell profile):
 `export NODE_EXTRA_CA_CERTS=~/.config/hades/<host>-mcp.crt`.
 
+Keep the client's token in a file of mode 0600, and copy
+`deploy/client/hades-mcp-headers` to the client with mode 0700. Claude Code can
+run that helper as its `headersHelper`, to get the `Authorization` header when it
+connects. Give both paths in full:
+
 ```bash
-claude mcp add --transport http hades https://<lan-ip>:10443/mcp \
-  --header "Authorization: Bearer <this-client-token>"
+claude mcp add-json hades '{"type":"http","url":"https://<lan-ip>:10443/mcp","headersHelper":"<full-path>/hades-mcp-headers <full-path>/mcp.token"}' --scope user
 ```
 
-Caution: the token on this command line ends up in your shell history and in
-Claude Code's own config file.
+If an entry named `hades` is there already, remove it first. This replaces the
+`--header` form, because `--header` puts the token on a command line and in Claude
+Code's settings file.
+
+The helper needs `sh`, `find` and `cat`. It refuses a token file that group or
+others have any permission on, or that holds more than one line. It then prints a
+reason on standard error and exits 1.
+
+The command above follows Claude Code's documentation. This repository has no
+record of a run of it against this endpoint, and some versions of Claude Code are
+reported not to send the helper's header. So make one tool call after you register
+it, and look for the `mcp tool call` line with the client's name.
 
 ## Protocol, Origin and shutdown behavior
 
