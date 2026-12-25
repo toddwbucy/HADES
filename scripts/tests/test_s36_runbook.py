@@ -1,5 +1,10 @@
 """The s36 runbook, read as text. Nothing of it is run here.
 
+One rule needs a shell: that a block parses at all. `bash -n` reads each block
+from a file in a temp folder and runs none of it. That proves the syntax and
+not the behaviour. It does not look inside a quoted text either, such as a
+command that a block hands to ssh.
+
 A runner writes each block of the deploy part to a file and starts that file
 (s36). A here-document inside a block would carry a second script through a
 shell, so the three host scripts are files in the repository, and no block may
@@ -10,16 +15,27 @@ proved.
 Each rule is a function with a small failing example of its own. A rule that
 was never seen to fail says nothing about the plan.
 """
+import importlib.util
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('check_runbook_block', ROOT / 'scripts' / 'check_runbook_block.py')
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+
 PLAN = ROOT / 'docs' / 'superpowers' / 'plans' / '2026-12-24-s36-deploy-g7.md'
 DEPLOY_HEADING = '## Deploy tasks'
 TASKS = tuple('D%d' % number for number in range(11))
 HOST_SCRIPTS = ('deploy/s36/rollback.sh', 'deploy/s36/switch.sh', 'deploy/s36/run.sh')
+SHELL_PATH = '/usr/bin:/bin'
+FIRST_LINE_SHELL = re.compile(rb'#!(/bin/sh|/bin/bash|/usr/bin/bash)')
 FENCE = re.compile(r'^[ \t>]*(`{3,}|~{3,})[ \t]*(\S*)')
 FIRST_LINE = 'set -euo pipefail'
 LABELS = ('**Gate:** go-ahead on the hub for this task.', '**Rollback:**', '**The owner is shown:**')
@@ -178,6 +194,105 @@ def commands_in_text(lines):
     return [text for text in code if text.startswith('sudo ') and text != 'sudo -n']
 
 
+def syntax_fault(shell, content):
+    """Say why `shell -n` does not take these bytes, or return None.
+
+    The shell gets no input and an environment with a PATH only. So no BASH_ENV,
+    SHELLOPTS or exported function of the caller can make it run something. What
+    the shell prints can hold a line of the file, so only its line number is told.
+    """
+    if shell is None:
+        return 'the shell is missing'
+    with tempfile.TemporaryDirectory() as folder:
+        file = os.path.join(folder, 'block')
+        with open(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
+            out.write(content)
+        try:
+            done = subprocess.run([shell, '-n', file], stdin=subprocess.DEVNULL, capture_output=True,
+                                  env={'PATH': SHELL_PATH}, cwd=folder, timeout=20)
+        except FileNotFoundError:
+            return 'the shell is missing'
+        except subprocess.TimeoutExpired:
+            return 'the shell did not end in time'
+    if done.returncode == 0 and not done.stderr:
+        return None
+    line = re.search(rb'block: (?:line )?([0-9]+):', done.stderr)
+    return 'exit %d, first complaint in line %s' % (done.returncode, line.group(1).decode() if line else 'unknown')
+
+
+def bash():
+    return shutil.which('bash', path=SHELL_PATH)
+
+
+def block_syntax_faults(plan, tasks):
+    """Return one text for each shell block that does not parse, and for each
+    task with no shell block. The blocks come from the checker's own finder."""
+    faults = []
+    for task in tasks:
+        blocks = check.blocks_of(plan, task)
+        if not blocks:
+            faults.append('task %s: no shell block was found' % task)
+        for block, nth, lines in blocks:
+            fault = syntax_fault(bash(), b'\n'.join(lines) + b'\n')
+            if fault:
+                faults.append('task %s, block %s, number %d: %s' % (task, block, nth, fault))
+    return faults
+
+
+class Syntax(unittest.TestCase):
+    """The syntax check itself, on made-up text."""
+    # Each holds the word "plum", which no message may repeat.
+    BROKEN = {'an open quote': b'echo "plum\n', 'a missing fi': b'if true; then\n  echo plum\n',
+              # bash only warns here and exits 0, so standard error must count.
+              'a here-document with no end': b'cat <<END\nplum\n'}
+
+    def plan(self, body):
+        return b'### Task D0: a\n- [ ] **Step 1: b**\n```bash\necho kiwi\n```\n```bash\n%s```\n### Task D1: c\n' % body
+
+    def test_a_good_text_passes(self):
+        self.assertIsNone(syntax_fault(bash(), b'if true; then\n  echo "plum"\nfi\n'))
+
+    def test_each_broken_text_fails_and_is_not_repeated(self):
+        for name, body in self.BROKEN.items():
+            with self.subTest(name=name):
+                fault = syntax_fault(bash(), body)
+                self.assertIsNotNone(fault)
+                self.assertNotIn('plum', fault)
+                self.assertNotIn('unknown', fault)
+
+    def test_a_broken_block_is_named_by_its_task_and_address(self):
+        for name, body in self.BROKEN.items():
+            with self.subTest(name=name):
+                faults = block_syntax_faults(self.plan(body), ['D0'])
+                self.assertEqual(len(faults), 1)
+                self.assertTrue(faults[0].startswith('task D0, block 1, number 2: '), faults)
+                self.assertNotIn('plum', faults[0])
+
+    def test_a_task_with_no_block_is_a_fault(self):
+        self.assertEqual(block_syntax_faults(self.plan(b'echo plum\n'), ['D0', 'D1']),
+                         ['task D1: no shell block was found'])
+
+    def test_a_missing_shell_is_a_fault(self):
+        self.assertEqual(syntax_fault(None, b'true\n'), 'the shell is missing')
+        self.assertEqual(syntax_fault('/nonexistent/bash', b'true\n'), 'the shell is missing')
+
+    def test_nothing_of_the_file_is_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder, 'marker')
+            # Without -n this one line makes the marker.
+            self.assertIsNone(syntax_fault(bash(), b': > "%s"\n' % os.fsencode(marker)))
+            self.assertFalse(marker.exists())
+
+    def test_nothing_of_the_caller_reaches_the_shell(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker, start = Path(folder, 'marker'), Path(folder, 'start')
+            start.write_text(': > "%s"\n' % marker)
+            with mock.patch.dict(os.environ, BASH_ENV=str(start), ENV=str(start), SHELLOPTS='verbose', BASHOPTS='extglob'):
+                # With SHELLOPTS=verbose the shell would print the line, and that would be a fault.
+                self.assertIsNone(syntax_fault(bash(), b'true\n'))
+            self.assertFalse(marker.exists())
+
+
 class Finders(unittest.TestCase):
     def test_each_form_of_a_here_document_is_found(self):
         for line in ('cat <<END', "tee f <<'END'", 'cat <<"END"', 'cat <<-END', 'cat << END',
@@ -303,6 +418,19 @@ class Runbook(unittest.TestCase):
 
     def test_no_root_command_stands_outside_a_block(self):
         self.assertEqual(commands_in_text(self.deploy), [])
+
+    def test_every_block_parses(self):
+        self.assertEqual(block_syntax_faults(PLAN.read_bytes(), TASKS), [])
+
+    def test_each_shipped_script_parses_in_the_shell_that_it_names(self):
+        folder = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'deploy' / 's36').glob('*.sh'))
+        self.assertEqual(folder, sorted(HOST_SCRIPTS))
+        for name in (*folder, 'deploy/client/hades-mcp-headers'):
+            with self.subTest(name=name):
+                content = (ROOT / name).read_bytes()
+                named = FIRST_LINE_SHELL.fullmatch(content.split(b'\n', 1)[0])
+                self.assertIsNotNone(named, 'the first line names no shell that is known here')
+                self.assertIsNone(syntax_fault(named.group(1).decode(), content))
 
     def test_the_host_scripts_are_files_that_task_d3_names(self):
         task = '\n'.join(task_part(self.deploy, 'D3'))
