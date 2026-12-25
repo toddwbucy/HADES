@@ -511,8 +511,8 @@ pub struct DbSchemaInitParams {
     /// `hades_schema` collection with metadata only and no edge definitions.
     pub seed: String,
     /// Replace a `hades_schema` that already holds documents. Without it a
-    /// populated schema is refused, because replacing it truncates the collection
-    /// and with it every edge definition and graph registration (#193).
+    /// populated schema is refused, because replacing it removes every edge
+    /// definition and graph registration (#193). Palette rows are kept (s52).
     ///
     /// Only the admin CLI sets this: `service::handle_request` refuses it on
     /// every daemon transport, so neither the Unix socket nor MCP can wipe a
@@ -7712,7 +7712,8 @@ mod handlers {
     /// Seeding a populated schema would replace its edge definitions and graph
     /// registrations with the seed's, and production data has no backup, so a
     /// schema that already holds documents is refused unless `force` is set
-    /// (#193). A missing or empty collection is seeded as before.
+    /// (#193). A missing or empty collection is seeded as before. Palette rows
+    /// are kept in every case (s52).
     pub async fn schema_init(
         pool: &ArangoPool,
         seed: &str,
@@ -7766,18 +7767,33 @@ mod handlers {
             )));
         }
 
-        // Truncate only on an explicit replace. The unforced path never
-        // truncates, so a writer racing the count above cannot turn it into a
-        // wipe of the collection.
+        // Remove only on an explicit replace. The unforced path never removes,
+        // so a writer racing the count above cannot turn it into a wipe of the
+        // collection.
+        //
+        // Not a truncate, because palettes are rows of this collection too
+        // (s52). A workspace names its palette by name and version, and g10
+        // promises that the row stays, so a new schema must not take it along.
+        // A row with no `schema_type` compares as null and is removed.
+        let mut replaced = 0;
         if force && existing > 0 {
-            let truncate_path = "collection/hades_schema/truncate";
-            pool.writer()
-                .put(truncate_path, &json!({}))
-                .await
-                .map_err(|e| HandlerError::Query {
-                    context: "truncate hades_schema before seed".into(),
-                    source: e,
-                })?;
+            let removed = query::query_single(
+                pool,
+                "LET removed = (FOR d IN hades_schema FILTER d.schema_type != \"palette\" \
+                 REMOVE d IN hades_schema RETURN 1) RETURN LENGTH(removed)",
+                None,
+                query::ExecutionTarget::Writer,
+            )
+            .await
+            .and_then(|count| {
+                count.as_ref().and_then(Value::as_u64).ok_or_else(|| {
+                    crate::db::ArangoError::Request("the removal answered no count".into())
+                })
+            });
+            replaced = removed.map_err(|e| HandlerError::Query {
+                context: "remove the old schema from hades_schema before seed".into(),
+                source: e,
+            })?;
         }
 
         // Insert seed documents.
@@ -7805,7 +7821,7 @@ mod handlers {
             "command": "db.schema.init",
             "seed": seed,
             "documents_written": result.created + result.updated,
-            "documents_replaced": if force { existing } else { 0 },
+            "documents_replaced": replaced,
             "errors": result.errors,
         }))
     }
@@ -8292,6 +8308,50 @@ mod tests {
         assert_eq!(
             result["schema_fields"],
             serde_json::json!(["_key", "text", "title"])
+        );
+    }
+
+    /// s52: `--force` sends one removal that leaves palette rows, reports the
+    /// count that the removal answers, and does not seed when it answers none.
+    #[tokio::test]
+    async fn a_forced_schema_init_removes_all_but_the_palettes() {
+        use cursor_mock::{Mock, Reply};
+        let before = || {
+            vec![
+                Reply::page(serde_json::json!({"result":[{"name":"hades_schema","type":2}]})),
+                Reply::page(serde_json::json!({"count":9})),
+            ]
+        };
+        let mut replies = before();
+        replies.extend([
+            Reply::page(serde_json::json!({"result":[7],"hasMore":false})),
+            Reply::page(serde_json::json!({"error":false,"created":1,"updated":0,"errors":0})),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let result = handlers::schema_init(&mock.pool, "empty", true)
+            .await
+            .unwrap();
+        assert_eq!(result["documents_replaced"], 7);
+        mock.event("GET collection").await;
+        mock.event("GET collection/hades_schema/count").await;
+        let removal = mock.event("POST cursor").await;
+        let aql = removal["query"].as_str().unwrap();
+        assert!(
+            aql.contains("FILTER d.schema_type != \"palette\" REMOVE d IN hades_schema"),
+            "{aql}"
+        );
+
+        let mut replies = before();
+        replies.push(Reply::page(
+            serde_json::json!({"result":[],"hasMore":false}),
+        ));
+        let mock = Mock::new(replies).await;
+        let error = handlers::schema_init(&mock.pool, "empty", true)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("remove the old schema"),
+            "{error}"
         );
     }
 

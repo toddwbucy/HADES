@@ -197,7 +197,8 @@ enum Commands {
     #[command(subcommand)]
     GraphEmbed(GraphEmbedCmd),
 
-    /// Declarative schema operations — apply YAML schema files at bootstrap.
+    /// Declarative schema operations — apply YAML schema files at bootstrap, and
+    /// palette files at any time.
     ///
     /// Distinct from `db schema {init,list,show,version}` which inspects
     /// the live `hades_schema` collection. See `docs/declarative-schema.md`.
@@ -801,6 +802,11 @@ fn run() -> anyhow::Result<()> {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
+        }
+        Commands::Schema(SchemaCmd::Palette { file, default }) => {
+            init_tracing();
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(commands::schema::run_palette(&config, &file, default))
         }
         Commands::Daemon {
             socket,

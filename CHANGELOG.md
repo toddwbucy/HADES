@@ -24,6 +24,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   each with a label, a color, a meaning and one of four commit effects.
   `hades_core::palette` checks a palette file and refuses a broken one whole,
   with the reason.
+- `hades --db <name> schema palette <file> [--default]` (s52) adds a palette file
+  to a database as a row of `hades_schema`. The kinds of a version never change.
+  The first palette of a database is its default, and `--default` moves the
+  mark. A database holds at most 50. It is in the CLI only. See
+  `docs/declarative-schema.md`, section 4.2.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -499,6 +504,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- `hades db schema init --force` keeps palette rows (s52). It removes every other
+  row of `hades_schema` as before, and `documents_replaced` counts only what it
+  removed.
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check

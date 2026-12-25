@@ -7,9 +7,12 @@
 //! So a new palette is a new file, and no code changes with it.
 //!
 //! [`read_file`] and [`parse`] return a palette only when [`check()`] passes it.
-//! Nothing here writes, and nothing here reads a database.
+//! [`apply()`] checks again and stores the palette as a row of a database, and
+//! [`held()`] reads the rows back. No transport reaches [`apply()`]: only the
+//! person on the backend host adds a palette.
 
 mod check;
+mod rows;
 
 use std::fmt;
 use std::io::Read;
@@ -19,6 +22,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use check::check;
+pub use rows::{Applied, Held, MAX_PALETTES, apply, held};
+
+use crate::db::ArangoError;
 
 /// The largest palette file. Seven kinds at their longest texts are far below
 /// it, so it only stops a file that is no palette.
@@ -138,11 +144,14 @@ pub enum Field {
 /// Why a palette is not taken.
 #[derive(Debug, thiserror::Error)]
 pub enum PaletteError {
-    /// The palette breaks a rule. The text is the whole reason.
+    /// The palette breaks a rule, or the database does not take it. The text is
+    /// the whole reason.
     #[error("{0}")]
     Refused(String),
     #[error("the palette file cannot be read: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Database(#[from] ArangoError),
 }
 
 /// Read at most [`MAX_FILE_BYTES`], parse, check. Nothing is written.
