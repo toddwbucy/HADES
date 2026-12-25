@@ -19,6 +19,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Which marks are new, and what a key means, as two viewer scripts (g10 step
+  4): `web/arrivals.js` counts the marks an agent added or answered since a
+  document was opened, by name, and steps over them in text order.
+  `web/keys.js` turns a key press into an action. No page loads them yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
