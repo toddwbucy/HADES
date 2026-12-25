@@ -1749,8 +1749,8 @@ async fn a_request_with_no_connection_fact_counts_as_no_certificate() {
     assert_eq!(callers(&fake), ["gamma"]);
 }
 
-/// A writer into one shared buffer, for the test below.
-struct LogLines(Arc<Mutex<Vec<u8>>>);
+/// A writer into one shared buffer, for the tests that read what is logged.
+pub(in crate::commands) struct LogLines(pub Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogLines {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

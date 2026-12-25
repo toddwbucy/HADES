@@ -368,6 +368,16 @@ pub fn policy_for(
         // to one database sees that database's pictures (g13 step 2).
         if let DatabaseScope::Own(Some(own)) = &policy.database_scope {
             policy.user_files = files.for_database(own);
+            // The clients file is held to the same names, so this is for the day
+            // on which the two rules differ. Neither the name nor a path is
+            // logged: the name was refused because it may be no plain name.
+            if policy.user_files.is_none() {
+                tracing::warn!(
+                    client = %client.name,
+                    "MCP client gets no folder for uploaded files: its database name cannot \
+                     name one"
+                );
+            }
         }
         let home = policy.user_files.as_ref().map(|files| files.home());
         policy.attach_roots.extend(home);
@@ -926,6 +936,36 @@ mod tests {
                 // The others' folders are closed to it all the same.
                 assert_eq!(policy.closed_dir.as_deref(), Some(files.dir()));
             }
+        }
+    }
+
+    #[test]
+    fn a_database_name_that_makes_no_folder_is_logged_with_its_client() {
+        use crate::commands::mcp_server::protocol_tests::LogLines;
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogLines(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in `mcp_protocol_tests`: with one subscriber alone, another test's
+        // thread could decide that the line is off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let (_tmp, files) = user_files();
+        let mut odd = client("laptop", ClientTier::Read);
+        odd.arango_user = Some("alpha".into());
+        odd.default_db = Some("../beta_kb".into());
+        let policy = policy_for(&endpoint_with_provisioning(), &odd, Some(&files)).unwrap();
+        assert_eq!(policy.user_files, None);
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN") && logged.contains("client=laptop"),
+            "{logged}"
+        );
+        for hidden in ["beta_kb", files.dir().to_str().unwrap()] {
+            assert!(!logged.contains(hidden), "{logged}");
         }
     }
 

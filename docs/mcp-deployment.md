@@ -415,8 +415,13 @@ when:
 - it overlaps an `--mcp-ingest-root` or an `--mcp-attach-root`: one inside the other
   or the same folder, with links resolved. A root that the other settings leave
   unused counts too
+- one of those roots cannot be resolved, for example because its links run in a loop
+  or the daemon's user may not enter a folder on the way. A root that does not exist
+  yet is no such case
 
-Startup also removes the unfinished uploads of each account client.
+Startup also removes the unfinished uploads of each account client, once the endpoint
+holds its address and before it serves a request. A second daemon that is started on
+the same address fails before that.
 
 An upload past a limit is refused with `UPLOAD_REFUSED` and a reason: `too_large` for
 the file, `quota` for the user, `no_space` for the reserve. Toward the user's limit a

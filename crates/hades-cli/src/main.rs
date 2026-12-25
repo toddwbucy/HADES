@@ -307,10 +307,11 @@ enum Commands {
         ///
         /// `db_figure` reads a stored figure's source file off the daemon's
         /// filesystem, so only files that canonicalize to somewhere inside one
-        /// of these are served. Defaults to the `--mcp-ingest-root` list. With
-        /// neither given, the endpoint serves no picture. A database ingested
-        /// from a folder outside these still lists its figures, but
-        /// `db_figure` refuses them with `outside_attach_root`.
+        /// of these are served. Defaults to the `--mcp-ingest-root` list. A client
+        /// with its own part of `--mcp-user-files-dir` also gets the pictures in
+        /// that part. With neither root given, the endpoint serves no other
+        /// picture. A database ingested from a folder outside these still lists
+        /// its figures, but `db_figure` refuses them with `outside_attach_root`.
         #[arg(
             long = "mcp-attach-root",
             env = "HADES_MCP_ATTACH_ROOTS",

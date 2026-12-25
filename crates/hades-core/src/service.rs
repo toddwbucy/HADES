@@ -276,8 +276,10 @@ impl ConnectionPolicy {
     /// A local admin transport with no attach roots named is unrestricted,
     /// like its empty provisioning limits: the operator on that socket could
     /// read the file with the CLI. Every other policy gets exactly its roots,
-    /// and an empty list permits nothing, so a network endpoint started with
-    /// neither `--mcp-attach-root` nor `--mcp-ingest-root` serves no picture.
+    /// and an empty list permits nothing. So on a network endpoint started with
+    /// neither `--mcp-attach-root` nor `--mcp-ingest-root`, a client sees no
+    /// picture but those in its own folder of uploaded files, which the
+    /// transport adds to that client's roots (g13 step 2).
     ///
     /// With a `closed_dir`, a root that leads into it gives this user's own
     /// folder at most, and never another user's (g13 step 2).

@@ -266,8 +266,12 @@ impl UserFiles {
         self.database == database
     }
 
-    /// Remove unfinished uploads, and say how many. For daemon start, when none
+    /// Remove unfinished uploads, and say how many. For daemon start, when the
+    /// endpoint has its address and serves nothing yet, so that none of its own
     /// can be running. It makes no folder when there is none.
+    ///
+    /// It blocks, and waits up to [`LOCK_WAIT`] for another process that has the
+    /// folder locked.
     pub fn clear_unfinished(&self) -> io::Result<u64> {
         let text = |refusal: Refusal| io::Error::other(refusal.detail);
         match self.open_existing().map_err(text)? {

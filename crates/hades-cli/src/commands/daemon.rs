@@ -25,6 +25,7 @@ use tokio::time::timeout;
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::DaemonResponse;
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_server;
@@ -67,7 +68,8 @@ pub struct McpOptions {
     pub provision_ingest_roots: Vec<std::path::PathBuf>,
     /// Directories `db_figure` may read a picture's source file from
     /// (`--mcp-attach-root`). Empty means the ingest roots; with those empty
-    /// too, the endpoint serves no picture.
+    /// too, a client sees only the pictures in its own part of `user_files`,
+    /// and one without a part sees none.
     pub attach_roots: Vec<std::path::PathBuf>,
     /// Where the files that users upload are kept (g13 step 2). `None` keeps
     /// none.
@@ -163,7 +165,8 @@ fn mcp_policy(opts: &McpOptions) -> Result<ConnectionPolicy> {
     // (design section 8): a picture an agent could have ingested is one it may
     // see. This holds for every policy above, the agent-only one included.
     // With neither flag the list is empty, which on this transport permits no
-    // picture at all.
+    // picture. `policy_for` then adds a client's own folder of uploaded files to
+    // that client's list (g13 step 2).
     //
     // Blank entries are dropped first: a bare `--mcp-attach-root=` or an empty
     // `HADES_MCP_ATTACH_ROOTS=` is one empty value after clap's delimiter, and
@@ -296,6 +299,9 @@ struct PreparedMcp {
     app: axum::Router,
     tls: Arc<rustls::ServerConfig>,
     shutdown: mcp_server::EndpointShutdown,
+    /// Each client's folder for uploaded files, to be cleared of unfinished ones
+    /// when the address is bound (g13 step 2).
+    user_files: Vec<(String, UserFiles)>,
 }
 
 /// The folder for the files that users upload, checked against every shared
@@ -322,8 +328,7 @@ fn user_files_root(opts: &McpOptions) -> Result<Option<UserFilesRoot>> {
 /// policy, clients file, client accounts and their password files, Origin
 /// allowlist, endpoint policy, the folder for uploaded files, each client's
 /// tier and login, and the TLS pair, then the app. Any failure stops daemon
-/// startup here, so a
-/// misconfigured endpoint never listens.
+/// startup here, so a misconfigured endpoint never listens. It writes nothing.
 fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let addr: std::net::SocketAddr = opts
         .bind
@@ -403,9 +408,22 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         gate,
         shutdown.rmcp_token(),
     )?;
-    // g13 step 2: no upload can be under way yet. Last, so that a start that is
-    // refused above has removed nothing. One user's unusable folder is that
-    // user's trouble and stops neither the others nor the daemon.
+    Ok(PreparedMcp {
+        addr,
+        app,
+        tls,
+        shutdown,
+        user_files,
+    })
+}
+
+/// Remove what uploads left unfinished when the daemon last stopped (g13 step
+/// 2). One user's unusable folder is that user's trouble and stops neither the
+/// others nor the daemon.
+///
+/// It blocks, for up to 10 seconds at each folder that another process has
+/// locked.
+fn clear_unfinished_uploads(user_files: Vec<(String, UserFiles)>) {
     for (client, files) in user_files {
         match files.clear_unfinished() {
             Ok(0) => {}
@@ -417,12 +435,6 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
             }
         }
     }
-    Ok(PreparedMcp {
-        addr,
-        app,
-        tls,
-        shutdown,
-    })
 }
 
 async fn run_inner(
@@ -446,10 +458,18 @@ async fn run_inner(
                 app,
                 tls,
                 shutdown,
+                user_files,
             } = prepare_mcp(&config, opts)?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
+            // g13 step 2: only now. A second daemon that is started by mistake
+            // fails at the bind, and before it the uploads of the running one
+            // would be taken for left over. Nothing is served until this is done,
+            // so no upload of this daemon can be under way.
+            tokio::task::spawn_blocking(move || clear_unfinished_uploads(user_files))
+                .await
+                .context("removing unfinished uploads failed")?;
             let task = tokio::spawn(mcp_server::serve_app(
                 listener,
                 tls,
@@ -916,8 +936,8 @@ mod tests {
     /// g13 step 2: a daemon that stopped during an upload leaves an unfinished
     /// file, which nobody would go on with. A finished copy stays, no folder is
     /// made, and one unusable folder does not stop the others or the start.
-    #[test]
-    fn unfinished_uploads_are_removed_at_startup() {
+    #[tokio::test]
+    async fn unfinished_uploads_are_removed_once_the_address_is_bound() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -965,10 +985,30 @@ mod tests {
         let prepared = prepare_mcp(&config, opts.clone());
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
         let beta = files.join("beta_kb/home");
+        assert!(beta.join(&part).exists(), "removed before the bind");
+        clear_unfinished_uploads(prepared.unwrap().user_files);
         assert!(beta.join(&copy).exists());
         assert!(!beta.join(&part).exists());
         assert!(files.join("alpha_kb/home").join(&part).exists());
         assert!(!files.join("gamma_kb").exists());
+
+        // Another daemon holds the address, and the upload may be its own.
+        std::fs::write(beta.join(&part), "unfinished").unwrap();
+        // Both starts end at this socket path at the latest.
+        let not_a_socket = dir.path().join("hades.sock");
+        std::fs::write(&not_a_socket, "x").unwrap();
+        let start = |opts| run_inner(&config, not_a_socket.to_str(), Some(opts));
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taken = opts.clone();
+        taken.bind = other.local_addr().unwrap().to_string();
+        let error = format!("{:#}", start(taken).await.unwrap_err());
+        assert!(error.contains("failed to bind MCP endpoint"), "{error}");
+        assert!(beta.join(&part).exists());
+        // With an address of its own it clears them.
+        let error = format!("{:#}", start(opts.clone()).await.unwrap_err());
+        assert!(error.contains("not a Unix socket"), "{error}");
+        assert!(!beta.join(&part).exists());
+        assert!(beta.join(&copy).exists());
 
         // A folder that breaks a rule stops the start.
         mode(&files, 0o755);

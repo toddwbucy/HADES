@@ -337,7 +337,8 @@ dispatch:
 - On the Unix socket, a local admin connection may read any path.
 - The MCP endpoint may read only files that canonicalize to somewhere inside an
   `--mcp-attach-root` folder. That list defaults to the `--mcp-ingest-root`
-  list. With neither flag, every figure is refused.
+  list. A client with its own folder of uploaded files also gets the pictures in
+  that folder (g13 step 2). With neither flag, every other figure is refused.
 
 A picture that cannot be returned fails with `FIGURE_REFUSED`. The message
 starts with one of these reasons, then `: `, then the figure key and its

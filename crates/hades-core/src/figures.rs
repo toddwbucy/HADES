@@ -616,9 +616,9 @@ pub async fn fetch_embedded_figure(
     // The extractor opens the path again, so a file swapped in between would
     // be converted in its place. That cannot show anything new: the only
     // bytes returned are a crop whose SHA-256 is the stored `image_sha256`,
-    // checked below, so a swap yields the stored picture or `changed`. The
-    // attach roots are operator folders no agent writes to, as for the other
-    // figure kinds (s28 security review).
+    // checked below, so a swap yields the stored picture or `changed` (s28
+    // security review). Who can swap a file there is said in
+    // `fetch_file_figure_blocking`.
     let to_hash = resolved.clone();
     let read_until = deadline.into_std();
     let hashed = tokio::time::timeout_at(
@@ -963,8 +963,11 @@ fn fetch_file_figure_blocking(
 
     // Open what was checked, not the stored path: `resolved` has no symlink
     // left in it. Someone able to write inside an attach root could still
-    // swap a component between the check and the open, but the attach roots
-    // are operator folders that no agent writes to. `open_checked` narrows
+    // swap a component between the check and the open. The shared roots are
+    // operator folders that no agent writes to. In a user's own folder only the
+    // daemon writes, and what a client uploads becomes a plain file under a map
+    // key: a client can neither place a link there nor name one of the folders
+    // on the way (g13 step 2). `open_checked` narrows
     // that window for the final component (`O_NOFOLLOW`) and for a FIFO
     // swapped in after the stat (`O_NONBLOCK`).
     let file = open_checked(&resolved)?;

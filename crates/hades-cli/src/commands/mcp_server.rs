@@ -4216,4 +4216,4 @@ mod memory_benchmark;
 
 #[cfg(test)]
 #[path = "mcp_protocol_tests.rs"]
-mod protocol_tests;
+pub(super) mod protocol_tests;
