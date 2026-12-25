@@ -1221,6 +1221,19 @@ edge_definitions:
     const CODEBASE_YAML: &str = include_str!("../../../config/schemas/codebase.yaml");
     const HOME_YAML: &str = include_str!("../../../config/schemas/home.yaml");
 
+    /// A document's figures are listed with one `db.lookup`, and that refuses a
+    /// field without an index (g10 step 1, s51).
+    #[test]
+    fn both_schema_files_index_figures_by_document() {
+        for (name, yaml) in [("codebase.yaml", CODEBASE_YAML), ("home.yaml", HOME_YAML)] {
+            let file = parse(yaml).unwrap();
+            let figures = file.collections.iter().find(|c| c.name == "figures");
+            let figures = figures.unwrap_or_else(|| panic!("{name} does not declare figures"));
+            assert_eq!(figures.collection_type, CollectionType::Document, "{name}");
+            assert_eq!(figures.lookup_fields, ["parent_key"], "{name}");
+        }
+    }
+
     #[test]
     fn home_yaml_parses_and_validates() {
         let file = parse(HOME_YAML).unwrap();

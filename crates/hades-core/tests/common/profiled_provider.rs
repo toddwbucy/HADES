@@ -139,7 +139,7 @@ impl Fixture {
             .iter()
             .any(|(name, _)| *name == "codebase_files");
         if code {
-            // Exercise the actual schema owner, including ontology and all nine
+            // Exercise the actual schema owner, including ontology and all ten
             // lookup indexes, instead of provisioning a test-only approximation.
             let schema = hades_core::schema_apply::parse(include_str!(
                 "../../../../config/schemas/codebase.yaml"
