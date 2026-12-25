@@ -459,10 +459,13 @@ def change(root: Arango, method: str, path: str, body: dict, expected: tuple[int
     return status
 
 
-def set_grant(root: Arango, account: str, database: str, grant: str) -> None:
+def grant_path(account: str, database: str) -> str:
     """`database` may be *, the wildcard. In the path it has to be %2A."""
-    change(root, "PUT", f"/_api/user/{quote(account, safe='')}/database/{quote(database, safe='')}",
-           {"grant": grant}, (200,))
+    return f"/_api/user/{quote(account, safe='')}/database/{quote(database, safe='')}"
+
+
+def set_grant(root: Arango, account: str, database: str, grant: str) -> None:
+    change(root, "PUT", grant_path(account, database), {"grant": grant}, (200,))
 
 
 # --- tools ------------------------------------------------------------------
@@ -1856,8 +1859,8 @@ def create_copy(root: Arango, new: str) -> None:
         raise ChangeError(f"ArangoDB answered {status} to POST /_api/database")
 
 
-def close_copy(root: Arango, new: str, accounts: list[str]) -> list[str]:
-    """Shut the accounts out of the copy. Returns them when each one is.
+def close_copy(root: Arango, new: str, accounts: list[str]) -> None:
+    """Shut the accounts out of the copy. ChangeError unless the server took every grant.
 
     An explicit `none`, because the shared account has rw on _system, and that
     opens every database without a grant of its own (s33).
@@ -1872,7 +1875,27 @@ def close_copy(root: Arango, new: str, accounts: list[str]) -> list[str]:
             last = describe(error)
     if failed:
         raise ChangeError(f"{new!r} could not be closed to {', '.join(map(repr, failed))}: {last}")
-    return accounts
+
+
+def confirm_closed(root: Arango, new: str, accounts: list[str], closed_to: list[str]) -> None:
+    """Read each grant back, and add the accounts the server holds at `none` to closed_to.
+
+    The report must say what the server holds, not what was asked of it (s33).
+    A ChangeError names the accounts that were not confirmed, and shows nothing
+    of the answers. closed_to is filled as the answers come, so that a stop half
+    way still finds what is known.
+
+    The limit: this shows that the grant took. That `none` shuts out an account
+    with rw on _system is proven by check 10 of the contract in CI, not here.
+    """
+    for account in accounts:
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            status, answer = root.request("GET", grant_path(account, new))
+            if status == 200 and answer.get("result") == "none":
+                closed_to.append(account)
+    unsure = [account for account in accounts if account not in closed_to]
+    if unsure:
+        raise ChangeError(f"ArangoDB did not confirm that {new!r} is closed to {', '.join(map(repr, unsure))}")
 
 
 def load_dump(cfg: Config, password: str, backup: Backup, new: str) -> None:
@@ -1952,13 +1975,25 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
     return {"collections": collections, "differences": differences, "warnings": warnings}
 
 
-def what_is_left(new: str, made: bool, closed_to: list[str] | None, allowed: list[str]) -> str:
-    """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118)."""
+def what_is_left(new: str, made: bool, granted: list[str] | None, closed_to: list[str],
+                 allowed: list[str]) -> str:
+    """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118).
+
+    `granted`: the accounts whose `none` the server took, or None before it took
+    them all. `closed_to`: those of them that it then confirmed. Nothing is
+    loaded before the two are the same.
+    """
     if not made:
         return (f"The copy {new!r} may be there, empty and closed to nobody. "
                 "If it is there, a person removes it by hand.")
-    state = ("is empty and was not closed to every account" if closed_to is None
-             else f"is closed to every account but {' and '.join(allowed)}")
+    if granted is None:
+        state = "is empty and was not closed to every account"
+    elif granted != closed_to:
+        state = "is empty and is not confirmed as closed to every account"
+        if closed_to:
+            state += f"; the server confirms only {', '.join(map(repr, closed_to))}"
+    else:
+        state = f"is closed to every account but {' and '.join(allowed)}"
     return f"The copy {new!r} is left as it is. It {state}; a person removes it by hand."
 
 
@@ -1980,7 +2015,8 @@ def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     # A tool that is missing or of another version, found out later, would cost
     # the person a copy to remove (s33).
     check_versions(server_version(root), "arangorestore", tool_version("arangorestore"))
-    made, closed_to, allowed = False, None, ["root"]
+    made, granted, allowed = False, None, ["root"]
+    closed_to: list[str] = []
     try:
         create_copy(root, new)
         # A stop that lands right here finds "may be there", which is true (s33).
@@ -1988,19 +2024,22 @@ def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
         accounts = list_accounts(root)
         # The backup account keeps its access, and is named only when it exists.
         allowed = [name for name in dict.fromkeys(("root", cfg.user)) if name in accounts]
-        closed_to = close_copy(root, new, [name for name in accounts if name not in allowed])
+        others = [name for name in accounts if name not in allowed]
+        close_copy(root, new, others)
+        granted = others
+        confirm_closed(root, new, others, closed_to)
         load_dump(cfg, password, backup, new)
         found = compare_copy(root, new, manifest)
     except BaseException as error:
         if isinstance(error, Refused) and not made:
             raise
         # A stop too, and a refused question: by now this is a failure.
-        raise ChangeError(f"{describe(error)}. {what_is_left(new, made, closed_to, allowed)}") from None
+        raise ChangeError(f"{describe(error)}. {what_is_left(new, made, granted, closed_to, allowed)}") from None
     data = {"database": args.database, "restored_as": new, "run": backup.run, **found, "closed_to": closed_to}
     if found["differences"]:
         # The tool ended well and the copy is still not the backup (s33).
         log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. "
-            + what_is_left(new, made, closed_to, allowed))
+            + what_is_left(new, made, granted, closed_to, allowed))
         return False, data
     log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
     log("Only root can open it" + (f", and {cfg.user} can read it." if len(allowed) > 1 else "."))

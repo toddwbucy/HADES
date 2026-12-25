@@ -314,8 +314,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     fx.users[parts[2]] = body["passwd"]
                 return 200, {"user": parts[2], "active": True}
             if len(parts) == 5 and parts[3] == "database" and method == "PUT":
-                fx.grant_map[(parts[2], parts[4])] = body["grant"]
+                if (parts[2], parts[4]) not in fx.ignored_grants:
+                    fx.grant_map[(parts[2], parts[4])] = body["grant"]
                 return 200, {parts[4]: body["grant"]}
+            if len(parts) == 5 and parts[3] == "database" and method == "GET":
+                # The account's own grant on the database, else its wildcard.
+                wildcard = fx.grant_map.get((parts[2], "*"), "none")
+                return 200, {"result": fx.grant_map.get((parts[2], parts[4]), wildcard)}
         if parts[0] == "_db" and len(parts) >= 4 and method == "GET":
             content = fx.databases().get(parts[1])
             if content is None:
@@ -374,6 +379,8 @@ class Fixture:
         # as (status, body), and the calls it carries out but never answers.
         self.forced: dict[tuple[str, str], tuple[int, dict]] = {}
         self.unanswered: set[tuple[str, str]] = set()
+        # Grants, as (account, database), that it says it set and does not.
+        self.ignored_grants: set[tuple[str, str]] = set()
         self.lock = threading.RLock()
 
         self.bin.mkdir(mode=0o700)

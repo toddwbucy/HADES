@@ -2906,6 +2906,94 @@ class RestoreTest(RootCommandTest):
         self.assert_copy_is_left(text, closed=False)
         self.assertEqual(self.loads(), [])
 
+    def held_grant(self, account, database="alpha_check"):
+        return "GET", f"/_api/user/{account}/database/{database}"
+
+    def assert_not_confirmed(self, done, open_to, closed_to=()):
+        """Stopped before the load. Only what the server confirmed is called closed."""
+        text = self.error(done)
+        names = ", ".join(map(repr, open_to))
+        self.assertTrue(text.startswith(f"ArangoDB did not confirm that 'alpha_check' is closed to {names}. "), text)
+        self.assertIn("The copy 'alpha_check' is left as it is. It is empty and is not confirmed as closed "
+                      "to every account", text)
+        self.assertIn("a person removes it by hand", text)
+        self.assertNotIn("is closed to every account but", text)
+        confirmed = ", ".join(map(repr, closed_to))
+        self.assertEqual(f"the server confirms only {confirmed};" in text, bool(closed_to), text)
+        self.assertEqual("confirms only" in text, bool(closed_to), text)
+        self.assertNotIn("closed_to", self.fx.data(done))
+        self.assertEqual(self.loads(), [])
+        self.assertEqual(self.fx.databases()["alpha_check"], {"collections": {}, "graphs": []})
+        self.assertEqual([r for r in self.fx.requests() if r["method"] == "DELETE"], [])
+        for secret in (self.fx.root_password, self.fx.password):
+            self.assertFalse(secret in done.stdout + done.stderr, "a password was printed")
+
+    def test_grants_the_server_did_not_apply_stop_the_restore(self):
+        for account in ("hades", "laptop"):
+            self.fx.grant_map[(account, "*")] = "rw"
+            self.fx.ignored_grants.add((account, "alpha_check"))
+        self.assert_not_confirmed(self.restore(), ["hades", "laptop"])
+        self.assertIn(("PUT", "/_api/user/hades/database/alpha_check"), self.writes())
+
+    def test_only_the_account_the_server_confirms_is_called_closed(self):
+        self.fx.grant_map[("hades", "*")] = "rw"
+        self.fx.ignored_grants.add(("hades", "alpha_check"))
+        # hades comes first, so laptop is asked for after a failure.
+        self.assert_not_confirmed(self.restore(), ["hades"], ["laptop"])
+
+    def test_a_grant_that_cannot_be_read_back_stops_the_restore(self):
+        for status in (500, 404, 401):
+            with self.subTest(status=status):
+                self.fx = self.fixture()
+                # An error with a `result` of none is still an error.
+                self.fx.forced[self.held_grant("laptop")] = (status, {"result": "none", "errorMessage": "fake detail"})
+                done = self.restore()
+                self.assert_not_confirmed(done, ["laptop"], ["hades"])
+                self.assertNotIn("fake detail", done.stdout + done.stderr)
+        self.fx = self.fixture()
+        self.fx.unanswered.add(self.held_grant("laptop"))
+        self.assert_not_confirmed(self.restore(), ["laptop"], ["hades"])
+
+    def test_a_read_back_without_a_usable_grant_stops_the_restore(self):
+        for answer in ({}, {"result": None}, {"result": "ro"}, {"result": "undefined"}, {"result": ["none"]},
+                       {"result": {"alpha_check": "none"}}, {"alpha_check": "none"}, {"result": "None"}):
+            with self.subTest(answer=answer):
+                self.fx = self.fixture()
+                self.fx.forced[self.held_grant("laptop")] = (200, answer)
+                self.assert_not_confirmed(self.restore(), ["laptop"], ["hades"])
+
+    def test_a_stop_during_the_read_back_does_not_call_the_copy_closed(self):
+        tool = load_tool()
+        real = tool.Arango.request
+
+        def stopped(arango, method, path, body=None):
+            if (method, path) == self.held_grant("laptop"):
+                raise KeyboardInterrupt
+            return real(arango, method, path, body)
+
+        with mock.patch.object(tool.Arango, "request", stopped):
+            text = self.error(self.restore(tool=tool))
+        self.assertIn("stopped before it finished", text)
+        self.assertIn("is empty and is not confirmed as closed to every account; the server confirms only 'hades';",
+                      text)
+        self.assertEqual(self.loads(), [])
+
+    def test_every_grant_is_set_then_read_back_then_the_dump_is_loaded(self):
+        self.fx.users["a/b c%"] = None
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        accounts = ["a%2Fb%20c%25", "hades", "laptop"]
+        about = [r for r in self.fx.requests() if r["path"].endswith("/database/alpha_check")]
+        self.assertEqual([(r["method"], r["path"]) for r in about],
+                         [(method, f"/_api/user/{account}/database/alpha_check")
+                          for method in ("PUT", "GET") for account in accounts])
+        [load] = self.loads()
+        self.assertLess(max(r["time"] for r in about), load["time"])
+        held = [account for (account, database), grant in self.fx.grants().items()
+                if database == "alpha_check" and grant == "none"]
+        self.assertEqual(self.fx.data(done)["closed_to"], sorted(held))
+        self.assertEqual(sorted(held), ["a/b c%", "hades", "laptop"])
+
     def test_a_list_of_accounts_that_cannot_be_used_stops_the_restore(self):
         for number, answer in enumerate(((500, {}), (200, {}), (200, {"result": []}),
                                          (200, {"result": [{"user": "root"}, {"name": "laptop"}]}),
