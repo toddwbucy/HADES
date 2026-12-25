@@ -380,6 +380,61 @@ schema applied before is one of them.
 The two map relations are not in the file's `relation_order`, so a graph load
 and training do not see the map.
 
+#### Each user's own folder
+
+The endpoint can keep a copy of each file that a user chose and uploaded. Each
+client with an account and a `default_db` has its own folder for them:
+
+```text
+<user files dir>/      the operator makes it: the daemon's Unix user, mode 0700
+  <default_db>/        the daemon makes the rest, folders 0700 and files 0600
+    lock
+    home/
+      <key>            one kept copy, under the key of its row in the home map
+      <key>.part       an upload under way
+```
+
+Four settings, each with its flag and its environment variable. The first needs
+`--mcp-bind`, and the other three need the first:
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `--mcp-user-files-dir` | `HADES_MCP_USER_FILES_DIR` | none | the folder, an absolute path. Without it no file is kept |
+| `--mcp-user-file-max-mib` | `HADES_MCP_USER_FILE_MAX_MIB` | 256 | the largest file, 1 to 512 MiB |
+| `--mcp-user-files-max-mib` | `HADES_MCP_USER_FILES_MAX_MIB` | 20480 | the most that one user's files hold together, 1 MiB or more |
+| `--mcp-user-files-reserve-mib` | `HADES_MCP_USER_FILES_RESERVE_MIB` | 10240 | what stays free on that disk, 0 turns it off |
+
+A system unit uses `/var/lib/hades/user-files`, and a user unit
+`~/.local/share/hades/user-files`. [deploy/systemd/README.md](../deploy/systemd/README.md#the-mcp-endpoint-is-off-by-default)
+says how each is made. The daemon checks the folder at startup and refuses to start
+when:
+
+- the path is not absolute, or is not a folder
+- the folder belongs to another Unix user than the daemon's
+- its mode is not exactly 0700
+- it overlaps an `--mcp-ingest-root` or an `--mcp-attach-root`: one inside the other
+  or the same folder, with links resolved. A root that the other settings leave
+  unused counts too
+
+Startup also removes the unfinished uploads of each account client.
+
+An upload past a limit is refused with `UPLOAD_REFUSED` and a reason: `too_large` for
+the file, `quota` for the user, `no_space` for the reserve. Toward the user's limit a
+file counts at least 4 KiB, and one user holds at most 250,000 files.
+
+**Who can read the files.** On the host, the daemon's Unix user and `root`. The
+extractor of the shipped units runs as the same Unix user as the daemon. Over MCP,
+`db_figure` shows a client the pictures in its own folder, and in no other user's.
+No ingest by path reads the folder. `ingest_start` refuses a path that is in the user
+files dir, that is the dir itself or that is around it, also through a shared folder
+that was turned into a link after startup. `db_figure` checks such links as well. When
+the user files dir itself is gone, both refuse every path until it is back. None of
+this limits the daemon's Unix socket or the `hades` CLI, whose caller is on the host.
+
+**What is kept and what is not.** The copies are in no database, so a backup of the
+databases does not hold them. HADES does not remove a user's folder when the user's
+database is dropped. The operator then removes `<user files dir>/<database>`.
+
 #### A database a client owns is closed to the others
 
 The `default_db` of an account client is refused to every other client of the
@@ -505,7 +560,9 @@ grants. [Check the grants](#check-the-grants) covers those.
 **One limit.** The ingest folders are set for the whole endpoint, so two
 `provision` users can each ingest the same folder. The picture folders
 (`--mcp-attach-root`) are set for the whole endpoint in the same way. An account
-keeps one user's database from another, not the files under either.
+keeps one user's database from another, not the files under either. The copies a user
+uploads are not in a shared folder, and no ingest by path reads them
+([Each user's own folder](#each-users-own-folder)).
 
 ### Client certificates
 
@@ -1135,6 +1192,10 @@ environment.
 - It defaults to the `--mcp-ingest-root` list. A picture an agent could ingest
   is a picture it may see.
 - The default applies whether or not provisioning is on.
+- A client with its own folder for uploaded files also sees the pictures in that
+  folder, with or without these flags
+  ([Each user's own folder](#each-users-own-folder)). What follows is about every
+  other file.
 - With neither flag, the endpoint serves no picture. Every file read is
   refused with `outside_attach_root`. A call can be answered before the read:
   an unknown figure key answers `NOT_FOUND`, a `kind: figure` row or a row

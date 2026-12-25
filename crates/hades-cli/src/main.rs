@@ -317,6 +317,55 @@ enum Commands {
             value_delimiter = ','
         )]
         mcp_attach_roots: Vec<std::path::PathBuf>,
+
+        /// Folder in which the MCP endpoint keeps the files that users upload.
+        ///
+        /// Each client with an `arango_user` and a `default_db` has its own part
+        /// of it, and `db_figure` shows it the pictures there. An absolute path to
+        /// an existing folder of the daemon's user, mode 0700, that overlaps no
+        /// `--mcp-ingest-root` and no `--mcp-attach-root`. Default: none, and then
+        /// no file is kept.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_DIR",
+            requires = "mcp_bind",
+            value_name = "DIR"
+        )]
+        mcp_user_files_dir: Option<std::path::PathBuf>,
+
+        /// Largest file that is kept, in MiB, at most 512.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILE_MAX_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_MAX_FILE_MIB,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mcp_user_file_max_mib: u64,
+
+        /// The most that one user's kept files hold together, in MiB.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_MAX_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_MAX_USER_MIB,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mcp_user_files_max_mib: u64,
+
+        /// What an upload leaves free on the disk of that folder, in MiB. 0 turns
+        /// the reserve off.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_RESERVE_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_RESERVE_MIB
+        )]
+        mcp_user_files_reserve_mib: u64,
+
         /// Permit guided-reading proposals while denying direct MCP graph/ingest writes.
         #[arg(long, requires = "mcp_bind")]
         mcp_guided_reading: bool,
@@ -428,6 +477,10 @@ fn daemon_options(
         mcp_db_prefixes,
         mcp_ingest_roots,
         mcp_attach_roots,
+        mcp_user_files_dir,
+        mcp_user_file_max_mib,
+        mcp_user_files_max_mib,
+        mcp_user_files_reserve_mib,
         mcp_guided_reading,
         mcp_allowed_origins,
     } = command
@@ -441,6 +494,16 @@ fn daemon_options(
         mcp_tls_key.as_deref(),
         mcp_token_file.as_deref(),
     )?;
+    let user_files = mcp_user_files_dir
+        .map(|dir| {
+            let limits = commands::mcp_user_files::limits(
+                mcp_user_file_max_mib,
+                mcp_user_files_max_mib,
+                mcp_user_files_reserve_mib,
+            )?;
+            anyhow::Ok(commands::mcp_user_files::UserFilesOptions { dir, limits })
+        })
+        .transpose()?;
     let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
         (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
             Some(commands::daemon::McpOptions {
@@ -456,6 +519,7 @@ fn daemon_options(
                 provision_db_prefixes: mcp_db_prefixes,
                 provision_ingest_roots: mcp_ingest_roots,
                 attach_roots: mcp_attach_roots,
+                user_files,
                 allowed_origins: mcp_allowed_origins,
             })
         }
@@ -1606,6 +1670,88 @@ mod format_contract_tests {
         for (long, env) in [
             ("mcp-users-dir", "HADES_MCP_USERS_DIR"),
             ("mcp-require-accounts", "HADES_MCP_REQUIRE_ACCOUNTS"),
+        ] {
+            let arg = daemon
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "{long}");
+        }
+    }
+
+    /// g13 step 2: the folder needs the endpoint, the limits need the folder, and
+    /// each value reaches its own field.
+    #[test]
+    fn the_user_file_settings_need_the_folder() {
+        const MIB: u64 = 1024 * 1024;
+        let base = [
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+        ];
+        let folder = ["--mcp-user-files-dir", "/var/lib/hades/user-files"];
+        let options = |more: &[&str]| {
+            let cli = Cli::try_parse_from([&base[..], more].concat())?;
+            let (_, mcp) = daemon_options(cli.command)?;
+            anyhow::Ok(mcp.expect("the endpoint is on").user_files)
+        };
+
+        assert_eq!(options(&[]).unwrap(), None);
+        let set = options(&folder).unwrap().unwrap();
+        assert_eq!(set.dir, PathBuf::from("/var/lib/hades/user-files"));
+        let of = |limits: hades_core::home::files::FileLimits| {
+            [limits.max_file, limits.max_user, limits.reserve].map(|bytes| bytes / MIB)
+        };
+        assert_eq!(of(set.limits), [256, 20_480, 10_240]);
+        let named = [
+            &folder[..],
+            &["--mcp-user-file-max-mib", "1"],
+            &["--mcp-user-files-max-mib", "2"],
+            &["--mcp-user-files-reserve-mib", "0"],
+        ]
+        .concat();
+        assert_eq!(of(options(&named).unwrap().unwrap().limits), [1, 2, 0]);
+
+        assert!(Cli::try_parse_from([&["hades", "daemon"][..], &folder].concat()).is_err());
+        for flag in [
+            "--mcp-user-file-max-mib",
+            "--mcp-user-files-max-mib",
+            "--mcp-user-files-reserve-mib",
+        ] {
+            let said = options(&[flag, "5"]).unwrap_err().to_string();
+            assert!(said.contains("--mcp-user-files-dir"), "{flag}: {said}");
+            let zero = options(&[&folder[..], &[flag, "0"]].concat());
+            assert_eq!(zero.is_ok(), flag == "--mcp-user-files-reserve-mib");
+        }
+        let said = options(&[&folder[..], &["--mcp-user-file-max-mib", "513"]].concat())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.starts_with("--mcp-user-file-max-mib is at most 512"),
+            "{said}"
+        );
+    }
+
+    /// g13 step 2: their environment names, read off the clap definition as above.
+    #[test]
+    fn the_user_file_settings_have_their_environment_names() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        for (long, env) in [
+            ("mcp-user-files-dir", "HADES_MCP_USER_FILES_DIR"),
+            ("mcp-user-file-max-mib", "HADES_MCP_USER_FILE_MAX_MIB"),
+            ("mcp-user-files-max-mib", "HADES_MCP_USER_FILES_MAX_MIB"),
+            (
+                "mcp-user-files-reserve-mib",
+                "HADES_MCP_USER_FILES_RESERVE_MIB",
+            ),
         ] {
             let arg = daemon
                 .get_arguments()

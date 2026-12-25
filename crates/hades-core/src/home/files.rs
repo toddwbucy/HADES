@@ -418,6 +418,13 @@ fn enter(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
     }
 }
 
+/// The Unix user that this process acts as on the disk, for the startup check of
+/// the operator's folder. The transport's crate has no call of its own for it.
+pub fn daemon_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no memory ownership requirements.
+    unsafe { libc::geteuid() }
+}
+
 /// Refuse a folder of another Unix user, and one whose mode has any bit of
 /// `denied`.
 fn closed_to_others(folder: &File, denied: u32) -> io::Result<()> {

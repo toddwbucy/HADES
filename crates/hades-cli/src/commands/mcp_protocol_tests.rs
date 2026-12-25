@@ -1498,7 +1498,9 @@ fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy()).unwrap()),
+        Arc::new(
+            ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy(), None).unwrap(),
+        ),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
         CancellationToken::new(),
@@ -1583,7 +1585,8 @@ async fn a_call_is_held_to_its_accounts_database_through_the_real_router() {
     .with_account("alpha", "alpha")
     .with_default_db("alpha", "alpha_kb");
     let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw-alpha")]);
-    let clients = ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+    let clients =
+        ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
     let router = build_router(
         HadesConfig::with_database("endpoint_kb"),
         DispatchGate::new(DISPATCH_PERMITS),
@@ -1661,7 +1664,7 @@ fn certificate_router(fake: Arc<FakeDispatcher>, a: CertFingerprint, b: CertFing
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint).unwrap()),
+        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint, None).unwrap()),
         vec!["127.0.0.1".to_string()],
         Vec::new(),
         CancellationToken::new(),

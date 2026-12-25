@@ -52,7 +52,11 @@ ReadWritePaths=/run/hades
 # job ends (/var/lib/hades/jobs). The working directory is / and read-only
 # (s19). Not StateDirectory=hades: systemd hands an existing state folder to
 # User= recursively, and /var/lib/hades holds the root-owned model weights.
-StateDirectory=hades/jobs
+# hades/user-files is the place for HADES_MCP_USER_FILES_DIR (g13 step 2):
+# ProtectSystem=strict leaves the rest of the disk read-only for the daemon. The
+# folder stays empty until that setting names it. The daemon refuses to start on it
+# with any other mode than the 0700 below.
+StateDirectory=hades/jobs hades/user-files
 StateDirectoryMode=0700
 
 StandardOutput=journal

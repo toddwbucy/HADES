@@ -19,6 +19,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
+  (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
+  account has its own part of it, in which `db_figure` shows it the pictures.
+  `--mcp-user-file-max-mib` (256, at most 512), `--mcp-user-files-max-mib` (20480)
+  and `--mcp-user-files-reserve-mib` (10240) limit one file, one user and what stays
+  free on the disk. The daemon refuses to start when the folder does not belong to
+  its Unix user, has another mode than 0700, or overlaps an `--mcp-ingest-root` or
+  an `--mcp-attach-root`. No ingest by path on the endpoint reads it, and no client
+  sees another user's pictures, also when a shared folder is turned into a link that
+  leads there. The system unit makes `/var/lib/hades/user-files` for it. See
+  `docs/mcp-deployment.md`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its

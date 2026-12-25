@@ -26,6 +26,7 @@ use crate::dispatch::{
     self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
 };
 use crate::figures::AttachScope;
+use crate::home::files::UserFiles;
 
 // ---------------------------------------------------------------------------
 // Session policy
@@ -92,6 +93,16 @@ pub struct ConnectionPolicy {
     /// without being able to ingest. The MCP endpoint defaults it to the
     /// ingest roots. See [`Self::attach_scope`] for what empty means.
     pub attach_roots: Vec<PathBuf>,
+    /// This user's folder of kept copies (g13 step 2). The transport makes it
+    /// from the client's entry. `None` for a client without its own database, on
+    /// an endpoint that keeps no copies, and in every constructor.
+    pub user_files: Option<UserFiles>,
+    /// The folder that holds the kept copies of every user (g13 step 2). Nothing
+    /// in it is read by a path, except by `db.figure` in this connection's own
+    /// `user_files`. The MCP endpoint sets it on every policy, because the shared
+    /// folders above can be links that lead there after the startup check. `None`
+    /// in every constructor.
+    pub closed_dir: Option<PathBuf>,
     /// The name of the client this connection authenticated as (s11).
     ///
     /// Set only by a transport that tells its clients apart, never from
@@ -138,6 +149,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
         }
     }
@@ -153,6 +166,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
         }
     }
@@ -171,6 +186,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
         }
     }
@@ -223,6 +240,10 @@ impl ConnectionPolicy {
     /// Canonicalizes first, so `..` and symlinks cannot walk out of a permitted
     /// root. A path that does not exist is refused: there is nothing to ingest,
     /// and resolving a missing path would have to guess.
+    ///
+    /// A path in `closed_dir`, equal to it or around it is refused, because an
+    /// ingest reads everything below its path (g13 step 2). When `closed_dir`
+    /// itself does not resolve, nothing can be told, and every path is refused.
     pub fn permits_ingest_path(&self, path: &Path) -> bool {
         if !self.allow_provisioning {
             return false;
@@ -233,6 +254,14 @@ impl ConnectionPolicy {
         let Ok(candidate) = std::fs::canonicalize(path) else {
             return false;
         };
+        if let Some(closed) = &self.closed_dir {
+            let Ok(closed) = std::fs::canonicalize(closed) else {
+                return false;
+            };
+            if candidate.starts_with(&closed) || closed.starts_with(&candidate) {
+                return false;
+            }
+        }
         self.provisioning.ingest_roots.iter().any(|root| {
             std::fs::canonicalize(root)
                 .map(|root| candidate.starts_with(root))
@@ -249,11 +278,21 @@ impl ConnectionPolicy {
     /// read the file with the CLI. Every other policy gets exactly its roots,
     /// and an empty list permits nothing, so a network endpoint started with
     /// neither `--mcp-attach-root` nor `--mcp-ingest-root` serves no picture.
+    ///
+    /// With a `closed_dir`, a root that leads into it gives this user's own
+    /// folder at most, and never another user's (g13 step 2).
     pub fn attach_scope(&self) -> AttachScope {
         if self.max_tier == SessionKind::Admin && self.attach_roots.is_empty() {
-            AttachScope::Unrestricted
-        } else {
-            AttachScope::Roots(self.attach_roots.clone())
+            return AttachScope::Unrestricted;
+        }
+        let roots = self.attach_roots.clone();
+        match &self.closed_dir {
+            None => AttachScope::Roots(roots),
+            Some(closed) => AttachScope::RootsAround {
+                roots,
+                closed: closed.clone(),
+                own: self.user_files.as_ref().map(UserFiles::home),
+            },
         }
     }
 }
@@ -1116,6 +1155,7 @@ mod provisioning_target_tests {
     //! (#193). Every refusal here happens before the database is touched.
     use super::*;
     use crate::cursor_mock;
+    use crate::home::files::FileLimits;
     use serde_json::json;
 
     fn bident_only() -> ConnectionPolicy {
@@ -1237,6 +1277,88 @@ mod provisioning_target_tests {
         });
         let error = refused(policy, Some("WeaverTools_v6"), ingest_start()).await;
         assert!(error.contains("'WeaverTools_v6'"), "{error}");
+    }
+
+    /// Make `link` lead to `target`, whatever it was before.
+    fn turn(link: &Path, target: &Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// An ingest reads whatever its path resolves to, so a shared folder that is
+    /// a link must not lead to the kept copies when it is turned after the
+    /// startup check (g13 step 2).
+    #[tokio::test]
+    async fn no_ingest_by_path_reaches_the_user_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let around = tmp.path().join("around");
+        let files = around.join("files");
+        let shared = tmp.path().join("shared");
+        let root = tmp.path().join("root");
+        let limits = FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let user = |database| UserFiles::for_database(&files, database, limits).unwrap();
+        let (own_home, other_home) = (user("fixture").home(), user("beta_kb").home());
+        for folder in [&own_home, &other_home, &shared.join("papers")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        turn(&root, &shared);
+
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            database_prefixes: vec!["bident_".into()],
+            ingest_roots: vec![root.clone()],
+        });
+        policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        policy.user_files = Some(user("fixture"));
+        policy.closed_dir = Some(files.clone());
+        assert!(policy.permits_ingest_path(&root.join("papers")));
+
+        let refuse_all = async || {
+            for path in [&other_home, &own_home, &files, &around] {
+                let request = json!({"command":"ingest.start",
+                    "params":{"path": path.display().to_string()}});
+                let error = refused(policy.clone(), Some("fixture"), request).await;
+                assert_eq!(
+                    error,
+                    format!(
+                        "this endpoint may not ingest '{}'. It must exist and lie inside \
+                         one of the permitted roots: {}",
+                        path.display(),
+                        root.display()
+                    )
+                );
+            }
+        };
+        refuse_all().await;
+        // Now the root itself holds the files, or lies among them.
+        for target in [files.clone(), around.clone(), files.join("beta_kb")] {
+            turn(&root, &target);
+            refuse_all().await;
+            assert!(!policy.permits_ingest_path(&root), "{target:?}");
+        }
+
+        // A folder next to the user files, in the same root, stays open.
+        turn(&root, &around);
+        let beside = around.join("files2");
+        std::fs::create_dir(&beside).unwrap();
+        assert!(policy.permits_ingest_path(&beside));
+        // Where the user files are cannot be told any more, so nothing passes.
+        std::fs::rename(&files, around.join("moved")).unwrap();
+        assert!(!policy.permits_ingest_path(&beside));
+        policy.closed_dir = None;
+        assert!(policy.permits_ingest_path(&beside));
+    }
+
+    #[test]
+    fn a_closed_folder_does_not_limit_the_local_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut admin = ConnectionPolicy::local_admin();
+        admin.closed_dir = Some(tmp.path().to_path_buf());
+        assert!(admin.permits_ingest_path(tmp.path()));
+        assert_eq!(admin.attach_scope(), AttachScope::Unrestricted);
     }
 
     #[tokio::test]
@@ -2354,6 +2476,7 @@ mod db_figure_tests {
     use super::*;
     use crate::cursor_mock;
     use crate::figures::AttachScope;
+    use crate::home::files::FileLimits;
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
@@ -2523,6 +2646,79 @@ mod db_figure_tests {
                 "{message}"
             );
         }
+    }
+
+    /// A user sees the pictures of its own folder and of the shared ones. No
+    /// link, in a shared folder or in its own, shows it another user's
+    /// (g13 step 2).
+    #[tokio::test]
+    async fn a_picture_comes_from_the_own_folder_or_a_shared_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = tmp.path().join("files");
+        let shared = tmp.path().join("shared");
+        let limits = FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let user = |database| UserFiles::for_database(&files, database, limits).unwrap();
+        let (own_home, other_home) = (user("alpha_kb").home(), user("beta_kb").home());
+        for folder in [&other_home, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.attach_roots = vec![shared.clone(), own_home.clone()];
+        policy.user_files = Some(user("alpha_kb"));
+        policy.closed_dir = Some(files.clone());
+
+        let get = async |policy: &ConnectionPolicy, path: &Path, sha: &str| {
+            let resp = call(policy.clone(), row(path, sha, "file"), figure_request()).await;
+            let said = resp.error.unwrap_or_default();
+            assert!(!said.contains(&files.display().to_string()), "{said}");
+            said.split(':').next().unwrap().to_string()
+        };
+
+        // The own folder is not there yet, and a shared picture is served.
+        let (path, sha) = lake(&shared);
+        assert_eq!(get(&policy, &path, &sha).await, "");
+        std::fs::create_dir_all(&own_home).unwrap();
+        let (path, sha) = lake(&own_home);
+        assert_eq!(get(&policy, &path, &sha).await, "");
+
+        // The other user's picture, by its path and through a shared link.
+        let (path, sha) = lake(&other_home);
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        let link = shared.join("link");
+        std::os::unix::fs::symlink(&files, &link).unwrap();
+        let linked = link.join("beta_kb/home/lake.png");
+        assert_eq!(get(&policy, &linked, &sha).await, "outside_attach_root");
+        // The same when the shared folder itself is turned into such a link.
+        policy.attach_roots[0] = link;
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        // A client without a folder reaches neither one there.
+        let mut plain = policy.clone();
+        plain.user_files = None;
+        assert_eq!(get(&plain, &path, &sha).await, "outside_attach_root");
+        let own_picture = own_home.join("lake.png");
+        assert_eq!(get(&plain, &own_picture, &sha).await, "outside_attach_root");
+
+        // The own folder turned into a link to the other one shows nothing.
+        std::fs::remove_dir_all(&own_home).unwrap();
+        std::os::unix::fs::symlink(&other_home, &own_home).unwrap();
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        assert_eq!(
+            get(&policy, &own_picture, &sha).await,
+            "outside_attach_root"
+        );
+
+        // Where the user files are cannot be told, so nothing is read.
+        policy.attach_roots[0] = shared.clone();
+        policy.closed_dir = Some(tmp.path().join("gone"));
+        let shared_picture = shared.join("lake.png");
+        assert_eq!(
+            get(&policy, &shared_picture, &sha).await,
+            "outside_attach_root"
+        );
     }
 
     #[tokio::test]
