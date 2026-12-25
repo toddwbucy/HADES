@@ -26,12 +26,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Version, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
@@ -60,6 +62,7 @@ use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_accounts::{Account, AccountSet};
+use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
@@ -198,10 +201,46 @@ impl ClientPolicies {
     }
 
     /// The authority (policy, default database and account) of the client
-    /// whose token is `presented`, if any.
-    pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
-        let client = self.clients.authenticate(presented)?;
-        self.authorities.get(&client.name).cloned()
+    /// whose token is `presented`, when `certificate`, the one the connection
+    /// proved, selects the same clients file entry (g9). An entry that lists a
+    /// certificate needs it, and one that lists none works only without one.
+    pub(crate) fn authorize(
+        &self,
+        presented: &str,
+        certificate: Option<&CertFingerprint>,
+    ) -> Result<Authority, Refused> {
+        let Some(client) = self.clients.authenticate(presented) else {
+            let holder = certificate.and_then(|cert| self.clients.by_cert(cert));
+            return Err(Refused::UnknownToken {
+                certificate_of: holder.map(|c| c.name.clone()),
+            });
+        };
+        let name = client.name.clone();
+        match (client.cert.as_ref(), certificate) {
+            (None, None) => {}
+            (Some(listed), Some(proved)) if listed == proved => {}
+            (Some(_), None) => return Err(Refused::CertificateMissing { client: name }),
+            (Some(_), Some(proved)) => {
+                return Err(Refused::CertificateOfAnother {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+            (None, Some(proved)) => {
+                return Err(Refused::CertificateNotListed {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+        }
+        // `new` resolved an authority for every client, so this always finds
+        // one. If it ever did not, the request is refused, as before g9.
+        self.authorities
+            .get(&name)
+            .cloned()
+            .ok_or(Refused::UnknownToken {
+                certificate_of: None,
+            })
     }
 
     /// The client names, in file order, for the startup log.
@@ -237,8 +276,74 @@ fn account_databases(clients: &ClientSet) -> Vec<String> {
         .collect()
 }
 
+/// Why a request was refused at the token check (g9). It holds no token, so
+/// its text can go to the log. The client is told none of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refused {
+    UnknownToken {
+        /// The client whose certificate the connection proved, if it proved one.
+        certificate_of: Option<String>,
+    },
+    CertificateMissing {
+        client: String,
+    },
+    CertificateOfAnother {
+        client: String,
+        presented: CertFingerprint,
+    },
+    CertificateNotListed {
+        client: String,
+        presented: CertFingerprint,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownToken {
+                certificate_of: Some(name),
+            } => write!(
+                f,
+                "a connection that proved the certificate of MCP client '{name}' sent a token \
+                 that is no client's"
+            ),
+            Self::UnknownToken {
+                certificate_of: None,
+            } => f.write_str("the token is no client's"),
+            Self::CertificateMissing { client } => write!(
+                f,
+                "the token of MCP client '{client}' came with no certificate, and its entry \
+                 lists one"
+            ),
+            Self::CertificateOfAnother { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists another"
+            ),
+            Self::CertificateNotListed { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists none"
+            ),
+        }
+    }
+}
+
+/// The one reply to every request that fails the token check, whatever failed,
+/// so it cannot tell a caller which half was right (g9).
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [("www-authenticate", "Bearer")],
+        "missing or invalid bearer token\n",
+    )
+        .into_response()
+}
+
 /// Axum middleware: require `Authorization: Bearer <token>` naming a known
-/// client, then attach the [`Authority`] that client's requests run under.
+/// client, over a connection that proved that client's certificate if its entry
+/// lists one (g9), then attach the [`Authority`] that client's requests run
+/// under.
 ///
 /// This is the only writer of that extension. Extensions are server-side
 /// request state, not headers, so no byte a client sends can supply or widen
@@ -249,25 +354,39 @@ async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let authority = request
+    // Written by `serve_on` from the connection's own handshake. A request
+    // without it counts as one with no certificate, never as one to let by (g9).
+    let certificate = request
+        .extensions()
+        .get::<ConnectInfo<PeerCertificate>>()
+        .and_then(|ConnectInfo(peer)| peer.0);
+    let token = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .and_then(|(_, token)| clients.authorize(token));
+        .map(|(_, token)| token);
+    let Some(token) = token else {
+        return unauthorized();
+    };
 
-    match authority {
-        Some(authority) => {
+    match clients.authorize(token, certificate.as_ref()) {
+        Ok(authority) => {
             request.extensions_mut().insert(authority);
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Bearer")],
-            "missing or invalid bearer token\n",
-        )
-            .into_response(),
+        Err(refused) => {
+            // Any stranger can send a wrong token, and that must not fill the
+            // journal. Each other refusal took a real token or a listed key.
+            let stranger = Refused::UnknownToken {
+                certificate_of: None,
+            };
+            if refused != stranger {
+                tracing::warn!(reason = %refused, "MCP request refused at the token check");
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -2497,13 +2616,17 @@ pub async fn serve_app(
 /// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
 /// they do not take slots from the process-wide connection cap, which another
 /// test fills on purpose.
-async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+pub(super) async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Display + std::fmt::Debug,
+    PeerCertificate: for<'a> Connected<IncomingStream<'a, L>>,
 {
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
+    // Each request carries the certificate its connection proved, which is
+    // where `require_bearer` reads it (g9).
+    let app = app.into_make_service_with_connect_info::<PeerCertificate>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
@@ -3153,7 +3276,9 @@ mod tests {
         );
         let create = async |token: &str, name: &str| {
             let (mut parts, ()) = HttpRequest::new(()).into_parts();
-            parts.extensions.insert(policies.authorize(token).unwrap());
+            parts
+                .extensions
+                .insert(policies.authorize(token, None).unwrap());
             let args = CreateDatabaseArgs { name: name.into() };
             let result = server
                 .create_database(Extension(parts), Parameters(args))
@@ -3217,7 +3342,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
 
-        let alpha = policies.authorize("tok-a").unwrap();
+        let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
             alpha.account.as_ref().map(|a| a.user.as_str()),
             Some("alpha-login")
@@ -3228,9 +3353,114 @@ mod tests {
             DatabaseScope::Own(Some("alpha_kb".into()))
         );
 
-        let beta = policies.authorize("tok-b").unwrap();
+        let beta = policies.authorize("tok-b", None).unwrap();
         assert_eq!(beta.account, None);
         assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    /// `alpha` lists the first fingerprint, `beta` the second and `gamma` none
+    /// (g9). Every token holds `S3cret`, so one search finds any that leaks.
+    fn certificate_policies() -> (ClientPolicies, CertFingerprint, CertFingerprint) {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let entry = |name: &str| {
+            let token = format!("{name}-token-S3cret");
+            (name.to_string(), ClientTier::Read, token)
+        };
+        let clients = ClientSet::from_entries(vec![entry("alpha"), entry("beta"), entry("gamma")])
+            .with_cert("alpha", a)
+            .with_cert("beta", b);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        (policies, a, b)
+    }
+
+    #[test]
+    fn a_token_and_a_certificate_must_select_the_same_entry() {
+        let (policies, a, b) = certificate_policies();
+        let select = |token: &str, certificate: Option<CertFingerprint>| {
+            policies
+                .authorize(token, certificate.as_ref())
+                .map(|authority| authority.policy.caller.unwrap())
+        };
+        assert_eq!(select("alpha-token-S3cret", Some(a)), Ok("alpha".into()));
+        assert_eq!(select("beta-token-S3cret", Some(b)), Ok("beta".into()));
+        assert_eq!(select("gamma-token-S3cret", None), Ok("gamma".into()));
+        assert_eq!(
+            select("alpha-token-S3cret", None),
+            Err(Refused::CertificateMissing {
+                client: "alpha".into()
+            })
+        );
+        assert_eq!(
+            select("alpha-token-S3cret", Some(b)),
+            Err(Refused::CertificateOfAnother {
+                client: "alpha".into(),
+                presented: b
+            })
+        );
+        assert_eq!(
+            select("gamma-token-S3cret", Some(a)),
+            Err(Refused::CertificateNotListed {
+                client: "gamma".into(),
+                presented: a
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", Some(a)),
+            Err(Refused::UnknownToken {
+                certificate_of: Some("alpha".into())
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", None),
+            Err(Refused::UnknownToken {
+                certificate_of: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_client_and_the_fingerprint_and_never_the_token() {
+        let (policies, a, b) = certificate_policies();
+        for (token, certificate, want) in [
+            (
+                "alpha-token-S3cret",
+                None,
+                "the token of MCP client 'alpha' came with no certificate, and its entry lists one"
+                    .to_string(),
+            ),
+            (
+                "alpha-token-S3cret",
+                Some(b),
+                format!(
+                    "the token of MCP client 'alpha' came with certificate {b}, and its entry \
+                     lists another"
+                ),
+            ),
+            (
+                "gamma-token-S3cret",
+                Some(a),
+                format!(
+                    "the token of MCP client 'gamma' came with certificate {a}, and its entry \
+                     lists none"
+                ),
+            ),
+            (
+                "wrong-S3cret",
+                Some(a),
+                "a connection that proved the certificate of MCP client 'alpha' sent a token \
+                 that is no client's"
+                    .to_string(),
+            ),
+            ("wrong-S3cret", None, "the token is no client's".to_string()),
+        ] {
+            let refused = policies
+                .authorize(token, certificate.as_ref())
+                .err()
+                .unwrap();
+            assert_eq!(refused.to_string(), want);
+            assert!(!format!("{refused} {refused:?}").contains("S3cret"));
+        }
     }
 
     #[test]
@@ -3250,7 +3480,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
         let mut reserved = policies
-            .authorize("tok-b")
+            .authorize("tok-b", None)
             .unwrap()
             .policy
             .reserved_databases;
@@ -3262,7 +3492,7 @@ mod tests {
         // An account client is held by its Own scope instead.
         assert!(
             policies
-                .authorize("tok-a")
+                .authorize("tok-a", None)
                 .unwrap()
                 .policy
                 .reserved_databases
@@ -3287,7 +3517,7 @@ mod tests {
             ingest_roots: vec![],
         });
         let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
-        let beta = policies.authorize("tok-b").unwrap().policy;
+        let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
         assert!(beta.permits_database("alpha_other"));
