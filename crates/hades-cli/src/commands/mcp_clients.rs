@@ -12,6 +12,10 @@
 //!     # arango_user: laptop       # optional (g7): the ArangoDB account its calls run as
 //!     # cert_sha256: <64 lowercase hex>   # optional (g9): sha256 of its whole certificate, DER form
 //!     # cert_not_after: 2029-03-28        # optional (g9): startup warns when this date is near
+//!   - name: reader
+//!     tier: read
+//!     token_sha256: <64 lowercase hex>
+//!     # agent_of: laptop          # optional (g8): the user's entry this is an agent of
 //! ```
 //!
 //! The file is read once at startup and every rule here is checked then, so a
@@ -26,7 +30,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use hades_core::service::{ConnectionPolicy, DatabaseScope};
+use hades_core::service::{ConnectionPolicy, DatabaseScope, WorkspaceGrant};
+use hades_core::workspace::CallerRole;
 use sha2::{Digest, Sha256};
 
 use super::mcp_client_certs::CertFingerprint;
@@ -59,11 +64,24 @@ pub struct Client {
     /// is held to its own database, `default_db`; `None` there means it holds
     /// no database yet.
     pub arango_user: Option<String>,
+    /// The entry of the user this client is an agent of (g8). The loader gives
+    /// an agent its user's `default_db`.
+    pub agent_of: Option<String>,
     /// The certificate this client's entry lists (g9).
     pub cert: Option<CertFingerprint>,
     /// The end date the operator states for `cert` (g9). It only drives the
     /// startup warning; the certificate works past it.
     pub cert_not_after: Option<chrono::NaiveDate>,
+}
+
+impl Client {
+    /// The entry of the user this client acts for: its own name with an
+    /// `arango_user`, the `agent_of` name for an agent, `None` otherwise (g8).
+    pub fn user(&self) -> Option<&str> {
+        self.agent_of
+            .as_deref()
+            .or_else(|| self.arango_user.as_ref().map(|_| self.name.as_str()))
+    }
 }
 
 /// One entry of the clients file, as it is written there. [`ClientsDoc`] writes
@@ -78,6 +96,14 @@ pub(crate) struct FileEntry {
     pub default_db: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arango_user: Option<String>,
+    /// The user's entry this one is an agent of (g8). A rewrite that lost it
+    /// would make the agent an ordinary client on the shared login.
+    #[serde(
+        default,
+        deserialize_with = "text_or_empty",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_of: Option<String>,
     #[serde(
         default,
         deserialize_with = "present_text",
@@ -90,6 +116,18 @@ pub(crate) struct FileEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub cert_not_after: Option<String>,
+}
+
+/// A value that is present but is not text, read as an empty one, which the
+/// client name rule then refuses (g8). The parser would repeat a number in its
+/// own error, and would read a blank `agent_of:` as no field at all, which
+/// makes the agent an ordinary client on the shared login.
+fn text_or_empty<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: serde_yaml::Value = serde::Deserialize::deserialize(deserializer)?;
+    Ok(Some(value.as_str().unwrap_or_default().to_string()))
 }
 
 #[derive(serde::Deserialize)]
@@ -168,6 +206,36 @@ impl ClientSet {
                 entry.name,
                 path.display()
             );
+            // An agent has nothing of its own but a name, a token and, if its
+            // entry lists one, a certificate (g8, g9). Checked before the
+            // fields of a user, whose errors repeat a value that this entry
+            // should not have.
+            if let Some(user) = &entry.agent_of {
+                let at = || format!("MCP client '{}' in {}", entry.name, path.display());
+                anyhow::ensure!(
+                    entry.arango_user.is_none(),
+                    "{}: agent_of and arango_user cannot both be set: an entry is a user or an \
+                     agent of one",
+                    at()
+                );
+                anyhow::ensure!(
+                    entry.default_db.is_none(),
+                    "{}: an agent entry has no default_db: its calls run in its user's database",
+                    at()
+                );
+                anyhow::ensure!(
+                    entry.tier == ClientTier::Read,
+                    "{}: an agent entry has tier read: provisioning is held for its user",
+                    at()
+                );
+                // Not echoed, as for `arango_user` below.
+                anyhow::ensure!(
+                    valid_name(user),
+                    "{}: agent_of is not a client name: 1 to 32 characters of a-z, 0-9, '-' and \
+                     '_', starting with a letter or digit",
+                    at()
+                );
+            }
             let (cert, cert_not_after) = check_certificate(&entry, path, &mut certs)?;
             // The same name rule a call's `db` argument meets, checked here so a
             // bad entry stops startup naming its client rather than failing
@@ -226,6 +294,7 @@ impl ClientSet {
                 tier: entry.tier,
                 default_db: entry.default_db,
                 arango_user: entry.arango_user,
+                agent_of: entry.agent_of,
                 cert,
                 cert_not_after,
             });
@@ -250,6 +319,29 @@ impl ClientSet {
                 );
             }
         }
+        // Checked after the loop, because an agent may come before its user
+        // (g8). An agent has no `arango_user`, so this also refuses an agent of
+        // an agent and an entry that is its own agent. The copy comes after the
+        // check above, which must see only what the file says: an agent sharing
+        // its user's database is no second owner.
+        for i in 0..clients.len() {
+            let Some(user) = &clients[i].agent_of else {
+                continue;
+            };
+            let database = clients
+                .iter()
+                .find(|c| c.name == *user && c.arango_user.is_some())
+                .map(|c| c.default_db.clone())
+                .with_context(|| {
+                    format!(
+                        "MCP client '{}' in {}: agent_of '{user}' names no entry with an \
+                         arango_user",
+                        clients[i].name,
+                        path.display()
+                    )
+                })?;
+            clients[i].default_db = database;
+        }
         Ok(Self { clients, hashes })
     }
 
@@ -265,6 +357,7 @@ impl ClientSet {
                     tier,
                     default_db: None,
                     arango_user: None,
+                    agent_of: None,
                     cert: None,
                     cert_not_after: None,
                 };
@@ -293,6 +386,25 @@ impl ClientSet {
         for c in &mut self.clients {
             if c.name == client {
                 c.arango_user = Some(arango_user.to_string());
+            }
+        }
+        self
+    }
+
+    /// The same set with `client` made an agent of `user` (g8). Test-only, like
+    /// [`Self::with_account`]. It copies the user's `default_db` as the loader
+    /// does, so call it after `with_default_db`.
+    #[cfg(test)]
+    pub(crate) fn with_agent(mut self, client: &str, user: &str) -> Self {
+        let database = self
+            .clients
+            .iter()
+            .find(|c| c.name == user)
+            .and_then(|c| c.default_db.clone());
+        for c in &mut self.clients {
+            if c.name == client {
+                c.agent_of = Some(user.to_string());
+                c.default_db = database.clone();
             }
         }
         self
@@ -599,8 +711,19 @@ fn regular_file_as(path: &Path, me: u32) -> Result<Option<Metadata>> {
 /// client. A `provision` client on an endpoint without provisioning is an
 /// error rather than a quiet `read`, so a misconfigured file stops startup
 /// instead of surprising the client at its first ingest.
+///
+/// It also says who the client is, and what it may do to a workspace (g8). An
+/// agent's calls log in as its user, so ArangoDB cannot tell the two apart:
+/// what is set here is all that keeps an agent's credential out of its user's
+/// graph.
 pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<ConnectionPolicy> {
-    let mut policy = match client.tier {
+    // The loader holds an agent entry to tier read. An agent provisions
+    // nothing even if that rule is ever lost (g8).
+    let tier = match client.agent_of {
+        Some(_) => ClientTier::Read,
+        None => client.tier,
+    };
+    let mut policy = match tier {
         ClientTier::Read => {
             let mut policy = ConnectionPolicy::agent_only();
             policy.guided_reading = endpoint.guided_reading;
@@ -619,9 +742,18 @@ pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<Connec
         }
     };
     policy.caller = Some(client.name.clone());
-    // In both tiers (g7): an account with no database is `Own(None)`, never
-    // `Transport`, which would bring the prefix rule back for it.
-    if client.arango_user.is_some() {
+    // `agent_of` is read first, so an entry that somehow had both fields would
+    // get the smaller grant (g8).
+    (policy.role, policy.workspace) = match (&client.agent_of, &client.arango_user) {
+        (Some(_), _) => (CallerRole::Agent, WorkspaceGrant::Write),
+        (None, Some(_)) => (CallerRole::Person, WorkspaceGrant::Decide),
+        (None, None) => (CallerRole::Shared, WorkspaceGrant::Read),
+    };
+    policy.acts_for = client.user().map(str::to_string);
+    // In both tiers (g7), and for a user's agents (g8): an account with no
+    // database is `Own(None)`, never `Transport`, which would bring the prefix
+    // rule back for it.
+    if client.user().is_some() {
         policy.database_scope = DatabaseScope::Own(client.default_db.clone());
     }
     Ok(policy)
@@ -744,6 +876,8 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use hades_core::service::SessionKind;
 
     use super::*;
 
@@ -958,6 +1092,7 @@ mod tests {
             tier,
             default_db: None,
             arango_user: None,
+            agent_of: None,
             cert: None,
             cert_not_after: None,
         }
@@ -1165,6 +1300,7 @@ mod tests {
             token_sha256: hash.into(),
             default_db: db.map(str::to_string),
             arango_user: account.then(|| name.to_string()),
+            agent_of: None,
             cert_sha256: None,
             cert_not_after: None,
         }
@@ -1527,6 +1663,338 @@ mod tests {
         ClientSet::load(&path).unwrap();
     }
 
+    // --- an agent of a user (g8) -------------------------------------------
+
+    /// The user `alpha`, then `reader`, an agent of it, with `extra` lines.
+    fn with_agent(extra: &str) -> String {
+        format!(
+            "{}{}    agent_of: alpha\n{extra}",
+            ACCOUNT.replace("{A}", ALPHA),
+            entry("reader", "read", BETA)
+        )
+    }
+
+    #[test]
+    fn an_agent_entry_runs_in_its_users_database() {
+        let (_dir, path) = write(&with_agent(""));
+        let set = ClientSet::load(&path).unwrap();
+        let reader = &set.clients()[1];
+        assert_eq!(reader.agent_of.as_deref(), Some("alpha"));
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(reader.arango_user, None);
+        assert_eq!(
+            (reader.user(), set.clients()[0].user()),
+            (Some("alpha"), Some("alpha"))
+        );
+        assert_eq!(client("beta", ClientTier::Read).user(), None);
+    }
+
+    #[test]
+    fn an_agent_may_come_before_its_user_in_the_file() {
+        let user = ACCOUNT.replace("{A}", ALPHA).replace("clients:\n", "");
+        let agent = format!("{}    agent_of: alpha\n", entry("reader", "read", BETA));
+        let (_dir, path) = write(&format!("clients:\n{agent}{user}"));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[0].name, "reader");
+        assert_eq!(set.clients()[0].default_db.as_deref(), Some("alpha_kb"));
+    }
+
+    /// `agent_of` names an entry, and that entry's account may be called
+    /// something else.
+    #[test]
+    fn agent_of_names_the_entry_and_not_the_account() {
+        let renamed =
+            |body: String| body.replace("arango_user: alpha\n", "arango_user: alpha-login\n");
+        let (_dir, path) = write(&renamed(with_agent("")));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[1].user(), Some("alpha"));
+
+        let m = load_err(
+            &renamed(with_agent("")).replace("agent_of: alpha\n", "agent_of: alpha-login\n"),
+        );
+        assert!(
+            m.ends_with("agent_of 'alpha-login' names no entry with an arango_user"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn a_user_may_have_two_agents() {
+        let gamma = entry("second", "read", &"c".repeat(64));
+        let (_dir, path) = write(&with_agent(&format!("{gamma}    agent_of: alpha\n")));
+        let set = ClientSet::load(&path).unwrap();
+        let agents: Vec<_> = set.clients()[1..]
+            .iter()
+            .map(|c| (c.name.as_str(), c.user(), c.default_db.as_deref()))
+            .collect();
+        assert_eq!(
+            agents,
+            vec![
+                ("reader", Some("alpha"), Some("alpha_kb")),
+                ("second", Some("alpha"), Some("alpha_kb")),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_of_a_user_with_no_database_holds_none() {
+        let (_dir, path) = write(&with_agent("").replace("    default_db: alpha_kb\n", ""));
+        let set = ClientSet::load(&path).unwrap();
+        let agent = policy_for(&ConnectionPolicy::agent_only(), &set.clients()[1]).unwrap();
+        // `Own(None)` holds no database. `Transport` would open the endpoint's.
+        assert_eq!(agent.database_scope, DatabaseScope::Own(None));
+        assert_eq!(agent.role, CallerRole::Agent);
+    }
+
+    /// One body for each rule. An operator may paste a token or a password into
+    /// any of these fields, and the error reaches the daemon's log.
+    #[test]
+    fn each_agent_rule_stops_the_load() {
+        const PASTED: &str = "Pasted-S3cret-Value!";
+        let not_a_name = "agent_of is not a client name: 1 to 32 characters of a-z, 0-9, '-' \
+                          and '_', starting with a letter or digit";
+        let agent_of = |value: &str| {
+            with_agent("").replace("agent_of: alpha\n", &format!("agent_of: {value}\n"))
+        };
+        let as_provision = with_agent("").replace(
+            "name: reader\n    tier: read\n",
+            "name: reader\n    tier: provision\n",
+        );
+        let both = "agent_of and arango_user cannot both be set: an entry is a user or an agent \
+                    of one";
+        let own_db = "an agent entry has no default_db: its calls run in its user's database";
+        for (body, want) in [
+            (with_agent("    arango_user: reader\n"), both),
+            (with_agent(&format!("    arango_user: '{PASTED}'\n")), both),
+            (with_agent("    default_db: reader_kb\n"), own_db),
+            // Its user's own database is no exception.
+            (with_agent("    default_db: alpha_kb\n"), own_db),
+            (with_agent(&format!("    default_db: '{PASTED}'\n")), own_db),
+            (
+                as_provision,
+                "an agent entry has tier read: provisioning is held for its user",
+            ),
+            (agent_of(&format!("'{PASTED}'")), not_a_name),
+            (agent_of("''"), not_a_name),
+            (agent_of("Alpha"), not_a_name),
+            // Left blank, the entry would otherwise load as an ordinary client
+            // on the shared login.
+            (agent_of(""), not_a_name),
+            // Not text, which the parser's own error would repeat.
+            (agent_of("90210777"), not_a_name),
+            (agent_of(&format!("['{PASTED}']")), not_a_name),
+            (
+                agent_of("nobody"),
+                "agent_of 'nobody' names no entry with an arango_user",
+            ),
+        ] {
+            let (_dir, path) = write(&body);
+            let m = format!("{:#}", ClientSet::load(&path).unwrap_err());
+            assert_eq!(
+                m,
+                format!("MCP client 'reader' in {}: {want}", path.display()),
+                "{body}"
+            );
+            for secret in [PASTED, "90210777", ALPHA, BETA] {
+                assert!(!m.contains(secret), "{m}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_cannot_be_the_agent_of_an_agent() {
+        let m = load_err(&with_agent(&format!(
+            "{}    agent_of: reader\n",
+            entry("second", "read", &"c".repeat(64))
+        )));
+        assert!(
+            m.contains("MCP client 'second' in")
+                && m.ends_with("agent_of 'reader' names no entry with an arango_user"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn an_entry_cannot_be_its_own_agent() {
+        let m = load_err(&with_agent("").replace("agent_of: alpha\n", "agent_of: reader\n"));
+        assert!(
+            m.contains("MCP client 'reader' in")
+                && m.ends_with("agent_of 'reader' names no entry with an arango_user"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn an_agent_holds_the_workspace_tier_and_its_user_holds_both() {
+        let (_dir, path) = write(&with_agent(""));
+        let set = ClientSet::load(&path).unwrap();
+        let endpoint = endpoint_with_provisioning();
+        let person = policy_for(&endpoint, &set.clients()[0]).unwrap();
+        let agent = policy_for(&endpoint, &set.clients()[1]).unwrap();
+        assert_eq!(
+            (person.role, person.workspace),
+            (CallerRole::Person, WorkspaceGrant::Decide)
+        );
+        assert_eq!(
+            (agent.role, agent.workspace),
+            (CallerRole::Agent, WorkspaceGrant::Write)
+        );
+        assert_eq!(agent.acts_for.as_deref(), Some("alpha"));
+        assert_eq!(agent.caller.as_deref(), Some("reader"));
+        assert!(!agent.allow_provisioning);
+        assert_eq!(
+            agent.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+    }
+
+    /// The endpoint policies the daemon builds from its flags (`mcp_policy` in
+    /// `daemon.rs`): plain, plain with a figure folder, provisioning, and
+    /// guided reading, which provisions with a prefix and no ingest root.
+    fn endpoints() -> [(&'static str, ConnectionPolicy); 4] {
+        let limits = |roots: &[&str]| hades_core::service::ProvisioningLimits {
+            database_prefixes: vec!["agent_".into()],
+            ingest_roots: roots.iter().map(|r| r.into()).collect(),
+        };
+        let mut figures = ConnectionPolicy::agent_only();
+        figures.attach_roots = vec!["/srv/photos".into()];
+        let mut provisioning =
+            ConnectionPolicy::agent_with_provisioning(limits(&["/srv/hades-ingest"]));
+        provisioning.attach_roots = vec!["/srv/hades-ingest".into()];
+        let mut guided = ConnectionPolicy::agent_with_provisioning(limits(&[]));
+        guided.guided_reading = true;
+        [
+            ("plain", ConnectionPolicy::agent_only()),
+            ("figures", figures),
+            ("provisioning", provisioning),
+            ("guided", guided),
+        ]
+    }
+
+    /// Every field of every policy a clients file can lead to (g8). Until
+    /// agents hold database accounts of their own, HADES's checks on these
+    /// fields are the only wall between an agent and its user's graph. The
+    /// policy wanted is written out in full, so a new field has to be decided
+    /// here for each kind of entry.
+    #[test]
+    fn every_kind_of_entry_gets_exactly_its_policy_on_every_endpoint() {
+        let entry = |name: &str, tier, db: Option<&str>, user: Option<&str>, of: Option<&str>| {
+            let mut entry = client(name, tier);
+            entry.default_db = db.map(str::to_string);
+            entry.arango_user = user.map(str::to_string);
+            entry.agent_of = of.map(str::to_string);
+            entry
+        };
+        use CallerRole::{Agent, Person, Shared};
+        use ClientTier::{Provision, Read};
+        let own = || DatabaseScope::Own(Some("laptop_kb".into()));
+        let person = |tier| entry("laptop", tier, Some("laptop_kb"), Some("login"), None);
+        for (endpoint_name, endpoint) in endpoints() {
+            for (client, role, acts_for, workspace, database_scope) in [
+                (
+                    person(Read),
+                    Person,
+                    Some("laptop"),
+                    WorkspaceGrant::Decide,
+                    own(),
+                ),
+                (
+                    person(Provision),
+                    Person,
+                    Some("laptop"),
+                    WorkspaceGrant::Decide,
+                    own(),
+                ),
+                (
+                    entry("reader", Read, Some("laptop_kb"), None, Some("laptop")),
+                    Agent,
+                    Some("laptop"),
+                    WorkspaceGrant::Write,
+                    own(),
+                ),
+                (
+                    entry("desk", Read, Some("desk_kb"), None, None),
+                    Shared,
+                    None,
+                    WorkspaceGrant::Read,
+                    DatabaseScope::Transport,
+                ),
+                (
+                    entry("desk", Provision, None, None, None),
+                    Shared,
+                    None,
+                    WorkspaceGrant::Read,
+                    DatabaseScope::Transport,
+                ),
+            ] {
+                let label = format!("{endpoint_name}: {client:?}");
+                let provisions = client.tier == Provision;
+                let got = policy_for(&endpoint, &client);
+                if provisions && !endpoint.allow_provisioning {
+                    let m = got.unwrap_err().to_string();
+                    assert!(m.contains("has provisioning off"), "{label}: {m}");
+                    continue;
+                }
+                let want = ConnectionPolicy {
+                    guided_reading: endpoint.guided_reading,
+                    max_tier: SessionKind::Agent,
+                    allow_provisioning: provisions,
+                    provisioning: if provisions {
+                        endpoint.provisioning.clone()
+                    } else {
+                        Default::default()
+                    },
+                    database_scope,
+                    reserved_databases: Vec::new(),
+                    attach_roots: endpoint.attach_roots.clone(),
+                    caller: Some(client.name.clone()),
+                    role,
+                    acts_for: acts_for.map(str::to_string),
+                    workspace,
+                };
+                assert_eq!(got.unwrap(), want, "{label}");
+            }
+        }
+    }
+
+    /// The loader refuses these entries. `policy_for` does not lean on that:
+    /// an agent is an agent whatever else its entry says (g8).
+    #[test]
+    fn an_agent_never_provisions_or_decides_whatever_its_entry_holds() {
+        for (_, endpoint) in endpoints() {
+            for tier in [ClientTier::Read, ClientTier::Provision] {
+                for account in [None, Some("login".to_string())] {
+                    let mut agent = client("reader", tier);
+                    agent.agent_of = Some("laptop".into());
+                    agent.arango_user = account;
+                    let policy = policy_for(&endpoint, &agent).unwrap();
+                    assert!(!policy.allow_provisioning, "{agent:?}");
+                    assert_eq!(policy.provisioning, Default::default(), "{agent:?}");
+                    assert_eq!(policy.max_tier, SessionKind::Agent);
+                    assert_eq!(policy.role, CallerRole::Agent);
+                    assert_eq!(policy.workspace, WorkspaceGrant::Write);
+                    assert_eq!(policy.acts_for.as_deref(), Some("laptop"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_with_no_account_reads_only() {
+        for (_, endpoint) in endpoints() {
+            for tier in [ClientTier::Read, ClientTier::Provision] {
+                if tier == ClientTier::Provision && !endpoint.allow_provisioning {
+                    continue;
+                }
+                let policy = policy_for(&endpoint, &client("beta", tier)).unwrap();
+                assert_eq!(
+                    (policy.role, policy.workspace, policy.acts_for),
+                    (CallerRole::Shared, WorkspaceGrant::Read, None)
+                );
+            }
+        }
+    }
+
     const CERT_A: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const CERT_B: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
@@ -1570,6 +2038,84 @@ mod tests {
                 assert!(m.contains(needle), "{bad:?}: {needle}: {m}");
             }
         }
+    }
+
+    /// s35 meets g8: every change rewrites the whole file. An agent whose
+    /// `agent_of` was lost would load as an ordinary client on the shared
+    /// login, held to nothing but the endpoint's own rules.
+    #[test]
+    fn every_change_of_the_clients_file_keeps_an_agent() {
+        type Change = fn(&mut ClientsDoc, &str) -> Result<()>;
+        let changes: [(&str, Change); 7] = [
+            ("no change", |_, _| Ok(())),
+            ("add another", |doc, _| {
+                doc.add(file_entry("desk", &"e".repeat(64), true, Some("desk_kb")))
+            }),
+            ("remove another", |doc, _| doc.remove("beta").map(drop)),
+            ("default_db of its user", |doc, user| {
+                doc.set_default_db(user, Some("moved_kb"))
+            }),
+            ("no default_db of its user", |doc, user| {
+                doc.set_default_db(user, None)
+            }),
+            ("token of its user", |doc, user| {
+                doc.set_token_hash(user, &"e".repeat(64))
+            }),
+            ("its own token", |doc, _| {
+                doc.set_token_hash("reader", &"f".repeat(64))
+            }),
+        ];
+        // The last two are not text to YAML, so the writer must quote them.
+        for user in ["alpha", "123", "null"] {
+            for (what, change) in changes {
+                let (dir, path) = write(&format!(
+                    "clients:\n{}    agent_of: '{user}'\n    cert_sha256: {CERT_A}\n{}    \
+                     arango_user: '{user}'\n    default_db: alpha_kb\n{}",
+                    entry("reader", "read", BETA),
+                    entry(&format!("'{user}'"), "read", ALPHA),
+                    entry("beta", "read", CERT_B),
+                ));
+                let mut doc = ClientsDoc::load(&path).unwrap();
+                change(&mut doc, user).unwrap();
+                doc.save(std::fs::metadata(dir.path()).unwrap().gid())
+                    .unwrap();
+
+                let after = ClientsDoc::load(&path).unwrap();
+                assert_eq!(after.entries(), doc.entries(), "{what}");
+                let written = after.entry("reader").unwrap();
+                assert_eq!(written.agent_of.as_deref(), Some(user), "{what}");
+                // The loader copies its user's database, and the file does not
+                // hold the copy: the daemon would refuse it.
+                assert_eq!(written.default_db, None, "{what}");
+
+                let set = ClientSet::load(&path).unwrap();
+                let policy = policy_for(&ConnectionPolicy::agent_only(), &set.clients()[0]);
+                let policy = policy.unwrap();
+                let wanted = after.entry(user).unwrap().default_db.clone();
+                assert_eq!(policy.role, CallerRole::Agent, "{what}");
+                assert_eq!(policy.acts_for.as_deref(), Some(user), "{what}");
+                assert_eq!(policy.database_scope, DatabaseScope::Own(wanted), "{what}");
+                assert!(set.clients()[0].cert.is_some(), "{what}");
+                // No other entry gained the key.
+                let body = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(body.matches("agent_of").count(), 1, "{what}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_with_an_agent_cannot_be_taken_out_of_the_file() {
+        let (dir, path) = write(&with_agent(""));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        doc.remove("alpha").unwrap();
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let m = format!("{:#}", doc.save(gid).unwrap_err());
+        assert!(
+            m.contains("agent_of 'alpha' names no entry with an arango_user"),
+            "{m}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     /// s35 meets g9: every change rewrites the whole file. A lost fingerprint
@@ -1758,6 +2304,58 @@ mod tests {
                 "{bad}: {m}"
             );
             assert!(!m.contains("8675309"), "{bad}: {m}");
+        }
+    }
+
+    // --- an agent's own certificate (g8, g9) -------------------------------
+
+    #[test]
+    fn an_agent_entry_may_list_its_own_certificate() {
+        let (_dir, path) = write(&with_agent(&format!(
+            "    cert_sha256: {CERT_B}\n    cert_not_after: 2029-03-28\n"
+        )));
+        let set = ClientSet::load(&path).unwrap();
+        let [alpha, reader] = set.clients() else {
+            panic!("two entries, got {}", set.clients().len());
+        };
+        assert!(reader.cert.is_some());
+        assert_eq!(reader.cert, CertFingerprint::parse(CERT_B));
+        assert_eq!(
+            reader.cert_not_after,
+            chrono::NaiveDate::from_ymd_opt(2029, 3, 28)
+        );
+        // Its database is still its user's, and its certificate is not.
+        assert_eq!(reader.user(), Some("alpha"));
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!((alpha.cert, alpha.cert_not_after), (None, None));
+    }
+
+    /// One certificate on both would select two entries, so it could not tell
+    /// the agent from its user.
+    #[test]
+    fn an_agent_cannot_list_its_users_certificate() {
+        let user = format!(
+            "{}    cert_sha256: {CERT_A}\n",
+            ACCOUNT.replace("{A}", ALPHA).replace("clients:\n", "")
+        );
+        let agent = format!(
+            "{}    agent_of: alpha\n    cert_sha256: {CERT_A}\n",
+            entry("reader", "read", BETA)
+        );
+        // The later entry is the one refused, whichever of the two it is.
+        for (body, first, second) in [
+            (format!("{user}{agent}"), "alpha", "reader"),
+            (format!("{agent}{user}"), "reader", "alpha"),
+        ] {
+            let m = load_err(&format!("clients:\n{body}"));
+            assert!(
+                m.contains(&format!("MCP client '{second}' in"))
+                    && m.contains(&format!(
+                        "cert_sha256 is already listed by client '{first}'"
+                    )),
+                "{m}"
+            );
+            assert!(!m.contains(CERT_A), "{m}");
         }
     }
 }

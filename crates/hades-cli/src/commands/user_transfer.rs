@@ -934,6 +934,41 @@ mod tests {
         assert!(m.contains("client 'desk' has no arango_user"), "{m}");
     }
 
+    /// s35 meets g8. An agent keeps its user and not the database: after the
+    /// transfer the old owner's agent holds none, and the new owner's holds it.
+    #[tokio::test]
+    async fn an_agent_follows_its_user_and_not_the_database() {
+        let fx = two_users().await;
+        fx.write_agent("reader", "laptop");
+        let before = fx.client("reader");
+        assert_eq!(before.default_db.as_deref(), Some("laptop_kb"));
+        fx.transfer("laptop_kb", "desk").await.unwrap();
+        let after = fx.client("reader");
+        assert_eq!(after.default_db, None);
+        assert_eq!(after.user(), Some("laptop"));
+        assert_eq!(after.cert, before.cert);
+
+        fx.transfer("laptop_kb", "laptop").await.unwrap();
+        assert_eq!(fx.client("reader"), before);
+    }
+
+    /// An agent has no account, so it cannot own a database, with `--new` or
+    /// without (s35, g8).
+    #[tokio::test]
+    async fn an_agent_is_refused_as_the_target() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.write_agent("desk", "laptop");
+        let m = refusal_from_the_files(&fx, "laptop_kb").await;
+        assert!(m.contains("client 'desk' has no arango_user"), "{m}");
+        let m = format!(
+            "{:#}",
+            fx.transfer_new("laptop_kb", "desk").await.unwrap_err()
+        );
+        assert!(m.contains("client 'desk' has no arango_user"), "{m}");
+        assert!(fx.arango.calls().is_empty(), "{:?}", fx.arango.calls());
+    }
+
     #[tokio::test]
     async fn a_missing_target_names_the_new_flag() {
         let fx = Fx::new();
@@ -1195,6 +1230,7 @@ mod tests {
             token_sha256: "a".repeat(64),
             default_db: None,
             arango_user: Some(account.into()),
+            agent_of: None,
             cert_sha256: None,
             cert_not_after: None,
         };

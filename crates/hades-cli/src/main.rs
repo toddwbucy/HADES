@@ -248,8 +248,8 @@ enum Commands {
         #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
         mcp_users_dir: Option<std::path::PathBuf>,
 
-        /// Refuse to start while any client in the clients file has no
-        /// `arango_user`.
+        /// Refuse to start while any client in the clients file has neither an
+        /// `arango_user` nor an `agent_of`.
         // s34: BoolishValueParser so the environment form is declared: y, yes,
         // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
         // else stops startup.

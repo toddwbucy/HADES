@@ -104,6 +104,21 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                 admin.users.path().display()
             );
         }
+        // An agent logs in as its user, and the daemon refuses an agent whose
+        // user has no entry (g8). Without this the account would be deleted
+        // first, and then every save of the clients file would fail.
+        let agents: Vec<_> = doc
+            .entries()
+            .iter()
+            .filter(|e| e.agent_of.as_deref() == Some(name))
+            .map(|e| format!("'{}'", e.name))
+            .collect();
+        ensure!(
+            agents.is_empty(),
+            "user '{name}' has agents in {}: {}. Take their entries out of the file first",
+            admin.clients_file.display(),
+            agents.join(", ")
+        );
         admin.check_entries(&doc)?;
         if let Some(record) = &record {
             check_record(admin, &doc, record)?;
@@ -730,6 +745,52 @@ mod tests {
             "{m}"
         );
         assert!(fx.arango.calls().is_empty());
+    }
+
+    /// s35 meets g8. The account goes first in a removal, and the daemon refuses
+    /// an agent whose user has no entry, so the run would stop at the save each
+    /// time, with the password file gone and a daemon that does not start.
+    #[tokio::test]
+    async fn a_user_with_agents_is_not_removed() {
+        for with_record in [false, true] {
+            let fx = if with_record {
+                finished_with_its_record().await
+            } else {
+                finished().await
+            };
+            fx.write_agent("reader", "laptop");
+            let clients = std::fs::read(fx.clients_file()).unwrap();
+            let m = refused_text(fx.remove("laptop").await);
+            assert!(m.contains("user 'laptop' has agents in"), "{m}");
+            assert!(m.contains(": 'reader'. Take their entries"), "{m}");
+            assert!(fx.arango.calls().is_empty(), "{:?}", fx.arango.calls());
+            assert_eq!(std::fs::read(fx.clients_file()).unwrap(), clients);
+            assert!(fx.admin().users.password_path("laptop").exists());
+
+            // Nor does it take an agent for a user.
+            let m = refused_text(fx.remove("reader").await);
+            assert!(m.contains("client 'reader' has no arango_user"), "{m}");
+            assert!(fx.arango.calls().is_empty(), "{:?}", fx.arango.calls());
+
+            // Without the agent the same removal runs.
+            let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            doc.remove("reader").unwrap();
+            doc.save(fx.admin().users.gid()).unwrap();
+            assert!(fx.remove("laptop").await.unwrap().account_deleted);
+            assert_no_files(&fx);
+        }
+    }
+
+    /// Another user's agent stays the agent of that user.
+    #[tokio::test]
+    async fn remove_keeps_the_agents_of_the_other_users() {
+        let fx = finished().await;
+        fx.add("desk", "desk_kb").await.unwrap();
+        fx.write_agent("reader", "desk");
+        let before = fx.client("reader");
+        assert_eq!(before.agent_of.as_deref(), Some("desk"));
+        fx.remove("laptop").await.unwrap();
+        assert_eq!(fx.client("reader"), before);
     }
 
     #[tokio::test]

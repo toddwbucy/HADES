@@ -625,6 +625,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             token_sha256: self.record.token_sha256.clone()?,
             default_db: self.request.database.clone(),
             arango_user: Some(self.request.name.clone()),
+            agent_of: None,
             cert_sha256: None,
             cert_not_after: None,
         })
@@ -1432,6 +1433,24 @@ mod tests {
         let want = format!("user 'laptop' is already in {}", path.display());
         assert!(m.contains(&want), "{m}");
         assert!(fx.arango.writes().is_empty());
+    }
+
+    /// s35 meets g8: an agent's name is taken, and a new user beside it leaves
+    /// it an agent.
+    #[tokio::test]
+    async fn an_agent_in_the_clients_file_stays_one() {
+        let fx = Fx::new();
+        fx.add("desk", "desk_kb").await.unwrap();
+        fx.write_agent("reader", "desk");
+        let before = fx.client("reader");
+        assert_eq!(before.agent_of.as_deref(), Some("desk"));
+        fx.arango.clear();
+        let e = fx.add("reader", "reader_kb").await.unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("user 'reader' is already in"), "{m}");
+        assert!(fx.arango.writes().is_empty());
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        assert_eq!(fx.client("reader"), before);
     }
 
     /// With a record too: only an entry that this setup wrote is its own.

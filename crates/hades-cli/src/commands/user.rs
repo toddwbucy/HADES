@@ -39,7 +39,8 @@ pub enum UserCmd {
     Transfer(TransferArgs),
 
     /// Delete a user's ArangoDB account, password file and client entry. Its
-    /// database stays, without an owner, until `transfer` gives it to one.
+    /// database stays, without an owner, until `transfer` gives it to one. A user
+    /// with agents in the clients file is refused.
     ///
     /// This also clears a `user add` that stopped. What that setup cannot be
     /// shown to have made is named and left.
@@ -482,7 +483,7 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::commands::mcp_accounts::AccountSet;
-    use crate::commands::mcp_clients::{ClientSet, ClientsDoc, FileEntry};
+    use crate::commands::mcp_clients::{Client, ClientSet, ClientsDoc, FileEntry};
     use crate::commands::user_add::{AddOutcome, SEED_PALETTES, parse_palettes};
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, UserBackend};
@@ -604,11 +605,37 @@ pub(crate) mod testing {
                 token_sha256: sha256_hex(&Password::new(name)),
                 default_db: database.map(str::to_string),
                 arango_user: account.map(str::to_string),
+                agent_of: None,
                 cert_sha256: None,
                 cert_not_after: None,
             })
             .unwrap();
             doc.save(self.admin().users.gid()).unwrap();
+        }
+
+        /// An agent of `user` with a certificate, as an operator writes one by
+        /// hand (g8, g9).
+        pub(crate) fn write_agent(&self, name: &str, user: &str) {
+            let mut doc = ClientsDoc::load(&self.clients_file()).unwrap();
+            doc.add(FileEntry {
+                name: name.into(),
+                tier: ClientTier::Read,
+                token_sha256: sha256_hex(&Password::new(name)),
+                default_db: None,
+                arango_user: None,
+                agent_of: Some(user.into()),
+                cert_sha256: Some("c".repeat(64)),
+                cert_not_after: Some("2029-03-28".into()),
+            })
+            .unwrap();
+            doc.save(self.admin().users.gid()).unwrap();
+        }
+
+        /// `name` in the clients file, as the daemon reads it.
+        pub(crate) fn client(&self, name: &str) -> Client {
+            let set = ClientSet::load(&self.clients_file()).unwrap();
+            let client = set.clients().iter().find(|c| c.name == name);
+            client.unwrap().clone()
         }
 
         /// Write `yaml` as the account of `name`, past every check. The user's
