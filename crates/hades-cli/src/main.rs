@@ -239,8 +239,8 @@ enum Commands {
         #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
         mcp_users_dir: Option<std::path::PathBuf>,
 
-        /// Refuse to start while any client in the clients file has no
-        /// `arango_user`.
+        /// Refuse to start while any client in the clients file has neither an
+        /// `arango_user` nor an `agent_of`.
         // s34: BoolishValueParser so the environment form is declared: y, yes,
         // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
         // else stops startup.
@@ -251,6 +251,16 @@ enum Commands {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         mcp_require_accounts: bool,
+
+        /// Refuse a client that presents no certificate, in the TLS handshake, and
+        /// refuse to start while any client in the clients file lists no `cert_sha256`.
+        #[arg(
+            long,
+            env = "HADES_MCP_REQUIRE_CLIENT_CERTS",
+            requires = "mcp_bind",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        mcp_require_client_certs: bool,
 
         /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
         /// stops startup with a message naming the replacement.
@@ -395,6 +405,64 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+/// The socket path and the MCP options that a parsed `daemon` command asks for.
+/// Apart from the match arm in `run` so that a test can hold each security flag
+/// to the field it sets (g9): two of them are bools side by side, and crossing
+/// them compiles.
+fn daemon_options(
+    command: Commands,
+) -> anyhow::Result<(Option<String>, Option<commands::daemon::McpOptions>)> {
+    let Commands::Daemon {
+        socket,
+        mcp_bind,
+        mcp_clients_file,
+        mcp_tls_cert,
+        mcp_tls_key,
+        mcp_users_dir,
+        mcp_require_accounts,
+        mcp_require_client_certs,
+        mcp_token_file,
+        mcp_dbs,
+        mcp_db_prefixes,
+        mcp_ingest_roots,
+        mcp_attach_roots,
+        mcp_guided_reading,
+        mcp_allowed_origins,
+    } = command
+    else {
+        anyhow::bail!("not the daemon command");
+    };
+    let on = commands::daemon::check_mcp_flags(
+        mcp_bind.as_deref(),
+        mcp_clients_file.as_deref(),
+        mcp_tls_cert.as_deref(),
+        mcp_tls_key.as_deref(),
+        mcp_token_file.as_deref(),
+    )?;
+    let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
+        (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
+            Some(commands::daemon::McpOptions {
+                guided_reading: mcp_guided_reading,
+                bind,
+                clients_file,
+                tls_cert,
+                tls_key,
+                users_dir: mcp_users_dir,
+                require_accounts: mcp_require_accounts,
+                require_client_certs: mcp_require_client_certs,
+                extra_dbs: mcp_dbs,
+                provision_db_prefixes: mcp_db_prefixes,
+                provision_ingest_roots: mcp_ingest_roots,
+                attach_roots: mcp_attach_roots,
+                allowed_origins: mcp_allowed_origins,
+            })
+        }
+        // check_mcp_flags returned false, or refused every other mix.
+        _ => None,
+    };
+    Ok((socket, mcp))
 }
 
 /// Process entry. Errors that carry a proxy code (s12b) are reported with it;
@@ -802,50 +870,9 @@ fn run() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
         }
-        Commands::Daemon {
-            socket,
-            mcp_bind,
-            mcp_clients_file,
-            mcp_tls_cert,
-            mcp_tls_key,
-            mcp_users_dir,
-            mcp_require_accounts,
-            mcp_token_file,
-            mcp_dbs,
-            mcp_db_prefixes,
-            mcp_ingest_roots,
-            mcp_attach_roots,
-            mcp_guided_reading,
-            mcp_allowed_origins,
-        } => {
+        command @ Commands::Daemon { .. } => {
             init_tracing();
-            let on = commands::daemon::check_mcp_flags(
-                mcp_bind.as_deref(),
-                mcp_clients_file.as_deref(),
-                mcp_tls_cert.as_deref(),
-                mcp_tls_key.as_deref(),
-                mcp_token_file.as_deref(),
-            )?;
-            let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
-                (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
-                    Some(commands::daemon::McpOptions {
-                        guided_reading: mcp_guided_reading,
-                        bind,
-                        clients_file,
-                        tls_cert,
-                        tls_key,
-                        users_dir: mcp_users_dir,
-                        require_accounts: mcp_require_accounts,
-                        extra_dbs: mcp_dbs,
-                        provision_db_prefixes: mcp_db_prefixes,
-                        provision_ingest_roots: mcp_ingest_roots,
-                        attach_roots: mcp_attach_roots,
-                        allowed_origins: mcp_allowed_origins,
-                    })
-                }
-                // check_mcp_flags returned false, or refused every other mix.
-                _ => None,
-            };
+            let (socket, mcp) = daemon_options(command)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::daemon::run(&config, socket.as_deref(), mcp))
         }
@@ -1586,6 +1613,49 @@ mod format_contract_tests {
                 .unwrap_or_else(|| panic!("no --{long}"));
             assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "{long}");
         }
+    }
+
+    /// g9: the flag parses, and means nothing without the endpoint.
+    #[test]
+    fn the_client_cert_flag_parses_and_needs_the_endpoint() {
+        let cli = Cli::try_parse_from([
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+            "--mcp-require-client-certs",
+        ])
+        .unwrap();
+        let Commands::Daemon {
+            mcp_require_client_certs,
+            ..
+        } = cli.command
+        else {
+            panic!("not the daemon command");
+        };
+        assert!(mcp_require_client_certs);
+        assert!(Cli::try_parse_from(["hades", "daemon", "--mcp-require-client-certs"]).is_err());
+    }
+
+    /// g9: its environment form, read off the clap definition as above.
+    #[test]
+    fn the_client_cert_flag_has_its_environment_name() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        let arg = daemon
+            .get_arguments()
+            .find(|a| a.get_long() == Some("mcp-require-client-certs"))
+            .expect("no --mcp-require-client-certs");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("HADES_MCP_REQUIRE_CLIENT_CERTS")
+        );
     }
 
     #[test]

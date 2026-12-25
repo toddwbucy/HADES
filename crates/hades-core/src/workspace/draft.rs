@@ -147,6 +147,15 @@ impl Draft {
         }
     }
 
+    /// The authored graph the draft is for. A save belongs to none (g12).
+    pub fn graph(&self) -> Option<&str> {
+        match self {
+            Self::Node(node) => Some(&node.graph),
+            Self::Edge(edge) => Some(&edge.graph),
+            Self::Workspace(_) => None,
+        }
+    }
+
     pub fn evidence(&self) -> &[String] {
         match self {
             Self::Node(node) => &node.evidence,
@@ -176,9 +185,6 @@ impl Draft {
 
     /// The rows outside the draft that must exist: field name, then
     /// `collection/key`.
-    // The store asks this when it records a proposal, in a later change of g8.
-    // `expect` fails the build once it does, so this line cannot outlive that.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn ends(&self) -> Vec<(String, String)> {
         match self {
             Self::Node(node) => node
@@ -240,6 +246,12 @@ impl WorkspaceDraft {
         }
         Ok(())
     }
+}
+
+/// The answer to a save wherever its rows or its graph are asked for. The
+/// record and the commit of one come in later changes of g12.
+pub(super) fn save_not_recorded() -> HandlerError {
+    invalid("draft.kind", "a save is not recorded by this build")
 }
 
 /// The graph's node collection. `kg_names` calls its parameter `graph`, and a
