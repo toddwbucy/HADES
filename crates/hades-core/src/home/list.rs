@@ -17,8 +17,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use super::model::ListParams;
 use super::rules::{child_path, entry_of, valid_key};
 use super::{
-    CONTAINS, FILES, FOLDERS, LIST_DEFAULT_LIMIT, LIST_HELD_BYTES, LIST_MAX_LIMIT, LIST_PAGE_BYTES,
-    MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_PATH_BYTES, ROOT_KEY, STATES, database_error,
+    CONTAINS, FILES, FOLDERS, KEY_BYTES, LIST_DEFAULT_LIMIT, LIST_HELD_BYTES, LIST_MAX_LIMIT,
+    LIST_PAGE_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_PATH_BYTES, ROOT_KEY, STATES,
+    TIME_BYTES, database_error,
 };
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
@@ -50,12 +51,20 @@ const SERVER_BYTES: u64 = 64 * MIB as u64;
 /// docs/installation-thinkpad-services.md:130 sets for any one query. The line
 /// after it sets 1 GiB for all queries together, so the walks that
 /// [`BELOW_WALKS`] lets in leave half of that to everything else.
+///
+/// Measured in CI on ArangoDB 3.12: a walk over 100,000 rows passed with a limit
+/// of 32 MiB and was refused with 16 MiB. A home of a million rows was not
+/// measured.
 const SERVER_BYTES_BELOW: u64 = 256 * MIB as u64;
 
 /// The walks below a folder that run at once in this daemon. The network
 /// endpoint lets 64 calls in, and each walk may take [`SERVER_BYTES_BELOW`].
 static BELOW_WALKS: Semaphore = Semaphore::const_new(2);
 
+/// The longest extension a row can hold, in bytes. A name of 255 bytes leaves
+/// 253 after one letter and the dot, and a letter grows by half at most when it
+/// is put in lower case, as the extension is.
+const MAX_EXT_BYTES: usize = (MAX_NAME_BYTES - 2) * 3 / 2;
 /// The most a parsed row costs beside its text. A row of `home::apply` has at
 /// most 17 fields, and this has room for 22, for the writers that come later. The
 /// map of 22 fields is at worst three leaves of 632 bytes and an inner node of
@@ -647,15 +656,22 @@ fn check(params: &ListParams) -> Result<usize, HandlerError> {
             "folder and path name the same thing and one call takes one of them".into(),
         );
     }
-    // Checked before any query: each part of a path costs one, and a request may
-    // be 16 MiB. The text does not repeat the path for the same reason.
-    if let Some(path) = &params.path
-        && path.len() > MAX_PATH_BYTES
-    {
-        return invalid(
-            "path",
-            format!("a path holds at most {MAX_PATH_BYTES} bytes"),
-        );
+    // Checked before any query: each part of a path costs one, a query holds
+    // several copies of the others, and a request may be 16 MiB. The text does
+    // not repeat the value for the same reason. No stored value is longer than
+    // its limit, so a longer one could find nothing. The texts that are not here
+    // are taken only from a list or in one shape, below.
+    for (name, given, what, most) in [
+        ("folder", &params.folder, "the key of a folder", KEY_BYTES),
+        ("path", &params.path, "a path", MAX_PATH_BYTES),
+        ("name", &params.name, "a name", MAX_NAME_BYTES),
+        ("ext", &params.ext, "an extension", MAX_EXT_BYTES),
+        ("from", &params.from, "a time", TIME_BYTES),
+        ("to", &params.to, "a time", TIME_BYTES),
+    ] {
+        if given.as_ref().is_some_and(|given| given.len() > most) {
+            return invalid(name, format!("{what} holds at most {most} bytes"));
+        }
     }
     for (name, given, known) in [
         ("kind", &params.kind, &[FOLDER, FILE][..]),
@@ -920,6 +936,7 @@ async fn reply(
 mod tests {
     use std::time::Duration;
 
+    use super::super::rules::{ext_of, now_stamp};
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
     use crate::service::handler_error_code;
@@ -1205,6 +1222,70 @@ mod tests {
             "invalid parameter 'path': a path holds at most 4096 bytes"
         );
         assert!(mock.events.try_recv().is_err(), "a query was sent");
+    }
+
+    /// Every text of a call, at the longest that is taken and one byte over it.
+    #[tokio::test]
+    async fn an_argument_over_its_limit_is_refused_before_any_query() {
+        let with = |name: &str, bytes: usize| {
+            let mut params = json!({"date_field": "mtime"});
+            params[name] = json!("0".repeat(bytes));
+            serde_json::from_value::<ListParams>(params).unwrap()
+        };
+        for (name, longest, reason) in [
+            ("folder", 32, "the key of a folder holds at most 32 bytes"),
+            ("name", 255, "a name holds at most 255 bytes"),
+            ("ext", 379, "an extension holds at most 379 bytes"),
+            ("from", 30, "a time holds at most 30 bytes"),
+            ("to", 30, "a time holds at most 30 bytes"),
+        ] {
+            assert!(check(&with(name, longest)).is_ok(), "{name}");
+            let mut mock = Mock::new(vec![]).await;
+            let error = list(&mock.pool, with(name, longest + 1)).await.unwrap_err();
+            assert_eq!(handler_error_code(&error), "INVALID_PARAMS");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid parameter '{name}': {reason}")
+            );
+            assert!(mock.events.try_recv().is_err(), "a query was sent");
+        }
+
+        // The longest cursor is the one after a folder, and only that shape is
+        // taken, so a longer text is no cursor.
+        let last = json!({"kind": FOLDER, "_key": "f".repeat(32)});
+        let cursor = cursor_after(&last).unwrap();
+        assert_eq!(cursor.len(), 40);
+        assert!(check(&with_cursor(cursor.clone())).is_ok());
+        let mut mock = Mock::new(vec![]).await;
+        let error = list(&mock.pool, with_cursor(cursor + "f")).await;
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "invalid parameter 'cursor': the cursor is not one this operation returned"
+        );
+        assert!(mock.events.try_recv().is_err(), "a query was sent");
+    }
+
+    fn with_cursor(cursor: String) -> ListParams {
+        ListParams {
+            cursor: Some(cursor),
+            ..Default::default()
+        }
+    }
+
+    /// The limits of `ext` and of the times come from what a row can hold.
+    #[test]
+    fn no_stored_extension_or_time_is_longer_than_its_limit() {
+        // Some letters are longer in lower case, by half at most.
+        let longest = (0..=char::MAX as u32).filter_map(char::from_u32);
+        for c in longest {
+            let lower: usize = c.to_lowercase().map(char::len_utf8).sum();
+            assert!(2 * lower <= 3 * c.len_utf8(), "{c:?}");
+        }
+        // The longest name that ends in such letters: 1 + 1 + 126 x 2 + 1.
+        let name = format!("x.{}y", "\u{23a}".repeat(126));
+        assert_eq!(name.len(), MAX_NAME_BYTES);
+        assert_eq!(ext_of(&name).len(), MAX_EXT_BYTES);
+        assert_eq!(now_stamp().len(), TIME_BYTES);
     }
 
     #[test]

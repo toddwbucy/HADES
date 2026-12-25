@@ -58,17 +58,49 @@ pub const ROOT_KEY: &str = "root";
 pub const MAX_BATCH_OPS: usize = 2_000;
 /// The longest name, in bytes: the Linux file name limit.
 pub const MAX_NAME_BYTES: usize = 255;
-/// How far a walk over the containing edges goes.
+/// The length of a row's key, in bytes: 32 hex digits.
+pub const KEY_BYTES: usize = 32;
+/// The length of a stored time, in bytes: `2026-12-24T10:11:12.123456789Z`.
+pub const TIME_BYTES: usize = 30;
+/// How far a walk up or down the map goes, in folders.
 ///
-/// An AQL traversal needs a number. A path of 4,096 bytes holds at most 2,047
-/// folders, and the mapper reads a folder by its full path, so on Linux the
-/// mapper cannot make a deeper row.
+/// [`apply()`] puts nothing into a folder that does not reach the home folder
+/// within this many, the folder itself counted, so a client can neither build a
+/// longer chain by adds nor hide a ring behind one. A path of 4,096 bytes holds
+/// at most 2,047 folders, and the mapper reads a folder by its full path, so no
+/// real tree comes near. Twice that number leaves room inside a batch, where one
+/// part of a tree is at its new place and another still at its old one.
+///
+/// It is no limit on the depth of a row: a moved folder takes what is below it
+/// along, and that is not looked at. `list` shows such a row without a path.
 pub const MAX_DEPTH: u32 = 4_096;
+/// How many folders the climbs of one [`apply()`] batch pass, all together.
+///
+/// It bounds the time under the exclusive locks and what is kept of the walk. A
+/// way up starts at every folder that a batch names, as the subject of an op or
+/// as a parent, so a full batch has 4,000 at most. It passes on any tree up to
+/// 131 folders deep, even when no two ways share a folder (4,000 x 131 =
+/// 524,000), and up to 262 deep when no op has a folder as its subject. A folder
+/// that several ways share is passed about once, with 16 too many for each way at
+/// most (4,000 x 16 = 64,000), so a map of 460,000 folders passes whatever its
+/// shape.
+pub const MAX_WALK_FOLDERS: usize = 524_288;
+/// The most memory one [`apply()`] call holds in the daemon, beside its request,
+/// for any batch on a map whose documents are rows as [`apply()`] and the other
+/// g13 writers store them. The map may be of any depth and width, and its links
+/// may be broken: a ring, a missing parent, two edges into one folder, a chain
+/// that is too long.
+///
+/// It does not hold for a document of another shape: the text that is read of it
+/// is bounded, and its parsed form is not. Only an admin, or someone holding the
+/// password of the database account, can store one. The sum stands beside the
+/// limits that make it up, in `apply.rs`.
+pub const APPLY_HELD_BYTES: usize = 128 * 1024 * 1024;
 /// The longest path a row is shown with, in bytes: the Linux path limit.
 ///
-/// `home::apply` accepts rows that lie deeper, from any client that holds an
-/// entry, so the reader cannot count on the mapper here. A row whose path would
-/// be longer is listed without one.
+/// `home::apply` bounds the number of folders above a row and not the bytes of
+/// their names, so any client that holds an entry can store a row whose path
+/// would be longer. Such a row is listed without one.
 pub const MAX_PATH_BYTES: usize = 4_096;
 /// The page size of a list call that names none.
 pub const LIST_DEFAULT_LIMIT: u32 = 1_000;

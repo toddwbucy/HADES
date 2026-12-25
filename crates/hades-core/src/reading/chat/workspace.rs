@@ -1,5 +1,6 @@
 //! Resolve selected graph objects into immutable, database-scoped chat evidence.
 use super::*;
+use crate::db::segment::{document_path, name_segment};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,11 +40,13 @@ pub(super) async fn snapshot(
         {
             return Err(invalid("Invalid or oversized workspace reference"));
         }
+        // Before the graph lookup, so a refused id costs no request (s37).
+        let object_path = document_path(collection, key).map_err(db_error)?;
         let graph = pool
             .reader()
             .get(&format!(
                 "gharial/{}",
-                urlencoding::encode(&selection.graph)
+                name_segment("graph name", &selection.graph).map_err(db_error)?
             ))
             .await
             .map_err(db_error)?;
@@ -70,15 +73,7 @@ pub(super) async fn snapshot(
         if !member {
             return Err(invalid("Selected object does not belong to this graph"));
         }
-        let row = pool
-            .reader()
-            .get(&format!(
-                "document/{}/{}",
-                urlencoding::encode(collection),
-                urlencoding::encode(key)
-            ))
-            .await
-            .map_err(db_error)?;
+        let row = pool.reader().get(&object_path).await.map_err(db_error)?;
         // Accept only an exact excerpt of a current textual field. Full row
         // identity/digest lets subsequent retrieval distinguish newer content.
         if !selection.excerpt.is_empty()
@@ -108,4 +103,50 @@ pub(super) async fn snapshot(
         ));
     }
     Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::HandlerError;
+
+    async fn resolve(graph: &str, id: &str) -> HandlerError {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let selection = Selection {
+            db: pool.database().into(),
+            graph: graph.into(),
+            kind: "node".into(),
+            id: id.into(),
+            excerpt: String::new(),
+        };
+        snapshot(&pool, &json!({}), &[selection], Vec::new())
+            .await
+            .unwrap_err()
+    }
+
+    /// s37: both were percent-encoded already, which leaves `..` as it is.
+    #[tokio::test]
+    async fn a_selection_is_checked_before_sending() {
+        for (graph, id) in [("..", "c/k"), ("a\nb", "c/k"), ("g", "../k"), ("g", "c/..")] {
+            let error = resolve(graph, id).await;
+            let HandlerError::Query { source, .. } = &error else {
+                panic!("{error:?}");
+            };
+            assert!(
+                matches!(source, ArangoError::InvalidSegment { .. }),
+                "{graph:?} {id:?}: {error:?}"
+            );
+        }
+        let sent = resolve("g", "c/k").await;
+        assert!(
+            matches!(
+                &sent,
+                HandlerError::Query {
+                    source: ArangoError::EndpointUnavailable { .. },
+                    ..
+                }
+            ),
+            "{sent:?}"
+        );
+    }
 }
