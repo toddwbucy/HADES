@@ -200,15 +200,17 @@ impl ClientSet {
                 // The operator gives the account `rw` on this database, and on
                 // `_system` that grant reaches every database without an
                 // explicit one (s34).
-                if let Some(db) = entry.default_db.as_deref().filter(|db| db.starts_with('_')) {
-                    anyhow::bail!(
-                        "MCP client '{}' in {}: default_db '{db}' cannot be the database of a \
-                         client with an arango_user, because names that start with '_' are \
-                         ArangoDB's system databases",
-                        entry.name,
-                        path.display()
-                    );
-                }
+                // The name is not echoed, here and below: a pasted token can be a
+                // well-formed one (s35, ruling 41).
+                let system = |db: &String| db.starts_with('_');
+                anyhow::ensure!(
+                    !entry.default_db.as_ref().is_some_and(system),
+                    "MCP client '{}' in {}: its default_db starts with '_'. That cannot be the \
+                     database of a client with an arango_user, because such names are ArangoDB's \
+                     system databases",
+                    entry.name,
+                    path.display()
+                );
                 // The value is not echoed (s34): a password or token pasted
                 // into the wrong field would reach the daemon's log.
                 anyhow::ensure!(
@@ -255,8 +257,8 @@ impl ClientSet {
                 .find(|c| c.name != owner.name && c.default_db.as_ref() == Some(db))
             {
                 anyhow::bail!(
-                    "MCP client '{}' in {}: it has an arango_user, so client '{}' cannot also \
-                     name default_db '{db}'",
+                    "MCP client '{}' in {}: it has an arango_user, so client '{}' cannot have \
+                     the same default_db",
                     owner.name,
                     path.display(),
                     other.name
@@ -712,7 +714,8 @@ fn why_not_an_entry(value: &serde_yaml::Value) -> String {
         Some((key, _, form)) => {
             format!("{key} must be text (a number needs quotes) of this form: {form}")
         }
-        // `present_text` takes any value for the other two keys.
+        // `present_text` takes any value for the other two keys. An entry that
+        // holds one field twice, as `name` and `!x name`, gets here.
         None => "it is not a valid entry".into(),
     }
 }
@@ -1164,7 +1167,8 @@ mod tests {
                 m.contains("MCP client 'alpha' in") && m.contains("'beta'"),
                 "{m}"
             );
-            assert!(m.contains("alpha_kb"), "{m}");
+            assert!(m.contains("cannot have the same default_db"), "{m}");
+            assert!(!m.contains("alpha_kb"), "{m}");
         }
     }
 
@@ -1182,7 +1186,8 @@ mod tests {
         for body in [format!("{alpha}{beta}"), format!("{beta}{alpha}")] {
             let m = load_err(&format!("clients:\n{body}"));
             assert!(m.contains("'alpha'") && m.contains("'beta'"), "{m}");
-            assert!(m.contains("alpha_kb"), "{m}");
+            assert!(m.contains("cannot have the same default_db"), "{m}");
+            assert!(!m.contains("alpha_kb"), "{m}");
         }
     }
 
@@ -1193,10 +1198,11 @@ mod tests {
             .replace("default_db: alpha_kb", "default_db: _system");
         let m = load_err(&account);
         assert!(
-            m.contains("'alpha'") && m.contains("default_db '_system'"),
+            m.contains("'alpha'") && m.contains("default_db starts with '_'"),
             "{m}"
         );
         assert!(m.contains("system databases"), "{m}");
+        assert!(!m.contains("_system"), "{m}");
         // An entry without an account keeps the rule it had.
         let (_dir, path) = write(&account.replace("    arango_user: alpha\n", ""));
         assert_eq!(
@@ -1568,11 +1574,104 @@ mod tests {
                         {
                             wrong.push(format!("{loader} does not name {names:?}: {m}"));
                         }
+                        // That message lists every field, so it would pass above.
+                        if m.contains("unknown key") && !names.contains(&"unknown key") {
+                            wrong.push(format!("{loader} calls {names:?} unknown: {m}"));
+                        }
                     }
                 }
             }
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// 43 characters, the shape of a token made as `docs/mcp-deployment.md`
+    /// says. As [`PLANTED_HEX`] it is a well-formed database name.
+    const PLANTED_URLSAFE: &str = "fake-planted_fake-planted_fake-planted_fake";
+
+    /// Each way to read `path`, and every form of its error.
+    fn errors_of(path: &Path) -> Vec<String> {
+        [
+            ClientSet::load(path).map(drop),
+            ClientsDoc::load(path).map(drop),
+        ]
+        .into_iter()
+        .flat_map(|result| {
+            let e = result.expect_err("the file is refused");
+            [format!("{e}"), format!("{e:#}"), format!("{e:?}")]
+        })
+        .collect()
+    }
+
+    /// Ruling 41. A token pasted as `default_db` passes the rule for a name, so
+    /// a checked one is not repeated either.
+    #[test]
+    fn no_error_repeats_a_well_formed_database_name() {
+        assert_eq!(PLANTED_URLSAFE.len(), 43);
+        let mut wrong = Vec::new();
+        for planted in [PLANTED_HEX, PLANTED_URLSAFE] {
+            let owner = format!(
+                "{}    arango_user: laptop\n    default_db: {planted}\n",
+                entry("laptop", "read", ALPHA)
+            );
+            let plain = format!("{}    default_db: {planted}\n", entry("desk", "read", BETA));
+            let account = format!("{plain}    arango_user: desk\n");
+            // Its first character is replaced: with one more the hex would be
+            // too long for a name.
+            let system = format!("_{}", &planted[1..]);
+            let files = [
+                (format!("{owner}{plain}"), "'desk'"),
+                (format!("{plain}{owner}"), "'desk'"),
+                (format!("{owner}{account}"), "'desk'"),
+                (owner.replace(planted, &system), "starts with '_'"),
+            ];
+            for (body, other) in files {
+                let (_dir, path) = write(&format!("clients:\n{body}"));
+                for m in errors_of(&path) {
+                    if m.contains(&planted[1..]) {
+                        wrong.push(format!("repeats: {m}"));
+                    }
+                    let names = ["MCP client 'laptop' in", path.to_str().unwrap()];
+                    let names = [&names[..], &[other, "default_db"]].concat();
+                    if !names.iter().all(|name| m.contains(name)) {
+                        wrong.push(format!("does not name {names:?}: {m}"));
+                    }
+                }
+            }
+
+            // The save too.
+            let (_dir, path) = write(&format!("clients:\n{owner}{}", entry("desk", "read", BETA)));
+            let mut doc = ClientsDoc::load(&path).unwrap();
+            doc.set_default_db("desk", Some(planted)).unwrap();
+            let e = doc.save(0).unwrap_err();
+            for m in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+                if m.contains(planted) {
+                    wrong.push(format!("save repeats: {m}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// YAML keeps `name` and `!x name` as two keys, and the parser of an entry
+    /// takes both for the same field. No single field is wrong then.
+    #[test]
+    fn an_entry_with_a_tagged_key_twice_is_refused_and_not_repeated() {
+        for planted in [PLANTED, PLANTED_HEX, PLANTED_URLSAFE, "desk"] {
+            let good = entry("laptop", "read", BETA);
+            let (_dir, path) = write(&format!(
+                "clients:\n{}{good}    !x name: {planted}\n",
+                entry("reader", "read", ALPHA)
+            ));
+            let want = format!(
+                "MCP client 'laptop' in {}: it is not a valid entry",
+                path.display()
+            );
+            for m in errors_of(&path) {
+                assert!(!m.contains(planted), "{m}");
+                assert_eq!(m, want);
+            }
+        }
     }
 
     /// The save runs the same loader over what it is about to write.
@@ -1624,6 +1723,13 @@ mod tests {
                 ),
                 "'laptop' in {}: default_db must be text (a number needs quotes) of this form: 1 \
                  to 64 characters of [A-Za-z0-9_-]",
+            ),
+            (
+                format!(
+                    "name: laptop\n    tier: read\n    token_sha256: {BETA}\n    arango_user: [desk]"
+                ),
+                "'laptop' in {}: arango_user must be text (a number needs quotes) of this form: 1 \
+                 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit",
             ),
             (
                 "~".into(),
