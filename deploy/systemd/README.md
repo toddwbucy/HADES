@@ -214,10 +214,11 @@ file lists none; do not set it without `HADES_MCP_BIND` either, and see
 
 **An agent of a user gets its own entry, added by hand.** Make its token and hash as
 [Clients and credentials](../../docs/mcp-deployment.md#clients-and-credentials)
-shows. Add an entry with a name, `tier: read`, the hash and `agent_of: <the user's
-entry>`, where that entry has an `arango_user`. With `HADES_MCP_REQUIRE_CLIENT_CERTS`
-on, it also lists a certificate of its own. It gets no password file. Then restart
-the daemon. The agent's calls log in to ArangoDB as its user, so HADES's own checks
+shows. Add an entry with a name, `tier: read`, the hash and
+`agent_of: <the name of the user's entry>`, where that entry has an `arango_user`.
+The value is the entry's `name`, not its account. With
+`HADES_MCP_REQUIRE_CLIENT_CERTS` on, it also lists a certificate of its own. It
+gets no password file. Then restart the daemon. The agent's calls log in to ArangoDB as its user, so HADES's own checks
 are all that keep it from writing the user's graph. When you remove a user's entry,
 remove its agents' entries too, or the daemon does not start. See
 [Agent entries](../../docs/mcp-deployment.md#agent-entries).

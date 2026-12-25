@@ -140,7 +140,7 @@ file (see [MCP deployment](mcp-deployment.md#agent-entries)):
 
 | Caller | Agent tier | Workspace tier | Commit tier | Provisioning tier |
 |--------|------------|----------------|-------------|-------------------|
-| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision` |
+| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision`, except `db.create_database` |
 | Agent: an entry with `agent_of` | yes, except the commands that write | yes | no | no |
 | Shared: an entry with neither | yes | no | no | with `tier: provision` |
 | Unix socket | yes | yes | yes | yes |
@@ -248,7 +248,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 
 | Code                   | Meaning                                                                                                                |
 |------------------------|------------------------------------------------------------------------------------------------------------------------|
-| `UNKNOWN_COMMAND`      | `command` field not recognized                                                                                         |
+| `UNKNOWN_COMMAND`      | `command` field not recognized, or `params` that do not parse as that command's: an unknown field, a required field left out, or a value of the wrong type |
 | `INVALID_PARAMS`       | Missing, malformed, or out-of-range params, including a collection name or document key that cannot be part of a request path (s37) |
 | `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
 | `ACCESS_DENIED`        | The connection does not hold the command's tier, the command writes outside what the connection may write, or a request claimed a session above its transport's policy ceiling |
@@ -771,7 +771,7 @@ missing. A read makes none, and a database without them has no workspace.
 
 **A request cannot name its caller.** The service records on each write the name
 of the credential, its role and the user it acts for, all from the transport. The
-role is `person`, `agent`, `shared` or `operator`. The user is the person's own
+role is `person`, `agent` or `operator`. The user is the person's own
 entry, or the entry that `agent_of` names. On the Unix socket the name is `local`,
 the role is `operator` and the user is null. A `caller` field in the params is an
 unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument for it.
@@ -795,12 +795,13 @@ unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument fo
   `id`, `name`, `purpose`, `discarded`, `created_by`, `created_at`, `updated_at`,
   `live_entries` and `event_seq`.
 - `state` returns `{workspace, entries, more}`, oldest entry first. Each entry has
-  `id`, `seq`, `kind`, the fields of its kind, `revision`, `label`, `added_by`,
-  `added_at`, and who changed or removed it and when.
+  `id`, `format`, `workspace`, `seq`, `kind`, the fields of its kind, `added_by`,
+  `label`, `added_at`, `revision`, `removed`, `removed_by`, `removed_at`,
+  `changed_by` and `changed_at`.
 - `history` returns `{workspace, events, more}`, oldest event first. Each event has
-  `sequence`, `operation`, `caller`, `label`, `at`, `request`, `request_hash`,
-  `receipt`, `previous_hash` and `event_hash`. A deleted workspace has one event,
-  the delete.
+  `_key`, `format`, `workspace`, `sequence`, `operation`, `caller`, `label`, `at`,
+  `request`, `request_hash`, `receipt`, `previous_hash` and `event_hash`.
+  A deleted workspace has one event, the delete.
 
 A reply ends early at 1 MiB. `list` then says `partial: true`. `state` and
 `history` give in `more` the `after` value of the next page, and null on the last.
@@ -935,7 +936,7 @@ entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
 ### What later steps build on
 
 - A stored pointer always passes `key_segment`, and its collection passes `collection_segment`: both are asked when it is written, and no operation changes a pointer.
-- When a pointer is written, its row existed and its collection is not one of ArangoDB's or HADES's own. Nothing checks it again, so the row can be gone later.
+- When a pointer is written, its row existed and its collection's name starts with neither `_` nor `hades_`. Nothing checks it again, so the row can be gone later.
 - An event's key is the hash of the credential's name and the request id, so in one database a request id names at most one event for a credential.
 - `create` makes the four collections. This build writes three of them. It makes `hades_ws_proposals` and never writes a row to it.
 - An agent's calls log in to ArangoDB as its user's account. The tier check and the check on what an agent's credential writes are the only wall between an agent and its user's graph.

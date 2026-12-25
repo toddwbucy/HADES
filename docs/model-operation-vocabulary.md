@@ -54,7 +54,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `persephone_logs`, `persephone_handoffs`, `persephone_edges` | `db_get` by key only (TaskLog and TaskHandoffShow are agent-tier commands with no MCP tool) | PARTIAL |
 | `smell_specs` | `smell_report` returns the name only | PARTIAL |
 | `compliance_edges` | `smell_report`, at most 100 rows, without `methods`, `summary`, `created_at` | PARTIAL |
-| `hades_ws_workspaces` | `workspace_list` | ROUTE |
+| `hades_ws_workspaces` | `workspace_list` (at most 100, last changed first: the live ones, or the discarded ones with `discarded: true`. `partial: true` says that more exist, and no argument returns them) | ROUTE |
 | `hades_ws_entries` | `workspace_state` | ROUTE |
 | `hades_ws_events` | `workspace_history` | ROUTE |
 | `hades_ws_proposals` | `db_get` by key only (the collection is made with the other three, and nothing writes a row to it yet) | PARTIAL |
@@ -319,7 +319,7 @@ All other names use standard vocabulary that models handle well:
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
-- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on all paginated operations
+- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads, which have limits of their own: a `state` or `history` page holds at most 500 rows, and `list` returns at most 100
 
 ### Explicit degraded enrichment (#179, #185)
 

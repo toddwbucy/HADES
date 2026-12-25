@@ -256,8 +256,8 @@ printf '%s\n' "$t" > ~/.config/hades/<client>-token && chmod 600 ~/.config/hades
 
 Give the client its token and keep only the hash on the server. The file is
 read at startup: restart the daemon to add a client, and delete an entry to
-revoke one. The entries of a user's agents go with the user's own
-([Agent entries](#agent-entries)).
+revoke one. To revoke a user that has agents, delete the entries of its agents too,
+or the daemon does not start ([Agent entries](#agent-entries)).
 
 #### Agent entries
 
@@ -283,6 +283,10 @@ An agent has a name and a token of its own, and it may list a
 agent. The order of the entries does not matter. No command adds an agent entry:
 write it by hand, with a token and a hash made as above, and restart the daemon.
 
+**An agent's calls log in to ArangoDB as its user**, whose account can write the
+whole database. So HADES's own checks are the only wall between an agent and its
+user's graph ([Client accounts](#client-accounts-one-database-for-each-client)).
+
 Five rules are checked at startup. Each error begins
 `MCP client '{name}' in {path}: ` and ends with one of these:
 
@@ -298,7 +302,7 @@ What each kind of entry holds:
 
 | Entry | Reads | Workspace writes | `workspace_delete` | `task_create`, `task_update` | Provisioning |
 |---|---|---|---|---|---|
-| with `arango_user` (a person) | its own database | yes | yes | yes | with `tier: provision` |
+| with `arango_user` (a person) | its own database | yes | yes | yes | with `tier: provision`, except `create_database` |
 | with `agent_of` (an agent) | its user's database | yes | no | no | no |
 | with neither (shared) | the served databases and its `default_db`, but none that a person's entry owns | no | no | yes | with `tier: provision` |
 
@@ -1140,7 +1144,7 @@ long.
 - Anything but HTTP/1.0 and 1.1 gets 505.
 - The 16 MiB request body cap is unchanged. rmcp 3 brings its own 4 MiB default,
   which HADES raises to match.
-- The 25 tools keep their names, descriptions and input schemas.
+- The 25 tools of that time kept their names, descriptions and input schemas.
 
 The deployed workflow checker speaks `2026-07-28` by default; pass `--legacy` for a
 server that only speaks `2025-11-25`.

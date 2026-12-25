@@ -37,9 +37,10 @@ pub struct AccountSet {
 impl AccountSet {
     /// Read the password of every client that has an account. Fails closed on
     /// the first one that cannot be used, naming its client. With
-    /// `require_accounts`, a client without an account fails too. An agent gets
-    /// its user's login, the same `Arc`, and has no file (g8). A relative
-    /// `users_dir` fails before any password file is read.
+    /// `require_accounts`, a client with neither an account nor a user it is an
+    /// agent of fails too. An agent gets its user's login, the same `Arc`, and
+    /// has no file (g8). A relative `users_dir` fails before any password file
+    /// is read.
     pub fn load(
         clients: &ClientSet,
         users_dir: Option<&Path>,

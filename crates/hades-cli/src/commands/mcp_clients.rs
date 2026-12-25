@@ -21,7 +21,8 @@
 //! The file is read once at startup and every rule here is checked then, so a
 //! bad entry stops the daemon before the listener opens rather than refusing
 //! one client later. A change takes effect on restart; revoking a client is
-//! deleting its entry.
+//! deleting its entry, and for a user the entries of its agents too, or the
+//! daemon does not start (g8).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
