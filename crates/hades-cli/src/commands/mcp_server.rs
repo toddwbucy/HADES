@@ -2184,7 +2184,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. At most two batches are applied at once, for all clients together, and one more waits up to 5 seconds and is then refused with CONFLICT. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
     )]
     async fn home_apply(
         &self,

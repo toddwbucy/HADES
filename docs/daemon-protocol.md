@@ -222,7 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
@@ -926,6 +926,7 @@ checked:
 | Refused | Code | Message |
 |---------|------|---------|
 | The map is at another revision | `CONFLICT` | `the map is at revision {held} and this batch was made against revision {revision}. Nothing was applied` |
+| Two other batches are being applied | `CONFLICT` | `at most 2 batches are applied at once, and no turn came free within 5 seconds. Nothing was applied` |
 | Too many ops | `INVALID_PARAMS` | `invalid parameter 'ops': a batch holds at most 2000 ops and this one holds {count}. Nothing was applied` |
 | An op of another shape, for example with a field that is not listed | `INVALID_PARAMS` | `invalid parameter 'ops': op {i}: {what is wrong}. Nothing was applied` |
 | Too many folders on the ways up | `INVALID_PARAMS` | `invalid parameter 'ops': the ways from the parents of this batch to the home folder pass more than 524288 folders. Nothing was applied` |
@@ -950,6 +951,14 @@ checked:
 | `move` | `a folder cannot move into itself` |
 | `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |
 | `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
+
+At most two batches are applied at once in the daemon, for all clients and all
+databases together. A call holds at most 128 MiB in the daemon while its batch is
+applied, so batches on different databases hold 256 MiB together at most. A third
+call waits up to 5 seconds for its turn, holding only its request, and is then
+refused with `CONFLICT`. The number of the ops and the shape of each are checked
+before that wait. A call that waits for the locks of its database has its turn
+already.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks

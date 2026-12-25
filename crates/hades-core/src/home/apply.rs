@@ -12,8 +12,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Map as Fields, Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::model::{ApplyParams, Node, Op};
 use super::rules::{
@@ -21,8 +23,9 @@ use super::rules::{
     state_after_change, valid_key, valid_number, valid_time,
 };
 use super::{
-    APPLY_HELD_BYTES, CLOSED_REASONS, CONTAINS, FILES, FOLDERS, KEY_BYTES, MAX_BATCH_OPS,
-    MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, TIME_BYTES, database_error,
+    APPLIES_AT_ONCE, APPLY_HELD_BYTES, APPLY_TURN_WAIT, CLOSED_REASONS, CONTAINS, FILES, FOLDERS,
+    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, TIME_BYTES,
+    database_error,
 };
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
 use crate::db::{ArangoClient, ArangoError, ArangoPool, transaction};
@@ -120,6 +123,62 @@ const _: () = assert!(
 /// held from before that revision is read until the commit, so of two batches
 /// made against one revision only the first is applied.
 pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, HandlerError> {
+    apply_in_turn(pool, params, &APPLY_TURNS, APPLY_TURN_WAIT).await
+}
+
+/// The turns of the whole daemon (g13 step 1). The network endpoint, the Unix
+/// socket and a direct dispatch all come through [`apply()`], so this counts all
+/// of them.
+static APPLY_TURNS: Semaphore = Semaphore::const_new(APPLIES_AT_ONCE);
+
+/// Wait for one of `turns`, and refuse the batch when none came free in time.
+///
+/// It is a `Conflict`, as the refusal of a third walk is (`list.rs`): the same
+/// batch can be applied later, if the map has not changed.
+async fn take_turn(
+    turns: &'static Semaphore,
+    wait: Duration,
+) -> Result<SemaphorePermit<'static>, HandlerError> {
+    match tokio::time::timeout(wait, turns.acquire()).await {
+        Ok(Ok(turn)) => Ok(turn),
+        // Out of time. The other error is a closed semaphore, and nothing closes
+        // this one.
+        Err(_) | Ok(Err(_)) => Err(HandlerError::Conflict(format!(
+            "at most {APPLIES_AT_ONCE} batches are applied at once, and no turn came free \
+             within {} seconds. Nothing was applied",
+            APPLY_TURN_WAIT.as_secs()
+        ))),
+    }
+}
+
+/// Run `operation` in a transaction that locks the map, and keep `turn` until
+/// that transaction has ended.
+///
+/// The turn moves into the task that owns the transaction, not into the caller's
+/// future. A caller that is dropped at its time limit leaves that task behind to
+/// abort, and the memory is only free after it. The task drops the turn when it
+/// ends, whether by a commit, an abort, an error or a panic.
+async fn locked<T, F, Fut>(
+    pool: &ArangoPool,
+    turn: SemaphorePermit<'static>,
+    operation: F,
+) -> Result<T, ArangoError>
+where
+    T: Send + 'static,
+    F: FnOnce(ArangoClient) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ArangoError>> + Send + 'static,
+{
+    let collections = WRITTEN.map(String::from).to_vec();
+    transaction::run_retaining(pool, collections, Vec::new(), turn, operation).await
+}
+
+/// [`apply()`] with the turns and the wait given, so a test has turns of its own.
+async fn apply_in_turn(
+    pool: &ArangoPool,
+    params: ApplyParams,
+    turns: &'static Semaphore,
+    wait: Duration,
+) -> Result<Value, HandlerError> {
     let count = params.ops.len();
     if count > MAX_BATCH_OPS {
         return Err(refused(format!(
@@ -140,12 +199,15 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
 
-    // `transaction::run` aborts only on an `ArangoError`, which cannot carry a
+    // A call that waits here holds its parsed request and nothing else. The bytes
+    // of `APPLY_HELD_BYTES` are held only by a call that has its turn.
+    let turn = take_turn(turns, wait).await?;
+
+    // The transaction aborts only on an `ArangoError`, which cannot carry a
     // refusal. So the refusal is handed out through this slot.
     let refusal = Arc::new(Mutex::new(None));
     let slot = refusal.clone();
-    let collections = WRITTEN.map(String::from).to_vec();
-    let result = transaction::run(pool, collections, move |client| async move {
+    let result = locked(pool, turn, move |client| async move {
         run_batch(client, revision, &ops, &caller)
             .await
             .map_err(|stop| match stop {
@@ -1919,6 +1981,167 @@ mod tests {
         let text = apply(&mock.pool, params).await.unwrap_err().to_string();
         assert!(text.contains("op 0: unknown variant"), "{text}");
         assert!(text.len() < 400, "{} bytes", text.len());
+    }
+
+    /// Turns that belong to one test. The other tests of this module take those
+    /// of the daemon, so a test that holds these does not hold them up.
+    fn own_turns() -> &'static Semaphore {
+        Box::leak(Box::new(Semaphore::new(APPLIES_AT_ONCE)))
+    }
+
+    /// The task that owns the transaction answers its caller just before it ends,
+    /// so the turn may come back a moment after the answer.
+    async fn all_turns_are_free(turns: &'static Semaphore, after: &str) {
+        let all = turns.acquire_many(APPLIES_AT_ONCE as u32);
+        let all = tokio::time::timeout(Duration::from_secs(2), all).await;
+        assert!(all.is_ok(), "a turn was not given back after {after}");
+    }
+
+    fn batch(ops: Vec<Value>) -> ApplyParams {
+        ApplyParams {
+            revision: 1,
+            ops,
+            caller: None,
+        }
+    }
+
+    fn begun() -> Value {
+        json!({"result": {"id": "123", "status": "running"}})
+    }
+
+    /// The answers to a batch without ops on a map at `revision`.
+    fn no_ops_at(revision: u64) -> Vec<Reply> {
+        let root = json!({"_key": "root", "name": "", "present": true, "revision": revision});
+        vec![Reply::page(begun()), answer(vec![root]), answer(vec![])]
+    }
+
+    fn committed() -> Reply {
+        Reply::page(json!({"result": {"id": "123", "status": "committed"}}))
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_third_batch_is_refused_after_its_wait_and_asks_nothing() {
+        let turns = own_turns();
+        let _held = turns.acquire_many(2).await.unwrap();
+        let mut mock = Mock::new(vec![]).await;
+        let call = apply_in_turn(&mock.pool, batch(vec![]), turns, SHORT);
+        let error = tokio::time::timeout(LONG, call)
+            .await
+            .expect("the wait ends")
+            .unwrap_err();
+        assert_eq!(crate::service::handler_error_code(&error), "CONFLICT");
+        assert_eq!(
+            error.to_string(),
+            "at most 2 batches are applied at once, and no turn came free within 5 seconds. \
+             Nothing was applied"
+        );
+        // A batch that no turn could help is refused for what is wrong with it.
+        let call = apply_in_turn(&mock.pool, batch(vec![json!({})]), turns, LONG);
+        let error = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("no turn is waited for")
+            .unwrap_err();
+        assert_eq!(crate::service::handler_error_code(&error), "INVALID_PARAMS");
+        assert!(mock.events.try_recv().is_err(), "a request was sent");
+    }
+
+    #[tokio::test]
+    async fn a_third_batch_is_applied_when_a_turn_comes_free_while_it_waits() {
+        let turns = own_turns();
+        let first = turns.acquire().await.unwrap();
+        let _second = turns.acquire().await.unwrap();
+        let mut replies = no_ops_at(1);
+        replies.push(committed());
+        let mut mock = Mock::new(replies).await;
+        let pool = mock.pool.clone();
+        let mut call = Box::pin(apply_in_turn(&pool, batch(vec![]), turns, LONG));
+        let early = tokio::time::timeout(SHORT, &mut call).await;
+        assert!(early.is_err(), "it did not wait: {early:?}");
+        assert!(mock.events.try_recv().is_err(), "a request was sent");
+        drop(first);
+        assert_eq!(call.await.unwrap()["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn every_call_of_apply_takes_a_turn_of_the_daemon() {
+        // The only test that holds these. Another test that applies a batch at
+        // this moment waits, far less than the 5 seconds it has.
+        let held = APPLY_TURNS.acquire_many(2).await.unwrap();
+        let mut mock = Mock::new(vec![]).await;
+        let early = tokio::time::timeout(SHORT, apply(&mock.pool, batch(vec![]))).await;
+        drop(held);
+        assert!(early.is_err(), "it did not wait: {early:?}");
+        assert!(mock.events.try_recv().is_err(), "a request was sent");
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_given_back_however_the_call_ends() {
+        let failure = || Reply {
+            status: 500,
+            body: json!({"error": true, "code": 500, "errorNum": 4,
+                         "errorMessage": "fixture"}),
+            gate: None,
+        };
+        let mut success = no_ops_at(1);
+        success.push(committed());
+        for (end, replies, code) in [
+            ("a commit", success, None),
+            ("a refusal", no_ops_at(2), Some("CONFLICT")),
+            ("a failed begin", vec![failure()], Some("QUERY_FAILED")),
+            (
+                "a failed read",
+                vec![Reply::page(begun()), failure()],
+                Some("QUERY_FAILED"),
+            ),
+        ] {
+            let turns = own_turns();
+            let mock = Mock::new(replies).await;
+            let result = apply_in_turn(&mock.pool, batch(vec![]), turns, LONG).await;
+            let error = result.as_ref().err();
+            assert_eq!(
+                error.map(crate::service::handler_error_code),
+                code,
+                "{end}: {result:?}"
+            );
+            all_turns_are_free(turns, end).await;
+        }
+
+        async fn panics(_: ArangoClient) -> Result<(), ArangoError> {
+            panic!("fixture")
+        }
+        let turns = own_turns();
+        let mock = Mock::new(vec![Reply::page(begun())]).await;
+        let turn = take_turn(turns, LONG).await.unwrap();
+        let error = locked(&mock.pool, turn, panics).await.unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error}");
+        all_turns_are_free(turns, "a panic").await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_keeps_its_turn_until_its_transaction_is_aborted() {
+        let turns = own_turns();
+        let begin = Arc::new(tokio::sync::Notify::new());
+        let mut mock = Mock::new(vec![Reply::blocked(begun(), begin.clone())]).await;
+        let pool = mock.pool.clone();
+        let call =
+            tokio::spawn(async move { apply_in_turn(&pool, batch(vec![]), turns, LONG).await });
+        mock.event("POST transaction/begin").await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert_eq!(turns.available_permits(), 1);
+        begin.notify_one();
+        mock.event("DELETE transaction/123").await;
+        all_turns_are_free(turns, "a dropped call").await;
+
+        // One that is dropped while it waits takes no turn along.
+        let held = turns.acquire_many(2).await.unwrap();
+        let call = apply_in_turn(&mock.pool, batch(vec![]), turns, LONG);
+        assert!(tokio::time::timeout(SHORT, call).await.is_err());
+        drop(held);
+        all_turns_are_free(turns, "a dropped wait").await;
     }
 
     #[test]

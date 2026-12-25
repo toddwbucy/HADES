@@ -484,6 +484,8 @@ fn the_new_refusals_read_as_a_catalog() {
         // `home_apply`, from `home/apply.rs` and `home/rules.rs`.
         "the map is at revision 4 and this batch was made against revision 3. \
          Nothing was applied",
+        "at most 2 batches are applied at once, and no turn came free within 5 seconds. \
+         Nothing was applied",
         "a batch holds at most 2000 ops and this one holds 2001",
         "the key is not 32 lowercase hex characters",
         "a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte",
