@@ -516,7 +516,9 @@ read, and both would want port 8088 on the tunnel's local end.
 - **How.** The job uses ArangoDB's own socket and not the proxies. It logs in as
   `hades_backup`, an account that can read every database and write to none.
 - **Where.** `/var/backups/hades`, on a disk of its own by default: the dumps
-  under `runs/`, and the newest plain export of each database under `export/`.
+  under `runs/`, and the newest plain export of each database under `export/`. A
+  file under `unfinished-restores/` marks a restore that did not end well. No run
+  backs that database up or deletes its older backups while the mark is there.
 - **Who can read them.** Only root. Folders are `0700` and files `0600`.
 - **Runbook.** Install, daily use, restore and the drill are in
   [Backups and restore on the backend host](../../docs/operations/backend-backup-restore.md).

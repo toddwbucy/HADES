@@ -50,7 +50,9 @@
 [Unit]
 Description=HADES backup of every ArangoDB database
 Documentation=https://github.com/toddwbucy/HADES
-# Order only (s33): a backup does not start a server that a person stopped.
+# Order only (s33): a backup does not start a server that a person stopped. If
+# that unit counts as started before the server answers, the script waits for the
+# first answer, 60 seconds at most.
 After=arangodb3.service
 # Waits for the backup disk's mount. The script itself refuses an unmounted one.
 RequiresMountsFor=/var/backups/hades

@@ -23,6 +23,7 @@ list to keep. Everything lands under one folder:
 | `runs/<run id>/run.json` | how that run ended |
 | `export/<database>/` | the newest plain export of that database |
 | `status.json` | the last run |
+| `unfinished-restores/<database>` | the mark of a restore that did not end well ([4.3](#43-if-it-stopped)) |
 
 A run id is the start of the run in UTC, such as `20261225T091500Z`. A folder
 that ends in `.partial` is not a backup: its dump did not finish.
@@ -77,6 +78,20 @@ reads the server's version. Compare both tools yourself: each run checks
 `arangodump`, but `arangorestore` is checked only when you restore. A wrong one
 shows on the bad day.
 
+Look at how systemd knows that ArangoDB has started:
+
+```sh
+systemctl show -p Type arangodb3.service
+```
+
+With `Type=simple` or `Type=exec`, systemd calls the server started before it can
+answer. A backup that makes up for a missed night starts right after a boot, so it
+could come too early. Each run therefore waits up to 60 seconds for the first
+answer, and asks every 3 seconds. If your server needs longer than that after a
+boot, that backup is refused and the alert speaks: start it by hand then. If the
+unit has another name on your host, add that name to `After=` in
+`hades-backup.service` and `hades-backup-check.service`.
+
 ### 2.2 Install the script
 
 ```sh
@@ -95,8 +110,20 @@ Make the mount point:
 install -d -m 0700 /var/backups/hades
 ```
 
-Add the disk to `/etc/fstab` with that mount point. Then mount it, and set the
-owner and mode again, because they are now those of the disk:
+Add the disk to `/etc/fstab` with that mount point. Put `nofail` and a device
+timeout in its options. This is the form, with your disk and its file system:
+
+```text
+UUID=<uuid-of-the-disk>  /var/backups/hades  ext4  defaults,nofail,x-systemd.device-timeout=30s  0  2
+```
+
+Without `nofail`, a backup disk that is dead or gone stops the whole host from
+booting: no ArangoDB, no check and no alert. With it the host comes up without the
+disk, the backup is refused, and the check says so. The timeout is how long the
+boot waits for the disk.
+
+Then mount it, and set the owner and mode again, because they are now those of the
+disk:
 
 ```sh
 mount /var/backups/hades
@@ -119,7 +146,8 @@ settings.
 
 *No second disk?* Set `HADES_BACKUP_REQUIRE_MOUNT=0` in step 2.4. A lost disk
 then takes the backups with it, and only the free-space limit
-(`HADES_BACKUP_MIN_FREE_GIB`) protects the disk of the database.
+(`HADES_BACKUP_MIN_FREE_GIB`) protects the disk of the database. The limit is
+looked at once, when a run starts.
 
 *Another folder?* See [Move the backup folder](#move-the-backup-folder).
 
@@ -278,6 +306,8 @@ Every command prints one line of JSON on stdout and its log on stderr. It exits
   names it under `stale`. It also exits 1 when no run was ever recorded. A
   database made since the last run is not stale. `last_run_ok` tells how the last
   run ended, and does not change the exit code.
+- `check` also exits 1 with `"all_gone": true`: no database that has a backup from
+  before the last run is on this server. See [What is kept](#what-is-kept).
 - `list` shows every backup, good or not, with its counts. `ok` false with a time
   under `finished` is a failed backup. `ok` false with `"finished": null` is one
   whose manifest cannot be read.
@@ -302,15 +332,36 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
   night uses up no slot.
 - The backups and the export of a database that is gone are deleted when its
   newest good backup is more than 30 days old.
+- Nothing is deleted under a name with a mark in `unfinished-restores`
+  ([4.3](#43-if-it-stopped)).
+
+**When none of the databases with a backup is on the server,** a run deletes no
+backup and no export of them. It exits 1, with a line under `prune_errors` in
+`status.json`. The server is then a new one or an empty one, and those backups may
+be the last copies. Act on the first such alert, because this guard is narrow: it
+ends when one database that is there has a backup from an earlier run. A database
+made on the new server has one after a single night. From then on the 30 days count
+again for all the others. Restore them, or copy their backups out, before that. If
+you swapped or replaced the only database of the host, this alert comes once and is
+expected.
 
 **A second good run on the same UTC date removes the first of that date.** So a
 backup made by hand before a risky change is gone after the next good run of that
 date.
-Copy it out of the backup folder to keep it:
+Copy it out of the backup folder to keep it. Put your run id and database in every
+path:
 
 ```sh
-install -d -m 0700 /srv/hades-kept
-cp -a /var/backups/hades/runs/20261225T091500Z/alpha_kb /srv/hades-kept/
+install -d -m 0700 /srv/hades-kept /srv/hades-kept/20261225T091500Z
+mkdir -m 0700 /srv/hades-kept/20261225T091500Z/alpha_kb &&
+  cp -a /var/backups/hades/runs/20261225T091500Z/alpha_kb/. /srv/hades-kept/20261225T091500Z/alpha_kb/
+```
+
+If `mkdir` says `File exists`, nothing was copied: you kept that backup before.
+Look at the result. This must print `same` and nothing else:
+
+```sh
+diff -r /var/backups/hades/runs/20261225T091500Z/alpha_kb /srv/hades-kept/20261225T091500Z/alpha_kb && echo same
 ```
 
 To use it later, copy it back to `runs/<run id>/<database>` under its old run id.
@@ -367,9 +418,9 @@ What the middle sentence means:
 | Sentence | Meaning |
 |---|---|
 | `Last run <run>: 1 of 3 databases failed.` | that run ended, and one database has no good backup or no export from it |
-| `..., and old backups could not be removed.` | see `prune_errors` in `status.json` |
+| `..., and old backups could not be removed.` | see `prune_errors` in `status.json`. This is also the sentence when none of the databases with a backup is on the server ([What is kept](#what-is-kept)) |
 | `Last run <run> did not finish cleanly.` | it was stopped, or it could not write its record |
-| `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB, or an `arangodump` that is missing or of another version |
+| `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB (it waits 60 seconds for the first), or an `arangodump` that is missing or of another version |
 | `No run is recorded.` | there is no `status.json`. You also get this when the backup disk is not mounted |
 | `The status file cannot be read.` | the file is damaged, the script refused the whole settings file (its owner, its mode, or it cannot be read), or `HADES_BACKUP_DIR` has a wrong value |
 
@@ -380,14 +431,16 @@ Three things the line cannot tell:
   `newest_run`, with `"last_run_ok": false`. It exits 1 only once a backup is
   stale.
 - **After a refusal of any other setting, of the backup folder (its owner, its
-  mode, a link), or because another run holds the lock,** the line gives the facts of the last recorded run and not the
-  reason. The journal of the failed unit has the reason.
+  mode, a link), or because another run or a restore holds the lock,** the line
+  gives the facts of the last recorded run and not the reason. The journal of the
+  failed unit has the reason.
 - **With a settings file that the script refuses whole,** no command runs at all. The
   line is in the alert unit's journal only.
 
 It is not known whether an absent backup disk starts the alert that night: that
 needs a real systemd. The morning check is the alarm either way, because it does
-not wait for the disk and fails without it.
+not wait for the disk and fails without it. That needs a host that boots without
+the disk, which is what `nofail` in [step 2.3](#23-make-the-backup-folder) is for.
 
 ## 4. Restore one database
 
@@ -396,11 +449,18 @@ copy. You look at the copy, and then you swap by hand.
 
 Before you start:
 
-- **Do not start when the nightly run is due.** A restore takes no lock. A run
-  that overlaps it can back up the half-loaded copy, and can delete an old backup
-  while it is being loaded. The restore then fails and says so.
-- **Make no ArangoDB accounts while it runs.** One made after the restore has
-  read the list of accounts gets no `none` grant on the copy.
+- **Do not start when the nightly run is due.** A restore and a run take the same
+  lock. A run that meets a restore is refused with `a restore is going on`, the
+  alert speaks, and that night has no backup. Start one by hand when the restore
+  has ended: `systemctl start hades-backup.service`. A restore that meets a run is
+  refused too. Wait for the run to end.
+- **Work in a session that survives a dropped connection,** such as `tmux` or
+  `screen`. Start it first, and do all of this section in it. A restore whose
+  terminal goes away is stopped, with its load tool, and its copy has to be
+  removed. One started under `nohup` goes on.
+- **Make no ArangoDB accounts while it runs.** The restore looks for new accounts
+  once more after the load. One made after that look gets no `none` grant on the
+  copy.
 - **Know which run you want.** The default is the newest good backup. If the
   damage is older than last night, that backup holds the damage too.
 - Have room on the database's disk for a second copy.
@@ -448,14 +508,22 @@ does this, in this order:
 
 1. It checks every file of the backup against its manifest.
 2. It refuses a target that exists, and `_system`. It refuses tools of another
-   version than the server. Up to here nothing has changed.
-3. It makes the copy, empty.
+   version than the server, an account name that no request can hold, and a
+   `HADES_BACKUP_USER` that `init-account` did not make. Up to here nothing has
+   changed.
+3. It writes a mark for the copy, the file `unfinished-restores/<copy>` in the
+   backup folder. Then it makes the copy, empty.
 4. It closes the copy. Every account except `root` and the backup account gets an
    explicit `none` on it. Then it reads each grant back from the server, and
    stops before any data is loaded when one is not confirmed.
-5. It loads the dump.
+5. It loads the dump. Then it lists the accounts again, and closes the copy to
+   each new one in the same way.
 6. It compares the copy with the manifest: the count and type of each collection,
-   the named graphs, and the indexes.
+   the named graphs, and the indexes. Only when nothing differs does it remove the
+   mark.
+
+Keep the line of JSON that it prints. When you
+[remove the copy](#remove-a-database-by-hand), it shows who made it.
 
 Look for:
 
@@ -493,17 +561,51 @@ says what is there:
 | `may be there, empty and closed to nobody` | perhaps an empty database |
 | `is empty and was not closed to every account` | an empty copy. A grant failed |
 | `is empty and is not confirmed as closed to every account` | an empty copy. The server did not confirm a grant |
+| `is loaded and is not confirmed as closed to ...` | a loaded copy that the named account may be able to open. It was made while the restore ran |
 | `is closed to every account but root and hades_backup` | a copy, perhaps loaded in part or in full. If the command printed `differences`, they say what is wrong |
 
 To try again, use another name after `--as`, or
-[remove the copy](#remove-a-copy) first.
+[remove the copy](#remove-a-database-by-hand) first.
 
-**An account whose name holds a `/`** stops every restore after the copy is made
-and before the load. The error says that the copy
-`could not be closed to 'a/b': the account name 'a/b' cannot be used in a request: it holds '/'`.
-The same goes for a name with a control character, and for `.` and `..`. No
-restore works until you remove that account, or replace it by one with a plain
-name, for example in `arangosh`.
+**If it printed nothing,** it was killed, or the host went down. `kill -9` does not
+reach the load tool, which may go on alone. Look for it, and wait until this prints
+nothing:
+
+```sh
+pgrep -a arangorestore
+```
+
+The copy may then be there, and it was never compared. Do not open it to anybody.
+Remove it and start again.
+
+**The mark.** A restore that did not end well leaves its mark, the file
+`/var/backups/hades/unfinished-restores/<copy>`. While it is there and the database
+exists, each run counts that database as failed, does not back it up, and deletes
+no older backup of that name. So a copy that is loaded in part never takes the place
+of a good backup. The mark goes by itself:
+
+- When a second restore into that name ends with no difference.
+- At the next run after the database was removed.
+
+Only if you have looked at the copy, know what differs, and still want to keep it,
+remove the mark yourself. The next run then takes the copy for a good database, and
+its backup replaces the good one of the same date. So
+[copy the older backup out](#what-is-kept) first:
+
+```sh
+rm /var/backups/hades/unfinished-restores/alpha_kb
+```
+
+**An account whose name holds a `/`** stops every restore before anything is made.
+The refusal says
+`the account name 'a/b' cannot be used in a request: it holds '/'`. The same goes
+for a name with a control character, and for `.` and `..`. No restore works until
+you remove that account, or replace it by one with a plain name, for example in
+`arangosh`.
+
+**A refusal that names `HADES_BACKUP_USER`** means that the account in that setting
+was not made by `init-account`. The restore would leave the copy open to it. Set
+the name of the account from [step 2.5](#25-make-the-backup-account).
 
 ### 4.4 Look at the copy
 
@@ -548,17 +650,35 @@ yet: it arrives with s35. Until then, set the grants by hand as below.
    For a database that is used on the shared login, name `hades` instead of
    `laptop`.
 2. In the clients file, set the client's `default_db` to `alpha_kb_check`. If the
-   database is named in the daemon's settings, change it there.
-3. Restart the daemon, which reads the clients file at startup:
+   database is named in the settings of the daemon or the viewer
+   (`/etc/hades/daemon.conf`, `/etc/hades/viewer.conf`), change it there.
+3. Restart the daemon, which reads the clients file at startup, and the viewer if
+   you changed its settings:
 
    ```sh
    systemctl restart hades-daemon
    ```
 
-Now the owner, `root` and the backup account can open the copy. The damaged
-database stays, with its old grants, until you remove it. HADES no longer counts
+**From now on `alpha_kb_check` is the live database.** It is no copy any more,
+whatever its name says, and all new work goes into it. Never remove it. What you may
+remove later is the damaged database, which still has the old name `alpha_kb`.
+
+The owner, `root` and the backup account can open the live database. The damaged
+one stays, with its old grants, until you remove it. HADES no longer counts
 it as owned by the client, so only its `none` grant for `hades` keeps the others
 out ([why](../mcp-deployment.md#a-database-a-client-owns-is-closed-to-the-others)).
+
+To remove the damaged database, wait until the owner has worked with the live one
+and found the data there. Then close the damaged one to every account that could
+open it, `laptop` here. Read the address twice: it must hold the old name.
+
+```sh
+rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb -d '{"grant":"none"}'
+```
+
+If somebody now misses their database, you closed the wrong one: grant `rw` again,
+and nothing is lost. If nobody does,
+[remove it by hand](#remove-a-database-by-hand).
 
 **Keep the name.** The damaged database goes, and the backup is loaded under the
 old name. Between the two there is no such database.
@@ -572,9 +692,9 @@ old name. Between the two there is no such database.
    systemctl stop hades-daemon
    ```
 
-4. Remove the damaged database by hand. It is the same root request as in
-   [Remove a copy](#remove-a-copy), with the name of the damaged database. There
-   is no way back but the backup. Read the name twice.
+4. [Remove the damaged database by hand](#remove-a-database-by-hand), and read there
+   what is different for this way. The name to remove is `alpha_kb`, and **not** the
+   copy `alpha_kb_check` of step 1. There is no way back but the backup.
 5. Restore under the old name, and name the run. Without `--run` you may get a
    backup of the damaged database:
 
@@ -597,31 +717,91 @@ old name. Between the two there is no such database.
 
 After either way, [check the grants](../mcp-deployment.md#check-the-grants).
 
-### Remove a copy
+### Remove a database by hand
 
 This is a root action on ArangoDB's own socket. HADES has no command for it, on
-purpose, and there is no way back.
+purpose, and there is no way back. It is for a copy that you no longer need, and
+for a damaged database after a swap.
 
-First ask: **who made this database, and is it the copy?** After a restore that
-stopped, somebody else may have taken the name in between. ArangoDB does not tell
-who made a database. So look at what is in it, ask the people who can make one,
-and make sure that no entry in the clients file names it:
+**The name alone proves nothing.** After "Keep the copy" the database with the name
+of a copy is the live one. So go through all the checks, with the real name in place
+of `<name-to-remove>`. **A check that is not met means stop:** remove nothing until
+you know why.
+
+1. **No client uses it.** The clients file is the one that
+   `HADES_MCP_CLIENTS_FILE` or `--mcp-clients-file` names. This must print `0`:
+
+   ```sh
+   grep -cwF -- '<name-to-remove>' /path/to/your/mcp-clients.yaml
+   ```
+
+2. **Neither the daemon nor the viewer uses it.** The first command prints the name
+   of each settings file that holds the name, and must print nothing. The second
+   looks at the flags in the units, and must print `0`:
+
+   ```sh
+   grep -rlwF -- '<name-to-remove>' /etc/hades
+   systemctl cat hades-daemon hades-viewer | grep -cwF -- '<name-to-remove>'
+   ```
+
+   A database that is used only with a `--db` flag is in no file. Ask the people who
+   use this host.
+
+3. **It is closed to every account.** List the accounts, and then read the grants of
+   each one but `root` and the backup account:
+
+   ```sh
+   rootcurl http://localhost/_api/user
+   rootcurl 'http://localhost/_api/user/hades/database?full=true'
+   rootcurl 'http://localhost/_api/user/laptop/database?full=true'
+   ```
+
+   In each answer the `permission` of `<name-to-remove>` must be `none`. Any `ro` or
+   `rw` means that it may be in use. `undefined` is not enough.
+
+4. **You can show who made it.** ArangoDB does not tell. For a copy, one of these
+   must hold its name: the line of JSON that its restore printed (`restored_as`), or
+   the mark of a restore that did not end well. This shows the mark, with the run it
+   came from:
+
+   ```sh
+   cat '/var/backups/hades/unfinished-restores/<name-to-remove>'
+   ```
+
+   Then look at what is in it. An empty copy has an empty `result`. A loaded one has
+   the collections that `hades-backup list` shows for its backup, and no other. A
+   live database can have the same ones, so this alone is no proof:
+
+   ```sh
+   rootcurl 'http://localhost/_db/<name-to-remove>/_api/collection?excludeSystem=true'
+   ```
+
+**What is different:**
+
+- **An empty copy that was not closed.** The restore stopped before or during the
+  grants, so check 3 fails. If checks 1, 2 and 4 are met and its `result` is empty,
+  close it to each account with a `PUT` of `{"grant":"none"}` as above, and do check 3
+  again.
+- **The damaged database after "Keep the copy".** You made no such restore, so in
+  place of check 4: the live database, under its other name, opens for its owner and
+  holds the data, and the clients file or the settings name that one.
+- **The damaged database in "Keep the name".** The settings still name it, because
+  the new one gets the same name. In place of checks 1 and 2, the daemon is stopped:
+  `systemctl is-active hades-daemon` prints `inactive`. In place of check 4, the copy
+  of step 1 was restored with no difference, and `diff` printed `same` for the backup
+  that you kept in step 2. For check 3, first close it to its owner with a `PUT` of
+  `{"grant":"none"}`.
+
+Only when every check is met: put the name in place of `<name-to-remove>`, and read
+it once more. As it stands here the line is a syntax error and does nothing.
 
 ```sh
-rootcurl 'http://localhost/_db/alpha_kb_check/_api/collection?excludeSystem=true'
+rootcurl -X DELETE http://localhost/_api/database/<name-to-remove>
 ```
 
-An empty copy has an empty `result`. A loaded one has the collections that
-`hades-backup list` shows for its backup. If it has anything else, leave it alone.
-
-Then remove it:
-
-```sh
-rootcurl -X DELETE http://localhost/_api/database/alpha_kb_check
-```
-
-It answers `{"error":false,"code":200,"result":true}`. Do this soon after you are
-done: a copy takes space, and each night backs it up as a database of its own.
+It answers `{"error":false,"code":200,"result":true}`. Remove a copy soon after you
+are done with it. It takes space, and each night backs it up as a database of its
+own, or counts it as failed while it has a mark.
 
 ## 5. A new host
 
@@ -667,9 +847,11 @@ databases could take a name before its restore.
 
 4. **Install the backup script** by steps 2.1 to 2.5, and stop there.
    **Do not start the backup and do not enable a timer yet.** To a run on the new
-   host your databases are gone. Where the newest good backup of one is more than
-   30 days old, that run deletes all its backups and its export. It also deletes
-   every failed backup.
+   host your databases are gone. While none of them is there, a run deletes no
+   backup of them and fails. That guard ends as soon as one database with a backup is
+   there ([What is kept](#what-is-kept)). From then on, a run deletes all backups and
+   the export of each database that is still missing, if its newest good backup is
+   more than 30 days old. Each run also deletes every failed backup.
 5. **Copy the backup folder over,** `runs` at least, with a tool that keeps modes,
    and over an encrypted connection. The files are not encrypted. Then make
    sure that root owns everything, and check each backup:
