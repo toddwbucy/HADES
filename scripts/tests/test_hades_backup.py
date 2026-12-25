@@ -450,8 +450,56 @@ class RefusalTest(BackupTest):
 
     def test_a_server_that_is_not_there_is_refused(self):
         absent = str(self.fx.root / "absent.sock")
-        self.assert_refused(self.fx.run("run", env={"HADES_BACKUP_SOCKET": absent}),
-                            f"ArangoDB did not answer on {absent}")
+        self.fx.env["HADES_BACKUP_SOCKET"] = absent
+        tool = load_tool()
+        waits, clock = self.waiting(tool)
+        with clock:
+            self.assert_refused(self.run_here(tool), f"ArangoDB did not answer on {absent}")
+        # One try each few seconds, for the stated minute and no longer.
+        self.assertEqual(sum(waits), 60)
+        self.assertGreater(len(waits), 9)
+        # Nothing else waits.
+        done = self.run_here(tool, "check")
+        self.assert_refused(done, "did not answer", "check")
+
+    def waiting(self, tool, act=lambda count: None):
+        """Let the script's waits take no time. Returns them, and the patch."""
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            act(len(waits))
+
+        return waits, mock.patch.object(tool, "time", mock.Mock(sleep=sleep, monotonic=lambda: sum(waits)))
+
+    def test_a_run_waits_for_a_server_that_is_starting(self):
+        tool = load_tool()
+        away = self.fx.root / "not-yet.sock"
+        self.fx.socket.rename(away)
+
+        def arrive(count):
+            if count == 3:
+                away.rename(self.fx.socket)
+                # As ArangoDB while it starts: it answers, and does not serve yet.
+                self.fx.forced[("GET", "/_api/version")] = (503, {})
+            if count == 5:
+                self.fx.forced.clear()
+
+        waits, clock = self.waiting(tool, arrive)
+        with clock:
+            done = self.run_here(tool)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(waits), 5)
+        self.assertIs(self.status()["ok"], True)
+        self.assertEqual(done.stderr.count("does not answer yet"), 1)
+
+    def test_a_refused_login_is_not_waited_for(self):
+        self.fx.password_file.write_text("fake-wrong-password\n")
+        tool = load_tool()
+        waits, clock = self.waiting(tool)
+        with clock:
+            self.assert_refused(self.run_here(tool), "ArangoDB refused the login")
+        self.assertEqual(waits, [])
 
     def test_a_second_run_at_the_same_time_is_refused(self):
         with open(self.fx.backup_dir / ".lock", "w") as lock:
@@ -1563,6 +1611,7 @@ class TrustTest(BackupTest):
         (self.fx.root / "out").mkdir()      # one that exists, so that its mode is set
         # Something for each way of pruning.
         self.add_backup("alpha_kb", datetime.now(timezone.utc) - timedelta(days=1), ok=False)
+        self.add_backup("beta_kb", datetime.now(timezone.utc) - timedelta(days=1))
         for age in (90, 91):
             self.add_backup("dropped_kb", datetime.now(timezone.utc) - timedelta(days=age))
         names = ("open", "mkdir", "rename", "replace", "unlink", "rmdir")
@@ -1785,6 +1834,7 @@ class PruneTest(BackupTest):
         victim = self.fx.root / "victim"
         victim.mkdir(mode=0o700)
         (victim / "data").write_text("keep me")
+        self.add_backup("beta_kb", self.ago(1))
         doomed = self.add_backup("dropped_kb", self.ago(90))
         tool = load_tool()
         real = tool.plan_prune
@@ -1803,6 +1853,7 @@ class PruneTest(BackupTest):
         self.assertIn("not a folder of its own", self.status()["prune_errors"][0])
 
     def test_a_failed_deletion_fails_the_run_and_the_rest_goes_on(self):
+        self.add_backup("beta_kb", self.ago(1))
         first, second = (self.add_backup("dropped_kb", self.ago(days)) for days in (91, 90))
         tool = load_tool()
         real = tool.remove_tree
@@ -2008,6 +2059,42 @@ class PruneTest(BackupTest):
         # They are what makes the next run try the export again.
         self.assertTrue(all(p.exists() for p in old))
 
+    def assert_none_deleted(self, folders, export):
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        [error] = self.status()["prune_errors"]
+        self.assertIn("none of the databases that have a backup is on this server", error)
+        self.assertEqual(self.status()["pruned"], 0)
+        self.assertEqual([p for p in folders if not p.exists()], [])
+        self.assertTrue((export / "manifest.json").exists())
+        data = self.fx.data(self.fx.run("check"))
+        self.assertEqual((data["ok"], data["all_gone"]), (False, True))
+
+    def test_a_server_that_knows_none_of_the_databases_deletes_nothing(self):
+        for databases in ({}, {"new_kb": BETA}):
+            with self.subTest(databases=list(databases)):
+                self.fx = self.fixture()
+                old, exports = self.gone_database()
+                shutil.rmtree(self.fx.latest("alpha_kb"))
+                old += [self.add_backup("alpha_kb", self.ago(days)) for days in (35, 45)]
+                self.fx.write_state("databases.json", databases)
+                self.assert_none_deleted(old, exports / "beta_kb")
+
+    def test_fresh_backups_do_not_hide_that_every_database_is_gone(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        kept = [self.fx.latest(name) for name in ("alpha_kb", "beta_kb")]
+        self.fx.write_state("databases.json", {})
+        done = self.fx.run("check")     # before any run has seen it
+        self.assertEqual((done.returncode, self.fx.data(done)["all_gone"]), (1, True))
+        self.assertIn("none of the databases that have a backup is on this server", done.stderr)
+        self.assert_none_deleted(kept, self.fx.backup_dir / "export" / "alpha_kb")
+
+    def test_one_known_database_is_enough_to_prune_the_others(self):
+        old, exports = self.gone_database()     # alpha_kb is still there
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertEqual([p for p in old if p.exists()], [])
+        self.assertIs(self.fx.data(self.fx.run("check"))["all_gone"], False)
+
     def test_an_export_without_a_good_backup_is_not_deleted(self):
         old, export = self.gone_database()
         for folder in old:
@@ -2050,7 +2137,7 @@ class CheckTest(BackupTest):
         self.assertEqual(self.fx.run("run").returncode, 0)
         (self.fx.backup_dir / "status.json").rename(self.fx.root / "status.json")    # it is not read
         run = json.loads((self.fx.root / "status.json").read_text())["run"]
-        self.assertEqual(self.check(), {"ok": True, "checked": 2, "stale": [], "newest_run": run,
+        self.assertEqual(self.check(), {"ok": True, "checked": 2, "stale": [], "all_gone": False, "newest_run": run,
                                         "last_run_ok": True, "max_age_hours": 36})
         self.assertEqual(self.check("--max-age-hours", "5")["max_age_hours"], 5)
 
