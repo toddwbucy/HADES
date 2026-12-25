@@ -1760,7 +1760,9 @@ async fn a_figure_batch_holds_at_most_one_group_of_extractions() {
         let paths: Vec<_> = (0..count)
             .map(|i| write(h.dir.path(), &format!("paper{i}.pdf"), b"%PDF-1.7 stand-in"))
             .collect();
-        let ids: Vec<String> = (0..count).map(|i| format!("paper{i}")).collect();
+        // Each key ends like a version. The pipeline once stripped that and
+        // would have stored every one of these as `ip` (s38).
+        let ids: Vec<String> = (0..count).map(|i| format!("ipv{i}")).collect();
         let documents: Vec<(&Path, &str)> = paths
             .iter()
             .zip(&ids)

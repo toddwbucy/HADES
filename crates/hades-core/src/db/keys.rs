@@ -5,6 +5,7 @@
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Regex to strip trailing version suffix (e.g. `v1`, `v2`, `v12`).
@@ -25,6 +26,121 @@ static VERSION_SUFFIX: LazyLock<Regex> =
 pub fn normalize_document_key(raw: &str) -> String {
     let stripped = VERSION_SUFFIX.replace(raw, "");
     stripped.replace(['.', '/'], "_")
+}
+
+/// The longest `_key` ArangoDB accepts, in bytes.
+const MAX_KEY_LEN: usize = 254;
+
+/// The longest text any derived key appends to a document key:
+/// `_chunk_{index}_emb` with a 20-digit index. `_fig_{index}_emb` is shorter.
+const LONGEST_DOCUMENT_KEY_SUFFIX: usize = "_chunk_".len() + 20 + "_emb".len();
+
+/// The longest document key kept as the rule before s38 gave it, 244 bytes.
+///
+/// A stored document always has a picture or a passage beside it, written in
+/// the same transaction. The least it can have is one picture and no text, and
+/// then the longest key built from it is `{key}_fig_0_emb` (a first passage
+/// needs two bytes more). Past this length that key was refused and the
+/// transaction with it, so no document can be sitting under such a key and
+/// changing it moves nothing (s38).
+const LONGEST_KEPT_DOCUMENT_KEY: usize = MAX_KEY_LEN - "_fig_0_emb".len();
+
+/// Characters ArangoDB documents as legal in a `_key`.
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '-'
+                | ':'
+                | '.'
+                | '@'
+                | '('
+                | ')'
+                | '+'
+                | ','
+                | '='
+                | ';'
+                | '$'
+                | '!'
+                | '*'
+                | '\''
+                | '%'
+        )
+}
+
+/// The document key for a file, from its path relative to the ingested root, or
+/// from its bare name when there is no root (s38).
+///
+/// This is the one rule for turning a document's path into a key. Every caller
+/// that writes or looks up a document by its path goes through here.
+///
+/// 1. Drop the extension and apply [`normalize_document_key`]. If a document
+///    can be stored under that, it is the answer, byte for byte: it is legal
+///    and at most `LONGEST_KEPT_DOCUMENT_KEY` bytes. Ingest finds the stored
+///    document again by this key, so a key that moved would store every
+///    document a second time.
+/// 2. Otherwise the old rule could never have stored the file, and the key is
+///    `{readable}__{digest}`. `readable` is the path with each illegal
+///    character, `.` and `/` as `_`, cut from the front when it is too long,
+///    because the file's own name is at the end. `digest` is the first 16 hex
+///    digits of a SHA-256 over the whole path, extension and version suffix
+///    included, taken over its bytes so that names that are not UTF-8 differ
+///    too.
+///
+/// The `__` separator is the one the other digest-bearing keys here use. The
+/// digest is 64 bits rather than the 32 of an edge key, because a million fixed
+/// names then share one with a chance of about 1 in 37 million, and rather than
+/// a whole hash because an operator types these keys. A fixed key ends in
+/// `__` and hex digits, so [`normalize_document_key`] leaves it as it is.
+///
+/// **Not guaranteed.** Two paths that both had a legal key can still share one:
+/// `a.b.md` and `a_b.md`, `a/b.md` and `a_b.md`, `x.pdf` and `x.md`, or two
+/// versions of one paper. That was so before s38 and is left alone, because
+/// separating them would move stored keys. A file whose own name spells out
+/// another file's fixed key shares it as well. Without a root the name is all
+/// there is, so one name in two directories is one key, whether or not it
+/// needed fixing. Ingest refuses the second file in each of these cases when
+/// both were ingested with a root or both without, because it compares the
+/// source it recorded.
+///
+/// Only a fixed key reserves room for every chunk. A kept key a few bytes under
+/// the limit can still be too long for a document with text or many passages,
+/// which fails as before. It stays, because a smaller document can be stored
+/// under it.
+///
+/// # Examples
+/// ```
+/// # use hades_core::db::keys::document_path_key;
+/// # use std::path::Path;
+/// assert_eq!(document_path_key(Path::new("docs/plan.md")), "docs_plan");
+/// assert_eq!(
+///     document_path_key(Path::new("notes/My File.pdf")),
+///     "notes_My_File__c455e3f3833c0ab6"
+/// );
+/// ```
+pub fn document_path_key(rel_path: &Path) -> String {
+    let stem = rel_path.with_extension("");
+    let stem = stem.to_string_lossy();
+    let key = normalize_document_key(&stem);
+    // `.` and `..` cannot come out of the normalization, which maps every dot.
+    if (1..=LONGEST_KEPT_DOCUMENT_KEY).contains(&key.len()) && key.chars().all(is_key_char) {
+        return key;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"hades:document:v1\0");
+    hasher.update(rel_path.as_os_str().as_encoded_bytes());
+    let digest = hex_digest(&hasher.finalize()[..8]);
+
+    // From the stem rather than `key`, so a version suffix stays readable.
+    let readable: String = stem
+        .chars()
+        .map(|c| if is_key_char(c) && c != '.' { c } else { '_' })
+        .collect();
+    // ASCII only by now, so a byte offset is a character boundary.
+    let budget = MAX_KEY_LEN - LONGEST_DOCUMENT_KEY_SUFFIX - "__".len() - digest.len();
+    let readable = &readable[readable.len().saturating_sub(budget)..];
+    format!("{readable}__{digest}")
 }
 
 /// Strip a trailing `v\d+` version suffix from an identifier without
@@ -199,7 +315,6 @@ pub fn symbol_key(file_key: &str, qualified_name: &str, line: usize) -> String {
     // illegal character. The readable prefix is cosmetic — the hash carries
     // uniqueness — so truncate it to whatever budget the file_key leaves.
     // All kept characters are ASCII, so byte and char counts agree.
-    const MAX_KEY_LEN: usize = 254;
     const OVERHEAD: usize = 2 + 2 + 8; // two "__" separators + hash8
 
     // A file_key so long it leaves no room even for an empty readable prefix
@@ -359,6 +474,251 @@ mod tests {
         assert_eq!(normalize_document_key("v2_doc.key"), "v2_doc_key");
     }
 
+    /// The rule for a document path as it stood before s38, kept as the oracle:
+    /// the key ingest looked a document up by. The pipeline then stripped once
+    /// more, which moved only names with two touching version suffixes, such as
+    /// `ipv6v2`; their ingest never completed.
+    fn document_path_key_before_s38(rel_path: &str) -> String {
+        let rel = Path::new(rel_path).with_extension("");
+        let rel = rel.to_string_lossy();
+        let stripped = VERSION_SUFFIX.replace(&rel, "");
+        stripped.replace(['.', '/'], "_")
+    }
+
+    /// Spelled out again rather than calling the production check, so that a
+    /// mistake there cannot also hide here.
+    #[track_caller]
+    fn assert_legal_key(key: &str) {
+        assert!((1..=254).contains(&key.len()), "{} bytes: {key}", key.len());
+        assert!(key != "." && key != "..", "{key}");
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-:.@()+,=;$!*'%".contains(c)),
+            "{key:?}"
+        );
+        crate::db::segment::key_segment(key).unwrap();
+    }
+
+    fn awkward_paths() -> Vec<String> {
+        vec![
+            "notes/My File.pdf".into(),
+            "notes/R&D.pdf".into(),
+            "notes/issue #4.md".into(),
+            "notes/why?.md".into(),
+            "notes/a\\b.md".into(),
+            "notes/a\nb.md".into(),
+            "notes/[draft] {one}.md".into(),
+            "M\u{fc}nchen.pdf".into(),
+            "\u{65e5}\u{672c}.pdf".into(),
+            "party \u{1f389}.md".into(),
+            " leading.md".into(),
+            "trailing .md".into(),
+            " .md".into(),
+            "My Folder/plain.md".into(),
+            // The version strip leaves nothing of this one.
+            "v2.pdf".into(),
+            // Dots alone were always mapped to underscores; still legal.
+            "...".into(),
+            "....pdf".into(),
+            format!("{}.pdf", "n".repeat(300)),
+            format!("{}.pdf", "\u{fc}".repeat(300)),
+            format!("{}deep.md", "folder/".repeat(60)),
+        ]
+    }
+
+    #[test]
+    fn any_document_path_gives_a_legal_key() {
+        for path in awkward_paths() {
+            assert_legal_key(&document_path_key(Path::new(&path)));
+        }
+    }
+
+    #[test]
+    fn a_fixed_document_key_is_readable_and_pinned() {
+        for (path, key) in [
+            ("notes/My File.pdf", "notes_My_File__c455e3f3833c0ab6"),
+            ("M\u{fc}nchen & co.md", "M_nchen___co__b3a2cb44ee3a84ef"),
+            ("v2.pdf", "v2__8f1c867a8830adfb"),
+        ] {
+            assert_eq!(document_path_key(Path::new(path)), key, "{path}");
+        }
+        // The file's own name is at the end of a path, so that end is kept.
+        let long = document_path_key(Path::new(&format!("{}report.md", "folder/".repeat(60))));
+        assert!(long.contains("folder_report__"), "{long}");
+    }
+
+    #[test]
+    fn paths_that_differ_only_in_what_the_rule_replaces_keep_two_keys() {
+        for (a, b) in [
+            ("My File.pdf", "My_File.pdf"),
+            ("My File.pdf", "My&File.pdf"),
+            ("My File.pdf", "My File.md"),
+            ("My File v1.pdf", "My File v2.pdf"),
+            ("a b/c.md", "a b_c.md"),
+            ("\u{fc}.md", "\u{f6}.md"),
+            ("v1.pdf", "v2.pdf"),
+        ] {
+            assert_ne!(
+                document_path_key(Path::new(a)),
+                document_path_key(Path::new(b)),
+                "{a} and {b}"
+            );
+        }
+        let long = "n".repeat(300);
+        assert_ne!(
+            document_path_key(Path::new(&format!("a{long}.md"))),
+            document_path_key(Path::new(&format!("b{long}.md")))
+        );
+        let distinct: std::collections::HashSet<_> = awkward_paths()
+            .iter()
+            .map(|p| document_path_key(Path::new(p)))
+            .collect();
+        // "..." and "....pdf" were legal before and shared no key either.
+        assert_eq!(distinct.len(), awkward_paths().len());
+    }
+
+    /// Two names that are not UTF-8 look alike once decoded, so the digest is
+    /// taken over the bytes.
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_keep_two_keys() {
+        use std::os::unix::ffi::OsStrExt;
+        let key = |bytes: &[u8]| {
+            let key = document_path_key(Path::new(std::ffi::OsStr::from_bytes(bytes)));
+            assert_legal_key(&key);
+            key
+        };
+        assert_ne!(key(b"a\xff.md"), key(b"a\xfe.md"));
+    }
+
+    #[test]
+    fn a_document_key_that_was_legal_does_not_change() {
+        // Literals taken from the rule before s38, so the oracle is pinned too.
+        for (path, key) in [
+            ("README.md", "README"),
+            ("docs/daemon-protocol.md", "docs_daemon-protocol"),
+            ("deploy/systemd/README.md", "deploy_systemd_README"),
+            ("papers/2501.12345v2.pdf", "papers_2501_12345"),
+            ("2501.12345.pdf", "2501_12345"),
+            ("archive.tar.gz", "archive_tar"),
+            ("notes/v2/plan.v3.md", "notes_v2_plan_"),
+            ("notes/v2.md", "notes_"),
+            (".hidden", "_hidden"),
+            ("Makefile", "Makefile"),
+            ("report(final).docx", "report(final)"),
+            ("a+b,c=d;e$f!g*h'i%j@k:l.txt", "a+b,c=d;e$f!g*h'i%j@k:l"),
+            ("....pdf", "___"),
+        ] {
+            assert_eq!(document_path_key_before_s38(path), key, "oracle: {path}");
+            assert_eq!(document_path_key(Path::new(path)), key, "{path}");
+        }
+    }
+
+    /// 244 bytes is the longest key a stored document can have: a picture with
+    /// no text, whose longest key is `{key}_fig_0_emb`. From 245 up nothing was
+    /// ever stored, so those are fixed, and every key they lead to fits.
+    #[test]
+    fn an_old_key_is_kept_exactly_while_a_document_could_be_stored_under_it() {
+        let shortest_longest = |key: &str| figure_embedding_key(&figure_key(key, 0)).len();
+        let kept = "n".repeat(244);
+        assert_eq!(shortest_longest(&kept), 254);
+        assert_eq!(document_path_key(Path::new(&format!("{kept}.md"))), kept);
+
+        for length in [245, 254, 255] {
+            let old = "n".repeat(length);
+            assert!(shortest_longest(&old) > 254);
+            let key = document_path_key(Path::new(&format!("{old}.md")));
+            assert_ne!(key, old, "{length}");
+            let chunk = chunk_key(&key, usize::MAX);
+            let figure = figure_key(&key, usize::MAX);
+            for derived in [
+                embedding_key(&chunk),
+                figure_embedding_key(&figure),
+                chunk,
+                figure,
+                key,
+            ] {
+                assert_legal_key(&derived);
+            }
+        }
+    }
+
+    /// Random paths from an alphabet that is mostly legal: wherever the rule
+    /// before s38 gave a key a document could be stored under, the new one gives the same bytes, and
+    /// everywhere else it gives a legal one.
+    #[test]
+    fn generated_paths_keep_every_key_that_was_legal() {
+        const LEGAL: &[u8] = b"abcXYZ0123456789vvv__--..//:@()+,=;$!*'%";
+        // A fixed linear congruential generator, so a failure repeats.
+        let mut state: u64 = 38;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % bound
+        };
+        let (mut kept, mut fixed) = (0, 0);
+        for round in 0..20_000 {
+            let length = 1 + next(if round % 10 == 0 { 400 } else { 40 });
+            let mut path: String = (0..length)
+                .map(|_| char::from(LEGAL[next(LEGAL.len())]))
+                .collect();
+            if round % 4 == 0 {
+                path.push([' ', '&', '#', '\u{e9}'][next(4)]);
+            }
+            path.push_str([".md", ".pdf", "", "v2.pdf"][next(4)]);
+            let before = document_path_key_before_s38(&path);
+            let now = document_path_key(Path::new(&path));
+            assert_legal_key(&now);
+            let was_kept = (1..=244).contains(&before.len())
+                && before
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-:.@()+,=;$!*'%".contains(c));
+            if was_kept {
+                assert_eq!(now, before, "{path:?}");
+                kept += 1;
+            } else {
+                assert_ne!(now, before, "{path:?}");
+                fixed += 1;
+            }
+        }
+        assert!(kept > 5_000 && fixed > 1_000, "kept {kept}, fixed {fixed}");
+    }
+
+    #[test]
+    fn every_key_built_from_a_fixed_document_key_is_legal() {
+        for path in awkward_paths() {
+            let before = document_path_key_before_s38(&path);
+            let key = document_path_key(Path::new(&path));
+            if key == before {
+                continue;
+            }
+            let chunk = chunk_key(&key, usize::MAX);
+            let figure = figure_key(&key, usize::MAX);
+            for derived in [
+                embedding_key(&chunk),
+                figure_embedding_key(&figure),
+                chunk,
+                figure,
+            ] {
+                assert_legal_key(&derived);
+            }
+        }
+        // The budget is used in full: the longest path gives the longest key.
+        let key = document_path_key(Path::new(&"n/".repeat(1000)));
+        assert_eq!(embedding_key(&chunk_key(&key, usize::MAX)).len(), 254);
+    }
+
+    /// The pipeline and every lookup take the key as text; reading it again as
+    /// a raw identifier must not move it.
+    #[test]
+    fn a_fixed_document_key_survives_normalization() {
+        for path in awkward_paths() {
+            let key = document_path_key(Path::new(&path));
+            assert_eq!(normalize_document_key(&key), key, "{path}");
+        }
+    }
+
     #[test]
     fn test_strip_version() {
         // Dotted identifiers with trailing version
@@ -492,29 +852,6 @@ mod tests {
         assert_ne!(a, b, "should not collide: a={a}, b={b}");
     }
 
-    /// True iff `c` may appear in an ArangoDB document `_key`.
-    fn arango_key_legal(c: char) -> bool {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '_' | '-'
-                    | ':'
-                    | '.'
-                    | '@'
-                    | '('
-                    | ')'
-                    | '+'
-                    | ','
-                    | '='
-                    | ';'
-                    | '$'
-                    | '!'
-                    | '*'
-                    | '\''
-                    | '%'
-            )
-    }
-
     #[test]
     fn test_symbol_key_sanitizes_arango_illegal_chars() {
         // #180: rust-analyzer qualified names from generic/impl-heavy code
@@ -532,7 +869,7 @@ mod tests {
             let key = symbol_key("src_lib_rs", qname, 1);
             for c in key.chars() {
                 assert!(
-                    arango_key_legal(c),
+                    is_key_char(c),
                     "illegal char {c:?} in key {key:?} for qualified name {qname:?}"
                 );
             }
