@@ -19,10 +19,11 @@
 | The design says | This plan builds | Why, and what follows |
 | --- | --- | --- |
 | Section 7: a file that moved and did not change needs nothing from the job. Section 4: a code file moved inside its project is read again at its new place. | Section 4's row. A document needs nothing. A code file whose place below its code root changed is read again. | The two lines disagree. A code key is made from that place, and imports depend on it. |
-| Approach A: today's code analysis runs over the uploaded tree. | Parsers that run inside the job only (depends on g13s3-code-analyzers). | The decision below. |
+| Approach A: today's code analysis runs over the uploaded tree. | Parsers that run inside the job only. | The owner's pick `in-process`, below. |
 | Section 5: a copy sits under its home path. | A copy's name is its map key (depends on g13s2-copy-names). A named tree lives for one job. | Step 2's open decision. |
 | Section 7: the dry run says which files need bytes. | It gives their count. `home_list` with `chosen: true` names them. | That list exists since step 2 and is paged. |
 | Section 6: `home_forget` removes the readings of files that are not chosen or are gone. | It keeps a reading that authored links end at, and names it, unless the call has `with_links: true`. | `db.purge` leaves such links pointing at nothing. The design wants them reported, and a person must see them first. |
+| Section 7: `home_ingest` reads the whole chosen set. | It also takes `files`, 1 to 20 row keys, and then reads those files alone. | The owner's pick for a file drop: "Only the dropped files". Without `files` nothing changes. |
 | "Assumes from other goals": g8 can list the authored links on a reading. | This step lists them itself. | `codebase retire` already does it on main (`codebase_retire.rs:240`). So nothing here waits on g8. |
 
 ## Decision for the owner
@@ -38,7 +39,7 @@ recommend: in-process
 about: s49
 ```
 
-The plan is written for `in-process`. Under `full-analyzers` only Task 4 changes: the outside analyzers get the code tree as their root. Two things are then added. Each kept copy in a code tree is a real copy and not a hard link, because `cargo` can rewrite `Cargo.lock`. And the runbook says that every user with an account must be trusted with the backend. A later step can give the analyzers a sandbox and lift the limit.
+**The owner picked `in-process` on 2026-12-24.** The plan is written for it. The rest of this section says what `full-analyzers` would have changed. Only Task 4 would differ: the outside analyzers get the code tree as their root. Two things are then added. Each kept copy in a code tree is a real copy and not a hard link, because `cargo` can rewrite `Cargo.lock`. And the runbook says that every user with an account must be trusted with the backend. A later step can give the analyzers a sandbox and lift the limit.
 
 ## Global Constraints
 
@@ -86,7 +87,10 @@ The owner has not ruled on these. Each can be overruled.
 6. **A document's place is not stored on its row.** `source_path`, `source_rel` and the extractor's own `source` field are left out. A search hit gets its place from the map.
 7. **`home_ingest` has `older_than` and no `force`.** After a model or extractor change, the front end names the time it started. Each round then takes readings older than that, so a set of any size ends.
 8. **A code file over 4 MiB is not read.** It is generated text in practice, and one parser holds it in memory many times over.
-9. **The same bytes at two missing places are paired by name first, then in key order.** The design does not say what happens with more than one match.
+9. **A read of named files names each file it leaves out, and reads the rest.** One bad file does not stop the others. When none is left to read, no job starts.
+10. **A read of named files deletes nothing of another file.** It skips the sweep of copies, and it settles and purges for the named files alone. The next read without `files` does the rest.
+11. **A named code file is linked to its project without reading the project.** The files of its root that are read already serve as context (Task 4). A file that waits stays out, and its links are made when it is read.
+12. **The same bytes at two missing places are paired by name first, then in key order.** The design does not say what happens with more than one match.
 
 ## Review Focus
 
@@ -98,6 +102,7 @@ The owner has not ruled on these. Each can be overruled.
 6. **A rename.** Pinned by the three tests named under "Check", and by `a_moved_document_is_not_embedded_again` (Task 5).
 7. **Names from the map become folders on disk.** Pinned by the tests of Task 2.
 8. **A removed choice removes no reading.** Pinned by `a_file_no_longer_chosen_keeps_its_reading` (Task 5).
+9. **A read of named files touches no other file.** Pinned by `a_read_of_named_files_reads_those_alone`, `a_read_of_named_files_deletes_no_copy` and `a_named_code_file_reads_no_file_of_its_project` (Task 5), and by `a_key_of_another_users_map_is_not_mapped` (Task 8).
 
 ## File Structure
 
@@ -126,6 +131,7 @@ This plan adds no collection, so no collection list changes. `home_reading_edges
 | Bound | Value | Where it is enforced |
 | --- | --- | --- |
 | Files one job reads, code trees counted whole | 20,000 | `reading::plan`, before a link is made |
+| Files that one request may name in `files` | 1 to 20 | `home::ingest`, by shape, before any query |
 | Rows of the map held at once while planning | 2,000 | `reading::plan`, one page |
 | Time of a dry run | 40 s of the 60 s request | `home::ingest`, between pages |
 | Extensions named in a dry run | 100, the rest under `other` | `home::ingest`, while counting |
@@ -169,23 +175,34 @@ pub fn chosen_at<'a>(&'a self, file: &str, name: &str, above: impl IntoIterator<
 /// One chosen file that the job will read.
 pub struct ToRead { pub key: String, pub names: Vec<String>, pub content_hash: String, pub size: u64 }
 /// A code root with every file its tree needs. `names` start below the root.
-pub struct CodeRoot { pub root: String, pub files: Vec<ToRead> }
+/// `context` is empty without `only`: files that are analyzed for links and not read again.
+pub struct CodeRoot { pub root: String, pub files: Vec<ToRead>, pub context: Vec<ToRead> }
 #[derive(Default)]
-pub struct ReadPlan { pub documents: Vec<ToRead>, pub code: Vec<CodeRoot>, pub counts: Counts }
+pub struct ReadPlan { pub documents: Vec<ToRead>, pub code: Vec<CodeRoot>, pub counts: Counts, pub not_read: Vec<NotRead> }
 #[derive(Default, Serialize)]
 pub struct Counts { pub chosen: u64, pub current: u64, pub documents: u64, pub code_files: u64,
     pub code_roots: u64, pub needs_bytes: u64, pub not_taken: u64, pub left: u64,
     pub unrouted: BTreeMap<String, u64>, pub complete: bool }
-/// `older_than`: readings made before it are made again. `budget`: stop between pages after it.
-pub async fn plan(pool: &ArangoPool, older_than: Option<&str>, budget: Option<Duration>) -> Result<ReadPlan, HandlerError>;
+/// Which files a read is about. `only`: the row keys a request names. None is the whole chosen set.
+/// `older_than`: readings made before it are made again.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Which { pub only: Option<Vec<String>>, pub older_than: Option<String> }
+/// A named file that is not read, and why.
+#[derive(Clone, Serialize)]
+pub struct NotRead { pub key: String, pub reason: &'static str }
+/// `budget`: stop between pages after it.
+pub async fn plan(pool: &ArangoPool, which: &Which, budget: Option<Duration>) -> Result<ReadPlan, HandlerError>;
 /// The same walk with counts alone. It holds no file names.
-pub async fn count(pool: &ArangoPool, older_than: Option<&str>, budget: Option<Duration>) -> Result<Counts, HandlerError>;
+pub async fn count(pool: &ArangoPool, which: &Which, budget: Option<Duration>) -> Result<Counts, HandlerError>;
+/// The rows of the named files alone, in one query. Which are to be read, and why each other one is not.
+pub async fn named(pool: &ArangoPool, keys: &[String], older_than: Option<&str>) -> Result<(Vec<String>, Vec<NotRead>), HandlerError>;
 
 pub struct Reading { pub file: String, pub to: String, pub hash: String, pub root: Option<String>, pub job: String }
 pub enum Recorded { Current, Drifted, LeftTheMap, TooManyOldRows }
 pub async fn record(pool: &ArangoPool, reading: Reading) -> Result<Recorded, HandlerError>;
 /// Bring `state` in step with the edges and stamps. Returns how many rows changed.
-pub async fn settle(pool: &ArangoPool) -> Result<u64, HandlerError>;
+/// `only`: these files and no other.
+pub async fn settle(pool: &ArangoPool, only: Option<&[String]>) -> Result<u64, HandlerError>;
 /// Pure. The state that a row and the hash of its reading give.
 pub fn state_of(row: &Value, reading_hash: Option<&str>) -> &'static str;
 ```
@@ -208,6 +225,22 @@ The largest edge is under 4 KiB: 16 entries of `old`, each under 150 bytes, and 
 
 When one file of a code root is read, the tree holds every chosen code file of that root whose copy is held, because imports are resolved over the files of one run (`codebase_ingest.rs:502`). It also holds the root's small unrouted files. The pipeline skips the unchanged ones by hash. A code root that does not fit the rest of the 20,000 is left for the next job. One that alone holds more is counted as failed with `root_too_large`.
 
+**With `only`,** the same rules decide, and only for the named files. `older_than` stays one more reason to read, for a named file alone. It never adds a file. Each named file that is not read gets the first reason that fits:
+
+| `reason` | The named file |
+| --- | --- |
+| `not_mapped` | No row of `home_files` in the caller's own map has this key. A key of a folder and a key of another user's map look the same |
+| `gone` | The row is there, and the file is no longer in the home folder |
+| `not_chosen` | No choice covers it. This holds also while an old copy is still there |
+| `not_taken` | Step 2 does not take such a file, for example a link |
+| `unrouted` | Nothing here reads its extension |
+| `needs_bytes` | It is chosen, and the backend holds no copy that fits the row |
+| `current` | It has a reading of these bytes, and `older_than` does not ask for a newer one |
+
+The counts then cover the named files alone. `chosen` is how many of them a choice covers. `left` is how many named files did not fit the 20,000 of this job, which takes two or more very large code roots. **`left` never counts another file that waits.**
+
+For a named code file, `files` of its root holds the named files. `context` holds the other chosen code files of the root that are `current`. A file that waits is in neither. Both together count against the 20,000, and a root that is too large alone fails with `root_too_large`, as before.
+
 **The code root** is the `root` on the edge while that folder is still above the file. Otherwise it is the nearest folder above with `repo: true`, and otherwise the folder `chosen_at` names. A choice on the file itself gives the folder that holds it.
 
 **`state_of`:** not present is `gone`. No reading is `mapped`. The reading's hash equal to `content_hash`, with `hashed_size` and `hashed_mtime` equal to `size` and `mtime`, is `current`. Anything else is `drifted`.
@@ -229,11 +262,15 @@ Local, in `home::reading::tests`:
 - `a_recorded_root_is_kept_while_it_is_above_the_file`: a new `repo` mark lower down changes nothing. A move out of the root gives a new one.
 - `a_renamed_project_keeps_every_code_key`.
 - `state_of_follows_presence_then_reading_then_stamp`: every row of the table of design section 3.
+- `each_named_file_that_is_not_read_has_the_first_reason_that_fits`: one row for each reason of the table.
+- `older_than_adds_no_file_that_was_not_named`.
 - In `home::choice::tests`: `chosen_at_names_the_nearest_choice`.
 
 CI, in `tests/home_read.rs`, with `with_home` from step 1:
 
 - `one_file_makes_the_whole_code_root_run_and_no_document`.
+- `named_files_are_planned_alone`: ten files wait and two are named. The plan holds two, `left` is 0, and `settle` with `only` changes no other row.
+- `a_named_code_file_has_only_read_files_as_context`: one file of the root is `current` and one waits. The first is in `context`, and the second is nowhere.
 - `a_full_job_leaves_the_rest`: the limit is a parameter of an inner function, set to 5. Two rounds take everything once.
 - `a_file_that_left_the_map_during_the_read_leaves_no_reading`: the row goes between `plan` and `record`. The answer is `LeftTheMap` and no edge is there.
 - `a_record_with_another_id_keeps_the_old_one_on_the_edge`.
@@ -370,7 +407,7 @@ CI, in `codebase_lifecycle.rs`: `two_documents_with_one_name_are_both_stored`: `
 
 ### Task 4: Code under a folder's key, with no outside program
 
-**Proof:** local and CI. The rule against outside programs depends on g13s3-code-analyzers.
+**Proof:** local and CI. The rule against outside programs is the owner's pick `in-process`.
 
 **Files:**
 - Modify: `crates/hades-cli/src/commands/codebase_ingest.rs:166-340` and the callers of `base.to_str()` at `:1223`, `crates/hades-core/src/code/mod.rs:32-38`, `:120-142`
@@ -385,7 +422,8 @@ pub enum CodeSource {
     /// Today's behavior: discover the files, take the namespace from the path.
     Tree(PathBuf),
     /// A named tree of a home read. No discovery, no git, no language server, no libclang.
-    Home { base: PathBuf, namespace: String, files: Vec<PathBuf> },
+    /// `context`: files that are read already. They are analyzed for links and never stored again.
+    Home { base: PathBuf, namespace: String, files: Vec<PathBuf>, context: Vec<PathBuf> },
 }
 // code/mod.rs
 pub struct AnalysisOptions {
@@ -399,11 +437,12 @@ pub struct AnalysisOptions {
 - With `Home`: `ingest_root` on each row is the namespace, which is the root folder's key. `source_git` is null. Ignore files inside the project have no say, because the person chose the files.
 - `preflight_or_bail`, `prepare_rust_analyzer_phase` and the gopls phase are not reached. A summary field `analyzers: "in_process"` says so.
 - With `text_only`, C, C++ and CUDA go to tree-sitter through the fallback that exists (`code/mod.rs:110`), at the tier `structural`. Go is `structural` as it is before gopls runs. Rust (`syn`) and Python stay `semantic`.
+- **A file of `context` takes the branch that skips an unchanged file today** (`codebase_ingest.rs:1554`), whatever `force` says. That branch already hands the file's symbols to the link stage and stores nothing for it. A context file whose stored row is gone, has another hash or waits for its links is left out. It is never stored in its place. The link stage may write an edge between a context file and a named file. So a named file is linked to what was read before it.
 - Without an embedder `Home` returns an error before the first file (call 3). A code file that is not UTF-8 fails by itself, as today.
 
 - [ ] **Step 1: Write the failing tests.**
 
-Local: in `code::tests`, `text_only_never_opens_an_include`: a C++ source that includes a FIFO by its absolute path. The analysis returns within 5 seconds with the tier `structural`. With `libclang` it would block. In `codebase_ingest.rs`, `a_home_source_takes_its_namespace_and_not_its_path`: the key of `src/lib.rs` equals `scoped_file_key(<folder key>, "src/lib.rs")` for two different bases.
+Local: in `code::tests`, `text_only_never_opens_an_include`: a C++ source that includes a FIFO by its absolute path. The analysis returns within 5 seconds with the tier `structural`. With `libclang` it would block. In `codebase_ingest.rs`, `a_home_source_takes_its_namespace_and_not_its_path`: the key of `src/lib.rs` equals `scoped_file_key(<folder key>, "src/lib.rs")` for two different bases. `a_context_file_is_never_stored`: with `force`, and with a stored row of another hash. Neither sends a write for it.
 
 CI, in `codebase_lifecycle.rs`, through the child of Task 5 and red until then:
 
@@ -423,7 +462,7 @@ CI, in `codebase_lifecycle.rs`, through the child of Task 5 and red until then:
 **Proof:** CI, and local tests for the envelope and the texts.
 
 **Files:**
-- Create: `crates/hades-core/src/home/ingest.rs`, `home/links.rs`, `crates/hades-cli/src/commands/home_read.rs`, `testdata/home/ingest_call.json`, `ingest_reply.json`, `ingest_dry_reply.json`, `ingest_status_reply.json`
+- Create: `crates/hades-core/src/home/ingest.rs`, `home/links.rs`, `crates/hades-cli/src/commands/home_read.rs`, `testdata/home/ingest_call.json`, `ingest_reply.json`, `ingest_dry_reply.json`, `ingest_status_reply.json`, `ingest_files_call.json`, `ingest_files_reply.json`, `ingest_files_nothing_reply.json`
 - Modify: `home/model.rs`, `config/types.rs:28`, `config/snapshot.rs`, `ingest_jobs/records.rs`, `crates/hades-cli/src/main.rs:430-490`, `commands/daemon.rs` (`prepare_mcp`), `dispatch.rs` (`HandlerError`, and `db_purge` at `:2741` becomes `pub(crate)`), `home/files.rs`, `service.rs` (`handler_error_code`), `CHANGELOG.md`
 
 **Interfaces:**
@@ -437,13 +476,15 @@ CI, in `codebase_lifecycle.rs`, through the child of Task 5 and red until then:
 pub struct IngestParams {
     #[serde(default)] pub dry_run: bool,
     pub older_than: Option<String>,                 // a time that `valid_time` accepts
-    #[serde(skip)] pub files: Option<UserFiles>,    // from the transport
+    pub files: Option<Vec<String>>,                 // 1 to 20 row keys of `home_files`
+    #[serde(skip)] pub user_files: Option<UserFiles>,   // from the transport
 }
+pub const MAX_NAMED_FILES: usize = 20;
 // home/ingest.rs
 pub async fn ingest(pool: &ArangoPool, config: &HadesConfig, params: IngestParams) -> Result<Value, HandlerError>;
 /// What the child is told. Only the sealed snapshot carries it.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct HomeRead { pub files: UserFiles, pub job: String, pub older_than: Option<String> }
+pub struct HomeRead { pub files: UserFiles, pub job: String, pub which: Which }
 // config/types.rs, runtime only and skipped by YAML, like `ingest_binding`
 pub home_read: Option<HomeRead>,
 // dispatch.rs. Code: READ_REFUSED
@@ -461,6 +502,8 @@ pub async fn purge_reading(pool: &ArangoPool, reading: &str, with_links: bool) -
 
 `links_to` looks at every edge collection except the four code relations and the two of the map. For a document it looks for edges at the document, its chunks and its figures. For a code file it looks at the file and its symbols. One query for each collection covers all readings of the call, at most 50. A failed query ends the call before anything is removed, as in `codebase_retire.rs`.
 
+**`files` on the wire is the list of row keys.** The user's folder is `user_files` in this one struct, because the two would share a name. The other home commands keep the name they have.
+
 `UserFiles` gains `Serialize` and `Deserialize` for the snapshot alone. No request type reads it, because every such field is skipped.
 
 `Envelope` in `snapshot.rs` gains `home_read` with a default, and its version becomes 4. `load_ingest` accepts 1 to 4.
@@ -470,25 +513,37 @@ pub async fn purge_reading(pool: &ArangoPool, reading: &str, with_links: bool) -
 | Reason | When | Detail |
 | --- | --- | --- |
 | (`INVALID_PARAMS`) | `older_than` is not a time | step 1's text for a time |
-| `off` | no `files` | `this endpoint keeps no copies of chosen files, so there is nothing to read` |
+| (`INVALID_PARAMS`) | `files` is empty or holds more than 20 | `files names 1 to 20 row keys of home_files. This call names 21` |
+| (`INVALID_PARAMS`) | a key fails `valid_key` | `files[3] is not a row key of home_files. A key is 32 lowercase hexadecimal characters` |
+| (`INVALID_PARAMS`) | a key stands twice | `files names the same row key twice, at 2 and at 5` |
+| `off` | no `user_files` | `this endpoint keeps no copies of chosen files, so there is nothing to read` |
 | `model_bound` | the database is a managed workspace | `this database is bound to a model profile and holds no home map` |
 | `busy` | the read lock is held | `a read of this user's chosen files is running` |
 | `busy` | two jobs run in the service | `2 ingest jobs are running on this backend, and it runs 2 at a time` |
 
-A dry run does not look at the last two rows.
+A dry run does not look at the last two rows. The `INVALID_PARAMS` rows come before any query.
+
+**With `files`,** `reading::named` runs after `model_bound` and before `busy`. Every named file that will not be read is in `not_read`, with its reason from Task 1. None is dropped in silence.
+
+- At least one is to be read: the job starts, and the reply gains `not_read`.
+- None is: no lock is taken, no job starts and no row is written. The reply is `{"job_id": null, "status": "nothing_to_read", "database", "not_read"}`. It is a success and not a refusal, because a file that is `current` is the common case.
+- With `dry_run`: the counts of the named files alone, and `not_read`.
+- `busy` keeps nothing for later. The same call, sent again, reads the same files.
+
+**Naming a file gives no new right.** The tier, the home-map gate and the own-database rule are those of the call without `files`. A key is only looked up in `home_files` of the caller's own database, and it is never made into a path before a row was found.
 
 With `dry_run` the reply is the counts of `reading::count` with a budget of 40 seconds. `complete: false` says that the time ended first. **A dry run writes nothing:** no sweep, no state, no folder, no job row.
 
 Otherwise the call takes the read lock to see that no read runs. Under it, every job row with `kind: "home"` that is `starting` or `running` is one whose process has died. It is set to `failed` with the detail `the backend stopped while this read was running`, and its tree is removed. Then the lock is let go, the job row is written and the child starts. The child takes the lock for itself. If another child was faster, it ends with `busy`.
 
-The job row: `{_key, kind: "home", status, owner_instance, database, older_than, started_at}`. It has no `path`. The reply: `{"job_id", "status": "running", "database", "poll": "ingest_status"}`.
+The job row: `{_key, kind: "home", status, owner_instance, database, older_than, files, started_at}`. `files` is the list of keys, or null. It has no `path`. The reply: `{"job_id", "status": "running", "database", "poll": "ingest_status"}`.
 
 **The child** is `hades ingest --resolved-config-fd N`. With `home_read` in the snapshot, `main.rs` calls `home_read::run`, and any input path beside it is an error. It does this:
 
 1. Take the read lock. Connect to the database, the embedder and the extractor. A missing service ends the job before anything changes.
-2. `home::sweep`. The copies of files that no choice covers go, and their readings stay (design, section 6).
-3. `settle`. Then purge what the edges hold under `old`.
-4. `plan`. Make the tree. A file that cannot be linked is a failed file, and the rest go on.
+2. `home::sweep`. The copies of files that no choice covers go, and their readings stay (design, section 6). **With named files this step is left out.** So `copies_removed` is 0, and no copy of any file goes.
+3. `settle`. Then purge what the edges hold under `old`. With named files both look at the named files alone.
+4. `plan`, with the same named files. It looks at each one again, so a file that lost its choice since the request is in `not_read` of the envelope. Make the tree. A file that cannot be linked is a failed file, and the rest go on.
 5. Each code root through `run_phase` with `CodeSource::Home`. After the phase, `record` each file that is stored and has no `relationships_pending`.
 6. The documents through `run_keyed`. `on_done` calls `record` after each one.
 7. For `LeftTheMap`, purge the reading and fail the file with `left_map`. For a changed id, purge the old row, with `purge_reading` and without `with_links`.
@@ -498,11 +553,11 @@ The job row: `{_key, kind: "home", status, owner_instance, database, older_than,
 {"outcome": "partial", "copies_removed": 0, "analyzers": "in_process",
  "documents": {"read": 0, "unchanged": 0, "failed": 0},
  "code": {"roots": 0, "read": 0, "unchanged": 0, "failed": 0},
- "needs_bytes": 0, "left": 0, "drifted": 0, "kept_for_links": 0,
+ "needs_bytes": 0, "left": 0, "drifted": 0, "kept_for_links": 0, "not_read": [],
  "failed": [{"key": "...", "reason": "too_large", "detail": "..."}], "failed_total": 0}
 ```
 
-`outcome` is `completed` with no failed file, `partial` when some were read, and `failed` when none was. The reasons are `name`, `too_deep`, `taken`, `no_copy`, `too_large`, `root_too_large`, `not_utf8`, `extract`, `embed`, `store`, `left_map` and `old_rows`.
+`not_read` is empty without named files. A file of `context` is in no count. `outcome` is `completed` with no failed file, `partial` when some were read, and `failed` when none was. The reasons are `name`, `too_deep`, `taken`, `no_copy`, `too_large`, `root_too_large`, `not_utf8`, `extract`, `embed`, `store`, `left_map` and `old_rows`.
 
 **The owner** in the daemon removes the tree after the child is reaped, at every end of `own_start`. The child cannot do it, because a stop kills it at once. `prepare_mcp` calls `clear_views` for each account client.
 
@@ -522,7 +577,7 @@ The job row: `{_key, kind: "home", status, owner_instance, database, older_than,
 
 - [ ] **Step 1: Write the failing tests.**
 
-Local: `the_snapshot_carries_a_home_read_and_yaml_cannot` in `config::snapshot`. In `records.rs`: `the_users_folder_is_taken_out_of_every_text`, and `the_first_line_of_a_cut_tail_is_dropped`. In `home_read.rs`: `the_result_names_200_failures_and_counts_all`, and `the_ingest_fixtures_match`.
+Local: `the_snapshot_carries_a_home_read_and_yaml_cannot` in `config::snapshot`. In `records.rs`: `the_users_folder_is_taken_out_of_every_text`, and `the_first_line_of_a_cut_tail_is_dropped`. In `home_read.rs`: `the_result_names_200_failures_and_counts_all`, and `the_ingest_fixtures_match`. In `home::ingest::tests`, on the mock: `a_bad_list_of_files_reaches_no_database`, with an empty list, 21 keys, a key twice, a key in capitals and a path. Each gives its text, and the mock saw no request.
 
 CI, in `codebase_lifecycle.rs`. A helper makes a database with `home.yaml`, maps, chooses and puts files through `hades_core::home`, then starts the child with a sealed snapshot, as the daemon does.
 
@@ -533,11 +588,14 @@ CI, in `codebase_lifecycle.rs`. A helper makes a database with `home.yaml`, maps
 - `a_killed_read_is_finished_by_the_next_one`: the embedder holds the second document and the child is killed. The first is `current`. The next read ends `completed`, and the first is not embedded again.
 - `a_new_upload_during_a_read_leaves_the_file_drifted`.
 - `no_row_and_no_reply_names_the_users_folder`: the fake extractor repeats its path in `source` and fails one file with an error that holds it. Every row of every collection and the envelope are searched for the folder's text.
+- `a_read_of_named_files_reads_those_alone`: five documents wait and two are named. Two are `current`. The other three have no reading, no edge and no vector, and `embed_calls` fits two. `left` is 0. A read without `files` then reads the three.
+- `a_read_of_named_files_deletes_no_copy`: another file has lost its choice and its copy is still there. After the named read the copy is there. After a read without `files` it is gone.
+- `a_named_code_file_reads_no_file_of_its_project`: `a.py` is read, `c.py` waits, and `b.py` is named and imports both. The stored rows, chunks and vectors of `a.py` do not change, and `c.py` has no row. The edge from `b.py` to `a.py` is there. After `c.py` is read, so is the edge from `b.py` to it.
 - `a_read_without_an_embedder_changes_nothing`.
 - `one_bad_file_leaves_the_rest_read`: `partial`, with that file's key.
 - `an_old_code_row_with_links_stays_after_a_move`: `kept_for_links` is 1 and the old id is still on the edge.
 
-In `tests/home_read.rs`: `a_dry_run_writes_nothing` compares a dump of every collection and a listing of the folder. `the_counts_name_100_extensions_and_other`. `a_dead_read_is_closed_and_does_not_block`: a job row of another instance is `running`, and `ingest` starts one.
+In `tests/home_read.rs`: `a_dry_run_writes_nothing` compares a dump of every collection and a listing of the folder, with and without `files`. `each_file_that_is_not_read_is_named`: one key for each reason of Task 1 and one to read. The job starts, and `not_read` has the others. `nothing_to_read_starts_no_job`: a `current` file alone. The jobs collection has the same count, and it answers so while another read holds the lock. `a_named_file_is_read_again_when_its_reading_is_older`: with `older_than`, the named file only. `the_counts_name_100_extensions_and_other`. `a_dead_read_is_closed_and_does_not_block`: a job row of another instance is `running`, and `ingest` starts one.
 
 - [ ] **Step 2: See them fail.** Run: `cargo test -p hades-core --lib home::ingest config::snapshot`. Expected: a compile error.
 - [ ] **Step 3: Write it.** The changelog line, under "Added": the chosen files of a home map can be read into the user's own database.
@@ -674,14 +732,14 @@ HomeIngest(crate::home::IngestParams),   // AccessTier::Provisioning, dry run to
 HomeForget(crate::home::ForgetParams),   // AccessTier::Provisioning, dry run too
 ```
 
-- Both stand in each place of `service.rs` that names `HomeApply`: the home-map gate, the own-database gate and the transport stamp. `apply_transport_authority` sets `files` on both and on `DbFigure`. The local socket has no own database and is refused both.
+- Both stand in each place of `service.rs` that names `HomeApply`: the home-map gate, the own-database gate and the transport stamp. `apply_transport_authority` sets the user's folder on both and on `DbFigure`. On `HomeIngest` that field is `user_files`, and a list in `files` stays as the caller sent it. The local socket has no own database and is refused both.
 - `ingest.start` from a policy with `DatabaseScope::Own` is `ACCESS_DENIED` before the path is looked at: `a client with its own database account reads its files through the home map, and holds no ingest by path. home_ingest starts a read of the chosen files`.
 - `policy_for`: for an account entry of either tier, `provisioning.ingest_roots` is empty, and `attach_roots` is its own `home()` or empty. Step 2's `an_account_client_sees_pictures_from_its_own_folder_and_the_shared_ones` becomes `an_account_client_sees_pictures_from_its_own_folder_only`.
 - The tool count goes from 30 to 32. Provisioning tools go from ten to twelve.
 
-`home_ingest`, with `db`, `dry_run` and `older_than`:
+`home_ingest`, with `db`, `dry_run`, `older_than` and `files`:
 
-> Start a read of the chosen files of the home folder, and return a job id. The job reads each chosen file whose copy the backend holds and that has no reading yet, or that changed since it was read. A document is stored under its file's row key, and a code file under a key made from its project folder, so a renamed folder leaves both in place. An edge in `home_reading_edges` runs from each file to what was read from it. Code is analyzed by parsers alone: no build tool or language server runs. `dry_run: true` starts nothing and changes nothing. Its reply counts the chosen files, those that are current, those to read, those whose copy has not arrived, and by extension those that nothing here can read. `older_than` is a time, and a reading made before it is made again. The backend's copies of files that are no longer chosen are deleted first, and what was read from them stays. One job reads at most 20000 files, and `left` counts the rest. ingest_status reports the job, and names each failed file by its row key. A refusal comes back as READ_REFUSED with a reason first: off, busy or model_bound. Requires provisioning, and writes only into the client's own database.
+> Start a read of the chosen files of the home folder, and return a job id. The job reads each chosen file whose copy the backend holds and that has no reading yet, or that changed since it was read. A document is stored under its file's row key, and a code file under a key made from its project folder, so a renamed folder leaves both in place. An edge in `home_reading_edges` runs from each file to what was read from it. Code is analyzed by parsers alone: no build tool or language server runs. `dry_run: true` starts nothing and changes nothing. Its reply counts the chosen files, those that are current, those to read, those whose copy has not arrived, and by extension those that nothing here can read. `older_than` is a time, and a reading made before it is made again. The backend's copies of files that are no longer chosen are deleted first, and what was read from them stays. One job reads at most 20000 files, and `left` counts the rest. `files` names 1 to 20 files by row key and limits the job to them: no other file is read, no copy is deleted, and `left` counts named files alone. A named file that is not read comes back in `not_read` with a reason: not_mapped, gone, not_chosen, not_taken, unrouted, needs_bytes or current. When none is left to read, no job starts and `job_id` is null. ingest_status reports the job, and names each failed file by its row key. A refusal comes back as READ_REFUSED with a reason first: off, busy or model_bound. Requires provisioning, and writes only into the client's own database.
 
 `home_forget`, with `db`, `dry_run`, `with_links` and `cursor`:
 
@@ -689,7 +747,7 @@ HomeForget(crate::home::ForgetParams),   // AccessTier::Provisioning, dry run to
 
 `ingest_start` loses its last sentence. In its place: "Requires provisioning, and writes only into a database whose name matches a provisioning prefix. A client with its own database account is refused: its files are read through home_ingest." `db_figure` gains: "For a file of the home map, `source_rel` is its place in the home folder now." `db_query` gains: "A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now." The `ingest_status` text says "started by ingest_start or home_ingest". The "Home map" paragraph of the server instructions gains one sentence: "`home_ingest` reads the chosen files, and `home_forget` removes readings on request."
 
-The documents: the vocabulary gains both tools and the edge's coverage row. The protocol gains both commands, `READ_REFUSED`, the three reasons and the table "When a read is cut off". The deployment guide says that an account client has no ingest folder and no shared picture folder, and what the backend runs over an uploaded project.
+The documents: the vocabulary gains both tools and the edge's coverage row. The protocol gains both commands, `files` with the seven reasons of `not_read`, `READ_REFUSED`, its three reasons and the table "When a read is cut off". The deployment guide says that an account client has no ingest folder and no shared picture folder, and what the backend runs over an uploaded project.
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -698,9 +756,10 @@ In `service.rs`:
 - `home_ingest_and_forget_from_an_agent_entry_touch_nothing`: scope `Own`, no provisioning, `user_files` in a temporary folder that holds one copy. Both commands, with `dry_run` true and false. The text is `Agent session cannot invoke Provisioning-tier command on this endpoint`. The mock database saw no call, and the folder's listing and times are as before. The same for `home.apply`, `home.choose` and `home.put`.
 - `home_ingest_and_forget_land_only_in_the_own_database`, and `the_local_socket_has_no_home_read`.
 - `an_ingest_by_path_from_an_account_client_is_refused_before_the_path`: a path that exists, one that does not, and one inside the old shared root. One text, and no database call.
-- `the_service_stamps_the_folder_on_each_home_command`: `files` in the params is an unknown field.
+- `the_service_stamps_the_folder_on_each_home_command`: `files` in the params is an unknown field, and for `home.ingest` `user_files` is. An object in `files` of `home.ingest` is refused, and a list there never becomes a folder.
+- `a_list_of_files_needs_the_same_tier_and_database`: the first two tests of this list again, with `files`.
 
-In `mcp_protocol_tests.rs`: the counts become 32. `home_ingest_reaches_the_dispatcher_with_the_fixture` and `home_forget_reaches_the_dispatcher_with_the_fixture`. `the_new_refusals_read_as_a_catalog` gains every text of Tasks 5 to 8.
+In `mcp_protocol_tests.rs`: the counts become 32. `home_ingest_reaches_the_dispatcher_with_the_fixture`, also with `ingest_files_call.json`, and `home_forget_reaches_the_dispatcher_with_the_fixture`. `the_new_refusals_read_as_a_catalog` gains every text of Tasks 5 to 8.
 
 In `codebase_lifecycle.rs`:
 
@@ -714,7 +773,7 @@ In `codebase_lifecycle.rs`:
 4. Alpha renames `Work` to `Archive`, by one `move`. **The same two searches return the same keys, and the same figure key returns the same picture.** Each `source_rel` starts with `Archive/`.
 5. `home_ingest` again: 0 read, and the embedder saw no call.
 6. The third entry calls `home_ingest`, `home_forget`, `home_choose` and `home_put`. Each is `ACCESS_DENIED`. A dump of alpha's database and a listing of its folder are the same before and after. Its `db_query` and `db_figure` work.
-7. Beta cannot read, forget or open a figure of alpha's. Beta's `db_figure` with alpha's figure key is not found.
+7. Beta cannot read, forget or open a figure of alpha's. Beta's `db_figure` with alpha's figure key is not found. `a_key_of_another_users_map_is_not_mapped`: beta's `home_ingest` names one of alpha's file keys in `files`. The answer is `nothing_to_read` with `not_mapped`, the same as for a key that nobody has. Neither database changes.
 8. Alpha takes the choice back and calls `home_ingest`. The folder `home` is empty, and both searches still answer. `db_figure` is `missing`, with the text for a file that no choice covers.
 9. `home_forget` with `dry_run` lists four readings, and without it removes them. The searches find nothing.
 10. No reply, no row of alpha's database and no log line at `info` or above holds the path of the files dir, a password or a token.
@@ -845,13 +904,14 @@ These run on real hosts, only with the owner's word, and wait on s36.
 - **s50** runs `hades-viewer map ingest` once the choices are made.
 - **g10** opens a document by its file key. `place::source_of` gives the place and whether a copy is held.
 - **g12, s61** adds saved workspaces to the dry run of `home_forget`. Its place is the `links` of one reading.
+- **g12, s62** calls `home_ingest` with `files` after a file drop.
 - **Search runs that map a fixture folder** use `hades-viewer map ingest --root <dir>`, because an account client has no ingest by path.
 
 ## Notes for the pull request
 
 **For the owner: an account client can no longer ingest by path,** and it opens no picture from a shared folder. The shared folders still serve clients without an account. A `provision` entry still needs `--mcp-db-prefix` and `--mcp-ingest-root` on the endpoint, as today.
 
-**For the owner: code links are fewer than an ingest by path gives,** under the recommended pick. The graph has files, symbols, chunks and vectors. It lacks the links that `rust-analyzer`, `gopls` and `libclang` add.
+**For the owner: code links are fewer than an ingest by path gives,** by the pick `in-process`. The graph has files, symbols, chunks and vectors. It lacks the links that `rust-analyzer`, `gopls` and `libclang` add.
 
 **For the owner: a removed choice leaves the text searchable.** Only `map forget --yes` removes it.
 
