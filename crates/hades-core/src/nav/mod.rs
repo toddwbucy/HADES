@@ -9,16 +9,14 @@
 //! The limits of the overview and of the pass stand here, each with its sum.
 
 mod mark;
-#[allow(
-    dead_code,
-    reason = "the read of the map (g11, s55, task 4) is the first caller and ends this"
-)]
 mod model;
+mod overview;
 mod pass;
 mod tree;
 
 pub use mark::mark_old;
 pub use model::OverviewParams;
+pub use overview::{Overview, overview};
 pub use pass::{PassOutcome, PassStats, remake};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -148,20 +146,24 @@ const DEFINITIONS_PARSED: usize = 16 * MIB;
 
 // The sum behind `OVERVIEW_HELD_BYTES`. Every figure is worked out and not
 // measured. The definitions are dropped before the children are read, so the two
-// parts are never held together:
+// parts are never held together. The list of collections is one response too, and
+// it is cut to their names before the next read:
 //   the graph definitions, as text and parsed               17.0 MiB
 //
 //   one response, twice while the transport joins it         2.0 MiB
 //   what the 100 rows of it cost parsed                      0.8 MiB
 //   the children, and the one that tells of a next page      3.9 MiB
 //   the groups above                                         1.0 MiB
-//                                                            7.7 MiB
+//   the names of the collections: as they are, as children
+//     and as a bind variable                                 3.0 MiB
+//                                                           10.7 MiB
 const _: () = assert!(DEFINITIONS_TEXT + DEFINITIONS_PARSED <= OVERVIEW_HELD_BYTES);
 const _: () = assert!(
     2 * RESPONSE_BYTES
         + RESPONSE_ROWS as usize * PARSED_ROW
         + (OVERVIEW_MAX_LIMIT as usize + 1) * PARSED_ROW
         + PLACE_GROUPS * PARSED_GROUP
+        + 3 * RESPONSE_BYTES
         <= OVERVIEW_HELD_BYTES
 );
 

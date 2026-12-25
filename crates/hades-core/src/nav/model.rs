@@ -13,7 +13,7 @@ use super::{
     OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT, STATE_BYTES,
 };
 use crate::dispatch::HandlerError;
-use crate::home::rules::valid_key;
+use crate::home::rules::{valid_key, valid_time};
 use crate::home::{FILES, FOLDERS, ROOT_KEY, STATES};
 
 /// The id of the top of a database.
@@ -147,6 +147,10 @@ impl Cursor {
 pub(crate) struct Asked {
     pub group: Group,
     pub limit: usize,
+    #[allow(
+        dead_code,
+        reason = "only a database with no map has `links`, and that read comes next (g11, s55)"
+    )]
     pub link_limit: usize,
     pub after: Option<Cursor>,
     pub states: Option<Vec<String>>,
@@ -297,6 +301,36 @@ impl Counts {
             "figures": n[Self::FIGURES],
         })
     }
+
+    /// Where [`Self::to_json`] puts each number.
+    const PLACES: [&str; 16] = [
+        "/folders",
+        "/files",
+        "/bytes",
+        "/closed",
+        "/state/mapped",
+        "/state/current",
+        "/state/drifted",
+        "/state/gone",
+        "/route/code",
+        "/route/document",
+        "/route/unrouted",
+        "/documents",
+        "/code_files",
+        "/passages",
+        "/symbols",
+        "/figures",
+    ];
+
+    /// The counts of a stored row, `None` when a number is missing. A reply is made
+    /// from these numbers and not from the stored value, so its size is known.
+    pub(crate) fn from_json(stored: &Value) -> Option<Self> {
+        let mut counts = Self::default();
+        for (number, place) in counts.0.iter_mut().zip(Self::PLACES) {
+            *number = stored.pointer(place)?.as_u64()?;
+        }
+        Some(counts)
+    }
 }
 
 /// A folder as a child. `present` is shown only when it is false.
@@ -320,6 +354,35 @@ pub(crate) fn folder_child(
         child["counts"] = counts.to_json();
     }
     child
+}
+
+/// A file as a child, from a row of the page query, which bounds each text.
+///
+/// Only a time in the one shape is shown: it has 30 bytes, and another text could
+/// take seven times that as MCP sends it.
+pub(crate) fn file_child(row: &Value) -> Value {
+    let key = row["key"].as_str().unwrap_or_default();
+    let mut child = json!({
+        "id": format!("{FILES}/{key}"),
+        "kind": "file",
+        "name": row["name"],
+        "state": row["state"],
+        "route": row["route"],
+        "size": row["size"],
+    });
+    if row["mtime"].as_str().is_some_and(valid_time) {
+        child["mtime"] = row["mtime"].clone();
+    }
+    if row["link"] == true {
+        child["link"] = json!(true);
+    }
+    child
+}
+
+/// Add what a file was read into, and what that holds now.
+pub(crate) fn add_reading(child: &mut Value, id: &str, [passages, symbols, figures]: [u64; 3]) {
+    child["reading"] = json!(id);
+    child["counts"] = json!({"passages": passages, "symbols": symbols, "figures": figures});
 }
 
 /// `place` and `groups` from the groups above, top first, each an id and a name.
@@ -539,6 +602,70 @@ mod tests {
                 "documents": 12, "code_files": 13, "passages": 14, "symbols": 15, "figures": 16
             })
         );
+        assert_eq!(Counts::from_json(&counts.to_json()), Some(counts.clone()));
+        let mut damaged = counts.to_json();
+        damaged["route"]["code"] = json!("x".repeat(1_000));
+        assert_eq!(Counts::from_json(&damaged), None);
+        assert_eq!(Counts::from_json(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_file_child_shows_what_is_known() {
+        let time = "2026-12-24T10:11:12.123456789Z";
+        let row = json!({
+            "key": KEY, "name": "a.md", "state": "current", "route": "document",
+            "size": 7, "mtime": time, "link": false, "reading": "documents/a"
+        });
+        let mut child = file_child(&row);
+        let id = format!("home_files/{KEY}");
+        let mut expected = json!({
+            "id": id, "kind": "file", "name": "a.md", "state": "current",
+            "route": "document", "size": 7, "mtime": time
+        });
+        // The reading is not shown before its document was found.
+        assert_eq!(child, expected);
+        add_reading(&mut child, "documents/a", [3, 0, 1]);
+        expected["reading"] = json!("documents/a");
+        expected["counts"] = json!({"passages": 3, "symbols": 0, "figures": 1});
+        assert_eq!(child, expected);
+
+        let mut row = row;
+        row["link"] = json!(true);
+        for mtime in [Value::Null, json!("yesterday")] {
+            row["mtime"] = mtime;
+            assert_eq!(
+                file_child(&row),
+                json!({
+                    "id": id, "kind": "file", "name": "a.md", "state": "current",
+                    "route": "document", "size": 7, "link": true
+                })
+            );
+        }
+    }
+
+    /// The largest file child, from the worst value of each field: a name as long
+    /// as the query lets through, and a reading with the longest key there is.
+    #[test]
+    fn the_largest_file_child_fits_its_limit() {
+        let name = costliest().to_string().repeat(255);
+        let mut largest = 0;
+        for size in [json!(u64::MAX), json!(-f64::MAX), json!(f64::MIN_POSITIVE)] {
+            let mut child = file_child(&json!({
+                "key": KEY, "name": name, "state": "drifted", "route": "unrouted",
+                "size": size, "mtime": "2026-12-24T10:11:12.123456789Z", "link": true
+            }));
+            add_reading(
+                &mut child,
+                &format!("codebase_files/{}", "k".repeat(254)),
+                [u64::MAX; 3],
+            );
+            for field in ["mtime", "link", "reading", "counts"] {
+                assert!(child.get(field).is_some(), "{field}");
+            }
+            largest = largest.max(sent(&child));
+        }
+        println!("the largest file child is {largest} bytes");
+        assert!(largest <= CHILD_BYTES, "{largest} bytes");
     }
 
     #[test]
@@ -643,6 +770,9 @@ mod tests {
                 }
             }
         }
+        // A reason that nobody writes, as long as the query lets it through.
+        let reason = name(super::super::overview::CLOSED_CHARS);
+        children.push(folder_child(KEY, &name(255), false, Some(&reason), None));
         for child in &children {
             assert!(sent(child) <= CHILD_BYTES, "{} bytes", sent(child));
         }

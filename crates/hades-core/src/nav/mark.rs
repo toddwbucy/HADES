@@ -25,8 +25,9 @@ const TIME_LIMIT: Duration = Duration::from_secs(2);
 ///
 /// It runs after that write's transaction and not inside it. A transaction that
 /// names a missing collection fails whole, so a database whose schema file was
-/// not applied again would stop taking map writes. A lost mark does no harm,
-/// because a reader also compares the map's revision and the row counts.
+/// not applied again would stop taking map writes. A lost mark does no harm:
+/// every batch that changes the map raises its revision, and a reader compares
+/// that and the row counts too (`Freshness` in `overview.rs`).
 pub async fn mark_old(pool: &ArangoPool) {
     match tokio::time::timeout(TIME_LIMIT, mark(pool)).await {
         Ok(Ok(())) => {}

@@ -29,7 +29,7 @@ const COLLECTION_NOT_FOUND: u32 = 1203;
 
 /// A database error of the map's reads and writes. Every one of them meets a
 /// database without the map, and says so in the same words.
-fn database_error(source: ArangoError, doing: &str) -> HandlerError {
+pub(crate) fn database_error(source: ArangoError, doing: &str) -> HandlerError {
     let context = match source {
         ArangoError::Api {
             error_num: COLLECTION_NOT_FOUND,

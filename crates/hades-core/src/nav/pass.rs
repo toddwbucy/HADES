@@ -22,6 +22,7 @@ use super::{
     GROUPS, HEAD, LINKS, MAX_FOLDERS, PASS_DELETE_ROWS, PASS_READING_WINDOW, PASS_RESPONSE_ROWS,
     PASS_SECONDS, PASS_WINDOW, PASS_WRITE_ROWS, RESPONSE_BYTES, SERVER_BYTES, WATCHED,
 };
+use crate::db::crud::CollectionInfo;
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
 use crate::db::{ArangoError, ArangoPool, crud};
 use crate::home::rules::known_state;
@@ -41,15 +42,15 @@ const TRIES: u32 = 5;
 /// The wait between two of those tries.
 const TRY_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
-const READINGS: &str = "home_reading_edges";
-const DOCUMENTS: &str = "documents";
-const CODE_FILES: &str = "codebase_files";
+pub(super) const READINGS: &str = "home_reading_edges";
+pub(super) const DOCUMENTS: &str = "documents";
+pub(super) const CODE_FILES: &str = "codebase_files";
 
 /// The shape of a map key, as [`valid_key`](crate::home::rules::valid_key) has it.
-const KEY_SHAPE: &str = "^[0-9a-f]{32}$";
+pub(super) const KEY_SHAPE: &str = "^[0-9a-f]{32}$";
 /// The characters that are read of a parent: one more than a key has, so that a
 /// longer text stays a bad key.
-const PARENT_CHARS: usize = 33;
+pub(super) const PARENT_CHARS: usize = 33;
 /// The characters that are read of a state or a route. The longest has eight.
 const WORD_CHARS: usize = 16;
 
@@ -253,7 +254,7 @@ impl Pass<'_> {
             return Err(Stop::Dead);
         }
 
-        let held = held(self.pool).await?;
+        let held = watched(&collections(self.pool).await?);
         let before = State::read(self.pool, &held).await?;
         let Some(places) = places(before.folders()) else {
             let folders = before.folders();
@@ -646,16 +647,20 @@ impl State {
     }
 }
 
-/// Those of [`WATCHED`] that this database has. A query that names a missing
-/// collection fails whole, so each query below is made for the ones that are held.
-async fn held(pool: &ArangoPool) -> Result<Vec<&'static str>, ArangoError> {
+/// The collections of this database, ArangoDB's own not among them.
+pub(super) async fn collections(pool: &ArangoPool) -> Result<Vec<CollectionInfo>, ArangoError> {
     let limited = pool.reader().clone().with_response_limit(RESPONSE_BYTES)?;
     let limited = ArangoPool::new(limited.clone(), limited);
-    let there = crud::list_collections(&limited, true).await?;
-    Ok(WATCHED
+    crud::list_collections(&limited, true).await
+}
+
+/// Those of [`WATCHED`] that are there. A query that names a missing collection
+/// fails whole, so each query of a summary is made for the ones that are held.
+pub(super) fn watched(there: &[CollectionInfo]) -> Vec<&'static str> {
+    WATCHED
         .into_iter()
         .filter(|name| there.iter().any(|c| c.name == *name))
-        .collect())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +837,10 @@ async fn change(pool: &ArangoPool, (aql, bind): &Query) -> Result<Option<Value>,
     }
 }
 
-fn state_query(held: &[&str]) -> Query {
+/// The map's revision, whether it has a home folder, and the number of rows of
+/// each of [`WATCHED`], as fields of an object. A pass stores them and a reader
+/// compares them, so both ask in these words. A collection that is missing is 0.
+pub(super) fn state_fields(held: &[&str]) -> String {
     let rows = WATCHED.map(|name| {
         if held.contains(&name) {
             format!("{name}: LENGTH({name})")
@@ -848,12 +856,18 @@ fn state_query(held: &[&str]) -> Query {
     } else {
         ("0".into(), "0".into())
     };
+    format!(
+        "revision: {revision}, root: {root}, rows: {{{}}}",
+        rows.join(", ")
+    )
+}
+
+fn state_query(held: &[&str]) -> Query {
+    let fields = state_fields(held);
     (
         format!(
-            "RETURN {{revision: {revision}, root: {root}, \
-               mark: FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN h.mark), \
-               rows: {{{}}}}}",
-            rows.join(", ")
+            "RETURN {{{fields}, \
+               mark: FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN h.mark)}}"
         ),
         json!({}),
     )
@@ -903,16 +917,15 @@ pub(super) fn files_window(held: &[&str], after: &str) -> Query {
     (window_aql(FILES, &values), window_bind(after))
 }
 
-/// The readings of these files, and what each document or code file holds.
+/// What the document or code file with the id `id` holds: statements that set `d`
+/// and `c`, and then the values `document?, code file?, passages, symbols, figures`.
 ///
-/// They are found by their file and not by their own keys, which may be anything:
-/// then no order of those keys can make a window skip or repeat one. `d` and `c`
-/// are null when the reading ends at a row that is not there. The test for null
-/// keeps a passage without an owner out of the counts.
-pub(super) fn readings_window(held: &[&str], files: &[u128]) -> Query {
+/// `d` and `c` are null when no such row is there. The test for null keeps a
+/// passage without an owner out of the counts.
+pub(super) fn reading_aql(held: &[&str], id: &str) -> (String, String) {
     let target = |collection: &str| {
         if held.contains(&collection) {
-            format!("FIRST(FOR t IN {collection} FILTER t._id == e._to RETURN t._key)")
+            format!("FIRST(FOR t IN {collection} FILTER t._id == {id} RETURN t._key)")
         } else {
             "null".into()
         }
@@ -927,27 +940,60 @@ pub(super) fn readings_window(held: &[&str], files: &[u128]) -> Query {
             "0".into()
         }
     };
+    (
+        format!(
+            "LET d = {} LET c = {}",
+            target(DOCUMENTS),
+            target(CODE_FILES)
+        ),
+        format!(
+            "d != null, c != null, {passages} + {code_passages}, {symbols}, {figures}",
+            passages = inside("chunks", "parent_key", "d"),
+            code_passages = inside("codebase_chunks", "file_key", "c"),
+            symbols = inside("codebase_symbols", "file_key", "c"),
+            figures = inside("figures", "parent_key", "d"),
+        ),
+    )
+}
+
+/// The readings of these files, and what each document or code file holds.
+///
+/// They are found by their file and not by their own keys, which may be anything:
+/// then no order of those keys can make a window skip or repeat one.
+pub(super) fn readings_window(held: &[&str], files: &[u128]) -> Query {
+    let (targets, holds) = reading_aql(held, "e._to");
     let aql = format!(
         "FOR k IN @files \
            LET parent = FIRST(FOR f IN {FILES} FILTER f._key == k RETURN LEFT(f.parent, {PARENT_CHARS})) \
            FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", k) \
-             LET d = {document} LET c = {code_file} \
-             RETURN [parent, d != null, c != null, {passages} + {code_passages}, {symbols}, {figures}]",
-        document = target(DOCUMENTS),
-        code_file = target(CODE_FILES),
-        passages = inside("chunks", "parent_key", "d"),
-        code_passages = inside("codebase_chunks", "file_key", "c"),
-        symbols = inside("codebase_symbols", "file_key", "c"),
-        figures = inside("figures", "parent_key", "d"),
+             {targets} RETURN [parent, {holds}]"
     );
     let files: Vec<String> = files.iter().map(|key| format!("{key:032x}")).collect();
     (aql, json!({"files": files}))
 }
 
+/// ArangoDB refuses a statement that declares a bind variable without using it
+/// (error 1552), and one that uses it without declaring it (error 1551).
 #[cfg(test)]
-mod tests {
+pub(super) fn assert_binds((aql, bind): &Query) {
     use std::collections::BTreeSet;
 
+    let name = regex::Regex::new(r"@(@?[a-z0-9_]+)").unwrap();
+    let used: BTreeSet<&str> = name
+        .captures_iter(aql)
+        .map(|found| found.get(1).unwrap().as_str())
+        .collect();
+    let declared: BTreeSet<&str> = bind
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(used, declared, "{aql}");
+}
+
+#[cfg(test)]
+mod tests {
     use super::super::PASS_ROW_BYTES;
     use super::*;
 
@@ -983,22 +1029,8 @@ mod tests {
 
     #[test]
     fn every_statement_uses_what_it_declares_and_declares_what_it_uses() {
-        // ArangoDB's errors 1552 and 1551.
-        let name = regex::Regex::new(r"@(@?[a-z_]+)").unwrap();
         for held in [&WATCHED[..], &[]] {
-            for (aql, bind) in statements(held) {
-                let used: BTreeSet<&str> = name
-                    .captures_iter(&aql)
-                    .map(|found| found.get(1).unwrap().as_str())
-                    .collect();
-                let declared: BTreeSet<&str> = bind
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                assert_eq!(used, declared, "{aql}");
-            }
+            statements(held).iter().for_each(assert_binds);
         }
     }
 

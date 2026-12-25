@@ -3,14 +3,17 @@
 //! prerequisites strict.
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoError, ArangoPool, crud, keys};
 use hades_core::dispatch::HandlerError;
 use hades_core::home::{self, model::ApplyParams};
-use hades_core::nav::{self, GROUPS, HEAD, LINKS, PassOutcome, PassStats, Stage};
+use hades_core::nav::{
+    self, GROUPS, HEAD, LINKS, Overview, OverviewParams, PassOutcome, PassStats, Stage,
+};
 use hades_core::schema_apply::{self, ApplyOptions};
+use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 
@@ -768,6 +771,695 @@ async fn an_error_gives_the_lease_back() {
         let head = head(&pool).await.unwrap();
         assert_eq!(head.get("pass"), Some(&Value::Null), "{head}");
         assert_eq!(head["next"], 1);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The read of the map
+// ---------------------------------------------------------------------------
+
+/// Make a summary of what is stored now. Returns its number.
+async fn summarize(pool: &ArangoPool) -> u64 {
+    published(nav::remake(pool).await.unwrap()).0
+}
+
+async fn open(pool: &ArangoPool, params: Value) -> Result<Overview, HandlerError> {
+    let params: OverviewParams = serde_json::from_value(params).unwrap();
+    nav::overview(pool, params).await
+}
+
+/// The reply to a call that is not refused.
+async fn seen(pool: &ArangoPool, params: Value) -> Value {
+    open(pool, params).await.unwrap().reply
+}
+
+/// The code and the text of a call that is refused.
+async fn refused(pool: &ArangoPool, params: Value) -> (&'static str, String) {
+    let error = open(pool, params).await.unwrap_err();
+    (handler_error_code(&error), error.to_string())
+}
+
+fn folder_id(n: u32) -> String {
+    format!("home_folders/{}", key(n))
+}
+
+fn file_id(n: u32) -> String {
+    format!("home_files/{}", key(n))
+}
+
+fn children(reply: &Value) -> &Vec<Value> {
+    reply["children"].as_array().unwrap()
+}
+
+/// One field of each child, in the order of the page.
+fn each(reply: &Value, field: &str) -> Vec<String> {
+    children(reply)
+        .iter()
+        .map(|child| child[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Every page of a call, one after the other.
+async fn pages(pool: &ArangoPool, mut params: Value) -> Vec<Value> {
+    let mut pages = Vec::new();
+    loop {
+        let page = seen(pool, params.clone()).await;
+        params["after"] = page["more"].clone();
+        let last = page["more"].is_null();
+        pages.push(page);
+        if last {
+            return pages;
+        }
+        assert!(pages.len() < 100, "the pages do not end");
+    }
+}
+
+/// A mapped file of 7 bytes that was not read.
+fn plain_file(n: u32, parent: &str, name: &str) -> Value {
+    file_row(n, parent, name, 7, "unrouted", "mapped")
+}
+
+fn mapped_child(n: u32, name: &str, size: u64) -> Value {
+    json!({
+        "id": file_id(n), "kind": "file", "name": name, "state": "mapped",
+        "route": "unrouted", "size": size, "mtime": T1,
+    })
+}
+
+#[tokio::test]
+async fn overview_gives_the_known_counts_at_each_of_three_levels() {
+    with_nav("nav_levels", |pool| async move {
+        insert_three_levels(&pool).await;
+        summarize(&pool).await;
+        let work = json!({
+            "folders": 2, "files": 3, "bytes": 123, "closed": 1,
+            "state": {"mapped": 0, "current": 1, "drifted": 1, "gone": 1},
+            "route": {"code": 1, "document": 2, "unrouted": 0},
+            "documents": 1, "code_files": 1, "passages": 5, "symbols": 4, "figures": 1,
+        });
+        let papers = json!({
+            "folders": 0, "files": 1, "bytes": 100, "closed": 0,
+            "state": {"mapped": 0, "current": 1, "drifted": 0, "gone": 0},
+            "route": {"code": 0, "document": 1, "unrouted": 0},
+            "documents": 1, "code_files": 0, "passages": 3, "symbols": 0, "figures": 1,
+        });
+
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(!top.wants_pass);
+        let mut top = top.reply;
+        let made = top["summary"]["computed_at"].take();
+        assert!(made.as_str().is_some_and(|t| t.ends_with('Z')), "{made}");
+        let database = pool.database();
+        assert_eq!(
+            top,
+            json!({
+                "database": database,
+                "grouping": "map",
+                "summary": {"revision": 1, "computed_at": null, "stale": false},
+                "group": {
+                    "id": "top", "kind": "top", "name": database, "place": [],
+                    "counts": {
+                        "folders": 3, "files": 5, "bytes": 54_123, "closed": 1,
+                        "state": {"mapped": 2, "current": 1, "drifted": 1, "gone": 1},
+                        "route": {"code": 1, "document": 2, "unrouted": 2},
+                        "documents": 1, "code_files": 1, "passages": 5, "symbols": 4,
+                        "figures": 1,
+                    },
+                },
+                "groups": {},
+                // Each document and code file was read from a mapped file, so none
+                // is beside the map.
+                "children": [
+                    {"id": folder_id(1), "kind": "folder", "name": "work", "counts": work},
+                    mapped_child(14, "x.zip", 4_000),
+                    mapped_child(15, "y.zip", 50_000),
+                ],
+                "children_total": 3,
+                "order": "folders, then files, then collections, each by name",
+                "more": null,
+            })
+        );
+        for name in ["top", "home_folders/root"] {
+            let again = seen(&pool, json!({"group": name})).await;
+            assert_eq!(again["children"], top["children"], "{name}");
+        }
+
+        let reply = seen(&pool, json!({"group": folder_id(1)})).await;
+        assert_eq!(
+            reply["group"],
+            json!({
+                "id": folder_id(1), "kind": "folder", "name": "work", "place": ["top"],
+                "counts": work,
+            })
+        );
+        assert_eq!(reply["groups"], json!({"top": {"name": database}}));
+        assert_eq!(
+            reply["children"],
+            json!([
+                {"id": folder_id(3), "kind": "folder", "name": "node_modules", "closed": "skip_dir"},
+                {"id": folder_id(2), "kind": "folder", "name": "papers", "counts": papers},
+                {
+                    "id": file_id(12), "kind": "file", "name": "main.rs", "state": "drifted",
+                    "route": "code", "size": 20, "mtime": T1, "reading": "codebase_files/main_rs",
+                    "counts": {"passages": 2, "symbols": 4, "figures": 0},
+                },
+                {
+                    "id": file_id(13), "kind": "file", "name": "old.md", "state": "gone",
+                    "route": "document", "size": 3, "mtime": T1,
+                },
+            ])
+        );
+        assert_eq!(reply["children_total"], 4);
+        assert_eq!(reply["order"], "folders, then files, each by name");
+
+        let reply = seen(&pool, json!({"group": folder_id(2)})).await;
+        assert_eq!(reply["group"]["place"], json!(["top", folder_id(1)]));
+        assert_eq!(reply["group"]["counts"], papers);
+        assert_eq!(
+            reply["groups"],
+            json!({"top": {"name": database}, folder_id(1): {"name": "work"}})
+        );
+        assert_eq!(
+            reply["children"],
+            json!([{
+                "id": file_id(11), "kind": "file", "name": "a.md", "state": "current",
+                "route": "document", "size": 100, "mtime": T1,
+                "reading": format!("documents/{}", key(11)),
+                "counts": {"passages": 3, "symbols": 0, "figures": 1},
+            }])
+        );
+        assert_eq!(reply["children_total"], 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_of_1200_files_pages_in_name_order_in_three_calls() {
+    with_nav("nav_pages", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "many")]).await.unwrap();
+        // The keys run against the names, so an order by key would show.
+        let files: Vec<Value> = (0..1_200)
+            .map(|n| plain_file(9_000 - n, &key(1), &format!("{n:04}.zip")))
+            .collect();
+        insert(&pool, "home_files", &files).await;
+
+        let pages = pages(&pool, json!({"group": folder_id(1), "limit": 500})).await;
+        let sizes: Vec<usize> = pages.iter().map(|page| children(page).len()).collect();
+        assert_eq!(sizes, [500, 500, 200]);
+        let names: Vec<String> = pages.iter().flat_map(|page| each(page, "name")).collect();
+        let expected: Vec<String> = (0..1_200).map(|n| format!("{n:04}.zip")).collect();
+        assert_eq!(names, expected);
+        assert!(pages.iter().all(|page| page["children_total"] == 1_200));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn names_that_sort_as_equal_page_once_each() {
+    with_nav("nav_equal", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "odd")]).await.unwrap();
+        let names = ["a", "a\u{1}", "a\u{2}", "A", "a b", "\u{e9}", "e\u{301}"];
+        for (kind, collection) in [("folder", "home_folders"), ("file", "home_files")] {
+            let rows: Vec<Value> = (100..)
+                .zip(names)
+                .map(|(n, name)| match kind {
+                    "folder" => folder_row(n, &key(1), name),
+                    _ => plain_file(n, &key(1), name),
+                })
+                .collect();
+            insert(&pool, collection, &rows).await;
+        }
+        let pages = pages(&pool, json!({"group": folder_id(1), "limit": 1})).await;
+        assert_eq!(pages.len(), 14);
+        assert!(pages.iter().all(|page| children(page).len() == 1));
+        let ids: Vec<String> = pages.iter().flat_map(|page| each(page, "id")).collect();
+        for (part, id) in [
+            (&ids[..7], folder_id as fn(u32) -> String),
+            (&ids[7..], file_id),
+        ] {
+            let mut part = part.to_vec();
+            part.sort_unstable();
+            let expected: Vec<String> = (100..107).map(id).collect();
+            assert_eq!(part, expected);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_name_that_is_too_long_neither_breaks_a_page_nor_repeats() {
+    with_nav("nav_long_name", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "damaged")])
+            .await
+            .unwrap();
+        // Three names that differ only after the cut, one between them that is no
+        // text, and texts elsewhere that nobody writes.
+        let long = |end: &str| format!("{}{end}", "\u{1f5c2}".repeat(3_000));
+        let mut rows = vec![
+            plain_file(100, &key(1), &long("c")),
+            plain_file(101, &key(1), &long("a")),
+            plain_file(102, &key(1), &long("b")),
+            plain_file(103, &key(1), "z"),
+        ];
+        rows[3]["name"] = Value::Null;
+        for field in ["state", "route", "mtime"] {
+            rows[3][field] = json!("x".repeat(10_000));
+        }
+        rows[3]["size"] = json!("x".repeat(10_000));
+        insert(&pool, "home_files", &rows).await;
+        let mut closed = folder_row(5, &key(1), "shut");
+        closed["closed"] = json!("x".repeat(10_000));
+        insert(&pool, "home_folders", &[closed]).await;
+
+        let pages = pages(&pool, json!({"group": folder_id(1), "limit": 1})).await;
+        let ids: Vec<String> = pages.iter().flat_map(|page| each(page, "id")).collect();
+        // The three share one cut name, so their keys decide.
+        assert_eq!(
+            ids,
+            [
+                folder_id(5),
+                file_id(103),
+                file_id(100),
+                file_id(101),
+                file_id(102)
+            ]
+        );
+        assert_eq!(children(&pages[0])[0]["closed"], "x".repeat(16));
+        assert_eq!(
+            children(&pages[1])[0],
+            json!({
+                "id": file_id(103), "kind": "file", "name": "", "state": "drifted",
+                "route": "unrouted", "size": 0,
+            })
+        );
+        assert_eq!(children(&pages[2])[0]["name"], "\u{1f5c2}".repeat(255));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_goes_on_after_its_last_row_was_removed() {
+    with_nav("nav_removed", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "some")]).await.unwrap();
+        let files: Vec<Value> = (0..6)
+            .map(|n| plain_file(10 + n, &key(1), &format!("{n}.zip")))
+            .collect();
+        insert(&pool, "home_files", &files).await;
+        let first = seen(&pool, json!({"group": folder_id(1), "limit": 3})).await;
+        assert_eq!(each(&first, "name"), ["0.zip", "1.zip", "2.zip"]);
+        crud::delete_document(&pool, "home_files", &key(12))
+            .await
+            .unwrap();
+        let params = json!({"group": folder_id(1), "limit": 3, "after": first["more"]});
+        let second = seen(&pool, params).await;
+        assert_eq!(each(&second, "name"), ["3.zip", "4.zip", "5.zip"]);
+        assert_eq!(second["more"], Value::Null);
+        assert_eq!(second["children_total"], 5);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_moved_folder_is_stale_until_the_next_pass() {
+    with_nav("nav_moved", |pool| async move {
+        let mut inner = add_folder(3, "inner");
+        inner["parent"] = json!(key(1));
+        let file = json!({
+            "op": "add", "key": key(10), "parent": key(3), "name": "a.zip",
+            "node": {
+                "kind": "file", "dev": "66306", "ino": "10", "size": 5, "mtime": T1, "link": false,
+            },
+        });
+        let ops = vec![add_folder(1, "from"), add_folder(2, "to"), inner, file];
+        send(&pool, 0, ops).await.unwrap();
+        summarize(&pool).await;
+        let files = |reply: &Value| -> Vec<u64> {
+            children(reply)
+                .iter()
+                .map(|child| child["counts"]["files"].as_u64().unwrap())
+                .collect()
+        };
+        let before = open(&pool, json!({})).await.unwrap();
+        assert_eq!(each(&before.reply, "name"), ["from", "to"]);
+        assert_eq!(files(&before.reply), [1, 0]);
+        assert_eq!(before.reply["summary"]["stale"], false);
+        assert!(!before.wants_pass);
+
+        let to = json!({"op": "move", "key": key(3), "parent": key(2), "name": "inner"});
+        send(&pool, 1, vec![to]).await.unwrap();
+        let moved = open(&pool, json!({})).await.unwrap();
+        assert_eq!(moved.reply["summary"]["stale"], true);
+        assert!(moved.wants_pass);
+        assert_eq!(files(&moved.reply), [1, 0]);
+
+        summarize(&pool).await;
+        let after = open(&pool, json!({})).await.unwrap();
+        assert_eq!(after.reply["summary"]["stale"], false);
+        assert!(!after.wants_pass);
+        let aql = "FOR f IN home_folders FILTER f.parent == \"root\" SORT f.name \
+             RETURN LENGTH(FOR v IN 1..10 OUTBOUND f home_contains_edges \
+               FILTER IS_SAME_COLLECTION(\"home_files\", v) RETURN 1)";
+        let direct = rows(&pool, aql, json!({})).await;
+        assert_eq!(json!(files(&after.reply)), json!(direct));
+        assert_eq!(files(&after.reply), [0, 1]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_without_a_mark_reads_as_stale() {
+    with_nav("nav_unmarked", |pool| async move {
+        insert_three_levels(&pool).await;
+        let chunk = json!({"_key": "late", "parent_key": key(11), "text": "text"});
+        for (collection, row) in [
+            ("home_files", plain_file(20, "root", "late.zip")),
+            ("chunks", chunk),
+        ] {
+            summarize(&pool).await;
+            let before = head(&pool).await.unwrap();
+            assert_eq!(seen(&pool, json!({})).await["summary"]["stale"], false);
+            insert(&pool, collection, &[row]).await;
+            let after = open(&pool, json!({})).await.unwrap();
+            assert_eq!(after.reply["summary"]["stale"], true, "{collection}");
+            assert!(after.wants_pass, "{collection}");
+            // The read itself wrote nothing.
+            assert_eq!(head(&pool).await.unwrap(), before);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_no_summary_the_top_lists_folders_without_counts() {
+    with_nav("nav_none", |pool| async move {
+        insert_three_levels(&pool).await;
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(top.wants_pass);
+        assert_eq!(top.reply["summary"], json!({"missing": true}));
+        assert!(top.reply["group"].get("counts").is_none());
+        // Nobody knows yet whether a mapped file was read into these rows.
+        assert_eq!(
+            top.reply["children"],
+            json!([
+                {"id": folder_id(1), "kind": "folder", "name": "work"},
+                mapped_child(14, "x.zip", 4_000),
+                mapped_child(15, "y.zip", 50_000),
+                {"id": "codebase_files", "kind": "collection", "name": "codebase_files"},
+                {"id": "documents", "kind": "collection", "name": "documents"},
+            ])
+        );
+        assert_eq!(top.reply["children_total"], 5);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_folder_has_no_counts_and_the_reply_says_stale() {
+    with_nav("nav_new", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "old")]).await.unwrap();
+        summarize(&pool).await;
+        send(&pool, 1, vec![add_folder(2, "young")]).await.unwrap();
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(each(&top, "name"), ["old", "young"]);
+        assert_eq!(children(&top)[0]["counts"]["files"], 0);
+        assert!(children(&top)[1].get("counts").is_none(), "{top}");
+        assert_eq!(top["summary"]["stale"], true);
+        let young = seen(&pool, json!({"group": folder_id(2)})).await;
+        assert!(young["group"].get("counts").is_none(), "{young}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_that_is_gone_says_so() {
+    with_nav("nav_gone", |pool| async move {
+        send(&pool, 0, vec![]).await.unwrap();
+        let mut gone = folder_row(1, "root", "was_here");
+        gone["present"] = json!(false);
+        insert(&pool, "home_folders", &[gone]).await;
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(
+            top["children"],
+            json!([{
+                "id": folder_id(1), "kind": "folder", "name": "was_here", "present": false,
+            }])
+        );
+        let opened = seen(&pool, json!({"group": folder_id(1)})).await;
+        assert_eq!(opened["group"]["present"], false);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn state_keeps_files_and_the_folders_that_hold_them() {
+    with_nav("nav_state", |pool| async move {
+        insert_three_levels(&pool).await;
+        insert(&pool, "home_folders", &[folder_row(4, "root", "empty")]).await;
+        // A state that nobody writes is drifted, in the counts and here.
+        let mut odd = plain_file(16, "root", "odd.zip");
+        odd["state"] = json!("new");
+        insert(&pool, "home_files", &[odd]).await;
+        crud::create_collection(&pool, "notes_nodes", None)
+            .await
+            .unwrap();
+        insert(&pool, "notes_nodes", &[json!({"name": "n"})]).await;
+        summarize(&pool).await;
+
+        for (group, states, names) in [
+            // `current` is only in a folder two levels down.
+            ("top".to_owned(), vec!["current"], vec!["work"]),
+            ("top".to_owned(), vec!["mapped"], vec!["x.zip", "y.zip"]),
+            ("top".to_owned(), vec!["drifted"], vec!["work", "odd.zip"]),
+            (
+                "top".to_owned(),
+                vec!["mapped", "gone"],
+                vec!["work", "x.zip", "y.zip"],
+            ),
+            (folder_id(1), vec!["gone"], vec!["old.md"]),
+            (folder_id(1), vec!["current"], vec!["papers"]),
+            (folder_id(2), vec!["gone"], vec![]),
+        ] {
+            let params = json!({"group": group, "state": states});
+            let reply = seen(&pool, params.clone()).await;
+            assert_eq!(each(&reply, "name"), names, "{params}");
+            assert_eq!(reply["children_total"], names.len(), "{params}");
+        }
+        // The cursor works under the same filter.
+        let params = json!({"state": ["mapped", "gone"], "limit": 1});
+        let pages = pages(&pool, params).await;
+        let names: Vec<String> = pages.iter().flat_map(|page| each(page, "name")).collect();
+        assert_eq!(names, ["work", "x.zip", "y.zip"]);
+        assert!(pages.iter().all(|page| page["children_total"] == 3));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn state_without_a_summary_is_refused() {
+    with_nav("nav_state_none", |pool| async move {
+        insert_three_levels(&pool).await;
+        let text = "state keeps folders by the stored summary, and this database has none yet";
+        for group in ["top".to_owned(), folder_id(1)] {
+            let params = json!({"group": group, "state": ["gone"]});
+            assert_eq!(refused(&pool, params).await, ("CONFLICT", text.into()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closed_folder_shows_its_reason_and_no_counts() {
+    with_nav("nav_closed", |pool| async move {
+        insert_three_levels(&pool).await;
+        summarize(&pool).await;
+        let reply = seen(&pool, json!({"group": folder_id(1)})).await;
+        let closed = json!({
+            "id": folder_id(3), "kind": "folder", "name": "node_modules", "closed": "skip_dir",
+        });
+        assert_eq!(children(&reply)[0], closed);
+
+        let opened = seen(&pool, json!({"group": folder_id(3)})).await;
+        let mut group = closed;
+        group["place"] = json!(["top", folder_id(1)]);
+        assert_eq!(opened["group"], group);
+        assert_eq!(opened["children"], json!([]));
+        assert_eq!(opened["children_total"], 0);
+        assert_eq!(opened["more"], Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_top_shows_collections_outside_the_map() {
+    with_nav("nav_beside", |pool| async move {
+        insert_three_levels(&pool).await;
+        insert_document(&pool, "loose", 2, 1).await;
+        for (name, kind) in [("notes_nodes", 2), ("notes_empty", 2), ("notes_edges", 3)] {
+            crud::create_collection(&pool, name, Some(kind))
+                .await
+                .unwrap();
+        }
+        insert(&pool, "notes_nodes", &[json!({}), json!({})]).await;
+        let edge = json!({"_from": "notes_nodes/a", "_to": "notes_nodes/b"});
+        insert(&pool, "notes_edges", &[edge]).await;
+        insert(&pool, "home_choices", &[json!({"node": "root"})]).await;
+        summarize(&pool).await;
+
+        let collection = |name: &str, rows: u64| {
+            json!({"id": name, "kind": "collection", "name": name, "counts": {"rows": rows}})
+        };
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(
+            children(&top)[3..],
+            [collection("documents", 1), collection("notes_nodes", 2)]
+        );
+        assert_eq!(top["children_total"], 5);
+
+        // The pages go on from the files into the collections, and between them.
+        let pages = pages(&pool, json!({"limit": 1})).await;
+        let names: Vec<String> = pages.iter().flat_map(|page| each(page, "name")).collect();
+        assert_eq!(names, ["work", "x.zip", "y.zip", "documents", "notes_nodes"]);
+
+        // Collections are at the top only.
+        let work = seen(&pool, json!({"group": folder_id(1)})).await;
+        assert!(!each(&work, "kind").contains(&"collection".to_owned()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_that_does_not_reach_home_is_refused() {
+    with_nav("nav_lost_folder", |pool| async move {
+        send(&pool, 0, vec![]).await.unwrap();
+        let mut folders = vec![
+            // A ring of two, and a folder whose parent is not there.
+            folder_row(1, &key(2), "a"),
+            folder_row(2, &key(1), "b"),
+            folder_row(3, &key(99), "c"),
+        ];
+        // A chain of 20 names of 255 bytes: over 4,096 bytes from the 18th on.
+        for n in 0..20 {
+            let parent = if n == 0 { "root".into() } else { key(99 + n) };
+            folders.push(folder_row(100 + n, &parent, &"n".repeat(255)));
+        }
+        insert(&pool, "home_folders", &folders).await;
+
+        // Folder 116 has 16 folders above it: 4,095 bytes of path.
+        let deep = seen(&pool, json!({"group": folder_id(116)})).await;
+        let mut place = vec!["top".to_owned()];
+        place.extend((100..116).map(folder_id));
+        assert_eq!(deep["group"]["place"], json!(place));
+
+        for n in [1, 3, 117, 119] {
+            let started = Instant::now();
+            let id = folder_id(n);
+            let text = format!(
+                "invalid parameter 'group': the folders above {id} do not reach the home \
+                 folder within 4096 bytes of path"
+            );
+            let answer = refused(&pool, json!({"group": id})).await;
+            assert_eq!(answer, ("INVALID_PARAMS", text));
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(5), "{n}: {took:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_is_not_in_the_map_is_refused() {
+    with_nav("nav_unknown", |pool| async move {
+        insert_three_levels(&pool).await;
+        for id in [folder_id(77), file_id(77)] {
+            let answer = refused(&pool, json!({"group": id})).await;
+            assert_eq!(answer, ("NOT_FOUND", format!("node not found: {id}")));
+        }
+        let id = file_id(14);
+        let text = format!(
+            "invalid parameter 'group': {id} is mapped and was not read, so it holds nothing"
+        );
+        let answer = refused(&pool, json!({"group": id})).await;
+        assert_eq!(answer, ("INVALID_PARAMS", text));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_map_without_the_summary_collections_still_lists() {
+    with_nav("nav_no_store", |pool| async move {
+        insert_three_levels(&pool).await;
+        for name in [LINKS, GROUPS] {
+            crud::drop_collection(&pool, name, false).await.unwrap();
+            let top = open(&pool, json!({})).await.unwrap();
+            assert!(!top.wants_pass, "without {name}");
+            assert_eq!(top.reply["summary"], json!({"missing": true}));
+            assert_eq!(each(&top.reply, "name")[..3], ["work", "x.zip", "y.zip"]);
+        }
+        let work = seen(&pool, json!({"group": folder_id(1)})).await;
+        assert_eq!(work["children_total"], 4);
+        let (code, _) = refused(&pool, json!({"state": ["gone"]})).await;
+        assert_eq!(code, "CONFLICT");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_watched_collection_that_is_missing_reads_as_it_was_counted() {
+    with_nav("nav_read_no_figures", |pool| async move {
+        insert_three_levels(&pool).await;
+        crud::drop_collection(&pool, "figures", false)
+            .await
+            .unwrap();
+        summarize(&pool).await;
+        let papers = seen(&pool, json!({"group": folder_id(2)})).await;
+        assert_eq!(papers["summary"]["stale"], false);
+        assert_eq!(
+            children(&papers)[0]["counts"],
+            json!({"passages": 3, "symbols": 0, "figures": 0})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reading_without_its_document_is_not_shown() {
+    with_nav("nav_read_dangling", |pool| async move {
+        insert_three_levels(&pool).await;
+        let edge = reading("lost", 14, "documents/not_there");
+        insert(&pool, "home_reading_edges", &[edge]).await;
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(children(&top)[1], mapped_child(14, "x.zip", 4_000));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_map_with_too_many_folders_says_so() {
+    with_nav("nav_too_many", |pool| async move {
+        send(&pool, 0, vec![add_folder(1, "notes")]).await.unwrap();
+        let refusal = json!({
+            "refused": {"folders": 500_001, "mark": 1, "map_revision": 1},
+        });
+        crud::update_document(&pool, GROUPS, HEAD, &refusal)
+            .await
+            .unwrap();
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(!top.wants_pass);
+        assert_eq!(
+            top.reply["summary"],
+            json!({
+                "missing": true,
+                "reason": "the map holds 500001 folders, and a summary is made of at most 500000",
+            })
+        );
+        assert_eq!(each(&top.reply, "name"), ["notes"]);
+
+        // After the next change of the map it may hold fewer.
+        send(&pool, 1, vec![add_folder(2, "papers")]).await.unwrap();
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(top.wants_pass);
+        assert_eq!(top.reply["summary"], json!({"missing": true}));
     })
     .await;
 }
