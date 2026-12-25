@@ -408,8 +408,10 @@ The clearing drops no database. Its report names under `left_for_the_operator` w
 could not prove to be the setup's. An entry has one of three forms:
 
 - `account 'x' holds ... on database 'y'` is about a grant. The account belongs to
-  another user. **Never delete it.** If a `transfer` to that user stopped, run it again.
-  If not, set the grant to `none` (see **Put a grant right** below).
+  another user. **Never delete it.** Set the grant to `none` (see **Put a grant right**
+  below). A `transfer` that stopped may have left it. If that user is to have the
+  database, run that transfer again after this: it sets the grant itself. It is refused
+  when it cannot use the mark of the database, and then the grant stays `none`.
 - `account 'x'` is an account that the stopped setup may have made.
 - `database 'y'` is a database that the stopped setup may have made.
 
@@ -443,8 +445,9 @@ that stderr gives for the entry:
 - `Nothing proves that the stopped setup ... made it`: the setup stopped before the
   schema, so every name starts with `_`. With any other name there, keep the database.
 - `It carries no valid mark of the stopped setup ...`: `hades_schema`, `hades_user_mark`
-  and the collections that the schema file names may be there too. With any other name,
-  or with documents in one that the schema file names, keep the database.
+  and the collections that the schema file names may be there too. Without `--schema`,
+  that file is `config/schemas/codebase.yaml` of the repository. With any other name, or
+  with documents in one that the schema file names, keep the database.
   (`hades_schema` holds some by itself.) This line counts the documents of one
   collection:
 
@@ -609,8 +612,9 @@ hades user remove laptop --force
 
 Without `--force` it refuses, and says what it would delete. The ArangoDB account goes
 first, then the password file and the entry. A removal that stopped is finished by the
-same command. Then restart the daemon. If no client is left, the daemon does not start
-until one is added.
+same command. Do not restart the daemon before it is finished: with the password file
+gone and the entry still there, the daemon does not start, for any client. Then restart
+the daemon. If no client is left, it does not start until one is added.
 
 HADES drops no database. `laptop_kb` stays with no owner, the shared account keeps its
 `none`, and only ArangoDB's root reaches it until a `transfer` gives it to a user,
@@ -644,8 +648,10 @@ Each one also has a line on stderr:
 A record that another user owns, or that group or others can write, is refused by name.
 Do not trust it. Find out who wrote it, then remove it by hand. After that no command
 knows what it named. For a setup record without a client entry, `add` refuses the names
-that exist and `remove` finds no user: check the account and the database as under
-**An `add` that stopped**. For a left-database record, `transfer` does not open the
+that exist and `remove` finds no user: look at the account and the database with the
+reads under **An `add` that stopped**. The signs there do not settle it here, because
+this setup may have stopped at a later step, with its grants and its mark in place. When
+in doubt, keep both. For a left-database record, `transfer` does not open the
 database any more.
 
 The clients file is written whole each time. Entries made by hand are kept, with their

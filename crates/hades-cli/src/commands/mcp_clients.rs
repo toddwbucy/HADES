@@ -1649,6 +1649,12 @@ mod tests {
                     wrong.push(format!("save repeats: {m}"));
                 }
             }
+            // By the refusal that this is about. `{e}` alone does not show it.
+            for m in [format!("{e:#}"), format!("{e:?}")] {
+                if !m.contains("cannot have the same default_db") {
+                    wrong.push(format!("save refuses something else: {m}"));
+                }
+            }
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
@@ -1667,9 +1673,14 @@ mod tests {
                 "MCP client 'laptop' in {}: it is not a valid entry",
                 path.display()
             );
-            for m in errors_of(&path) {
-                assert!(!m.contains(planted), "{m}");
-                assert_eq!(m, want);
+            for forms in errors_of(&path).chunks(3) {
+                let [plain, chain, debug] = forms else {
+                    panic!("three forms of each error: {forms:?}");
+                };
+                assert!(forms.iter().all(|m| !m.contains(planted)), "{forms:?}");
+                assert_eq!((plain, chain), (&want, &want));
+                // With RUST_BACKTRACE set, a backtrace follows.
+                assert!(debug.starts_with(&want), "{debug}");
             }
         }
     }
