@@ -726,7 +726,7 @@ replaced at the next build, and until then searches scan with `index_mismatch`.
 | Config key | Default | Meaning |
 |---|---|---|
 | `vector_index.min_vectors` | 2000 | The bar: vectors one collection must hold before it gets an index |
-| `vector_index.probe_percent` | 25 | Least share of the index's lists a query probes, held to 1-100. A large limit on a small collection probes more |
+| `vector_index.probe_percent` | 40 | Least share of the index's lists a query probes, held to 1-100. A large limit on a small collection probes more |
 
 **Access.** The create and drop calls go through the read-write route. The s32 design
 quotes the ArangoDB documentation: creating an index needs Administrate access to the

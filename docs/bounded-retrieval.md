@@ -39,7 +39,7 @@ the error text names why the index was not used, for example
 `; the vector index was not used (index_mismatch)`.
 
 **The index is approximate.** HADES asks it for `limit + 16` rows from a share of the
-index's lists: `vector_index.probe_percent` of them (25 by default), or more when
+index's lists: `vector_index.probe_percent` of them (40 by default), or more when
 a large limit on a small collection needs more lists to fill it. A true top row in
 a list that was not probed is missed. `ranking: "exact"` misses none, up to the
 scan's limits of 100,000 vectors and 60 seconds. No request value forces the index.
