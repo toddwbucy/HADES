@@ -244,9 +244,9 @@ ArangoDB's own socket. That is `/run/arangodb3/arangodb.sock` unless `--arango-s
 names another. A socket that the config names as `database.sockets.readonly` or
 `database.sockets.readwrite` (or `ARANGO_RO_SOCKET`, `ARANGO_RW_SOCKET`) is refused
 before the root password is read, with `fallback` on or off, because it may be a
-proxy's. A link to one is refused too. Only `/run/arangodb3/arangodb.sock` may be named
-there and still be used here. If ArangoDB's own socket is somewhere else and the config
-names it, run the command with a config that does not. The command cannot tell a proxy
+proxy's. A link to one is refused too. Only `/run/arangodb3/arangodb.sock`, or a link to
+it, may be named there and still be used here. If ArangoDB's own socket is somewhere else
+and the config names it, run the command with a config that does not. The command cannot tell a proxy
 that the config does not name: it sends the root password to whatever listens on the
 socket and does not check who owns it. Both proxies refuse `/_api/user`, and the command
 then tells you to give ArangoDB's own socket. The grants it sets
