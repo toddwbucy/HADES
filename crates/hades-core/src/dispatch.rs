@@ -800,10 +800,6 @@ pub struct CodebaseStatsParams {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", content = "params")]
 pub enum DaemonCommand {
-    #[serde(rename = "reading.chat")]
-    ReadingChat(crate::reading::chat::Request),
-    #[serde(rename = "reading.exchange_context")]
-    ReadingExchangeContext { exchange_id: String },
     #[serde(rename = "reading.read")]
     ReadingRead(crate::reading::ReadRequest),
     #[serde(rename = "reading.capabilities")]
@@ -1045,6 +1041,14 @@ pub enum DaemonCommand {
     #[serde(rename = "ingest.status")]
     IngestStatus(IngestStatusParams),
 
+    // ── Home map (g13 step 1) ───────────────────────────────────────
+    /// One page of the home folder map. Agent tier.
+    #[serde(rename = "home.list")]
+    HomeList(crate::home::model::ListParams),
+    /// Apply one batch of changes to the home folder map. Provisioning tier.
+    #[serde(rename = "home.apply")]
+    HomeApply(crate::home::model::ApplyParams),
+
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
     CodebaseStats(CodebaseStatsParams),
@@ -1119,10 +1123,7 @@ impl DaemonCommand {
     /// - `status`, `db.health`, `db.stats`, `db.collections`, `db.graph.list`
     pub fn access_tier(&self) -> AccessTier {
         match self {
-            Self::ReadingRead(_)
-            | Self::ReadingCapabilities {}
-            | Self::ReadingExchangeContext { .. } => AccessTier::Agent,
-            Self::ReadingChat(_) => AccessTier::Admin,
+            Self::ReadingRead(_) | Self::ReadingCapabilities {} => AccessTier::Agent,
             Self::ReadingPropose(_) => AccessTier::Provisioning,
             Self::ReadingOpen(_)
             | Self::ReadingOpenOrResume(_)
@@ -1190,6 +1191,13 @@ impl DaemonCommand {
             // Reading the status of a job is a bounded read, so an agent
             // session can poll one it was given without being provisioned.
             Self::IngestStatus(_) => AccessTier::Agent,
+
+            // ── Home map (g13 step 1) ─────────────────────────────
+            // A bounded read, and the caller writes no query. Whose map it
+            // may read is checked in the service, not by the tier.
+            Self::HomeList(_) => AccessTier::Agent,
+            // It writes, and only the mapper of the database's owner sends it.
+            Self::HomeApply(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1272,16 +1280,6 @@ pub async fn dispatch(
     cmd: DaemonCommand,
 ) -> Result<Value, DispatchError> {
     match cmd {
-        DaemonCommand::ReadingChat(p) => {
-            crate::reading::chat::handle(pool, &config.reading_chat, p)
-                .await
-                .map_err(Into::into)
-        }
-        DaemonCommand::ReadingExchangeContext { exchange_id } => {
-            crate::reading::chat::exchange_context(pool, &exchange_id)
-                .await
-                .map_err(Into::into)
-        }
         DaemonCommand::ReadingRead(p) => crate::reading::read(pool, p).await.map_err(Into::into),
         DaemonCommand::ReadingCapabilities {} => crate::reading::capabilities(config)
             .await
@@ -1304,6 +1302,10 @@ pub async fn dispatch(
         DaemonCommand::ReadingPropose(p) => crate::reading::mutate(pool, p, true)
             .await
             .map_err(Into::into),
+
+        // ── Home map (g13 step 1) ──────────────────────────────────────
+        DaemonCommand::HomeList(p) => crate::home::list(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -8478,6 +8480,26 @@ mod tests {
         }
     }
 
+    /// Reading the home map is a bounded read; writing it is provisioning (g13 step 1).
+    #[test]
+    fn home_commands_use_their_wire_names_and_tiers() {
+        let list: DaemonCommand =
+            serde_json::from_str(r#"{"command":"home.list","params":{}}"#).unwrap();
+        assert!(matches!(list, DaemonCommand::HomeList(_)));
+        assert_eq!(list.access_tier(), AccessTier::Agent);
+        assert_eq!(serde_json::to_value(&list).unwrap()["command"], "home.list");
+
+        let apply: DaemonCommand =
+            serde_json::from_str(r#"{"command":"home.apply","params":{"revision":0,"ops":[]}}"#)
+                .unwrap();
+        assert!(matches!(apply, DaemonCommand::HomeApply(_)));
+        assert_eq!(apply.access_tier(), AccessTier::Provisioning);
+        assert_eq!(
+            serde_json::to_value(&apply).unwrap()["command"],
+            "home.apply"
+        );
+    }
+
     #[test]
     fn test_command_roundtrip_orient_with_collection() {
         let cmd = DaemonCommand::Orient(OrientParams {
@@ -8807,6 +8829,23 @@ mod tests {
     fn test_response_with_request_id() {
         let resp = DaemonResponse::ok(serde_json::json!({})).with_request_id(Some("req-1".into()));
         assert_eq!(resp.request_id.as_deref(), Some("req-1"));
+    }
+
+    /// The chat left in g9 step 2. Its commands are unknown on the wire, not
+    /// commands that parse and then refuse.
+    #[test]
+    fn the_chat_commands_do_not_parse() {
+        for frame in [
+            serde_json::json!({"command": "reading.chat", "params": {}}),
+            // The shape the chat accepted. The empty params above never parsed.
+            serde_json::json!({"command": "reading.chat", "params": {"action": "config"}}),
+            serde_json::json!({"command": "reading.exchange_context", "params": {"exchange_id": "x"}}),
+        ] {
+            let error = serde_json::from_value::<DaemonCommand>(frame.clone())
+                .expect_err(&frame.to_string())
+                .to_string();
+            assert!(error.contains("unknown variant"), "{frame}: {error}");
+        }
     }
 
     #[test]

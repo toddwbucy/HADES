@@ -12,7 +12,7 @@ Build the viewer and provide an explicit database:
 
 ```bash
 cargo build -p hades-frontend
-hades-viewer serve --db research --hades-bin hades --bind 127.0.0.1:8088
+hades-viewer serve --db research --hades-bin hades
 ```
 
 Run the built binary from Cargo's configured target directory, or install it with
@@ -20,12 +20,37 @@ Run the built binary from Cargo's configured target directory, or install it wit
 configuration and credentials. Set `HADES_CONFIG` explicitly when using a checkout
 configuration and supply credentials through the existing environment.
 
-Open `http://127.0.0.1:8088/?db=research&graph=workspace`. Replace the example
+Open the address it prints. To open one graph directly, add
+`?db=research&graph=workspace` to that address. Replace the example
 database and graph with existing names. Repeat `--db` to allow additional databases.
 The existing viewer authentication and host restrictions apply to every API route.
 Omitting all `--db` flags discovers the databases accessible to the configured
 credentials at startup. An explicit repeated list keeps a chosen default first
 and limits the picker to those databases. Launch settings stay local.
+
+### The address
+
+With no `--bind`, the system picks a free loopback port at each start. The viewer
+prints one line on stdout with the address. The port is new because a browser
+treats one address as one place, whoever serves it. Another user's program cannot
+know the port ahead and put a page there first.
+
+A new port has two effects after a restart:
+
+- A saved or shared view link stops working, because it holds the old port.
+- What the pages keep in the browser starts empty, because a browser keeps it per
+  port. The workspace keeps the **Layout** choice there. The reading desk keeps the
+  reader's name, the wide view, and the retry record of an interrupted save.
+  Saved readings are in the database and stay.
+
+`--bind 127.0.0.1:<port>` sets a fixed port. Links and browser storage then last
+over a restart. A fixed port is for a machine only you use. On a shared machine
+it leaves this open: another user's program can serve a page on that port while
+the viewer is down. That page can stay in the browser, in an open tab or as a
+service worker. Once the viewer starts, that page can use the viewer as if it were
+the viewer's own page. A viewer password does not close this: the browser sends the
+saved password to whatever program answers on that address, at the workstation's end
+of an ssh tunnel too, and that program can then read through the real viewer.
 
 ## Read, search, and share references
 
@@ -38,7 +63,8 @@ and limits the picker to those databases. Launch settings stay local.
   source HTML or fetch referenced illustration files.
 - **Layout** offers Auto, Wide, and Compact. Wide places the reader and graph
   beside each other and gives the context pane more room on large displays,
-  including 3840-by-2400 monitors. The preference survives reloads in this browser.
+  including 3840-by-2400 monitors. The preference survives reloads in this browser,
+  and a restart only with a [fixed port](#the-address).
   Smaller windows retain the responsive layout, including when display scaling
   reduces the browser's usable width.
 - **Search** selects the Documents (`default`) or Code (`codebase`) retrieval
@@ -57,6 +83,7 @@ The tray holds at most six references, each with an excerpt of up to 1,200
 characters, and caps the serialized packet at 12,000 characters. Truncation is
 explicit. The tray lives only in the tab's memory. A copied view link restores
 the selected node or edge in the workspace, subject to current access and existence.
+It holds the viewer's port, so it works until the viewer restarts on another one.
 
 ## Guided document reading
 
@@ -86,10 +113,11 @@ node crates/hades-frontend/web/tests/workspace.test.cjs
 ```
 
 The optional browser smoke test requires Playwright and Chromium plus a running
-viewer. It intercepts every API request with synthetic fixtures and writes no data:
+viewer. It intercepts every API request with synthetic fixtures and writes no data.
+Set `WORKSPACE_URL` to the address the viewer printed:
 
 ```bash
-WORKSPACE_URL=http://127.0.0.1:8088/ \
+WORKSPACE_URL='http://127.0.0.1:<port>/' \
   node crates/hades-frontend/web/tests/browser-smoke.cjs
 ```
 

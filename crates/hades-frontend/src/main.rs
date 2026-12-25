@@ -8,12 +8,18 @@
 //!     (proves the coupling contract with no frontend involved).
 //!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
 
+mod access;
 mod assemble;
 mod backend_process;
+mod calls;
 mod channel;
 mod claude_setup;
 mod contract;
 mod hook;
+// Nothing outside its tests calls the client yet. Task 9 of g13 step 1, the
+// mapper's `map` command, is its first caller and removes this allow.
+#[allow(dead_code)]
+mod mcp_client;
 mod packet;
 mod pairing;
 mod payload;
@@ -25,6 +31,16 @@ mod transport_limits;
 use anyhow::Result;
 use assemble::Backend;
 use clap::{Args, Parser, Subcommand};
+
+/// Where `serve` binds with no `--bind`: loopback, on a port that the system
+/// picks at each start.
+///
+/// A browser treats `http://127.0.0.1:<port>` as one place, whoever serves it.
+/// On a known port another user's program can serve a page while the viewer is
+/// down, and that page, in an open tab or as a service worker, then acts on the
+/// viewer as the viewer's own. Nobody can know a port ahead that is picked at the
+/// start (g9 step 2, hub choice c-my280hyo).
+const DEFAULT_BIND: &str = "127.0.0.1:0";
 
 #[derive(Parser)]
 #[command(
@@ -107,8 +123,16 @@ struct ServeArgs {
     /// Explicit database served by the reading daemon.
     #[arg(long, requires = "reading_socket")]
     reading_db: Option<String>,
-    /// Address to bind (loopback or a private LAN IP only).
-    #[arg(long, default_value = "127.0.0.1:8088")]
+    /// Address to bind, as IP:PORT (loopback or a private LAN IP only).
+    ///
+    /// With no --bind, the system picks a free port at each start, and the
+    /// viewer prints the address.
+    ///
+    /// --bind 127.0.0.1:<port> sets a fixed port, for a machine only you use. On
+    /// a shared machine a fixed port leaves this open: a page that another user's
+    /// program served on that port while the viewer was down, in an open tab or
+    /// as a service worker, can use the viewer as its own page once it starts.
+    #[arg(long, default_value = DEFAULT_BIND)]
     bind: String,
 }
 
@@ -148,6 +172,7 @@ async fn main() -> Result<()> {
                     password,
                     args.reading_socket.zip(args.reading_db),
                     &args.bind,
+                    print_ready,
                 )
                 .await
             }
@@ -156,6 +181,16 @@ async fn main() -> Result<()> {
     .await;
     backend_process::shutdown_and_wait().await;
     result
+}
+
+/// The ready line is the command's output, so it goes to stdout, not to the log.
+/// A stdout that nobody reads does not stop the viewer: the log on stderr holds
+/// the same address.
+fn print_ready(line: &str) {
+    use std::io::Write;
+    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
+        tracing::warn!(%error, "could not print the viewer's address on stdout");
+    }
 }
 
 /// Read a file-backed credential without treating an empty file as authentication.
@@ -176,6 +211,53 @@ fn load_password(
         "password must not be empty"
     );
     Ok(password)
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::net::SocketAddr;
+
+    fn bind_of(args: &[&str]) -> SocketAddr {
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve(serve) => serve.bind.parse().unwrap(),
+            Command::Dump(_) => panic!("not a serve command"),
+        }
+    }
+
+    #[test]
+    fn serve_asks_the_system_for_a_loopback_port_unless_told_one() {
+        let default = bind_of(&["hades-viewer", "serve"]);
+        assert!(default.ip().is_loopback(), "{default}");
+        assert_eq!(default.port(), 0, "a known port can be served by another");
+
+        let fixed = ["hades-viewer", "serve", "--bind", "127.0.0.1:4321"];
+        assert_eq!(bind_of(&fixed), "127.0.0.1:4321".parse().unwrap());
+    }
+
+    /// The person who fixes the port learns there what that needs and what it
+    /// leaves open.
+    #[test]
+    fn the_bind_help_states_the_condition_for_a_fixed_port() {
+        let mut cli = Cli::command();
+        let serve = cli.find_subcommand_mut("serve").unwrap();
+        let bind = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "bind")
+            .unwrap();
+        let help = bind.get_long_help().unwrap().to_string();
+        for part in [
+            "the system picks a free port at each start",
+            "prints the address",
+            "--bind 127.0.0.1:<port>",
+            "for a machine only you use",
+            "while the viewer was down",
+            "in an open tab or as a service worker",
+        ] {
+            assert!(help.contains(part), "missing {part:?} in: {help}");
+        }
+    }
 }
 
 #[cfg(test)]

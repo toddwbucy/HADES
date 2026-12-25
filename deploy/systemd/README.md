@@ -206,6 +206,10 @@ To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
 folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
 client; set neither without `HADES_MCP_BIND`, and see
 [Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
+`HADES_MCP_REQUIRE_CLIENT_CERTS` requires a client certificate on every
+connection, `/healthz` included, and stops startup while any client in the clients
+file lists none; do not set it without `HADES_MCP_BIND` either, and see
+[Client certificates](../../docs/mcp-deployment.md#client-certificates).
 
 **Binding is not reaching.** If the host runs a firewall, a bind to a
 non-loopback address still needs that port opened, and testing from the server
@@ -441,7 +445,15 @@ viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB
 directly, and its guided reading uses the daemon's Unix socket, and neither
 of those crosses the network. So the viewer lives where the backend lives.
 
-It binds `127.0.0.1:8088` only. A Unix-socket peer gets the admin ceiling,
+It binds `127.0.0.1:8088` only. The port is fixed on purpose, because the ssh
+tunnel must know it; with no `--bind` the viewer takes a new port at each start.
+The password file guards the viewer: it serves nothing without the password.
+That does not stop a page left in the browser on the same address (see
+[The address](../../docs/frontend-workspace.md#the-address)), because the browser
+sends the password for that page too. The browser also sends the saved password to
+any program that takes the port while the viewer or the tunnel is down, on this
+host or at the workstation's end of the tunnel, and that program can then read
+through the real viewer. A Unix-socket peer gets the admin ceiling,
 so this unit is never pointed at a LAN address. Reach it from a workstation
 through ssh:
 

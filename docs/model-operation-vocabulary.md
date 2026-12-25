@@ -33,7 +33,7 @@ Every text an agent reads from HADES follows from that: tool descriptions, param
 
 Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
 
-`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so no tool lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
+`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so neither lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
 
 | Stored kind | MCP route | Status |
 | --- | --- | --- |
@@ -45,11 +45,12 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
+| `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
-| `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
-| `hades_reading_sources` | `reading_context` lists metadata, content only through `db_get` | PARTIAL |
-| `hades_reading_conversations` | `db_get` by key only | PARTIAL |
+| `hades_reading_sessions`, `hades_reading_events` | `reading_context`, on the database `db` names or the credential's own default, never the endpoint's by omission | ROUTE |
+| `hades_reading_sources` | `reading_context` lists metadata (same database rule), content only through `db_get` | PARTIAL |
+| `hades_reading_conversations`, `hades_reading_exchanges` (rows of the reading chat removed in g9 step 2: kept where a database has them, and nothing writes them) | `db_get` by key only | PARTIAL |
 | `persephone_tasks` | `task_list`, `task_show` | ROUTE |
 | `persephone_logs`, `persephone_handoffs`, `persephone_edges` | `db_get` by key only (TaskLog and TaskHandoffShow are agent-tier commands with no MCP tool) | PARTIAL |
 | `smell_specs` | `smell_report` returns the name only | PARTIAL |
@@ -75,9 +76,14 @@ Every daemon command is classified into exactly one tier:
 
 | Tier | Who | What | Count |
 |------|-----|------|-------|
-| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality | 36 |
-| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 9 |
-| **Internal** | Any caller | System diagnostics, health checks — not part of model vocabulary | 5 |
+| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 42 |
+| **Provisioning** | A connection that was granted provisioning | What a client needs to build and fill its own graph | 8 |
+| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 18 |
+| **Internal** | Any caller | System diagnostics, health checks — not part of model vocabulary | 6 |
+
+The counts are those of `DaemonCommand::access_tier()` with g13 step 1 and g9 step 2 both in. The sections below do not list every command.
+
+The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose` and `home.apply`. `home.apply` applies one batch of changes to the home map, and only a client with its own database account reaches it.
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects `Admin` commands from agent sessions with `WriteDenied`.
 
@@ -161,6 +167,12 @@ Models manage their own work through the full task lifecycle:
 | `smell.verify` | `path`, `claims[]` | Verification results | Verify compliance claims (CS-NN format) |
 | `smell.report` | `path` | Full compliance report | Generate compliance report with embeddings |
 | `link_code_smell` | `source_id`, `smell_id`, `enforcement`, `methods[]`, `summary?` | Created edge | Link document to smell compliance node |
+
+### 3.8 Home Map
+
+| Command | Parameters | Returns | Purpose |
+|---------|-----------|---------|---------|
+| `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
 
 ---
 
@@ -281,12 +293,12 @@ All other names use standard vocabulary that models handle well:
 
 ## 8. Implementation Reference
 
-- **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`)
-- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 50 variants
+- **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`, `Provisioning`)
+- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 74 variants
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
-- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on all paginated operations
+- **Limit enforcement**: `MAX_LIMIT = 1000` on paginated operations, and `home::LIST_MAX_LIMIT = 2000` on `home.list`
 
 ### Explicit degraded enrichment (#179, #185)
 
