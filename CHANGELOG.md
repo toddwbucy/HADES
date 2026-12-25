@@ -19,6 +19,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Tools and a runbook section for moving an MCP endpoint from the shared login to
+  accounts (s36). `scripts/arango_login.py` asks ArangoDB with a password from a
+  file, tries each login against the others' databases, and drops a check database
+  that is on its list. `scripts/check_mcp_account_wall.py` proves over MCP that each
+  client reads its own database only. `scripts/trace_user_list.py` shows which
+  databases `hades user list` opens, and `scripts/check_runbook_block.py` compares a
+  block file with its runbook. The host scripts `deploy/s36/switch.sh`,
+  `rollback.sh` and `run.sh` switch a daemon and put it back.
+  `deploy/client/hades-mcp-headers` lets Claude Code read its token from a file, and
+  the deployment docs now register it that way. The section is "Moving an endpoint
+  from the shared login to accounts" in `deploy/systemd/README.md`.
 - Nightly backups and a plain export of every database on the backend host (s33):
   `deploy/systemd/hades-backup`, with the subcommands `run`, `list`, `verify`,
   `check`, `export`, `restore`, `init-account` and `alert`. It drives ArangoDB's

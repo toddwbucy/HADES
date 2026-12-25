@@ -691,6 +691,116 @@ The clients file is written whole each time. Entries made by hand are kept, with
 certificate fields. Comments are not. Do not edit the file while a `hades user` command
 runs, because the edit can be lost.
 
+## Moving an endpoint from the shared login to accounts
+
+This is for an endpoint whose clients are all on the shared login today. Each one becomes
+a user, as [above](#users-one-account-and-one-database-for-each-client), and then
+`--mcp-require-accounts` goes on. The old clients file is not edited. The users are made
+into a new one, for example `/etc/hades/mcp-clients.new.yaml`, in the same folder.
+
+**Why a new file.**
+
+- The daemon reads the clients file only when it starts. A file that it does not read can
+  be filled while it runs.
+- A daemon with no users folder in its settings does not start with an entry that has an
+  `arango_user`. With users in the live file, any restart before the switch would stop it.
+- `hades user add` refuses a name that the file already holds. A client of today can keep
+  its name in the new file.
+
+Nothing copies the old entries over. After the switch their tokens get a 401, and each
+client needs its new token.
+
+**The order.**
+
+1. Install the new binary beside the old one, under another name.
+2. Keep a copy of the binary, the settings file (the daemon's environment file), the
+   clients file and the revision file.
+3. Make the users folder.
+4. Make the users with the new binary, with `--clients-file` naming the new file. The
+   first `add` makes the file. `hades user list` on it must then exit with 0. It exits
+   non-zero when it finds a difference. Record each check database with
+   `record-check-db` right after its `add`. After `remove` it cannot be recorded any
+   more.
+5. Prove the wall on the sockets, with each user's own login.
+6. Carry each token to its client as a file of mode 0600, then delete it on the server.
+7. Switch.
+8. Prove the wall over MCP
+   ([Check the wall over MCP](../../docs/mcp-deployment.md#check-the-wall-over-mcp)).
+9. Remove the check users, then restart the daemon. These are users that you made only
+   for steps 5 and 8.
+
+A `hades user rotate` in the new file before the switch needs no restart of its own,
+because the switch restarts the daemon. After the switch, restart the daemon after each
+`rotate`. The new token does not count before that.
+
+**The switch is four changes and one restart:**
+
+- the new binary replaces the old one
+- the users' clients file replaces the live one
+- the settings file gets `HADES_MCP_USERS_DIR` and `HADES_MCP_REQUIRE_ACCOUNTS=true`
+- the revision file gets the new revision
+
+With `--mcp-require-accounts`, an entry without an `arango_user` stops the daemon at
+startup, and the error names the client. The Unix socket is down with it.
+
+A restart of the daemon ends an ingest that a client started. Wait for a running ingest
+to end before each restart.
+
+**The rollback puts the same four files back**, from the copies of step 2. Put the clients
+file back first and the binary after it, so that the old binary never starts with the
+users' clients file. After a rollback each client needs its old token again, so keep the
+old tokens until you no longer need the way back.
+
+Run `systemctl reset-failed hades-daemon` before the restart, in the switch and in the
+rollback. The shipped unit allows three starts in five minutes, and a daemon that used
+them up is refused a manual start too.
+
+**The scripts.** `deploy/s36/switch.sh`, `deploy/s36/rollback.sh` and the launcher
+`deploy/s36/run.sh` do the switch and the rollback for the deploy that
+[its runbook](../../docs/superpowers/plans/2026-12-24-s36-deploy-g7.md) describes. They
+name fixed paths, expect copies ending in `.pre-s36` and use `restorecon`. Read them
+before you use them anywhere else. The first two run only inside a transient unit that
+`run.sh` starts, so a dropped session does not stop them.
+`scripts/check_runbook_block.py` only reads. It says whether a file is equal to one block
+of a runbook at a named commit.
+
+**`scripts/arango_login.py`** talks to ArangoDB with a login whose password is in a file.
+Run it with `python3 -I`. It has four modes:
+
+| Mode | What it does |
+|---|---|
+| `get` | sends one GET. It exits 0 for any HTTP answer, a refusal too, so read the answer |
+| `wall` | tries every login you list against the database of every login you list, on every socket you list |
+| `record-check-db` | adds a check database and the id from its mark to a list file |
+| `drop-check-db` | drops one check database that is on that list, as ArangoDB's `root` |
+
+A password is on no command line and in no environment. Where `curl` runs, the password
+reaches it only on standard input. `drop-check-db` sends its last check of the mark and
+its DELETE itself, from Python, over one connection. Only a 200 with the revision that it
+read before lets the DELETE go.
+
+You give the database with `--name`, and that name must be on the list. The name starts
+with `zz_`, the mark has no owner, and the id in the mark is the one on the list. So
+`hades user remove` comes before the drop. Record each check database right after its
+`add`: `record-check-db` needs a mark that names the user, and after `remove` the mark
+names nobody. A database that was not recorded cannot be dropped with this script.
+Start a new list for each run, because the script cannot tell an old line from a new one.
+Run it once with `--dry-run` and read the report. ArangoDB has no conditional drop, so a
+change of the mark between the last check and the DELETE is not seen. If the DELETE gets
+no answer, look whether the database is still there.
+
+**`scripts/trace_user_list.py --hades <binary>`** runs `hades user list` of that binary
+against a fake ArangoDB on a socket in a temp folder. It reports which databases the
+command opened, and fails when the command opens one that no entry names. It reaches no
+ArangoDB.
+
+**Afterwards.** `hades user remove` leaves the database, and the `hades` command drops no
+database. After a drop of a check database, delete its left-database record, or
+`hades user list` goes on naming it. `add` shuts the shared account out before it makes
+the database, so a new database is never open to it. Finish or remove an `add` that
+stopped before you leave. Both are described
+[above](#users-one-account-and-one-database-for-each-client).
+
 ## Configuration traps worth knowing before you hit them
 
 **`EnvironmentFile` wants bare `KEY=value`.** systemd silently discards any
