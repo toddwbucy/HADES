@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::draft::{DEFAULT_GRAPH, Draft, save_not_recorded};
+use super::draft::{DEFAULT_GRAPH, Draft, HeldEntry, WorkspaceDraft, save_not_committed};
 use super::model::*;
+use super::save::read_save_layout;
 use super::store::{
     PAGE_LOOKS, Page, PageCursor, PageRows, Prepared, Tx, Workspace, bounded, ensure_notes_graph,
     fetch_or_empty, in_order, json_error, missing, number, read_page, rows_missing, text,
@@ -25,8 +26,13 @@ use crate::dispatch::{HandlerError, kg_layout};
 
 /// A row is at most 64 KiB of draft and 128 KiB of evidence, and three times
 /// that when ArangoDB escapes text outside ASCII. Four are about 2.4 MiB, which
-/// keeps under the 4 MiB of one reply (g8).
+/// keeps under the 4 MiB of one reply (g8). A save has no evidence, and its row
+/// is at most 160 KiB of draft (g12).
 const PROPOSAL_BATCH: usize = 4;
+
+/// The entries a read shows of a save. All 5,000 would cost an agent tens of
+/// thousands of tokens, and `state` pages through them (g12).
+const SHOWN_ENTRIES: usize = 100;
 
 const PROPOSAL_ROWS: PageRows = PageRows {
     collection: PROPOSALS,
@@ -159,7 +165,16 @@ pub(super) fn check_pending(
 impl Draft {
     /// The collections that hold this draft's ends. It makes the default graph
     /// when that is the one named and it is not there.
+    ///
+    /// A save makes none and declares none: it is filled from the workspace's
+    /// own rows. So an account that may not write the graph can propose one. The
+    /// layer is asked for all the same, because without it no commit could
+    /// follow (g12).
     pub(super) async fn prepare(&self, pool: &ArangoPool) -> Result<Prepared, HandlerError> {
+        if let Self::Workspace(_) = self {
+            read_save_layout(pool).await?;
+            return Ok(Prepared::default());
+        }
         if self.graph() == Some(DEFAULT_GRAPH) {
             ensure_notes_graph(pool).await?;
         }
@@ -167,13 +182,14 @@ impl Draft {
         Ok(Prepared {
             writes: Vec::new(),
             reads: vec![nodes, "documents".into(), "codebase_files".into()],
+            save: None,
         })
     }
 
     /// The node and edge collections of this draft's graph, which has to be
     /// there.
     pub(super) async fn layout(&self, pool: &ArangoPool) -> Result<(String, String), HandlerError> {
-        let graph = self.graph().ok_or_else(save_not_recorded)?;
+        let graph = self.graph().ok_or_else(save_not_committed)?;
         kg_layout(&bounded(pool)?, graph)
             .await
             .map_err(|error| match error {
@@ -195,6 +211,7 @@ impl Tx {
         draft: Draft,
     ) -> Result<Value, HandlerError> {
         check_room(&workspace)?;
+        let draft = self.filled(&workspace, draft).await?;
         let evidence = self.grounds(&workspace.key, &draft).await?;
         workspace.proposal_seq += 1;
         workspace.pending_proposals += 1;
@@ -240,6 +257,7 @@ impl Tx {
             revision,
             self.call.operation,
         )?;
+        let draft = self.filled(&workspace, draft).await?;
         let evidence = self.grounds(&workspace.key, &draft).await?;
         if draft == proposal.draft && evidence == proposal.evidence {
             return Ok(workspace.receipt(false, proposal.receipt()));
@@ -261,6 +279,14 @@ impl Tx {
             .await?
             .ok_or_else(|| missing(PROPOSALS, id))?;
         serde_json::from_value(row).map_err(json_error)
+    }
+
+    /// The draft as its row holds it. Only a save differs from what was sent.
+    async fn filled(&self, workspace: &Workspace, draft: Draft) -> Result<Draft, HandlerError> {
+        match draft {
+            Draft::Workspace(save) => self.fill(workspace, save).await.map(Draft::Workspace),
+            sent => Ok(sent),
+        }
     }
 
     /// Check a draft's ends, and return the copies of its evidence.
@@ -329,7 +355,15 @@ impl Tx {
 impl Proposal {
     /// What a receipt adds for it.
     fn receipt(&self) -> Value {
-        json!({"proposal": self.key, "revision": self.revision, "kind": self.kind})
+        let mut receipt =
+            json!({"proposal": self.key, "revision": self.revision, "kind": self.kind});
+        if let Draft::Workspace(WorkspaceDraft {
+            held: Some(held), ..
+        }) = &self.draft
+        {
+            receipt["entry_count"] = json!(held.entries.len());
+        }
+        receipt
     }
 }
 
@@ -443,6 +477,28 @@ pub(super) async fn list(
     Err(rows_missing("proposals"))
 }
 
+/// Show the entries of a save as ids, the first `SHOWN_ENTRIES` of them, and
+/// how many there are. A row of any other kind stays as it is.
+pub(super) fn show_save(row: &mut Value) -> Result<(), HandlerError> {
+    let workspace = row["workspace"].as_str().unwrap_or_default().to_owned();
+    let Some(held) = row
+        .pointer_mut("/draft/held")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let entries = held.remove("entries").unwrap_or_default();
+    let entries: Vec<HeldEntry> = serde_json::from_value(entries).map_err(json_error)?;
+    let shown: Vec<String> = entries
+        .iter()
+        .take(SHOWN_ENTRIES)
+        .map(|entry| format!("{workspace}-{}", entry.0))
+        .collect();
+    held.insert("entries".into(), json!(shown));
+    held.insert("entry_count".into(), json!(entries.len()));
+    Ok(())
+}
+
 /// When a proposal was made, which never changes. So a page can start after one
 /// that has been decided since.
 async fn proposed_at(pool: &ArangoPool, id: &str) -> Result<String, HandlerError> {
@@ -479,13 +535,15 @@ pub(super) async fn put_heads(
     let rows = if wanted.is_empty() {
         Vec::new()
     } else {
-        // `KEEP` passes over a field the draft does not hold, so the statement
-        // need not know the kind.
+        // `KEEP` passes over a field the draft does not hold, and only a save
+        // holds `held`, so the statement need not know the kind.
         fetch_or_empty(
             pool,
             "FOR p IN @@proposals FILTER p._key IN @keys \
              RETURN MERGE( \
                  KEEP(p.draft, \"graph\", \"label\", \"from\", \"to\", \"relation\"), \
+                 p.draft.held == null ? {} : \
+                     {name: p.draft.held.name, entry_count: LENGTH(p.draft.held.entries)}, \
                  {id: p._key, kind: p.kind, revision: p.revision, status: p.status, \
                   proposed_by: p.proposed_by, proposed_at: p.proposed_at, \
                   revised_by: p.revised_by})",
@@ -582,6 +640,41 @@ mod tests {
         );
     }
 
+    fn save(sequence: u64) -> Value {
+        json!({"kind": "workspace", "sequence": sequence})
+    }
+
+    /// The collections and the graphs of a database that takes a save, as
+    /// ArangoDB lists them.
+    fn layer() -> (Value, Value) {
+        (
+            json!([
+                {"name": "documents", "type": 2}, {"name": SAVED_NODES, "type": 2},
+                {"name": SAVED_VECTORS, "type": 2}, {"name": SAVED_EDGES, "type": 3},
+            ]),
+            json!([{"_key": SAVED_GRAPH, "edgeDefinitions": [
+                {"collection": SAVED_EDGES, "from": [SAVED_NODES], "to": ["documents"]},
+            ]}]),
+        )
+    }
+
+    /// What a save asks before its transaction.
+    fn listed(collections: Value, graphs: Value) -> [Reply; 2] {
+        [
+            Reply::page(json!({"result": collections})),
+            Reply::page(json!({"graphs": graphs})),
+        ]
+    }
+
+    /// The requests of a transaction that is refused after `reads` statements
+    /// beside the lookups of the event and the workspace.
+    fn stopped_after(reads: usize) -> Vec<&'static str> {
+        let mut sent = vec!["POST transaction/begin"];
+        sent.extend(vec!["POST cursor"; reads + 2]);
+        sent.push("DELETE transaction/123");
+        sent
+    }
+
     fn no_room() -> String {
         format!("workspace '{WS}' holds 500 pending proposals and one workspace holds at most 500")
     }
@@ -594,15 +687,18 @@ mod tests {
         row: Value,
         answers: Vec<Reply>,
     ) -> (Result<Value, HandlerError>, Vec<String>) {
+        let looks = if draft["kind"] == "workspace" {
+            let (collections, graphs) = layer();
+            listed(collections, graphs)
+        } else {
+            [graphs(), graphs()]
+        };
         let mut replies = vec![
             not_found(1202),
             cursor(json!([workspace_row(json!({"pending_proposals": 499}))])),
-            graphs(),
-            graphs(),
-            begun(),
-            cursor(json!([])),
-            cursor(json!([row])),
         ];
+        replies.extend(looks);
+        replies.extend([begun(), cursor(json!([])), cursor(json!([row]))]);
         replies.extend(answers);
         replies.push(ended("aborted"));
         let mut mock = Mock::new(replies).await;
@@ -699,25 +795,356 @@ mod tests {
         }
     }
 
-    /// The mock has no reply for a graph listing or a transaction, so asking
-    /// for either fails the call another way.
+    /// Review Focus 4. The mock has no reply past the listings, so a graph that
+    /// is made or a transaction that begins fails the call another way.
     #[tokio::test]
-    async fn a_save_is_refused_before_the_graph_and_any_write() {
-        let mut mock = Mock::new(vec![
+    async fn a_save_without_its_layer_is_refused_before_any_write() {
+        let graph =
+            "graph 'workspace_graph' with edges from 'saved_workspaces' in 'saved_holds_edges'";
+        let (collections, graphs) = layer();
+        let without = |name: &str| {
+            let mut left = collections.as_array().unwrap().clone();
+            left.retain(|row| row["name"] != name);
+            json!(left)
+        };
+        let mut cases = Vec::new();
+        for name in [SAVED_NODES, SAVED_VECTORS, SAVED_EDGES] {
+            let what = format!("collection '{name}'");
+            cases.push((without(name), graphs.clone(), what.clone()));
+            // One of that name that holds the other type of row is no part of
+            // the layer either.
+            let mut turned = collections.clone();
+            for row in turned.as_array_mut().unwrap() {
+                if row["name"] == name {
+                    row["type"] = json!(5 - row["type"].as_u64().unwrap());
+                }
+            }
+            cases.push((turned, graphs.clone(), what));
+        }
+        let mut renamed = graphs.clone();
+        renamed[0]["_key"] = json!("other_graph");
+        let mut other_edges = graphs.clone();
+        other_edges[0]["edgeDefinitions"][0]["collection"] = json!("other_edges");
+        let mut other_ends = graphs.clone();
+        other_ends[0]["edgeDefinitions"][0]["from"] = json!(["documents"]);
+        for graphs in [json!([]), renamed, other_edges, other_ends] {
+            cases.push((collections.clone(), graphs, graph.into()));
+        }
+
+        for (collections, graphs, what) in cases {
+            let message = format!(
+                "database 'fixture' takes no saved workspace: {what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host"
+            );
+            let mut listings = vec!["GET collection"];
+            if what == graph {
+                listings.push("GET gharial");
+            }
+            let live = || cursor(json!([workspace_row(json!({}))]));
+            let head = cursor(json!([{"status": "pending", "revision": 1}]));
+            for (operation, looks) in [
+                (propose(save(5)), vec![live()]),
+                (revise(1, save(5)), vec![head, live()]),
+            ] {
+                let mut expected = vec![REPLAY];
+                expected.extend(looks.iter().map(|_| "POST cursor"));
+                expected.extend(&listings);
+                let mut replies = vec![not_found(1202)];
+                replies.extend(looks);
+                replies.extend(listed(collections.clone(), graphs.clone()));
+                let mut mock = Mock::new(replies).await;
+                conflict(send(&mock.pool, operation).await, &message);
+                assert_eq!(seen(&mut mock), expected, "{what}");
+            }
+        }
+    }
+
+    /// The last change that a save would hold is event 3, and the last event
+    /// is 5.
+    #[tokio::test]
+    async fn a_save_names_an_event_that_nothing_moved_past() {
+        let row = || workspace_row(json!({"content_seq": 3}));
+        let (result, sent) = propose_inside(save(6), row(), vec![]).await;
+        refused(
+            result,
+            "draft.sequence",
+            &format!("workspace '{WS}' is at event 5, and the draft names event 6"),
+        );
+        assert_eq!(sent, stopped_after(0));
+
+        let (result, sent) = propose_inside(save(2), row(), vec![]).await;
+        conflict(
+            result,
+            &format!("workspace '{WS}' changed at event 3, after event 2 that the draft names"),
+        );
+        assert_eq!(sent, stopped_after(0));
+
+        for named in [3, 4, 5] {
+            let answers = vec![
+                cursor(json!([])),
+                Reply::page(json!([{"_key": format!("{WS}-p2")}])),
+                cursor(json!([])),
+                // The event's key is not known here, so its row is refused.
+                Reply::page(json!([{"error": true, "errorNum": 1210}])),
+            ];
+            let (result, sent) = propose_inside(save(named), row(), answers).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("did not store every row"), "{error}");
+            assert!(sent.contains(&format!("POST document/{PROPOSALS}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_is_filled_in_from_the_workspace_and_not_from_the_request() {
+        let by = json!({"name": "laptop", "role": "person", "user": "laptop"});
+        let entry = |number: u64, revision: u64, fields: Value| {
+            let mut row = json!({
+                "_key": format!("{WS}-{number}"), "seq": number, "revision": revision,
+                "added_by": by, "added_at": "t1",
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            row
+        };
+        let item = json!({"kind": "item", "target": "documents/a"});
+        // Entry 3 is a pin, which the statement leaves out.
+        let mut rows = vec![
+            entry(1, 2, item.clone()),
+            entry(2, 1, json!({"kind": "note", "text": "t", "on": null})),
+            entry(
+                4,
+                1,
+                json!({"kind": "note", "text": "on an item", "on": format!("{WS}-1")}),
+            ),
+            entry(
+                5,
+                1,
+                json!({"kind": "note", "text": "on a pin", "on": format!("{WS}-3")}),
+            ),
+        ];
+        rows.extend((6..=42).map(|number| entry(number, 1, item.clone())));
+        assert_eq!(rows.len(), 41);
+        let keys: Vec<Value> = rows.iter().map(|row| row["_key"].clone()).collect();
+        // ArangoDB promises no order of its own.
+        let mut shuffled = rows[..40].to_vec();
+        shuffled.reverse();
+
+        let row = workspace_row(json!({"name": "Reading list", "purpose": "p", "content_seq": 3}));
+        let mut replies = vec![not_found(1202), cursor(json!([row]))];
+        let (collections, graphs) = layer();
+        replies.extend(listed(collections, graphs));
+        replies.extend([
+            begun(),
+            cursor(json!([])),
+            cursor(json!([row])),
+            cursor(json!(keys)),
+            cursor(json!(shuffled)),
+            cursor(json!(rows[40..])),
+            Reply::page(json!([{"_key": format!("{WS}-p2")}])),
+            cursor(json!([])),
+            // The event's key is not known here, so its row is refused below.
+            Reply::page(json!([{"error": true, "errorNum": 1210}])),
+            ended("aborted"),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        send(&mock.pool, propose(save(5))).await.unwrap_err();
+
+        while mock.events.try_recv().unwrap().0 != "GET gharial" {}
+        let begin = mock.event("POST transaction/begin").await;
+        // No collection of the graph: only a commit writes there.
+        assert_eq!(
+            begin["collections"],
+            json!({
+                "exclusive": [WORKSPACES, ENTRIES, EVENTS, PROPOSALS], "read": [],
+                "allowImplicit": false,
+            })
+        );
+        for _ in ["event", "workspace"] {
+            mock.event("POST cursor").await;
+        }
+        let scan = mock.event("POST cursor").await;
+        assert_eq!(
+            scan["query"],
+            "FOR e IN @@entries FILTER e.workspace == @workspace AND e.removed == false \
+             AND e.kind != \"pin\" SORT e.seq ASC RETURN e._key"
+        );
+        assert_eq!(
+            scan["bindVars"],
+            json!({"@entries": ENTRIES, "workspace": WS})
+        );
+        for batch in [&keys[..40], &keys[40..]] {
+            assert_eq!(
+                mock.event("POST cursor").await["bindVars"],
+                json!({"@entries": ENTRIES, "keys": batch})
+            );
+        }
+        let stored = mock.event(&format!("POST document/{PROPOSALS}")).await[0].clone();
+        let mut entries = vec![json!([1, 2]), json!([4, 1]), json!([5, 1])];
+        entries.extend((6..=42).map(|number| json!([number, 1])));
+        assert_eq!(
+            stored["draft"],
+            json!({
+                "kind": "workspace", "sequence": 3,
+                "held": {
+                    "name": "Reading list", "purpose": "p",
+                    "notes": [
+                        {"entry": format!("{WS}-2"), "text": "t", "added_by": by, "added_at": "t1"},
+                    ],
+                    "entries": entries,
+                },
+            })
+        );
+        assert_eq!(
+            (&stored["kind"], &stored["evidence"]),
+            (&json!("workspace"), &json!([]))
+        );
+        assert_eq!(stored["proposed_by"], json!(caller()));
+        let workspace = mock.event("POST cursor").await["bindVars"]["row"].clone();
+        assert_eq!(
+            (&workspace["content_seq"], &workspace["pending_proposals"]),
+            (&json!(3), &json!(2))
+        );
+        let event = mock.event(&format!("POST document/{EVENTS}")).await[0].clone();
+        // As it was sent, so no event grows with the workspace.
+        assert_eq!(event["request"]["operation"]["draft"], save(5));
+        assert_eq!(
+            event["receipt"],
+            json!({
+                "workspace": WS, "sequence": 6, "changed": true,
+                "proposal": format!("{WS}-p2"), "revision": 1, "kind": "workspace",
+                "entry_count": 40,
+            })
+        );
+        mock.event("DELETE transaction/123").await;
+    }
+
+    /// The mock holds the first 40 of 41 rows, so asking for the rest fails the
+    /// call another way.
+    #[tokio::test]
+    async fn a_save_past_a_bound_stops_at_it_and_writes_nothing() {
+        let keys: Vec<String> = (1..=41).map(|number| format!("{WS}-{number}")).collect();
+        let notes: Vec<Value> = keys[..40]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({
+                    "_key": id, "seq": i + 1, "revision": 1, "kind": "note", "on": null,
+                    "text": "x".repeat(MAX_TEXT_BYTES), "added_by": caller(), "added_at": "t1",
+                })
+            })
+            .collect();
+        let note = json!({
+            "entry": keys[0], "text": "x".repeat(MAX_TEXT_BYTES), "added_by": caller(),
+            "added_at": "t1",
+        });
+        let six = serde_json::to_vec(&vec![note; 6]).unwrap().len();
+        let answers = vec![cursor(json!(keys)), cursor(json!(notes))];
+        let (result, sent) = propose_inside(save(5), workspace_row(json!({})), answers).await;
+        conflict(
+            result,
+            &format!(
+                "the notes on workspace '{WS}' hold {six} bytes as JSON, and one save holds at most 65536"
+            ),
+        );
+        assert_eq!(sent, stopped_after(2));
+    }
+
+    /// Otherwise it would first stop the commit, after the person has read the
+    /// save.
+    #[tokio::test]
+    async fn an_entry_no_save_can_place_is_refused_when_it_is_proposed() {
+        let id = format!("{WS}-1");
+        let row = json!({"_key": id, "seq": 1, "revision": 1, "kind": "highlight"});
+        let answers = vec![cursor(json!([id])), cursor(json!([row]))];
+        let (result, sent) = propose_inside(save(5), workspace_row(json!({})), answers).await;
+        match result {
+            Err(HandlerError::ServiceError(text)) => assert_eq!(
+                text,
+                format!("entry '{id}' has no usable 'target' for a save")
+            ),
+            other => panic!("expected a service error, got {other:?}"),
+        }
+        assert_eq!(sent, stopped_after(2));
+    }
+
+    #[tokio::test]
+    async fn an_equal_revise_of_a_save_writes_nothing() {
+        let id = format!("{WS}-1");
+        let entry = json!({
+            "_key": id, "seq": 1, "revision": 4, "kind": "item", "target": "documents/a",
+        });
+        // Recorded as of event 3. The two events since moved nothing it holds.
+        let held = json!({"name": "n", "purpose": "", "notes": [], "entries": [[1, 4]]});
+        let draft = json!({"kind": "workspace", "sequence": 3, "held": held});
+        let row = || cursor(json!([workspace_row(json!({"content_seq": 3}))]));
+        let mut replies = vec![
             not_found(1202),
-            cursor(json!([workspace_row(json!({}))])),
+            cursor(json!([{"status": "pending", "revision": 1}])),
+            row(),
+        ];
+        let (collections, graphs) = layer();
+        replies.extend(listed(collections, graphs));
+        // The fixture has no reply for a write, so one would fail the call.
+        replies.extend([
+            begun(),
+            cursor(json!([])),
+            cursor(json!([proposal_row(draft, json!([]))])),
+            row(),
+            cursor(json!([id])),
+            cursor(json!([entry])),
+            ended("committed"),
+        ]);
+        let mock = Mock::new(replies).await;
+        assert_eq!(
+            send(&mock.pool, revise(1, save(5))).await.unwrap(),
+            json!({
+                "workspace": WS, "sequence": 5, "changed": false,
+                "proposal": format!("{WS}-p1"), "revision": 1, "kind": "workspace",
+                "entry_count": 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_shows_the_first_entries_of_a_save() {
+        let note = json!({
+            "entry": format!("{WS}-900"), "text": "t", "added_by": caller(), "added_at": "t1",
+        });
+        let save = |count: u64| {
+            let entries: Vec<_> = (1..=count).map(|number| json!([number, 7])).collect();
+            let draft = json!({
+                "kind": "workspace", "sequence": 3,
+                "held": {"name": "n", "purpose": "p", "notes": [note], "entries": entries},
+            });
+            proposal_row(draft, json!([]))
+        };
+        let mut large = save(250);
+        large["_key"] = json!(format!("{WS}-p2"));
+        let mut plain = proposal_row(stored(node()), json!([]));
+        plain["_key"] = json!(format!("{WS}-p3"));
+        let mock = Mock::new(vec![
+            cursor(json!(ids(3))),
+            cursor(json!([save(2), large, plain])),
         ])
         .await;
-        refused(
-            send(
-                &mock.pool,
-                propose(json!({"kind": "workspace", "sequence": 5})),
-            )
-            .await,
-            "draft.kind",
-            "a save is not recorded by this build",
-        );
-        assert_eq!(seen(&mut mock), [REPLAY, "POST cursor"]);
+        let reply = ask(&mock.pool, json!({"op": "proposals"})).await.unwrap();
+
+        let shown = |count: u64| -> Vec<String> {
+            (1..=count).map(|number| format!("{WS}-{number}")).collect()
+        };
+        for (at, ids, count) in [(0, shown(2), 2), (1, shown(100), 250)] {
+            assert_eq!(
+                reply["proposals"][at]["draft"],
+                json!({
+                    "kind": "workspace", "sequence": 3,
+                    "held": {
+                        "name": "n", "purpose": "p", "notes": [note], "entries": ids,
+                        "entry_count": count,
+                    },
+                })
+            );
+        }
+        assert_eq!(reply["proposals"][2]["draft"], stored(node()));
     }
 
     #[tokio::test]

@@ -1,12 +1,12 @@
-//! Which entry of a workspace becomes which edge of its saved node, and the
-//! rows a save writes (g12).
+//! What a save holds of its workspace, which entry becomes which edge of its
+//! node, and the rows a save writes (g12).
 //!
-//! Nothing here reads a database. The caller reads the entries, the targets and
-//! the graph's ends inside its transaction and hands them in, so what a save
-//! writes is decided from rows of one moment.
+//! `read_save_layout` and `Tx::fill` read the database. Nothing else here does.
+//! The commit reads the entries and the targets inside its transaction and
+//! hands them in, so what a save writes is decided from rows of one moment.
 
-// The propose and the commit of a save use this module, in later changes of
-// g12. `expect` fails the build once they do, so this line cannot outlive that.
+// The commit of a save uses the rest of this module, in a later change of g12.
+// `expect` fails the build once it does, so this line cannot outlive that.
 #![cfg_attr(not(test), expect(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,13 +14,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::draft::{Held, HeldNote};
-use super::model::{SAVED_GRAPH, SAVED_NODES};
+use super::draft::{Draft, Held, HeldEntry, HeldNote, WorkspaceDraft};
+use super::model::{ENTRIES, SAVED_EDGES, SAVED_GRAPH, SAVED_NODES, SAVED_VECTORS, invalid};
+use super::store::{
+    ENTRY_BATCH, Tx, Workspace, bounded, db_error, in_order, json_error, number, rows_missing, text,
+};
 use crate::db::collections::CollectionProfile;
-use crate::dispatch::{HandlerError, kg_edge_row, kg_node_row};
+use crate::db::{ArangoPool, crud};
+use crate::dispatch::{HandlerError, db_graph_list, kg_edge_row, kg_node_row};
 
-/// The most one save may write: each listed entry row as JSON plus
-/// `SAVE_EDGE_BYTES`, summed. A commit is one transaction, and ArangoDB bounds
+/// The most one save may write: the row of each live entry but the pins, as
+/// JSON, plus `SAVE_EDGE_BYTES`, summed. A commit is one transaction, and ArangoDB bounds
 /// the changes one transaction may hold (g12).
 pub(super) const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
 /// The most an edge holds beside its entry rows: the ends, the hash, the stamp.
@@ -112,6 +116,57 @@ pub(super) struct Link {
     pub content_hash: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// The layer
+// ---------------------------------------------------------------------------
+
+/// The layer as this database has it, or the refusal that names what is
+/// missing. HADES makes none of it: the layer is data that an operator applies
+/// (g12).
+pub(super) async fn read_save_layout(pool: &ArangoPool) -> Result<SaveLayout, HandlerError> {
+    let missing = |what: String| {
+        HandlerError::Conflict(format!(
+            "database '{}' takes no saved workspace: {what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host",
+            pool.database()
+        ))
+    };
+    let pool = &bounded(pool)?;
+    let held = crud::list_collections(pool, true).await.map_err(db_error)?;
+    for (name, kind) in [(SAVED_NODES, 2), (SAVED_VECTORS, 2), (SAVED_EDGES, 3)] {
+        if !held
+            .iter()
+            .any(|c| c.name == name && c.collection_type == kind)
+        {
+            return Err(missing(format!("collection '{name}'")));
+        }
+    }
+    let listed = db_graph_list(pool).await?;
+    // `db_graph_list` has passed the shape of every definition.
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let definition = list(&listed["graphs"])
+        .into_iter()
+        .filter(|graph| graph["name"] == SAVED_GRAPH)
+        .flat_map(|graph| list(&graph["edge_definitions"]))
+        .find(|definition| {
+            definition["collection"] == SAVED_EDGES
+                && list(&definition["from"])
+                    .iter()
+                    .any(|from| from == SAVED_NODES)
+        })
+        .ok_or_else(|| {
+            missing(format!(
+                "graph '{SAVED_GRAPH}' with edges from '{SAVED_NODES}' in '{SAVED_EDGES}'"
+            ))
+        })?;
+    let ends = list(&definition["to"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let existing = held.into_iter().map(|c| c.name).collect();
+    Ok(save_layout(ends, &existing))
+}
+
 /// `existing` are the database's collections. One that is missing is left out,
 /// because a transaction cannot declare it. A part whose file collection is
 /// missing goes too: it has nothing to end at.
@@ -139,6 +194,210 @@ pub(super) fn save_layout(mut ends: BTreeSet<String>, existing: &BTreeSet<String
     }
     SaveLayout { ends, parents }
 }
+
+// ---------------------------------------------------------------------------
+// The draft
+// ---------------------------------------------------------------------------
+
+impl Tx {
+    /// Fill in a save from the workspace as it is under the lock, and hold it
+    /// to the bounds. It only reads.
+    pub(super) async fn fill(
+        &self,
+        workspace: &Workspace,
+        draft: WorkspaceDraft,
+    ) -> Result<WorkspaceDraft, HandlerError> {
+        check_sequence(workspace, draft.sequence)?;
+        let keys = self
+            .aql(
+                "FOR e IN @@entries FILTER e.workspace == @workspace AND e.removed == false \
+                 AND e.kind != \"pin\" SORT e.seq ASC RETURN e._key",
+                json!({"@entries": ENTRIES, "workspace": workspace.key}),
+            )
+            .await?;
+        let mut filling = Filling::new(&workspace.key);
+        for batch in keys.chunks(ENTRY_BATCH) {
+            let rows = self
+                .aql(
+                    "FOR e IN @@entries FILTER e._key IN @keys RETURN UNSET(e, \"_id\", \"_rev\")",
+                    json!({"@entries": ENTRIES, "keys": batch}),
+                )
+                .await?;
+            let rows = in_order(rows, "_key", batch)
+                .ok_or_else(|| rows_missing(&format!("workspace '{}'", workspace.key)))?;
+            for row in rows {
+                filling.take(row)?;
+            }
+        }
+        filling.draft(workspace)
+    }
+}
+
+/// Refuse a save of a workspace that its proposer has not read as it is.
+fn check_sequence(workspace: &Workspace, named: u64) -> Result<(), HandlerError> {
+    let (id, held, content) = (&workspace.key, workspace.event_seq, workspace.content_seq());
+    if named > held {
+        return Err(invalid(
+            "draft.sequence",
+            format!("workspace '{id}' is at event {held}, and the draft names event {named}"),
+        ));
+    }
+    if content > named {
+        return Err(HandlerError::Conflict(format!(
+            "workspace '{id}' changed at event {content}, after event {named} that the draft names"
+        )));
+    }
+    Ok(())
+}
+
+/// A save as its entries come in, in order of number. Each is held to the
+/// bounds as it is taken, so a workspace past one is not read to its end.
+struct Filling<'a> {
+    workspace: &'a str,
+    /// The rows so far, each with room for its edge.
+    bytes: usize,
+    /// The notes on the workspace, and their size.
+    notes: Vec<HeldNote>,
+    notes_bytes: usize,
+    entries: Vec<HeldEntry>,
+    /// The size of the notes on each entry that gets an edge.
+    hosts: HashMap<String, usize>,
+}
+
+impl<'a> Filling<'a> {
+    fn new(workspace: &'a str) -> Self {
+        Self {
+            workspace,
+            bytes: 0,
+            notes: Vec::new(),
+            notes_bytes: EMPTY_LIST,
+            entries: Vec::new(),
+            hosts: HashMap::new(),
+        }
+    }
+
+    /// Take the next entry's stored row.
+    fn take(&mut self, row: Value) -> Result<(), HandlerError> {
+        self.bytes += json_len(&row)? + SAVE_EDGE_BYTES;
+        if self.bytes > MAX_SAVE_BYTES {
+            return Err(HandlerError::Conflict(format!(
+                "a save of workspace '{}' passes {MAX_SAVE_BYTES} bytes, counted as each entry's stored row and {SAVE_EDGE_BYTES} bytes for its edge",
+                self.workspace
+            )));
+        }
+        let id = text(&row, "_key")?;
+        let entry = HeldEntry(number(&row, "seq")?, number(&row, "revision")?);
+        let (on, target) = (row["on"].as_str(), row["target"].as_str());
+        match place(id, text(&row, "kind")?, on, target)? {
+            Place::Host(_) => {
+                self.hosts.insert(id.into(), EMPTY_LIST);
+            }
+            Place::Note(None) => {
+                let note = held_note(id, &row)?;
+                let n = add_note(&mut self.notes_bytes, &note)?;
+                if n > MAX_SAVE_NOTES_BYTES {
+                    return Err(HandlerError::Conflict(format!(
+                        "the notes on workspace '{}' hold {n} bytes as JSON, and one save holds at most {MAX_SAVE_NOTES_BYTES}",
+                        self.workspace
+                    )));
+                }
+                self.notes.push(note);
+                return Ok(());
+            }
+            // A note is always newer than the entry it is on, so its host is
+            // here by now. One on a pin or on another note goes on no edge, and
+            // the bound is that of an edge.
+            Place::Note(Some(on)) => {
+                if let Some(bytes) = self.hosts.get_mut(on) {
+                    let n = add_note(bytes, &held_note(id, &row)?)?;
+                    if n > MAX_SAVE_NOTES_BYTES {
+                        return Err(HandlerError::Conflict(format!(
+                            "the notes on entry '{on}' hold {n} bytes as JSON, and one save holds at most {MAX_SAVE_NOTES_BYTES} on one entry"
+                        )));
+                    }
+                }
+            }
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// The filled draft, once every entry is in.
+    fn draft(self, workspace: &Workspace) -> Result<WorkspaceDraft, HandlerError> {
+        let draft = WorkspaceDraft {
+            sequence: workspace.content_seq(),
+            held: Some(Held {
+                name: workspace.name.clone(),
+                purpose: workspace.purpose.clone(),
+                notes: self.notes,
+                entries: self.entries,
+            }),
+        };
+        // Measured as the proposal's row holds it, with its kind.
+        let n = json_len(&Draft::Workspace(draft.clone()))?;
+        if n > MAX_HELD_BYTES {
+            return Err(HandlerError::Conflict(format!(
+                "the draft of a save of workspace '{}' holds {n} bytes, and a proposal holds at most {MAX_HELD_BYTES}",
+                self.workspace
+            )));
+        }
+        Ok(draft)
+    }
+}
+
+/// An empty JSON list, less the comma that its first element does without.
+const EMPTY_LIST: usize = 1;
+
+/// Count `note` into `bytes`, the size of a list of notes as JSON, and return
+/// the new size.
+fn add_note(bytes: &mut usize, note: &HeldNote) -> Result<usize, HandlerError> {
+    *bytes += json_len(note)? + 1;
+    Ok(*bytes)
+}
+
+fn held_note(id: &str, row: &Value) -> Result<HeldNote, HandlerError> {
+    Ok(HeldNote {
+        entry: id.into(),
+        text: text(row, "text")?.into(),
+        added_by: serde_json::from_value(row["added_by"].clone()).map_err(json_error)?,
+        added_at: text(row, "added_at")?.into(),
+    })
+}
+
+fn json_len(value: &impl Serialize) -> Result<usize, HandlerError> {
+    Ok(serde_json::to_vec(value).map_err(json_error)?.len())
+}
+
+/// Where a live entry of a save goes.
+enum Place<'a> {
+    /// A note, with the entry it is on. `None` is on the workspace itself.
+    Note(Option<&'a str>),
+    /// An edge of its own, for this target.
+    Host(&'a str),
+}
+
+/// Only a pin and a note are named here. Whatever else points at a row is a
+/// host, so a kind added later is saved with no change. The propose asks this
+/// too, so that an entry with no place is not first refused at the commit, after
+/// the person has read the save (g12).
+fn place<'a>(
+    id: &str,
+    kind: &str,
+    on: Option<&'a str>,
+    target: Option<&'a str>,
+) -> Result<Place<'a>, HandlerError> {
+    match kind {
+        "pin" => Err(unusable(id, "kind")),
+        "note" => Ok(Place::Note(on)),
+        _ => target
+            .map(Place::Host)
+            .ok_or_else(|| unusable(id, "target")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The plan and the rows
+// ---------------------------------------------------------------------------
 
 /// Compare the draft with the entries as they are, and pair notes with hosts.
 ///
@@ -185,21 +444,15 @@ pub(super) fn plan_save(
                 "proposal '{proposal}' lists entry '{id}', which changed after revision {revision} was recorded"
             )));
         }
-        // Only a pin and a note are named here. Whatever else points at a row
-        // is a host, so a kind added later is saved with no change (g12).
-        match head.kind.as_str() {
-            "pin" => return Err(unusable(&id, "kind")),
-            "note" => {
-                let on = head.on.clone().ok_or_else(|| unusable(&id, "on"))?;
-                notes.push((id, on));
-            }
-            _ => {
-                let target = head.target.clone();
-                let target = target.ok_or_else(|| unusable(&id, "target"))?;
+        match place(&id, &head.kind, head.on.as_deref(), head.target.as_deref())? {
+            // The draft holds a note on the workspace whole, and lists none.
+            Place::Note(None) => return Err(unusable(&id, "on")),
+            Place::Note(Some(on)) => notes.push((id, on.to_owned())),
+            Place::Host(target) => {
                 host_at.insert(id.clone(), hosts.len());
                 hosts.push(Host {
                     entry: id,
-                    target,
+                    target: target.to_owned(),
                     notes: Vec::new(),
                 });
             }
@@ -221,7 +474,7 @@ pub(super) fn plan_save(
             reason: reason.into(),
         });
     }
-    in_order(&mut not_linked);
+    by_number(&mut not_linked);
     Ok(SavePlan { hosts, not_linked })
 }
 
@@ -268,7 +521,7 @@ pub(super) fn link(
             }
         }
     }
-    in_order(&mut not_linked);
+    by_number(&mut not_linked);
     (links, not_linked)
 }
 
@@ -389,7 +642,7 @@ fn node_id(workspace: &str) -> String {
 }
 
 /// By entry number. As text, entry 10 would come before entry 2.
-fn in_order(not_linked: &mut [NotLinked]) {
+fn by_number(not_linked: &mut [NotLinked]) {
     not_linked.sort_by_key(|left| {
         let number = left.entry.rsplit_once('-').map(|(_, number)| number);
         number.and_then(|number| number.parse::<u64>().ok())
@@ -409,7 +662,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::workspace::{Caller, CallerRole, HeldEntry, MAX_LIVE_ENTRIES, MAX_TEXT_BYTES};
+    use crate::workspace::mocks::workspace_row;
+    use crate::workspace::{
+        Caller, CallerRole, HeldEntry, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_TEXT_BYTES,
+    };
 
     const WS: &str = "0123456789abcdef";
     const PROPOSAL: &str = "0123456789abcdef-p1";
@@ -558,6 +814,169 @@ mod tests {
         notes[5].text = "n".repeat(room);
         assert_eq!(json_bytes(&notes), 65_536);
         notes
+    }
+
+    /// The caller with the longest name a client file takes.
+    fn longest() -> Value {
+        json!({"name": "c".repeat(32), "role": "operator", "user": "c".repeat(32)})
+    }
+
+    /// The longest target an entry can name.
+    fn long_target() -> String {
+        let target = format!("{}/{}", "c".repeat(256), "k".repeat(254));
+        assert_eq!(target.len(), 511);
+        target
+    }
+
+    /// An entry row as the store holds it, with `fields` over those that every
+    /// kind has.
+    fn stored(entry: &str, fields: Value) -> Value {
+        let number: u64 = entry.rsplit_once('-').unwrap().1.parse().unwrap();
+        let mut row = json!({
+            "_key": entry, "format": 1, "workspace": WS, "seq": number, "added_by": longest(),
+            "label": null, "added_at": "2026-12-24T00:00:00.000000Z", "revision": 1,
+            "removed": false, "removed_by": null, "removed_at": null, "changed_by": null,
+            "changed_at": null,
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        row
+    }
+
+    fn stored_item(number: u64, excerpt: Value) -> Value {
+        let fields = json!({"kind": "item", "target": "documents/a", "excerpt": excerpt});
+        stored(&id(number), fields)
+    }
+
+    fn stored_note(note: &HeldNote, on: Option<u64>) -> Value {
+        let fields = json!({
+            "kind": "note", "text": note.text, "on": on.map(id), "added_by": note.added_by,
+            "added_at": note.added_at,
+        });
+        stored(&note.entry, fields)
+    }
+
+    /// What a save of a workspace with these live entries records.
+    fn filled(fields: Value, rows: Vec<Value>) -> Result<WorkspaceDraft, HandlerError> {
+        let workspace: Workspace = serde_json::from_value(workspace_row(fields)).unwrap();
+        let mut filling = Filling::new(&workspace.key);
+        rows.into_iter().try_for_each(|row| filling.take(row))?;
+        filling.draft(&workspace)
+    }
+
+    #[track_caller]
+    fn past(result: Result<WorkspaceDraft, HandlerError>, message: &str) {
+        match result {
+            Err(HandlerError::Conflict(got)) => assert_eq!(got, message),
+            Err(other) => panic!("expected a conflict, got {other:?}"),
+            Ok(_) => panic!("a save past a bound was filled in"),
+        }
+    }
+
+    #[test]
+    fn the_notes_of_a_save_are_held_to_their_bound() {
+        let mut longer = full_notes();
+        longer[5].text.push('n');
+        let rows = |notes: &[HeldNote], on: Option<u64>| -> Vec<Value> {
+            let mut rows = vec![stored_item(1, Value::Null)];
+            rows.extend(notes.iter().map(|note| stored_note(note, on)));
+            rows
+        };
+        let empty = || json!({});
+
+        let held = filled(empty(), rows(&full_notes(), None))
+            .unwrap()
+            .held
+            .unwrap();
+        assert_eq!(held.notes, full_notes());
+        assert_eq!(held.entries, [HeldEntry(1, 1)]);
+        past(
+            filled(empty(), rows(&longer, None)),
+            &format!(
+                "the notes on workspace '{WS}' hold 65537 bytes as JSON, and one save holds at most 65536"
+            ),
+        );
+
+        let held = filled(empty(), rows(&full_notes(), Some(1)))
+            .unwrap()
+            .held
+            .unwrap();
+        assert!(held.notes.is_empty());
+        assert_eq!(held.entries.len(), 7);
+        past(
+            filled(empty(), rows(&longer, Some(1))),
+            &format!(
+                "the notes on entry '{WS}-1' hold 65537 bytes as JSON, and one save holds at most 65536 on one entry"
+            ),
+        );
+        // Entry 2 is not among the rows, as a pin is not. Its notes go on no
+        // edge, and each is still listed.
+        let held = filled(empty(), rows(&longer, Some(2)))
+            .unwrap()
+            .held
+            .unwrap();
+        assert_eq!(held.entries.len(), 7);
+        // Two entries, each with notes that would not fit on one.
+        let mut both = vec![stored_item(1, Value::Null), stored_item(2, Value::Null)];
+        for on in [1, 2] {
+            both.extend(longer[..5].iter().map(|note| stored_note(note, Some(on))));
+        }
+        assert_eq!(
+            filled(empty(), both).unwrap().held.unwrap().entries.len(),
+            12
+        );
+    }
+
+    #[test]
+    fn the_whole_of_a_save_is_held_to_its_bound() {
+        let measure = |row: &Value| json_bytes(row) + SAVE_EDGE_BYTES;
+        let item = |number: u64, n: usize| stored_item(number, json!("x".repeat(n)));
+        let each = measure(&item(1_000_000_000, MAX_TEXT_BYTES));
+        let count = MAX_SAVE_BYTES / each - 1;
+        let numbers = 1_000_000_000..1_000_000_000 + count as u64;
+        let rows: Vec<Value> = numbers.map(|n| item(n, MAX_TEXT_BYTES)).collect();
+        // The last row fills what the others leave.
+        let room = MAX_SAVE_BYTES - count * each - measure(&item(2_000_000_000, 0));
+        let sized = |n: usize| {
+            let mut rows = rows.clone();
+            rows.push(item(2_000_000_000, n));
+            rows
+        };
+        assert_eq!(sized(room).iter().map(measure).sum::<usize>(), 16_777_216);
+        filled(json!({}), sized(room)).unwrap();
+        past(
+            filled(json!({}), sized(room + 1)),
+            &format!(
+                "a save of workspace '{WS}' passes 16777216 bytes, counted as each entry's stored row and 2048 bytes for its edge"
+            ),
+        );
+    }
+
+    #[test]
+    fn a_filled_draft_is_at_most_160_kib_as_json() {
+        let mut rows: Vec<Value> = (0..MAX_LIVE_ENTRIES)
+            .map(|i| {
+                let mut row = stored_item(2_000_000_000 + i, Value::Null);
+                row["revision"] = json!(1_000);
+                row
+            })
+            .collect();
+        rows.extend(full_notes().iter().map(|note| stored_note(note, None)));
+        let sized = |purpose: String| filled(json!({"purpose": purpose}), rows.clone());
+        let stored = |draft: WorkspaceDraft| json_bytes(&Draft::Workspace(draft));
+        let room = 163_840 - stored(sized(String::new()).unwrap());
+        // A control character is six bytes as JSON, so a purpose within its own
+        // limit can take the draft past this one.
+        let purpose = format!("{}{}", "\u{1}".repeat(room / 6), "p".repeat(room % 6));
+        assert!(purpose.len() < 2_000, "{room}");
+        assert_eq!(stored(sized(purpose.clone()).unwrap()), 163_840);
+        past(
+            sized(purpose + "p"),
+            &format!(
+                "the draft of a save of workspace '{WS}' holds 163841 bytes, and a proposal holds at most 163840"
+            ),
+        );
     }
 
     #[test]
@@ -921,24 +1340,10 @@ mod tests {
 
     #[test]
     fn an_edge_is_never_larger_than_its_measure() {
-        let long = "c".repeat(32);
-        let by = json!({"name": long, "role": "operator", "user": long});
+        let by = longest();
         let at = "2026-12-24T00:00:00.000000Z";
         let number = 1_000_000_009;
-        let target = format!("{}/{}", "c".repeat(256), "k".repeat(254));
-        assert_eq!(target.len(), 511);
-        // The fields every stored entry row has beside those of its kind.
-        let stored = |key: &str, fields: Value| {
-            let mut row = json!({
-                "_key": key, "format": 1, "workspace": WS, "seq": number, "added_by": by,
-                "label": null, "added_at": at, "revision": 1, "removed": false,
-                "removed_by": null, "removed_at": null, "changed_by": null, "changed_at": null,
-            });
-            row.as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            row
-        };
+        let target = long_target();
         let excerpt = "x".repeat(MAX_TEXT_BYTES);
         let fields = json!({"kind": "item", "target": target, "excerpt": excerpt});
         let copy = json!({
@@ -1010,9 +1415,16 @@ mod tests {
         };
         let size = json_bytes(&held);
         assert!(size <= MAX_HELD_BYTES, "{size}");
-        // An item with no excerpt is under 1 KiB as a row, so 5,000 of them
-        // are always within the sum.
-        let items = MAX_LIVE_ENTRIES as usize * (1_024 + SAVE_EDGE_BYTES);
+        // 5,000 items with no excerpt are within the sum, each with the longest
+        // target and a label of its full length.
+        let row = stored(
+            &id(1_000_000_000),
+            json!({
+                "kind": "item", "target": long_target(), "excerpt": null,
+                "label": "l".repeat(MAX_LABEL_BYTES),
+            }),
+        );
+        let items = MAX_LIVE_ENTRIES as usize * (json_bytes(&row) + SAVE_EDGE_BYTES);
         assert!(items <= MAX_SAVE_BYTES, "{items}");
     }
 }

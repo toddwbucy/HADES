@@ -249,9 +249,9 @@ impl WorkspaceDraft {
 }
 
 /// The answer to a save wherever its rows or its graph are asked for. The
-/// record and the commit of one come in later changes of g12.
-pub(super) fn save_not_recorded() -> HandlerError {
-    invalid("draft.kind", "a save is not recorded by this build")
+/// commit of one comes in a later change of g12.
+pub(super) fn save_not_committed() -> HandlerError {
+    invalid("draft.kind", "a save is not committed by this build")
 }
 
 /// The graph's node collection. `kg_names` calls its parameter `graph`, and a

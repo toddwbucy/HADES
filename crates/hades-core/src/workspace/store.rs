@@ -16,6 +16,7 @@ use super::decide::look_for_commit;
 use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
+use super::save::SaveLayout;
 use crate::db::query::{self, FoldLimits};
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
@@ -33,7 +34,7 @@ use crate::reading::record_hash;
 /// forty entries are about 3 MiB.
 const READ_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const EVENT_BATCH: usize = 4;
-const ENTRY_BATCH: usize = 40;
+pub(super) const ENTRY_BATCH: usize = 40;
 
 /// What ArangoDB may use for one read statement. Rows are sorted by key and
 /// position alone, so this is room for a long history and not for its bodies.
@@ -45,8 +46,8 @@ pub(super) struct Workspace {
     #[serde(rename = "_key")]
     pub(super) key: String,
     format: u32,
-    name: String,
-    purpose: String,
+    pub(super) name: String,
+    pub(super) purpose: String,
     discarded: bool,
     created_by: Caller,
     created_at: String,
@@ -63,7 +64,7 @@ pub(super) struct Workspace {
     pub(super) pending_proposals: u64,
     #[serde(default)]
     pub(super) committed_proposals: u64,
-    event_seq: u64,
+    pub(super) event_seq: u64,
     last_event_hash: String,
     /// The event of the last change that a save would hold. `None` on a row
     /// made before g12, and `Tx::workspace` then takes the last event of any
@@ -198,6 +199,8 @@ impl Operation {
 pub(super) struct Prepared {
     pub writes: Vec<String>,
     pub reads: Vec<String>,
+    /// The layer that the commit of a save writes into (g12).
+    pub save: Option<SaveLayout>,
 }
 
 /// One accepted request: who sent it, and the identity a repeat is known by.
@@ -650,6 +653,7 @@ async fn transact(
             // run against their sequence. A fixed width keeps them sortable.
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
             transaction_bytes,
+            save: prepared.save,
         };
         tx.apply(operation).await.map_err(|error| {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
@@ -680,6 +684,10 @@ pub(super) struct Tx {
     pub(super) at: String,
     /// The size limit this transaction began with.
     transaction_bytes: u64,
+    /// The layer, when the call commits a save. `expect` fails the build once
+    /// that commit reads it, in a later change of g12.
+    #[expect(dead_code)]
+    pub(super) save: Option<SaveLayout>,
 }
 
 impl Tx {
@@ -1519,6 +1527,10 @@ pub(super) async fn read_page(
             {
                 fields.insert("id".into(), key);
             }
+            // Before the row is measured: a page holds what it shows.
+            if of.collection == PROPOSALS {
+                proposals::show_save(&mut row)?;
+            }
             if !page.push(row)? {
                 break 'full;
             }
@@ -2231,12 +2243,16 @@ mod tests {
             "kind": "node", "label": "Claim",
             "links": [{"to": "documents/gone", "relation": "cites"}],
         });
+        let save = json!({"kind": "workspace", "sequence": 1});
         for operation in [
             json!({"op": "add", "workspace": WS, "entries": [
                 {"kind": "item", "target": "documents/gone"},
             ]}),
             json!({"op": "propose", "workspace": WS, "draft": draft}),
             json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": draft}),
+            // The layer of a save can have gone since, too (g12).
+            json!({"op": "propose", "workspace": WS, "draft": save}),
+            json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": save}),
         ] {
             let sent = request("r1", operation);
             let hash = call(&sent).request_hash;

@@ -19,6 +19,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A save of a workspace is a proposal (g12). `propose` and `revise` take a draft
+  of kind `workspace` that names the event its proposer read, and HADES fills in
+  the name, the purpose, the notes and the entries. A workspace that changed
+  after that event is refused, and so is one past the size of a save, or a
+  database without the collections and the graph of a save. `proposals` shows
+  the first 100 entry ids of a save and their count, and `state` shows its name
+  and count. No operation commits one yet.
 - `config/schemas/home.yaml` declares saved workspaces (g12): the collections
   `saved_workspaces`, `saved_holds_edges` and `saved_workspace_embeddings`, and
   the graph `workspace_graph`. It also declares `notes_nodes`, because a note can
@@ -28,10 +35,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   skips the collections and graphs that exist and writes only `hades_schema`
   rows.
 - A workspace shows `saved` and `changed_since_save` (g12), in `list` and in
-  `state`: what its last save left, and whether a rename or a change of an item
-  or a note came after what that save holds. Pins, proposals, a discard and a
-  restore do not count. Both are null until a workspace is saved, and no
-  operation saves one yet.
+  `state`: what its last save left, and whether a rename, or an add, a change or
+  a removal of an item or a note, came after what that save holds. Pins,
+  proposals, a discard and a restore do not count. Both are null until a
+  workspace is saved, and no operation saves one yet.
 - `commit` of a workspace proposal (g8), held for the credential that owns the
   database: it writes the note and its links, or the one link, to the authored
   graph the draft names, everything or nothing in one transaction. Each row holds

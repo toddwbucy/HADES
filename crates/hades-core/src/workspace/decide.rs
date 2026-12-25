@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::draft::{Draft, DraftStatement, EdgeDraft, NodeDraft, save_not_recorded};
+use super::draft::{Draft, DraftStatement, EdgeDraft, NodeDraft, save_not_committed};
 use super::model::*;
 use super::proposals::{Proposal, check_pending, copy_entry};
 use super::store::{Prepared, Tx, db_error, fetch_or_empty, json_error, missing, number};
@@ -55,7 +55,7 @@ impl Draft {
         match self {
             Self::Node(node) => node.rows(proposal, committed_by, stamp),
             Self::Edge(edge) => edge.rows(proposal, stamp),
-            Self::Workspace(_) => Err(save_not_recorded()),
+            Self::Workspace(_) => Err(save_not_committed()),
         }
     }
 
@@ -68,6 +68,7 @@ impl Draft {
         Ok(Prepared {
             writes: vec![nodes, edges],
             reads: vec!["documents".into(), "codebase_files".into()],
+            save: None,
         })
     }
 }
@@ -205,7 +206,7 @@ impl Tx {
         self.check_ends(&proposal).await?;
         self.check_evidence(&proposal).await?;
         let rows = graph_rows(&proposal, &self.call.caller, &self.at)?;
-        let (nodes, edges) = kg_names(proposal.draft.graph().ok_or_else(save_not_recorded)?)?;
+        let (nodes, edges) = kg_names(proposal.draft.graph().ok_or_else(save_not_committed)?)?;
         let tables = [(nodes, rows.nodes), (edges, rows.edges)];
         for (collection, rows) in &tables {
             self.check_free(id, collection, rows).await?;
