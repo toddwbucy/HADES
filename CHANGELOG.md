@@ -24,6 +24,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the neighbors of a node are at most 600 nodes together. Levels far above the
   open one are forgotten to make room, and an add that still does not fit changes
   nothing. No page uses the script yet.
+- The places of the map's nodes (g11, s57): `web/map-layout.js` puts each node of
+  a level by its name and a fixed number of layout passes, so the same names give
+  the same picture, and nodes added later move none. Neighbors from elsewhere
+  stand just outside the level's square. No page uses the script yet.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
