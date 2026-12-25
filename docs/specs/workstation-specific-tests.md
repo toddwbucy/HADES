@@ -130,8 +130,14 @@ It proves what the fakes in `scripts/tests/backup_fakes.py` cannot:
   only an account that it made.
 - After a restore that was cut off before its comparison, a run leaves the earlier
   backup of that name in place and reports the name as failed.
-
-A vector index is not part of it.
+- A database that is deleted keeps its last backup and its export, and neither a run
+  nor `check` fails for it.
+- A database made in the order that `hades user add` uses is backed up although the
+  shared account cannot read it. Its restore brings the mark back and is closed to its
+  owner too, until root grants access. The contract makes that database itself: it
+  does not run the `hades` binary.
+- A vector index over 256 small vectors comes back under its name, is trained again by
+  the server and answers a search.
 
 `arangodump` and `arangorestore` must match the server. With `--arangod` they are
 taken from the folder of that binary, or from the `bin` folder beside it, and the

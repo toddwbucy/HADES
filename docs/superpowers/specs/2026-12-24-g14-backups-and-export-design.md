@@ -162,7 +162,7 @@ Then the operator looks at the copy and swaps by hand. There are two ways, both 
 - **Keep the copy.** Grant its owner `rw`. Point the client's `default_db` at the new name. Restart the daemon. The damaged database stays until the operator drops it. No moment without data. This is the one I would use.
 - **Keep the name.** Drop the damaged database by hand, as root, on ArangoDB's socket. Restore again with `--as` set to the old name. Grant the owner.
 
-A g7 user database carries its owner mark inside it, so the mark comes back with the restore. `hades user transfer` (s35) can then hand the copy to its user.
+A g7 user database carries its owner mark inside it, so the mark comes back with the restore. `hades user transfer` (s35) can then hand the copy to its user. (Changed in the build: [section 10](#10-changes-made-in-the-build).)
 
 ### 7. How a failure is seen
 
@@ -216,6 +216,8 @@ Run on the backend host by the controller, after the build, with the owner's wor
 The text above is as it was approved. What was built differs here:
 
 - **The last copy of a deleted database stays (section 5 and the setting `HADES_BACKUP_KEEP_GONE_DAYS`).** The owner's choice of 2026-12-25. When a database is deleted, its newest good backup and its export stay until a person removes them. Its older backups still go 30 days after the newest good one was made. A run and the check name each such database with the date of the kept backup. That is information and no failure. Why: on a new or an empty server, a run could not tell "deleted on purpose" from "not restored yet", and after one night it deleted last copies. The cost: disk for one backup and one export of each deleted database, and private data that stays until somebody removes it. The runbook says how.
+- **`hades user transfer` does not hand a copy to its user (section 6).** The command, as s35 built it, opens only a database that the clients file or a record of its own names. A copy has a new name. The operator sets the owner's grant by hand, and the mark in the copy then agrees with the clients file.
+- **A vector index does come back from a restore (open under "Not verified").** CI shows it on a small collection: the index has its old name, the server trains it again, and it answers a search. The time on a large collection is not measured.
 
 ## Decisions for Todd
 

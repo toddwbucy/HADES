@@ -51,7 +51,10 @@ private database is as private as the database.
 
 **Who can do what in ArangoDB.** The nightly job logs in as its own account,
 `hades_backup`, on ArangoDB's own socket and not through the proxies. That
-account has `ro` on every database, also on ones made later, and nothing else.
+account has `ro` on every database, also on ones made later, and nothing else. So it
+also reads the private database of a user that [`hades user`](../../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+made, which the shared account `hades` cannot. No `hades user` command changes its
+grants, as long as no entry of the clients file names it.
 The contract in CI shows ArangoDB refusing a write from it. Its password is in
 `/etc/hades/backup-password`, which only root can read, and is never on a
 command line. A restore logs in as ArangoDB's root user, and only a person runs
@@ -361,6 +364,11 @@ about four weeks the last backup of the real one is gone. Nothing warns of this.
 restore first, and [copy the backup out](#keep-a-backup-for-longer) when a name was
 made again by mistake.
 
+**A backup whose manifest cannot be read** is kept, because it may be the last
+one. `status.json` names it under `prune_errors`. Each night's run exits 1 until
+you repair it or move it out of the backup folder. For a database that is gone,
+it also holds back the removal of that database's older backups.
+
 #### Keep a backup for longer
 
 **A second good run on the same UTC date removes the first of that date.** So a
@@ -385,11 +393,6 @@ diff -r /var/backups/hades/runs/20261225T091500Z/alpha_kb /srv/hades-kept/202612
 To use it later, copy it back to `runs/<run id>/<database>` under its old run id.
 Make the run folder again with mode 0700 if it is gone. Restore from it before the
 next run, which may delete it again.
-
-**A backup whose manifest cannot be read** is kept, because it may be the last
-one. `status.json` names it under `prune_errors`. Each night's run exits 1 until
-you repair it or move it out of the backup folder. For a database that is gone,
-it also holds back the removal of that database's older backups.
 
 ### Remove the last copy of a deleted database
 
@@ -602,6 +605,16 @@ Look for:
 - `warnings`: a vector index that did not come back is named here and is no
   failure. The vectors are there, and the index can be built from them.
 
+A [vector index](../../deploy/systemd/README.md#vector-index) comes back under its old
+name. ArangoDB trains it again by itself, so for a short time it is there and not ready.
+In CI, on 256 small vectors, that took under a second or two. How long it takes on a
+large collection is not measured. Until then a search compares every vector, and over
+100,000 vectors it is refused. The restore does not wait for the training and does not
+report it. Once you may read the copy ([4.4](#44-look-at-the-copy)), `hades db
+index-status` shows the state. If the index is missing or stays unusable,
+`hades db create-index`, run on the restored database with a login that has `rw` on
+it, builds it.
+
 **Who can open the copy, at each point:**
 
 | Point | Who |
@@ -703,8 +716,15 @@ rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"g
 
 There are two ways. Prefer the first: the data is there at every moment.
 
-`hades user transfer` will hand a copy to its user. That command does not exist
-yet: it arrives with s35. Until then, set the grants by hand as below.
+**A database that [`hades user`](../../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+made** comes back with its [mark](../mcp-deployment.md#the-mark), which names its
+owner at the time of that backup. No grant comes back: the restore sets `none` for
+every account, the owner's too, and `none` for `hades` is what such a database needs.
+So set the owner's grant by hand as below. `hades user transfer` cannot do it for a
+copy: it opens only a database that the clients file or a record of its own names, and
+the copy has a new name. If the database went to another user after that backup, the
+mark names the old one. `hades user list` then says so, and root sets `owner` in the
+mark to the user who has it now.
 
 **Keep the copy.** The client moves to the new name.
 
@@ -783,7 +803,10 @@ old name. Between the two there is no such database.
    systemctl start hades-daemon
    ```
 
-After either way, [check the grants](../mcp-deployment.md#check-the-grants).
+After either way, [check the grants](../mcp-deployment.md#check-the-grants). For a
+user's database, `hades user list` does that, and `differs` must be empty for this
+user. After "Keep the copy" it names the owner's grant on the damaged database until
+you have closed that one.
 
 ### Remove a database by hand
 
@@ -880,6 +903,10 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
   the mark, stop: the restore ended well, or a person kept the copy. Check 3 stays as
   it is, or see the first point for an empty copy that was not closed. Then remove it,
   and do the restore again.
+- **The database of a user that `hades user remove` removed.** The first command of
+  check 2 names its record, `/etc/hades/users/<database>.left.json`, and only that. In
+  place of check 4, that record names the removed user. After the delete, remove the
+  record too, or `hades user list` goes on naming the database.
 
 Only when every check is met: put the name in place of `<name-to-remove>`, and read
 it once more. As it stands here the line is a syntax error and does nothing.
@@ -911,11 +938,13 @@ databases could take a name before its restore.
    leave out each command that restarts the daemon or the viewer.
 
    Bring back your own copies of the files in `/etc/hades`, in place of the ones
-   that the page makes, and of the drop-ins. Leave `/etc/hades/backup-password`
+   that the page makes, and of the drop-ins. The users folder is one of them, with
+   its password files and records. Leave `/etc/hades/backup-password`
    out: step 4 makes a new one.
 3. **Make the accounts,** before you restore, so that each restore closes its
-   database to them. `hades user` will do this. It does not exist yet: it arrives
-   with s35. By hand, as ArangoDB's root user on ArangoDB's own socket:
+   database to them. Do not use `hades user add` for a user whose database you
+   restore: it makes a new, empty database, and it refuses a name that the clients
+   file holds already. By hand, as ArangoDB's root user on ArangoDB's own socket:
 
    - `hades` you made in step 2 of the installation page. Its password must be the
      one in `/etc/hades/daemon.conf`.
@@ -986,7 +1015,9 @@ databases could take a name before its restore.
 
    `rw` is what the installation page gives `hades` on every new database. Write
    `ro` for one that `hades` may only read. Give `hades` nothing on a client's own
-   database. Then [check the grants](../mcp-deployment.md#check-the-grants).
+   database. Then [check the grants](../mcp-deployment.md#check-the-grants). For the
+   users that `hades user` made, run `hades user list`: `differs` must be empty for
+   each. It also tries the password in each password file.
 8. **Start the daemon,** last. If `HADES_DATABASE` is `_system`, there is nothing to
    make: it exists on every server, and is never made or seeded by hand. If it
    names another database, and that one was in no backup, make it now with the two

@@ -1141,6 +1141,8 @@ read, and both would want port 8088 on the tunnel's local end.
   file under `unfinished-restores/` marks a restore that did not end well. No run
   backs that database up or deletes its older backups while the mark is there.
 - **Who can read them.** Only root. Folders are `0700` and files `0600`.
+- **After a database is deleted.** Its newest good backup and its export stay until a
+  person removes them. That holds for the database of a removed user too.
 - **Runbook.** Install, daily use, restore and the drill are in
   [Backups and restore on the backend host](../../docs/operations/backend-backup-restore.md).
 
