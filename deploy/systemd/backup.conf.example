@@ -1,0 +1,38 @@
+# HADES backup settings (s33). Copy to /etc/hades/backup.conf and edit.
+# The hades-backup script reads this file itself; systemd does not load it.
+# This file holds no secret: it names where the password file is, and a notify
+# command keeps any token of its own somewhere else.
+# Root owns it and nobody else may write it (mode 0644), because
+# HADES_BACKUP_NOTIFY is a command that runs as root. The script refuses a file
+# that others can write, and then the alert runs no command.
+# A line is a bare KEY=value: no "export" and no comment after a value.
+# Every value below is the default.
+
+# Where everything is written. Changing it also needs a drop-in for the backup unit.
+HADES_BACKUP_DIR=/var/backups/hades
+# ArangoDB's own socket, not a proxy.
+HADES_BACKUP_SOCKET=/run/arangodb3/arangodb.sock
+# The read-only ArangoDB account, made by "hades-backup init-account".
+HADES_BACKUP_USER=hades_backup
+# The file with that account's password: root, mode 0600.
+HADES_BACKUP_PASSWORD_FILE=/etc/hades/backup-password
+# Days kept: the newest good backup of each.
+HADES_BACKUP_KEEP_DAILY=7
+# Weeks kept: the newest good backup of each.
+HADES_BACKUP_KEEP_WEEKLY=4
+# Days a database's backups are kept after it is gone.
+HADES_BACKUP_KEEP_GONE_DAYS=30
+# Hours after which the check calls a backup stale.
+HADES_BACKUP_MAX_AGE_HOURS=36
+# Free space, in GiB, needed to start a run.
+HADES_BACKUP_MIN_FREE_GIB=10
+# 1 refuses to run unless the backup folder is a mount point; 0 allows any folder.
+HADES_BACKUP_REQUIRE_MOUNT=1
+# 1 keeps vectors in the plain export; 0 leaves them out. A backup always has them.
+HADES_BACKUP_EXPORT_VECTORS=0
+# Time limit, in minutes, for one database's dump.
+HADES_BACKUP_DUMP_TIMEOUT_MIN=120
+# The command the alert runs, with one line on its stdin. Unset by default: a
+# failure then shows only on this host.
+# It is split into words as a shell would split them, and no shell runs it.
+# HADES_BACKUP_NOTIFY=/usr/local/bin/notify-owner

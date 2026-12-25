@@ -1,0 +1,70 @@
+# hades-backup: the nightly backup of every ArangoDB database, as a system unit
+# (s33). hades-backup.timer starts it. It dumps each database into
+# /var/backups/hades, writes a plain export beside it and prunes old backups.
+# hades-backup-check.timer looks for a fresh backup each morning, and
+# hades-backup-alert@ speaks when either unit fails.
+#
+# It talks to ArangoDB's own socket, /run/arangodb3/arangodb.sock, and not to
+# the proxies: the backup has to run when they or the daemon are what is broken.
+# It logs in as hades_backup, which can read every database and write none.
+#
+# It runs as root, because a backup of a private database is as private as the
+# database and only root may read it. The account's password is in
+# /etc/hades/backup-password, root 0600, made by "hades-backup init-account".
+# /etc/hades/backup.conf holds the settings and no secret; see
+# backup.conf.example.
+#
+# The backup folder has to exist before the first run: root, mode 0700, and by
+# default a mount point of its own. A HADES_BACKUP_DIR other than
+# /var/backups/hades also needs a drop-in here for RequiresMountsFor= and
+# ReadWritePaths=, because this unit cannot read them from the settings file.
+#
+# The script goes to /usr/local/bin/hades-backup. The units:
+#
+#   install -m 0644 hades-backup*.service hades-backup*.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now hades-backup.timer hades-backup-check.timer
+
+[Unit]
+Description=HADES backup of every ArangoDB database
+Documentation=https://github.com/toddwbucy/HADES
+# Order only (s33): a backup does not start a server that a person stopped.
+After=arangodb3.service
+# Waits for the backup disk's mount. The script itself refuses an unmounted one.
+RequiresMountsFor=/var/backups/hades
+# Any exit but 0, and a timeout, starts the alert: a partial run is a failure (s33).
+OnFailure=hades-backup-alert@%n.service
+
+# No PrivateUsers= (s33): the script checks who owns every folder from / to the
+# backup folder, and in a private user namespace they would read as nobody.
+[Service]
+Type=oneshot
+# No EnvironmentFile= for /etc/hades/backup.conf (s33): systemd would load it
+# without looking at its owner or mode, and the environment wins over the file
+# in the script, which would pass by the script's refusal of a file that others
+# can write. The script reads the file itself.
+ExecStart=/usr/local/bin/hades-backup run
+# Everything written is for root alone (s33).
+UMask=0077
+# The databases are serving while this reads them; yield to that work (s33).
+Nice=10
+IOSchedulingClass=idle
+# A oneshot has no time limit by default. One hung run would stay active, so no
+# later night would start and nothing would fail (s33).
+TimeoutStartSec=6h
+
+# This runs as root (s33). It needs to read the password file, open ArangoDB's
+# Unix socket, run arangodump and write under the backup folder, and no more.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# A Unix socket in the file system still connects, and nothing that is read
+# here can be sent anywhere (s33).
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+# The one place ProtectSystem=strict leaves writable (s33).
+ReadWritePaths=/var/backups/hades
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-backup
