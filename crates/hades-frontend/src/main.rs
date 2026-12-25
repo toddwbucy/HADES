@@ -10,7 +10,10 @@
 
 mod assemble;
 mod backend_process;
+mod channel;
 mod contract;
+mod packet;
+mod pairing;
 mod payload;
 mod reading;
 mod server;
