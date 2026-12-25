@@ -12,14 +12,20 @@ mod access;
 mod assemble;
 mod backend_process;
 mod calls;
+mod channel;
+mod claude_setup;
 mod contract;
+mod hook;
 // Nothing outside its tests calls the client yet. Task 9 of g13 step 1, the
 // mapper's `map` command, is its first caller and removes this allow.
 #[allow(dead_code)]
 mod mcp_client;
+mod packet;
+mod pairing;
 mod payload;
 mod reading;
 mod server;
+mod settings_edit;
 mod transport_limits;
 
 use anyhow::Result;
