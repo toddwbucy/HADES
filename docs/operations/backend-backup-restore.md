@@ -344,10 +344,14 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
   they hold everything that was in the database.
 - Before those older backups go, the run reads the newest one in full. If it does not
   match its manifest, all the older ones stay, also when one of them is whole. Each run
-  then exits 1 and names the newest one under `prune_errors`. Try the older ones with `verify --run <run id>`. When one of them is
-  whole, move the damaged folder out of the backup folder. If none is whole, copy out
-  what you want to keep, look at the export, which may still be good, and then
+  then exits 1 and names the newest one under `prune_errors`. Try the older ones with
+  `verify --run <run id>`. When one of them is whole, move the damaged folder out of
+  the backup folder. If none is whole, copy out what you want to keep, look at the
+  export, which may still be good, and then
   [remove them all](#remove-the-last-copy-of-a-deleted-database).
+- That read happens only when older backups are about to go. Before that, no run reads
+  the kept backup of a gone database, and damage to it is not reported. To look
+  earlier, run `hades-backup verify --database <name>`, which reads the newest good one.
 - Nothing is deleted under a name with a mark in `unfinished-restores`
   ([4.3](#43-if-it-stopped)).
 
