@@ -6,29 +6,31 @@
 //!
 //! Every text of a stored row is cut by the query that reads it, and a stored
 //! number comes back only when it is one, because any client with an entry can
-//! store rows. A cut must not make two rows look like one
-//! to a cursor: so the queries order by the cut name and then by the key, and the
-//! cursor carries exactly those two.
+//! store rows. A cut must not make two rows look like one to a cursor: so the
+//! queries order by the value as it was cut or checked, and then by the key, and
+//! the cursor carries exactly those two.
 //!
 //! A call takes several queries, and the map can change between them. So a last
-//! query looks at the map again, and [`verdict`] says whether the reply stands.
+//! query looks at the map again, and [`verdict`] says whether the reply stands. A
+//! database with no map has no summary that could be old, and no last look.
 
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
 use super::model::{
-    Asked, Counts, Cursor, Group, Part, add_reading, check, file_child, folder_child, may_be_group,
-    place_json,
+    Asked, CURSOR_REFUSED, Counts, Cursor, Group, Part, add_reading, check, file_child,
+    folder_child, is_edge, may_be_group, place_json,
 };
 use super::overview_aql::{
-    Held, above_query, collections_page, counts_query, files_page, folders_page, group_query,
-    home_key, last_look, readings_query,
+    FIGURES, Held, Inside, MOST_WHOLE, PASSAGES, SYMBOLS, above_query, collections_page,
+    counts_query, files_page, folders_page, group_query, home_key, inside_page, last_look,
+    readings_query, rows_page,
 };
 use super::pass::{self, CODE_FILES, DOCUMENTS, Query, READINGS};
 use super::{
     GROUPS, HELD_ELSEWHERE, LINKS, MAX_FOLDERS, OVERVIEW_TRIES, OverviewParams, RESPONSE_BYTES,
-    RESPONSE_ROWS, SERVER_BYTES, WATCHED,
+    RESPONSE_ROWS, SCAN_ROWS, SERVER_BYTES, WATCHED, relations,
 };
 use crate::db::crud::CollectionInfo;
 use crate::db::query::{self, FoldLimits};
@@ -64,6 +66,18 @@ pub async fn overview(pool: &ArangoPool, params: OverviewParams) -> Result<Overv
     )))
 }
 
+/// What the first two reads of a try gave.
+struct Look {
+    /// Every collection of the database.
+    there: Vec<CollectionInfo>,
+    held: Held,
+    /// The answer to [`group_query`], null in a database without `home_folders`.
+    found: Value,
+    /// Without one the database is grouped by its collections.
+    has_map: bool,
+    fresh: Freshness,
+}
+
 /// Read the group once. `None` when the map changed meanwhile and what was read
 /// cannot be shown.
 async fn attempt(
@@ -72,18 +86,18 @@ async fn attempt(
     last: bool,
 ) -> Result<Option<Overview>, HandlerError> {
     let there = pass::collections(pool).await.map_err(read_error)?;
+    // A name of a request reaches a statement only from here on: it is the name of
+    // a collection that is there and may be shown.
     if let Group::Collection(name) = &asked.group {
         let shown = |c: &CollectionInfo| c.name == *name && may_be_group(name, is_edge(c));
-        return Err(if there.iter().any(shown) {
-            not_opened(&asked.group)
-        } else {
-            invalid(
+        if !there.iter().any(shown) {
+            return Err(invalid(
                 "group",
                 "this database shows no group of that name. A group is a folder, a file that \
                  was read, or a collection"
                     .into(),
-            )
-        });
+            ));
+        }
     }
 
     let held = Held {
@@ -96,56 +110,59 @@ async fn attempt(
     } else {
         Value::Null
     };
-    // The first batch of the map makes the row of the home folder.
-    let has_map = found["root"].as_u64().unwrap_or(0) > 0;
+    let look = Look {
+        there,
+        held,
+        // The first batch of the map makes the row of the home folder.
+        has_map: found["root"].as_u64().unwrap_or(0) > 0,
+        fresh: Freshness::of(&found),
+        found,
+    };
     match &asked.group {
-        Group::Top if !has_map => Err(not_opened(&asked.group)),
-        Group::Folder(_) | Group::File(_) if !has_map || found["own"].is_null() => {
-            Err(HandlerError::NodeNotFound(asked.group.id()))
+        Group::Folder(_) | Group::File(_) if !look.has_map || look.found["own"].is_null() => {
+            return Err(HandlerError::NodeNotFound(asked.group.id()));
         }
-        Group::File(_) if found["own"]["read"] != true => Err(invalid(
-            "group",
-            format!(
-                "{} is mapped and was not read, so it holds nothing",
-                asked.group.id()
-            ),
-        )),
-        Group::File(_) | Group::Collection(_) => Err(not_opened(&asked.group)),
-        Group::Top | Group::Folder(_) => folder(pool, asked, &there, &held, &found, last).await,
+        // The document or code file that it was read into can be gone too. The
+        // file shows no reading then, and holds nothing.
+        Group::File(_) if look.found["holds"].is_null() => {
+            return Err(invalid(
+                "group",
+                format!(
+                    "{} is mapped and was not read, so it holds nothing",
+                    asked.group.id()
+                ),
+            ));
+        }
+        _ => {}
     }
-}
-
-/// The refusal of a group that exists and that the next change opens (g11, s55).
-/// It is an error, so that nobody reads it as a group that holds nothing.
-fn not_opened(group: &Group) -> HandlerError {
-    HandlerError::ServiceError(format!(
-        "graph_overview opens the folders of a home map, and not yet this group: {}",
-        group.id()
-    ))
-}
-
-/// The top of a map, or one of its folders.
-async fn folder(
-    pool: &ArangoPool,
-    asked: &Asked,
-    there: &[CollectionInfo],
-    held: &Held,
-    found: &Value,
-    last: bool,
-) -> Result<Option<Overview>, HandlerError> {
-    let mut fresh = Freshness::of(found);
-    if asked.states.is_some() && fresh.current.is_none() {
+    if asked.states.is_some() && !(look.has_map && look.fresh.current.is_some()) {
         return Err(HandlerError::Conflict(
             "state keeps folders by the stored summary, and this database has none yet".into(),
         ));
     }
+    if look.has_map {
+        return in_map(pool, asked, look, last).await;
+    }
+    Ok(Some(Overview {
+        reply: page(pool, asked, &look, Vec::new()).await?,
+        wants_pass: false,
+    }))
+}
 
-    let read = match above(pool, asked, found).await? {
-        Some(above) => Some(page(pool, asked, there, held, found, &fresh, above).await?),
+/// A group of a database with a map.
+async fn in_map(
+    pool: &ArangoPool,
+    asked: &Asked,
+    look: Look,
+    last: bool,
+) -> Result<Option<Overview>, HandlerError> {
+    let read = match above(pool, asked, &look.found).await? {
+        Some(above) => Some(page(pool, asked, &look, above).await?),
         None => None,
     };
-    let now = one(pool, last_look(held)).await?;
-    match verdict(found, &now, read.is_some(), last) {
+    let now = one(pool, last_look(&look.held)).await?;
+    let mut fresh = look.fresh;
+    match verdict(&look.found, &now, read.is_some(), last) {
         Verdict::Stands => {}
         Verdict::Old => fresh.outdate(),
         Verdict::Again | Verdict::Nothing => return Ok(None),
@@ -163,7 +180,7 @@ async fn folder(
     reply["summary"] = fresh.to_json();
     Ok(Some(Overview {
         reply,
-        wants_pass: fresh.wants_pass(held.groups && held.links),
+        wants_pass: fresh.wants_pass(look.held.groups && look.held.links),
     }))
 }
 
@@ -208,55 +225,146 @@ fn verdict(found: &Value, now: &Value, complete: bool, last: bool) -> Verdict {
 async fn page(
     pool: &ArangoPool,
     asked: &Asked,
-    there: &[CollectionInfo],
-    held: &Held,
-    found: &Value,
-    fresh: &Freshness,
+    look: &Look,
     mut above: Vec<(String, String)>,
 ) -> Result<Value, HandlerError> {
-    let counts = Counts::from_list(&found["counts"]);
+    let parts = parts(asked, look);
+    // A file that was read again can hold another kind of rows than the page before.
+    if let Some(cursor) = &asked.after
+        && !parts.contains(&cursor.part)
+    {
+        return Err(invalid("after", CURSOR_REFUSED.into()));
+    }
+    let found = &look.found;
+    let by_collection = asked.group == Group::Top && !look.has_map;
+    // First, because the definitions of the graphs are the largest thing that a
+    // call holds, and they are dropped before the children are read.
+    let links = if by_collection {
+        Some(links(pool, &look.there, asked.link_limit).await?)
+    } else {
+        None
+    };
+
     let top = ("top".to_owned(), pool.database().to_owned());
-    let mut group = if let Group::Folder(key) = &asked.group {
+    let mut outside = Vec::new();
+    let (mut group, total) = match &asked.group {
+        Group::Top if by_collection => {
+            outside = groups_of(&look.there)
+                .map(|name| (name.to_owned(), None))
+                .collect();
+            let group = json!({"id": top.0, "kind": "top", "name": top.1});
+            (group, Some(outside.len() as u64))
+        }
+        Group::Top | Group::Folder(_) => {
+            // Files are kept by their state, and a collection has none.
+            if asked.group == Group::Top && asked.states.is_none() {
+                outside = outside_the_map(pool, look).await?;
+            }
+            let counts = Counts::from_list(&found["counts"]);
+            let group = if let Group::Folder(key) = &asked.group {
+                folder_of(key, &found["own"], counts.as_ref())
+            } else {
+                let mut group = json!({"id": top.0, "kind": "top", "name": top.1});
+                if let Some(counts) = counts {
+                    group["counts"] = counts.to_json();
+                }
+                group
+            };
+            let rows = |of: &str| found[of].as_u64().unwrap_or(0);
+            let total = rows("folders") + rows("files") + outside.len() as u64;
+            (group, Some(total))
+        }
+        Group::File(_) => {
+            let (id, counts) = reading_row(&found["holds"]).map_err(read_error)?;
+            let mut group = file_child(&found["own"]);
+            add_reading(&mut group, &id, counts);
+            let [passages, symbols, figures] = counts;
+            let total = if parts.contains(&Part::Symbols) {
+                symbols
+            } else {
+                passages + figures
+            };
+            (group, Some(total))
+        }
+        Group::Collection(name) => {
+            let rows = if look.has_map && is_read_into(name) {
+                look.counted_outside(name)
+            } else {
+                Some(count(pool, &[name]).await?[0])
+            };
+            (collection_child(name, rows), rows)
+        }
+    };
+    if asked.group != Group::Top {
         above.push(top);
         above.reverse();
-        folder_of(key, &found["own"], counts.as_ref())
-    } else {
-        let mut group = json!({"id": top.0, "kind": "top", "name": top.1});
-        if let Some(counts) = counts {
-            group["counts"] = counts.to_json();
-        }
-        group
-    };
+    }
     let (place, groups) = place_json(&above);
     group["place"] = place;
 
-    // Files are kept by their state, and a collection has none.
-    let outside = if asked.group == Group::Top && asked.states.is_none() {
-        outside_the_map(pool, there, found, fresh).await?
-    } else {
-        Vec::new()
-    };
-    let total = found["folders"].as_u64().unwrap_or(0)
-        + found["files"].as_u64().unwrap_or(0)
-        + outside.len() as u64;
-    let (children, more) = children(pool, asked, held, fresh.current, &outside).await?;
+    let (mut children, more) = children(pool, asked, look, parts, &outside).await?;
+    if by_collection {
+        // Only those of the page are counted.
+        let names: Vec<&str> = children.iter().filter_map(|c| c["id"].as_str()).collect();
+        let counts = count(pool, &names).await?;
+        for (child, rows) in children.iter_mut().zip(counts) {
+            child["counts"] = json!({"rows": rows});
+        }
+    }
 
-    let order = match asked.group {
-        Group::Top => "folders, then files, then collections, each by name",
-        _ => "folders, then files, each by name",
+    let order = match (&asked.group, parts) {
+        (Group::Top, _) if by_collection => "collections by name",
+        (Group::Top, _) => "folders, then files, then collections, each by name",
+        (Group::Folder(_), _) => "folders, then files, each by name",
+        (Group::File(_), [Part::Symbols]) => "symbols by line",
+        (Group::File(_), _) => "passages in order, then figures by page",
+        (Group::Collection(_), _) => "rows by key",
     };
     let mut reply = json!({
         "database": pool.database(),
-        "grouping": "map",
-        "children_total": total,
+        "grouping": if look.has_map { "map" } else { "collection" },
         "order": order,
         "more": more,
     });
+    if let Some(total) = total {
+        reply["children_total"] = json!(total);
+    }
     // Moved in. `json!` would copy them, and hold the page twice.
     reply["group"] = group;
     reply["groups"] = groups;
     reply["children"] = Value::Array(children);
+    if let Some((links, total)) = links {
+        reply["links"] = Value::Array(links);
+        reply["links_total"] = json!(total);
+    }
     Ok(reply)
+}
+
+/// What the group holds, one part after the other.
+fn parts(asked: &Asked, look: &Look) -> &'static [Part] {
+    match &asked.group {
+        Group::Top if !look.has_map => &[Part::Collections],
+        Group::Top => &[Part::Folders, Part::Files, Part::Collections],
+        Group::Folder(_) => &[Part::Folders, Part::Files],
+        // The third value says that a code file was found.
+        Group::File(_) if look.found["holds"][2] == true => &[Part::Symbols],
+        Group::File(_) => &[Part::Passages, Part::Figures],
+        Group::Collection(_) => &[Part::Rows],
+    }
+}
+
+/// The first relations of a database with no map, and how many there are.
+async fn links(
+    pool: &ArangoPool,
+    there: &[CollectionInfo],
+    limit: usize,
+) -> Result<(Vec<Value>, usize), HandlerError> {
+    let graphs = relations::graphs(pool).await.map_err(read_error)?;
+    let relations = relations::relations(graphs, there);
+    let names: Vec<&str> = relations.iter().map(|r| r.name(there)).collect();
+    let counts = count(pool, &names).await?;
+    let total = relations.len();
+    Ok((relations::links(relations, &counts, there, limit)?, total))
 }
 
 // ---------------------------------------------------------------------------
@@ -346,8 +454,8 @@ impl Freshness {
 /// not lead home.
 ///
 /// It follows `parent`, which is one value, and not the containing edges: two edges
-/// that end at one folder would make a walk fan out. More than 16
-/// folders take more than one query, so a folder that is moved meanwhile can give
+/// that end at one folder would make a walk fan out. More folders than one query
+/// climbs take more than one, so a folder that is moved meanwhile can give
 /// a way that never was. [`verdict`] finds that, and also when this gives `None`.
 async fn above(
     pool: &ArangoPool,
@@ -355,7 +463,7 @@ async fn above(
     found: &Value,
 ) -> Result<Option<Vec<(String, String)>>, HandlerError> {
     let mut above = Above::default();
-    if asked.group == Group::Top {
+    if matches!(asked.group, Group::Top | Group::Collection(_)) {
         return Ok(Some(above.groups));
     }
     let mut next = found["own"]["parent"].as_str().map(str::to_owned);
@@ -421,14 +529,17 @@ struct Row {
 async fn children(
     pool: &ArangoPool,
     asked: &Asked,
-    held: &Held,
-    summary: Option<u64>,
+    look: &Look,
+    parts: &'static [Part],
     outside: &[(String, Option<u64>)],
 ) -> Result<(Vec<Value>, Option<String>), HandlerError> {
+    let held = &look.held;
     let folder = home_key(&asked.group);
     let states = asked.states.as_deref();
     let mut rows = Vec::new();
-    for (part, after) in parts_after(asked.after.as_ref()) {
+    // Where the page goes on when it looked at all the rows it may, and at no more.
+    let mut looked_up_to = None;
+    for (part, after) in parts_after(parts, asked.after.as_ref()) {
         // One more than the page holds tells whether there is a next one.
         let room = asked.limit + 1 - rows.len();
         if room == 0 {
@@ -436,7 +547,7 @@ async fn children(
         }
         rows.extend(match part {
             Part::Folders => {
-                let query = folders_page(folder, summary, states, after, room);
+                let query = folders_page(folder, look.fresh.current, states, after, room);
                 read(pool, query, room, folder_row).await?
             }
             Part::Files if held.has(FILES) => {
@@ -444,14 +555,29 @@ async fn children(
                 read(pool, query, room, file_row).await?
             }
             Part::Collections if !outside.is_empty() => {
-                let query = collections_page(outside, after, room);
+                let names: Vec<&str> = outside.iter().map(|(name, _)| name.as_str()).collect();
+                let query = collections_page(&names, after, room);
                 let names = read(pool, query, room, Ok).await?;
                 collection_rows(&names, outside)
+            }
+            Part::Symbols => inside(pool, look, &SYMBOLS, after, room).await?,
+            Part::Passages => inside(pool, look, &PASSAGES, after, room).await?,
+            Part::Figures => inside(pool, look, &FIGURES, after, room).await?,
+            Part::Rows => {
+                let name = asked.group.id();
+                let unread = look.has_map && is_read_into(&name) && held.has(READINGS);
+                let page = one(pool, rows_page(&name, unread, after, room)).await?;
+                if unread && page["looked"].as_u64() == Some(SCAN_ROWS.into()) {
+                    looked_up_to = page["last"].as_str().map(row_at);
+                }
+                collection_page_rows(&name, page).map_err(read_error)?
             }
             _ => Vec::new(),
         });
     }
-    let more = cut(&mut rows, asked.limit).map(|last| last.encode(&asked.group));
+    let more = cut(&mut rows, asked.limit)
+        .or(looked_up_to)
+        .map(|last| last.encode(&asked.group));
 
     let ids: BTreeSet<&str> = rows.iter().filter_map(|r| r.reading.as_deref()).collect();
     let holds: HashMap<String, [u64; 3]> = if ids.is_empty() {
@@ -459,7 +585,7 @@ async fn children(
     } else {
         let most = ids.len();
         let query = readings_query(&held.watched, &ids);
-        read(pool, query, most, reading_row)
+        read(pool, query, most, |row| reading_row(&row))
             .await?
             .into_iter()
             .collect()
@@ -478,11 +604,108 @@ async fn children(
 }
 
 /// The parts that a page reads, in order, and the cursor for the first of them.
-fn parts_after(after: Option<&Cursor>) -> impl Iterator<Item = (Part, Option<&Cursor>)> {
-    [Part::Folders, Part::Files, Part::Collections]
-        .into_iter()
+fn parts_after<'a>(
+    parts: &'static [Part],
+    after: Option<&'a Cursor>,
+) -> impl Iterator<Item = (Part, Option<&'a Cursor>)> {
+    parts
+        .iter()
+        .copied()
         .skip_while(move |part| after.is_some_and(|cursor| cursor.part != *part))
         .map(move |part| (part, after.filter(|cursor| cursor.part == part)))
+}
+
+/// The rows of one kind inside the document or code file that the opened file was
+/// read into.
+async fn inside(
+    pool: &ArangoPool,
+    look: &Look,
+    what: &'static Inside,
+    after: Option<&Cursor>,
+    room: usize,
+) -> Result<Vec<Row>, HandlerError> {
+    let id = look.found["holds"][0].as_str().unwrap_or_default();
+    match id.split_once('/') {
+        Some((_, owner)) if look.held.has(what.collection) => {
+            let query = inside_page(what, owner, after, room);
+            read(pool, query, room, |row| inside_row(what, row)).await
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// A symbol, a passage or a figure. A text or a place that the row does not have
+/// is left out.
+fn inside_row(what: &Inside, mut row: Value) -> Result<Row, ArangoError> {
+    let key = key_of(&row)?;
+    let at = whole(&row["at"]);
+    let mut child = json!({"id": format!("{}/{key}", what.collection), "kind": what.kind});
+    for (shown, _, _) in what.texts {
+        if row[shown].is_string() {
+            child[shown] = row[shown].take();
+        }
+    }
+    if !at.is_null() {
+        child[what.place_name] = at.clone();
+    }
+    Ok(Row {
+        at: Cursor {
+            part: what.part,
+            at,
+            key,
+        },
+        child,
+        reading: None,
+    })
+}
+
+/// A checked number as an integer. The server can write a whole number that is
+/// stored as a double in a form that JSON reads as one, and a cursor holds none.
+fn whole(value: &Value) -> Value {
+    match (value.as_i64(), value.as_f64()) {
+        (Some(whole), _) => json!(whole),
+        (None, Some(double)) if double.fract() == 0.0 && double.abs() <= MOST_WHOLE as f64 => {
+            json!(double as i64)
+        }
+        _ => Value::Null,
+    }
+}
+
+/// The rows of a page of a collection, from the answer to [`rows_page`]. A row
+/// without a text to name it has its key.
+fn collection_page_rows(collection: &str, mut page: Value) -> Result<Vec<Row>, ArangoError> {
+    let Value::Array(rows) = page["rows"].take() else {
+        return Err(ArangoError::Request(
+            "a page of a collection came without its rows".into(),
+        ));
+    };
+    rows.into_iter()
+        .map(|row| {
+            let key = key_of(&row)?;
+            let name = row["name"].as_str().unwrap_or(&key);
+            Ok(Row {
+                child: json!({"id": format!("{collection}/{key}"), "kind": "row", "name": name}),
+                at: row_at(&key),
+                reading: None,
+            })
+        })
+        .collect()
+}
+
+/// The place of a row of a collection, which is ordered by its key alone.
+fn row_at(key: &str) -> Cursor {
+    Cursor {
+        part: Part::Rows,
+        at: json!(key),
+        key: key.into(),
+    }
+}
+
+fn key_of(row: &Value) -> Result<String, ArangoError> {
+    row["key"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ArangoError::Request("a row of a group came without a key".into()))
 }
 
 /// Cut the rows to the page. Returns the place of its last row when some are left.
@@ -538,7 +761,7 @@ fn file_row(row: Value) -> Result<Row, ArangoError> {
 }
 
 /// `[id, document?, code file?, passages, symbols, figures]`
-fn reading_row(row: Value) -> Result<(String, [u64; 3]), ArangoError> {
+fn reading_row(row: &Value) -> Result<(String, [u64; 3]), ArangoError> {
     let id = row[0]
         .as_str()
         .ok_or_else(|| ArangoError::Request("a reading came without its id".into()))?;
@@ -548,72 +771,88 @@ fn reading_row(row: Value) -> Result<(String, [u64; 3]), ArangoError> {
     ))
 }
 
+/// A collection as a child or as the opened group.
+fn collection_child(name: &str, rows: Option<u64>) -> Value {
+    let mut child = json!({"id": name, "kind": "collection", "name": name});
+    if let Some(rows) = rows {
+        child["counts"] = json!({"rows": rows});
+    }
+    child
+}
+
 fn collection_rows(names: &[Value], outside: &[(String, Option<u64>)]) -> Vec<Row> {
-    let row = |(name, rows): &(String, Option<u64>)| {
-        let mut child = json!({"id": name, "kind": "collection", "name": name});
-        if let Some(rows) = rows {
-            child["counts"] = json!({"rows": rows});
-        }
-        Row {
+    names
+        .iter()
+        .filter_map(|name| outside.iter().find(|(known, _)| name == known))
+        .map(|(name, rows)| Row {
             at: Cursor {
                 part: Part::Collections,
                 at: json!(name),
                 key: name.clone(),
             },
-            child,
+            child: collection_child(name, *rows),
             reading: None,
-        }
-    };
-    names
-        .iter()
-        .filter_map(|name| outside.iter().find(|(known, _)| name == known))
-        .map(row)
+        })
         .collect()
 }
 
+/// The collections that may be shown as groups.
+fn groups_of(there: &[CollectionInfo]) -> impl Iterator<Item = &str> {
+    there
+        .iter()
+        .filter(|collection| may_be_group(&collection.name, is_edge(collection)))
+        .map(|collection| collection.name.as_str())
+}
+
+/// Whether the mapper reads files into this collection. Beside a map it holds only
+/// the rows that no mapped file was read into.
+fn is_read_into(collection: &str) -> bool {
+    [DOCUMENTS, CODE_FILES].contains(&collection)
+}
+
+impl Look {
+    /// The number of rows beside the map, which only a pass counts. Before the
+    /// first one nobody knows it.
+    fn counted_outside(&self, collection: &str) -> Option<u64> {
+        self.fresh.current?;
+        self.found["head"]["outside"][collection].as_u64()
+    }
+}
+
 /// The collections at the top that hold something outside the map, each with its
-/// number of rows.
-///
-/// `documents` and `codebase_files` show the rows that no mapped file was read
-/// into, which only a pass counts. Before the first one they show no number.
+/// number of rows, if that is known.
 async fn outside_the_map(
     pool: &ArangoPool,
-    there: &[CollectionInfo],
-    found: &Value,
-    fresh: &Freshness,
+    look: &Look,
 ) -> Result<Vec<(String, Option<u64>)>, HandlerError> {
+    let (read_into, names): (Vec<&str>, Vec<&str>) = groups_of(&look.there)
+        .filter(|name| !HELD_ELSEWHERE.contains(name))
+        .partition(|name| is_read_into(name));
     let mut outside = Vec::new();
-    let mut names = Vec::new();
-    for collection in there {
-        let name = collection.name.as_str();
-        if !may_be_group(name, is_edge(collection)) || HELD_ELSEWHERE.contains(&name) {
-            continue;
-        }
-        if name != DOCUMENTS && name != CODE_FILES {
-            names.push(name);
-            continue;
-        }
-        let counted = fresh
-            .current
-            .and_then(|_| found["head"]["outside"][name].as_u64());
-        if counted.or(found["rows"][name].as_u64()).unwrap_or(0) > 0 {
+    for name in read_into {
+        let counted = look.counted_outside(name);
+        let rows = counted.or(look.found["rows"][name].as_u64());
+        if rows.unwrap_or(0) > 0 {
             outside.push((name.to_owned(), counted));
         }
     }
-    for names in names.chunks(COLLECTIONS_AT_ONCE) {
-        let counts = one(pool, counts_query(names)).await?;
-        for (at, name) in names.iter().enumerate() {
-            let rows = counts[at].as_u64().unwrap_or(0);
-            if rows > 0 {
-                outside.push(((*name).to_owned(), Some(rows)));
-            }
+    for (name, rows) in names.iter().zip(count(pool, &names).await?) {
+        if rows > 0 {
+            outside.push(((*name).to_owned(), Some(rows)));
         }
     }
     Ok(outside)
 }
 
-fn is_edge(collection: &CollectionInfo) -> bool {
-    collection.collection_type != CollectionInfo::DOCUMENT_TYPE
+/// The number of rows of each of these collections, read in steps of
+/// [`COLLECTIONS_AT_ONCE`].
+async fn count(pool: &ArangoPool, names: &[&str]) -> Result<Vec<u64>, HandlerError> {
+    let mut counts = Vec::with_capacity(names.len());
+    for names in names.chunks(COLLECTIONS_AT_ONCE) {
+        let found = one(pool, counts_query(names)).await?;
+        counts.extend((0..names.len()).map(|at| found[at].as_u64().unwrap_or(0)));
+    }
+    Ok(counts)
 }
 
 // ---------------------------------------------------------------------------
@@ -625,7 +864,7 @@ async fn read<T: Send + 'static>(
     pool: &ArangoPool,
     (aql, bind): Query,
     most: usize,
-    take: fn(Value) -> Result<T, ArangoError>,
+    mut take: impl FnMut(Value) -> Result<T, ArangoError> + Send + 'static,
 ) -> Result<Vec<T>, HandlerError> {
     let limits = FoldLimits {
         batch_size: RESPONSE_ROWS,
@@ -682,8 +921,9 @@ fn read_error(source: ArangoError) -> HandlerError {
 mod tests {
     use serde_json::Map;
 
-    use super::super::PLACE_GROUPS;
-    use super::super::overview_aql::CLIMB_STEP;
+    use super::super::model::sent;
+    use super::super::overview_aql::{CLIMB_STEP, TITLE_CHARS};
+    use super::super::{AFTER_BYTES, CHILD_BYTES, PLACE_GROUPS, ROW_BYTES};
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
     use crate::service::handler_error_code;
@@ -897,7 +1137,7 @@ mod tests {
     #[test]
     fn a_page_goes_on_in_the_part_of_its_cursor() {
         let parts = |after: Option<&Cursor>| -> Vec<(Part, bool)> {
-            parts_after(after)
+            parts_after(&[Part::Folders, Part::Files, Part::Collections], after)
                 .map(|(part, after)| (part, after.is_some()))
                 .collect()
         };
@@ -1096,6 +1336,452 @@ mod tests {
             let error = overview(&mock.pool, params).await.unwrap_err();
             assert_eq!(handler_error_code(&error), code, "{group}");
             assert_eq!(error.to_string(), text, "{group}");
+        }
+    }
+
+    /// Call `overview` for a database with these collections, of which the ones in
+    /// `edges` hold edges. `replies` answer the requests after the first. Returns
+    /// what it answered, and the request and body of each of them.
+    async fn asked_of(
+        rows: &[&str],
+        edges: &[&str],
+        params: Value,
+        replies: Vec<Value>,
+    ) -> (Result<Overview, HandlerError>, Vec<(String, Value)>) {
+        let list = |names: &[&str], kind: u32| -> Vec<Value> {
+            names
+                .iter()
+                .map(|name| json!({"name": name, "type": kind}))
+                .collect()
+        };
+        let there = [list(rows, 2), list(edges, 3)].concat();
+        let replies = std::iter::once(json!({"result": there}))
+            .chain(replies)
+            .map(Reply::page)
+            .collect();
+        let mut mock = Mock::new(replies).await;
+        let answer = overview(&mock.pool, serde_json::from_value(params).unwrap()).await;
+        let mut events = Vec::new();
+        while let Ok(event) = mock.events.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.remove(0).0, "GET collection");
+        (answer, events)
+    }
+
+    fn rows(rows: Value) -> Value {
+        json!({"result": rows, "hasMore": false})
+    }
+
+    #[tokio::test]
+    async fn the_top_without_a_map_reads_relations_before_it_reads_children() {
+        let graphs = json!({"graphs": [{"name": "g", "edgeDefinitions": [
+            {"collection": "a_edges", "from": ["b"], "to": ["a"]},
+            {"collection": "b_edges", "from": ["a"], "to": ["a"]},
+        ]}]});
+        let replies = vec![
+            graphs,
+            rows(json!([[2, 5]])),
+            rows(json!(["a", "b"])),
+            rows(json!([[7]])),
+        ];
+        let params = json!({"limit": 1, "link_limit": 1});
+        let (answer, sent) = asked_of(
+            &["b", "a", "chunks", "embeddings"],
+            &["a_edges", "b_edges"],
+            params,
+            replies,
+        )
+        .await;
+        let answer = answer.unwrap();
+        assert!(!answer.wants_pass);
+        let after = row(Part::Collections, "a").at;
+        let after = Cursor {
+            key: "a".into(),
+            ..after
+        };
+        assert_eq!(
+            answer.reply,
+            json!({
+                "database": "fixture", "grouping": "collection",
+                "group": {"id": "top", "kind": "top", "name": "fixture", "place": []},
+                "groups": {},
+                "children": [
+                    {"id": "a", "kind": "collection", "name": "a", "counts": {"rows": 7}},
+                ],
+                "children_total": 3, "order": "collections by name",
+                "more": after.encode(&Group::Top),
+                "links": [
+                    {"relation": "b_edges", "from_groups": ["a"], "to_groups": ["a"], "count": 5},
+                ],
+                "links_total": 2,
+            })
+        );
+        assert_eq!(sent[0].0, "GET gharial");
+        let bound: Vec<&Value> = sent[1..]
+            .iter()
+            .map(|(_, body)| &body["bindVars"])
+            .collect();
+        assert_eq!(*bound[0], json!({"@c0": "a_edges", "@c1": "b_edges"}));
+        assert_eq!(*bound[1], json!({"names": ["b", "a", "chunks"], "n": 2}));
+        // Only the collection of the page is counted.
+        assert_eq!(*bound[2], json!({"@c0": "a"}));
+    }
+
+    #[tokio::test]
+    async fn many_collections_are_counted_in_steps() {
+        let names: Vec<String> = (0..250).map(|n| format!("c{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let counts = |from: usize, to: usize| rows(json!([(from..to).collect::<Vec<_>>()]));
+        let replies = vec![
+            json!({"graphs": []}),
+            rows(json!(names)),
+            counts(0, 100),
+            counts(100, 200),
+            counts(200, 250),
+        ];
+        let (answer, sent) = asked_of(&names, &[], json!({"limit": 500}), replies).await;
+        let reply = answer.unwrap().reply;
+        for at in [0, 99, 100, 249] {
+            assert_eq!(reply["children"][at]["counts"]["rows"], at);
+        }
+        assert_eq!(sent.len(), 5);
+    }
+
+    const MAPPED: [&str; 9] = [
+        FOLDERS,
+        FILES,
+        GROUPS,
+        LINKS,
+        DOCUMENTS,
+        CODE_FILES,
+        "chunks",
+        "figures",
+        "codebase_symbols",
+    ];
+
+    /// The answer to `group_query` for file 1, which lies in the home folder and
+    /// was read into this document or code file.
+    fn file_found(holds: Value) -> Value {
+        let mut found = found();
+        found["own"] = json!({
+            "key": key(1), "parent": ROOT_KEY, "name": "a.md", "state": "current",
+            "route": "document", "size": 7, "mtime": null, "link": false,
+        });
+        found["holds"] = holds;
+        found
+    }
+
+    async fn asked_of_file(
+        params: Value,
+        holds: Value,
+        pages: Vec<Value>,
+    ) -> (Result<Overview, HandlerError>, Vec<Value>) {
+        let mut params = params;
+        params["group"] = json!(format!("{FILES}/{}", key(1)));
+        let replies = std::iter::once(json!([file_found(holds)]))
+            .chain(pages)
+            .chain([json!([unchanged()])])
+            .map(rows)
+            .collect();
+        let (answer, sent) = asked_of(&MAPPED, &[READINGS], params, replies).await;
+        let bound = sent
+            .into_iter()
+            .map(|(_, mut body)| body["bindVars"].take())
+            .collect();
+        (answer, bound)
+    }
+
+    #[tokio::test]
+    async fn a_document_goes_on_from_its_passages_into_its_figures() {
+        let holds = json!(["documents/doc", true, false, 2, 0, 3]);
+        let passage = |key: &str, at: u32| json!({"key": key, "at": at});
+        let figure = |key: &str, at: Value| json!({"key": key, "at": at, "name": null});
+        let (answer, _) = asked_of_file(
+            json!({"limit": 2}),
+            holds.clone(),
+            vec![
+                json!([passage("p0", 0), passage("p1", 1)]),
+                json!([figure("f0", Value::Null)]),
+            ],
+        )
+        .await;
+        let first = answer.unwrap().reply;
+        assert_eq!(first["children_total"], 5);
+        assert_eq!(first["order"], "passages in order, then figures by page");
+        assert_eq!(first["group"]["reading"], "documents/doc");
+        assert_eq!(first["group"]["place"], json!(["top"]));
+        assert_eq!(
+            first["children"],
+            json!([
+                {"id": "chunks/p0", "kind": "passage", "index": 0},
+                {"id": "chunks/p1", "kind": "passage", "index": 1},
+            ])
+        );
+
+        let (answer, bound) = asked_of_file(
+            json!({"limit": 2, "after": first["more"]}),
+            holds.clone(),
+            vec![
+                json!([]),
+                json!([
+                    figure("f0", Value::Null),
+                    figure("f1", Value::Null),
+                    // A whole number that is written as a double.
+                    figure("f2", json!(4.0)),
+                ]),
+            ],
+        )
+        .await;
+        assert_eq!(
+            bound[1],
+            json!({"owner": "doc", "n": 3, "at": 1, "key": "p1"})
+        );
+        assert_eq!(bound[2], json!({"owner": "doc", "n": 3}));
+        let second = answer.unwrap().reply;
+        assert_eq!(
+            second["children"][1],
+            json!({"id": "figures/f1", "kind": "figure"})
+        );
+
+        // The figure without a page is the place where the last page goes on.
+        let (answer, bound) = asked_of_file(
+            json!({"limit": 2, "after": second["more"]}),
+            holds,
+            vec![json!([figure("f2", json!(4.0))])],
+        )
+        .await;
+        assert_eq!(
+            bound[1],
+            json!({"owner": "doc", "n": 3, "at": null, "key": "f1"})
+        );
+        let last = answer.unwrap().reply;
+        assert_eq!(
+            last["children"],
+            json!([{"id": "figures/f2", "kind": "figure", "page": 4}])
+        );
+        assert_eq!(last["more"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_document_is_gone_is_refused_as_not_read() {
+        let (answer, bound) = asked_of_file(json!({}), Value::Null, vec![]).await;
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            format!(
+                "invalid parameter 'group': home_files/{} is mapped and was not read, so it \
+                 holds nothing",
+                key(1)
+            )
+        );
+        assert_eq!(bound.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cursor_of_symbols_is_refused_once_the_file_is_a_document() {
+        let symbol = Cursor {
+            part: Part::Symbols,
+            at: json!(3),
+            key: "a".into(),
+        };
+        let after = symbol.encode(&Group::File(key(1)));
+        let (answer, bound) = asked_of_file(
+            json!({"after": after}),
+            json!(["documents/doc", true, false, 2, 0, 3]),
+            vec![],
+        )
+        .await;
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            "invalid parameter 'after': the cursor was not given for this group"
+        );
+        assert_eq!(bound.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_looked_at_all_it_may_goes_on_from_there() {
+        let mut state = found();
+        state["head"]["outside"] = json!({DOCUMENTS: 12});
+        for (looked, given, more) in [
+            // Short, and empty, with more keys to look at.
+            (5_000, vec!["a"], Some("k")),
+            (5_000, vec![], Some("k")),
+            // Full: it goes on after its own last row.
+            (5_000, vec!["a", "b", "c"], Some("b")),
+            // The collection ended.
+            (4_999, vec!["a"], None),
+        ] {
+            let page: Vec<Value> = given
+                .iter()
+                .map(|key| json!({"key": key, "name": null}))
+                .collect();
+            let replies = vec![
+                rows(json!([state])),
+                rows(json!([{"looked": looked, "last": "k", "rows": page}])),
+                rows(json!([unchanged()])),
+            ];
+            let params = json!({"group": DOCUMENTS, "limit": 2});
+            let (answer, sent) = asked_of(&MAPPED, &[READINGS], params, replies).await;
+            let reply = answer.unwrap().reply;
+            let group = Group::Collection(DOCUMENTS.into());
+            let expected = more.map(|key| row_at(key).encode(&group));
+            assert_eq!(reply["more"], json!(expected), "{looked} {given:?}");
+            assert_eq!(
+                reply["children"].as_array().unwrap().len(),
+                given.len().min(2)
+            );
+            assert_eq!(reply["children_total"], 12);
+            assert_eq!(reply["group"]["counts"], json!({"rows": 12}));
+            assert_eq!(sent[1].1["bindVars"]["scan"], 5_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_collection_beside_a_map_is_read_again_when_the_map_changed() {
+        let attempt = |now: Value| {
+            vec![
+                rows(json!([found()])),
+                rows(json!([[1]])),
+                rows(json!([{"looked": 1, "last": "a", "rows": [{"key": "a", "name": "n"}]}])),
+                rows(json!([now])),
+            ]
+        };
+        let there = json!({"result": [
+            {"name": FOLDERS, "type": 2}, {"name": "notes_nodes", "type": 2},
+        ]});
+        let replies = [
+            attempt(with("revision", 8)),
+            vec![there],
+            attempt(unchanged()),
+        ]
+        .concat();
+        let params = json!({"group": "notes_nodes"});
+        let (answer, sent) = asked_of(&[FOLDERS, "notes_nodes"], &[], params, replies).await;
+        let reply = answer.unwrap().reply;
+        assert_eq!(sent.len(), 9);
+        assert_eq!(reply["grouping"], "map");
+        assert_eq!(reply["summary"]["stale"], false);
+        assert_eq!(
+            reply["children"],
+            json!([{"id": "notes_nodes/a", "kind": "row", "name": "n"}])
+        );
+        assert_eq!(reply["children_total"], 1);
+        // Only `documents` and `codebase_files` are looked at for readings.
+        assert!(sent[2].1["bindVars"].get("name").is_none());
+    }
+
+    #[test]
+    fn only_a_whole_number_is_a_place() {
+        for (value, place) in [
+            (json!(3), json!(3)),
+            (json!(-2), json!(-2)),
+            (json!(3.0), json!(3)),
+            (json!(-0.0), json!(0)),
+            (json!(1.5), Value::Null),
+            (json!(1e300), Value::Null),
+            (json!("3"), Value::Null),
+            (Value::Null, Value::Null),
+        ] {
+            let place_of = whole(&value);
+            assert_eq!(place_of, place, "{value}");
+            // The cursor takes what comes out, whatever went in.
+            let cursor = Cursor {
+                part: Part::Symbols,
+                at: place_of,
+                key: "a".into(),
+            };
+            let group = Group::File(key(1));
+            let text = cursor.encode(&group);
+            assert_eq!(Cursor::decode(&text, &group), Some(cursor), "{value}");
+        }
+    }
+
+    /// The longest child of each kind, from the longest value that a query lets
+    /// through. A control character is seven bytes as MCP sends it, and a quote,
+    /// which the name of a collection may hold, is four.
+    #[test]
+    fn the_largest_row_of_each_kind_fits_its_limit() {
+        let key = "k".repeat(254);
+        for what in [&SYMBOLS, &PASSAGES, &FIGURES] {
+            let mut row = json!({"key": key, "at": -MOST_WHOLE});
+            for (shown, _, chars) in what.texts {
+                row[shown] = json!("\u{1}".repeat(*chars));
+            }
+            let child = inside_row(what, row).unwrap().child;
+            assert_eq!(child.as_object().unwrap().len(), 3 + what.texts.len());
+            assert!(sent(&child) <= CHILD_BYTES, "{} bytes", sent(&child));
+        }
+
+        let collection = "\"".repeat(256);
+        let rows = json!([{"key": key, "name": "\u{1}".repeat(TITLE_CHARS)}]);
+        let page = collection_page_rows(&collection, json!({"rows": rows})).unwrap();
+        let bytes = sent(&page[0].child);
+        println!("the largest row of a collection is {bytes} bytes");
+        assert!((CHILD_BYTES..=ROW_BYTES).contains(&bytes), "{bytes} bytes");
+        let child = collection_child(&collection, Some(u64::MAX));
+        assert!(sent(&child) <= CHILD_BYTES, "{} bytes", sent(&child));
+        let more = page[0].at.encode(&Group::Collection(collection));
+        assert!(more.len() <= AFTER_BYTES, "{} bytes", more.len());
+    }
+
+    /// The ways to read without a limit on the bytes that are buffered.
+    fn unlimited(source: &str) -> Vec<String> {
+        let code = source.split("\nmod tests {").next().unwrap();
+        let code: String = code.split_whitespace().collect();
+        let mut found = Vec::new();
+        for way in ["query::query(", "list_collections(pool", "pool.writer()"] {
+            found.extend(code.matches(way).map(str::to_owned));
+        }
+        // A statement that writes returns one small value.
+        for call in code.split("query_single(").skip(1) {
+            let mut open = 1;
+            let end = call.find(|c| {
+                open += i32::from(c == '(') - i32::from(c == ')');
+                open == 0
+            });
+            let arguments = &call[..end.unwrap()];
+            if !arguments.ends_with("ExecutionTarget::Writer") {
+                found.push(format!("query_single({arguments})"));
+            }
+        }
+        for client in code.split("pool.reader()").skip(1) {
+            if !client.starts_with(".clone().with_response_limit(RESPONSE_BYTES)") {
+                found.push("pool.reader()".into());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_read_of_nav_is_unlimited() {
+        let files = [
+            ("overview.rs", include_str!("overview.rs")),
+            ("overview_aql.rs", include_str!("overview_aql.rs")),
+            ("relations.rs", include_str!("relations.rs")),
+            ("pass.rs", include_str!("pass.rs")),
+            ("mark.rs", include_str!("mark.rs")),
+        ];
+        let found: Vec<_> = files
+            .into_iter()
+            .map(|(name, source)| (name, unlimited(source)))
+            .filter(|(_, ways)| !ways.is_empty())
+            .collect();
+        assert!(found.is_empty(), "{found:?}");
+        for (easy, ways) in [
+            ("query::query(pool, aql)", 1),
+            ("crud::list_collections(pool, true)", 1),
+            (
+                "query::query_single(pool, f(a), None, ExecutionTarget::Reader)",
+                1,
+            ),
+            (
+                "query::query_single(\n  pool,\n  ExecutionTarget::Writer)",
+                0,
+            ),
+            ("pool.reader().get(path)", 1),
+            ("pool.writer().get(path)", 1),
+        ] {
+            assert_eq!(unlimited(easy).len(), ways, "{easy}");
         }
     }
 }

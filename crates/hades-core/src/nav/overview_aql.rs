@@ -7,12 +7,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use super::model::{Asked, Counts, Cursor, Group, number_aql};
+use super::model::{Asked, Counts, Cursor, Group, Part, number_aql};
 use super::pass::{
     CODE_FILES, DOCUMENTS, KEY_SHAPE, PARENT_CHARS, Query, READINGS, reading_aql, revision_number,
     state_fields,
 };
-use super::{GROUPS, HEAD, RESPONSE_BYTES, RESPONSE_ROWS, WATCHED};
+use super::{GROUPS, HEAD, OVERVIEW_MAX_LIMIT, RESPONSE_BYTES, RESPONSE_ROWS, SCAN_ROWS, WATCHED};
 use crate::home::{FILES, FOLDERS, MAX_NAME_BYTES, ROOT_KEY, STATES};
 
 /// The characters that are read of a name. A name of at most [`MAX_NAME_BYTES`]
@@ -27,6 +27,13 @@ const TIME_CHARS: usize = 31;
 /// The characters that are read of what a reading ends at. `codebase_files/` and
 /// the longest key are 269, so an id that is cut names nothing.
 const READING_CHARS: usize = 270;
+/// The characters that are read of the name of a symbol, a figure or a row.
+pub(super) const TITLE_CHARS: usize = 200;
+/// The characters that are read of the kind of a symbol. The longest known kind
+/// has fewer than half as many.
+pub(super) const KIND_CHARS: usize = 32;
+/// The largest whole number up to which a double holds each one.
+pub(super) const MOST_WHOLE: i64 = (1 << 53) - 1;
 /// How many folders up one query climbs. Most home folders are less deep.
 pub(super) const CLIMB_STEP: usize = 16;
 
@@ -36,6 +43,11 @@ pub(super) const CLIMB_STEP: usize = 16;
 const _: () = assert!(
     RESPONSE_ROWS as usize * (6 * (NAME_CHARS + CLOSED_CHARS + TIME_CHARS + READING_CHARS) + 1_024)
         < RESPONSE_BYTES
+);
+// A page of a collection comes as one value: a name and a key of at most 254
+// bytes for each row, the field names, and the last key.
+const _: () = assert!(
+    (OVERVIEW_MAX_LIMIT as usize + 1) * (6 * TITLE_CHARS + 254 + 32) + 1_024 < RESPONSE_BYTES
 );
 
 /// The collections that the statements of a call may name.
@@ -132,7 +144,7 @@ fn head_fields() -> String {
     )
 }
 
-/// The last query of a try: what [`verdict`] compares with the first one.
+/// The last query of a try: what `verdict` in `overview.rs` compares with the first one.
 pub(super) fn last_look(held: &Held) -> Query {
     let head = if held.groups {
         format!("FIRST(FOR d IN {GROUPS} FILTER d._key == \"{HEAD}\" RETURN d)")
@@ -153,39 +165,54 @@ pub(super) fn last_look(held: &Held) -> Query {
 
 /// The state of the summary, the group's own row, and how much it holds: one
 /// query, so all of it is of one moment.
+///
+/// `holds` is what the file was read into and how much of it there is, null when
+/// it was not read or when that document or code file is gone.
 pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
     let states = asked.states.is_some();
-    let (head, stored) = if held.groups {
-        (
-            format!(
-                "FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN {{{}}})",
-                head_fields()
-            ),
-            format!("DOCUMENT(CONCAT(\"{GROUPS}/\", head.current, \"_\", @folder))"),
+    // A file and a collection hold no folder and no file.
+    let is_folder = matches!(asked.group, Group::Top | Group::Folder(_));
+    let head = if held.groups {
+        format!(
+            "FIRST(FOR h IN {GROUPS} FILTER h._key == \"{HEAD}\" RETURN {{{}}})",
+            head_fields()
         )
     } else {
-        ("null".into(), "null".into())
+        "null".into()
     };
-    let own = match &asked.group {
-        Group::File(_) if !held.has(FILES) => "null".into(),
-        Group::File(_) => {
-            let read = if held.has(READINGS) {
-                format!(
-                    "LENGTH(FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", d._key) \
-                     LIMIT 1 RETURN 1) > 0"
-                )
-            } else {
-                "false".into()
-            };
-            format!("FIRST(FOR d IN {FILES} FILTER d._key == @folder RETURN {{read: {read}}})")
-        }
-        _ => format!(
+    let stored = if held.groups && is_folder {
+        format!("DOCUMENT(CONCAT(\"{GROUPS}/\", head.current, \"_\", @folder))")
+    } else {
+        "null".into()
+    };
+    let is_file = matches!(asked.group, Group::File(_)) && held.has(FILES);
+    let own = if is_folder {
+        format!(
             "FIRST(FOR d IN {FOLDERS} FILTER d._key == @folder RETURN {{\
                parent: LEFT(d.parent, {PARENT_CHARS}), {}}})",
             folder_fields()
-        ),
+        )
+    } else if is_file {
+        format!(
+            "FIRST(FOR d IN {FILES} FILTER d._key == @folder {} RETURN {{\
+               key: d._key, parent: LEFT(d.parent, {PARENT_CHARS}), \
+               name: LEFT(d.name, {NAME_CHARS}), {}}})",
+            known_state(),
+            file_fields(held.has(READINGS))
+        )
+    } else {
+        "null".into()
+    };
+    let holds = if is_file {
+        format!(
+            "FIRST(FOR id IN [own.reading] {})",
+            held_by_id(&held.watched)
+        )
+    } else {
+        "null".into()
     };
     let folders = match (states, held.groups) {
+        _ if !is_folder => "0".into(),
         (false, _) => format!("LENGTH({} RETURN 1)", inside(FOLDERS)),
         (true, true) => format!(
             "LENGTH({} {} {HOLDS_STATE} RETURN 1)",
@@ -195,7 +222,7 @@ pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
         // Without a summary the call is refused.
         (true, false) => "0".into(),
     };
-    let files = if !held.has(FILES) {
+    let files = if !is_folder || !held.has(FILES) {
         "0".into()
     } else if states {
         format!(
@@ -207,12 +234,15 @@ pub(super) fn group_query(held: &Held, asked: &Asked) -> Query {
         format!("LENGTH({} RETURN 1)", inside(FILES))
     };
     let aql = format!(
-        "LET head = {head} LET stored = {stored} RETURN {{{}, head, own: {own}, \
-           counts: {}, folders: {folders}, files: {files}}}",
+        "LET head = {head} LET stored = {stored} LET own = {own} LET holds = {holds} \
+         RETURN {{{}, head, own, holds, counts: {}, folders: {folders}, files: {files}}}",
         state_fields(&held.watched),
         Counts::aql("stored.counts")
     );
-    let mut bind = json!({"folder": home_key(&asked.group)});
+    let mut bind = json!({});
+    if aql.contains("@folder") {
+        bind["folder"] = json!(home_key(&asked.group));
+    }
     if let Some(states) = asked.states.as_ref().filter(|_| aql.contains("@states")) {
         bind["states"] = json!(states);
     }
@@ -229,16 +259,19 @@ fn folder_fields() -> String {
 
 /// The part of a page query that puts it behind the cursor.
 ///
-/// `name` is the cut name, which the query also sorts by. So two long names that
-/// are cut to one text are told apart by their keys, and a name that was cut is
-/// found again by the text in the cursor. Both filters are needed: the server can
-/// find two different names neither smaller nor larger, and then too the key
-/// decides, in the sort and here.
-fn behind(after: Option<&Cursor>, bind: &mut Map<String, Value>) -> &'static str {
-    let Some(cursor) = after else { return "" };
-    bind.insert("name".into(), cursor.at.clone());
+/// `at` is the variable that the query also sorts by, and never the stored field:
+/// a cut name, or a number that was checked. So two long names that are cut to one
+/// text are told apart by their keys, and a name that was cut is found again by
+/// the text in the cursor. Both filters are needed: the server can find two
+/// different names neither smaller nor larger, and then too the key decides, in
+/// the sort and here.
+fn behind(at: &str, after: Option<&Cursor>, bind: &mut Map<String, Value>) -> String {
+    let Some(cursor) = after else {
+        return String::new();
+    };
+    bind.insert("at".into(), cursor.at.clone());
     bind.insert("key".into(), json!(cursor.key));
-    "FILTER name >= @name FILTER name > @name OR d._key > @key"
+    format!("FILTER {at} >= @at FILTER {at} > @at OR d._key > @key")
 }
 
 /// One page of the folders in a folder, by name. The sort keeps `n` rows, so its
@@ -251,7 +284,7 @@ pub(super) fn folders_page(
     n: usize,
 ) -> Query {
     let mut bind = Map::from_iter([("folder".into(), json!(folder)), ("n".into(), json!(n))]);
-    let behind = behind(after, &mut bind);
+    let behind = behind("name", after, &mut bind);
     let mut summary_row = String::new();
     if let Some(number) = summary {
         bind.insert("summary".into(), json!(number));
@@ -289,29 +322,18 @@ pub(super) fn files_page(
     n: usize,
 ) -> Query {
     let mut bind = Map::from_iter([("folder".into(), json!(folder)), ("n".into(), json!(n))]);
-    let behind = behind(after, &mut bind);
+    let behind = behind("name", after, &mut bind);
     let mut in_states = "";
     if let Some(states) = states {
         bind.insert("states".into(), json!(states));
         in_states = "FILTER state IN @states";
     }
-    // A file is read into one row.
-    let reading = if readings {
-        format!(
-            "FIRST(FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", d._key) \
-             LIMIT 1 RETURN LEFT(e._to, {READING_CHARS}))"
-        )
-    } else {
-        "null".into()
-    };
     let aql = format!(
         "{} LET name = LEFT(d.name, {NAME_CHARS}) {behind} {} {in_states} \
-         SORT name, d._key LIMIT @n RETURN {{key: d._key, name, state, \
-           route: d.route IN [\"code\", \"document\"] ? d.route : \"unrouted\", \
-           size: IS_NUMBER(d.size) ? d.size : 0, mtime: LEFT(d.mtime, {TIME_CHARS}), \
-           link: d.link == true, reading: {reading}}}",
+         SORT name, d._key LIMIT @n RETURN {{key: d._key, name, {}}}",
         inside(FILES),
-        known_state()
+        known_state(),
+        file_fields(readings)
     );
     (aql, Value::Object(bind))
 }
@@ -319,10 +341,168 @@ pub(super) fn files_page(
 /// What the documents and code files with these ids hold now. An id that names no
 /// row gives none.
 pub(super) fn readings_query(held: &[&str], ids: &BTreeSet<&str>) -> Query {
-    let (targets, holds) = reading_aql(held, "id");
     (
-        format!("FOR id IN @ids {targets} FILTER d != null OR c != null RETURN [id, {holds}]"),
+        format!("FOR id IN @ids {}", held_by_id(held)),
         json!({"ids": ids}),
+    )
+}
+
+/// The end of a loop over ids of documents and code files.
+fn held_by_id(held: &[&str]) -> String {
+    let (targets, holds) = reading_aql(held, "id");
+    format!("{targets} FILTER d != null OR c != null RETURN [id, {holds}]")
+}
+
+/// What the file `d` was read into, null when nothing was.
+///
+/// A file is read into one row. If a damaged map has more than one edge for it,
+/// the first by key counts, wherever the file is shown: so the reading of a child
+/// is the one that opens.
+fn reading_of(readings: bool) -> String {
+    if !readings {
+        return "null".into();
+    }
+    format!(
+        "FIRST(FOR e IN {READINGS} FILTER e._from == CONCAT(\"{FILES}/\", d._key) \
+         SORT e._key LIMIT 1 RETURN LEFT(e._to, {READING_CHARS}))"
+    )
+}
+
+/// What is read of a file besides its key and its name. It needs
+/// [`known_state`] before it.
+fn file_fields(readings: bool) -> String {
+    format!(
+        "state, route: d.route IN [\"code\", \"document\"] ? d.route : \"unrouted\", \
+         size: IS_NUMBER(d.size) ? d.size : 0, mtime: LEFT(d.mtime, {TIME_CHARS}), \
+         link: d.link == true, reading: {}",
+        reading_of(readings)
+    )
+}
+
+/// One kind of row inside a document or a code file.
+pub(super) struct Inside {
+    pub(super) part: Part,
+    pub(super) collection: &'static str,
+    /// The field with the key of the document or code file.
+    owner: &'static str,
+    /// The field that orders the rows.
+    place: &'static str,
+    /// What a child calls its kind and its place.
+    pub(super) kind: &'static str,
+    pub(super) place_name: &'static str,
+    /// The texts of a child: its name for one, the stored field, and the
+    /// characters that are read of it.
+    pub(super) texts: &'static [(&'static str, &'static str, usize)],
+}
+
+pub(super) const SYMBOLS: Inside = Inside {
+    part: Part::Symbols,
+    collection: "codebase_symbols",
+    owner: "file_key",
+    place: "start_line",
+    kind: "symbol",
+    place_name: "line",
+    texts: &[
+        ("name", "name", TITLE_CHARS),
+        ("symbol_kind", "kind", KIND_CHARS),
+    ],
+};
+/// The text of a passage is never read here. `db_get` returns it.
+pub(super) const PASSAGES: Inside = Inside {
+    part: Part::Passages,
+    collection: "chunks",
+    owner: "parent_key",
+    place: "chunk_index",
+    kind: "passage",
+    place_name: "index",
+    texts: &[],
+};
+pub(super) const FIGURES: Inside = Inside {
+    part: Part::Figures,
+    collection: "figures",
+    owner: "parent_key",
+    place: "page_no",
+    kind: "figure",
+    place_name: "page",
+    texts: &[("name", "caption", TITLE_CHARS)],
+};
+
+/// A stored text, cut, and null when it is no text or an empty one.
+fn text_aql(value: &str, chars: usize) -> String {
+    format!("IS_STRING({value}) && {value} != \"\" ? LEFT({value}, {chars}) : null")
+}
+
+/// A stored value when it is a whole number that a double holds exactly, and null
+/// when it is not. A cursor carries only such a number: another one could come
+/// back from JSON a little changed, and then the page would repeat a row or lose
+/// one.
+fn whole_aql(value: &str) -> String {
+    format!(
+        "IS_NUMBER({value}) && {value} == FLOOR({value}) && ABS({value}) <= {MOST_WHOLE} \
+         ? {value} : null"
+    )
+}
+
+/// One page of the symbols, passages or figures of one document or code file, by
+/// their place and then by key.
+///
+/// The server sorts null before every number, and compares it so too. So a row
+/// without a place, or with one that is no whole number, comes first, and the
+/// filter behind a cursor that holds null keeps every row with a number. A figure
+/// that is a file of its own has no page.
+pub(super) fn inside_page(what: &Inside, owner: &str, after: Option<&Cursor>, n: usize) -> Query {
+    let mut bind = Map::from_iter([("owner".into(), json!(owner)), ("n".into(), json!(n))]);
+    let behind = behind("at", after, &mut bind);
+    let texts: String = what
+        .texts
+        .iter()
+        .map(|(shown, field, chars)| {
+            format!(", {shown}: {}", text_aql(&format!("d.{field}"), *chars))
+        })
+        .collect();
+    let aql = format!(
+        "FOR d IN {} FILTER d.{} == @owner LET at = {} {behind} \
+         SORT at, d._key LIMIT @n RETURN {{key: d._key, at{texts}}}",
+        what.collection,
+        what.owner,
+        whole_aql(&format!("d.{}", what.place))
+    );
+    (aql, Value::Object(bind))
+}
+
+/// One page of the rows of a collection, by key, as one value: the rows, how many
+/// keys were looked at, and the last of them.
+///
+/// `unread` keeps the rows that no reading ends at, and then looks at
+/// [`SCAN_ROWS`] keys at most. Without it, it looks at the `n` keys of the page.
+///
+/// The filter by key is always there, for `""` too. So one index serves the
+/// filter and the sort, and they agree on the order of keys that differ in
+/// capitals or marks.
+pub(super) fn rows_page(collection: &str, unread: bool, after: Option<&Cursor>, n: usize) -> Query {
+    let after = after.map_or("", |cursor| cursor.key.as_str());
+    let scan = if unread { SCAN_ROWS as usize } else { n };
+    let mut bind = json!({"@rows": collection, "after": after, "scan": scan, "n": n});
+    let mut only = String::new();
+    if unread {
+        bind["name"] = json!(collection);
+        only = format!(
+            "FILTER LENGTH(FOR e IN {READINGS} FILTER e._to == CONCAT(@name, \"/\", k) \
+             LIMIT 1 RETURN 1) == 0"
+        );
+    }
+    (
+        format!(
+            "LET looked = (FOR d IN @@rows FILTER d._key > @after SORT d._key LIMIT @scan \
+               RETURN d._key) \
+             RETURN {{looked: LENGTH(looked), last: LAST(looked), rows: (\
+               FOR k IN looked {only} LIMIT @n \
+                 FOR d IN @@rows FILTER d._key == k RETURN {{key: k, name: FIRST(\
+                   FOR v IN [d.name, d.title, d.label, d.caption] \
+                     FILTER IS_STRING(v) FILTER v != \"\" LIMIT 1 \
+                     RETURN LEFT(v, {TITLE_CHARS}))}})}}"
+        ),
+        bind,
     )
 }
 
@@ -345,12 +525,7 @@ pub(super) fn counts_query(names: &[&str]) -> Query {
 /// One page of these names. The server sorts them, so that collections stand in
 /// the same kind of order as folders and files. The bytes decide between two names
 /// that it finds equal.
-pub(super) fn collections_page(
-    outside: &[(String, Option<u64>)],
-    after: Option<&Cursor>,
-    n: usize,
-) -> Query {
-    let names: Vec<&str> = outside.iter().map(|(name, _)| name.as_str()).collect();
+pub(super) fn collections_page(names: &[&str], after: Option<&Cursor>, n: usize) -> Query {
     let mut bind = json!({"names": names, "n": n});
     let mut behind = "";
     if let Some(cursor) = after {
@@ -365,7 +540,7 @@ pub(super) fn collections_page(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{Part, check};
+    use super::super::model::check;
     use super::super::pass::assert_binds;
     use super::*;
 
@@ -405,11 +580,18 @@ mod tests {
             json!({"group": format!("home_folders/{}", key(1))}),
             json!({"group": format!("home_folders/{}", key(1)), "state": ["gone"]}),
             json!({"group": format!("home_files/{}", key(1))}),
+            json!({"group": "notes_nodes"}),
         ] {
             queries.push(group_query(held, &asked(params)));
         }
         for after in [None, Some(&after)] {
-            queries.push(collections_page(&[("a".into(), None)], after, 1));
+            queries.push(collections_page(&["a"], after, 1));
+            for unread in [true, false] {
+                queries.push(rows_page("documents", unread, after, 1));
+            }
+            for what in [&SYMBOLS, &PASSAGES, &FIGURES] {
+                queries.push(inside_page(what, "a", after, 1));
+            }
             for states in [None, Some(&states[..])] {
                 queries.push(files_page("root", held.has(READINGS), states, after, 1));
                 for summary in [None, Some(1)] {
@@ -469,6 +651,67 @@ mod tests {
                 let names = regex::Regex::new(&format!(r"(^|[^a-z_]){}", regex::escape(whole)));
                 assert!(!names.unwrap().is_match(&rest), "{whole} in {rest}");
             }
+        }
+    }
+
+    /// Each stored field of these pages is read only inside its guard.
+    #[test]
+    fn a_page_inside_a_file_bounds_each_value() {
+        assert_eq!(
+            whole_aql("d.x"),
+            "IS_NUMBER(d.x) && d.x == FLOOR(d.x) && ABS(d.x) <= 9007199254740991 ? d.x : null"
+        );
+        assert_eq!(
+            text_aql("d.x", 200),
+            "IS_STRING(d.x) && d.x != \"\" ? LEFT(d.x, 200) : null"
+        );
+        for what in [&SYMBOLS, &PASSAGES, &FIGURES] {
+            let (aql, _) = inside_page(what, "a", None, 1);
+            let mut rest = aql.replacen(&whole_aql(&format!("d.{}", what.place)), "", 1);
+            for (_, field, chars) in what.texts {
+                rest = rest.replacen(&text_aql(&format!("d.{field}"), *chars), "", 1);
+            }
+            let left: Vec<&str> = rest.split("d.").skip(1).collect();
+            // The filter by the owner, and the key in the sort and in the row.
+            assert_eq!(left.len(), 3, "{aql}");
+            assert!(left[0].starts_with(what.owner), "{aql}");
+            assert!(left[1..].iter().all(|at| at.starts_with("_key")), "{aql}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_unread_rows_looks_at_a_bounded_number_of_keys() {
+        let after = Cursor {
+            part: Part::Rows,
+            at: json!("b"),
+            key: "b".into(),
+        };
+        let (aql, bind) = rows_page("documents", true, Some(&after), 101);
+        assert!(aql.contains(READINGS));
+        assert_eq!(
+            bind,
+            json!({
+                "@rows": "documents", "name": "documents", "after": "b", "scan": 5_000, "n": 101,
+            })
+        );
+        let (aql, bind) = rows_page("notes_nodes", false, None, 101);
+        assert!(!aql.contains(READINGS));
+        assert_eq!(
+            bind,
+            json!({"@rows": "notes_nodes", "after": "", "scan": 101, "n": 101})
+        );
+    }
+
+    #[test]
+    fn a_child_and_the_opened_file_use_one_rule_for_the_reading() {
+        assert!(reading_of(true).contains("SORT e._key LIMIT 1"));
+        let held = held(&WATCHED, true);
+        let file = json!({"group": format!("home_files/{}", key(1))});
+        let (opened, _) = group_query(&held, &asked(file));
+        let (child, _) = files_page("root", true, None, None, 1);
+        for aql in [opened, child] {
+            assert_eq!(aql.matches(&reading_of(true)).count(), 1, "{aql}");
+            assert_eq!(aql.matches("e._from").count(), 1, "{aql}");
         }
     }
 }

@@ -1504,3 +1504,623 @@ async fn a_damaged_summary_still_lists_and_the_next_pass_mends_it() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// The read of a file, of a collection, and of a database with no map
+// ---------------------------------------------------------------------------
+
+/// A fresh database with the code layer and no map.
+async fn with_code<F, Fut>(tag: &str, f: F)
+where
+    F: FnOnce(ArangoPool) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    with_temp_db(tag, Fixtures::Empty, |pool| async move {
+        let schema = schema_apply::parse(include_str!("../../../config/schemas/codebase.yaml"))
+            .expect("codebase.yaml must parse");
+        schema_apply::apply(&pool, &schema, ApplyOptions::default())
+            .await
+            .expect("codebase.yaml must apply to an empty database");
+        f(pool).await;
+    })
+    .await;
+}
+
+/// `n` edges of a relation. What they join is not looked at.
+async fn insert_edges(pool: &ArangoPool, relation: &str, n: usize) {
+    let edges = vec![json!({"_from": "notes_nodes/a", "_to": "notes_nodes/b"}); n];
+    insert(pool, relation, &edges).await;
+}
+
+/// Two code files, three notes, and two named graphs over the same authored
+/// relation. Two relations have the same number of edges, so their names order
+/// them. The others differ.
+async fn insert_no_map(pool: &ArangoPool) {
+    insert_code_file(pool, "a_rs", 3, 2).await;
+    insert_code_file(pool, "b_rs", 1, 1).await;
+    for (name, kind) in [("notes_nodes", 2), ("notes_edges", 3)] {
+        crud::create_collection(pool, name, Some(kind))
+            .await
+            .unwrap();
+    }
+    let notes: Vec<Value> = ["a", "b", "c"].map(|key| json!({"_key": key})).into();
+    insert(pool, "notes_nodes", &notes).await;
+    for graph in ["notes", "notes_again"] {
+        let definition = json!({
+            "name": graph,
+            "edgeDefinitions": [{
+                "collection": "notes_edges",
+                "from": ["notes_nodes"], "to": ["notes_nodes", "documents"],
+            }],
+        });
+        pool.writer().post("gharial", &definition).await.unwrap();
+    }
+    for (relation, n) in [
+        ("codebase_defines_edges", 4),
+        ("notes_edges", 3),
+        ("codebase_calls_edges", 2),
+        ("codebase_imports_edges", 2),
+    ] {
+        insert_edges(pool, relation, n).await;
+    }
+}
+
+fn collection_child(name: &str, rows: u64) -> Value {
+    json!({"id": name, "kind": "collection", "name": name, "counts": {"rows": rows}})
+}
+
+fn link(relation: &str, from: &[&str], to: &[&str], count: u64) -> Value {
+    json!({"relation": relation, "from_groups": from, "to_groups": to, "count": count})
+}
+
+#[tokio::test]
+async fn a_database_with_no_map_is_grouped_by_collection() {
+    with_code("nav_no_map", |pool| async move {
+        insert_no_map(&pool).await;
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(!top.wants_pass);
+        let (files, symbols) = ("codebase_files", "codebase_symbols");
+        assert_eq!(
+            top.reply,
+            json!({
+                "database": pool.database(),
+                "grouping": "collection",
+                "group": {"id": "top", "kind": "top", "name": pool.database(), "place": []},
+                "groups": {},
+                "children": [
+                    collection_child("chunks", 0),
+                    collection_child("codebase_chunks", 3),
+                    collection_child(files, 2),
+                    collection_child(symbols, 4),
+                    collection_child("documents", 0),
+                    collection_child("notes_nodes", 3),
+                ],
+                "children_total": 6,
+                "order": "collections by name",
+                "more": null,
+                "links": [
+                    link("codebase_defines_edges", &[files], &[symbols], 4),
+                    link("notes_edges", &["notes_nodes"], &["documents", "notes_nodes"], 3),
+                    link("codebase_calls_edges", &[symbols], &[symbols], 2),
+                    link("codebase_imports_edges", &[files], &[files, symbols], 2),
+                    link("codebase_implements_edges", &[symbols], &[symbols], 0),
+                ],
+                "links_total": 5,
+            })
+        );
+
+        insert(&pool, "notes_nodes", &[json!({"_key": "d"})]).await;
+        insert_edges(&pool, "notes_edges", 2).await;
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(children(&top)[5], collection_child("notes_nodes", 4));
+        assert_eq!(top["links"][0]["relation"], "notes_edges");
+        assert_eq!(top["links"][0]["count"], 5);
+
+        let pages = pages(&pool, json!({"limit": 4})).await;
+        let names: Vec<String> = pages.iter().flat_map(|page| each(page, "name")).collect();
+        assert_eq!(names, each(&top, "name"));
+        assert_eq!(children(&pages[1])[1], collection_child("notes_nodes", 4));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_schema_with_no_map_rows_is_grouped_by_collection() {
+    with_nav("nav_no_rows", |pool| async move {
+        let top = open(&pool, json!({})).await.unwrap();
+        assert!(!top.wants_pass);
+        assert_eq!(top.reply["grouping"], "collection");
+        assert!(top.reply.get("summary").is_none(), "{}", top.reply);
+        assert_eq!(
+            each(&top.reply, "name"),
+            [
+                "chunks",
+                "codebase_chunks",
+                "codebase_files",
+                "codebase_symbols",
+                "documents",
+                "figures"
+            ]
+        );
+        // The two relations of the map are not listed.
+        assert_eq!(top.reply["links_total"], 4);
+        assert!(!top.reply["links"].to_string().contains("home_"));
+
+        let (code, _) = refused(&pool, json!({"group": folder_id(1)})).await;
+        assert_eq!(code, "NOT_FOUND");
+        let (code, _) = refused(&pool, json!({"state": ["gone"]})).await;
+        assert_eq!(code, "CONFLICT");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relation_whose_collection_is_gone_is_not_listed() {
+    with_code("nav_gone_edges", |pool| async move {
+        // Written into the graph by hand, because the server may refuse to drop a
+        // collection that a graph names. A restored database can have such a graph.
+        let definitions = json!({"definitions": [
+            {"collection": "gone_edges", "from": ["codebase_files"], "to": ["codebase_files"]},
+            {
+                "collection": "codebase_defines_edges",
+                "from": ["codebase_files", "gone_nodes"], "to": ["codebase_symbols"],
+            },
+        ]});
+        let aql = "FOR g IN _graphs FILTER g._key == \"codebase_graph\" \
+                   UPDATE g WITH {edgeDefinitions: @definitions} IN _graphs RETURN NEW._key";
+        let changed = query::query_single(&pool, aql, Some(&definitions), ExecutionTarget::Writer);
+        assert_eq!(changed.await.unwrap(), Some(json!("codebase_graph")));
+        let top = seen(&pool, json!({})).await;
+        assert_eq!(top["links_total"], 1);
+        assert_eq!(
+            top["links"],
+            json!([link(
+                "codebase_defines_edges",
+                &["codebase_files"],
+                &["codebase_symbols"],
+                0
+            )])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn link_limit_cuts_the_relations_and_keeps_the_total() {
+    with_code("nav_link_limit", |pool| async move {
+        insert_no_map(&pool).await;
+        let top = seen(&pool, json!({"link_limit": 2})).await;
+        let relations: Vec<&Value> = top["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| &link["relation"])
+            .collect();
+        assert_eq!(relations, ["codebase_defines_edges", "notes_edges"]);
+        assert_eq!(top["links_total"], 5);
+        assert_eq!(top["children_total"], 6);
+    })
+    .await;
+}
+
+/// File 1 in the home folder, read into this document or code file.
+async fn insert_read_file(pool: &ArangoPool, route: &str, target: &str) {
+    send(pool, 0, vec![]).await.unwrap();
+    let file = file_row(1, "root", "a.file", 7, route, "current");
+    insert(pool, "home_files", &[file]).await;
+    insert(pool, "home_reading_edges", &[reading("r", 1, target)]).await;
+}
+
+fn symbol(key: &str, line: Value) -> Value {
+    json!({
+        "_key": key, "file_key": "main_rs", "name": key.to_uppercase(), "kind": "callable",
+        "lang_kind": "function", "start_line": line,
+    })
+}
+
+fn ids(pages: &[Value]) -> Vec<String> {
+    pages.iter().flat_map(|page| each(page, "id")).collect()
+}
+
+#[tokio::test]
+async fn a_code_file_holds_its_symbols_by_line() {
+    with_nav("nav_symbols", |pool| async move {
+        insert_read_file(&pool, "code", "codebase_files/main_rs").await;
+        insert_code_file(&pool, "main_rs", 0, 2).await;
+        // The keys run against the lines, and two symbols share line 7.
+        let rows = [
+            symbol("e", json!(1)),
+            symbol("d", json!(7)),
+            symbol("c", json!(7)),
+            symbol("b", json!(12)),
+            symbol("a", json!(100)),
+        ];
+        insert(&pool, "codebase_symbols", &rows).await;
+        let mut other = symbol("z", json!(2));
+        other["file_key"] = json!("other_rs");
+        insert(&pool, "codebase_symbols", &[other]).await;
+        summarize(&pool).await;
+
+        let pages = pages(&pool, json!({"group": file_id(1), "limit": 2})).await;
+        let sizes: Vec<usize> = pages.iter().map(|page| children(page).len()).collect();
+        assert_eq!(sizes, [2, 2, 1]);
+        assert_eq!(
+            ids(&pages),
+            ["e", "c", "d", "b", "a"].map(|key| format!("codebase_symbols/{key}"))
+        );
+        assert_eq!(
+            children(&pages[0])[1],
+            json!({
+                "id": "codebase_symbols/c", "kind": "symbol", "name": "C",
+                "symbol_kind": "callable", "line": 7,
+            })
+        );
+        let first = &pages[0];
+        assert_eq!(first["grouping"], "map");
+        assert_eq!(first["summary"]["stale"], false);
+        assert_eq!(first["order"], "symbols by line");
+        assert!(pages.iter().all(|page| page["children_total"] == 5));
+        assert_eq!(
+            first["group"],
+            json!({
+                "id": file_id(1), "kind": "file", "name": "a.file", "state": "current",
+                "route": "code", "size": 7, "mtime": T1, "reading": "codebase_files/main_rs",
+                "counts": {"passages": 2, "symbols": 5, "figures": 0}, "place": ["top"],
+            })
+        );
+        assert_eq!(first["groups"], json!({"top": {"name": pool.database()}}));
+        assert!(first.get("links").is_none());
+    })
+    .await;
+}
+
+fn passage(key: &str, index: Value) -> Value {
+    json!({"_key": key, "parent_key": "doc", "text": "a body", "chunk_index": index})
+}
+
+fn figure(key: &str, page: Value) -> Value {
+    let mut row = json!({"_key": key, "parent_key": "doc", "kind": "figure", "caption": key});
+    if !page.is_null() {
+        row["page_no"] = page;
+    }
+    row
+}
+
+#[tokio::test]
+async fn a_document_holds_passages_then_figures() {
+    with_nav("nav_passages", |pool| async move {
+        insert_read_file(&pool, "document", "documents/doc").await;
+        insert(&pool, "documents", &[json!({"_key": "doc"})]).await;
+        let passages = [
+            passage("p3", json!(0)),
+            passage("p2", json!(1)),
+            passage("p1", json!(2)),
+        ];
+        insert(&pool, "chunks", &passages).await;
+        // A figure that is a file of its own has no page, and comes first.
+        let figures = [
+            figure("f1", json!(9)),
+            figure("f2", json!(3)),
+            figure("f3", Value::Null),
+        ];
+        insert(&pool, "figures", &figures).await;
+
+        let expected = [
+            json!({"id": "chunks/p3", "kind": "passage", "index": 0}),
+            json!({"id": "chunks/p2", "kind": "passage", "index": 1}),
+            json!({"id": "chunks/p1", "kind": "passage", "index": 2}),
+            json!({"id": "figures/f3", "kind": "figure", "name": "f3"}),
+            json!({"id": "figures/f2", "kind": "figure", "name": "f2", "page": 3}),
+            json!({"id": "figures/f1", "kind": "figure", "name": "f1", "page": 9}),
+        ];
+        // With 3 the page ends between the two kinds, with 2 and 4 inside one.
+        for limit in 1..=6 {
+            let pages = pages(&pool, json!({"group": file_id(1), "limit": limit})).await;
+            let all: Vec<Value> = pages
+                .iter()
+                .flat_map(|page| children(page).clone())
+                .collect();
+            assert_eq!(all, expected, "{limit}");
+            assert_eq!(pages.len(), 6_usize.div_ceil(limit), "{limit}");
+            assert!(pages.iter().all(|page| page["children_total"] == 6));
+        }
+        let reply = seen(&pool, json!({"group": file_id(1)})).await;
+        assert_eq!(reply["order"], "passages in order, then figures by page");
+        assert_eq!(
+            reply["group"]["counts"],
+            json!({"passages": 3, "symbols": 0, "figures": 3})
+        );
+        assert_eq!(reply["summary"], json!({"missing": true}));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_position_that_is_no_whole_number_pages_once() {
+    with_nav("nav_positions", |pool| async move {
+        insert_read_file(&pool, "code", "codebase_files/main_rs").await;
+        insert_code_file(&pool, "main_rs", 0, 0).await;
+        let long = "x".repeat(2 * 1024 * 1024);
+        let mut rows = vec![
+            symbol("a", json!(1.5)),
+            symbol("b", json!(3)),
+            symbol("c", json!(long)),
+            symbol("d", json!([1, 2])),
+            symbol("e", json!(1e300)),
+            symbol("f", json!(-2)),
+            symbol("g", json!(true)),
+            symbol("h", json!(0)),
+            symbol("i", Value::Null),
+        ];
+        rows[8].as_object_mut().unwrap().remove("start_line");
+        for field in ["name", "kind"] {
+            rows[1][field] = json!({"x": long});
+        }
+        insert(&pool, "codebase_symbols", &rows).await;
+        // Those without a line come first, by key, and then the others by line.
+        let pages = pages(&pool, json!({"group": file_id(1), "limit": 1})).await;
+        assert_eq!(
+            ids(&pages),
+            ["a", "c", "d", "e", "g", "i", "f", "h", "b"]
+                .map(|key| format!("codebase_symbols/{key}"))
+        );
+        assert!(children(&pages[0])[0].get("line").is_none());
+        assert_eq!(children(&pages[6])[0]["line"], -2);
+        assert_eq!(
+            children(&pages[8])[0],
+            json!({"id": "codebase_symbols/b", "kind": "symbol", "line": 3})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_that_was_not_read_is_refused() {
+    with_nav("nav_not_read", |pool| async move {
+        insert_three_levels(&pool).await;
+        // Read once, into a document that is not there any more.
+        let edge = reading("lost", 14, "documents/not_there");
+        insert(&pool, "home_reading_edges", &[edge]).await;
+        for n in [14, 15] {
+            let id = file_id(n);
+            let text = format!(
+                "invalid parameter 'group': {id} is mapped and was not read, so it holds nothing"
+            );
+            let answer = refused(&pool, json!({"group": id})).await;
+            assert_eq!(answer, ("INVALID_PARAMS", text));
+        }
+        // Two folders deep, and read.
+        let paper = seen(&pool, json!({"group": file_id(11)})).await;
+        assert_eq!(
+            paper["group"]["place"],
+            json!(["top", folder_id(1), folder_id(2)])
+        );
+        assert_eq!(paper["children_total"], 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn of_two_readings_the_one_that_is_shown_opens() {
+    with_nav("nav_two_readings", |pool| async move {
+        send(&pool, 0, vec![]).await.unwrap();
+        insert_document(&pool, "doc", 2, 0).await;
+        insert_code_file(&pool, "main_rs", 3, 1).await;
+        let files = [
+            file_row(1, "root", "a.md", 7, "document", "current"),
+            file_row(2, "root", "b.md", 7, "document", "current"),
+        ];
+        insert(&pool, "home_files", &files).await;
+        // Stored in one order for file 1, and in the other for file 2.
+        for edge in [
+            reading("1_b", 1, "documents/doc"),
+            reading("1_a", 1, "codebase_files/main_rs"),
+            reading("2_a", 2, "documents/doc"),
+            reading("2_b", 2, "codebase_files/main_rs"),
+        ] {
+            insert(&pool, "home_reading_edges", &[edge]).await;
+        }
+        let top = seen(&pool, json!({})).await;
+        for (n, target, total) in [(1, "codebase_files/main_rs", 3), (2, "documents/doc", 2)] {
+            let child = &children(&top)[n as usize - 1];
+            assert_eq!(child["reading"], target);
+            let opened = seen(&pool, json!({"group": file_id(n)})).await;
+            assert_eq!(opened["group"]["reading"], target);
+            assert_eq!(opened["group"]["counts"], child["counts"]);
+            assert_eq!(opened["children_total"], total);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn collection_keys_of_every_shape_page_once() {
+    let mut keys = ["a", "B", "Z1", "_x", "a-b", "a_b", "10", "9"];
+    let rows: Vec<Value> = keys.map(|key| json!({"_key": key})).into();
+    keys.sort_unstable();
+    let once = move |pages: &[Value], collection: &str| {
+        assert_eq!(pages.len(), 8, "{collection}");
+        assert!(pages.iter().all(|page| children(page).len() == 1));
+        let mut ids = ids(pages);
+        ids.sort_unstable();
+        assert_eq!(ids, keys.map(|key| format!("{collection}/{key}")));
+    };
+    let (plain, looked) = (rows.clone(), rows);
+    with_code("nav_keys", move |pool| async move {
+        crud::create_collection(&pool, "notes_nodes", None)
+            .await
+            .unwrap();
+        insert(&pool, "notes_nodes", &plain).await;
+        let params = json!({"group": "notes_nodes", "limit": 1});
+        once(&pages(&pool, params).await, "notes_nodes");
+    })
+    .await;
+    // Beside a map the rows of `documents` are looked up one by one.
+    with_nav("nav_doc_keys", move |pool| async move {
+        send(&pool, 0, vec![]).await.unwrap();
+        insert(&pool, "documents", &looked).await;
+        let params = json!({"group": "documents", "limit": 1});
+        once(&pages(&pool, params).await, "documents");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_is_named_by_its_first_text() {
+    with_code("nav_row_names", |pool| async move {
+        crud::create_collection(&pool, "notes_nodes", None)
+            .await
+            .unwrap();
+        let rows = [
+            json!({"_key": "a", "name": "n", "title": "t"}),
+            json!({"_key": "b", "name": 5, "title": "t", "label": "l"}),
+            json!({"_key": "c", "name": "", "label": "l", "caption": "c"}),
+            json!({"_key": "d", "caption": "c", "text": "a body"}),
+            json!({"_key": "e", "text": "a body"}),
+        ];
+        insert(&pool, "notes_nodes", &rows).await;
+        let reply = seen(&pool, json!({"group": "notes_nodes"})).await;
+        assert_eq!(each(&reply, "name"), ["n", "t", "l", "c", "e"]);
+        assert_eq!(
+            children(&reply)[0],
+            json!({"id": "notes_nodes/a", "kind": "row", "name": "n"})
+        );
+        assert_eq!(
+            reply["group"],
+            json!({
+                "id": "notes_nodes", "kind": "collection", "name": "notes_nodes",
+                "counts": {"rows": 5}, "place": ["top"],
+            })
+        );
+        assert_eq!(reply["grouping"], "collection");
+        assert_eq!(reply["groups"], json!({"top": {"name": pool.database()}}));
+        assert_eq!(reply["children_total"], 5);
+        assert_eq!(reply["order"], "rows by key");
+        assert!(reply.get("summary").is_none());
+        assert!(reply.get("links").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_long_title_is_cut_by_the_server() {
+    with_nav("nav_long_title", |pool| async move {
+        let long = "x".repeat(10_000);
+        insert(&pool, "documents", &[json!({"_key": "doc", "title": long})]).await;
+        let reply = seen(&pool, json!({"group": "documents"})).await;
+        assert_eq!(children(&reply)[0]["name"], "x".repeat(200));
+
+        insert_read_file(&pool, "document", "documents/doc").await;
+        let mut row = figure("f", json!(1));
+        row["caption"] = json!(long);
+        insert(&pool, "figures", &[row]).await;
+        let reply = seen(&pool, json!({"group": file_id(1)})).await;
+        assert_eq!(children(&reply)[0]["name"], "x".repeat(200));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_group_beside_the_map_has_the_stored_total() {
+    with_nav("nav_beside_rows", |pool| async move {
+        insert_three_levels(&pool).await;
+        insert_document(&pool, "loose", 2, 1).await;
+        crud::create_collection(&pool, "notes_nodes", None)
+            .await
+            .unwrap();
+        insert(&pool, "notes_nodes", &[json!({"_key": "n"})]).await;
+
+        // Nobody has counted yet.
+        let before = open(&pool, json!({"group": "documents"})).await.unwrap();
+        assert!(before.wants_pass);
+        assert_eq!(before.reply["summary"], json!({"missing": true}));
+        assert!(before.reply.get("children_total").is_none());
+        assert!(before.reply["group"].get("counts").is_none());
+        // The document that a mapped file was read into is not here.
+        assert_eq!(each(&before.reply, "id"), ["documents/loose"]);
+
+        summarize(&pool).await;
+        let fresh = open(&pool, json!({"group": "documents"})).await.unwrap();
+        assert!(!fresh.wants_pass);
+        assert_eq!(fresh.reply["grouping"], "map");
+        assert_eq!(fresh.reply["summary"]["stale"], false);
+        assert_eq!(fresh.reply["children_total"], 1);
+        assert_eq!(fresh.reply["group"]["counts"], json!({"rows": 1}));
+        assert_eq!(fresh.reply["group"]["place"], json!(["top"]));
+
+        // The total is the stored one, and the reply says that it is old.
+        insert_document(&pool, "later", 0, 0).await;
+        let old = open(&pool, json!({"group": "documents"})).await.unwrap();
+        assert!(old.wants_pass);
+        assert_eq!(old.reply["summary"]["stale"], true);
+        assert_eq!(old.reply["children_total"], 1);
+        assert_eq!(
+            each(&old.reply, "id"),
+            ["documents/later", "documents/loose"]
+        );
+        // So is that of a file.
+        let file = open(&pool, json!({"group": file_id(11)})).await.unwrap();
+        assert!(file.wants_pass);
+        assert_eq!(file.reply["summary"]["stale"], true);
+
+        // The rows of another collection are counted now.
+        insert(&pool, "notes_nodes", &[json!({"_key": "o"})]).await;
+        let notes = seen(&pool, json!({"group": "notes_nodes"})).await;
+        assert_eq!(notes["children_total"], 2);
+        assert_eq!(notes["group"]["counts"], json!({"rows": 2}));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_scan_that_finds_nothing_still_goes_on() {
+    with_nav("nav_scan", |pool| async move {
+        send(&pool, 0, vec![]).await.unwrap();
+        let mut documents: Vec<Value> = (0..6_000)
+            .map(|n| json!({"_key": format!("d{n:04}")}))
+            .collect();
+        documents.push(json!({"_key": "e"}));
+        insert(&pool, "documents", &documents).await;
+        let files: Vec<Value> = (0..6_000)
+            .map(|n| plain_file(n, "root", &format!("{n}.md")))
+            .collect();
+        insert(&pool, "home_files", &files).await;
+        let edges: Vec<Value> = (0..6_000)
+            .map(|n| reading(&n.to_string(), n, &format!("documents/d{n:04}")))
+            .collect();
+        insert(&pool, "home_reading_edges", &edges).await;
+        summarize(&pool).await;
+
+        let pages = pages(&pool, json!({"group": "documents"})).await;
+        let sizes: Vec<usize> = pages.iter().map(|page| children(page).len()).collect();
+        assert_eq!(sizes, [0, 1]);
+        assert_eq!(each(&pages[1], "id"), ["documents/e"]);
+        assert!(pages.iter().all(|page| page["children_total"] == 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bookkeeping_and_vector_collections_are_refused_as_groups() {
+    with_nav("nav_no_group", |pool| async move {
+        let text = "invalid parameter 'group': this database shows no group of that name. A \
+                    group is a folder, a file that was read, or a collection";
+        // Without a map, and with one.
+        for revision in 0..2 {
+            for name in [
+                "hades_schema",
+                "embeddings",
+                "home_files",
+                "codebase_defines_edges",
+                "nothing_here",
+            ] {
+                let answer = refused(&pool, json!({"group": name})).await;
+                assert_eq!(answer, ("INVALID_PARAMS", text.into()), "{name}");
+            }
+            send(&pool, revision, vec![add_folder(revision as u32 + 1, "a")])
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+}

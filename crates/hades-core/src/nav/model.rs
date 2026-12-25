@@ -12,6 +12,7 @@ use super::{
     AFTER_BYTES, GROUP_BYTES, LINK_DEFAULT_LIMIT, LINK_MAX_LIMIT, MAX_STATES, NEVER_GROUPS,
     OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT, STATE_BYTES,
 };
+use crate::db::crud::CollectionInfo;
 use crate::dispatch::HandlerError;
 use crate::home::rules::{valid_key, valid_time};
 use crate::home::{FILES, FOLDERS, ROOT_KEY, STATES};
@@ -20,6 +21,8 @@ use crate::home::{FILES, FOLDERS, ROOT_KEY, STATES};
 const TOP: &str = "top";
 /// The first value of every cursor. A cursor of another shape gets another number.
 const CURSOR_VERSION: u8 = 1;
+/// The refusal of a cursor.
+pub(super) const CURSOR_REFUSED: &str = "the cursor was not given for this group";
 
 /// The parameters of one overview call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -105,8 +108,8 @@ impl Part {
     fn orders_by(self, at: &Value) -> bool {
         match self {
             Self::Folders | Self::Files | Self::Collections | Self::Rows => at.is_string(),
-            // A figure from a picture file is stored without a page, which AQL
-            // reads and sorts as null.
+            // Null is the place of a row without one, or with one that is no whole
+            // number. A figure from a picture file is stored without a page.
             Self::Symbols | Self::Passages | Self::Figures => {
                 at.is_u64() || at.is_i64() || at.is_null()
             }
@@ -147,10 +150,6 @@ impl Cursor {
 pub(crate) struct Asked {
     pub group: Group,
     pub limit: usize,
-    #[allow(
-        dead_code,
-        reason = "only a database with no map has `links`, and that read comes next (g11, s55)"
-    )]
     pub link_limit: usize,
     pub after: Option<Cursor>,
     pub states: Option<Vec<String>>,
@@ -214,13 +213,12 @@ pub(crate) fn check(params: &OverviewParams) -> Result<Asked, HandlerError> {
             ));
         }
     }
-    let after =
-        match &params.after {
-            None => None,
-            Some(text) => Some(Cursor::decode(text, &group).ok_or_else(|| {
-                invalid("after", "the cursor was not given for this group".into())
-            })?),
-        };
+    let after = match &params.after {
+        None => None,
+        Some(text) => Some(
+            Cursor::decode(text, &group).ok_or_else(|| invalid("after", CURSOR_REFUSED.into()))?,
+        ),
+    };
     Ok(Asked {
         group,
         limit: limit as usize,
@@ -237,6 +235,16 @@ pub(crate) fn may_be_group(name: &str, is_edge: bool) -> bool {
         && !name.starts_with('_')
         && !name.starts_with("hades_")
         && !NEVER_GROUPS.contains(&name)
+}
+
+pub(super) fn is_edge(collection: &CollectionInfo) -> bool {
+    collection.collection_type != CollectionInfo::DOCUMENT_TYPE
+}
+
+/// The bytes of a value inside a tool result: MCP sends the envelope as one text,
+/// so it is JSON written inside a JSON string.
+pub(super) fn sent(value: &Value) -> usize {
+    Value::String(value.to_string()).to_string().len() - 2
 }
 
 /// The numbers of one folder, which cover everything below it.
@@ -409,7 +417,9 @@ pub(crate) fn place_json(above: &[(String, String)]) -> (Value, Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CHILD_BYTES, NEVER_GROUPS, OVERVIEW_MAX_LIMIT, PLACE_GROUPS, REPLY_BYTES};
+    use super::super::{
+        CHILD_BYTES, LINKS_BYTES, NEVER_GROUPS, OVERVIEW_MAX_LIMIT, PLACE_GROUPS, REPLY_BYTES,
+    };
     use super::*;
     use crate::dispatch::DaemonResponse;
     use crate::home::CLOSED_REASONS;
@@ -756,12 +766,6 @@ mod tests {
         }
     }
 
-    /// The bytes of a value inside a tool result: MCP sends the envelope as one
-    /// text, so it is JSON written inside a JSON string.
-    fn sent(value: &Value) -> usize {
-        serde_json::to_string(&value.to_string()).unwrap().len() - 2
-    }
-
     /// The character that takes the most room for each byte of a name.
     fn costliest() -> char {
         (1..=0x7f)
@@ -823,7 +827,9 @@ mod tests {
                 "children": vec![&child; OVERVIEW_MAX_LIMIT as usize],
                 "children_total": u64::MAX,
                 "order": "folders, then files, then collections, each by name",
-                "more": "A".repeat(4096)
+                "more": "A".repeat(4096),
+                "links": "A".repeat(LINKS_BYTES),
+                "links_total": u64::MAX
             });
             let envelope = serde_json::to_value(DaemonResponse::ok(reply)).unwrap();
             let bytes = sent(&envelope);

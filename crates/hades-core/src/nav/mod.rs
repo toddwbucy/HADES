@@ -13,6 +13,7 @@ mod model;
 mod overview;
 mod overview_aql;
 mod pass;
+mod relations;
 mod tree;
 
 pub use mark::mark_old;
@@ -93,6 +94,13 @@ pub const RESPONSE_ROWS: u32 = 100;
 /// The longest child, in bytes as MCP sends it: JSON written inside a JSON string.
 /// A name of 255 control characters is 1,785 of them (`\\u0001` for each).
 pub const CHILD_BYTES: usize = 2_560;
+/// The longest row of a collection as a child, in bytes as MCP sends it. Its id
+/// has the name of the collection, which is at most 256 bytes and may hold quotes,
+/// of four bytes each.
+pub const ROW_BYTES: usize = 2_816;
+/// The longest `links`, in bytes as MCP sends it. A relation can join as many
+/// collections as there are, so the number of relations bounds nothing.
+pub const LINKS_BYTES: usize = 256 * 1024;
 /// The most groups above a group. The path of the folders above is held to
 /// [`MAX_PATH_BYTES`], and the shortest name takes two bytes of it, one for the
 /// slash.
@@ -118,19 +126,31 @@ const PLACE_SENT: usize = 128;
 /// name twice and the order.
 const REST_SENT: usize = 8 * 1024;
 
-// The largest reply of a folder:
+// The largest reply. No reply has both groups above and `links`, so this is more
+// than any of them:
 //   500 children of 2,560 bytes, and a comma for each    1,280,500 bytes
 //   2,048 groups above of 128 bytes                         262,144
 //   the group itself, as long as a child                      2,560
 //   the cursor in `more`                                      4,096
+//   the relations in `links`                                262,144
 //   the rest                                                  8,192
-//                                                         1,557,492 of 2,097,152
+//                                                         1,819,636 of 2,097,152
 // Many groups with short names are the worst case: a group costs over 110 bytes
 // beside its name, and a byte of a name at most 7.
 // `the_largest_page_fits_one_reply` measures it.
 const _: () = assert!(
     OVERVIEW_MAX_LIMIT as usize * (CHILD_BYTES + 1)
         + PLACE_GROUPS * PLACE_SENT
+        + CHILD_BYTES
+        + AFTER_BYTES
+        + LINKS_BYTES
+        + REST_SENT
+        <= REPLY_BYTES
+);
+// The rows of a collection are longer, and only the top is above them.
+const _: () = assert!(
+    OVERVIEW_MAX_LIMIT as usize * (ROW_BYTES + 1)
+        + PLACE_SENT
         + CHILD_BYTES
         + AFTER_BYTES
         + REST_SENT
@@ -147,6 +167,11 @@ const PARSED_GROUP: usize = 512;
 const DEFINITIONS_TEXT: usize = RESPONSE_BYTES;
 /// The graph definitions once they are parsed.
 const DEFINITIONS_PARSED: usize = 16 * MIB;
+/// The groups that each relation joins, as places in the list of collections: about
+/// 8 bytes in a set for a name of at least 4 bytes in the text.
+const RELATION_GROUPS: usize = 2 * DEFINITIONS_TEXT;
+/// `links` once it is made: about 64 bytes for a name of at least 6 bytes.
+const LINKS_MADE: usize = 12 * LINKS_BYTES;
 
 // The sum behind `OVERVIEW_HELD_BYTES`. Every figure is worked out and not
 // measured. The definitions are dropped before the children are read, so the two
@@ -154,6 +179,9 @@ const DEFINITIONS_PARSED: usize = 16 * MIB;
 // it is cut to their names before the next read. A call that starts again has
 // dropped what the try before it read:
 //   the graph definitions, as text and parsed               17.0 MiB
+//   the groups of each relation, made from them              2.0 MiB
+//   the names of the collections                             1.0 MiB
+//                                                           20.0 MiB
 //
 //   one response, twice while the transport joins it         2.0 MiB
 //   what the 100 rows of it cost parsed                      0.8 MiB
@@ -161,14 +189,18 @@ const DEFINITIONS_PARSED: usize = 16 * MIB;
 //   the groups above                                         1.0 MiB
 //   the names of the collections: as they are, as children
 //     and as a bind variable                                 3.0 MiB
-//                                                           10.7 MiB
-const _: () = assert!(DEFINITIONS_TEXT + DEFINITIONS_PARSED <= OVERVIEW_HELD_BYTES);
+//   the relations in `links`                                 3.0 MiB
+//                                                           13.7 MiB
+const _: () = assert!(
+    DEFINITIONS_TEXT + DEFINITIONS_PARSED + RELATION_GROUPS + RESPONSE_BYTES <= OVERVIEW_HELD_BYTES
+);
 const _: () = assert!(
     2 * RESPONSE_BYTES
         + RESPONSE_ROWS as usize * PARSED_ROW
         + (OVERVIEW_MAX_LIMIT as usize + 1) * PARSED_ROW
         + PLACE_GROUPS * PARSED_GROUP
         + 3 * RESPONSE_BYTES
+        + LINKS_MADE
         <= OVERVIEW_HELD_BYTES
 );
 
