@@ -53,6 +53,7 @@ use serde_json::json;
 
 use crate::db::collections::CODEBASE;
 use crate::db::crud;
+use crate::db::segment::name_segment;
 use crate::db::{ArangoClient, ArangoError, ArangoPool};
 
 /// Distinguishes databases created by tests running in one process.
@@ -448,9 +449,12 @@ impl AuthServer {
                 .filter_map(|entry| entry.pointer(name)?.as_str())
                 .filter(|name| name.starts_with(&self.prefix));
             for name in ours {
-                let path = format!("{path}/{name}");
-                if let Err(e) = sys.delete(&path).await {
-                    failed.push((path, e));
+                let deleted = match name_segment("test fixture name", name) {
+                    Ok(segment) => sys.delete(&format!("{path}/{segment}")).await,
+                    Err(refused) => Err(refused),
+                };
+                if let Err(e) = deleted {
+                    failed.push((format!("{path}/{name}"), e));
                 }
             }
         }
