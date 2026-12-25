@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use hades_core::config::HadesConfig;
+use hades_core::db::segment::{collection_segment, document_path};
 use hades_core::db::{ArangoClient, ArangoError, ArangoPool, transaction};
 use hades_core::dispatch::{
     DaemonCommand, DispatchError, HandlerError, KgAddNodeParams, KgCreateParams, dispatch,
@@ -128,8 +129,14 @@ async fn make_graph(fx: &AccountFixture) {
     }
 }
 
+/// Every name in this file is a good one, so a refusal is a mistake in the test.
+#[track_caller]
+fn segment(collection: &str) -> String {
+    collection_segment(collection).unwrap()
+}
+
 async fn count(client: &ArangoClient, collection: &str) -> Value {
-    let path = format!("collection/{collection}/count");
+    let path = format!("collection/{}/count", segment(collection));
     accepted(&format!("GET {path}"), client.get(&path).await)["count"].clone()
 }
 
@@ -170,7 +177,7 @@ async fn arangodb_holds_the_agent_account_to_the_workspace_collections() {
 
         // The workspace: accepted.
         for (collection, _) in AGENT_GRANTS {
-            let path = format!("document/{collection}");
+            let path = format!("document/{}", segment(collection));
             accepted(
                 &format!("POST {path}"),
                 bare.post(&path, &json!({"_key": "x"})).await,
@@ -195,7 +202,7 @@ async fn insert_in_transaction(
     let collections = collections.iter().map(|name| name.to_string()).collect();
     let answer = transaction::run(pool, collections, move |client| async move {
         for collection in into {
-            let path = format!("document/{collection}");
+            let path = format!("document/{}", collection_segment(collection)?);
             *last.lock().unwrap() = format!("POST {path} in a transaction");
             client.post(&path, &json!({"_key": key})).await?;
         }
@@ -218,7 +225,7 @@ async fn the_agent_account_writes_through_a_transaction() {
         let (sent, answer) =
             insert_in_transaction(&agent_pool, &COLLECTIONS, &[ENTRIES], "one").await;
         accepted(&sent, answer);
-        let row = format!("document/{ENTRIES}/one");
+        let row = document_path(ENTRIES, "one").unwrap();
         accepted(&format!("GET {row}"), owner.get(&row).await);
 
         // The entry goes first, so an entry that outlived the refusal of the
@@ -256,7 +263,7 @@ async fn the_agent_account_writes_through_a_transaction() {
             json!({"op": "add", "workspace": id, "entries": [note]}),
         )
         .await;
-        let row = format!("document/{ENTRIES}/{id}-1");
+        let row = document_path(ENTRIES, &format!("{id}-1")).unwrap();
         let stored = accepted(&format!("GET {row}"), owner.get(&row).await);
         assert_eq!(stored["text"], "see 4", "{stored}");
         assert_eq!(stored["added_by"]["role"], "agent", "{stored}");
@@ -282,8 +289,8 @@ async fn the_agent_account_changes_nothing_else() {
         let before = accepted("GET mine", owner.get(mine).await);
 
         let bare = fx.client(&agent, &fx.a.database);
-        let index_path = format!("index?collection={ENTRIES}");
-        let drop_path = format!("collection/{ENTRIES}");
+        let index_path = format!("index?collection={}", segment(ENTRIES));
+        let drop_path = format!("collection/{}", segment(ENTRIES));
         for (method, path, body) in [
             (
                 Method::POST,

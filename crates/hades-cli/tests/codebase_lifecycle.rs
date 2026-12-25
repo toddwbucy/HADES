@@ -1104,6 +1104,7 @@ async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str)
 #[tokio::test]
 async fn account_wall_workspace_over_mcp() {
     use hades_core::db::crud;
+    use hades_core::db::segment::collection_segment;
     use hades_core::test_support::TestAccount;
     use hades_core::workspace::{COLLECTIONS, PROPOSALS, WORKSPACES};
     use sha2::Digest;
@@ -1586,7 +1587,8 @@ async fn account_wall_workspace_over_mcp() {
         // to the agent's account and lets the user's do it, so this fails for
         // an agent that runs as its user. The shared login cannot open this
         // database at all, and step 8 needed that (g8).
-        b_db.delete(&format!("collection/{PROPOSALS}"))
+        let proposals = collection_segment(PROPOSALS).unwrap();
+        b_db.delete(&format!("collection/{proposals}"))
             .await
             .unwrap();
         let create = json!({"request_id": "create", "name": "needs a collection"});

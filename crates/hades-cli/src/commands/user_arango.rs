@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
-use hades_core::db::segment::name_segment;
+use hades_core::db::segment::{collection_segment, name_segment};
 use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -194,17 +194,6 @@ impl RootArango {
     }
 }
 
-/// `name` as one segment of a URL path, for the collection grants alone (g8).
-/// It refuses nothing, so those move to [`name_segment`] next.
-fn segment(name: &str) -> String {
-    name.bytes()
-        .map(|b| match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => char::from(b).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
 /// The path of an account. `root` sends these requests, so a name that would
 /// change which one is sent is refused, and nothing is sent (s35, s37).
 fn user_path(account: &str) -> Result<String, ArangoError> {
@@ -217,6 +206,20 @@ fn grant_path(account: &str, database: &str) -> Result<String, ArangoError> {
         "{}/database/{}",
         user_path(account)?,
         name_segment("database name", database)?
+    ))
+}
+
+/// The path of the grant of `account` on `collection` of `database`, checked as
+/// [`user_path`] is. `*` is a name here as any other, and goes out as `%2A` (g8).
+fn collection_grant_path(
+    account: &str,
+    database: &str,
+    collection: &str,
+) -> Result<String, ArangoError> {
+    Ok(format!(
+        "{}/{}",
+        grant_path(account, database)?,
+        collection_segment(collection)?
     ))
 }
 
@@ -454,12 +457,7 @@ impl UserBackend for RootArango {
         need_name("collection", collection)?;
         let target = format!("{database}/{collection}");
         refuse_unset(account, &target, grant)?;
-        let path = format!(
-            "user/{}/database/{}/{}",
-            segment(account),
-            segment(database),
-            segment(collection)
-        );
+        let path = collection_grant_path(account, database, collection)?;
         let body = json!({ "grant": grant.to_string() });
         self.user_api(self.system.put(&path, &body).await)
             .with_context(|| {
@@ -477,7 +475,7 @@ impl UserBackend for RootArango {
         need_name("database", database)?;
         // The listing of `explicit_grants`: only `full=true` tells a
         // collection's own grant from what the account gets there by default.
-        let path = format!("user/{}/database?full=true", segment(account));
+        let path = format!("{}/database?full=true", user_path(account)?);
         self.user_api(self.system.get(&path).await)
             .and_then(|listing| parse_collection_grants(&listing, database))
             .with_context(|| {
@@ -493,12 +491,7 @@ impl UserBackend for RootArango {
         // The full listing leaves the collection grant of database `*` out, so
         // it is asked for by name. The answer is what the account gets, so a
         // grant on database `*` shows here too.
-        let path = format!(
-            "user/{}/database/{}/{}",
-            segment(account),
-            segment(EVERY_DATABASE),
-            segment(EVERY_COLLECTION)
-        );
+        let path = collection_grant_path(account, EVERY_DATABASE, EVERY_COLLECTION)?;
         self.user_api(self.system.get(&path).await)
             .and_then(|answer| parse_grant(&answer["result"], "*/*"))
             .with_context(|| {
@@ -1514,7 +1507,6 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use hades_core::db::segment::collection_segment;
     use hades_core::schema_apply;
     use hades_core::test_support::{AuthServer, with_auth_server};
     use serde_json::json;
@@ -2691,9 +2683,8 @@ mod tests {
             let granted = arango.collection_grants(agent, database).await.unwrap();
             let entries = granted.get(workspace::ENTRIES);
             assert_eq!(entries, Some(&Grant::Rw), "{granted:?}");
-            root.delete(&format!("collection/{}", workspace::ENTRIES))
-                .await
-                .unwrap();
+            let entries = collection_segment(workspace::ENTRIES).unwrap();
+            root.delete(&format!("collection/{entries}")).await.unwrap();
             arango.make_workspace_store(database).await.unwrap();
             let remade = arango.collection_grants(agent, database).await.unwrap();
             let entries = remade.get(workspace::ENTRIES);
@@ -3074,7 +3065,7 @@ mod tests {
     /// the test above. A call that is wrong does not hide the ones after it.
     #[tokio::test]
     async fn a_name_that_would_change_the_path_sends_no_request() {
-        let server = Scripted::new(vec![ok(); 80]);
+        let server = Scripted::new(vec![ok(); 120]);
         let arango = server.connect().await.unwrap();
         let password = Password::new("fake-pw-laptop");
         let schema = schema_apply::parse(SCHEMA).unwrap();
@@ -3115,6 +3106,40 @@ mod tests {
                 ),
                 ("read_mark", arango.read_mark(bad).await.err()),
                 ("write_mark", arango.write_mark(bad, &mark).await.err()),
+                // An agent's account (g8).
+                (
+                    "make_workspace_store",
+                    arango.make_workspace_store(bad).await.err(),
+                ),
+                (
+                    "set_collection_grant, account",
+                    arango
+                        .set_collection_grant(bad, "kb", "docs", Grant::None)
+                        .await
+                        .err(),
+                ),
+                (
+                    "set_collection_grant, database",
+                    arango
+                        .set_collection_grant("laptop_agent", bad, "docs", Grant::None)
+                        .await
+                        .err(),
+                ),
+                (
+                    "set_collection_grant, collection",
+                    arango
+                        .set_collection_grant("laptop_agent", "kb", bad, Grant::None)
+                        .await
+                        .err(),
+                ),
+                (
+                    "collection_grants, account",
+                    arango.collection_grants(bad, "kb").await.err(),
+                ),
+                (
+                    "default_collection_grant",
+                    arango.default_collection_grant(bad).await.err(),
+                ),
             ];
             for (call, error) in answers {
                 let refused = error.as_ref().is_some_and(|e| {

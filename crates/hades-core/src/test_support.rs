@@ -53,7 +53,7 @@ use serde_json::json;
 
 use crate::db::collections::CODEBASE;
 use crate::db::crud;
-use crate::db::segment::name_segment;
+use crate::db::segment::{collection_segment, name_segment};
 use crate::db::{ArangoClient, ArangoError, ArangoPool};
 use crate::workspace::{AGENT_GRANTS, AgentAccess, ensure_collections};
 
@@ -294,24 +294,25 @@ impl AccountFixture {
         .unwrap_or_else(|e| panic!("making the account {} as root: {e}", agent.user));
 
         // `_system` goes first, because access to it reaches every database
-        // with no grant of its own. `%2A` is ArangoDB's `*`, escaped as in
-        // scripts/install/setup-arangodb-user.sh.
-        let database = &agent.database;
+        // with no grant of its own. `*` is ArangoDB's name for every database
+        // and for every collection.
+        let database = agent.database.as_str();
         let mut grants = vec![
-            ("_system".to_string(), "none"),
-            ("%2A".to_string(), "none"),
-            (database.clone(), "ro"),
-            (format!("{database}/%2A"), "ro"),
+            ("_system", None, "none"),
+            ("*", None, "none"),
+            (database, None, "ro"),
+            (database, Some("*"), "ro"),
         ];
         grants.extend(AGENT_GRANTS.iter().map(|(collection, access)| {
             let grant = match access {
                 AgentAccess::ReadWrite => "rw",
                 AgentAccess::ReadOnly => "ro",
             };
-            (format!("{database}/{collection}"), grant)
+            (database, Some(*collection), grant)
         }));
-        for (target, grant) in grants {
-            let path = format!("user/{}/database/{target}", agent.user);
+        for (database, collection, grant) in grants {
+            let path = grant_path(&agent.user, database, collection)
+                .unwrap_or_else(|e| panic!("the grant {grant} of {}: {e}", agent.user));
             sys.put(&path, &json!({ "grant": grant }))
                 .await
                 .unwrap_or_else(|e| panic!("PUT {path} with grant {grant} as root: {e}"));
@@ -325,9 +326,13 @@ impl AccountFixture {
     async fn remove(&self, sys: &ArangoClient) -> Vec<(String, ArangoError)> {
         let mut failed = Vec::new();
         for owner in [&self.a, &self.b] {
-            let path = format!("user/{}", agent_name(owner));
-            match sys.delete(&path).await {
-                Err(e) if !e.is_not_found() => failed.push((path, e)),
+            let agent = agent_name(owner);
+            let deleted = match user_path(&agent) {
+                Ok(path) => sys.delete(&path).await,
+                Err(refused) => Err(refused),
+            };
+            match deleted {
+                Err(e) if !e.is_not_found() => failed.push((format!("user/{agent}"), e)),
                 _ => {}
             }
         }
@@ -347,6 +352,23 @@ impl AccountFixture {
 
 fn agent_name(owner: &TestAccount) -> String {
     format!("{}_agent", owner.user)
+}
+
+fn user_path(user: &str) -> Result<String, ArangoError> {
+    Ok(format!("user/{}", name_segment("account name", user)?))
+}
+
+/// The path of `user`'s grant on `database`, or on one collection of it.
+fn grant_path(user: &str, database: &str, collection: Option<&str>) -> Result<String, ArangoError> {
+    let mut path = format!(
+        "{}/database/{}",
+        user_path(user)?,
+        name_segment("database name", database)?
+    );
+    if let Some(collection) = collection {
+        path = format!("{path}/{}", collection_segment(collection)?);
+    }
+    Ok(path)
 }
 
 /// The `root` password of the server with logins on. The panic never shows the
