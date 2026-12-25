@@ -35,9 +35,9 @@ pub const MAX_ORIGINAL: u64 = 256 * 1024 * 1024;
 const PIECE: usize = 64 * 1024;
 
 /// How each folder is opened. The root is the one folder that may be a link.
-const FOLDER: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::CLOEXEC);
+/// `PATH`, because the walk only passes through: a folder that may be searched
+/// and not listed is no obstacle, as it is none to any other program.
+const FOLDER: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
 /// Why there is no file to show. It says nothing of the path, so that it can go
 /// into a reply or a log as it is.
@@ -45,7 +45,10 @@ const FOLDER: OFlags = OFlags::RDONLY
 pub enum Refusal {
     /// The path is not a plain way down from the root.
     Path,
-    /// Nothing is there, or it cannot be read.
+    /// Nothing is there, or something is there that cannot be read now: the
+    /// rights do not allow it, or another process holds a write lease on it.
+    /// One answer for all of these, because the person can do the same about
+    /// each: look at the file.
     Missing,
     /// A link, a folder, a pipe or the like, at the end of the path or on it.
     NotAFile,
@@ -74,11 +77,7 @@ pub fn open(root: &Path, relative: &str, want_hash: Option<&str>) -> Result<Orig
     let (folders, name) = parts(relative)?;
     let content_type = content_type(name).ok_or(Refusal::Format)?;
 
-    let mut folder = open_root(root)?;
-    for next in folders {
-        folder = open_folder(&folder, next)?;
-    }
-    let file = open_last(&folder, name)?;
+    let file = walk(root, &folders, name)?;
 
     // Asked of the open file. A second look at the path could see another one.
     let meta = file.metadata().map_err(|_| Refusal::Missing)?;
@@ -141,9 +140,26 @@ fn content_type(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The way down from the root, each name opened below the handle of the one
+/// before. What a name means is asked once, so a folder or a file that is
+/// swapped meanwhile leads nowhere.
+fn walk(root: &Path, folders: &[&str], name: &str) -> Result<File, Refusal> {
+    let mut folder = open_root(root)?;
+    #[cfg(test)]
+    tests::opened(".", folder.as_fd());
+    for next in folders {
+        folder = open_folder(&folder, next)?;
+        #[cfg(test)]
+        tests::opened(next, folder.as_fd());
+    }
+    let file = open_last(&folder, name)?;
+    #[cfg(test)]
+    tests::opened(name, file.as_fd());
+    Ok(file)
+}
+
 /// The root comes from the person's own command line, so it may be a link. This
-/// is the only place where a path is opened: all that follows is one name at a
-/// time below a handle, so a folder that is swapped meanwhile leads nowhere.
+/// is the only place where a path is opened, and not one name below a handle.
 fn open_root(root: &Path) -> Result<OwnedFd, Refusal> {
     rustix::fs::open(root, FOLDER, Mode::empty()).map_err(refused)
 }
@@ -158,8 +174,10 @@ fn open_folder(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Refusal> {
     .map_err(refused)
 }
 
-/// `NONBLOCK`, because the open of a pipe would else wait for a writer. It
-/// means nothing for a plain file.
+/// `NONBLOCK`, because the open of a pipe would else wait for a writer. For a
+/// plain file it matters only while another process holds a write lease on it:
+/// the open then fails at once, as [`Refusal::Missing`], and does not wait for
+/// the holder to give way.
 ///
 /// A hard link cannot be told from a file, because it is one: a second name for
 /// the same bytes. The hash is what covers it. A file that is not the one the
@@ -270,12 +288,45 @@ mod tests {
     use futures::StreamExt;
     use rustix::fs::{CWD, FileType, mknodat};
     use rustix::io::{FdFlags, fcntl_getfd};
+    use std::cell::RefCell;
     use std::fs::{self, OpenOptions};
+    use std::os::fd::BorrowedFd;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::{FileExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    type Hook = Box<dyn FnMut(&str, BorrowedFd<'_>)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Called by [`walk`] after each open, with the name (`.` for the root) and
+    /// the handle. It is what lets a test act between two steps of the real
+    /// [`open`]. It exists in test builds only.
+    pub(super) fn opened(name: &str, handle: BorrowedFd<'_>) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(name, handle);
+            }
+        });
+    }
+
+    /// [`refusal`], with `hook` between the steps.
+    fn refusal_with(
+        hook: impl FnMut(&str, BorrowedFd<'_>) + 'static,
+        root: &Path,
+        relative: &str,
+        want: &str,
+    ) -> Option<Refusal> {
+        HOOK.set(Some(Box::new(hook)));
+        let answer = refusal(root, relative, Some(want));
+        HOOK.set(None);
+        answer
+    }
 
     /// A folder of the test's own, with the root inside it, so that a file
     /// beside the root is still the test's own file.
@@ -398,9 +449,7 @@ mod tests {
             "a//x.pdf",
             "./x.pdf",
             "a/./x.pdf",
-            "/x.pdf",
             "",
-            "/",
             ".",
             "..",
             "x.pdf/",
@@ -414,8 +463,11 @@ mod tests {
                 "{path:?}"
             );
         }
-        // Judged by the text alone, so that no build of this code can open it.
-        assert_eq!(parts("/etc/x.pdf").err(), Some(Refusal::Path));
+        // Judged by the text alone, so that no build of this code can look at
+        // the real root of the machine. The first path above covers `open`.
+        for path in ["/etc/x.pdf", "/x.pdf", "/"] {
+            assert_eq!(parts(path).err(), Some(Refusal::Path), "{path}");
+        }
     }
 
     #[test]
@@ -444,8 +496,13 @@ mod tests {
             "out.pdf",
             "outside/x.pdf",
         ] {
+            // Refused at the open of the link itself, and not at the step after
+            // it: `PATH` with `NOFOLLOW` alone would give a handle to a link.
+            let no_link = |name: &str, _: BorrowedFd<'_>| {
+                assert!([".", "real"].contains(&name), "{name} was opened");
+            };
             assert_eq!(
-                refusal(&p.root, path, Some(&want)),
+                refusal_with(no_link, &p.root, path, &want),
                 Some(Refusal::NotAFile),
                 "{path}"
             );
@@ -462,29 +519,61 @@ mod tests {
         assert_eq!(refusal(&link, "x.pdf", Some(&hash(b"bytes"))), None);
     }
 
-    /// What makes a swap during [`open`] harmless: each step starts from the
-    /// handle of the step before, so a new meaning of a name is never asked.
-    #[test]
-    fn a_folder_swapped_for_a_link_leads_nowhere() {
+    /// Runs [`open`] on `a/b/x.pdf`, and right after it has opened `at`, swaps
+    /// `victim` for a link to its namesake outside the root. Both are places on
+    /// the way: 0 is the root, 1 and 2 are the folders, 3 is the file.
+    fn swapped(at: usize, victim: usize, want: &[u8]) -> Option<Refusal> {
+        const NAMES: [&str; 4] = [".", "a", "b", "x.pdf"];
         let p = place();
-        fs::create_dir_all(p.root.join("a/b")).unwrap();
-        fs::write(p.root.join("a/b/x.pdf"), b"inside").unwrap();
-        fs::create_dir_all(p.beside.join("other/b")).unwrap();
-        fs::write(p.beside.join("other/b/x.pdf"), b"outside").unwrap();
+        let outside = p.beside.join("outside");
+        for (top, bytes) in [(&p.root, "inside"), (&outside, "outside")] {
+            fs::create_dir_all(top.join("a/b")).unwrap();
+            fs::write(top.join("a/b/x.pdf"), bytes).unwrap();
+        }
+        let below: PathBuf = NAMES[1..=victim].iter().collect();
+        // Not `join` for the root: a trailing slash would name what is behind
+        // the link.
+        let (from, to) = match victim {
+            0 => (p.root.clone(), outside),
+            _ => (p.root.join(&below), outside.join(&below)),
+        };
+        let aside = p.beside.join("aside");
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let tell = done.clone();
+        let hook = move |name: &str, _: BorrowedFd<'_>| {
+            if name == NAMES[at] {
+                fs::rename(&from, &aside).unwrap();
+                symlink(&to, &from).unwrap();
+                tell.set(true);
+            }
+        };
+        let answer = refusal_with(hook, &p.root, "a/b/x.pdf", &hash(want));
+        assert!(done.get(), "nothing was swapped");
+        answer
+    }
 
-        let root = open_root(&p.root).unwrap();
-        let a = open_folder(&root, "a").unwrap();
-        fs::rename(p.root.join("a"), p.root.join("moved")).unwrap();
-        symlink(p.beside.join("other"), p.root.join("a")).unwrap();
-
-        // The walk that passed `a` before the swap stays in the real folder.
-        let b = open_folder(&a, "b").unwrap();
-        let file = open_last(&b, "x.pdf").unwrap();
-        let mut got = [0; 6];
-        file.read_exact_at(&mut got, 0).unwrap();
-        assert_eq!(&got, b"inside");
-        // The walk that comes to `a` after the swap ends there.
-        assert_eq!(open_folder(&root, "a").err(), Some(Refusal::NotAFile));
+    #[test]
+    fn a_swap_for_a_link_during_the_open_leads_nowhere() {
+        for at in 0..4 {
+            // What the walk has passed keeps its meaning: the real file is
+            // read, and the one outside is not, though its hash is asked for.
+            for victim in 0..=at {
+                assert_eq!(swapped(at, victim, b"inside"), None, "{at} {victim}");
+                assert_eq!(
+                    swapped(at, victim, b"outside"),
+                    Some(Refusal::Changed),
+                    "{at} {victim}"
+                );
+            }
+            // A walk that comes to the link ends there.
+            for victim in at + 1..4 {
+                assert_eq!(
+                    swapped(at, victim, b"outside"),
+                    Some(Refusal::NotAFile),
+                    "{at} {victim}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -492,11 +581,49 @@ mod tests {
         let p = place();
         fs::create_dir(p.root.join("a")).unwrap();
         fs::write(p.root.join("a/x.pdf"), b"bytes").unwrap();
-        let root = open_root(&p.root).unwrap();
-        let folder = open_folder(&root, "a").unwrap();
-        let file = open_last(&folder, "x.pdf").unwrap();
-        for flags in [fcntl_getfd(&root), fcntl_getfd(&folder), fcntl_getfd(&file)] {
-            assert!(flags.unwrap().contains(FdFlags::CLOEXEC));
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let tell = seen.clone();
+        let hook = move |name: &str, handle: BorrowedFd<'_>| {
+            let closes = fcntl_getfd(handle).unwrap().contains(FdFlags::CLOEXEC);
+            tell.borrow_mut().push((name.to_owned(), closes));
+        };
+        assert_eq!(
+            refusal_with(hook, &p.root, "a/x.pdf", &hash(b"bytes")),
+            None
+        );
+        let all = [".", "a", "x.pdf"].map(|name| (name.to_owned(), true));
+        assert_eq!(*seen.borrow(), all);
+    }
+
+    #[test]
+    fn a_folder_needs_the_right_to_search_and_a_file_the_right_to_read() {
+        let p = place();
+        let want = hash(b"bytes");
+        let folder = p.root.join("a");
+        let file = folder.join("x.pdf");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, b"bytes").unwrap();
+        let allow = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The root and a folder on the way, neither of which can be listed.
+        allow(&p.root, 0o100);
+        allow(&folder, 0o100);
+        let searched = refusal(&p.root, "a/x.pdf", Some(&want));
+        allow(&p.root, 0o700);
+        allow(&file, 0o000);
+        // An administrator may read all, and then there is nothing to refuse.
+        let may_read_all = fs::File::open(&file).is_ok();
+        let unreadable = refusal(&p.root, "a/x.pdf", Some(&want));
+        allow(&file, 0o600);
+        allow(&folder, 0o000);
+        let closed = refusal(&p.root, "a/x.pdf", Some(&want));
+        // Given back first, or the test's folder could not be removed.
+        allow(&folder, 0o700);
+        assert_eq!(searched, None);
+        if !may_read_all {
+            assert_eq!(unreadable, Some(Refusal::Missing));
+            assert_eq!(closed, Some(Refusal::Missing));
         }
     }
 
@@ -521,7 +648,8 @@ mod tests {
             let root = p.root.clone();
             std::thread::spawn(move || tell.send(refusal(&root, path, Some(&hash(b"")))));
             let answer = told
-                .recv_timeout(Duration::from_secs(1))
+                // What this catches is an endless wait, so the limit is wide.
+                .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_else(|_| panic!("{path} hangs"));
             assert_eq!(answer, Some(Refusal::NotAFile), "{path}");
         }
@@ -542,7 +670,8 @@ mod tests {
         assert_eq!(refusal(&gone, "x.pdf", Some(&want)), Some(Refusal::Missing));
     }
 
-    /// Bytes this thread has read so far, as the kernel counts them.
+    /// Bytes this thread has read so far, as the kernel counts them. The file
+    /// tells of the test's own thread and of nothing else on the machine.
     fn bytes_read() -> u64 {
         let io = fs::read_to_string("/proc/thread-self/io").unwrap();
         let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
@@ -754,6 +883,7 @@ mod tests {
         let bytes = long_bytes(5 * PIECE);
         let (p, original) = changed_after_open(&bytes, |_| ());
         let path = fs::canonicalize(p.root.join("x.pdf")).unwrap();
+        // The list of the test's own open files, and of no other process's.
         let is_open = || {
             fs::read_dir("/proc/self/fd")
                 .unwrap()
