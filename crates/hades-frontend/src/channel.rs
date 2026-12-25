@@ -357,6 +357,8 @@ mod tests {
                 name: Some("one".to_owned()),
             }),
             edge: None,
+            workspace: None,
+            document: None,
         };
         let post = ViewPost {
             tab: "t1".to_owned(),

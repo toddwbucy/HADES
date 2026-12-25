@@ -19,6 +19,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The packet for a paired Claude Code session can say which workspace, palette,
+  document, passage and highlight are open, and how many highlights the document
+  has (g10 step 4). Selected words are one quoted line, cut to 1,200 characters.
+  No page posts these yet.
 - Which marks are new, and what a key means, as two viewer scripts (g10 step
   4): `web/arrivals.js` counts the marks an agent added or answered since a
   document was opened, by name, and steps over them in text order.

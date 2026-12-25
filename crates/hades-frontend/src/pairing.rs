@@ -174,6 +174,8 @@ impl Pairing {
                 graph: None,
                 node: None,
                 edge: None,
+                workspace: None,
+                document: None,
             },
             None => return,
         };
@@ -415,6 +417,8 @@ mod tests {
                 name: Some(key.to_owned()),
             }),
             edge: None,
+            workspace: None,
+            document: None,
         };
         let tab = tab.to_owned();
         pairing.show(

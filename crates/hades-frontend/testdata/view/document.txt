@@ -1,0 +1,8 @@
+database: laptop_kb
+workspace: 5f0c2a9e7b1d4c3a "Attention papers", 2 pending proposals
+palette: "graph-relation" version 1
+document: documents/3b9f0c1d5e7a4c2281d0f6a94be07c15 "Lost in the Middle", content hash 9f2c41d0, stored text 48,211 bytes
+selection: bytes 11,818 to 12,102
+selection_text: "A model that reads a long input finds a fact more often when the fact stands near the start or near the end. When the same fact stands in the middle, a model misses it more often. The effect grows with the length of the input, and it is there for models that are made for long inputs."
+highlight in focus: 5f0c2a9e7b1d4c3a-17, kind "matches", staged, added by reader, acting for laptop
+highlights on this document: 3 staged, 4 committed, 1 declined, 1 no longer matches
