@@ -3,10 +3,11 @@
 //! prerequisites strict.
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::{Duration, Instant};
 
 use hades_core::config::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
-use hades_core::db::{ArangoError, ArangoPool, crud, index};
+use hades_core::db::{ArangoError, ArangoPool, crud, index, transaction};
 use hades_core::dispatch::{DaemonCommand, HandlerError, dispatch};
 use hades_core::graph::{self, RuntimeSchema};
 use hades_core::home::{
@@ -14,7 +15,7 @@ use hades_core::home::{
     model::{ApplyParams, ListParams},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
-use hades_core::service::handler_error_code;
+use hades_core::service::{error_chain, handler_error_code};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 
@@ -1457,6 +1458,59 @@ async fn a_graph_load_holds_no_map_node() {
             groups.keys().all(|name| !name.starts_with("home_")),
             "{groups:?}"
         );
+    })
+    .await;
+}
+
+/// What a batch gets while another one holds the locks of its database for longer
+/// than the 5 seconds it waits. Costs about 6 seconds.
+#[tokio::test]
+async fn a_batch_that_cannot_get_the_locks_fails_and_writes_nothing() {
+    with_home("home_locks", |pool| async move {
+        applied(&pool, 0, vec![add(1, "root", "d", folder(1))]).await;
+        let before = dump(&pool).await;
+
+        let (locked, is_locked) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let collections = [FOLDERS, FILES, CONTAINS].map(String::from).to_vec();
+                transaction::run(&pool, collections, move |_| async move {
+                    locked.send(()).expect("the test waits for the locks");
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Ok(())
+                })
+                .await
+            }
+        });
+        is_locked.await.expect("the locks were free");
+
+        let batch = || vec![add(2, &key(1), "a.md", file(2, 1))];
+        let started = Instant::now();
+        let error = send(&pool, 1, batch()).await.unwrap_err();
+        let waited = started.elapsed();
+        // The server's own words, which no test on a mock can show.
+        let text = error_chain(&error);
+        println!("home map batch without its locks, after {waited:?}: {text}");
+        assert!(
+            waited > Duration::from_secs(4) && !holder.is_finished(),
+            "{waited:?}"
+        );
+        assert_eq!(handler_error_code(&error), "QUERY_FAILED", "{error:?}");
+        let HandlerError::Query { source, .. } = &error else {
+            panic!("{error:?}");
+        };
+        // An answer of the server, and not a time limit on this side.
+        assert!(matches!(source, ArangoError::Api { .. }), "{source:?}");
+        assert!(
+            text.starts_with("applying a batch to the home map: "),
+            "{text}"
+        );
+
+        holder.await.unwrap().unwrap();
+        assert_eq!(dump(&pool).await, before, "a failed batch left something");
+        // No lock and no turn was left behind.
+        applied(&pool, 1, batch()).await;
     })
     .await;
 }

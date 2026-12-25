@@ -953,14 +953,21 @@ checked:
 | `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
 
 At most two batches are applied at once in the daemon, for all clients and all
-databases together. A call holds at most 128 MiB in the daemon while its batch is
-applied, so batches on different databases hold 256 MiB together at most. A call
-takes its turn once it has the locks of its database, so calls on one database
-use one turn between them. A third call waits up to 5 seconds for its turn,
-holding only its request and those locks, and is then refused with `CONFLICT`.
-Another call on the same database waits for the locks meanwhile, and gets
-`QUERY_FAILED` when it cannot get them within 5 seconds. The number of the ops
-and the shape of each are checked before any wait.
+databases together. A call takes its turn once it has the locks of its database,
+so calls on one database use one turn between them. A third call, on another
+database, waits up to 5 seconds for a turn and is refused with `CONFLICT` when
+none comes free. It holds the locks of its own database while it waits. Another
+`home.apply` call on that database waits for them meanwhile, and gets
+`QUERY_FAILED` when it cannot get them within 5 seconds. `home.list` takes no
+locks and is not held up. The number of the ops and the shape of each are checked
+before any wait.
+
+A call holds at most 128 MiB of the daemon's memory for its batch while it has its
+turn, beside its request, so the two calls with a turn hold at most 256 MiB for
+their batches. Every other call holds its request while it waits, and a request is
+at most 16 MiB as sent and takes more than that once it is read. A query that is
+still running when a batch reaches its time limit can hold up to 40 MiB more, for
+about 30 seconds at most.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks

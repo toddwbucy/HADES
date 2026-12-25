@@ -126,9 +126,9 @@ pub async fn apply(pool: &ArangoPool, params: ApplyParams) -> Result<Value, Hand
     apply_in_turn(pool, params, &APPLY_TURNS, APPLY_TURN_WAIT).await
 }
 
-/// The turns of the whole daemon (g13 step 1). The network endpoint, the Unix
-/// socket and a direct dispatch all come through [`apply()`], so this counts all
-/// of them.
+/// The turns of the whole daemon (g13 step 1). Every way to write a home map comes
+/// through [`apply()`], so this counts all of them. Today that is the network
+/// endpoint: the service refuses the home commands on the local Unix socket.
 static APPLY_TURNS: Semaphore = Semaphore::const_new(APPLIES_AT_ONCE);
 
 /// Wait for one of `turns`, and refuse the batch when none came free in time.
@@ -159,11 +159,12 @@ async fn take_turn(
 ///
 /// The turn is the first local of this future, so it is dropped after `work` and
 /// all that `work` holds: when the batch returns, is refused or fails, when it
-/// panics, and when the transaction drops it at its time limit or for a caller
-/// that has left. What a batch holds are locals of `work`, with one exception: a
-/// query that is under way when `work` is dropped belongs to a task of its own
-/// (`db::query`), and keeps its request and the rows of that one read until the
-/// server has answered or 30 seconds are over.
+/// panics, and when it is dropped at the time limit of the transaction or of the
+/// service. A client that hangs up does not drop its batch, because the endpoint
+/// runs each call on a task of its own to its end. What a batch holds are locals
+/// of `work`, with one exception: a query that is under way when `work` is dropped
+/// belongs to a task of its own (`db::query`), and keeps its request and the rows
+/// of that one read until the server has answered or 30 seconds are over.
 async fn in_turn<T>(
     turns: &'static Semaphore,
     wait: Duration,

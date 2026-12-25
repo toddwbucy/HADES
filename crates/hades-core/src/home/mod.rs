@@ -105,7 +105,8 @@ pub const APPLY_HELD_BYTES: usize = 128 * 1024 * 1024;
 pub const APPLIES_AT_ONCE: usize = 2;
 /// How long an [`apply()`] call waits for its turn before it is refused. It has
 /// the locks of its database by then, so the wait is part of the 60 seconds that
-/// `db::transaction` gives a batch, and other calls on that database wait too.
+/// `db::transaction` gives a batch, and another [`apply()`] call on that database
+/// waits for the locks meanwhile. [`list()`] takes none and is not held up.
 pub const APPLY_TURN_WAIT: Duration = Duration::from_secs(5);
 /// The longest path a row is shown with, in bytes: the Linux path limit.
 ///
