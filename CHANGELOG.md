@@ -29,6 +29,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the same picture, and nodes added later move none. Nodes keep their room, so
   that two folders do not cover each other. Neighbors from elsewhere stand just
   outside the level's square. No page uses the script yet.
+- Page tests in a real Chrome (g11, s57): a test opens the viewer's page over
+  Chrome's debugging pipe and answers every request itself, under the viewer's own
+  content policy and behind its page key and database checks. It opens no port,
+  reaches no network and needs no package. The tests are skipped where there is no
+  Chrome, and `HADES_BROWSER_TESTS=1`, which CI sets, makes that a failure. See
+  `docs/specs/workstation-specific-tests.md`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its

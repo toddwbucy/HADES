@@ -9,6 +9,7 @@ Updated for audit [#20](https://github.com/toddwbucy/HADES/issues/20).
 | Rust build/test/lint | Workspace library and binary tests, rustfmt, all-target Clippy | Pinned Rust toolchain, protoc |
 | Service-free contracts | `proto_types`, `pipeline`, `config_integration`, embedding contract/client, extraction client, training client | Private mock sockets; no installed ML services. `mcp_protocol_tests` drives the real MCP router with a fake dispatcher, so it needs no ArangoDB |
 | Extractor contracts | `hades-extractor` `contract`, `scanned`, `socket`, `binary`, `formats` (its Office and text, JSON, audio and video cases run real docling.rs without models; the two real-model cases, Office formats under the production config and a truncated PDF, skip without them) | Private sockets and temp dirs, empty model files; real-model cases need `HADES_TEST_DOCLING_MODELS` |
+| Frontend in a browser | The viewer's page in a real Chrome, under the viewer's own content policy, on a made-up home folder | Chrome or Chromium and Node. No server, no database, no network, no npm package |
 | Python CPU contracts | Training topology, metrics, checkpoint/schema/RPC validation, models, subset export, adapter scope | Python 3.12.14 and hashed CPU dependency lock; generated protobufs |
 | Isolated database contracts | CRUD/index/query/transport/cache, graph loader/contract, cursor cancellation, codebase invariants, file identity, full CLI lifecycle | Disposable ArangoDB with vector indexes enabled |
 | Profile selection | Persistent enablement, switching, simulated reboot, failure/rollback | Mock systemctl/curl only |
@@ -89,6 +90,29 @@ mode the account tests skip.
 
 CI runs this mode with `--docker` as its own step, "Account wall contracts with
 logins on".
+
+## Run the page tests in a browser
+
+```bash
+node crates/hades-frontend/web/tests/chrome.test.cjs
+```
+
+The test starts Chrome without a window and speaks to it over a pipe, so no port
+is opened. `web/tests/chrome.cjs` answers every request of the page itself, and
+`web/tests/map-world.cjs` is the made-up home folder behind the answers. Nothing
+reaches the network: the driver refuses every address that is not the viewer's,
+and Chrome is told to resolve no host name.
+
+- **What it needs:** Linux, Node, and `google-chrome`, `chromium` or
+  `chromium-browser` on `PATH`. `CHROMIUM_PATH` names another program. Nothing is
+  installed or downloaded.
+- **Without a browser** the tests that need one are skipped, and each says so. With
+  `HADES_BROWSER_TESTS=1` they fail instead. CI sets it in the step "Frontend in a
+  browser", so a runner without Chrome cannot pass by skipping.
+- **What it leaves:** nothing. The browser and its temporary profile, a folder
+  `hades-chrome-*` under `TMPDIR`, go when a page is closed, and also when a test
+  fails or the test process is interrupted. SIGKILL and machine failure cannot run
+  the cleanup. Chrome then ends by itself, and the folder stays.
 
 ## Run CPU service contracts
 
