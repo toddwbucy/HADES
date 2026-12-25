@@ -40,11 +40,13 @@
 //! down** can leave three things in the person's browser, each of which can get
 //! the page key:
 //!
-//! - *Cached files.* A copy of `/open.js`, `/` or `/viewer.js` that the browser
-//!   keeps would run as the viewer's own. The answer to the link asks the browser
-//!   to clear the cache for this address, and names its script with a new query
-//!   each time, so a copy of `/open.js` is not used either way. A browser that
-//!   ignores the request to clear can still use a kept `/` or `/viewer.js`.
+//! - *Cached files.* A kept copy of `/open`, `/`, or any script `/` loads runs as
+//!   the viewer's own. The answer to the link asks the browser to clear its cache
+//!   for this address, and gives its own script a fresh address. That does not
+//!   close this route. A kept `/open` that was served with a `No-Vary-Search`
+//!   header can answer the link whatever its query: the viewer then never sees
+//!   the request, so nothing is cleared, and the kept page can read the link key
+//!   from its own address. A browser may also ignore the request to clear.
 //! - *An open tab.* A page of that program that is still open has the viewer's
 //!   scheme, host and port, and can read `localStorage`.
 //! - *A service worker.* One that is still registered sees the answer to the
@@ -88,8 +90,9 @@ const START_PATH: &str = "/api/start";
 /// key. The script is a file because the policy forbids an inline one, and there
 /// is no refresh element, which would race it (g9 step 2).
 fn opened_page(page_key: &str) -> String {
-    // New in every answer, so that no copy of the script that was cached before
-    // can stand for it. It is no secret and comes from none.
+    // New in every answer, so that a copy of the script cached under another
+    // query does not stand for it, unless that copy was served with a
+    // `No-Vary-Search` header (g9 step 2). It is no secret and comes from none.
     let version = random_hex::<8>();
     format!(
         "<!DOCTYPE html>\n\
@@ -643,11 +646,12 @@ mod tests {
         for uri in [wrong.as_str(), short, "/open?key=", "/open"] {
             assert_closed(&fetch(&viewer.app, uri, &[]).await, uri);
         }
-        for method in [Method::HEAD, Method::POST] {
-            let reply = send(&viewer.app, method.clone(), &viewer.open, &[]).await;
-            assert_ne!(reply.body, USED, "{method}");
-            assert!(reply.headers.get(header::SET_COOKIE).is_none(), "{method}");
-        }
+        let post = send(&viewer.app, Method::POST, &viewer.open, &[]).await;
+        assert_closed(&post, "POST");
+        // The answer to a HEAD has no text to compare (g9 step 2).
+        let head = send(&viewer.app, Method::HEAD, &viewer.open, &[]).await;
+        assert_eq!(head.status, StatusCode::UNAUTHORIZED);
+        assert!(head.headers.get(header::SET_COOKIE).is_none());
     }
 
     async fn sign_in(viewer: &Viewer) -> Signed {
@@ -970,8 +974,7 @@ mod tests {
             "/open".to_string(),
         ] {
             let reply = fetch(&viewer.app, &uri, &[]).await;
-            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri}");
-            assert!(reply.headers.get(header::SET_COOKIE).is_none(), "{uri}");
+            assert_closed(&reply, &uri);
         }
         sign_in(&viewer).await;
     }
