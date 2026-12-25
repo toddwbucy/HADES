@@ -23,17 +23,29 @@
 # the new path: it would otherwise add to the list, and the old path, if it
 # does not exist, fails the unit at start. A folder under /home or /root cannot
 # be used, because ProtectHome=true hides both.
+# A drop-in can only add to RequiresMountsFor=, not take the old path away. If a
+# mount entry for the old path is still there, the unit still waits for that
+# mount: remove the entry, or override the whole unit.
 #
 # The script goes to /usr/local/bin/hades-backup. The units, in this order:
 #
 #   install -m 0644 hades-backup*.service hades-backup*.timer /etc/systemd/system/
 #   systemctl daemon-reload
 #   systemctl enable --now hades-backup.timer
-#   systemctl start hades-backup.service      (then look at how it ended)
-#   systemctl enable --now hades-backup-check.timer
+#   systemctl start hades-backup.service
 #
-# The check timer comes last because, enabled on a host that has been up more
-# than 20 minutes, it fires at once and would find no backup.
+# Now look at how that run ended, before going on: the unit's result, and the
+# backups in the list the script prints. These two show them:
+#
+#   systemctl status hades-backup.service
+#
+#   hades-backup list
+#
+# Only when a backup is there, enable the check timer. It comes last because,
+# enabled on a host that has been up more than 20 minutes, it fires at once and
+# would find no backup.
+#
+#   systemctl enable --now hades-backup-check.timer
 
 [Unit]
 Description=HADES backup of every ArangoDB database
