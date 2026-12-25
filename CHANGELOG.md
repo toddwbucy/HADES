@@ -19,6 +19,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Search through an ArangoDB vector index (s32). Once a vector collection holds
+  `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
+  ingest builds an index on it, rebuilds it when the collection has doubled or
+  halved, and drops it when the collection has halved to under the bar. Such a
+  collection can be searched above 100,000 vectors. The index picks the candidates
+  and HADES scores them as the scan does. The exact scan stays the fallback, and
+  managed databases always use it. During a rebuild a search scans until the new
+  index is ready, and then uses the index also while the old one is still there. A
+  search whose index list cannot be read scans too (`index_failed`). Of several
+  ready indexes that HADES named, every call keeps the newest one, by its id, so calls
+  that run at once do not drop each other's index. The rule and its known gaps are in
+  `deploy/systemd/README.md`, the choice of path in `docs/bounded-retrieval.md`.
+- `ranking` on `db.query` and MCP `db_query`: `auto` (the default) or `exact`, and
+  `hades db query --exact` (s32). The response gains `ranking`, `ranking_reason`
+  and, when figures were ranked, `figures_ranking` and `figures_ranking_reason`.
+- `hades db index-verify` (s32) ranks stored vectors through the index and by the
+  scan, reports how far the answers agree, and exits non-zero under
+  `--min-overlap` (0.95 by default). It changes nothing.
+- `vector_index` in the envelope of `hades ingest <directory>`, and so in the job
+  result at `result.data.vector_index` (s32): one report per vector collection. A
+  failed build does not fail the ingest. A tree ingest can take longer, in the worst
+  case by about 330 seconds for each vector collection. The read of every row's model
+  and dimension before a build has a limit of 110 seconds, and not the usual 30.
+- Two config keys, `vector_index.min_vectors` and `vector_index.probe_percent` (s32).
 - Client certificates on the MCP endpoint (g9): a clients file entry may list
   the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
   last day of its stated lifetime with `cert_not_after`. That client then needs
@@ -522,6 +546,37 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `db.query` ranks through a ready vector index by default (s32),
+  where it always ran the exact scan before. An index answer is approximate and can
+  miss a row the scan returns. A caller that needs every row considered sends
+  `ranking: "exact"`, or `--exact` on the CLI, which is refused above 100,000
+  vectors. On the index path only the rows the index returned are checked for their
+  model, dimension and vector, so a bad row that is no candidate no longer fails the
+  search.
+- **Breaking:** `hades db create-index` and the daemon's `db.create_index` apply the
+  size rule (s32). They take `collection` and `force`, work on every vector
+  collection when none is named, and refuse a collection that is not one. The
+  response is `{indexes: [...]}` with a report per collection, and on a managed
+  database it says `skipped` where the command failed before. A caller that sent a
+  dimension or metric drops them, and one that wants an index below the bar passes
+  `--force`. The CLI exits non-zero when a report is `failed`.
+- **Breaking:** `hades db index-status` prints another shape (s32): `collection`,
+  `present`, `vectors`, `index`, `trained`, `n_lists`, `dimension`,
+  `training_state`, `other_vector_indexes` and `action`. A script that read
+  `has_vector_index`, `vector_index` or `total_indexes` reads `index` and
+  `other_vector_indexes` instead. It covers the figure vectors too, and refuses a
+  name that is not a vector collection.
+- **Breaking:** in the library, `hades_core::db::index::create_vector_index` takes one
+  `VectorIndexSpec` in place of `field`, `dimension`, `n_lists`, `n_probe` and
+  `metric` (s32). A caller now gives the list count itself: it is no longer worked out
+  when left out. `IndexInfo` has three more public fields, `training_state`,
+  `error_message` and `is_newly_created`, which code that builds one by hand must set.
+  `list_indexes_with_building` is new, and the index lists no longer fail on an
+  `inverted` index.
+- A collection that has a vector index refuses vectors of another length, on
+  ArangoDB 3.12.11. Since a tree ingest now builds the index, moving a database over
+  the bar to an embedder of another dimension takes the steps in
+  `deploy/systemd/README.md` (s32).
 - The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
   handshake, with or without client certificates.
 - With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
@@ -702,6 +757,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** `--dimension` and `--metric` of `hades db create-index`, and
+  `dimension` and `metric` of `db.create_index` (s32). A call that still sends one is
+  refused. The dimension is read from the stored rows and the metric is cosine.
+- The config keys `vector_index.default_n_probe`, `vector_index.metric` and
+  `vector_index.auto_n_lists`, which nothing read (s32). A file that still has them
+  loads, and they have no effect.
+- **Breaking:** the `hades_core::db::vector` module, which nothing in the workspace
+  called (s32). `db::vector_rank` is what search uses.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

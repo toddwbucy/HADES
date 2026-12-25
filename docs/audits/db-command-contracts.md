@@ -7,6 +7,14 @@ The [manifest](db-command-contracts.json) records every leaf and inspected sourc
 hash. It is not a claim that all 33 commands have end-to-end runtime coverage.
 The top-level `schema apply` command is separate from these database leaves.
 
+**Superseded in part by s32 (2026-12-24).** This page records the source cut above.
+Its `index-status` and `create-index` rows no longer describe the commands, and
+`index-verify` is not in it. Both commands now refuse a name that is not a vector
+collection, and rows are counted through the collection count call, so the note on an
+interpolated collection name in the count query is closed. The current contract is in
+the [daemon protocol](../daemon-protocol.md#dbcreate_index-admin) and the
+[deployment notes](../../deploy/systemd/README.md#vector-index).
+
 ## Common return and authority rules
 
 Except export, JSON output wraps results in `success`, `command`, `data` and a

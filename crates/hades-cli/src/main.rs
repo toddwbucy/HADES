@@ -901,6 +901,7 @@ fn run() -> anyhow::Result<()> {
             structural,
             rerank,
             figure_limit,
+            exact,
             ..
         }) => {
             if rerank {
@@ -920,6 +921,7 @@ fn run() -> anyhow::Result<()> {
                 hybrid,
                 structural,
                 figure_limit,
+                exact,
                 &format,
             ))
         }
@@ -1044,6 +1046,23 @@ fn run() -> anyhow::Result<()> {
                 &format,
             ))
         }
+        Commands::Db(commands::db::DbCmd::IndexVerify {
+            collection,
+            probes,
+            limit,
+            min_overlap,
+        }) => {
+            init_tracing();
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(commands::db_read::run_index_verify(
+                &config,
+                collection.as_deref(),
+                probes,
+                limit,
+                min_overlap,
+                &format,
+            ))
+        }
         Commands::Db(commands::db::DbCmd::Databases {}) => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
@@ -1127,18 +1146,13 @@ fn run() -> anyhow::Result<()> {
                 force,
             ))
         }
-        Commands::Db(commands::db::DbCmd::CreateIndex {
-            collection,
-            dimension,
-            metric,
-        }) => {
+        Commands::Db(commands::db::DbCmd::CreateIndex { collection, force }) => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::db_write::run_create_index(
                 &config,
                 collection.as_deref(),
-                dimension,
-                metric.as_deref(),
+                force,
             ))
         }
         // ── Native DB graph commands ──────────────────────────────────
@@ -1746,6 +1760,68 @@ mod format_contract_tests {
                 .command,
             Commands::Codebase(CodebaseCmd::Ingest { force: true, .. })
         ));
+    }
+}
+
+/// `db index-verify` refuses an argument out of bounds by name, before a client
+/// exists (s32).
+#[cfg(test)]
+mod index_verify_parse_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["hades", "db", "index-verify"], args].concat())
+    }
+
+    /// Every one of `bad` is refused with a message that holds `bounds`.
+    fn refused(flag: &str, bad: &[&str], bounds: [&str; 2]) {
+        for value in bad {
+            let Err(error) = parse(&[flag, value]) else {
+                panic!("{flag} {value} was accepted");
+            };
+            let message = error.to_string();
+            assert!(bounds.iter().all(|b| message.contains(b)), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_documented_ones() {
+        let Commands::Db(commands::db::DbCmd::IndexVerify {
+            collection,
+            probes,
+            limit,
+            min_overlap,
+        }) = parse(&[]).unwrap().command
+        else {
+            panic!("not index-verify");
+        };
+        assert_eq!((collection, probes, limit), (None, 20, 10));
+        assert_eq!(min_overlap, 0.95);
+    }
+
+    #[test]
+    fn probes_are_held_to_200() {
+        refused("--probes", &["0", "201", "-1"], ["1..", "200"]);
+        for good in ["1", "200"] {
+            parse(&["--probes", good]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_limit_is_held_to_what_a_search_allows() {
+        refused("--limit", &["0", "1001", "-1"], ["1..", "1000"]);
+        for good in ["1", "1000"] {
+            parse(&["--limit", good]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_overlap_is_held_to_a_share() {
+        let bad = ["-0.1", "1.01", "NaN", "inf", "most"];
+        refused("--min-overlap", &bad, ["0.0", "1.0"]);
+        for good in ["0", "0.0", "1", "1.0"] {
+            parse(&["--min-overlap", good]).unwrap();
+        }
     }
 }
 

@@ -83,11 +83,17 @@ pub fn error_envelope(command: &str, message: &str, error_code: Option<&str>) ->
 pub fn print_coded_error(command: &str, error: &anyhow::Error, code: &str) {
     eprintln!("error_code: {code}");
     eprintln!("Error: {error:?}");
+    let message = hades_core::service::error_chain(error.as_ref());
+    print_error_envelope(command, &message, Some(code));
+}
+
+/// Put an error envelope on stdout, in the chosen format. A table has no form
+/// for one, so that caller reads the error on stderr alone.
+pub fn print_error_envelope(command: &str, message: &str, error_code: Option<&str>) {
     match FORMAT.get() {
         Some(OutputFormat::Table) => {}
         format => {
-            let message = hades_core::service::error_chain(error.as_ref());
-            let envelope = error_envelope(command, &message, Some(code));
+            let envelope = error_envelope(command, message, error_code);
             let rendered = if matches!(format, Some(OutputFormat::Jsonl)) {
                 serde_json::to_string(&envelope)
             } else {

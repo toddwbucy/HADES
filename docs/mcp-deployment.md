@@ -16,7 +16,7 @@ context for the whole session, so the surface has to earn its size.
 | tool | what it does |
 |---|---|
 | `orient` | collections, counts, shape of a database |
-| `db_query` | semantic search — **embeds the query, needs the embedder** |
+| `db_query` | semantic search — **embeds the query, needs the embedder**. Ranks through a vector index where one is ready, by exact scan otherwise |
 | `db_get` / `db_list` / `db_count` | document access |
 | `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
@@ -1330,3 +1330,19 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### The vector index step of a tree ingest (s32)
+
+An `ingest_start` job over a directory ends by applying the vector index rule to each
+vector collection. The step runs in the ingest's own process, with the database login
+the ingest itself uses. `ingest_status` returns its reports at
+`result.data.vector_index`. A failed build does not fail the job. A job that is
+stopped during this step, by the six-hour job time limit or a daemon shutdown, is
+recorded as `failed` with no result, although its rows are stored. On a database
+that is not managed, running the ingest again skips the unchanged files and applies the
+rule. On a managed one a file that is already stored fails with `source already exists`
+unless the call sets `force`, which ingests it again, and the step answers `skipped`
+(`managed_database`). This step is the only way an MCP
+client changes an index: `db.create_index` is Admin tier and has no tool. The fields and outcomes are in
+[the daemon protocol](daemon-protocol.md#the-vector-index-step-of-a-tree-ingest-s32),
+and the rule is in [the deployment notes](../deploy/systemd/README.md#vector-index).
