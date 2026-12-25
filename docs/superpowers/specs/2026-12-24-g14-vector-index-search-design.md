@@ -136,7 +136,7 @@ Each search reads the collection's index list once. It is one small GET.
 
 The first case of the fourth row, "more than one", was built differently: see 11.1.
 
-The index query asks for `limit + 16` rows. It probes 25 percent of the lists (`vector_index.probe_percent`). A large `limit` on a small collection raises that share, up to every list, so the probed lists can hold what was asked for.
+The index query asks for `limit + 16` rows. It probes 40 percent of the lists (`vector_index.probe_percent`). A large `limit` on a small collection raises that share, up to every list, so the probed lists can hold what was asked for.
 
 The rows come back with their vectors and go through `TopK`. A stored row from another model, or with a broken vector, fails the search by name, on either path.
 
@@ -215,7 +215,7 @@ With `drop-the-index`, section 5.8 and plan Task 5 change: the check drops the i
 
 - The bar is 2,000 vectors per collection, and it is a config key. Reason: 5.2, and the scan's speed on the backend host is not measured.
 - The list count is the square root of the row count. Reason: it keeps 39 or more training rows per list from the bar up, and it is a plain number that every 3.12 release with vector indexes accepts. The old rule, rows divided by 15, leaves 15 rows per list.
-- Search probes 25 percent of the lists, and it is a config key. Reason: it is the pilot setting that matched the exact top 10, 4 lists of 16.
+- Search probes 40 percent of the lists, and it is a config key. Reason: on the backend host, with 5,752 code vectors, two of five questions missed one row in the top five at 25 and 30 percent, and all five matched at 40 (`docs/evidence/vector-index-s32-2026-12.json`). The first default was 25, from the pilot.
 - Search asks the index for `limit + 16` rows. Reason: room for ties and rounding at the cut.
 - HADES scores the candidates again with `TopK`. Reason: one scoring path.
 - Rebuild at double or at half. Reason: the total rebuild work stays under twice the last build.

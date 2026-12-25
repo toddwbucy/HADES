@@ -469,7 +469,7 @@ impl Default for VectorIndexConfig {
     fn default() -> Self {
         Self {
             min_vectors: 2_000,
-            probe_percent: 25,
+            probe_percent: 40,
         }
     }
 }

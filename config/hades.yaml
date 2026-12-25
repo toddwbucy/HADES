@@ -114,7 +114,7 @@ vector_index:
   min_vectors: 2000
   # Least share of the index's lists a query probes, in percent (1-100). A large
   # limit on a small collection probes more.
-  probe_percent: 25
+  probe_percent: 40
 
 # -----------------------------------------------------------------------------
 # Search Defaults
