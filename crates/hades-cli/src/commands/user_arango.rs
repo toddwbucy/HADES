@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
 use hades_core::db::segment::name_segment;
 use hades_core::db::{
-    ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, UnavailableCause, crud,
+    ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, DIRECT_SOCKET, UnavailableCause, crud,
 };
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -539,15 +539,20 @@ fn parse_mark(database: &str, document: &Value) -> Result<Mark> {
     })
 }
 
-/// Refuse `socket` when the config names it as a proxy socket.
+/// Refuse `socket` when the config names it as a route, because a route may be
+/// a proxy, and the root password goes to ArangoDB's own socket only (s35).
 ///
-/// Only with `database.sockets.fallback` off are the configured sockets known
-/// to be proxies. With it on, one may be ArangoDB's own.
+/// With `database.sockets.fallback` on as with it off: the mode does not say
+/// what listens there. One path is not refused, [`DIRECT_SOCKET`], which the
+/// install template names for both routes.
 pub fn refuse_proxy_socket(config: &HadesConfig, socket: &Path) -> Result<()> {
+    refuse_routes(config, socket, Path::new(DIRECT_SOCKET))
+}
+
+/// [`refuse_proxy_socket`], where `direct` is ArangoDB's own socket path. A
+/// parameter so that a test needs no socket in `/run`.
+fn refuse_routes(config: &HadesConfig, socket: &Path, direct: &Path) -> Result<()> {
     let sockets = &config.database.sockets;
-    if sockets.fallback {
-        return Ok(());
-    }
     // A path that cannot be resolved is compared as it is written.
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     for (key, proxy) in [
@@ -557,9 +562,14 @@ pub fn refuse_proxy_socket(config: &HadesConfig, socket: &Path) -> Result<()> {
         let Some(proxy) = proxy.as_deref().map(Path::new) else {
             continue;
         };
+        // `direct` itself is not resolved: were it a link to a proxy, that
+        // proxy's own path would pass here.
+        if proxy == direct || real(proxy) == direct {
+            continue;
+        }
         ensure!(
             proxy != socket && real(proxy) != real(socket),
-            "{} is a proxy socket: the config names it as database.sockets.{key}. \
+            "{} is taken for a proxy socket: the config names it as database.sockets.{key}. \
              Give ArangoDB's own socket with --arango-socket",
             socket.display()
         );
@@ -1213,46 +1223,88 @@ mod tests {
         assert!(parse_explicit_grants(&json!({"error": false})).is_err());
     }
 
-    #[test]
-    fn a_configured_proxy_socket_is_refused_by_name() {
+    // ── which socket gets the root password ────────────────────────
+
+    fn routes(readonly: &Path, readwrite: &Path, fallback: bool) -> HadesConfig {
         let mut config = HadesConfig::default();
-        config.database.sockets.readonly = Some("/run/arango-roproxy/readonly.sock".into());
-        config.database.sockets.readwrite = Some("/run/arango-rwproxy/readwrite.sock".into());
-        config.database.sockets.fallback = false;
-        for proxy in [
-            "/run/arango-roproxy/readonly.sock",
-            "/run/arango-rwproxy/readwrite.sock",
-        ] {
-            let m = format!(
-                "{:#}",
-                refuse_proxy_socket(&config, Path::new(proxy)).unwrap_err()
-            );
-            assert!(m.contains(proxy) && m.contains("--arango-socket"), "{m}");
-        }
-        refuse_proxy_socket(&config, Path::new(hades_core::db::DIRECT_SOCKET)).unwrap();
-        // With the fallback on, a configured socket may be ArangoDB's own.
-        config.database.sockets.fallback = true;
-        refuse_proxy_socket(&config, Path::new("/run/arango-rwproxy/readwrite.sock")).unwrap();
+        let text = |path: &Path| Some(path.to_str().unwrap().to_owned());
+        config.database.sockets.readonly = text(readonly);
+        config.database.sockets.readwrite = text(readwrite);
+        config.database.sockets.fallback = fallback;
+        config
     }
 
     #[test]
-    fn a_link_to_a_proxy_socket_is_refused_too() {
+    fn a_configured_proxy_socket_is_refused_by_name_in_both_modes() {
+        let ro = Path::new("/run/arango-roproxy/readonly.sock");
+        let rw = Path::new("/run/arango-rwproxy/readwrite.sock");
+        for fallback in [false, true] {
+            let config = routes(ro, rw, fallback);
+            for (proxy, key) in [(ro, "readonly"), (rw, "readwrite")] {
+                let refused = refuse_proxy_socket(&config, proxy);
+                let refused = refused.expect_err("a configured proxy socket is refused");
+                assert_eq!(
+                    format!("{refused:#}"),
+                    format!(
+                        "{} is taken for a proxy socket: the config names it as \
+                         database.sockets.{key}. Give ArangoDB's own socket with --arango-socket",
+                        proxy.display()
+                    ),
+                    "fallback {fallback}"
+                );
+            }
+            refuse_proxy_socket(&config, Path::new(DIRECT_SOCKET)).unwrap();
+            // One route of its own does not cover for the other.
+            let mixed = routes(Path::new(DIRECT_SOCKET), rw, fallback);
+            assert!(refuse_proxy_socket(&mixed, rw).is_err(), "{fallback}");
+            refuse_proxy_socket(&mixed, Path::new(DIRECT_SOCKET)).unwrap();
+        }
+    }
+
+    /// The install template names ArangoDB's own socket for both routes.
+    #[test]
+    fn the_direct_socket_is_accepted_when_the_config_names_it() {
+        let direct = Path::new(DIRECT_SOCKET);
+        for fallback in [false, true] {
+            refuse_proxy_socket(&routes(direct, direct, fallback), direct)
+                .unwrap_or_else(|e| panic!("fallback {fallback}: {e:#}"));
+        }
+        refuse_proxy_socket(&HadesConfig::default(), direct).unwrap();
+    }
+
+    #[test]
+    fn a_link_does_not_hide_a_proxy_socket_or_the_direct_one() {
         let dir = tempfile::tempdir().unwrap();
-        let (proxy, link) = (dir.path().join("proxy.sock"), dir.path().join("link.sock"));
-        // A plain file stands in for the socket: only its path is compared.
+        let dir = dir.path().canonicalize().unwrap();
+        let path = |name: &str| dir.join(name);
+        let (proxy, link) = (path("proxy.sock"), path("link.sock"));
+        let (direct, to_direct) = (path("direct.sock"), path("to-direct.sock"));
+        // Plain files stand in for the sockets: only the paths are compared.
         std::fs::write(&proxy, "").unwrap();
+        std::fs::write(&direct, "").unwrap();
         std::os::unix::fs::symlink(&proxy, &link).unwrap();
-        let mut config = HadesConfig::default();
-        config.database.sockets.fallback = false;
-        config.database.sockets.readwrite = Some(proxy.to_str().unwrap().into());
-        let m = format!("{:#}", refuse_proxy_socket(&config, &link).unwrap_err());
-        assert!(
-            m.contains(link.to_str().unwrap()) && m.contains("database.sockets.readwrite"),
-            "{m}"
-        );
-        // The other way round: the config names the link.
-        config.database.sockets.readwrite = Some(link.to_str().unwrap().into());
-        assert!(refuse_proxy_socket(&config, &proxy).is_err());
+        std::os::unix::fs::symlink(&direct, &to_direct).unwrap();
+        for fallback in [false, true] {
+            let check = |route: &Path, socket: &Path| {
+                refuse_routes(&routes(route, route, fallback), socket, &direct)
+            };
+            let m = format!("{:#}", check(&proxy, &link).unwrap_err());
+            assert!(
+                m.contains(link.to_str().unwrap()) && m.contains("database.sockets.readonly"),
+                "{m}"
+            );
+            // The other way round: the config names the link.
+            assert!(check(&link, &proxy).is_err(), "{fallback}");
+            // A route that is a link to ArangoDB's own socket leads there too.
+            for socket in [&direct, &to_direct] {
+                check(&to_direct, socket).unwrap();
+                check(&direct, socket).unwrap();
+            }
+            // The path of the direct socket is no proof when it is itself a
+            // link to a configured proxy.
+            let refused = refuse_routes(&routes(&proxy, &proxy, fallback), &link, &link);
+            assert!(refused.is_err(), "{fallback}");
+        }
     }
 
     #[test]

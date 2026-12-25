@@ -1164,6 +1164,12 @@ impl UserCli {
             // The only way the root password gets in.
             .env("ARANGO_ROOT_PASSWORD", &self.root_password)
             .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            // The runner's config names the test server's socket for both
+            // routes, and a route is refused here. The install template names
+            // this path. The command only compares it and connects to
+            // `--arango-socket` (s35).
+            .env("ARANGO_RO_SOCKET", hades_core::db::DIRECT_SOCKET)
+            .env("ARANGO_RW_SOCKET", hades_core::db::DIRECT_SOCKET)
             // Every line the command can log, so the secret checks see it all.
             .env("RUST_LOG", "trace")
             .env("NO_COLOR", "1")

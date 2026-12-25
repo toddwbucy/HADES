@@ -29,8 +29,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   an unfinished setup and a record of a database whose user was removed. It also
   writes the token file and rewrites the clients file, without its comments.
   `list` exits non-zero when something differs from what ArangoDB holds. A `.lock`
-  in the users folder that is not a regular file is refused. The runbook is in
-  `deploy/systemd/README.md`.
+  in the users folder that is not a regular file is refused. So is an
+  `--arango-socket` that the config names as a route, with `fallback` on or off,
+  unless it is `/run/arangodb3/arangodb.sock`: the root password goes to no proxy
+  that the config names. The runbook is in `deploy/systemd/README.md`.
 - Search through an ArangoDB vector index (s32). Once a vector collection holds
   `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
   ingest builds an index on it, rebuilds it when the collection has doubled or

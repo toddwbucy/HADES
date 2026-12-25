@@ -414,6 +414,8 @@ opening a database that an account client owns. The explicit `none` grant for
 
 It runs as root against ArangoDB's own socket, because both proxies refuse
 `/_api/user` ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+It refuses a socket that the config names as a route, before it reads the root
+password, unless that is `/run/arangodb3/arangodb.sock`.
 It sets the shared account's `none` before it makes the database, so there is no
 moment at which that account can open it. A grant that is wrong later is put right
 by setting it (`PUT /_api/user/<account>/database/<database>`). Removing the shared

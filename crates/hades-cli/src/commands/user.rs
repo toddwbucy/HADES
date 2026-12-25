@@ -71,7 +71,8 @@ pub struct UserArgs {
     #[arg(long, env = "HADES_MCP_USERS_DIR")]
     pub users_dir: PathBuf,
 
-    /// ArangoDB's own socket. A proxy socket is refused.
+    /// ArangoDB's own socket. Any other that the config names as a route is
+    /// refused, because it may be a proxy's.
     #[arg(long, default_value = hades_core::db::DIRECT_SOCKET)]
     pub arango_socket: PathBuf,
 
@@ -1101,16 +1102,56 @@ mod tests {
         }
     }
 
+    /// Every subcommand, with a root password file that does not exist: the
+    /// socket is refused before the password is looked for.
     #[tokio::test]
-    async fn a_proxy_socket_is_refused_first() {
-        let mut config = HadesConfig::default();
-        config.database.sockets.fallback = false;
-        config.database.sockets.readwrite = Some("/run/proxy/readwrite.sock".into());
-        let m = refused(&config, Some("laptop_kb"), |a| {
-            a.common.arango_socket = "/run/proxy/readwrite.sock".into();
-        })
-        .await;
-        assert!(m.contains("is a proxy socket"), "{m}");
+    async fn a_proxy_socket_is_refused_before_the_root_password_is_read() {
+        for fallback in [false, true] {
+            let mut config = HadesConfig::default();
+            config.database.sockets.fallback = fallback;
+            config.database.sockets.readwrite = Some("/run/proxy/readwrite.sock".into());
+            for subcommand in ["add", "transfer", "remove", "rotate", "list"] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut add = args(dir.path());
+                add.common.arango_socket = "/run/proxy/readwrite.sock".into();
+                assert!(!add.common.root_password_file.as_ref().unwrap().exists());
+                let (name, common) = ("laptop".to_string(), add.common);
+                let command = match subcommand {
+                    "add" => UserCmd::Add(AddArgs { common, ..add }),
+                    "transfer" => UserCmd::Transfer(TransferArgs {
+                        to: "desk".into(),
+                        new: false,
+                        token_file: None,
+                        tier: ClientTier::Read,
+                        common,
+                    }),
+                    "remove" => UserCmd::Remove(RemoveArgs {
+                        name,
+                        force: true,
+                        common,
+                    }),
+                    "rotate" => UserCmd::Rotate(RotateArgs {
+                        name,
+                        password: true,
+                        token_file: None,
+                        common,
+                    }),
+                    _ => UserCmd::List(ListArgs {
+                        files_only: false,
+                        common,
+                    }),
+                };
+                let e = run(&config, command, Some("laptop_kb"), "json").await;
+                let m = format!("{:#}", e.unwrap_err());
+                assert!(
+                    m.contains("is taken for a proxy socket") && !m.contains("absent.pw"),
+                    "{subcommand}, fallback {fallback}: {m}"
+                );
+                // Nor is the lock taken.
+                let users = std::fs::read_dir(dir.path().join("users")).unwrap();
+                assert_eq!(users.count(), 0, "{subcommand}");
+            }
+        }
     }
 
     #[tokio::test]

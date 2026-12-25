@@ -241,9 +241,15 @@ have none of them.
 
 **Who runs it, and against what.** Run it as root, on the backend host, against
 ArangoDB's own socket. That is `/run/arangodb3/arangodb.sock` unless `--arango-socket`
-names another. A proxy socket does not work: both proxies refuse `/_api/user`, and the
-command then tells you to give ArangoDB's own socket. It sends the root password to
-whatever listens on that socket and does not check who owns it. The grants it sets
+names another. A socket that the config names as `database.sockets.readonly` or
+`database.sockets.readwrite` (or `ARANGO_RO_SOCKET`, `ARANGO_RW_SOCKET`) is refused
+before the root password is read, with `fallback` on or off, because it may be a
+proxy's. A link to one is refused too. Only `/run/arangodb3/arangodb.sock` may be named
+there and still be used here. If ArangoDB's own socket is somewhere else and the config
+names it, run the command with a config that does not. The command cannot tell a proxy
+that the config does not name: it sends the root password to whatever listens on the
+socket and does not check who owns it. Both proxies refuse `/_api/user`, and the command
+then tells you to give ArangoDB's own socket. The grants it sets
 bind only while ArangoDB's logins are on for the socket (see **Order** in
 [Proxy-only ArangoDB](#proxy-only-arangodb)).
 
@@ -518,8 +524,8 @@ change that. In every other case the exit code is not 0, so a script can go by i
 
 - It found something: the report is on stdout, with `success: false` in the JSON formats.
 - It could not begin: nothing is on stdout, and the reason is on stderr. That is so with
-  a missing or wrong root password, a socket that does not answer or is a proxy's, and a
-  users folder that is missing or refused.
+  a missing or wrong root password, a socket that does not answer, that is a proxy's or
+  that the config names as a route, and a users folder that is missing or refused.
 - It stopped while listing, as at a clients file that is refused: the report on stdout
   holds only `error`, and the reason is on stderr too.
 
