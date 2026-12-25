@@ -533,7 +533,7 @@ async fn each_bound_of_a_save_is_refused_before_a_write() {
             (
                 "s1",
                 |ws| notes_of(ws, 1, None, 65_537),
-                "the notes on workspace '{ws}' hold 65537 bytes as JSON, and one save holds at most 65536",
+                "the notes on workspace '{ws}' pass 65536 bytes as JSON, the most one save holds",
             ),
             (
                 "s2",
@@ -542,7 +542,7 @@ async fn each_bound_of_a_save_is_refused_before_a_write() {
                     rows.extend(notes_of(ws, 2, Some(1), 65_537));
                     rows
                 },
-                "the notes on entry '{ws}-1' hold 65537 bytes as JSON, and one save holds at most 65536 on one entry",
+                "the notes on entry '{ws}-1' pass 65536 bytes as JSON, the most one save holds on one entry",
             ),
             (
                 "s3",

@@ -807,19 +807,29 @@ mod tests {
             left.retain(|row| row["name"] != name);
             json!(left)
         };
+        let missing = |what: &str| {
+            format!(
+                "{what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host"
+            )
+        };
         let mut cases = Vec::new();
-        for name in [SAVED_NODES, SAVED_VECTORS, SAVED_EDGES] {
+        for (name, kind) in [
+            (SAVED_NODES, "a document collection"),
+            (SAVED_VECTORS, "a document collection"),
+            (SAVED_EDGES, "an edge collection"),
+        ] {
             let what = format!("collection '{name}'");
-            cases.push((without(name), graphs.clone(), what.clone()));
-            // One of that name that holds the other type of row is no part of
-            // the layer either.
+            cases.push((without(name), graphs.clone(), missing(&what)));
+            // It is there, and applying the file would pass over it.
             let mut turned = collections.clone();
             for row in turned.as_array_mut().unwrap() {
                 if row["name"] == name {
                     row["type"] = json!(5 - row["type"].as_u64().unwrap());
                 }
             }
-            cases.push((turned, graphs.clone(), what));
+            let turned_text =
+                format!("{what} is not {kind}, and config/schemas/home.yaml declares it as one");
+            cases.push((turned, graphs.clone(), turned_text));
         }
         let mut renamed = graphs.clone();
         renamed[0]["_key"] = json!("other_graph");
@@ -828,15 +838,13 @@ mod tests {
         let mut other_ends = graphs.clone();
         other_ends[0]["edgeDefinitions"][0]["from"] = json!(["documents"]);
         for graphs in [json!([]), renamed, other_edges, other_ends] {
-            cases.push((collections.clone(), graphs, graph.into()));
+            cases.push((collections.clone(), graphs, missing(graph)));
         }
 
         for (collections, graphs, what) in cases {
-            let message = format!(
-                "database 'fixture' takes no saved workspace: {what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host"
-            );
+            let message = format!("database 'fixture' takes no saved workspace: {what}");
             let mut listings = vec!["GET collection"];
-            if what == graph {
+            if what.starts_with(graph) {
                 listings.push("GET gharial");
             }
             let live = || cursor(json!([workspace_row(json!({}))]));
@@ -1033,17 +1041,12 @@ mod tests {
                 })
             })
             .collect();
-        let note = json!({
-            "entry": keys[0], "text": "x".repeat(MAX_TEXT_BYTES), "added_by": caller(),
-            "added_at": "t1",
-        });
-        let six = serde_json::to_vec(&vec![note; 6]).unwrap().len();
         let answers = vec![cursor(json!(keys)), cursor(json!(notes))];
         let (result, sent) = propose_inside(save(5), workspace_row(json!({})), answers).await;
         conflict(
             result,
             &format!(
-                "the notes on workspace '{WS}' hold {six} bytes as JSON, and one save holds at most 65536"
+                "the notes on workspace '{WS}' pass 65536 bytes as JSON, the most one save holds"
             ),
         );
         assert_eq!(sent, stopped_after(2));

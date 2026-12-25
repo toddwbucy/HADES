@@ -121,23 +121,37 @@ pub(super) struct Link {
 // ---------------------------------------------------------------------------
 
 /// The layer as this database has it, or the refusal that names what is
-/// missing. HADES makes none of it: the layer is data that an operator applies
-/// (g12).
+/// missing or of the wrong type. HADES makes none of it: the layer is data that
+/// an operator applies (g12).
 pub(super) async fn read_save_layout(pool: &ArangoPool) -> Result<SaveLayout, HandlerError> {
-    let missing = |what: String| {
+    let refused = |why: String| {
         HandlerError::Conflict(format!(
-            "database '{}' takes no saved workspace: {what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host",
+            "database '{}' takes no saved workspace: {why}",
             pool.database()
+        ))
+    };
+    let missing = |what: String| {
+        refused(format!(
+            "{what} is missing. config/schemas/home.yaml declares it, and an operator applies that file on the backend host"
         ))
     };
     let pool = &bounded(pool)?;
     let held = crud::list_collections(pool, true).await.map_err(db_error)?;
-    for (name, kind) in [(SAVED_NODES, 2), (SAVED_VECTORS, 2), (SAVED_EDGES, 3)] {
-        if !held
+    for (name, number, kind) in [
+        (SAVED_NODES, 2, "a document collection"),
+        (SAVED_VECTORS, 2, "a document collection"),
+        (SAVED_EDGES, 3, "an edge collection"),
+    ] {
+        let found = held
             .iter()
-            .any(|c| c.name == name && c.collection_type == kind)
-        {
-            return Err(missing(format!("collection '{name}'")));
+            .find(|c| c.name == name)
+            .ok_or_else(|| missing(format!("collection '{name}'")))?;
+        // Not "missing": applying the file passes over a collection that exists,
+        // whatever its type.
+        if found.collection_type != number {
+            return Err(refused(format!(
+                "collection '{name}' is not {kind}, and config/schemas/home.yaml declares it as one"
+            )));
         }
     }
     let listed = db_graph_list(pool).await?;
@@ -294,10 +308,9 @@ impl<'a> Filling<'a> {
             }
             Place::Note(None) => {
                 let note = held_note(id, &row)?;
-                let n = add_note(&mut self.notes_bytes, &note)?;
-                if n > MAX_SAVE_NOTES_BYTES {
+                if add_note(&mut self.notes_bytes, &note)? > MAX_SAVE_NOTES_BYTES {
                     return Err(HandlerError::Conflict(format!(
-                        "the notes on workspace '{}' hold {n} bytes as JSON, and one save holds at most {MAX_SAVE_NOTES_BYTES}",
+                        "the notes on workspace '{}' pass {MAX_SAVE_NOTES_BYTES} bytes as JSON, the most one save holds",
                         self.workspace
                     )));
                 }
@@ -308,13 +321,12 @@ impl<'a> Filling<'a> {
             // here by now. One on a pin or on another note goes on no edge, and
             // the bound is that of an edge.
             Place::Note(Some(on)) => {
-                if let Some(bytes) = self.hosts.get_mut(on) {
-                    let n = add_note(bytes, &held_note(id, &row)?)?;
-                    if n > MAX_SAVE_NOTES_BYTES {
-                        return Err(HandlerError::Conflict(format!(
-                            "the notes on entry '{on}' hold {n} bytes as JSON, and one save holds at most {MAX_SAVE_NOTES_BYTES} on one entry"
-                        )));
-                    }
+                if let Some(bytes) = self.hosts.get_mut(on)
+                    && add_note(bytes, &held_note(id, &row)?)? > MAX_SAVE_NOTES_BYTES
+                {
+                    return Err(HandlerError::Conflict(format!(
+                        "the notes on entry '{on}' pass {MAX_SAVE_NOTES_BYTES} bytes as JSON, the most one save holds on one entry"
+                    )));
                 }
             }
         }
@@ -891,12 +903,17 @@ mod tests {
             .unwrap();
         assert_eq!(held.notes, full_notes());
         assert_eq!(held.entries, [HeldEntry(1, 1)]);
-        past(
-            filled(empty(), rows(&longer, None)),
-            &format!(
-                "the notes on workspace '{WS}' hold 65537 bytes as JSON, and one save holds at most 65536"
-            ),
-        );
+        // The fill stops at the note that passes the bound, so the text cannot
+        // say how much there is in all.
+        let more: Vec<_> = [longer.clone(), full_notes()].concat();
+        for notes in [&longer, &more] {
+            past(
+                filled(empty(), rows(notes, None)),
+                &format!(
+                    "the notes on workspace '{WS}' pass 65536 bytes as JSON, the most one save holds"
+                ),
+            );
+        }
 
         let held = filled(empty(), rows(&full_notes(), Some(1)))
             .unwrap()
@@ -904,12 +921,14 @@ mod tests {
             .unwrap();
         assert!(held.notes.is_empty());
         assert_eq!(held.entries.len(), 7);
-        past(
-            filled(empty(), rows(&longer, Some(1))),
-            &format!(
-                "the notes on entry '{WS}-1' hold 65537 bytes as JSON, and one save holds at most 65536 on one entry"
-            ),
-        );
+        for notes in [&longer, &more] {
+            past(
+                filled(empty(), rows(notes, Some(1))),
+                &format!(
+                    "the notes on entry '{WS}-1' pass 65536 bytes as JSON, the most one save holds on one entry"
+                ),
+            );
+        }
         // Entry 2 is not among the rows, as a pin is not. Its notes go on no
         // edge, and each is still listed.
         let held = filled(empty(), rows(&longer, Some(2)))
