@@ -108,7 +108,15 @@ impl UsersDir {
     }
 
     /// Check the folder and take no lock. For `user list`.
+    ///
+    /// Only for `hades user`, whose user owns the folder. The daemon reads the
+    /// password files as another user, and never comes through here.
     pub fn read_only(dir: &Path) -> Result<Self> {
+        Self::read_only_as(dir, effective_uid()?)
+    }
+
+    /// [`Self::read_only`] for a command that runs as user `me`.
+    fn read_only_as(dir: &Path, me: u32) -> Result<Self> {
         // Rebuilt from its components to drop a trailing slash, which would
         // make the check below follow a link.
         let dir: PathBuf = dir.components().collect();
@@ -133,14 +141,16 @@ impl UsersDir {
             "{} is open to others: remove every permission for others (mode 0750)",
             at()
         );
-        // The folder's group is the daemon's. If it could write here, it could
-        // plant a setup record, the proof that `user add` made an account.
-        anyhow::ensure!(
-            meta.permissions().mode() & 0o022 == 0,
-            "{} can be written by more than its owner: make it root-owned, group hades, \
-             mode 0750 (deploy/systemd/README.md)",
-            at()
-        );
+        // The folder's group is the daemon's. Whoever can write here can plant a
+        // setup record, the proof that `user add` made an account. That is the
+        // folder's owner too, so it must be the user who runs this command.
+        check_writers(
+            &at(),
+            meta.uid(),
+            meta.mode(),
+            me,
+            "make it root-owned, group hades, mode 0750 (deploy/systemd/README.md)",
+        )?;
         let gid = meta.gid();
         Ok(Self {
             dir,
@@ -292,6 +302,43 @@ impl Drop for UsersDir {
             tracing::warn!(dir = %self.dir.display(), error = %e, "users folder lock not released");
         }
     }
+}
+
+/// Refuse `what`, a file or folder that `hades user` trusts, when anyone but
+/// user `me`, who runs the command, could have written it (s35). `fix` says what
+/// to do about it.
+///
+/// The owner is checked and not only the mode, because an owner writes whatever
+/// the mode says: it can change the mode. The numbers are parameters so that a
+/// test needs no file of another user, which only root can make.
+fn check_writers(what: &str, owner: u32, mode: u32, me: u32, fix: &str) -> Result<()> {
+    anyhow::ensure!(
+        owner == me,
+        "{what} is owned by user id {owner}, and this command, which is meant to run as root, \
+         runs as user id {me}: {fix}"
+    );
+    anyhow::ensure!(
+        mode & 0o022 == 0,
+        "{what} can be written by more than its owner: {fix}"
+    );
+    Ok(())
+}
+
+/// The user this command runs as.
+///
+/// From `/proc`, because the standard library has no call for it, and the one in
+/// `libc` would be an `unsafe` block in a command that runs as root (s35).
+fn effective_uid() -> Result<u32> {
+    const STATUS: &str = "/proc/self/status";
+    let status =
+        std::fs::read_to_string(STATUS).with_context(|| format!("{STATUS} cannot be read"))?;
+    effective_uid_in(&status).with_context(|| format!("{STATUS} does not name the effective user"))
+}
+
+/// The `Uid:` line holds the real, effective, saved and file system user.
+fn effective_uid_in(status: &str) -> Option<u32> {
+    let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    uids.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Refuse a name that is not a user name, before a path is built from it: `../x`
@@ -981,6 +1028,61 @@ mod tests {
         for mode in [0o750, 0o700] {
             UsersDir::open(users_folder(mode).path()).unwrap();
         }
+    }
+
+    #[test]
+    fn what_another_user_could_write_is_refused() {
+        // Numbers, because only root can give a file to another user.
+        check_writers("the thing", 0, 0o750, 0, "fix it").unwrap();
+        check_writers("the thing", 1000, 0o640, 1000, "fix it").unwrap();
+        // A mode that shuts everyone else out says nothing about the owner. Nor
+        // does root's ownership help a command that does not run as root.
+        for (owner, me) in [(990, 0), (0, 1000), (990, 1000)] {
+            let refused = check_writers("the thing", owner, 0o700, me, "fix it");
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "the thing is owned by user id {owner}, and this command, which is meant \
+                     to run as root, runs as user id {me}: fix it"
+                )
+            );
+        }
+        for mode in [0o720, 0o702, 0o722] {
+            let refused = check_writers("the thing", 0, mode, 0, "fix it");
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                "the thing can be written by more than its owner: fix it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_users_folder_that_another_user_owns_is_refused() {
+        let dir = users_folder(0o750);
+        let owner = std::fs::metadata(dir.path()).unwrap().uid();
+        // Its owner is the user of this test, so both ways in accept it.
+        UsersDir::read_only(dir.path()).unwrap();
+        drop(UsersDir::open(dir.path()).unwrap());
+        assert_eq!(effective_uid().unwrap(), owner);
+
+        // The same folder, for a command that runs as someone else.
+        let m = format!(
+            "{:#}",
+            UsersDir::read_only_as(dir.path(), owner + 1).unwrap_err()
+        );
+        assert!(m.contains(dir.path().to_str().unwrap()), "{m}");
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+        assert!(m.contains("root-owned, group hades, mode 0750"), "{m}");
+    }
+
+    #[test]
+    fn the_effective_user_is_the_second_number_of_the_uid_line() {
+        // Real, effective, saved and file system user. A setuid program has a
+        // real user that is not the one its files are made by.
+        let status = "Name:\thades\nUid:\t1000\t7\t8\t9\nGid:\t1\t2\t3\t4\n";
+        assert_eq!(effective_uid_in(status), Some(7));
+        assert_eq!(effective_uid_in("Name:\tUid:\n"), None);
+        assert_eq!(effective_uid_in("Uid:\t1000\n"), None);
     }
 
     #[test]
