@@ -90,6 +90,48 @@ pub(crate) async fn list<B: UserBackend>(
     Ok((data, ok))
 }
 
+/// What `user list` says on stderr: every difference and every problem in full,
+/// each unfinished setup and each database without an owner. The table shows
+/// the users alone and cuts long cells (s35).
+///
+/// Built from the report and nothing else, so it shows no more than that does.
+/// The report of a listing that failed has none of these fields.
+pub(crate) fn list_notices(report: &Value) -> Vec<String> {
+    let items = |from: &Value, key: &str| from[key].as_array().cloned().unwrap_or_default();
+    let text = |from: &Value| from.as_str().unwrap_or_default().to_owned();
+    let mut notices = Vec::new();
+    for user in items(report, "users") {
+        let name = text(&user["name"]);
+        for line in items(&user, "differs") {
+            notices.push(format!("User '{name}': {}", text(&line)));
+        }
+    }
+    for line in items(report, "problems") {
+        notices.push(format!("Problem: {}", text(&line)));
+    }
+    for setup in items(report, "unfinished_setups") {
+        let name = text(&setup["name"]);
+        let database = match setup["database"].as_str() {
+            Some(database) => format!(" with database '{database}'"),
+            None => String::new(),
+        };
+        notices.push(format!(
+            "The setup of user '{name}'{database} is unfinished, at step '{}'. Finish it with the \
+             command that began it, or clear it with `hades user remove {name} --force`.",
+            text(&setup["next"])
+        ));
+    }
+    for left in items(report, "ownerless_databases") {
+        notices.push(format!(
+            "Database '{}' has no owner. Its user '{}' was removed at {}.",
+            text(&left["database"]),
+            text(&left["removed_user"]),
+            text(&left["removed_at"])
+        ));
+    }
+    notices
+}
+
 /// The records that can be used. Each other one gets a line in `problems`, so
 /// that it does not hide the rest.
 fn usable<T>(records: Vec<Result<T>>, problems: &mut Vec<String>) -> Vec<T> {
@@ -200,6 +242,7 @@ mod tests {
     use hades_core::test_support::with_auth_server;
 
     use super::*;
+    use crate::commands::output::find_primary_array;
     use crate::commands::user::testing::{Fx, ServerFx};
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, Mark};
@@ -618,7 +661,10 @@ mod tests {
         let check = async |state: &str, clean: bool| {
             let (data, ok) = fx.list().await.unwrap();
             assert_eq!(ok, clean, "{state}");
-            let text = data.to_string();
+            let notices = list_notices(&data);
+            assert_eq!(notices.is_empty(), clean, "{state}");
+            // Both are searched: the JSON escapes some characters.
+            let text = format!("{data}\n{}", notices.join("\n"));
             for secret in [password.expose(), token.trim_end(), elsewhere.expose()] {
                 assert!(!text.contains(secret), "a secret is shown: {state}");
             }
@@ -637,6 +683,56 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
         check("password file not readable", false).await;
+    }
+
+    #[tokio::test]
+    async fn the_notices_hold_every_line_in_full() {
+        let fx = two_users().await;
+        let (data, _) = fx.list().await.unwrap();
+        assert_eq!(list_notices(&data), [""; 0]);
+
+        fx.write_entry("viewer", None, Some("shared_kb"));
+        fx.arango.lose_ack("create_database");
+        fx.add("desk", "desk_kb").await.unwrap_err();
+        fx.remove("reader").await.unwrap();
+        std::fs::write(fx.users_dir().join("bad.setup.json"), "{").unwrap();
+        std::fs::remove_file(fx.users_dir().join("laptop.password")).unwrap();
+        fx.arango.break_mark("laptop_kb");
+        let (data, ok) = fx.list().await.unwrap();
+        assert!(!ok);
+        let differs = differs(&data, 0);
+        assert_eq!(differs.len(), 2, "{data}");
+        let problem = data["problems"][0].as_str().unwrap();
+        let removed_at = data["ownerless_databases"][0]["removed_at"].as_str();
+        assert_eq!(
+            list_notices(&data),
+            [
+                format!("User 'laptop': {}", differs[0]),
+                format!("User 'laptop': {}", differs[1]),
+                format!("Problem: {problem}"),
+                "The setup of user 'desk' with database 'desk_kb' is unfinished, at step \
+                 'database'. Finish it with the command that began it, or clear it with `hades \
+                 user remove desk --force`."
+                    .to_owned(),
+                format!(
+                    "Database 'reader_kb' has no owner. Its user 'reader' was removed at {}.",
+                    removed_at.unwrap()
+                ),
+            ]
+        );
+        assert!(list_notices(&json!({ "error": "fake" })).is_empty());
+    }
+
+    /// Without it the table is the first array by name, `other_clients`.
+    #[tokio::test]
+    async fn the_table_shows_the_users() {
+        let fx = two_users().await;
+        fx.write_entry("viewer", None, Some("shared_kb"));
+        let (data, _) = fx.list().await.unwrap();
+        let (key, rows) = find_primary_array(data.as_object().unwrap()).unwrap();
+        assert_eq!(key, "users");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "laptop");
     }
 
     // ── the real server ────────────────────────────────────────────

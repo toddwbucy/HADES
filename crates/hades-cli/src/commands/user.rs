@@ -7,19 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use hades_core::config::{HadesConfig, Password};
 use serde_json::{Value, json};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
 use super::output::{self, OutputFormat};
-use super::user_add::{AddOutcome, AddRequest, add};
+use super::user_add::{AddOutcome, AddRequest, add, refusal};
 use super::user_arango::{
     Grant, MARK_COLLECTION, RootArango, UserBackend, gives_access, holds, refuse_proxy_socket,
 };
-use super::user_list::list;
+use super::user_list::{list, list_notices};
 use super::user_remove::{RemoveOutcome, remove};
-use super::user_rotate::{Rotated, Rotation};
+use super::user_rotate::{Change, Rotated, Rotation, may_be_locked_out};
 use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
 use super::user_store::{UsersDir, check_name, folder_of};
 use super::user_transfer::{TransferOutcome, TransferRequest, check_names, transfer};
@@ -382,7 +382,11 @@ pub async fn run(
             let (file, service) = (&common.clients_file, &common.service_account);
             let result = list(arango.as_ref(), &users, file, service).await;
             let (success, report) = list_envelope(&result);
+            let notices = list_notices(&report);
             output::print_output_with_success("user.list", report, &format, success);
+            for notice in notices {
+                eprintln!("{notice}");
+            }
             result?;
             ensure!(
                 success,
@@ -409,13 +413,7 @@ fn admin<'a>(arango: &'a RootArango, users: UsersDir, args: &UserArgs) -> Admin<
 }
 
 fn check_force(args: &RemoveArgs) -> Result<()> {
-    // Not repeated: a secret may have been pasted there.
-    if !valid_name(&args.name) {
-        bail!(
-            "that is not a user name: a name is 1 to 32 characters of a-z, 0-9, '-' and '_', \
-             starting with a letter or digit"
-        );
-    }
+    check_name(&args.name)?;
     ensure!(
         args.force,
         "refusing to remove user '{}' without --force (-y). Its ArangoDB account, password file \
@@ -427,14 +425,16 @@ fn check_force(args: &RemoveArgs) -> Result<()> {
 
 /// Before the users folder is opened, and before any report repeats the name.
 fn check_rotate(args: &RotateArgs) -> Result<()> {
-    check_name(&args.name)?;
+    check_name(&args.name).map_err(|e| refusal(format!("{e:#}")))?;
     if let Some(folder) = args.token_file.as_deref().map(folder_of) {
         // With both to change, the password would be new already when the token
         // file could not be made.
         ensure!(
             folder.is_dir(),
-            "the folder {} of the token file does not exist",
-            folder.display()
+            refusal(format!(
+                "the folder {} of the token file does not exist",
+                folder.display()
+            ))
         );
     }
     Ok(())
@@ -445,8 +445,10 @@ fn check_rotate(args: &RotateArgs) -> Result<()> {
 fn check_list(args: &ListArgs, env_is_set: bool) -> Result<()> {
     ensure!(
         args.files_only || env_is_set || args.common.root_password_file.is_some(),
-        "user list checks the grants as the ArangoDB root user. Give {ROOT_PASSWORD_ENV} or \
-         --root-password-file, or --files-only for the files alone"
+        refusal(format!(
+            "user list checks the grants as the ArangoDB root user. Give {ROOT_PASSWORD_ENV} or \
+             --root-password-file, or --files-only for the files alone"
+        ))
     );
     Ok(())
 }
@@ -600,7 +602,7 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
 }
 
 /// As [`add_envelope`], for `user.rotate`. A run that stopped may have changed
-/// one of the two, and its report says which.
+/// one of the two. Its report says so, or that it is not known.
 fn rotate_envelope(
     name: &str,
     token_file: Option<&Path>,
@@ -609,10 +611,10 @@ fn rotate_envelope(
 ) -> (bool, Value) {
     let mut report = json!({
         "name": name,
-        "password_rotated": rotated.password,
-        "token_rotated": rotated.token,
+        "password_rotated": rotated.password.shown(),
+        "token_rotated": rotated.token.shown(),
         "token_file": token_file.map(|path| path.display().to_string()),
-        "restart_required": rotated.password || rotated.token,
+        "restart_required": rotated.password != Change::No || rotated.token != Change::No,
     });
     if let Err(e) = result {
         report["error"] = json!(format!("{e:#}"));
@@ -624,17 +626,21 @@ fn rotate_envelope(
 /// read when it started.
 fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
     let mut notices = Vec::new();
-    if rotated.password {
-        notices.push(format!(
+    match rotated.password {
+        Change::No => {}
+        Change::Yes => notices.push(format!(
             "Restart the daemon. Until then it logs in with the old password, and calls from \
              '{name}' fail."
-        ));
+        )),
+        Change::Unknown => notices.push(may_be_locked_out(name, "password") + "."),
     }
-    if rotated.token {
-        notices.push(format!(
+    match rotated.token {
+        Change::No => {}
+        Change::Yes => notices.push(format!(
             "Restart the daemon. Until then the old token of '{name}' works, and the new one does \
              not."
-        ));
+        )),
+        Change::Unknown => notices.push(may_be_locked_out(name, "token") + "."),
     }
     notices
 }
@@ -1455,6 +1461,7 @@ mod tests {
             });
             let m = refused_untouched(dir.path(), command, None).await;
             assert!(m.contains("that is not a user name"), "{m}");
+            assert!(m.ends_with(". Nothing was changed."), "{m}");
             assert!(!m.contains("S3cret"), "{m}");
         }
     }
@@ -1469,7 +1476,8 @@ mod tests {
             common: args(dir.path()).common,
         });
         let m = refused_untouched(dir.path(), command, None).await;
-        assert!(m.contains("absent of the token file does not exist"), "{m}");
+        let want = "absent of the token file does not exist. Nothing was changed.";
+        assert!(m.ends_with(want), "{m}");
     }
 
     /// The arguments of a command over the files of `fx`. Its root password
@@ -1543,8 +1551,8 @@ mod tests {
         // Stopped between the two: the report says that the password is new.
         let result = Err(anyhow::anyhow!("stopped"));
         let rotated = Rotated {
-            password: true,
-            token: false,
+            password: Change::Yes,
+            token: Change::No,
         };
         let (success, report) = rotate_envelope("laptop", Some(&next), &rotated, &result);
         assert!(!success);
@@ -1557,6 +1565,24 @@ mod tests {
         let (_, report) = rotate_envelope("laptop", None, &Rotated::default(), &result);
         assert_eq!(report["restart_required"], false);
         assert!(rotate_notices("laptop", &Rotated::default()).is_empty());
+
+        // Stopped where the old one may be dead: not `false`, and a restart.
+        let (no, unknown) = (Change::No, Change::Unknown);
+        for (password, token, shown, secret) in [
+            (unknown, no, [json!("unknown"), json!(false)], "password"),
+            (no, unknown, [json!(false), json!("unknown")], "token"),
+        ] {
+            let rotated = Rotated { password, token };
+            let (_, report) = rotate_envelope("laptop", None, &rotated, &result);
+            assert_eq!(report["password_rotated"], shown[0]);
+            assert_eq!(report["token_rotated"], shown[1]);
+            assert_eq!(report["restart_required"], true);
+            let want = format!(
+                "The old {secret} may no longer work, and then calls from 'laptop' fail until this \
+                 command is run again and the daemon is restarted."
+            );
+            assert_eq!(rotate_notices("laptop", &rotated), [want]);
+        }
     }
 
     #[tokio::test]
@@ -1576,7 +1602,7 @@ mod tests {
         assert_eq!(
             m,
             "user list checks the grants as the ArangoDB root user. Give ARANGO_ROOT_PASSWORD or \
-             --root-password-file, or --files-only for the files alone"
+             --root-password-file, or --files-only for the files alone. Nothing was changed."
         );
         check_list(&list_args(false, false), true).unwrap();
         check_list(&list_args(false, true), false).unwrap();

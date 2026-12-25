@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
 use hades_core::db::segment::name_segment;
-use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
+use hades_core::db::{
+    ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, UnavailableCause, crud,
+};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use serde_json::{Value, json};
@@ -163,6 +165,24 @@ impl RootArango {
             account,
             password.expose(),
         ))
+    }
+}
+
+/// Whether the request that failed with `e` may have reached ArangoDB.
+///
+/// It did not when the name was refused before there was a request, or when no
+/// connection was made. Every other failure counts as sent, one that this
+/// function does not know too: a caller that says "nothing was changed" must be
+/// right (s35).
+pub(crate) fn may_have_been_sent(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ArangoError>() {
+        Some(ArangoError::InvalidSegment { .. }) => false,
+        Some(ArangoError::Transport(e)) => !e.is_connect(),
+        // A proxy that answered is not a missing connection.
+        Some(ArangoError::EndpointUnavailable { cause, .. }) => {
+            matches!(cause, UnavailableCause::Upstream(_))
+        }
+        _ => true,
     }
 }
 
@@ -618,6 +638,8 @@ pub(crate) mod testing {
     use std::cell::RefCell;
     use std::ops::Deref;
 
+    use hades_core::db::Route;
+
     use super::*;
 
     /// ArangoDB in memory. What it does is what the contract walk in this
@@ -984,7 +1006,16 @@ pub(crate) mod testing {
             self.log.borrow_mut().push(line.clone());
             let mut lost = self.lose.borrow_mut().take_if(|m| m == method).is_some();
             match self.fail_in.take() {
-                Some((1, false)) => bail!("stopped by the test before: {line}"),
+                // The kind of error that says that nothing was sent.
+                Some((1, false)) => {
+                    return Err(ArangoError::EndpointUnavailable {
+                        route: Route::Writer,
+                        socket: "/absent.sock".into(),
+                        cause: UnavailableCause::Refused,
+                        fallback_off: true,
+                    })
+                    .with_context(|| format!("stopped by the test before: {line}"));
+                }
                 Some((1, true)) => lost = true,
                 left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
             }
@@ -1087,6 +1118,50 @@ mod tests {
     use super::*;
 
     const SCHEMA: &str = include_str!("../../../../config/schemas/codebase.yaml");
+
+    /// With the client's own errors: one socket that is not there, and one
+    /// that closes each connection without an answer.
+    #[tokio::test]
+    async fn only_a_request_that_never_left_counts_as_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let set_password = async |socket: PathBuf| {
+            let password = Password::new("fake-root");
+            let arango = RootArango {
+                system: ArangoClient::with_socket(socket.clone(), SYSTEM, "root", "fake-root"),
+                socket,
+                password,
+                config: HadesConfig::default(),
+            };
+            let new = Password::new("fake-new");
+            arango.set_password("laptop", &new).await.unwrap_err()
+        };
+        let e = set_password(dir.path().join("absent.sock")).await;
+        assert!(!may_have_been_sent(&e), "{e:#}");
+
+        let socket = dir.path().join("closes.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let closes = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut some = [0; 16];
+                // The request has left when a part of it is here.
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut some).await;
+            }
+        });
+        let e = set_password(socket).await;
+        assert!(may_have_been_sent(&e), "{e:#}");
+        closes.abort();
+
+        let refused = user_path("../root").unwrap_err();
+        assert!(!may_have_been_sent(&refused.into()));
+        // An answer was sent for, and so was what nobody knows.
+        let http = ArangoError::Http {
+            status: 500,
+            message: "fake".into(),
+        };
+        assert!(may_have_been_sent(&anyhow::Error::new(http)));
+        assert!(may_have_been_sent(&anyhow!("something else")));
+    }
 
     #[test]
     fn explicit_grants_are_read_from_the_full_listing() {

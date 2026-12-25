@@ -170,7 +170,9 @@ fn print_table(value: &Value) {
 }
 
 /// Find the primary array field in an object for table rendering.
-fn find_primary_array(map: &serde_json::Map<String, Value>) -> Option<(&str, &Vec<Value>)> {
+pub(super) fn find_primary_array(
+    map: &serde_json::Map<String, Value>,
+) -> Option<(&str, &Vec<Value>)> {
     // Prefer known field names.
     for name in &[
         "collections",
@@ -180,6 +182,8 @@ fn find_primary_array(map: &serde_json::Map<String, Value>) -> Option<(&str, &Ve
         "entries",
         "edges",
         "symbols",
+        // `user list`: its report has other arrays too (s35).
+        "users",
     ] {
         if let Some(Value::Array(arr)) = map.get(*name) {
             return Some((name, arr));
