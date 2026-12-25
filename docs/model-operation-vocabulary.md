@@ -96,7 +96,7 @@ Every daemon command is classified into exactly one tier:
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?` | Ranked document list with scores, plus a text-only `figures` list | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain) |
+| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?`, `ranking?` | Ranked document list with scores, plus a text-only `figures` list. `ranking` and `ranking_reason` name how the vectors were ranked, and `figures_ranking` and `figures_ranking_reason` say the same of the figures | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain). Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. An index answer is approximate and can miss a row that the scan returns. `ranking: "exact"` reads every stored vector: slower, and refused above 100,000 vectors |
 | `embed.text` | `text` | Embedding vector, model name, dimension | Generate embedding for downstream use |
 
 ### 3.3 Document Retrieval
@@ -176,7 +176,7 @@ These operations are **never** available to model agents:
 | `db.delete` | Document deletion | Data loss |
 | `db.purge` | Cascading deletion across collections | Broad data loss |
 | `db.create_collection` | Schema mutation | Can create arbitrary collections |
-| `db.create_index` | Index creation | Performance impact, schema change |
+| `db.create_index` | Builds, rebuilds or drops vector indexes by the size rule | Performance impact, schema change. While a new index trains, searches of that collection use the scan |
 | `db.graph.create` | Graph lifecycle | Structural schema change |
 | `db.graph.drop` | Graph deletion | Destructive, potentially drops collections |
 
@@ -336,6 +336,25 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### Vector index reports of a directory ingest (s32)
+
+The result of a directory ingest holds `vector_index`: one report per vector
+collection, each with `collection`, `vectors`, `outcome`, `reason`, `index`,
+`n_lists` and `duration_ms`. `ingest_status` / `ingest.status` return it at
+`result.data.vector_index`. The outcomes are `skipped`, `none`, `built`, `rebuilt`,
+`kept`, `dropped`, `pending` and `failed`.
+
+The index is built after the files are stored, and does not change the ingest's
+`success` or `outcome`. A collection without an index is searched by exact scan.
+The build adds to the time the job runs: in the worst case about 330 seconds for
+each vector collection.
+
+A job that is stopped during this step is recorded as `failed` with no result,
+although its rows are stored. On a database that is not managed, a new ingest of the
+same directory skips the unchanged files and applies the index rule. On a managed one a
+file that is already stored fails with `source already exists` unless the call sets
+`force`, which ingests it again, and no index is built.
 
 ### Consistent Git provenance for ingestion (#186)
 

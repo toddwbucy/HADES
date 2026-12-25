@@ -1401,6 +1401,151 @@ async fn ingest_query_modify_move_delete_and_partial_failure_recover() {
     }).await;
 }
 
+/// The tree ingest ends by building the vector index, and a search says it used
+/// it (s32). The embedder serves only the task `code`, so a search through the
+/// index that embedded its query with another adapter fails here.
+#[tokio::test]
+async fn tree_ingest_builds_the_index_over_the_bar_and_search_names_it() {
+    with_temp_db("ingest_index_tail", Fixtures::Codebase, |pool| async move {
+        let embedder = Embedder::for_task("code").await;
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        for (name, marker) in [
+            ("one", "quartz"),
+            ("two", "quartz"),
+            ("three", "sapphire"),
+            ("four", "sapphire"),
+            ("five", "granite"),
+            ("six", "granite"),
+        ] {
+            std::fs::write(
+                root.join(format!("{name}.py")),
+                format!("def {name}():\n    return '{marker}_{name}'\n"),
+            )
+            .unwrap();
+        }
+        let report = |data: &Value| {
+            data["vector_index"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no vector_index array: {data}"))
+                .iter()
+                .find(|r| r["collection"] == "codebase_embeddings")
+                .cloned()
+                .unwrap()
+        };
+
+        // The default bar is 2,000, so nothing is built and the envelope says
+        // so, with one report per vector collection.
+        let first = ingest(&pool, &embedder, root).await;
+        assert_eq!(report(&first)["outcome"], "none", "{first}");
+        assert_eq!(report(&first)["reason"], "below_threshold", "{first}");
+        let reported: Vec<_> = first["vector_index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["collection"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<_> = hades_core::db::vector_index::vector_sources()
+            .iter()
+            .map(|source| source.collection.to_string())
+            .collect();
+        assert_eq!(reported, expected);
+        let scanned = search(&pool, &embedder, "quartz").await;
+        assert_eq!(scanned["ranking"], "exact", "{scanned}");
+        assert_eq!(scanned["ranking_reason"], "no_index", "{scanned}");
+
+        // The same ingest under a bar of 2 builds, though every file is
+        // unchanged and skipped. The config file is outside the tree.
+        let config = tempfile::tempdir().unwrap();
+        let bar = config.path().join("bar.yaml");
+        std::fs::write(&bar, "vector_index:\n  min_vectors: 2\n").unwrap();
+        let output = cli_command(&pool, &embedder, &["ingest", root.to_str().unwrap()])
+            .env("HADES_CONFIG", &bar)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let second: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let second = &second["data"];
+        assert_eq!(second["code"]["skipped"], 6, "{second}");
+        assert_eq!(report(second)["outcome"], "built", "{second}");
+
+        let found = search(&pool, &embedder, "quartz").await;
+        assert_eq!(found["ranking"], "index", "{found}");
+        assert_eq!(found["ranking_reason"], "index_ready", "{found}");
+        let exact = cli(
+            &pool,
+            &embedder,
+            &[
+                "db",
+                "query",
+                "quartz",
+                "--collection",
+                "codebase",
+                "--limit",
+                "10",
+                "--exact",
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(exact["ranking"], "exact", "{exact}");
+        assert_eq!(exact["ranking_reason"], "requested", "{exact}");
+        // Equal scores are ordered by key on both paths, so the best hit is the
+        // same row and not only the same score.
+        let best = exact["results"][0]["file_key"].as_str().unwrap();
+        assert_hit(&exact, best, "quartz");
+        assert_hit(&found, best, "quartz");
+
+        // A changed file goes through the ingest's own write path into the
+        // indexed collection: a stream transaction that removes the old rows
+        // and posts the new ones. The index has to follow both (s32).
+        std::fs::write(
+            root.join("one.py"),
+            "def one():\n    return 'sapphire_changed'\n",
+        )
+        .unwrap();
+        let changed = ingest(&pool, &embedder, root).await;
+        // `completed` counts the skipped files too.
+        assert_eq!(changed["code"]["completed"], 6, "{changed}");
+        assert_eq!(changed["code"]["skipped"], 5, "{changed}");
+        assert_eq!(report(&changed)["outcome"], "kept", "{changed}");
+        let key = keys::scoped_file_key(root.to_str().unwrap(), "one.py");
+        let new_text = search(&pool, &embedder, "sapphire").await;
+        assert_eq!(new_text["ranking"], "index", "{new_text}");
+        let hit = new_text["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["file_key"] == key.as_str())
+            .unwrap_or_else(|| panic!("the changed file is not found: {new_text}"));
+        assert!(
+            hit["text"].as_str().unwrap().contains("sapphire_changed"),
+            "{hit}"
+        );
+        assert_eq!(hit["score"], 1.0, "{hit}");
+        let old_text = search(&pool, &embedder, "quartz").await;
+        assert_eq!(old_text["ranking"], "index", "{old_text}");
+        for answer in [&new_text, &old_text] {
+            assert!(!answer.to_string().contains("quartz_one"), "{answer}");
+        }
+
+        // A document phase that cannot start (there is no extractor) still
+        // fails the ingest as it did before, and the tail still reports.
+        std::fs::write(root.join("notes.md"), "A document needing extraction.\n").unwrap();
+        let failed = cli(&pool, &embedder, &["ingest", root.to_str().unwrap()], false).await;
+        assert!(failed["document_phase_error"].is_string(), "{failed}");
+        assert_eq!(failed["outcome"], "failed", "{failed}");
+        assert_eq!(report(&failed)["outcome"], "kept", "{failed}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn failed_chunk_replacement_preserves_previous_file_graph() {
     with_temp_db("failed_replace", Fixtures::Codebase, |pool| async move {

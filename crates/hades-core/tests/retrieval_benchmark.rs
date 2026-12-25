@@ -100,7 +100,10 @@ async fn compare_streaming_and_indexed_retrieval() {
         let mut truth = Vec::new();
         for q in &queries { truth.push(search(&pool,q.clone(),"stream",count).await); }
         let started = Instant::now();
-        index::create_vector_index(&pool,"vectors","embedding",dimension as u32,Some(16),4,index::VectorMetric::Cosine).await.unwrap();
+        index::create_vector_index(&pool, "vectors", &index::VectorIndexSpec {
+            name: None, field: "embedding", dimension: dimension as u32, n_lists: 16, default_n_probe: 4,
+            metric: index::VectorMetric::Cosine, in_background: false, request_timeout: None,
+        }).await.unwrap();
         let index_build_ms = started.elapsed().as_secs_f64()*1000.0;
         let plan = pool.writer().post("explain", &json!({"query":"FOR e IN vectors SORT APPROX_NEAR_COSINE(e.embedding, @q) DESC LIMIT 10 RETURN e._key", "bindVars":{"q":queries[0]}})).await.unwrap();
         assert!(plan["plan"]["rules"].as_array().unwrap().iter().any(|rule| rule == "use-vector-index"), "{plan}");

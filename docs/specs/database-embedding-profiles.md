@@ -115,16 +115,17 @@ window size, and window overlap as separate settings. No 32K or approximately
 ### Retrieval and indexing
 
 `dispatch::handlers::db_query` embeds with the selected collection's task and
-performs a bounded exact scan. [`retrieval::TopK`](../../crates/hades-core/src/retrieval.rs)
-rejects rows with missing/incompatible model strings or dimensions and malformed
-vectors. This is a useful existing guard, but same-name changed weights and
-changed prompts/pooling have no artifact/behavior identity to compare.
+ranks through the collection's vector index where one is ready, or by a bounded
+exact scan (s32). A managed database always takes the scan.
+[`retrieval::TopK`](../../crates/hades-core/src/retrieval.rs) rejects rows with missing/incompatible model strings or dimensions and malformed
+vectors, on both paths. This is a useful existing guard, but same-name changed
+weights and changed prompts/pooling have no artifact/behavior identity to compare.
 
-[`db::index::create_vector_index`](../../crates/hades-core/src/db/index.rs) accepts
-dimensions and metric; index parameters must be derived from the profile.
-Creating an ANN index is not a prerequisite to the current exact search, and
-index training/population requirements must not block an empty database from
-being ready for ingestion. Preserve bounded response/scan limits when supporting
+[`db::vector_index`](../../crates/hades-core/src/db/vector_index.rs) reads the
+dimension from the stored rows and always uses cosine. It builds nothing on a managed
+database. If that changes, index parameters must be derived from the profile.
+An ANN index is not a prerequisite to search, and index training/population
+requirements must not block an empty database from being ready for ingestion. Preserve bounded response/scan limits when supporting
 new dimensions (`TopK` currently caps vectors at 8,192 elements).
 
 Structural embeddings are a separate layer. `schema_apply` defaults
@@ -478,8 +479,9 @@ backup/reconciliation tooling, and frontend activation remain pending.
 
 [Public search and admission](profiled-search-admission.md) now resolve ready
 document profiles through explicit installation provider routes in the shared
-CLI/service/MCP query handler. Legacy core ingestion, unpinned jobs, vector indexes, and
-structural operations refuse managed/initializing databases. Nonvector reads
+CLI/service/MCP query handler. Legacy core ingestion, unpinned jobs, and
+structural operations refuse managed/initializing databases, and the vector index
+rule skips them. Nonvector reads
 remain available. Existing legacy semantic searches are labeled unverified;
 the full legacy migration policy remains pending before public setup
 and frontend activation.

@@ -394,6 +394,28 @@ pub async fn query_single(
     Ok(result.results.into_iter().next())
 }
 
+/// [`query_single`] for one answer that is known to take long to compute.
+///
+/// `budget` stands in for the client's own request timeout. The query's
+/// lifetime ends a little later, so the client gives up first and the error
+/// says how long it waited (s32).
+pub(crate) async fn query_single_within(
+    pool: &ArangoPool,
+    aql: &str,
+    bind_vars: Option<&Value>,
+    target: ExecutionTarget,
+    budget: Duration,
+) -> Result<Option<Value>, ArangoError> {
+    let patient = |client: &ArangoClient| client.clone().with_request_timeout(budget);
+    let pool = ArangoPool::new(patient(pool.reader()), patient(pool.writer()));
+    let limits = QueryLimits {
+        lifetime: budget + Duration::from_secs(2),
+        ..QueryLimits::default()
+    };
+    let result = query_with_limits(&pool, aql, bind_vars, None, false, target, limits).await?;
+    Ok(result.results.into_iter().next())
+}
+
 /// Extract the `result` array from a cursor response.
 ///
 /// Errors if the response has no `result` key or if it is not an array,

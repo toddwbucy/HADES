@@ -272,6 +272,15 @@ impl ArangoClient {
         Ok(self)
     }
 
+    /// Wait `timeout` for each response instead of the default (s32).
+    ///
+    /// For one call that is known to take long, on a clone: an index build
+    /// holds its request open until the build is done.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     /// The database this client targets.
     pub fn database(&self) -> &str {
         &self.database
