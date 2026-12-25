@@ -70,6 +70,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
   `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content. No `hades-viewer`
+  command uses this client yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
