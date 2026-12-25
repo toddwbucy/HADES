@@ -437,6 +437,48 @@ class Runbook(unittest.TestCase):
         self.assertEqual(len(drops), 1)
         self.assertLess(compared, drops[0])
 
+    def test_both_looks_at_the_code_name_the_commit_and_the_files_of_the_table(self):
+        # Two blocks and one table hold the same list. A file that one of them
+        # misses could change with nobody told.
+        text = PLAN.read_text(encoding='utf-8')
+        section = text.split('## The commit to deploy\n', 1)[1].split('\n## ', 1)[0]
+        read = re.search(r'\*\*The commit that was read\*\* is `([0-9a-f]{40})`', section).group(1)
+        table = sorted(re.findall(r'^\| `([^`]+)` \|', section, re.MULTILINE))
+        self.assertGreater(len(table), 10)
+        for block, nth in (('1', None), ('3', 2)):
+            with self.subTest(block=block):
+                lines = task_block('D0', block, nth)
+                self.assertIn('READ_REV=' + read, lines)
+                start = [n for n, line in enumerate(lines) if '"$READ_REV" "$DEPLOY_REV" --' in line]
+                self.assertEqual(len(start), 1)
+                paths = []
+                for line in lines[start[0] + 1:]:
+                    paths += re.findall(r"[\w./*-]+\.(?:rs|service)", line.split('||')[0])
+                    if not line.endswith('\\'):
+                        break
+                self.assertEqual(sorted(paths), table)
+
+    def test_every_call_of_hades_user_names_its_socket_and_its_config(self):
+        # Without them a config in the login's own folder could choose the
+        # socket that gets the root password.
+        calls = [line for _, body in self.each_block() for line in body if line.startswith('hu() ')]
+        self.assertEqual(len(calls), 8)
+        for line in calls:
+            with self.subTest(line=line):
+                self.assertIn('sudo -n env -i PATH=/usr/bin:/bin HOME=/root HADES_CONFIG=/etc/hades/hades.yaml ', line)
+                self.assertIn(' --arango-socket /run/arangodb3/arangodb.sock ', line)
+        loose = [line for _, body in self.each_block() for line in body
+                 if re.search(r'/hades(\.s36)? user ', line) and not line.startswith('hu() ') and '--help' not in line]
+        self.assertEqual(loose, [])
+
+    def test_a_list_that_found_something_is_shown_before_the_stop(self):
+        # The command ends with an error when it finds a difference.
+        for task, block in (('D4', '5'), ('D10', '1')):
+            with self.subTest(task=task):
+                lines = task_block(task, block)
+                self.assertIn('out=$(hu list) || code=$?', lines)
+                self.assertEqual([line for line in lines if 'hu list |' in line], [])
+
     def test_each_shipped_script_parses_in_the_shell_that_it_names(self):
         folder = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'deploy' / 's36').glob('*.sh'))
         self.assertEqual(folder, sorted(HOST_SCRIPTS))
