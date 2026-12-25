@@ -321,14 +321,14 @@ class Commit(Case):
 
     def test_git_is_started_once_with_a_list_and_no_shell(self):
         done = subprocess.CompletedProcess([], 0, stdout=PLAN.encode(), stderr=b'')
-        with mock.patch.object(check.subprocess, 'run', return_value=done) as run:
+        with mock.patch.dict(os.environ, {'GIT_DIR': '/other', 'GIT_CONFIG_COUNT': '0'}), \
+                mock.patch.object(check.subprocess, 'run', return_value=done) as run:
+            clean = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
             self.assertEqual(self.ask(FIRST, COMMIT), 0, self.err)
-        self.assertEqual(run.call_count, 1)
-        (words,), how = run.call_args
-        self.assertIsInstance(words, list)
-        self.assertEqual((words[0], words[-1]), ('git', COMMIT + ':plan.md'))
-        self.assertIn('show', words)
-        self.assertFalse(how.get('shell', False))
+        # The whole call: no replace ref, no text conversion, no GIT_ variable.
+        run.assert_called_once_with(
+            ['git', '--no-pager', '--no-replace-objects', 'show', '--no-textconv', COMMIT + ':plan.md'],
+            capture_output=True, env=clean)
         # The script has no other way to start something.
         text = SCRIPT.read_text()
         self.assertEqual(text.count('subprocess.'), 1)
