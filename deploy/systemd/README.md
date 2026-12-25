@@ -775,7 +775,8 @@ You give the database with `--name`, and that name must be on the list. The name
 with `zz_`, the mark has no owner, and the id in the mark is the one on the list. So
 `hades user remove` comes before the drop. Record each check database right after its
 `add`: `record-check-db` needs a mark that names the user, and after `remove` the mark
-names nobody. A database that was not recorded cannot be dropped with this script. Start a new list for each run, because the script cannot tell an old line from a new one.
+names nobody. A database that was not recorded cannot be dropped with this script.
+Start a new list for each run, because the script cannot tell an old line from a new one.
 Run it once with `--dry-run` and read the report. ArangoDB has no conditional drop, so a
 change of the mark between the last check and the DELETE is not seen. If the DELETE gets
 no answer, look whether the database is still there.

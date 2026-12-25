@@ -479,16 +479,16 @@ line answers 200, the grant is wrong or authentication is off.
 
 **Without a password prompt.** `scripts/arango_login.py` reads each password from
 a file that others cannot read. Run it as root. The root password file and the
-users folder are closed to an ordinary login. Its `get` mode reads the configured grants. The
-root password file is one that you make, with mode 0600:
+users folder are closed to an ordinary login. Its `get` mode reads the configured
+grants. The root password file is one that you make, with mode 0600:
 
 ```bash
 python3 -I scripts/arango_login.py get --user root --password-file <root-password-file> \
   --path '/_api/user/hades/database?full=true'
 ```
 
-Its `wall` mode tries the wall, as root too. Each account has its password file in the users
-folder. This example needs `reader` to have an account and a database
+Its `wall` mode tries the wall, as root too. Each account has its password file in
+the users folder. This example needs `reader` to have an account and a database
 `reader_kb` too:
 
 ```bash
