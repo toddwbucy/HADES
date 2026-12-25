@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::draft::{Draft, DraftStatement, EdgeDraft, NodeDraft};
+use super::draft::{
+    Draft, DraftStatement, EdgeDraft, NodeDraft, save_not_committed, save_not_retracted,
+};
 use super::model::*;
 use super::proposals::{Proposal, check_pending, check_standing, copy_entry};
 use super::store::{
@@ -63,6 +65,7 @@ impl Draft {
         match self {
             Self::Node(node) => node.rows(proposal, committed_by, stamp),
             Self::Edge(edge) => edge.rows(proposal, stamp),
+            Self::Workspace(_) => Err(save_not_committed()),
         }
     }
 
@@ -75,6 +78,7 @@ impl Draft {
         Ok(Prepared {
             writes: vec![nodes, edges],
             reads: vec!["documents".into(), "codebase_files".into()],
+            save: None,
         })
     }
 
@@ -89,7 +93,7 @@ impl Draft {
         &self,
         pool: &ArangoPool,
     ) -> Result<Prepared, HandlerError> {
-        let (nodes, edges) = kg_names(self.graph())?;
+        let (nodes, edges) = kg_names(self.graph().ok_or_else(save_not_retracted)?)?;
         let mut prepared = Prepared::default();
         for held in crud::list_collections(&bounded(pool)?, true)
             .await
@@ -253,7 +257,7 @@ impl Tx {
         self.check_ends(&proposal).await?;
         self.check_evidence(&proposal).await?;
         let rows = graph_rows(&proposal, &self.call.caller, &self.at)?;
-        let (nodes, edges) = kg_names(proposal.draft.graph())?;
+        let (nodes, edges) = kg_names(proposal.draft.graph().ok_or_else(save_not_committed)?)?;
         let tables = [(nodes, rows.nodes), (edges, rows.edges)];
         for (collection, rows) in &tables {
             self.check_free(id, collection, rows).await?;
@@ -466,7 +470,7 @@ impl Tx {
             revision,
             self.call.operation,
         )?;
-        let (nodes, edges) = kg_names(proposal.draft.graph())?;
+        let (nodes, edges) = kg_names(proposal.draft.graph().ok_or_else(save_not_retracted)?)?;
         let mut held = Vec::new();
         for collection in [&edges, &nodes] {
             // One that is not declared was gone before the transaction, and its
@@ -1243,6 +1247,8 @@ mod tests {
             ),
             (&json!(0), &json!(1), &json!(6))
         );
+        // A decision is nothing that a save holds (g12).
+        assert_eq!(workspace["content_seq"], 5);
         assert_eq!(body(15)[0]["operation"], "commit");
         assert_eq!(body(15)[0]["receipt"], receipt);
     }
@@ -1935,6 +1941,38 @@ mod tests {
         }
         let mock = Mock::new(vec![not_found(1202), cursor(json!([]))]).await;
         absent(decide(&mock.pool, retract()).await, PROPOSALS, &id);
+    }
+
+    /// A save belongs to no authored graph, so nothing may guess one for it. No
+    /// save is committed yet, and only another tool could write such a row (g12).
+    #[tokio::test]
+    async fn a_retract_of_a_save_is_refused() {
+        let held = json!({"name": "n", "purpose": "", "notes": [], "entries": []});
+        let mut row = proposal_row(
+            json!({"kind": "workspace", "sequence": 3, "held": held}),
+            json!([]),
+        );
+        row["status"] = json!("committed");
+        let reason = "a save is not retracted by this build";
+        let mut mock = Mock::new(vec![not_found(1202), look(&row)]).await;
+        refused(decide(&mock.pool, retract()).await, "draft.kind", reason);
+        assert_eq!(seen(&mut mock), [REPLAY, "POST cursor"]);
+
+        // The transaction judges the row again: the look saw another status.
+        let mut looked = row.clone();
+        looked["status"] = json!("retracted");
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            look(&looked),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([row])),
+            committed_workspace(),
+            ended("aborted"),
+        ])
+        .await;
+        refused(decide(&mock.pool, retract()).await, "draft.kind", reason);
+        assert_eq!(seen(&mut mock).last().unwrap(), "DELETE transaction/123");
     }
 
     #[tokio::test]

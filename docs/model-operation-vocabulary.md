@@ -31,7 +31,7 @@ Every text an agent reads from HADES follows from that: tool descriptions, param
 
 ### Catalog Coverage
 
-Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19, with the four `hades_ws_` rows added for g8. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
+Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19, with the four `hades_ws_` rows added for g8 and the home map row for g13 step 1. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
 
 `db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so neither lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
 
@@ -45,6 +45,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
+| `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
 | `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
@@ -79,21 +80,23 @@ Every daemon command is classified into exactly one tier:
 
 | Tier | Who | What | Count |
 |------|-----|------|-------|
-| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality | 43 |
+| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 44 |
 | **Workspace** | A client with its own database account, and an agent of one | Writes that land only in the four workspace collections | 1 |
 | **Commit** | A client with its own database account | Erasing a workspace | 1 |
-| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals | 7 |
+| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals, writing the home map | 8 |
 | **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 19 |
 | **Internal** | Admin sessions on the daemon socket | System diagnostics, health checks — not part of model vocabulary | 6 |
 
-The counts are the code's, 77 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
+The counts are the code's, 79 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers, and `home.list` and `home.apply` are refused to it all the same.
+
+The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose` and `home.apply`. `home.apply` applies one batch of changes to the home map, and only a client with its own database account reaches it.
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects a command whose tier the connection does not hold with `ACCESS_DENIED`.
 
-**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 37 MCP tools, ten are refused to it:
+**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 39 MCP tools, eleven are refused to it:
 
 - `workspace_delete`, which is `Commit` tier.
-- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start` and `reading_propose`, which are `Provisioning` tier.
+- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start`, `reading_propose` and `home_apply`, which are `Provisioning` tier.
 - `task_create` and `task_update`, which are `Agent` tier and write the task board.
 
 ---
@@ -193,6 +196,12 @@ A workspace is scratch space in a database, and nothing in one is in the graph (
 - A `request_id` is remembered for the credential with the event of the call, across every workspace tool and every workspace. The same call again returns the first result, and the same id with other arguments is refused with `CONFLICT`. A call that changes nothing leaves its id unremembered. Deleting a workspace forgets the ids of its earlier writes.
 - No tool brings a removed entry back.
 - A delete that passes 33554432 bytes of changes, the size of one transaction, is refused and erases nothing.
+
+### 3.9 Home Map
+
+| Command | Parameters | Returns | Purpose |
+|---------|-----------|---------|---------|
+| `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
 
 ---
 
@@ -314,12 +323,12 @@ All other names use standard vocabulary that models handle well:
 ## 8. Implementation Reference
 
 - **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`, `Provisioning`, `Workspace`, `Commit`)
-- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 77 variants
+- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 79 variants
 - **Write scope**: `DaemonCommand::write_scope()` — whether a command writes nothing, only the workspace collections, or anything else. It holds an agent's credential to the workspace collections
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
-- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads, which have limits of their own: a `state` or `history` page holds at most 500 rows, and `list` returns at most 100
+- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads and `home.list`, which have limits of their own: a `state` or `history` page holds at most 500 rows, `list` returns at most 100, and a `home.list` page holds at most 2000 rows (`home::LIST_MAX_LIMIT`)
 
 ### Explicit degraded enrichment (#179, #185)
 

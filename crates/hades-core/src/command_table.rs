@@ -433,6 +433,14 @@ const TABLE: &[Row] = &[
         AccessTier::Agent,
         WriteScope::None,
     ),
+    // Home map
+    ("home.list", "{}", AccessTier::Agent, WriteScope::None),
+    (
+        "home.apply",
+        r#"{"revision":0,"ops":[]}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -521,7 +529,7 @@ fn every_command_has_a_row() {
     // Review Focus 1.
     let names = every_wire_name();
     assert!(
-        names.len() >= 77,
+        names.len() >= 79,
         "serde listed only {} commands",
         names.len()
     );

@@ -19,6 +19,26 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A save of a workspace is a proposal (g12). `propose` and `revise` take a draft
+  of kind `workspace` that names the event its proposer read, and HADES fills in
+  the name, the purpose, the notes and the entries. A workspace that changed
+  after that event is refused, and so is one past the size of a save, or a
+  database without the collections and the graph of a save. `proposals` shows
+  the first 100 entry ids of a save and their count, and `state` shows its name
+  and count. No operation commits one yet.
+- `config/schemas/home.yaml` declares saved workspaces (g12): the collections
+  `saved_workspaces`, `saved_holds_edges` and `saved_workspace_embeddings`, and
+  the graph `workspace_graph`. It also declares `notes_nodes`, because a note can
+  be an item of a save. No operation writes them yet, and `relation_order` is
+  unchanged. A database made from an earlier copy of the file gets them from
+  `hades --db <database> schema apply config/schemas/home.yaml --force`, which
+  skips the collections and graphs that exist and writes only `hades_schema`
+  rows.
+- A workspace shows `saved` and `changed_since_save` (g12), in `list` and in
+  `state`: what its last save left, and whether a rename, or an add, a change or
+  a removal of an item or a note, came after what that save holds. Pins,
+  proposals, a discard and a restore do not count. Both are null until a
+  workspace is saved, and no operation saves one yet.
 - `delete` of a discarded workspace runs in stages (g8), so no size of workspace
   stops it. Each stage is one bounded transaction, and a delete that broke off or
   ran for 30 seconds goes on with the next `delete` of that workspace, under any
@@ -55,6 +75,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `documents` and `codebase_files` where they are missing. A database where that
   name is taken keeps what it holds and gets no graph. Workspace setup accepts
   the new collections in a managed database.
+- The home folder map (g13 step 1): one row for each folder and file of a user's
+  home folder, in that user's own database, with names, sizes and times and no
+  file content. `config/schemas/home.yaml` is the schema file that makes its
+  collections and the graph `home_map`. The daemon command `home.list` (Agent
+  tier) pages the map with filters and makes each row's path on read.
+  `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
+  all, against the map revision it names. The MCP tools are `home_list` and
+  `home_apply`. Both are held only for a client with its own database account,
+  and only in its own database. The map relations are not in the file's
+  `relation_order`, so a graph load and training do not see the map. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - Workspaces and agent entries (g8): a workspace is scratch space in a user's own
   database, with items, pins and notes, a request id on every write and a
   hash-chained history. Nothing in one is in the graph. The daemon gains

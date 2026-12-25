@@ -19,6 +19,7 @@ use super::decide::{DELETE_BUDGET, Deleting, delete, look_for_commit, look_for_r
 use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
+use super::save::SaveLayout;
 use crate::db::query::{self, FoldLimits};
 use crate::db::segment::collection_segment;
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
@@ -37,7 +38,7 @@ use crate::reading::record_hash;
 /// forty entries are about 3 MiB.
 const READ_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const EVENT_BATCH: usize = 4;
-const ENTRY_BATCH: usize = 40;
+pub(super) const ENTRY_BATCH: usize = 40;
 
 /// What ArangoDB may use for one read statement. Rows are sorted by key and
 /// position alone, so this is room for a long history and not for its bodies.
@@ -49,8 +50,8 @@ pub(super) struct Workspace {
     #[serde(rename = "_key")]
     pub(super) key: String,
     format: u32,
-    name: String,
-    purpose: String,
+    pub(super) name: String,
+    pub(super) purpose: String,
     pub(super) discarded: bool,
     created_by: Caller,
     created_at: String,
@@ -67,16 +68,63 @@ pub(super) struct Workspace {
     pub(super) pending_proposals: u64,
     #[serde(default)]
     pub(super) committed_proposals: u64,
-    event_seq: u64,
+    pub(super) event_seq: u64,
     last_event_hash: String,
     /// Set from the first step of a delete to the last (g8).
     #[serde(default)]
     pub(super) deleting: Option<Deleting>,
+    /// The event of the last change that a save would hold. `None` on a row
+    /// made before g12, and `Tx::workspace` then takes the last event of any
+    /// kind.
+    #[serde(default)]
+    pub(super) content_seq: Option<u64>,
+    #[serde(default)]
+    pub(super) saved: Option<Saved>,
+}
+
+/// What the last save of a workspace left on its row (g12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Saved {
+    /// `saved_workspaces/{workspace}`.
+    pub node: String,
+    pub proposal: String,
+    /// The draft's sequence, and not the event of the commit: a change made
+    /// between the two is one that the save does not hold.
+    pub sequence: u64,
+    pub member_count: u64,
+    pub first_saved_at: String,
+    pub saved_at: String,
+    pub saved_by: Caller,
 }
 
 impl Workspace {
+    /// The event of the last change that a save would hold.
+    pub(super) fn content_seq(&self) -> u64 {
+        self.content_seq.unwrap_or(self.event_seq)
+    }
+
+    /// Mark the call as a change that a save would hold. Called before
+    /// `finish`, which gives the call's event the next number.
+    pub(super) fn touch(&mut self) {
+        self.content_seq = Some(self.event_seq + 1);
+    }
+
     /// What a read returns of it.
     fn view(&self) -> Value {
+        let saved = self.saved.as_ref().map(|saved| {
+            json!({
+                "node": saved.node,
+                "proposal": saved.proposal,
+                "member_count": saved.member_count,
+                "first_saved_at": saved.first_saved_at,
+                "saved_at": saved.saved_at,
+                "saved_by": saved.saved_by,
+            })
+        });
+        let changed_since_save = self
+            .saved
+            .as_ref()
+            .map(|saved| self.content_seq() > saved.sequence);
         json!({
             "id": self.key,
             "name": self.name,
@@ -90,6 +138,8 @@ impl Workspace {
             "pending_proposals": self.pending_proposals,
             "committed_proposals": self.committed_proposals,
             "event_seq": self.event_seq,
+            "saved": saved,
+            "changed_since_save": changed_since_save,
         })
     }
 
@@ -174,6 +224,10 @@ impl Operation {
 pub(super) struct Prepared {
     pub writes: Vec<String>,
     pub reads: Vec<String>,
+    /// The layer that the commit of a save writes into (g12). `expect` fails
+    /// the build once that commit reads it, in a later change of g12.
+    #[expect(dead_code)]
+    pub save: Option<SaveLayout>,
 }
 
 /// One accepted request: who sent it, and the identity a repeat is known by.
@@ -751,6 +805,9 @@ impl Tx {
             committed_proposals: 0,
             event_seq: 0,
             last_event_hash: String::new(),
+            // The event of this call.
+            content_seq: Some(1),
+            saved: None,
             deleting: None,
         };
         let extra = json!({"name": workspace.name});
@@ -773,6 +830,7 @@ impl Tx {
         }
         workspace.name = name;
         workspace.purpose = purpose;
+        workspace.touch();
         self.finish(workspace, json!({})).await
     }
 
@@ -789,6 +847,9 @@ impl Tx {
             return Ok(workspace.receipt(false, extra));
         }
         self.insert(ENTRIES, &rows).await?;
+        if rows.iter().any(save_holds) {
+            workspace.touch();
+        }
         self.finish(workspace, extra).await
     }
 
@@ -859,7 +920,7 @@ impl Tx {
 
     async fn change(
         &self,
-        workspace: Workspace,
+        mut workspace: Workspace,
         id: &str,
         revision: u64,
         fields: [(&str, &str, Option<Value>); 4],
@@ -873,6 +934,9 @@ impl Tx {
         entry["changed_by"] = json!(self.call.caller);
         entry["changed_at"] = json!(self.at);
         self.replace(ENTRIES, id, &entry).await?;
+        if save_holds(&entry) {
+            workspace.touch();
+        }
         let extra = json!({"entry": id, "revision": revision + 1});
         self.finish(workspace, extra).await
     }
@@ -890,6 +954,9 @@ impl Tx {
         entry["revision"] = json!(revision + 1);
         self.replace(ENTRIES, id, &entry).await?;
         workspace.live_entries = workspace.live_entries.saturating_sub(1);
+        if save_holds(&entry) {
+            workspace.touch();
+        }
         let extra = json!({"entry": id, "revision": revision + 1});
         self.finish(workspace, extra).await
     }
@@ -926,7 +993,11 @@ impl Tx {
             .row(WORKSPACES, id)
             .await?
             .ok_or_else(|| missing(WORKSPACES, id))?;
-        serde_json::from_value(row).map_err(json_error)
+        let mut workspace: Workspace = serde_json::from_value(row).map_err(json_error)?;
+        // Fixed before this call's own event is counted, which a save may not
+        // hold.
+        workspace.content_seq = Some(workspace.content_seq());
+        Ok(workspace)
     }
 
     pub(super) async fn writable(&self, id: &str) -> Result<Workspace, HandlerError> {
@@ -1037,6 +1108,12 @@ impl Tx {
 
 fn to_row(workspace: &Workspace) -> Result<Value, HandlerError> {
     serde_json::to_value(workspace).map_err(json_error)
+}
+
+/// Whether a save holds entries of this one's kind. A pin is a mark for a
+/// reader, so a change of one leaves a save as good as it was (g12).
+fn save_holds(entry: &Value) -> bool {
+    entry["kind"] != "pin"
 }
 
 pub(super) fn number(row: &Value, field: &str) -> Result<u64, HandlerError> {
@@ -1418,6 +1495,10 @@ pub(super) async fn read_page(
             {
                 fields.insert("id".into(), key);
             }
+            // Before the row is measured: a page holds what it shows.
+            if of.collection == PROPOSALS {
+                proposals::show_save(&mut row)?;
+            }
             if !page.push(row)? {
                 break 'full;
             }
@@ -1534,6 +1615,8 @@ mod tests {
             committed_proposals: 0,
             event_seq: 0,
             last_event_hash: String::new(),
+            content_seq: None,
+            saved: None,
             deleting: None,
         }
     }
@@ -1792,6 +1875,146 @@ mod tests {
     }
 
     #[test]
+    fn an_older_workspace_row_still_reads() {
+        let mut row = to_row(&workspace()).unwrap();
+        for field in ["content_seq", "saved"] {
+            assert!(
+                row.as_object_mut().unwrap().remove(field).is_some(),
+                "{field}"
+            );
+        }
+        let view = view(row).unwrap();
+        for field in ["saved", "changed_since_save"] {
+            assert_eq!(view.get(field), Some(&Value::Null), "{field}");
+        }
+    }
+
+    #[test]
+    fn changed_since_save_follows_the_draft_and_not_the_commit() {
+        let mut held = workspace();
+        held.saved = Some(Saved {
+            node: format!("saved_workspaces/{WS}"),
+            proposal: format!("{WS}-p1"),
+            sequence: 4,
+            member_count: 2,
+            first_saved_at: "t1".into(),
+            saved_at: "t2".into(),
+            saved_by: caller(),
+        });
+        for (content_seq, event_seq, changed) in [(4, 4, false), (4, 9, false), (6, 9, true)] {
+            held.content_seq = Some(content_seq);
+            held.event_seq = event_seq;
+            let view = held.view();
+            assert_eq!(
+                view["changed_since_save"], changed,
+                "{content_seq} {event_seq}"
+            );
+            assert_eq!(
+                view["saved"],
+                json!({
+                    "node": format!("saved_workspaces/{WS}"), "proposal": format!("{WS}-p1"),
+                    "member_count": 2, "first_saved_at": "t1", "saved_at": "t2",
+                    "saved_by": caller(),
+                })
+            );
+        }
+    }
+
+    /// The workspace row that `operation` stores over `held`. `before` answers
+    /// what the call asks before its transaction, and `inside` what it asks
+    /// after the workspace row and before it stores the new one.
+    async fn stored_by(
+        held: Value,
+        operation: Value,
+        before: Vec<Reply>,
+        inside: Vec<Reply>,
+    ) -> Value {
+        let mut replies = before;
+        replies.extend([begun(), cursor(json!([])), cursor(json!([held]))]);
+        replies.extend(inside);
+        replies.extend([
+            cursor(json!([])),
+            // The event's key is not known here, so its row is refused. The
+            // workspace row was sent before it.
+            Reply::page(json!([{"error": true, "errorNum": 1210}])),
+            ended("aborted"),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let error = send(&mock.pool, operation).await.unwrap_err();
+        let unstored = format!("{EVENTS} did not store every row");
+        assert!(error.to_string().contains(&unstored), "{error}");
+        std::iter::from_fn(|| mock.events.try_recv().ok())
+            .map(|(_, body)| body["bindVars"].clone())
+            .find(|bind| bind["@collection"] == WORKSPACES && bind.get("row").is_some())
+            .unwrap()["row"]
+            .take()
+    }
+
+    /// The part of `only_what_a_save_holds_moves_the_content` that needs no
+    /// database, with the removal of a pin (g12).
+    #[tokio::test]
+    async fn only_a_change_that_a_save_would_hold_moves_the_content_mark() {
+        let id = format!("{WS}-1");
+        let entry = |kind: &str| {
+            let row = json!({
+                "_key": id, "kind": kind, "revision": 1, "removed": false, "excerpt": null,
+                "seen": false, "text": "t",
+            });
+            vec![cursor(json!([row])), cursor(json!([]))]
+        };
+        let change = |field: &str, value: Value| {
+            let mut operation =
+                json!({"op": "change", "workspace": WS, "entry": id, "revision": 1});
+            operation[field] = value;
+            operation
+        };
+        let remove = || json!({"op": "remove", "workspace": WS, "entry": id, "revision": 1});
+        let add = |entries: Value| json!({"op": "add", "workspace": WS, "entries": entries});
+        let pin = json!({"kind": "pin", "target": "documents/p"});
+        let note = json!({"kind": "note", "text": "t"});
+        let looks = || vec![not_found(1202), cursor(json!(["documents/p"]))];
+        let acks = |n: u64| {
+            let acks: Vec<Value> = (4..4 + n)
+                .map(|seq| json!({"_key": format!("{WS}-{seq}")}))
+                .collect();
+            vec![Reply::page(json!(acks))]
+        };
+        let op = |op: &str| json!({"op": op, "workspace": WS});
+        let rename = json!({"op": "rename", "workspace": WS, "name": "m"});
+
+        let cases = [
+            (add(json!([pin])), looks(), acks(1), false),
+            (change("seen", json!(true)), vec![], entry("pin"), false),
+            (remove(), vec![], entry("pin"), false),
+            (op("discard"), vec![], vec![], false),
+            (op("restore"), vec![], vec![], false),
+            (rename, vec![], vec![], true),
+            (add(json!([pin, note])), looks(), acks(2), true),
+            (change("excerpt", json!("q")), vec![], entry("item"), true),
+            (change("text", json!("u")), vec![], entry("note"), true),
+            (remove(), vec![], entry("item"), true),
+            (remove(), vec![], entry("note"), true),
+        ];
+        for (operation, before, inside, moves) in cases {
+            let mut held = workspace_row(json!({"content_seq": 3}));
+            held["discarded"] = json!(operation["op"] == "restore");
+            let stored = stored_by(held, operation.clone(), before, inside).await;
+            assert_eq!(stored["event_seq"], 6, "{operation}");
+            let expected = if moves { 6 } else { 3 };
+            assert_eq!(stored["content_seq"], expected, "{operation}");
+        }
+
+        // A row made before g12: its last event stands for the last change, and
+        // stays when the next event is one that a save does not hold.
+        let older = workspace_row(json!({}));
+        let stored = stored_by(older, op("discard"), vec![], vec![]).await;
+        assert_eq!(
+            (&stored["content_seq"], &stored["saved"]),
+            (&json!(5), &Value::Null)
+        );
+    }
+
+    #[test]
     fn a_view_says_whether_a_workspace_is_being_deleted() {
         let mut held = workspace();
         assert_eq!(held.view()["deleting"], false);
@@ -1897,12 +2120,16 @@ mod tests {
             "kind": "node", "label": "Claim",
             "links": [{"to": "documents/gone", "relation": "cites"}],
         });
+        let save = json!({"kind": "workspace", "sequence": 1});
         for operation in [
             json!({"op": "add", "workspace": WS, "entries": [
                 {"kind": "item", "target": "documents/gone"},
             ]}),
             json!({"op": "propose", "workspace": WS, "draft": draft}),
             json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": draft}),
+            // The layer of a save can have gone since, too (g12).
+            json!({"op": "propose", "workspace": WS, "draft": save}),
+            json!({"op": "revise", "proposal": format!("{WS}-p1"), "revision": 1, "draft": save}),
         ] {
             let sent = request("r1", operation);
             let hash = call(&sent).request_hash;

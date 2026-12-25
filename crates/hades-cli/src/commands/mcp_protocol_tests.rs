@@ -428,9 +428,9 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    // 193 today. The workspace tool with the fewest texts has three, so this
+    // 212 today. The workspace tool with the fewest texts has three, so this
     // fails when the texts of any one of the eleven are not collected (g8).
-    assert!(texts.len() > 190, "found only {} texts", texts.len());
+    assert!(texts.len() > 209, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -474,6 +474,42 @@ async fn the_new_refusals_read_as_a_catalog() {
     for text in [
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
+        // The home map (g13 step 1). Who reaches one, from `service.rs`.
+        "the home map is held only for a client with its own database account, and this \
+         connection has none",
+        "this client holds no database, so it holds no home map",
+        "the home map of this client is in its own database 'laptop_kb', and 'reader_kb' \
+         is not it",
+        // Both calls, from `home/mod.rs`.
+        "this database holds no home map collections. The schema file \
+         config/schemas/home.yaml creates them, applied on the backend host",
+        // `home_apply`, from `home/apply.rs` and `home/rules.rs`.
+        "the map is at revision 4 and this batch was made against revision 3. \
+         Nothing was applied",
+        "a batch holds at most 2000 ops and this one holds 2001",
+        "the key is not 32 lowercase hex characters",
+        "a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte",
+        "dev and ino are 1 to 20 digits",
+        "a time has the shape 2026-12-24T10:11:12.123456789Z",
+        "closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is already in the map at another place",
+        "parent 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is not an open folder in the map",
+        "'old notes.md' is already in folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 as \
+         b7d20e94c1a84f3e8d5602a9f4c7b138",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is not in the map",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is gone from the home folder",
+        "a folder cannot move into itself",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is a folder",
+        "folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 still holds present rows",
+        // `home_list`, from `home/list.rs`.
+        "folder and path name the same thing and one call takes one of them",
+        "kind is one of folder, file",
+        "from bounds the date that date_field names, and this call names none",
+        "the cursor is not one this operation returned",
+        "home map row at path 'projects/notes.md'",
+        "a path holds at most 4096 bytes",
+        "two walks below a folder are running, and no more than two run at once",
+        "the map changed each time the paths of this page were read",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -481,6 +517,68 @@ async fn the_new_refusals_read_as_a_catalog() {
     for text in workspace_refusals().await {
         assert!(directive_phrases(&text).is_empty(), "{text}");
     }
+}
+
+/// The frame of the one dispatch that a call of `tool` with `arguments` makes.
+async fn dispatched_frame(tool: &str, arguments: Value) -> Value {
+    let fake = ok_fake();
+    let value = call_tool(&router(fake.clone()), 43, tool, arguments).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{value}");
+    calls[0].2.clone()
+}
+
+#[tokio::test]
+async fn home_list_reaches_the_dispatcher_with_its_filters() {
+    use hades_core::home::model::ListParams;
+
+    let frame = dispatched_frame(
+        "home_list",
+        json!({"path": "projects", "below": true, "ext": "md", "paths": false, "limit": 5}),
+    )
+    .await;
+    let expected = DaemonCommand::HomeList(ListParams {
+        path: Some("projects".into()),
+        below: Some(true),
+        ext: Some("md".into()),
+        paths: Some(false),
+        limit: Some(5),
+        ..Default::default()
+    });
+    assert_eq!(frame, serde_json::to_value(expected).unwrap());
+
+    // The other eight, each with its own value, so that a filter dropped or
+    // crossed with another shows here and not as a page of wrong rows.
+    let rest = json!({
+        "folder": "root", "kind": "file", "name": "notes", "state": "drifted",
+        "date_field": "mtime", "from": "2026-11", "to": "2026-12",
+        "cursor": "files:5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+    });
+    let frame = dispatched_frame("home_list", rest.clone()).await;
+    for (name, given) in rest.as_object().unwrap() {
+        assert_eq!(&frame["params"][name], given, "{name}: {frame}");
+    }
+}
+
+#[tokio::test]
+async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
+    let batch: Value = serde_json::from_str(include_str!(
+        "../../../hades-core/testdata/home/apply_call.json"
+    ))
+    .unwrap();
+    assert_eq!(batch["ops"].as_array().unwrap().len(), 5);
+    let expected = json!({"command": "home.apply", "params": batch});
+    assert_eq!(
+        dispatched_frame("home_apply", batch.clone()).await,
+        expected
+    );
+
+    // The service names the caller from the credential. A name in the arguments
+    // is dropped here and reaches no frame (g13 step 1).
+    let mut claimed = batch;
+    claimed["caller"] = json!("reader");
+    assert_eq!(dispatched_frame("home_apply", claimed).await, expected);
 }
 
 #[test]
@@ -509,7 +607,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 39);
 }
 
 #[tokio::test]
@@ -524,7 +622,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 39);
 }
 
 #[tokio::test]

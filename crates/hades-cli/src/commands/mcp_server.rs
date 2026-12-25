@@ -1398,6 +1398,68 @@ struct TaskUpdateArgs {
     remove_tags: Option<Vec<String>>,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Key of the folder whose rows are listed, `root` for the home folder. Refused together with `path`."
+    )]
+    folder: Option<String>,
+    #[schemars(
+        description = "Path of a folder or file below the home folder, an empty text for the home folder itself. Refused together with `folder`."
+    )]
+    path: Option<String>,
+    #[schemars(
+        description = "With a folder: everything below it, not only the rows directly in it. Default false."
+    )]
+    below: Option<bool>,
+    #[schemars(description = "Kind of row: `folder` or `file`")]
+    kind: Option<String>,
+    #[schemars(description = "Part of a name, letter case ignored; not a pattern")]
+    name: Option<String>,
+    #[schemars(
+        description = "Extension of a file, held in lower case without its dot: `md` finds `Notes.MD`, and `.md` finds nothing"
+    )]
+    ext: Option<String>,
+    #[schemars(description = "State of a file: `mapped`, `current`, `drifted` or `gone`")]
+    state: Option<String>,
+    #[schemars(
+        description = "The date that `from` and `to` bound: `first_seen`, `mtime` or `gone_at`. A row without that date is left out."
+    )]
+    date_field: Option<String>,
+    #[schemars(
+        description = "Lower bound of `date_field`, itself included: a UTC time or the start of one, e.g. `2026-12`"
+    )]
+    from: Option<String>,
+    #[schemars(
+        description = "Upper bound of `date_field`, itself not included: a UTC time or the start of one, e.g. `2026-12-24`"
+    )]
+    to: Option<String>,
+    #[schemars(description = "Whether each row carries its `path`. Default true.")]
+    paths: Option<bool>,
+    #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
+    limit: Option<u32>,
+    #[schemars(description = "The `next` value of the page before")]
+    cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeApplyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "The map revision the batch was made against, as `home_list` reports it; 0 before the first batch"
+    )]
+    revision: u64,
+    // Plain objects and not `Op`: the handler reads each one on its own, so a
+    // malformed op is refused by its number (g13 step 1).
+    #[schemars(
+        description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
+    )]
+    ops: Vec<serde_json::Value>,
+}
+
 // The workspace tools (g8). None of these types has a field for the caller:
 // the service layer sets it from the credential.
 
@@ -2325,6 +2387,59 @@ impl HadesMcpServer {
         .await
     }
 
+    #[tool(
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
+    )]
+    async fn home_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_list",
+            &parts,
+            a.db,
+            DaemonCommand::HomeList(hades_core::home::model::ListParams {
+                folder: a.folder,
+                path: a.path,
+                below: a.below,
+                kind: a.kind,
+                name: a.name,
+                ext: a.ext,
+                state: a.state,
+                date_field: a.date_field,
+                from: a.from,
+                to: a.to,
+                paths: a.paths,
+                limit: a.limit,
+                cursor: a.cursor,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_apply(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeApplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_apply",
+            &parts,
+            a.db,
+            DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
+                revision: a.revision,
+                ops: a.ops,
+                // The service sets it from the credential (g13 step 1).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
     // One tool for each workspace operation (g8). Which credential may call
     // which is the service's to say, so every client is shown all eleven.
 
@@ -2644,6 +2759,13 @@ impl ServerHandler for HadesMcpServer {
              use), `MCP_SHUTTING_DOWN` and `DATABASE_UNAVAILABLE` report the \
              endpoint's state at that moment, and the same request can succeed \
              once it changes.\n\n\
+             Home map: a client with its own database account may hold a map of its home \
+             folder, one row for each folder and file. `home_list` pages it, takes a folder \
+             or a file by path, and gives each row's path. `db_get`, `db_lookup`, \
+             `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
+             rows, which hold a folder key and a name and no path. A traversal with no graph \
+             named is refused while the database holds two graphs. The map holds names, sizes \
+             and times, never file content. `home_apply` writes it and needs provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -4419,7 +4541,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 37);
+        assert_eq!(listed.len(), 39);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -4458,6 +4580,8 @@ mod tests {
                 "graph_list",
                 "graph_neighbors",
                 "graph_traverse",
+                "home_apply",
+                "home_list",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -4812,7 +4936,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 37);
+        assert_eq!(tools.len(), 39);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

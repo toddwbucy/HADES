@@ -11,6 +11,7 @@ mod draft;
 mod mocks;
 mod model;
 mod proposals;
+mod save;
 mod store;
 
 pub use draft::*;

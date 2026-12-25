@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{check_entry_id, check_text, invalid, is_name_byte};
+use super::model::{Caller, check_entry_id, check_text, invalid, is_name_byte};
 use crate::dispatch::{HandlerError, kg_endpoint, kg_names};
 
 pub const DEFAULT_GRAPH: &str = "notes";
@@ -26,6 +26,7 @@ pub const MAX_RELATION_BYTES: usize = 64;
 pub enum Draft {
     Node(NodeDraft),
     Edge(EdgeDraft),
+    Workspace(WorkspaceDraft),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +69,44 @@ pub struct EdgeDraft {
     pub rationale: Option<String>,
 }
 
+/// A save. The caller names `sequence`, and HADES fills in the rest (g12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDraft {
+    /// Sent: the workspace's event_seq as the caller read it. Stored: the
+    /// event of the last change that a save would hold.
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// What a save holds of its workspace (g12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    pub name: String,
+    pub purpose: String,
+    /// The notes on the workspace itself, oldest first.
+    pub notes: Vec<HeldNote>,
+    /// Every other live entry but the pins, in order of number.
+    pub entries: Vec<HeldEntry>,
+}
+
+/// A note on the workspace itself, held whole (g12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldNote {
+    pub entry: String,
+    pub text: String,
+    pub added_by: Caller,
+    pub added_at: String,
+}
+
+/// An entry's number and its revision. The id is the workspace's id, a hyphen
+/// and the number. Stored as a pair: 5,000 full ids would not fit the row (g12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldEntry(pub u64, pub u64);
+
 // The doc comments on the fields of `DraftStatement` and `DraftLink` become
 // schema descriptions that agents read over MCP, so they are written in the
 // catalog voice of docs/model-operation-vocabulary.md.
@@ -104,14 +143,16 @@ impl Draft {
         match self {
             Self::Node(_) => "node",
             Self::Edge(_) => "edge",
+            Self::Workspace(_) => "workspace",
         }
     }
 
-    /// The authored graph the draft is for.
-    pub fn graph(&self) -> &str {
+    /// The authored graph the draft is for. A save belongs to none (g12).
+    pub fn graph(&self) -> Option<&str> {
         match self {
-            Self::Node(node) => &node.graph,
-            Self::Edge(edge) => &edge.graph,
+            Self::Node(node) => Some(&node.graph),
+            Self::Edge(edge) => Some(&edge.graph),
+            Self::Workspace(_) => None,
         }
     }
 
@@ -119,6 +160,7 @@ impl Draft {
         match self {
             Self::Node(node) => &node.evidence,
             Self::Edge(edge) => &edge.evidence,
+            Self::Workspace(_) => &[],
         }
     }
 
@@ -137,6 +179,7 @@ impl Draft {
         match self {
             Self::Node(node) => node.check(workspace),
             Self::Edge(edge) => edge.check(workspace),
+            Self::Workspace(save) => save.check(),
         }
     }
 
@@ -154,6 +197,7 @@ impl Draft {
                 ("draft.from".into(), edge.from.clone()),
                 ("draft.to".into(), edge.to.clone()),
             ],
+            Self::Workspace(_) => Vec::new(),
         }
     }
 }
@@ -189,6 +233,31 @@ impl EdgeDraft {
         check_evidence(workspace, &self.evidence)?;
         check_rationale(self.inferred, self.rationale.as_deref())
     }
+}
+
+impl WorkspaceDraft {
+    /// `held` is what a commit writes, so only HADES may say what it is (g12).
+    fn check(&self) -> Result<(), HandlerError> {
+        if self.held.is_some() {
+            return Err(invalid(
+                "draft.held",
+                "HADES fills this in from the workspace, and no request carries it",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The answer to a save wherever its rows or its graph are asked for. The
+/// commit of one comes in a later change of g12.
+pub(super) fn save_not_committed() -> HandlerError {
+    invalid("draft.kind", "a save is not committed by this build")
+}
+
+/// As `save_not_committed`, for a retract. No save is committed yet, so none is
+/// there to retract. A later change of g12 brings both.
+pub(super) fn save_not_retracted() -> HandlerError {
+    invalid("draft.kind", "a save is not retracted by this build")
 }
 
 /// The graph's node collection. `kg_names` calls its parameter `graph`, and a
@@ -294,6 +363,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::workspace::CallerRole;
 
     const WS: &str = "0123456789abcdef";
 
@@ -444,6 +514,7 @@ mod tests {
             let graph = match &draft {
                 Draft::Node(node) => &node.graph,
                 Draft::Edge(edge) => &edge.graph,
+                Draft::Workspace(_) => panic!("a node or edge draft parsed as a save"),
             };
             assert_eq!(graph, "notes");
             assert_eq!(serde_json::to_value(&draft).unwrap()["graph"], "notes");
@@ -735,13 +806,69 @@ mod tests {
 
     #[test]
     fn a_kind_that_is_not_held_is_refused_at_parse() {
-        for kind in ["field", "workspace"] {
-            let error = check(json!({"kind": kind, "label": "Claim"})).unwrap_err();
+        let error = check(json!({"kind": "field", "label": "Claim"})).unwrap_err();
+        assert!(error.contains("unknown variant `field`"), "{error}");
+    }
+
+    #[test]
+    fn a_save_names_a_sequence_and_nothing_else() {
+        assert_eq!(check(json!({"kind": "workspace", "sequence": 14})), Ok(()));
+        let missing = check(json!({"kind": "workspace"})).unwrap_err();
+        assert!(missing.contains("missing field `sequence`"), "{missing}");
+        for field in [
+            "name",
+            "purpose",
+            "notes",
+            "entries",
+            "graph",
+            "evidence",
+            "_key",
+            "proposed_by",
+        ] {
+            let error = check(json!({"kind": "workspace", "sequence": 1, field: "x"})).unwrap_err();
             assert!(
-                error.contains(&format!("unknown variant `{kind}`")),
+                error.contains(&format!("unknown field `{field}`")),
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_cannot_fill_in_a_save() {
+        let held = json!({"name": "n", "purpose": "", "notes": [], "entries": [[1, 1]]});
+        refused(
+            json!({"kind": "workspace", "sequence": 1, "held": held}),
+            "draft.held",
+            "HADES fills this in from the workspace, and no request carries it",
+        );
+    }
+
+    #[test]
+    fn a_filled_save_reads_back_as_it_was_stored() {
+        let draft = Draft::Workspace(WorkspaceDraft {
+            sequence: 14,
+            held: Some(Held {
+                name: "n".into(),
+                purpose: "p".into(),
+                notes: vec![HeldNote {
+                    entry: entry(3),
+                    text: "t".into(),
+                    added_by: Caller {
+                        name: "laptop".into(),
+                        role: CallerRole::Person,
+                        user: Some("laptop".into()),
+                    },
+                    added_at: "2026-12-24T00:00:00Z".into(),
+                }],
+                entries: vec![HeldEntry(12, 1)],
+            }),
+        });
+        assert_eq!(draft.kind(), "workspace");
+        assert!(draft.evidence().is_empty());
+        assert!(draft.ends().is_empty());
+        let stored = serde_json::to_value(&draft).unwrap();
+        assert_eq!(stored["held"]["entries"], json!([[12, 1]]));
+        assert_eq!(serde_json::from_value::<Draft>(stored).unwrap(), draft);
     }
 
     #[test]

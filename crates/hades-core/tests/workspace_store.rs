@@ -942,6 +942,79 @@ async fn a_rename_stores_a_trimmed_name_and_the_same_values_write_nothing() {
 }
 
 #[tokio::test]
+async fn only_what_a_save_holds_moves_the_content() {
+    with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
+        seed_document(&pool, "paper-1").await;
+        let item = json!({"kind": "item", "target": "documents/paper-1"});
+        let pin = json!({"kind": "pin", "target": "documents/paper-1"});
+        for (i, case) in ["rename", "add", "change", "remove"].iter().enumerate() {
+            let request = |step: &str| format!("{i}-{step}");
+            let id = create(&pool, person(), &request("create"), "n").await;
+            let entries = json!([item, {"kind": "note", "text": "t"}, pin]);
+            add(&pool, agent(), &request("fill"), &id, entries).await;
+            let state = read_state(&pool, &id).await["workspace"].clone();
+            assert_eq!(state["event_seq"], 2);
+            assert_eq!(state.get("saved"), Some(&Value::Null));
+            assert_eq!(state.get("changed_since_save"), Some(&Value::Null));
+
+            // What a commit of a save leaves, before there is one.
+            let mut saved = json!({
+                "node": format!("saved_workspaces/{id}"), "proposal": format!("{id}-p1"),
+                "sequence": 2, "member_count": 1, "first_saved_at": "t1", "saved_at": "t1",
+                "saved_by": person(),
+            });
+            crud::update_document(&pool, WORKSPACES, &id, &json!({"saved": saved}))
+                .await
+                .unwrap();
+            // The view leaves the sequence out.
+            saved.as_object_mut().unwrap().remove("sequence");
+
+            let quiet = [
+                json!({"op": "add", "workspace": id, "entries": [pin]}),
+                json!({
+                    "op": "change", "workspace": id, "entry": format!("{id}-3"), "revision": 1,
+                    "seen": true,
+                }),
+                json!({"op": "discard", "workspace": id}),
+                json!({"op": "restore", "workspace": id}),
+            ];
+            for (step, operation) in quiet.into_iter().enumerate() {
+                let request = request(&format!("quiet-{step}"));
+                let receipt = write(&pool, person(), &request, operation.clone()).await;
+                assert_eq!(receipt["sequence"], step as u64 + 3, "{operation}");
+                let state = read_state(&pool, &id).await["workspace"].clone();
+                assert_eq!(state["changed_since_save"], false, "{operation}");
+                assert_eq!(state["saved"], saved, "{operation}");
+            }
+
+            let operation = match *case {
+                "rename" => json!({"op": "rename", "workspace": id, "name": "m"}),
+                "add" => json!({
+                    "op": "add", "workspace": id,
+                    "entries": [{"kind": "item", "target": "documents/paper-1", "excerpt": "q"}],
+                }),
+                "change" => json!({
+                    "op": "change", "workspace": id, "entry": format!("{id}-1"), "revision": 1,
+                    "excerpt": "q",
+                }),
+                _ => json!({
+                    "op": "remove", "workspace": id, "entry": format!("{id}-2"), "revision": 1,
+                }),
+            };
+            let receipt = write(&pool, agent(), &request("last"), operation).await;
+            assert_eq!(receipt["changed"], true, "{case}");
+            let state = read_state(&pool, &id).await["workspace"].clone();
+            assert_eq!(state["changed_since_save"], true, "{case}");
+            // The save itself stays as it was, and `list` shows the same row.
+            assert_eq!(state["saved"], saved, "{case}");
+            let list = read(&pool, json!({"op": "list"})).await;
+            assert_eq!(list["workspaces"][0], state, "{case}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn reads_on_a_database_without_the_collections_are_empty() {
     with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
         let id = "0123456789abcdef";
