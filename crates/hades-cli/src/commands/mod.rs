@@ -28,6 +28,7 @@ pub mod graph_embed_update;
 pub mod graphable;
 pub mod ingest;
 pub mod mcp_accounts;
+pub mod mcp_client_certs;
 pub mod mcp_clients;
 pub mod mcp_server;
 pub mod mcp_tls;
@@ -40,6 +41,13 @@ pub mod system;
 pub mod task;
 pub mod task_mgmt;
 pub mod tools;
+pub mod user;
+pub mod user_add;
+pub mod user_arango;
+pub mod user_remove;
+pub mod user_secrets;
+pub mod user_store;
+pub mod user_transfer;
 
 mod transport_limits;
 

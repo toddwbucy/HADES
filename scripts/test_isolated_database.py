@@ -353,6 +353,8 @@ def main():
                 account_env = {**env, "ARANGO_AUTH_SOCKET": str(sock),
                                "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1"}
                 command("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env)
+                command("user-admin", ["-p", "hades-cli", "--bin", "hades", "commands::user"],
+                        account_env, require_passed=True)
                 command("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
                                              "account_wall_"], account_env, require_passed=True)
                 return

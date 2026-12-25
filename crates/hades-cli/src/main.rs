@@ -21,6 +21,7 @@ use commands::{
     smell::SmellCmd,
     task::TaskCmd,
     tools::ToolsCmd,
+    user::UserCmd,
 };
 
 /// HADES — AI model interface for semantic search over academic papers,
@@ -208,6 +209,13 @@ enum Commands {
     #[command(subcommand)]
     Tools(ToolsCmd),
 
+    /// Set up and manage the users of the MCP endpoint, as root on its host.
+    ///
+    /// Each user gets one ArangoDB account, one private database and one entry
+    /// in the clients file. Not a daemon command: no socket reaches it.
+    #[command(subcommand)]
+    User(UserCmd),
+
     /// Start the HADES daemon (Unix socket query server, optional LAN MCP endpoint).
     Daemon {
         /// Socket path (default: /run/hades/hades.sock).
@@ -251,6 +259,16 @@ enum Commands {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         mcp_require_accounts: bool,
+
+        /// Refuse a client that presents no certificate, in the TLS handshake, and
+        /// refuse to start while any client in the clients file lists no `cert_sha256`.
+        #[arg(
+            long,
+            env = "HADES_MCP_REQUIRE_CLIENT_CERTS",
+            requires = "mcp_bind",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        mcp_require_client_certs: bool,
 
         /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
         /// stops startup with a message naming the replacement.
@@ -395,6 +413,64 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+/// The socket path and the MCP options that a parsed `daemon` command asks for.
+/// Apart from the match arm in `run` so that a test can hold each security flag
+/// to the field it sets (g9): two of them are bools side by side, and crossing
+/// them compiles.
+fn daemon_options(
+    command: Commands,
+) -> anyhow::Result<(Option<String>, Option<commands::daemon::McpOptions>)> {
+    let Commands::Daemon {
+        socket,
+        mcp_bind,
+        mcp_clients_file,
+        mcp_tls_cert,
+        mcp_tls_key,
+        mcp_users_dir,
+        mcp_require_accounts,
+        mcp_require_client_certs,
+        mcp_token_file,
+        mcp_dbs,
+        mcp_db_prefixes,
+        mcp_ingest_roots,
+        mcp_attach_roots,
+        mcp_guided_reading,
+        mcp_allowed_origins,
+    } = command
+    else {
+        anyhow::bail!("not the daemon command");
+    };
+    let on = commands::daemon::check_mcp_flags(
+        mcp_bind.as_deref(),
+        mcp_clients_file.as_deref(),
+        mcp_tls_cert.as_deref(),
+        mcp_tls_key.as_deref(),
+        mcp_token_file.as_deref(),
+    )?;
+    let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
+        (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
+            Some(commands::daemon::McpOptions {
+                guided_reading: mcp_guided_reading,
+                bind,
+                clients_file,
+                tls_cert,
+                tls_key,
+                users_dir: mcp_users_dir,
+                require_accounts: mcp_require_accounts,
+                require_client_certs: mcp_require_client_certs,
+                extra_dbs: mcp_dbs,
+                provision_db_prefixes: mcp_db_prefixes,
+                provision_ingest_roots: mcp_ingest_roots,
+                attach_roots: mcp_attach_roots,
+                allowed_origins: mcp_allowed_origins,
+            })
+        }
+        // check_mcp_flags returned false, or refused every other mix.
+        _ => None,
+    };
+    Ok((socket, mcp))
 }
 
 /// Process entry. Errors that carry a proxy code (s12b) are reported with it;
@@ -802,50 +878,17 @@ fn run() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
         }
-        Commands::Daemon {
-            socket,
-            mcp_bind,
-            mcp_clients_file,
-            mcp_tls_cert,
-            mcp_tls_key,
-            mcp_users_dir,
-            mcp_require_accounts,
-            mcp_token_file,
-            mcp_dbs,
-            mcp_db_prefixes,
-            mcp_ingest_roots,
-            mcp_attach_roots,
-            mcp_guided_reading,
-            mcp_allowed_origins,
-        } => {
+        // `--db` only as it was typed: HADES_DATABASE sits in `config`, and it
+        // must not name the database that a new user gets (s35).
+        Commands::User(command) => {
             init_tracing();
-            let on = commands::daemon::check_mcp_flags(
-                mcp_bind.as_deref(),
-                mcp_clients_file.as_deref(),
-                mcp_tls_cert.as_deref(),
-                mcp_tls_key.as_deref(),
-                mcp_token_file.as_deref(),
-            )?;
-            let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
-                (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
-                    Some(commands::daemon::McpOptions {
-                        guided_reading: mcp_guided_reading,
-                        bind,
-                        clients_file,
-                        tls_cert,
-                        tls_key,
-                        users_dir: mcp_users_dir,
-                        require_accounts: mcp_require_accounts,
-                        extra_dbs: mcp_dbs,
-                        provision_db_prefixes: mcp_db_prefixes,
-                        provision_ingest_roots: mcp_ingest_roots,
-                        attach_roots: mcp_attach_roots,
-                        allowed_origins: mcp_allowed_origins,
-                    })
-                }
-                // check_mcp_flags returned false, or refused every other mix.
-                _ => None,
-            };
+            let rt = tokio::runtime::Runtime::new()?;
+            let database = cli.database.as_deref();
+            rt.block_on(commands::user::run(&config, command, database, &format))
+        }
+        command @ Commands::Daemon { .. } => {
+            init_tracing();
+            let (socket, mcp) = daemon_options(command)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::daemon::run(&config, socket.as_deref(), mcp))
         }
@@ -1588,6 +1631,49 @@ mod format_contract_tests {
         }
     }
 
+    /// g9: the flag parses, and means nothing without the endpoint.
+    #[test]
+    fn the_client_cert_flag_parses_and_needs_the_endpoint() {
+        let cli = Cli::try_parse_from([
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+            "--mcp-require-client-certs",
+        ])
+        .unwrap();
+        let Commands::Daemon {
+            mcp_require_client_certs,
+            ..
+        } = cli.command
+        else {
+            panic!("not the daemon command");
+        };
+        assert!(mcp_require_client_certs);
+        assert!(Cli::try_parse_from(["hades", "daemon", "--mcp-require-client-certs"]).is_err());
+    }
+
+    /// g9: its environment form, read off the clap definition as above.
+    #[test]
+    fn the_client_cert_flag_has_its_environment_name() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        let arg = daemon
+            .get_arguments()
+            .find(|a| a.get_long() == Some("mcp-require-client-certs"))
+            .expect("no --mcp-require-client-certs");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("HADES_MCP_REQUIRE_CLIENT_CERTS")
+        );
+    }
+
     #[test]
     fn export_help_states_its_jsonl_default() {
         let error = Cli::try_parse_from(["hades", "db", "export", "--help"])
@@ -1704,5 +1790,128 @@ mod db_setup_parse_tests {
             panic!("expected db setup run");
         };
         assert_eq!(args.database, "managed");
+    }
+}
+
+#[cfg(test)]
+mod user_parse_tests {
+    use super::*;
+
+    const PATHS: [&str; 4] = ["--clients-file", "/c", "--users-dir", "/u"];
+
+    #[test]
+    fn user_add_takes_its_database_from_the_global_flag() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--db",
+                "laptop_kb",
+                "--token-file",
+                "/t",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Add(add)) = cli.command else {
+            panic!("expected user add");
+        };
+        assert_eq!(add.name, "laptop");
+        assert_eq!(add.tier, commands::mcp_clients::ClientTier::Read);
+        assert_eq!(add.common.service_account, "hades");
+        assert_eq!(
+            add.common.arango_socket,
+            std::path::Path::new("/run/arangodb3/arangodb.sock")
+        );
+    }
+
+    #[test]
+    fn a_typed_root_password_never_prints() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--token-file",
+                "/t",
+                "--root-password",
+                "typed-s3cret",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!format!("{:?}", cli.command).contains("typed-s3cret"));
+    }
+
+    /// `user` with `args`, and the paths that every subcommand needs.
+    fn parse_user(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["hades", "user"][..], args, &PATHS[..]].concat())
+    }
+
+    #[test]
+    fn user_transfer_needs_the_token_file_of_a_new_user_and_only_then() {
+        let transfer = ["transfer", "--db", "laptop_kb", "--to", "desk"];
+        let with = |more: &[&str]| parse_user(&[&transfer[..], more].concat());
+        for more in [
+            &["--new"][..],
+            &["--token-file", "/t"],
+            &["--tier", "provision"],
+        ] {
+            let e = with(more).err().expect("a usage error");
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{e}"
+            );
+        }
+        let cli = with(&["--new", "--token-file", "/t"]).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Transfer(args)) = cli.command else {
+            panic!("expected user transfer");
+        };
+        assert!(args.new && args.to == "desk");
+        assert_eq!(args.tier, commands::mcp_clients::ClientTier::Read);
+        with(&[]).unwrap();
+    }
+
+    #[test]
+    fn user_remove_takes_force_as_a_short_flag() {
+        for (flags, forced) in [(&["-y"][..], true), (&["--force"], true), (&[], false)] {
+            let cli = parse_user(&[&["remove", "laptop"][..], flags].concat()).unwrap();
+            let Commands::User(UserCmd::Remove(args)) = cli.command else {
+                panic!("expected user remove");
+            };
+            assert_eq!((args.name.as_str(), args.force), ("laptop", forced));
+        }
+    }
+
+    /// Read off the clap definition, because setting a variable here would race
+    /// other tests.
+    #[test]
+    fn the_user_flags_have_their_environment_names() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let add = command
+            .find_subcommand("user")
+            .and_then(|user| user.find_subcommand("add"))
+            .unwrap();
+        for (long, env) in [
+            ("clients-file", Some("HADES_MCP_CLIENTS_FILE")),
+            ("users-dir", Some("HADES_MCP_USERS_DIR")),
+            ("root-password", None),
+            ("root-password-file", None),
+        ] {
+            let arg = add
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), env, "{long}");
+        }
     }
 }
