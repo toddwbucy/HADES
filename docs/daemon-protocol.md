@@ -121,10 +121,10 @@ request content can elevate a connection above what its transport grants.
 
 | Tier       | Description                                              |
 |------------|----------------------------------------------------------|
-| **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. |
+| **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. `home.list` is one of them, and it reads only the map in the client's own database. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`. Creating and filling a graph. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `home.apply`. Creating and filling a graph, and writing the home map. |
 
 An `"agent"` session attempting an Internal or Admin command receives
 error code `ACCESS_DENIED`.
@@ -146,6 +146,8 @@ bounds:
   A network client with its own database account is held to that account's one
   database instead of the prefixes and creates none, and a database such a client
   owns is refused to every other network client (s34)
+- `home.apply` is held to the same own database, and no prefix opens it: see
+  [Commands — Home map](#commands--home-map) (g13 step 1)
 - an ingest path must exist and canonicalize to somewhere inside one of the
   permitted roots, so `..` and symlinks cannot walk out
 
@@ -220,7 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193) |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
@@ -705,6 +707,311 @@ must be an object and cannot set ArangoDB system fields or `_hades`.
 inserts an edge after checking both endpoints exist and belong to the graph.
 Duplicate keys are refused. A later ingest may remove an endpoint, leaving
 its authored edge dangling; query the graph to inspect those links.
+
+## Commands — Home map
+
+The home map (g13 step 1) holds one row for each folder and each file of one
+user's home folder, in that user's own database. A row says where something is
+and what it looks like from outside. It holds no file content. The collections
+come from `config/schemas/home.yaml`, applied on the backend host. In a database
+without them, both commands fail with `NOT_FOUND` and a message that starts with
+`this database holds no home map collections`.
+
+**Who reaches a map.** Only a network client with its own database account, and
+only in that account's one database. The access tier is checked first, so a
+connection without provisioning gets the tier refusal for `home.apply`. The
+other refusals are `ACCESS_DENIED` too, and none of them reads the database:
+
+| The connection | `home.list` | `home.apply` |
+|----------------|-------------|--------------|
+| No database account of its own, the local socket included | `the home map is held only for a client with its own database account, and this connection has none` | the same text |
+| An account that holds no database | `this client holds no database, so it holds no home map` | `this client holds no database, so no provisioning write can land; '{name}' was refused` |
+| An account, and the call runs against another database | `the home map of this client is in its own database '{own}', and '{name}' is not it` | `provisioning writes land only in this client's own database '{own}'; '{name}' is not it` |
+
+The MCP endpoint finds the database of an account client before this check, and
+refuses the last two cases there in its own words, which
+[mcp-deployment.md](mcp-deployment.md) gives.
+
+On a guided-reading endpoint `home.apply` is refused with `guided reading permits
+proposals, not direct graph or ingestion writes`.
+
+A field in `params` that is not listed below, or a value of another type, fails
+the parse of the request, with the code `UNKNOWN_COMMAND`. The ops of a batch are
+read later and have refusals of their own.
+
+### `home.list` (Agent)
+
+One page of the stored map. It takes no lock and writes nothing.
+
+| Param        | Type     | Default | Description |
+|--------------|----------|---------|-------------|
+| `folder`     | `string` | null    | A folder's key, `root` for the home folder. The page holds what is directly in it |
+| `path`       | `string` | null    | A path below the home folder, `""` for the home folder itself. It costs one read for each part of the path. One call takes `folder` or `path`, not both |
+| `below`      | `bool`   | false   | With a folder: everything below it, not only what is directly in it |
+| `kind`       | `string` | null    | `folder` or `file` |
+| `name`       | `string` | null    | A part of the name, letter case ignored. It is not a pattern |
+| `ext`        | `string` | null    | The whole extension, letter case ignored. It is held in lower case without its dot, so `.md` finds nothing. Files only |
+| `state`      | `string` | null    | `mapped`, `current`, `drifted` or `gone`. Files only |
+| `date_field` | `string` | null    | `first_seen`, `mtime` or `gone_at`. A row without that date is left out. `mtime` gives files only |
+| `from`       | `string` | null    | A time or the start of one, included. It bounds the date that `date_field` names |
+| `to`         | `string` | null    | A time or the start of one, not included. It bounds the date that `date_field` names |
+| `paths`      | `bool`   | true    | `false` leaves `path` out of every row and saves the queries that make it |
+| `limit`      | `u32`    | 1000    | Rows in a page, 1 to 2,000 |
+| `cursor`     | `string` | null    | The `next` of the page before |
+
+A call with neither `folder` nor `path` pages the whole map, with or without
+`below`. The home folder's own row is in no page. Rows that are gone are listed
+too, with `present` false. A `path` leads only through present rows. A `path`
+that names a file gives that one row, whatever the filters say.
+
+```jsonc
+{
+  "revision": 4,
+  "rows": [
+    {
+      "_key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+      "kind": "file",
+      "parent": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "name": "my notes.md",
+      "path": "café projects/my notes.md",
+      "dev": "66306",
+      "ino": "1835044",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 2318,
+      "mtime": "2026-12-24T10:11:12.123456789Z",
+      "ext": "md",
+      "route": "document",
+      "state": "mapped",
+      "link": false
+    }
+  ],
+  "next": "files:5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+  "limits": {"batch_ops": 2000, "list_limit": 2000}
+}
+```
+
+- `revision` and the rows of a page are read in one query, so they belong
+  together. `path` is made by later queries and is not stored: a folder moved
+  in between shows its new path beside the older revision. A row whose path
+  would pass 4,096 bytes, or whose chain of folders does not end at the home
+  folder, has no `path`: one is stated only when it was followed all the way to
+  the home folder.
+- A path, a page of one folder, and the check of `home.apply` that every parent
+  reaches the home folder and that no folder moves into itself, follow the
+  `parent` of the rows. A page with `below` follows the edges of
+  `home_contains_edges`. `home.apply` writes both in one transaction. Where they
+  differ, after a write from elsewhere, `parent` is the one that says where a row
+  is.
+- A page with `below` walks everything below the folder, under a server memory
+  limit of 256 MiB. Two such walks run at once in the daemon, for all clients
+  together, and a third call is refused at once with `CONFLICT`. A walk over the
+  memory limit fails with `QUERY_FAILED`. Measured in CI on ArangoDB 3.12, a walk
+  over 100,000 rows passed under a limit of 32 MiB and was refused under 16 MiB.
+  A home of a million rows was not measured. A page whose reading fails part way is
+  an error too, and gives no rows. `below` on the home folder is no walk: it
+  pages the whole map.
+- `rows` holds folders first and then files, each in the order of their keys. A
+  row is the stored row with `kind` and `path` added, and without `entry`, `_id`
+  and `_rev`.
+- `next` is null on the last page. A page also ends before its rows pass 1 MiB,
+  so it can hold fewer rows than `limit` while `next` is set. The first row is
+  always in the page.
+- `limits` are the most ops of one `home.apply` batch and the largest `limit`.
+
+Before the first batch, a call with neither `folder` nor `path`, and one with
+`folder: "root"` or `path: ""`, gives an empty page at revision 0.
+
+| Refused | Code | Message |
+|---------|------|---------|
+| A `limit` outside 1 to 2,000 | `INVALID_PARAMS` | `limit must be 1..=2000, got {limit}` |
+| `folder` and `path` in one call | `INVALID_PARAMS` | `invalid parameter 'path': folder and path name the same thing and one call takes one of them` |
+| An unknown `kind`, `state` or `date_field` | `INVALID_PARAMS` | `invalid parameter '{name}': {name} is one of {values}` |
+| `from` or `to` without `date_field` | `INVALID_PARAMS` | `invalid parameter '{name}': {name} bounds the date that date_field names, and this call names none` |
+| A `cursor` of another shape | `INVALID_PARAMS` | `invalid parameter 'cursor': the cursor is not one this operation returned` |
+| A `folder` that names no folder | `NOT_FOUND` | `node not found: home_folders/{folder}` |
+| A `path` that names no present row | `NOT_FOUND` | `node not found: home map row at path '{path}'` |
+| A `path` of more than 4,096 bytes | `INVALID_PARAMS` | `invalid parameter 'path': a path holds at most 4096 bytes` |
+| A `folder` of more than 32 bytes | `INVALID_PARAMS` | `invalid parameter 'folder': the key of a folder holds at most 32 bytes` |
+| A `name` of more than 255 bytes | `INVALID_PARAMS` | `invalid parameter 'name': a name holds at most 255 bytes` |
+| An `ext` of more than 379 bytes, the longest one a name can give in lower case | `INVALID_PARAMS` | `invalid parameter 'ext': an extension holds at most 379 bytes` |
+| `from` or `to` of more than 30 bytes | `INVALID_PARAMS` | `invalid parameter '{name}': a time holds at most 30 bytes` |
+| A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
+| The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
+
+### `home.apply` (Provisioning)
+
+Apply one batch of changes to the map, all of it or none. The batch runs in one
+transaction that holds the three collections of the map exclusively.
+
+| Param      | Type    | Default  | Description |
+|------------|---------|----------|-------------|
+| `revision` | `u64`   | required | The map revision this batch was made against, 0 before the first batch |
+| `ops`      | `array` | required | At most 2,000 ops, applied in order. Each op sees what the earlier ones did |
+
+The name of the client is taken from the connection and stored as `applied_by`.
+A `caller` in `params` is a field that is not listed, so it is refused.
+
+| `op`     | Other fields | What it does |
+|----------|--------------|--------------|
+| `add`    | `key`, `parent`, `name`, `node` | Makes a row in the folder `parent`. A key that is already in the map at that place with that kind changes nothing, also when its row is gone: the row stays gone |
+| `move`   | `key`, `parent`, `name` | Gives a present row another folder, another name or both. The key stays, and what is below a folder moves with it. The place it already has changes nothing |
+| `change` | `key`, `node` | Replaces what was seen of a present row. The values it already has change nothing |
+| `gone`   | `key` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing |
+| `back`   | `key`, `node` | Returns a gone row to its last place. A present row changes nothing |
+
+`key` is 32 characters of `0-9` and `a-f`, chosen by the client. `parent` is a
+folder's key, or `root` for the home folder.
+
+`node` is one of two shapes, told apart by `kind`:
+
+| `kind`   | Fields |
+|----------|--------|
+| `folder` | `dev`, `ino`, `repo`, and optionally `btime` and `closed` |
+| `file`   | `dev`, `ino`, `size`, `mtime`, `link`, and optionally `btime` |
+
+- `dev` and `ino` are text of 1 to 20 digits. `size` is a whole number of 0 or
+  more. `repo` and `link` are `true` or `false`.
+- A time has the shape `2026-12-24T10:11:12.123456789Z`.
+- `closed` says why nothing was read inside a folder: `hidden`, `skip_dir`,
+  `ignored`, `other_filesystem`, `unreadable` or `settings`. A folder without
+  `closed` is open.
+- An op holds no `null`: a field with no value is absent, in ops, stored rows
+  and list rows. A `null` sent for `btime` or `closed` is read as absent, and one
+  sent for any other field is refused. A `change` or a `back` without `btime` or `closed` takes that
+  value off the row.
+
+What follows from an op:
+
+- A file's `ext` and `route` follow its name and its `link` flag. A `move` that
+  renames a file and a `change` that flips `link` write them again on that one
+  row. The `route` of a link is `unrouted`.
+- A new file has the `state` `mapped`: nothing was read from it. A `change` of
+  `size` or `mtime` turns `current` into `drifted`. `gone` sets `gone`, and
+  `back` turns `gone` into `drifted`. These commands never set `current`.
+- `gone` removes the row of a `mapped` file, and of a folder that no row names
+  as its parent. Another row is kept with `present` false and `gone_at`, and its
+  place is free for another row.
+
+```json
+{"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
+```
+
+`applied` counts the ops that changed something, and `unchanged` the ops that had
+nothing to do. The revision goes up by one whenever at least one op of the batch
+was applied, also when the ops cancel out. The first batch on a database makes
+the home folder's row, so it gives revision 1 even with no ops. A later batch in
+which every op was unchanged leaves the revision as it is.
+
+An op that gives a row a place needs a parent that reaches the home folder within
+4,096 folders, the parent itself counted. This is checked with the ops before it
+applied. A chain that is longer, that is broken, or that runs in a ring is
+refused, so no batch can hide a ring behind a long chain. A path of 4,096 bytes
+holds at most 2,047 folders. A move of a folder under a deep parent can leave rows
+deeper than 4,096 folders, and then `home.list` gives such a row no `path`, and
+nothing can be added, moved or returned below folder 4,096 of that chain.
+
+A batch that adds, moves or returns a row passes at most 524,288 folders on the
+ways up from the folders it names, as the subject of an op or as a parent, and
+from those that a `back` returns to. A folder that the batch names is not counted,
+and one that several ways share counts about once. A full batch on folders up to
+131 deep is always inside that, and so is any batch on a map of up to 460,000
+folders.
+
+A refused batch has written nothing. Its message ends with `Nothing was applied`.
+A text that is longer than its rule allows is refused before the database is
+read. The revision is compared before the other rules of the single ops are
+checked:
+
+| Refused | Code | Message |
+|---------|------|---------|
+| The map is at another revision | `CONFLICT` | `the map is at revision {held} and this batch was made against revision {revision}. Nothing was applied` |
+| Two other batches are being applied | `CONFLICT` | `at most 2 batches are applied at once, and no turn came free within 5 seconds. Nothing was applied` |
+| Too many ops | `INVALID_PARAMS` | `invalid parameter 'ops': a batch holds at most 2000 ops and this one holds {count}. Nothing was applied` |
+| An op of another shape, for example with a field that is not listed | `INVALID_PARAMS` | `invalid parameter 'ops': op {i}: {what is wrong}. Nothing was applied` |
+| Too many folders on the ways up | `INVALID_PARAMS` | `invalid parameter 'ops': the ways from the parents of this batch to the home folder pass more than 524288 folders. Nothing was applied` |
+| An op that breaks a rule of the map | `INVALID_PARAMS` | `invalid parameter 'ops': op {i} ({op}): {reason}. Nothing was applied` |
+
+`{i}` counts from 0 and names the first op that was refused. The reasons are:
+
+| Ops | `{reason}` |
+|-----|------------|
+| all | `the key is not 32 lowercase hex characters` |
+| `add`, `move` | `a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte` |
+| `add`, `change`, `back` | `dev and ino are 1 to 20 digits` |
+| `add`, `change`, `back` | `a time has the shape 2026-12-24T10:11:12.123456789Z` |
+| `add`, `change`, `back` | `closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings` |
+| `add` | `key {key} is already in the map at another place`, also for a key held there as the other kind |
+| `add`, `move` | `the key of a parent holds at most 32 bytes` |
+| `add`, `move`, `back` | `parent {parent} is not an open folder in the map` |
+| `add`, `move`, `back` | `parent {parent} does not reach the home folder within 4096 folders` |
+| `add`, `move`, `back` | `'{name}' is already in folder {parent} as {other}` |
+| `move`, `change`, `back` | `key {key} is not in the map` |
+| `move`, `change` | `key {key} is gone from the home folder` |
+| `move` | `a folder cannot move into itself` |
+| `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |
+| `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
+
+At most two batches are applied at once in the daemon, for all clients and all
+databases together. A call takes its turn once it has the locks of its database,
+so calls on one database use one turn between them. A third call, on another
+database, waits up to 5 seconds for a turn and is refused with `CONFLICT` when
+none comes free. It holds the locks of its own database while it waits. Another
+`home.apply` call on that database waits for them meanwhile, and gets
+`QUERY_FAILED` when it cannot get them within 5 seconds. `home.list` takes no
+locks and is not held up. The number of the ops and the shape of each are checked
+before any wait.
+
+A call holds at most 128 MiB of the daemon's memory for its batch while it has its
+turn, beside its request, so the two calls with a turn hold at most 256 MiB for
+their batches. Both numbers hold for a map whose rows are as `home.apply` stores
+them, and not for a document of another shape that an admin stored by hand. Every
+other call holds its request while it waits, and a request is at most 16 MiB as
+sent and takes more than that once it is read. A query that is still running when
+a batch reaches its time limit can hold up to 40 MiB more, for about 30 seconds at
+most.
+
+Of two batches made against one revision, only the first is applied. The second
+waits for the locks and then gets `CONFLICT`. A call that cannot get the locks
+within 5 seconds gets a database error (`QUERY_FAILED`), not `CONFLICT`, and has
+written nothing.
+
+Two failures leave the outcome of a batch unknown. One is a database error that
+holds `transaction commit outcome uncertain`. The other is `INTERNAL` with
+`request timed out`, when the commit was already sent. The `revision` of a
+`home.list` page shows whether the map moved on.
+
+### What the map stores
+
+| Collection            | One row for |
+|-----------------------|-------------|
+| `home_folders`        | each folder, and the home folder itself under the key `root` |
+| `home_files`          | each file, links included |
+| `home_contains_edges` | each folder or file, under the same key: the edge from its folder to it |
+
+The fields of a folder or file row:
+
+| Field        | On | Holds |
+|--------------|----|-------|
+| `_key`       | all | the key from the `add`, or `root` |
+| `parent`     | all but `root` | the key of the folder it is in |
+| `name`       | all | its name, `""` for `root` |
+| `entry`      | present rows, but not `root` | `<parent>/<name>`, by which a place is looked up. `home.list` leaves it out |
+| `present`    | all | whether it was there when last seen |
+| `first_seen` | all | the time of the batch that made the row |
+| `gone_at`    | gone rows | the time of the batch that marked it gone |
+| `dev`, `ino`, `btime` | all but `root` | as sent in `node`; `btime` only when sent |
+| `closed`, `repo` | folders, but not `root` | as sent in `node`; `closed` only when sent |
+| `size`, `mtime`, `link` | files | as sent in `node` |
+| `ext`        | files | the extension of the name in lower case without its dot, `""` when there is none |
+| `route`      | files | the ingest pipeline its name selects: `code`, `document` or `unrouted` |
+| `state`      | files | `mapped`, `current`, `drifted` or `gone` |
+| `revision`, `applied_at`, `applied_by` | `root` | the map revision, and the time and client of the last batch that raised it |
+
+A field that these commands do not know, such as one that a reading of the file
+adds, stays on the row when an op changes it, and `home.list` shows it.
+
+---
 
 ## Commands — Schema
 
