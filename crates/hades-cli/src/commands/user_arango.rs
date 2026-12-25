@@ -2203,6 +2203,240 @@ mod tests {
         .await;
     }
 
+    /// What ArangoDB answered: `ok`, `refused` for a 401 or a 403, and the kind,
+    /// status and error number of anything else. No spaces and no message text.
+    fn answer(result: Result<Value, ArangoError>) -> String {
+        match result {
+            Ok(_) => "ok".into(),
+            Err(
+                ArangoError::Api {
+                    status: 401 | 403, ..
+                }
+                | ArangoError::Http {
+                    status: 401 | 403, ..
+                },
+            ) => "refused".into(),
+            Err(e) => {
+                let kind = e.kind();
+                match e {
+                    ArangoError::Api {
+                        status, error_num, ..
+                    } => format!("{kind:?}:{status}:{error_num}"),
+                    ArangoError::Http { status, .. } => format!("{kind:?}:{status}"),
+                    _ => format!("{kind:?}"),
+                }
+            }
+        }
+    }
+
+    /// The answers for one pair of grants on `_system` and `*`, as text.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct Probe {
+        reported: String,
+        listed: String,
+        /// The list of collections, then the document.
+        read: [String; 2],
+        /// A document into root's collection, then a new collection.
+        write: [String; 2],
+        code: String,
+        /// How often the answers were asked for until they stood still.
+        asked: usize,
+    }
+
+    fn probe_line(system: Grant, every: Grant, before: &Probe, after: &Probe) -> String {
+        format!(
+            "PROBE reach: _system={system} *={every} | reported={} listed={} read={} write={} \
+             code={} | after none: reported={} read={} | asked={}+{}",
+            before.reported,
+            before.listed,
+            before.read.join("/"),
+            before.write.join("/"),
+            before.code,
+            after.reported,
+            after.read.join("/"),
+            before.asked,
+            after.asked,
+        )
+    }
+
+    #[test]
+    fn a_probe_line_holds_every_answer_in_one_form() {
+        let pair = |first: &str, second: &str| [first.to_string(), second.to_string()];
+        let before = Probe {
+            reported: "ro".into(),
+            listed: "unset".into(),
+            read: pair("ok", "ok"),
+            write: pair("refused", "NotFound:404:1203"),
+            code: "none".into(),
+            asked: 2,
+        };
+        let after = Probe {
+            reported: "none".into(),
+            read: pair("refused", "refused"),
+            asked: 1,
+            ..Probe::default()
+        };
+        assert_eq!(
+            probe_line(Grant::Ro, Grant::None, &before, &after),
+            "PROBE reach: _system=ro *=none | reported=ro listed=unset read=ok/ok \
+             write=refused/NotFound:404:1203 code=none | after none: reported=none \
+             read=refused/refused | asked=2+1"
+        );
+        let failed = |status| ArangoError::Http {
+            status,
+            message: "x".into(),
+        };
+        for (status, want) in [(401, "refused"), (403, "refused"), (404, "NotFound:404")] {
+            assert_eq!(answer(Err(failed(status))), want);
+        }
+        assert_eq!(answer(Ok(Value::Null)), "ok");
+    }
+
+    /// Root's collection in the probed database, and its one document.
+    const PROBED: (&str, &str) = ("notes", "one");
+
+    /// Ask once. `write` stays empty.
+    async fn probe_reads(
+        fx: &AuthServer,
+        arango: &RootArango,
+        account: &str,
+        password: &str,
+        database: &str,
+    ) -> Probe {
+        let path = grant_path(account, database).unwrap();
+        let reported = match fx.root().get(&path).await {
+            Ok(found) => found["result"]
+                .as_str()
+                .map_or_else(|| found["result"].to_string(), str::to_owned),
+            Err(e) => answer(Err(e)),
+        };
+        let (listed, code) = match arango.explicit_grants(account).await {
+            Ok(grants) => (
+                holds(&grants, database).to_string(),
+                match reach(&grants, database) {
+                    None => "none".into(),
+                    Some(Reach::Own(grant)) => format!("own:{grant}"),
+                    Some(Reach::Default(grant)) => format!("default:{grant}"),
+                    Some(Reach::System) => "system".into(),
+                },
+            ),
+            Err(_) => ("error".into(), "error".into()),
+        };
+        let client = fx.client(account, password, database);
+        let document = format!("document/{}/{}", PROBED.0, PROBED.1);
+        Probe {
+            reported,
+            listed,
+            read: [
+                answer(client.get("collection").await),
+                answer(client.get(&document).await),
+            ],
+            code,
+            ..Probe::default()
+        }
+    }
+
+    /// Ask until `settled` accepts an answer and the one before it, for about
+    /// two seconds at most. The last answer counts, settled or not.
+    async fn probe_until(
+        ask: impl AsyncFn() -> Probe,
+        settled: impl Fn(Option<&Probe>, &Probe) -> bool,
+    ) -> Probe {
+        let (mut asked, mut last) = (0, None);
+        loop {
+            asked += 1;
+            let now = ask().await;
+            if settled(last.as_ref(), &now) || asked == 20 {
+                return Probe { asked, ..now };
+            }
+            last = Some(now);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Measures what an account without a grant of its own on a database
+    /// reaches there, for every pair of grants on `_system` and `*`.
+    ///
+    /// It asserts one fact only: an explicit `none` on the database refuses
+    /// both reads, for all sixteen pairs. `remove` and `transfer` lean on that.
+    /// The other answers are printed and not asserted, because nobody has
+    /// measured them yet and this commit must pass whichever way they fall. The
+    /// assertions of the table follow in the next commit (s35).
+    #[tokio::test]
+    async fn server_what_an_account_reaches_without_its_own_grant() {
+        with_auth_server("reach", |fx| async move {
+            const GRANTS: [Grant; 4] = [Grant::Unset, Grant::None, Grant::Ro, Grant::Rw];
+            const PASSWORD: &str = "fake-pw-reach";
+            let arango = as_root(&fx).await;
+            let database = fx.name("kb");
+            arango.create_database(&database).await.unwrap();
+            let root = fx.client("root", &fx.root_password, &database);
+            let (collection, key) = PROBED;
+            let into = format!("document/{collection}");
+            root.post("collection", &json!({ "name": collection }))
+                .await
+                .unwrap();
+            root.post(&into, &json!({ "_key": key })).await.unwrap();
+
+            let (mut lines, mut open) = (Vec::new(), Vec::new());
+            let pairs = GRANTS.iter().flat_map(|s| GRANTS.map(|e| (*s, e)));
+            for (n, (system, every)) in pairs.enumerate() {
+                // A fresh account for each pair, so that no state carries over.
+                let account = fx.name(&format!("u{n}"));
+                let refused = |now: &Probe| now.read.iter().all(|read| read == "refused");
+                let measured: Result<(Probe, Probe)> = async {
+                    let password = Password::new(PASSWORD);
+                    arango.create_account(&account, &password).await?;
+                    for (on, grant) in [(SYSTEM, system), (EVERY_DATABASE, every)] {
+                        if grant != Grant::Unset {
+                            arango.set_grant(&account, on, grant).await?;
+                        }
+                    }
+                    let ask = || probe_reads(&fx, &arango, &account, PASSWORD, &database);
+                    // No answer is known to be the right one, so two in a row
+                    // that are the same count.
+                    let mut before = probe_until(&ask, |last, now| last == Some(now)).await;
+                    // After the reads. ArangoDB may give the account a grant on
+                    // a collection that it makes, so that comes last.
+                    let client = fx.client(&account, PASSWORD, &database);
+                    let made = json!({ "name": format!("made{n}") });
+                    before.write = [
+                        answer(client.post(&into, &json!({ "by": n })).await),
+                        answer(client.post("collection", &made).await),
+                    ];
+                    let none = arango.set_grant(&account, &database, Grant::None);
+                    none.await?;
+                    let after = probe_until(&ask, |_, now| refused(now)).await;
+                    Ok((before, after))
+                }
+                .await;
+                // A failed request of the setup must not lose the other lines.
+                let (line, closed) = match measured {
+                    Ok((before, after)) => {
+                        (probe_line(system, every, &before, &after), refused(&after))
+                    }
+                    Err(e) => (
+                        format!("PROBE reach: _system={system} *={every} | not measured: {e:#}"),
+                        false,
+                    ),
+                };
+                if !closed {
+                    open.push(line.clone());
+                }
+                lines.push(line);
+            }
+            // Test output that is read in the CI log. It starts on a new line,
+            // because the test's name stands on this one.
+            eprintln!("\n{}", lines.join("\n"));
+            assert_eq!(lines.len(), 16);
+            assert!(
+                open.is_empty(),
+                "not shown to be closed by `none`: {open:#?}"
+            );
+        })
+        .await;
+    }
+
     async fn as_root(fx: &AuthServer) -> RootArango {
         let root = Password::new(fx.root_password.clone());
         RootArango::connect(&HadesConfig::default(), &fx.socket, root)
