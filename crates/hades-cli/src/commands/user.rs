@@ -544,6 +544,7 @@ fn remove_envelope(name: &str, result: &Result<RemoveOutcome>) -> (bool, Value) 
             "database_left": outcome.database_left,
             "unreadable_mark": outcome.unreadable_mark,
             "mark_not_written": outcome.mark_not_written,
+            "mark_write_unknown": outcome.mark_write_unknown,
             "named_by_no_file": outcome.named_by_no_file,
             "left_for_the_operator": outcome.left(),
             "clients_left": outcome.clients_left,
@@ -568,6 +569,14 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
             "The mark of database '{database}' still names '{name}' as its owner, because \
              ArangoDB refused the write. `hades user transfer` can move the database after root \
              has repaired the collection {MARK_COLLECTION} there, so that it takes writes again."
+        ));
+    }
+    if let Some(database) = &outcome.mark_write_unknown {
+        notices.push(format!(
+            "The mark of database '{database}' may still name '{name}' as its owner: ArangoDB \
+             answered the write with a server error, so it is not known whether it was stored. \
+             `hades user transfer` can move the database in both cases. If it stops at the mark \
+             too, root has to repair the collection {MARK_COLLECTION} there first."
         ));
     }
     if let Some(database) = &outcome.named_by_no_file {
@@ -1232,6 +1241,7 @@ mod tests {
                 "database_left": "laptop_kb",
                 "unreadable_mark": null,
                 "mark_not_written": null,
+                "mark_write_unknown": null,
                 "named_by_no_file": null,
                 "left_for_the_operator": [],
                 "clients_left": 0,
@@ -1287,12 +1297,38 @@ mod tests {
         fx.arango.refuse("write_mark laptop_kb");
         let (report, notices) = removal_of_laptop(&fx).await;
         assert_eq!(report["mark_not_written"], "laptop_kb");
+        assert_eq!(report["mark_write_unknown"], Value::Null);
         assert_eq!(report["database_left"], "laptop_kb");
         assert_eq!(report["named_by_no_file"], Value::Null);
         let want = "The mark of database 'laptop_kb' still names 'laptop' as its owner, because \
                     ArangoDB refused the write. `hades user transfer` can move the database after \
                     root has repaired the collection hades_user_mark there";
         assert!(notices.contains(want), "{notices}");
+        assert!(!notices.contains("may still name"), "{notices}");
+    }
+
+    /// Ruling 38: true whether the write was stored or not.
+    #[tokio::test]
+    async fn a_removal_does_not_state_the_mark_after_a_server_error() {
+        for stored in [false, true] {
+            let fx = Fx::new();
+            fx.add("laptop", "laptop_kb").await.unwrap();
+            fx.arango.answer_with("write_mark laptop_kb", 500, stored);
+            let (report, notices) = removal_of_laptop(&fx).await;
+            assert_eq!(report["mark_not_written"], Value::Null);
+            assert_eq!(report["mark_write_unknown"], "laptop_kb");
+            assert_eq!(report["database_left"], "laptop_kb");
+            assert_eq!(report["named_by_no_file"], Value::Null);
+            let want = "The mark of database 'laptop_kb' may still name 'laptop' as its owner: \
+                        ArangoDB answered the write with a server error, so it is not known \
+                        whether it was stored. `hades user transfer` can move the database in \
+                        both cases. If it stops at the mark too, root has to repair the \
+                        collection hades_user_mark there first.";
+            assert!(notices.contains(want), "{notices}");
+            for known in ["still names", "refused"] {
+                assert!(!notices.contains(known), "{notices}");
+            }
+        }
     }
 
     /// Without its mark, and with one that is not valid.

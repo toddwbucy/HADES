@@ -481,6 +481,9 @@ impl std::error::Error for MarkNotStored {}
 /// A request without an answer is not: it may have been stored, and the next
 /// run can tell. 503 is not either: a server that is starting or stopping sends
 /// it, whatever the request (s35).
+///
+/// This decides whether a removal goes on. What a message may state about the
+/// mark is [`mark_is_known_unwritten`].
 pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<MarkNotStored>()
@@ -488,6 +491,22 @@ pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
                 cause.downcast_ref::<ArangoError>(),
                 Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
                     if *status != 503
+            )
+    })
+}
+
+/// Whether `error`, of [`UserBackend::write_mark`], says that the mark is as it
+/// was. For what a message states, and not for what a run does.
+///
+/// After a 5xx nobody knows: the server may have stored the mark before it
+/// failed (s35, ruling 38).
+pub(crate) fn mark_is_known_unwritten(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<MarkNotStored>()
+            || matches!(
+                cause.downcast_ref::<ArangoError>(),
+                Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
+                    if (400..500).contains(status)
             )
     })
 }
@@ -929,8 +948,9 @@ pub(crate) mod testing {
         /// The arguments of the `set_grant` calls that do nothing.
         ignored: RefCell<Option<String>>,
         lose: RefCell<Option<String>>,
-        /// The call that ArangoDB refuses every time.
-        refused: RefCell<Option<String>>,
+        /// The call that ArangoDB answers with an error every time, the
+        /// status, and whether it takes effect first.
+        refused: RefCell<Option<(String, u16, bool)>>,
     }
 
     impl<B> Counted<B> {
@@ -965,7 +985,13 @@ pub(crate) mod testing {
         /// Every call that is logged as `call` gets an error as ArangoDB's
         /// answer and has no effect, until [`Self::allow_all`].
         pub fn refuse(&self, call: &str) {
-            *self.refused.borrow_mut() = Some(call.to_owned());
+            self.answer_with(call, 400, false);
+        }
+
+        /// As [`Self::refuse`], with this status. With `stored` the call takes
+        /// effect first: after a 5xx nobody knows which of the two it was (s35).
+        pub fn answer_with(&self, call: &str, status: u16, stored: bool) {
+            *self.refused.borrow_mut() = Some((call.to_owned(), status, stored));
         }
 
         pub fn allow_all(&self) {
@@ -1019,9 +1045,13 @@ pub(crate) mod testing {
                 Some((1, true)) => lost = true,
                 left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
             }
-            if self.refused.borrow().as_ref() == Some(&line) {
+            let refused = self.refused.borrow().clone();
+            if let Some((_, status, stored)) = refused.filter(|(call, ..)| *call == line) {
+                if stored {
+                    call.await?;
+                }
                 return Err(ArangoError::Http {
-                    status: 400,
+                    status,
                     message: "refused by the test".into(),
                 })
                 .context(line);
@@ -1483,6 +1513,49 @@ mod tests {
         arango.create_database("other_kb").await.unwrap();
         arango.allow_all();
         arango.create_database("kb").await.unwrap();
+    }
+
+    /// Ruling 38. A 5xx does not stop a removal, and it does not say that the
+    /// mark is as it was: ArangoDB may have stored it before it failed.
+    #[test]
+    fn only_a_4xx_or_a_document_not_stored_leaves_the_mark_known() {
+        let http = |status| {
+            anyhow::Error::from(ArangoError::Http {
+                status,
+                message: "from the test".into(),
+            })
+        };
+        let api = |status| {
+            anyhow::Error::from(ArangoError::Api {
+                status,
+                error_num: 1,
+                message: "from the test".into(),
+                body: Value::Null,
+            })
+        };
+        let no_answer = || anyhow::Error::from(ArangoError::Request("timeout".into()));
+        let mut cases = vec![
+            ("not stored", MarkNotStored.into(), true, true),
+            ("no answer", no_answer(), false, false),
+            ("anything else", anyhow!("anything else"), false, false),
+        ];
+        for (status, refused, unwritten) in [
+            (400, true, true),
+            (404, true, true),
+            (409, true, true),
+            (500, true, false),
+            (502, true, false),
+            (504, true, false),
+            (503, false, false),
+        ] {
+            cases.push(("http", http(status), refused, unwritten));
+            cases.push(("api", api(status), refused, unwritten));
+        }
+        for (what, e, refused, unwritten) in cases {
+            let e = e.context("the mark");
+            assert_eq!(mark_write_was_refused(&e), refused, "{what}: {e:#}");
+            assert_eq!(mark_is_known_unwritten(&e), unwritten, "{what}: {e:#}");
+        }
     }
 
     /// Only ArangoDB's own answer counts. After any other failure the write may

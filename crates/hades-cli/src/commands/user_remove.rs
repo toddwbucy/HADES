@@ -14,7 +14,9 @@ use anyhow::{Context, Result, bail, ensure};
 use super::mcp_clients::{ClientsDoc, valid_name};
 use super::user::{Admin, may_be_a_users_account};
 use super::user_add::refusal;
-use super::user_arango::{Grant, Mark, UserBackend, mark_is_invalid, mark_write_was_refused};
+use super::user_arango::{
+    Grant, Mark, UserBackend, mark_is_invalid, mark_is_known_unwritten, mark_write_was_refused,
+};
 use super::user_store::{AddStep, LEFT_FORMAT, LeftDatabase, SetupRecord, check_database_name};
 
 #[derive(Debug, Default)]
@@ -28,6 +30,10 @@ pub(crate) struct RemoveOutcome {
     /// The database whose mark still names the user, because ArangoDB refused
     /// the write. Its left-database record is there.
     pub mark_not_written: Option<String>,
+    /// The database whose mark may still name the user: ArangoDB answered the
+    /// write with a server error, and may have stored it first. Its
+    /// left-database record is there (s35).
+    pub mark_write_unknown: Option<String>,
     /// The database that stays with no left-database record, so that `transfer`
     /// does not open it.
     pub named_by_no_file: Option<String>,
@@ -287,6 +293,15 @@ impl<'a, B: UserBackend> Removal<'a, B> {
     /// stops, and the next one sees what the mark says (s35, ruling 27).
     async fn disown(&mut self, database: &str, mark: &Mark) -> Result<()> {
         let Admin { arango, users, .. } = self.admin;
+        // An entry and a record of one user can both lead here, and `mark` was
+        // read after what the first pass noted (s35).
+        let outcome = &mut self.outcome;
+        for noted in [
+            &mut outcome.mark_not_written,
+            &mut outcome.mark_write_unknown,
+        ] {
+            noted.take_if(|noted| noted == database);
+        }
         if mark.owner.as_deref().is_none_or(|owner| owner == self.name) {
             // A transfer that stopped before the mark leaves its target here.
             let others = self
@@ -303,7 +318,12 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                 };
                 match arango.write_mark(database, &ownerless).await {
                     Err(e) if mark_write_was_refused(&e) => {
-                        self.outcome.mark_not_written = Some(database.into());
+                        let noted = if mark_is_known_unwritten(&e) {
+                            &mut self.outcome.mark_not_written
+                        } else {
+                            &mut self.outcome.mark_write_unknown
+                        };
+                        *noted = Some(database.into());
                     }
                     written => written?,
                 }
@@ -623,6 +643,7 @@ mod tests {
             let outcome = fx.remove("laptop").await.unwrap();
             assert!(outcome.account_deleted && !fx.arango.has_account("laptop"));
             assert_eq!(outcome.mark_not_written.as_deref(), Some("laptop_kb"));
+            assert_eq!(outcome.mark_write_unknown, None);
             assert_eq!(outcome.database_left.as_deref(), Some("laptop_kb"));
             assert_eq!(outcome.unreadable_mark, None);
             assert_eq!(outcome.named_by_no_file, None);
@@ -636,6 +657,60 @@ mod tests {
             fx.transfer_new("laptop_kb", "desk").await.unwrap();
             fx.assert_finished("desk", "laptop_kb");
             assert_eq!(left(&fx), None);
+        }
+    }
+
+    /// Ruling 38: the same requests as after a refusal, and the outcome tells
+    /// the two apart. Either state of the mark lets a transfer open the database.
+    #[tokio::test]
+    async fn a_server_error_at_the_mark_does_not_stop_a_removal_and_is_not_a_refusal() {
+        let refused = finished().await;
+        refused.arango.refuse("write_mark laptop_kb");
+        let outcome = refused.remove("laptop").await.unwrap();
+        assert_eq!(outcome.mark_not_written.as_deref(), Some("laptop_kb"));
+        assert_eq!(outcome.mark_write_unknown, None);
+        for (status, stored) in [(500, false), (500, true), (502, true), (504, false)] {
+            let fx = finished().await;
+            fx.arango
+                .answer_with("write_mark laptop_kb", status, stored);
+            let outcome = fx.remove("laptop").await.unwrap();
+            assert_eq!(fx.arango.calls(), refused.arango.calls());
+            assert_eq!(outcome.mark_not_written, None, "{status} {stored}");
+            assert_eq!(outcome.mark_write_unknown.as_deref(), Some("laptop_kb"));
+            assert_eq!(outcome.database_left.as_deref(), Some("laptop_kb"));
+            assert_no_files(&fx);
+            assert_eq!(left(&fx).unwrap().removed_user, "laptop");
+            let owner = fx.arango.mark("laptop_kb").unwrap().owner;
+            assert_eq!(owner.is_none(), stored);
+
+            fx.arango.allow_all();
+            fx.transfer_new("laptop_kb", "desk").await.unwrap();
+            fx.assert_finished("desk", "laptop_kb");
+            assert_eq!(left(&fx), None);
+        }
+    }
+
+    /// An entry and a record of one user lead to the mark twice, and the
+    /// second read is the newer one.
+    #[tokio::test]
+    async fn the_outcome_says_what_was_last_seen_of_the_mark() {
+        let database = Some("laptop_kb".to_owned());
+        for (status, stored, not_written, unknown) in [
+            // The second read finds no owner, so the write was stored.
+            (500, true, None, None),
+            (500, false, None, database.clone()),
+            (400, false, database.clone(), None),
+        ] {
+            let fx = finished_with_its_record().await;
+            fx.arango
+                .answer_with("write_mark laptop_kb", status, stored);
+            let outcome = fx.remove("laptop").await.unwrap();
+            let reads = fx.arango.calls();
+            let reads = reads.iter().filter(|c| *c == "read_mark laptop_kb");
+            assert_eq!(reads.count(), 2);
+            assert_eq!(outcome.mark_not_written, not_written, "{status} {stored}");
+            assert_eq!(outcome.mark_write_unknown, unknown, "{status} {stored}");
+            assert_no_files(&fx);
         }
     }
 
