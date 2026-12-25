@@ -26,12 +26,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Version, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
@@ -55,11 +57,14 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
-#[cfg(test)]
-use hades_core::service::DatabaseScope;
 use hades_core::service::{self, ConnectionPolicy};
+#[cfg(test)]
+use hades_core::service::{DatabaseScope, WorkspaceGrant};
+#[cfg(test)]
+use hades_core::workspace::CallerRole;
 
 use super::mcp_accounts::{Account, AccountSet};
+use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
@@ -140,8 +145,27 @@ impl ClientPolicies {
                 // client that names an account must never end up with it: that
                 // would read as `hades` without a word (s34). Checked here,
                 // where the authority is built, whatever the caller passed.
-                let account = match &client.arango_user {
-                    Some(user) => {
+                let account = match (&client.agent_of, &client.arango_user) {
+                    // An agent runs as its user (g8), so the login must be the
+                    // one of that entry's account.
+                    (Some(user), _) => {
+                        let login = clients
+                            .clients()
+                            .iter()
+                            .find(|c| c.name == *user)
+                            .and_then(|c| c.arango_user.as_deref());
+                        let account = accounts
+                            .for_client(&client.name)
+                            .filter(|account| login == Some(account.user.as_str()));
+                        Some(account.with_context(|| {
+                            format!(
+                                "MCP client '{}' is an agent of '{user}', but no login was \
+                                 loaded for that user's account",
+                                client.name
+                            )
+                        })?)
+                    }
+                    (None, Some(user)) => {
                         let account = accounts
                             .for_client(&client.name)
                             .filter(|account| account.user == *user);
@@ -153,13 +177,14 @@ impl ClientPolicies {
                             )
                         })?)
                     }
-                    None => None,
+                    (None, None) => None,
                 };
                 let mut policy = policy_for(endpoint, client)?;
-                // An account client is held to its own name by its scope. Every
-                // other client is told which names are taken, so it cannot
-                // create a user's database on the shared login (g7, s34).
-                if client.arango_user.is_none() {
+                // An account client and its agents are held to its own name by
+                // their scope. Every other client is told which names are
+                // taken, so it cannot create a user's database on the shared
+                // login (g7, s34, g8).
+                if client.user().is_none() {
                     policy.reserved_databases = owned.clone();
                 }
                 let authority = Authority {
@@ -198,10 +223,46 @@ impl ClientPolicies {
     }
 
     /// The authority (policy, default database and account) of the client
-    /// whose token is `presented`, if any.
-    pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
-        let client = self.clients.authenticate(presented)?;
-        self.authorities.get(&client.name).cloned()
+    /// whose token is `presented`, when `certificate`, the one the connection
+    /// proved, selects the same clients file entry (g9). An entry that lists a
+    /// certificate needs it, and one that lists none works only without one.
+    pub(crate) fn authorize(
+        &self,
+        presented: &str,
+        certificate: Option<&CertFingerprint>,
+    ) -> Result<Authority, Refused> {
+        let Some(client) = self.clients.authenticate(presented) else {
+            let holder = certificate.and_then(|cert| self.clients.by_cert(cert));
+            return Err(Refused::UnknownToken {
+                certificate_of: holder.map(|c| c.name.clone()),
+            });
+        };
+        let name = client.name.clone();
+        match (client.cert.as_ref(), certificate) {
+            (None, None) => {}
+            (Some(listed), Some(proved)) if listed == proved => {}
+            (Some(_), None) => return Err(Refused::CertificateMissing { client: name }),
+            (Some(_), Some(proved)) => {
+                return Err(Refused::CertificateOfAnother {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+            (None, Some(proved)) => {
+                return Err(Refused::CertificateNotListed {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+        }
+        // `new` resolved an authority for every client, so this always finds
+        // one. If it ever did not, the request is refused, as before g9.
+        self.authorities
+            .get(&name)
+            .cloned()
+            .ok_or(Refused::UnknownToken {
+                certificate_of: None,
+            })
     }
 
     /// The client names, in file order, for the startup log.
@@ -214,7 +275,7 @@ impl ClientPolicies {
     }
 
     /// The databases that belong to a client with an account (g7), which
-    /// `PoolCache` serves to nobody else.
+    /// `PoolCache` serves to nobody but that client and its agents (g8).
     pub fn owned_databases(&self) -> Vec<String> {
         account_databases(&self.clients)
     }
@@ -237,8 +298,74 @@ fn account_databases(clients: &ClientSet) -> Vec<String> {
         .collect()
 }
 
+/// Why a request was refused at the token check (g9). It holds no token, so
+/// its text can go to the log. The client is told none of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refused {
+    UnknownToken {
+        /// The client whose certificate the connection proved, if it proved one.
+        certificate_of: Option<String>,
+    },
+    CertificateMissing {
+        client: String,
+    },
+    CertificateOfAnother {
+        client: String,
+        presented: CertFingerprint,
+    },
+    CertificateNotListed {
+        client: String,
+        presented: CertFingerprint,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownToken {
+                certificate_of: Some(name),
+            } => write!(
+                f,
+                "a connection that proved the certificate of MCP client '{name}' sent a token \
+                 that is no client's"
+            ),
+            Self::UnknownToken {
+                certificate_of: None,
+            } => f.write_str("the token is no client's"),
+            Self::CertificateMissing { client } => write!(
+                f,
+                "the token of MCP client '{client}' came with no certificate, and its entry \
+                 lists one"
+            ),
+            Self::CertificateOfAnother { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists another"
+            ),
+            Self::CertificateNotListed { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists none"
+            ),
+        }
+    }
+}
+
+/// The one reply to every request that fails the token check, whatever failed,
+/// so it cannot tell a caller which half was right (g9).
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [("www-authenticate", "Bearer")],
+        "missing or invalid bearer token\n",
+    )
+        .into_response()
+}
+
 /// Axum middleware: require `Authorization: Bearer <token>` naming a known
-/// client, then attach the [`Authority`] that client's requests run under.
+/// client, over a connection that proved that client's certificate if its entry
+/// lists one (g9), then attach the [`Authority`] that client's requests run
+/// under.
 ///
 /// This is the only writer of that extension. Extensions are server-side
 /// request state, not headers, so no byte a client sends can supply or widen
@@ -249,25 +376,39 @@ async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let authority = request
+    // Written by `serve_on` from the connection's own handshake. A request
+    // without it counts as one with no certificate, never as one to let by (g9).
+    let certificate = request
+        .extensions()
+        .get::<ConnectInfo<PeerCertificate>>()
+        .and_then(|ConnectInfo(peer)| peer.0);
+    let token = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .and_then(|(_, token)| clients.authorize(token));
+        .map(|(_, token)| token);
+    let Some(token) = token else {
+        return unauthorized();
+    };
 
-    match authority {
-        Some(authority) => {
+    match clients.authorize(token, certificate.as_ref()) {
+        Ok(authority) => {
             request.extensions_mut().insert(authority);
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Bearer")],
-            "missing or invalid bearer token\n",
-        )
-            .into_response(),
+        Err(refused) => {
+            // Any stranger can send a wrong token, and that must not fill the
+            // journal. Each other refusal took a real token or a listed key.
+            let stranger = Refused::UnknownToken {
+                certificate_of: None,
+            };
+            if refused != stranger {
+                tracing::warn!(reason = %refused, "MCP request refused at the token check");
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -504,7 +645,8 @@ pub(crate) struct Authority {
     /// only from there, so no request byte can choose or widen it.
     pub default_db: Option<String>,
     /// The ArangoDB login the client's calls run as (s34). `None` is the
-    /// shared login, and only for a client whose entry names no account.
+    /// shared login, and only for a client whose entry names neither an account
+    /// nor a user it is an agent of (g8).
     pub account: Option<Arc<Account>>,
 }
 
@@ -2372,13 +2514,17 @@ pub async fn serve_app(
 /// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
 /// they do not take slots from the process-wide connection cap, which another
 /// test fills on purpose.
-async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+pub(super) async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Display + std::fmt::Debug,
+    PeerCertificate: for<'a> Connected<IncomingStream<'a, L>>,
 {
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
+    // Each request carries the certificate its connection proved, which is
+    // where `require_bearer` reads it (g9).
+    let app = app.into_make_service_with_connect_info::<PeerCertificate>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
@@ -3028,7 +3174,9 @@ mod tests {
         );
         let create = async |token: &str, name: &str| {
             let (mut parts, ()) = HttpRequest::new(()).into_parts();
-            parts.extensions.insert(policies.authorize(token).unwrap());
+            parts
+                .extensions
+                .insert(policies.authorize(token, None).unwrap());
             let args = CreateDatabaseArgs { name: name.into() };
             let result = server
                 .create_database(Extension(parts), Parameters(args))
@@ -3092,7 +3240,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
 
-        let alpha = policies.authorize("tok-a").unwrap();
+        let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
             alpha.account.as_ref().map(|a| a.user.as_str()),
             Some("alpha-login")
@@ -3103,9 +3251,114 @@ mod tests {
             DatabaseScope::Own(Some("alpha_kb".into()))
         );
 
-        let beta = policies.authorize("tok-b").unwrap();
+        let beta = policies.authorize("tok-b", None).unwrap();
         assert_eq!(beta.account, None);
         assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    /// `alpha` lists the first fingerprint, `beta` the second and `gamma` none
+    /// (g9). Every token holds `S3cret`, so one search finds any that leaks.
+    fn certificate_policies() -> (ClientPolicies, CertFingerprint, CertFingerprint) {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let entry = |name: &str| {
+            let token = format!("{name}-token-S3cret");
+            (name.to_string(), ClientTier::Read, token)
+        };
+        let clients = ClientSet::from_entries(vec![entry("alpha"), entry("beta"), entry("gamma")])
+            .with_cert("alpha", a)
+            .with_cert("beta", b);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        (policies, a, b)
+    }
+
+    #[test]
+    fn a_token_and_a_certificate_must_select_the_same_entry() {
+        let (policies, a, b) = certificate_policies();
+        let select = |token: &str, certificate: Option<CertFingerprint>| {
+            policies
+                .authorize(token, certificate.as_ref())
+                .map(|authority| authority.policy.caller.unwrap())
+        };
+        assert_eq!(select("alpha-token-S3cret", Some(a)), Ok("alpha".into()));
+        assert_eq!(select("beta-token-S3cret", Some(b)), Ok("beta".into()));
+        assert_eq!(select("gamma-token-S3cret", None), Ok("gamma".into()));
+        assert_eq!(
+            select("alpha-token-S3cret", None),
+            Err(Refused::CertificateMissing {
+                client: "alpha".into()
+            })
+        );
+        assert_eq!(
+            select("alpha-token-S3cret", Some(b)),
+            Err(Refused::CertificateOfAnother {
+                client: "alpha".into(),
+                presented: b
+            })
+        );
+        assert_eq!(
+            select("gamma-token-S3cret", Some(a)),
+            Err(Refused::CertificateNotListed {
+                client: "gamma".into(),
+                presented: a
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", Some(a)),
+            Err(Refused::UnknownToken {
+                certificate_of: Some("alpha".into())
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", None),
+            Err(Refused::UnknownToken {
+                certificate_of: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_client_and_the_fingerprint_and_never_the_token() {
+        let (policies, a, b) = certificate_policies();
+        for (token, certificate, want) in [
+            (
+                "alpha-token-S3cret",
+                None,
+                "the token of MCP client 'alpha' came with no certificate, and its entry lists one"
+                    .to_string(),
+            ),
+            (
+                "alpha-token-S3cret",
+                Some(b),
+                format!(
+                    "the token of MCP client 'alpha' came with certificate {b}, and its entry \
+                     lists another"
+                ),
+            ),
+            (
+                "gamma-token-S3cret",
+                Some(a),
+                format!(
+                    "the token of MCP client 'gamma' came with certificate {a}, and its entry \
+                     lists none"
+                ),
+            ),
+            (
+                "wrong-S3cret",
+                Some(a),
+                "a connection that proved the certificate of MCP client 'alpha' sent a token \
+                 that is no client's"
+                    .to_string(),
+            ),
+            ("wrong-S3cret", None, "the token is no client's".to_string()),
+        ] {
+            let refused = policies
+                .authorize(token, certificate.as_ref())
+                .err()
+                .unwrap();
+            assert_eq!(refused.to_string(), want);
+            assert!(!format!("{refused} {refused:?}").contains("S3cret"));
+        }
     }
 
     #[test]
@@ -3125,7 +3378,7 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
         let mut reserved = policies
-            .authorize("tok-b")
+            .authorize("tok-b", None)
             .unwrap()
             .policy
             .reserved_databases;
@@ -3137,7 +3390,7 @@ mod tests {
         // An account client is held by its Own scope instead.
         assert!(
             policies
-                .authorize("tok-a")
+                .authorize("tok-a", None)
                 .unwrap()
                 .policy
                 .reserved_databases
@@ -3162,7 +3415,7 @@ mod tests {
             ingest_roots: vec![],
         });
         let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
-        let beta = policies.authorize("tok-b").unwrap().policy;
+        let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
         assert!(beta.permits_database("alpha_other"));
@@ -3200,6 +3453,315 @@ mod tests {
         let policies =
             ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+    }
+
+    // --- an agent of a user (g8) -------------------------------------------
+
+    /// The user `alpha` on the account `alpha-login`, its agent `reader`, and
+    /// `beta` with neither.
+    fn a_user_and_its_agent() -> ClientSet {
+        ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha-login")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha")
+    }
+
+    #[test]
+    fn an_agent_gets_its_users_database_and_login() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec!["/srv/hades-ingest".into()],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let reader = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(
+            reader.account.as_ref().map(|a| a.user.as_str()),
+            Some("alpha-login")
+        );
+        // The agent is held by its scope, as its user is. The names are for the
+        // client that has neither.
+        assert!(reader.policy.reserved_databases.is_empty());
+        assert_eq!(
+            policies
+                .authorize("tok-b", None)
+                .unwrap()
+                .policy
+                .reserved_databases,
+            vec!["alpha_kb".to_string()]
+        );
+        assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+
+        assert_eq!(reader.policy.role, CallerRole::Agent);
+        assert_eq!(reader.policy.workspace, WorkspaceGrant::Write);
+        assert_eq!(reader.policy.acts_for.as_deref(), Some("alpha"));
+        assert_eq!(reader.policy.caller.as_deref(), Some("reader"));
+        assert!(!reader.policy.allow_provisioning);
+        assert_eq!(
+            reader.policy.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+    }
+
+    /// Two users and an agent of each, from the files an operator writes to the
+    /// authority of a request (g8). With one user, code that gave an agent some
+    /// user's database or login would look right.
+    #[test]
+    fn each_agent_gets_its_own_users_database_and_login() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for account in ["login-a", "login-b"] {
+            let path = dir.path().join(format!("{account}.password"));
+            std::fs::write(&path, format!("pw-{account}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let entry = |name: &str, rest: &str| {
+            let hash: String = Sha256::digest(format!("tok-{name}"))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+        };
+        let entries = [
+            entry(
+                "laptop",
+                "    arango_user: login-a\n    default_db: laptop_kb\n",
+            ),
+            entry("reader", "    agent_of: laptop\n"),
+            entry(
+                "desk",
+                "    arango_user: login-b\n    default_db: desk_kb\n",
+            ),
+            entry("scout", "    agent_of: desk\n"),
+        ];
+        // Users first, agents first, and each user before the other.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            let file = dir.path().join("mcp-clients.yaml");
+            let body = order.map(|i| entries[i].as_str()).concat();
+            std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+            let clients = ClientSet::load(&file).unwrap();
+            let accounts = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+            // Two accounts, whatever number of clients logs in to them.
+            assert_eq!(accounts.len(), 2);
+            let policies =
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+
+            use CallerRole::{Agent, Person};
+            use WorkspaceGrant::{Decide, Write};
+            for (name, role, workspace, user, database, login) in [
+                ("laptop", Person, Decide, "laptop", "laptop_kb", "login-a"),
+                ("reader", Agent, Write, "laptop", "laptop_kb", "login-a"),
+                ("desk", Person, Decide, "desk", "desk_kb", "login-b"),
+                ("scout", Agent, Write, "desk", "desk_kb", "login-b"),
+            ] {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                let at = format!("{name} in order {order:?}");
+                assert_eq!(got.policy.role, role, "{at}");
+                assert_eq!(got.policy.workspace, workspace, "{at}");
+                assert_eq!(got.policy.acts_for.as_deref(), Some(user), "{at}");
+                assert_eq!(got.policy.caller.as_deref(), Some(name), "{at}");
+                assert_eq!(
+                    got.policy.database_scope,
+                    DatabaseScope::Own(Some(database.into())),
+                    "{at}"
+                );
+                assert_eq!(got.default_db.as_deref(), Some(database), "{at}");
+                let account = got.account.unwrap();
+                assert_eq!(account.user, login, "{at}");
+                assert_eq!(account.password.expose(), format!("pw-{login}"), "{at}");
+            }
+
+            let held = |name: &str| {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                (got.account.unwrap(), got.default_db)
+            };
+            let (reader, scout) = (held("reader"), held("scout"));
+            assert_eq!(reader, held("laptop"));
+            assert_eq!(scout, held("desk"));
+            assert_ne!(reader.0, scout.0);
+            assert_ne!(reader.1, scout.1);
+        }
+    }
+
+    /// Without this an agent would run on the shared login, which `None` means.
+    #[test]
+    fn an_agent_with_no_loaded_login_stops_startup() {
+        for reader in [
+            None,
+            // Its user's entry name is not its user's account.
+            Some(("reader", "alpha", "pw-other")),
+            Some(("reader", "someone-else", "pw-other")),
+        ] {
+            let mut entries = vec![("alpha", "alpha-login", "pw-alpha")];
+            entries.extend(reader);
+            let error = ClientPolicies::new(
+                a_user_and_its_agent(),
+                &AccountSet::from_entries(&entries),
+                &ConnectionPolicy::agent_only(),
+            )
+            .err()
+            .expect("a missing login must stop startup");
+            assert_eq!(
+                format!("{error:#}"),
+                "MCP client 'reader' is an agent of 'alpha', but no login was loaded for that \
+                 user's account"
+            );
+        }
+    }
+
+    /// A certificate selects an entry and not the user behind it (g8, g9), so an
+    /// agent is not reached with its user's certificate, nor the user with its
+    /// agent's.
+    #[test]
+    fn a_certificate_selects_the_agent_or_its_user_and_never_both() {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let resolve = |clients: ClientSet| {
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap()
+        };
+        let policies = resolve(
+            a_user_and_its_agent()
+                .with_cert("alpha", a)
+                .with_cert("reader", b),
+        );
+        for (token, certificate, name, role, workspace) in [
+            (
+                "tok-r",
+                b,
+                "reader",
+                CallerRole::Agent,
+                WorkspaceGrant::Write,
+            ),
+            (
+                "tok-a",
+                a,
+                "alpha",
+                CallerRole::Person,
+                WorkspaceGrant::Decide,
+            ),
+        ] {
+            let got = policies.authorize(token, Some(&certificate)).unwrap();
+            assert_eq!(got.policy.caller.as_deref(), Some(name));
+            assert_eq!((got.policy.role, got.policy.workspace), (role, workspace));
+            assert_eq!(got.policy.acts_for.as_deref(), Some("alpha"));
+            assert_eq!(
+                got.policy.database_scope,
+                DatabaseScope::Own(Some("alpha_kb".into()))
+            );
+            assert_eq!(got.default_db.as_deref(), Some("alpha_kb"));
+            assert_eq!(got.account.unwrap().user, "alpha-login");
+        }
+
+        let refusal = |policies: &ClientPolicies, token: &str, certificate: Option<&_>| {
+            policies.authorize(token, certificate).err().unwrap()
+        };
+        let another = |client: &str, presented| Refused::CertificateOfAnother {
+            client: client.into(),
+            presented,
+        };
+        assert_eq!(refusal(&policies, "tok-r", Some(&a)), another("reader", a));
+        assert_eq!(refusal(&policies, "tok-a", Some(&b)), another("alpha", b));
+        assert_eq!(
+            refusal(&policies, "tok-r", None),
+            Refused::CertificateMissing {
+                client: "reader".into()
+            }
+        );
+
+        // The agent's entry lists none, and its user's lists one.
+        let policies = resolve(a_user_and_its_agent().with_cert("alpha", a));
+        let got = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(got.policy.role, CallerRole::Agent);
+        for presented in [a, b] {
+            assert_eq!(
+                refusal(&policies, "tok-r", Some(&presented)),
+                Refused::CertificateNotListed {
+                    client: "reader".into(),
+                    presented,
+                }
+            );
+        }
+    }
+
+    /// An agent runs in the pool its user runs in, `create_database` included:
+    /// that call never gets the `_system` context on the shared login, which
+    /// has no cached pool to be seen by (s34, g8).
+    #[tokio::test]
+    async fn an_agent_shares_its_users_pool_and_never_gets_the_creation_context() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec![],
+        });
+        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        // Pinned to sockets nothing listens on, so no call can connect.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut config = test_config();
+        config.database.sockets.readonly = Some(socket("ro.sock"));
+        config.database.sockets.readwrite = Some(socket("rw.sock"));
+        config.database.sockets.fallback = false;
+        let pools = Arc::new(PoolCache::new(config, &[], vec!["mcp_".into()]).unwrap());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher {
+                pools: pools.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts
+            .extensions
+            .insert(policies.authorize("tok-r", None).unwrap());
+        let result = server
+            .create_database(
+                Extension(parts),
+                Parameters(CreateDatabaseArgs {
+                    name: "mcp_new".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            result.is_error == Some(true) && text.contains("ACCESS_DENIED"),
+            "{text}"
+        );
+        // The refused call went by the agent's own pool. The creation context
+        // is never cached, so with it this would be empty.
+        let held = (Some("alpha-login".to_string()), "alpha_kb".to_string());
+        assert_eq!(
+            pools.pools.read().await.keys().cloned().collect::<Vec<_>>(),
+            vec![held]
+        );
+
+        let mut entries = Vec::new();
+        for token in ["tok-a", "tok-r"] {
+            let authority = policies.authorize(token, None).unwrap();
+            let target = DbTarget {
+                named: None,
+                client_default: authority.default_db,
+                account: authority.account,
+            };
+            entries.push(pools.entry_for(&target).await.unwrap());
+        }
+        assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
+        assert_eq!(pools.pools.read().await.len(), 1);
     }
 
     // --- database names ----------------------------------------------------

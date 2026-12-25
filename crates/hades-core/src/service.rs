@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use crate::config::HadesConfig;
 use crate::db::ArangoPool;
 use crate::dispatch::{
-    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError,
+    self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError, WriteScope,
 };
 use crate::figures::AttachScope;
 use crate::workspace::{Caller, CallerRole};
@@ -541,6 +541,22 @@ async fn handle_request_in_span(
     };
     if !permitted {
         let message = tier_refusal(&cmd, &policy, session, pool.database());
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+    }
+
+    // An agent's credential writes nothing but the workspace collections,
+    // whatever tier a command was given (g8). The task board's writes are agent
+    // tier, so the check above lets them through, and until agents hold
+    // database accounts of their own ArangoDB would take them as the user's.
+    // It reads the role and nothing else: every other caller keeps what its
+    // tier gives it.
+    if policy.role == CallerRole::Agent && cmd.write_scope() == WriteScope::Other {
+        let message = format!(
+            "an agent credential writes only the workspace collections of database '{}'. \
+             '{}' writes outside them.",
+            pool.database(),
+            cmd.wire_name(),
+        );
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
@@ -2370,6 +2386,9 @@ pub(crate) mod workspace_gate_tests {
     use crate::workspace;
     use serde_json::json;
 
+    /// A user's own entry of the clients file, at tier `read` on an endpoint
+    /// with no figure folder: field for field what `policy_for` in
+    /// `mcp_clients.rs` returns for it, but for the names.
     pub(crate) fn person() -> ConnectionPolicy {
         let mut policy = ConnectionPolicy::agent_only();
         policy.caller = Some("laptop".into());
@@ -2380,6 +2399,9 @@ pub(crate) mod workspace_gate_tests {
         policy
     }
 
+    /// That user's agent, on the same endpoint. On a provisioning endpoint
+    /// without guided reading it differs only in its attach roots, which are
+    /// the endpoint's.
     pub(crate) fn agent() -> ConnectionPolicy {
         let mut policy = person();
         policy.caller = Some("reader".into());
@@ -2473,6 +2495,86 @@ pub(crate) mod workspace_gate_tests {
         assert_eq!(code(person(), delete()).await, passed(DELETE_BEGINS));
     }
 
+    /// A clients file entry at tier `provision` with neither `arango_user` nor
+    /// `agent_of`, as the MCP endpoint builds it: a prefix that matches the
+    /// mock's database, a root that is also the attach root, and the names that
+    /// account clients own. `permits_database` holds for it on `fixture`, so a
+    /// tier arm that asked that helper would let it through.
+    fn provisioner() -> ConnectionPolicy {
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            database_prefixes: vec!["fix".into()],
+            ingest_roots: vec![std::env::temp_dir()],
+        });
+        policy.attach_roots = policy.provisioning.ingest_roots.clone();
+        policy.reserved_databases = vec!["laptop_kb".into()];
+        policy.caller = Some("desk".into());
+        policy
+    }
+
+    /// The same client holding the mock's database as its own, with the role of
+    /// a client that has no account. It models no real client: an entry with an
+    /// account is a person, [`person_provisioner`]. It stays as a guard, so that
+    /// a scope and provisioning together never stand in for the grant.
+    fn account_provisioner() -> ConnectionPolicy {
+        let mut policy = provisioner();
+        policy.reserved_databases = Vec::new();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        policy
+    }
+
+    /// The real provisioning client with an account: a user's own entry at tier
+    /// `provision`, which owns the mock's database. The reserved names are for
+    /// clients without an account.
+    fn person_provisioner() -> ConnectionPolicy {
+        let mut policy = account_provisioner();
+        policy.caller = Some("laptop".into());
+        policy.role = CallerRole::Person;
+        policy.acts_for = Some("laptop".into());
+        policy.workspace = WorkspaceGrant::Decide;
+        policy
+    }
+
+    #[tokio::test]
+    async fn a_person_holds_both_tiers_on_every_endpoint() {
+        for policy in [
+            person_provisioner(),
+            guided(person_provisioner()),
+            guided(person()),
+        ] {
+            assert_eq!(code(policy.clone(), create()).await, passed(CREATE_BEGINS));
+            assert_eq!(code(policy, delete()).await, passed(DELETE_BEGINS));
+        }
+    }
+
+    /// `client` on a guided reading endpoint, which provisions with a prefix
+    /// and no ingest root. The attach roots default to the ingest roots, so
+    /// they are empty too.
+    fn guided(mut client: ConnectionPolicy) -> ConnectionPolicy {
+        client.guided_reading = true;
+        client.provisioning.ingest_roots = Vec::new();
+        client.attach_roots = Vec::new();
+        client
+    }
+
+    /// Read tier clients, each on a plain and on a guided endpoint. The first
+    /// has no account and is as the MCP endpoint builds it. The second holds a
+    /// database with the role of a client that has none. It models no real
+    /// client, which would be [`person`], and stays as a guard.
+    fn readers() -> [ConnectionPolicy; 4] {
+        let mut shared = ConnectionPolicy::agent_only();
+        shared.caller = Some("desk".into());
+        shared.reserved_databases = vec!["laptop_kb".into()];
+        let mut account = ConnectionPolicy::agent_only();
+        account.caller = Some("laptop".into());
+        account.database_scope = DatabaseScope::Own(Some("fixture".into()));
+        [
+            shared.clone(),
+            guided(shared),
+            account.clone(),
+            guided(account),
+        ]
+    }
+
     #[tokio::test]
     async fn a_client_without_an_account_writes_no_workspace() {
         // Review Focus 5.
@@ -2480,6 +2582,7 @@ pub(crate) mod workspace_gate_tests {
             ConnectionPolicy::agent_only(),
             // Provisioning is a grant of its own and opens neither tier.
             ConnectionPolicy::agent_with_provisioning(ProvisioningLimits::default()),
+            provisioner(),
         ] {
             for request in [create(), delete()] {
                 assert_eq!(
@@ -2491,21 +2594,30 @@ pub(crate) mod workspace_gate_tests {
         }
     }
 
-    /// `base`, and `base` with each field that is no workspace grant set in
-    /// turn. None of them may stand in for the grant, the session or the scope.
-    fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
-        let changes: [fn(&mut ConnectionPolicy); 11] = [
+    /// `base`, and `base` with one field changed at a time. None of these fields
+    /// may stand in for the grant, the session or the scope.
+    ///
+    /// It covers every field but the three that the gates do read: `workspace`,
+    /// `max_tier` and `database_scope` stay as `base` has them, and the calling
+    /// test varies them. It never changes two fields together, so a client that
+    /// really holds several, as a provisioning one does, is a case of its own.
+    pub(crate) fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
+        let changes: [fn(&mut ConnectionPolicy); 15] = [
             |_| {},
             |p| p.allow_provisioning = true,
             |p| p.provisioning.database_prefixes = vec!["fix".into()],
+            |p| p.provisioning.ingest_roots = vec![std::env::temp_dir()],
             |p| p.guided_reading = true,
             |p| p.attach_roots = vec![std::env::temp_dir()],
             |p| p.reserved_databases = vec!["other".into()],
             |p| p.caller = Some("desk".into()),
+            |p| p.caller = None,
             |p| p.acts_for = Some("desk".into()),
+            |p| p.acts_for = None,
             |p| p.role = CallerRole::Person,
             |p| p.role = CallerRole::Agent,
             |p| p.role = CallerRole::Operator,
+            |p| p.role = CallerRole::Shared,
         ];
         changes
             .into_iter()
@@ -2530,6 +2642,22 @@ pub(crate) mod workspace_gate_tests {
             let mut owner = base.clone();
             owner.database_scope = DatabaseScope::Own(Some("fixture".into()));
             policies.push(owner);
+            for mut client in [
+                provisioner(),
+                account_provisioner(),
+                person_provisioner(),
+                guided(provisioner()),
+                guided(account_provisioner()),
+                guided(person_provisioner()),
+            ] {
+                assert!(client.permits_database("fixture"));
+                client.workspace = grant;
+                policies.push(client);
+            }
+            for mut client in readers() {
+                client.workspace = grant;
+                policies.push(client);
+            }
             // An admin session is not a grant either.
             base.max_tier = SessionKind::Admin;
             policies.push(base);
@@ -2547,6 +2675,16 @@ pub(crate) mod workspace_gate_tests {
                 refused(policy.clone(), request).await;
             }
         }
+
+        // Holding exactly the grant the tier asks for does not help either.
+        let mut writer = ConnectionPolicy::local_admin();
+        writer.workspace = WorkspaceGrant::Write;
+        let mut request = create();
+        request["session"] = json!("agent");
+        assert_eq!(
+            refused(writer, request).await,
+            "Agent session cannot invoke Workspace-tier command on this endpoint"
+        );
     }
 
     #[tokio::test]
@@ -2604,9 +2742,18 @@ pub(crate) mod workspace_gate_tests {
         for near in ["fix", "fixture2", "Fixture", ""] {
             refused(scoped(Some(near)), create()).await;
         }
-        for policy in with_each_other_field(scoped(Some("laptop_kb"))) {
-            for request in [create(), delete()] {
-                refused(policy.clone(), request).await;
+        // Neither an admin ceiling nor any other field lifts the scope.
+        let mut admin = ConnectionPolicy::local_admin();
+        admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        for base in [scoped(Some("laptop_kb")), admin] {
+            for policy in with_each_other_field(base) {
+                for request in [create(), delete()] {
+                    assert_eq!(
+                        refused(policy.clone(), request).await,
+                        "workspace writes land only in this credential's own database 'laptop_kb'. \
+                         'fixture' is not it."
+                    );
+                }
             }
         }
     }

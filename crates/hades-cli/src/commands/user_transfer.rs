@@ -1051,6 +1051,9 @@ mod tests {
             token_sha256: "a".repeat(64),
             default_db: None,
             arango_user: Some(account.into()),
+            agent_of: None,
+            cert_sha256: None,
+            cert_not_after: None,
         };
         for bad in ["", "root", "hades", "Not A Name"] {
             let mut doc = ClientsDoc::load_or_new(&fx.clients_file()).unwrap();
