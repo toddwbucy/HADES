@@ -6,7 +6,12 @@
 
 use super::*;
 use crate::commands::mcp_accounts::AccountSet;
+use crate::commands::mcp_client_certs::ClientCertPolicy;
 use crate::commands::mcp_clients::{ClientSet, ClientTier};
+use crate::commands::mcp_tls::testing::{
+    ClientCert, Holds, Pair, Reply, client_cert, client_config, pair, roots, send_on, tls_connect,
+};
+use crate::commands::mcp_tls::{HANDSHAKE_TIMEOUT, TlsListener, load_tls};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request as HttpRequest, Version};
 use hades_core::dispatch::DaemonResponse;
@@ -184,6 +189,39 @@ async fn post_as(
     body: &Value,
     extra_headers: &[(String, String)],
 ) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, bytes) =
+        post_bytes(router, authorization, None, body, extra_headers).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
+    };
+    (status, headers, value)
+}
+
+/// The same request on a connection that proved `certificate`, or that
+/// presented none, as `serve_on` attaches that to every request (g9).
+async fn post_with(
+    router: &Router,
+    authorization: &str,
+    certificate: Option<CertFingerprint>,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let fact = Some(PeerCertificate(certificate));
+    post_bytes(router, authorization, fact, body, extra_headers).await
+}
+
+/// The request behind [`post_as`] and [`post_with`], with the reply's body as
+/// it came. With no `fact` the request says nothing about its connection.
+async fn post_bytes(
+    router: &Router,
+    authorization: &str,
+    fact: Option<PeerCertificate>,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut request = HttpRequest::builder()
         .method("POST")
         .uri("/mcp")
@@ -194,24 +232,18 @@ async fn post_as(
     for (name, value) in extra_headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let response = router
-        .clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    if let Some(fact) = fact {
+        request.extensions_mut().insert(ConnectInfo(fact));
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = http_body_util::BodyExt::collect(response.into_body())
         .await
         .unwrap()
         .to_bytes();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
-    };
-    (status, headers, value)
+    (status, headers, bytes.to_vec())
 }
 
 /// A modern `tools/call` with every header and `_meta` field in agreement.
@@ -396,7 +428,7 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 26, "found only {} texts", texts.len());
+    assert!(texts.len() > 28, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -437,12 +469,149 @@ async fn the_instructions_name_the_refusals_that_pass() {
 
 #[test]
 fn the_new_refusals_read_as_a_catalog() {
+    // The one refusal of `db_text` with a sentence of its own type, so it is
+    // taken from there and not copied (g10 step 1, s51).
+    let text_too_large = hades_core::dispatch::HandlerError::TextTooLarge {
+        collection: "documents".into(),
+        key: "lake_report".into(),
+    }
+    .to_string();
     for text in [
+        text_too_large.as_str(),
+        // The others of `db_text`, from `handlers::db_text` in `dispatch.rs`.
+        "invalid parameter 'document_id': only rows of documents are read here. The text of a \
+         code file is in codebase_chunks, one row for each chunk, found by file_key",
+        "invalid parameter 'document_id': a document id has the form documents/KEY",
+        "invalid parameter 'document_id': documents/lake_report holds no stored text",
+        "invalid parameter 'size': a part is 1024 to 262144 bytes",
+        "invalid parameter 'offset': documents/lake_report holds 5 bytes of text, and 6 is past \
+         the end",
+        "invalid parameter 'offset': 2 is inside a character of documents/lake_report. The next \
+         value of a reply is always the start of one",
+        "document not found: documents/lake_report",
+        "failed to read the text of documents/lake_report",
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
+        "this credential has no database of its own, and a reading call runs only against a \
+         named one: `db` was empty (served: alpha_kg), or name it with one of the \
+         provisionable prefixes: mcp_",
+        // The home map (g13 step 1). Who reaches one, from `service.rs`.
+        "the home map is held only for a client with its own database account, and this \
+         connection has none",
+        "this client holds no database, so it holds no home map",
+        "the home map of this client is in its own database 'laptop_kb', and 'reader_kb' \
+         is not it",
+        // Both calls, from `home/mod.rs`.
+        "this database holds no home map collections. The schema file \
+         config/schemas/home.yaml creates them, applied on the backend host",
+        // `home_apply`, from `home/apply.rs` and `home/rules.rs`.
+        "the map is at revision 4 and this batch was made against revision 3. \
+         Nothing was applied",
+        "a batch holds at most 2000 ops and this one holds 2001",
+        "the key is not 32 lowercase hex characters",
+        "a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte",
+        "dev and ino are 1 to 20 digits",
+        "a time has the shape 2026-12-24T10:11:12.123456789Z",
+        "closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is already in the map at another place",
+        "parent 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is not an open folder in the map",
+        "'old notes.md' is already in folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 as \
+         b7d20e94c1a84f3e8d5602a9f4c7b138",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is not in the map",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is gone from the home folder",
+        "a folder cannot move into itself",
+        "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is a folder",
+        "folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 still holds present rows",
+        // `home_list`, from `home/list.rs`.
+        "folder and path name the same thing and one call takes one of them",
+        "kind is one of folder, file",
+        "from bounds the date that date_field names, and this call names none",
+        "the cursor is not one this operation returned",
+        "home map row at path 'projects/notes.md'",
+        "a path holds at most 4096 bytes",
+        "two walks below a folder are running, and no more than two run at once",
+        "the map changed each time the paths of this page were read",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
+}
+
+/// The frame of the one dispatch that a call of `tool` with `arguments` makes.
+async fn dispatched_frame(tool: &str, arguments: Value) -> Value {
+    let fake = ok_fake();
+    let value = call_tool(&router(fake.clone()), 43, tool, arguments).await;
+    assert_ne!(value["result"]["isError"], json!(true), "{value}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{value}");
+    calls[0].2.clone()
+}
+
+#[tokio::test]
+async fn db_text_reaches_the_dispatcher_with_its_three_values() {
+    let arguments = json!({"document_id": "documents/lake_report", "offset": 5, "size": 2048});
+    assert_eq!(
+        dispatched_frame("db_text", arguments.clone()).await,
+        json!({"command": "db.text", "params": arguments})
+    );
+
+    // The daemon holds the defaults, so an absent number is not sent.
+    let arguments = json!({"document_id": "documents/lake_report"});
+    assert_eq!(
+        dispatched_frame("db_text", arguments.clone()).await,
+        json!({"command": "db.text", "params": arguments})
+    );
+}
+
+#[tokio::test]
+async fn home_list_reaches_the_dispatcher_with_its_filters() {
+    use hades_core::home::model::ListParams;
+
+    let frame = dispatched_frame(
+        "home_list",
+        json!({"path": "projects", "below": true, "ext": "md", "paths": false, "limit": 5}),
+    )
+    .await;
+    let expected = DaemonCommand::HomeList(ListParams {
+        path: Some("projects".into()),
+        below: Some(true),
+        ext: Some("md".into()),
+        paths: Some(false),
+        limit: Some(5),
+        ..Default::default()
+    });
+    assert_eq!(frame, serde_json::to_value(expected).unwrap());
+
+    // The other eight, each with its own value, so that a filter dropped or
+    // crossed with another shows here and not as a page of wrong rows.
+    let rest = json!({
+        "folder": "root", "kind": "file", "name": "notes", "state": "drifted",
+        "date_field": "mtime", "from": "2026-11", "to": "2026-12",
+        "cursor": "files:5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+    });
+    let frame = dispatched_frame("home_list", rest.clone()).await;
+    for (name, given) in rest.as_object().unwrap() {
+        assert_eq!(&frame["params"][name], given, "{name}: {frame}");
+    }
+}
+
+#[tokio::test]
+async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
+    let batch: Value = serde_json::from_str(include_str!(
+        "../../../hades-core/testdata/home/apply_call.json"
+    ))
+    .unwrap();
+    assert_eq!(batch["ops"].as_array().unwrap().len(), 5);
+    let expected = json!({"command": "home.apply", "params": batch});
+    assert_eq!(
+        dispatched_frame("home_apply", batch.clone()).await,
+        expected
+    );
+
+    // The service names the caller from the credential. A name in the arguments
+    // is dropped here and reaches no frame (g13 step 1).
+    let mut claimed = batch;
+    claimed["caller"] = json!("reader");
+    assert_eq!(dispatched_frame("home_apply", claimed).await, expected);
 }
 
 #[test]
@@ -490,7 +659,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
 }
 
 #[tokio::test]
@@ -505,7 +674,51 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+}
+
+/// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
+/// client that still calls it is told the tool is unknown before any dispatch.
+#[tokio::test]
+async fn the_exchange_tool_is_gone() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (status, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let tools = value["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "reading_context"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "reading_exchange_context"),
+        "the removed tool is still listed"
+    );
+
+    let body = modern_body(
+        44,
+        "tools/call",
+        json!({"name": "reading_exchange_context", "arguments": {"exchange_id": "x"}}),
+        meta("2026-07-28", "t"),
+    );
+    let (_, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some("reading_exchange_context")),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        json!("tool not found"),
+        "{value}"
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
 
 #[tokio::test]
@@ -653,6 +866,36 @@ async fn reading_session_id_is_not_authority() {
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
     assert_eq!(found, vec!["params.session".to_string()], "{frame}");
+}
+
+#[tokio::test]
+async fn only_the_reading_tools_carry_the_flag() {
+    // g9 step 2. The flag comes from the parsed command, so the argument a
+    // caller adds under its name changes nothing.
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let propose = json!({
+        "session": "s1",
+        "request_id": "r1",
+        "expected_revision": 0,
+        "actor": "test",
+        "action": {"action": "pins", "name": "context", "pins": []},
+        "no_endpoint_default": false,
+    });
+    for (id, name, arguments) in [
+        (96, "reading_context", json!({"no_endpoint_default": false})),
+        (97, "reading_propose", propose),
+        (98, "orient", json!({"no_endpoint_default": true})),
+        (99, "db_list", json!({})),
+    ] {
+        call_tool(&router, id, name, arguments).await;
+    }
+    let flags: Vec<bool> = fake
+        .calls()
+        .iter()
+        .map(|call| call.0.no_endpoint_default)
+        .collect();
+    assert_eq!(flags, [true, true, false, false]);
 }
 
 #[tokio::test]
@@ -1197,32 +1440,48 @@ async fn serve_loopback(
     (addr, shutdown, task)
 }
 
+/// A plain listener proves no certificate. Only tests serve one: `serve_app`
+/// always puts TLS in front (g9).
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for PeerCertificate {
+    fn connect_info(_: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(None)
+    }
+}
+
+/// A modern `orient` call as the bytes of one HTTP/1.1 request.
+fn raw_orient(id: u64, token: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+    let body = modern_body(
+        id,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    )
+    .to_string();
+    let mut head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\n\
+         Content-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    format!("{head}\r\n{body}").into_bytes()
+}
+
 /// A modern `orient` call written as raw HTTP/1.1 on its own connection, read
 /// to EOF. Returns the status code and the body, which is not parsed, because a
 /// cut-short call answers plain text.
 fn spawn_raw_call(addr: std::net::SocketAddr, id: u64) -> JoinHandle<(u16, String)> {
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let body = modern_body(
-            id,
-            "tools/call",
-            json!({"name": "orient", "arguments": {}}),
-            meta("2026-07-28", "t"),
-        )
-        .to_string();
-        let mut head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\n\
-             Content-Type: application/json\r\n\
-             Accept: application/json, text/event-stream\r\n\
-             Content-Length: {}\r\nConnection: close\r\n",
-            body.len()
-        );
-        for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(format!("{head}\r\n{body}").as_bytes())
+            .write_all(&raw_orient(id, "tok", &[("Connection", "close")]))
             .await
             .unwrap();
         let mut raw = Vec::new();
@@ -1406,6 +1665,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1414,6 +1674,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("beta_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1422,6 +1683,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: Some("other_kg".into()),
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
 }
@@ -1508,6 +1770,296 @@ async fn an_unknown_credential_is_401_and_never_dispatched() {
     assert!(fake.calls().is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// The certificate and the token select the same entry (g9)
+// ---------------------------------------------------------------------------
+
+/// `alpha` lists the first certificate, `beta` the second and `gamma` none.
+fn certificate_router(fake: Arc<FakeDispatcher>, a: CertFingerprint, b: CertFingerprint) -> Router {
+    let set = ClientSet::from_entries(vec![
+        ("alpha".into(), ClientTier::Read, "alpha-token".into()),
+        ("beta".into(), ClientTier::Read, "beta-token".into()),
+        ("gamma".into(), ClientTier::Read, "gamma-token".into()),
+    ])
+    .with_cert("alpha", a)
+    .with_cert("beta", b);
+    let endpoint = ConnectionPolicy::agent_only();
+    build_router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint).unwrap()),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        CancellationToken::new(),
+    )
+}
+
+/// Two fingerprints for the tests that make no handshake.
+fn two_fingerprints() -> (CertFingerprint, CertFingerprint) {
+    (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"))
+}
+
+/// The body and headers of an `orient` call that dispatches once accepted.
+fn orient_call(id: u64) -> (Value, Vec<(String, String)>) {
+    let params = json!({"name": "orient", "arguments": {}});
+    (
+        modern_body(id, "tools/call", params, meta("2026-07-28", "t")),
+        modern_headers("2026-07-28", "tools/call", Some("orient")),
+    )
+}
+
+/// The clients the fake was called for, in order.
+fn callers(fake: &FakeDispatcher) -> Vec<String> {
+    let calls = fake.calls();
+    calls.into_iter().map(|c| c.1.caller.unwrap()).collect()
+}
+
+const WRONG_TOKEN_BODY: &str = "missing or invalid bearer token\n";
+
+#[tokio::test]
+async fn a_token_with_its_own_entrys_certificate_is_dispatched() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(100);
+    for (case, authorization, certificate) in [
+        ("alpha", "Bearer alpha-token", Some(a)),
+        ("beta", "Bearer beta-token", Some(b)),
+        ("gamma, which lists none", "Bearer gamma-token", None),
+    ] {
+        let (status, ..) = post_with(&router, authorization, certificate, &body, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+    }
+    assert_eq!(callers(&fake), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn every_certificate_mismatch_is_the_wrong_token_401_and_never_dispatched() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(101);
+    let wrong_token = post_with(&router, "Bearer wrong", None, &body, &headers).await;
+    for (case, authorization, certificate) in [
+        ("a wrong token", "Bearer wrong", None),
+        ("no certificate", "Bearer alpha-token", None),
+        ("beta's certificate", "Bearer alpha-token", Some(b)),
+        ("an entry that lists none", "Bearer gamma-token", Some(a)),
+        ("a certificate and a wrong token", "Bearer wrong", Some(a)),
+        // Refused before the token check, by the same reply.
+        ("another scheme", "Basic alpha-token", Some(a)),
+        ("no scheme", "alpha-token", Some(a)),
+    ] {
+        let reply = post_with(&router, authorization, certificate, &body, &headers).await;
+        assert_eq!(reply.0, StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(reply.1.get("www-authenticate").unwrap(), "Bearer", "{case}");
+        assert_eq!(reply.2, WRONG_TOKEN_BODY.as_bytes(), "{case}");
+        assert_eq!(reply, wrong_token, "{case}");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_with_no_connection_fact_counts_as_no_certificate() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(102);
+    let (status, ..) = post_bytes(&router, "Bearer gamma-token", None, &body, &headers).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = post_bytes(&router, "Bearer alpha-token", None, &body, &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(callers(&fake), ["gamma"]);
+}
+
+/// A writer into one shared buffer, for the test below.
+struct LogLines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_logged_with_its_reason_and_a_strangers_wrong_token_is_not() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // While only one subscriber exists, tracing lets the first thread to reach
+    // a log line decide for all threads whether it is on. Tests run in
+    // parallel, so a second one makes it ask every subscriber instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(ok_fake(), a, b);
+    let (body, headers) = orient_call(103);
+    let mut logged = Vec::new();
+    for (authorization, certificate) in [
+        ("Bearer wrong", None),
+        ("Bearer alpha-token", Some(a)),
+        ("Bearer alpha-token", None),
+        ("Bearer alpha-token", Some(b)),
+        ("Bearer gamma-token", Some(a)),
+        ("Bearer wrong", Some(a)),
+    ] {
+        post_with(&router, authorization, certificate, &body, &headers).await;
+        let bytes = std::mem::take(&mut *lines.lock().unwrap());
+        logged.push(String::from_utf8(bytes).unwrap());
+    }
+    assert_eq!(logged[..2], ["", ""]);
+    for (line, reason) in logged[2..].iter().zip([
+        "'alpha' came with no certificate".to_string(),
+        format!("'alpha' came with certificate {b}"),
+        format!("'gamma' came with certificate {a}"),
+        "the certificate of MCP client 'alpha'".to_string(),
+    ]) {
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            line.contains("MCP request refused at the token check"),
+            "{line}"
+        );
+        assert!(line.contains(&reason), "{reason}: {line}");
+        for token in ["alpha-token", "gamma-token", "wrong"] {
+            assert!(!line.contains(token), "{line}");
+        }
+    }
+}
+
+/// [`certificate_router`] behind the endpoint's own TLS listener, which asks
+/// for a certificate and lists `a` and `b`.
+async fn serve_certificates(
+    fake: Arc<FakeDispatcher>,
+    a: &ClientCert,
+    b: &ClientCert,
+) -> (std::net::SocketAddr, Pair) {
+    let server = pair();
+    let listed = ClientCertPolicy::Optional(vec![a.fingerprint, b.fingerprint]);
+    let config = load_tls(&server.cert, &server.key, &listed).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = certificate_router(fake, a.fingerprint, b.fingerprint);
+    let listener = TlsListener::new(listener, config, HANDSHAKE_TIMEOUT);
+    tokio::spawn(serve_on(listener, app, CancellationToken::new()));
+    (addr, server)
+}
+
+/// One request on a new connection by a client that holds `holds`.
+async fn send_once(
+    (addr, server): &(std::net::SocketAddr, Pair),
+    holds: Holds<'_>,
+    request: &[u8],
+) -> Reply {
+    let config = client_config(roots(server), holds, None, &[&rustls::version::TLS13]);
+    send_on(&mut tls_connect(*addr, config).await, request).await
+}
+
+/// Everything about the reply but its `date` header, which moves with the clock.
+fn assert_wrong_token_reply(reply: &Reply, case: &str) {
+    assert_eq!(reply.status, 401, "{case}: {reply:?}");
+    assert_eq!(reply.header("www-authenticate"), Some("Bearer"), "{case}");
+    assert_eq!(reply.body, WRONG_TOKEN_BODY, "{case}");
+}
+
+#[tokio::test]
+async fn the_certificate_reaches_the_token_check_over_real_tls() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+
+    let reply = send_once(
+        &endpoint,
+        Holds::Cert(&a),
+        &raw_orient(110, "alpha-token", &[]),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(callers(&fake), ["alpha"]);
+
+    for (case, holds, token) in [
+        ("a wrong token", Holds::Nothing, "wrong"),
+        ("beta's certificate", Holds::Cert(&b), "alpha-token"),
+        ("no certificate", Holds::Nothing, "alpha-token"),
+        ("an entry that lists none", Holds::Cert(&a), "gamma-token"),
+    ] {
+        let reply = send_once(&endpoint, holds, &raw_orient(111, token, &[])).await;
+        assert_wrong_token_reply(&reply, case);
+    }
+    assert_eq!(callers(&fake), ["alpha"]);
+
+    let reply = send_once(
+        &endpoint,
+        Holds::Nothing,
+        &raw_orient(112, "gamma-token", &[]),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(callers(&fake), ["alpha", "gamma"]);
+}
+
+#[tokio::test]
+async fn one_connection_cannot_carry_a_second_entrys_token() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let (addr, server) = serve_certificates(fake.clone(), &a, &b).await;
+    let tls13 = &[&rustls::version::TLS13];
+    let config = client_config(roots(&server), Holds::Cert(&a), None, tls13);
+
+    // One connect call. The second reply can only come on this connection, and
+    // `send_on` fails if the server closed it after the first.
+    let mut connection = tls_connect(addr, config).await;
+    let first = send_on(&mut connection, &raw_orient(113, "alpha-token", &[])).await;
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_ne!(first.header("connection"), Some("close"));
+    let second = send_on(&mut connection, &raw_orient(114, "beta-token", &[])).await;
+    assert_wrong_token_reply(&second, "beta's token on alpha's connection");
+    assert_eq!(callers(&fake), ["alpha"]);
+}
+
+#[tokio::test]
+async fn a_request_header_cannot_claim_a_certificate() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+    let claimed = a.fingerprint.to_string();
+    let claims = [
+        "x-client-cert",
+        "x-client-cert-sha256",
+        "x-ssl-client-sha256",
+        "x-forwarded-client-cert",
+        "ssl-client-cert",
+    ]
+    .map(|name| (name, claimed.as_str()));
+    let request = raw_orient(115, "alpha-token", &claims);
+    let reply = send_once(&endpoint, Holds::Nothing, &request).await;
+    assert_wrong_token_reply(&reply, "claimed in headers");
+    assert!(fake.calls().is_empty());
+}
+
+/// The client signs for its first certificate only. Any after it are copies
+/// anyone could append, so they must select nothing.
+#[tokio::test]
+async fn the_identity_is_the_first_certificate_a_client_sends() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+    let chain = || Holds::CertThen(&a, &b);
+    let reply = send_once(&endpoint, chain(), &raw_orient(116, "alpha-token", &[])).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = send_once(&endpoint, chain(), &raw_orient(117, "beta-token", &[])).await;
+    assert_wrong_token_reply(&reply, "beta's certificate sent second");
+    assert_eq!(callers(&fake), ["alpha"]);
+}
+
 #[tokio::test]
 async fn the_bearer_scheme_is_case_insensitive() {
     let fake = ok_fake();
@@ -1517,4 +2069,50 @@ async fn the_bearer_scheme_is_case_insensitive() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|c| c.1.caller.as_deref() == Some("alpha")));
+}
+
+/// What the viewer sends, and the daemon frame each call must become. The
+/// viewer depends on no other HADES crate, so this file is all the two sides
+/// share (g9 step 2).
+const VIEWER_CALLS: &str = include_str!("../../../hades-core/testdata/viewer/calls.json");
+
+#[tokio::test]
+async fn every_viewer_call_reaches_dispatch_as_written() {
+    let entries: Vec<Value> = serde_json::from_str(VIEWER_CALLS).unwrap();
+    assert!(!entries.is_empty(), "calls.json holds no call");
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry["name"].as_str().unwrap();
+        // The client adds the database to every call, so the file holds none.
+        let mut arguments = entry["arguments"].clone();
+        assert!(arguments.get("db").is_none(), "{name} names a database");
+        arguments["db"] = json!("laptop_kb");
+
+        let reply = call_tool(
+            &router,
+            200 + i as u64,
+            entry["tool"].as_str().unwrap(),
+            arguments,
+        )
+        .await;
+        assert_eq!(
+            envelope(&reply["result"])["success"],
+            json!(true),
+            "{name}: {reply}"
+        );
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), i + 1, "{name} dispatched other than once");
+        let (target, _, frame) = &calls[i];
+        assert_eq!(
+            target,
+            &DbTarget {
+                named: Some("laptop_kb".into()),
+                ..DbTarget::default()
+            },
+            "{name}"
+        );
+        assert_eq!(frame, &entry["command"], "{name}");
+    }
 }

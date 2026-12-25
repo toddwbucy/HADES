@@ -142,10 +142,6 @@ fn build_router(state: AppState) -> Router {
             "/",
             get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
         )
-        .route(
-            "/workspace-chat.js",
-            get(|| async { asset(include_str!("../web/workspace-chat.js"), JS) }),
-        )
         .route("/viewer.js", get(|| async { asset(VIEWER_JS, JS) }))
         .route(
             "/hades-logo.png",
@@ -513,6 +509,44 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use std::os::unix::fs::PermissionsExt;
     use tower::ServiceExt;
+
+    /// The chat left the viewer in g9 step 2. A route that stays registered
+    /// would answer something other than 404, so each path is asked by name.
+    #[tokio::test]
+    async fn the_chat_routes_and_assets_are_gone() {
+        let router = build_router(AppState {
+            reading: None,
+            bin: "unused-backend".into(),
+            limit: Some(1),
+            request_timeout: std::time::Duration::from_secs(60),
+            databases: Arc::new(vec!["fixture".into()]),
+            password: None,
+            allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
+        });
+        for (method, uri, expected) in [
+            // Shows that this router serves its other assets.
+            ("GET", "/workspace.js", StatusCode::OK),
+            ("GET", "/reading.js", StatusCode::OK),
+            ("GET", "/workspace-chat.js", StatusCode::NOT_FOUND),
+            ("GET", "/reading-chat.js", StatusCode::NOT_FOUND),
+            ("POST", "/api/reading/chat", StatusCode::NOT_FOUND),
+        ] {
+            // The headers that `browser_write_gate` asks for, so that its 403
+            // cannot stand in for a missing route.
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "localhost:12345")
+                .header(header::ORIGIN, "http://localhost:12345")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-hades-workspace", "1")
+                .header("x-hades-database", "fixture")
+                .body(Body::from(r#"{"action":"config"}"#))
+                .unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{method} {uri}");
+        }
+    }
 
     #[tokio::test]
     async fn router_enforces_host_auth_database_and_bounded_backend_errors() {

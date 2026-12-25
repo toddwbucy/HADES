@@ -91,6 +91,21 @@ impl ArangoError {
     pub fn is_not_found(&self) -> bool {
         self.kind() == ArangoErrorKind::NotFound
     }
+
+    /// Whether a query was stopped by its own `memoryLimit` (g10 step 1, s51).
+    ///
+    /// ArangoDB gives error 32 (`ERROR_RESOURCE_LIMIT`) and HTTP 500 both for
+    /// this limit and for the server's global one, so only the message tells
+    /// them apart. The words are those of `ResourceMonitor::increaseMemoryUsage`
+    /// in `lib/Basics/ResourceUsage.cpp` of 3.12. Other words stay a plain
+    /// database failure, so a rewording costs a name and never gives a wrong one.
+    pub fn is_query_memory_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { error_num: 32, message, .. }
+                if message.contains("query would use more memory than allowed")
+        )
+    }
 }
 
 /// Which of the two proxy routes a client serves (spec s12b 2.5).

@@ -304,6 +304,48 @@
     "name": "db_schema_init"
   },
   {
+    "description": "Read a document's stored text in parts. `document_id` has the form documents/KEY. `offset` and `size` count bytes of UTF-8: offset 0 and size 32768 by default, and a size from 1024 to 262144. Returns document_id, content_hash, total_bytes, offset, next and text. `next` is the offset of the following part, and null at the end. The parts in order join to the whole text. A part ends between characters, so one before the last is at most 3 bytes under `size`. 32768 bytes of English is roughly 8,000 tokens. In a chunk of the document, start_char and end_char, or span.start_byte and span.end_byte, are byte positions in the same text, not character counts. content_hash is the hash of the file the document was read from, as stored when it was read, and null when the row holds none. Two parts with different hashes come from two readings. A new extraction of an unchanged file can change the text and not the hash. A text of more than 16777216 characters is stored, but db_text refuses it with TEXT_TOO_LARGE, and it is not available through db_text. A shorter one is refused the same way when the query's memory limit stops the cut. Only rows of documents are read. The text of a code file is in codebase_chunks, one row for each chunk, found by file_key.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "document_id": {
+          "description": "The document's id, such as documents/lake_report",
+          "type": "string"
+        },
+        "offset": {
+          "description": "First byte of the part. 0 when absent",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Longest part in bytes, 1024 to 262144. 32768 when absent",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "document_id"
+      ],
+      "type": "object"
+    },
+    "name": "db_text"
+  },
+  {
     "description": "List the named graphs in a database with their edge definitions. graph_traverse and graph_neighbors take one of these names. An empty list means the database defines no graph.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -451,6 +493,148 @@
       "type": "object"
     },
     "name": "graph_traverse"
+  },
+  {
+    "description": "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ops": {
+          "description": "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata.",
+          "items": true,
+          "type": "array"
+        },
+        "revision": {
+          "description": "The map revision the batch was made against, as `home_list` reports it; 0 before the first batch",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "ops"
+      ],
+      "type": "object"
+    },
+    "name": "home_apply"
+  },
+  {
+    "description": "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "below": {
+          "description": "With a folder: everything below it, not only the rows directly in it. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cursor": {
+          "description": "The `next` value of the page before",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "date_field": {
+          "description": "The date that `from` and `to` bound: `first_seen`, `mtime` or `gone_at`. A row without that date is left out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ext": {
+          "description": "Extension of a file, held in lower case without its dot: `md` finds `Notes.MD`, and `.md` finds nothing",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folder": {
+          "description": "Key of the folder whose rows are listed, `root` for the home folder. Refused together with `path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "Lower bound of `date_field`, itself included: a UTC time or the start of one, e.g. `2026-12`",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Kind of row: `folder` or `file`",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum rows in the page, 1 to 2000 (default 1000)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Part of a name, letter case ignored; not a pattern",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Path of a folder or file below the home folder, an empty text for the home folder itself. Refused together with `folder`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "description": "Whether each row carries its `path`. Default true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "State of a file: `mapped`, `current`, `drifted` or `gone`",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "Upper bound of `date_field`, itself not included: a UTC time or the start of one, e.g. `2026-12-24`",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "home_list"
   },
   {
     "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix.",
@@ -642,6 +826,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"
@@ -664,28 +849,6 @@
       "type": "object"
     },
     "name": "reading_context"
-  },
-  {
-    "description": "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "db": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "exchange_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "exchange_id"
-      ],
-      "type": "object"
-    },
-    "name": "reading_exchange_context"
   },
   {
     "description": "Propose a sourced note/relationship from a human highlight or post a named pin set. Takes the current revision and highlight IDs that reading_context reports. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages: acceptance occurs in the human viewer. A repeated request ID with the same payload returns the original result.",
@@ -842,6 +1005,7 @@
           "type": "string"
         },
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"

@@ -118,8 +118,7 @@ roxmltree = "0.21"
 # Date/time
 chrono = { version = "0.4", features = ["serde"] }
 
-# URL encoding
-urlencoding = "2"
+# URL parsing
 url = "2"
 
 # Tokio utilities (StreamReader for streaming downloads)

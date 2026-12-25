@@ -14,6 +14,7 @@ use hades_core::home::{
     model::{ApplyParams, ListParams},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
+use hades_core::service::handler_error_code;
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 
@@ -744,6 +745,120 @@ async fn a_folder_move_with_more_below_than_one_transaction_holds() {
             "a row below the moved folder was written"
         );
         assert_eq!(revision(&pool).await, 2);
+        measure_below(&pool, &key(big)).await;
+    })
+    .await;
+}
+
+/// Read a page of the walk below a folder of [`ROWS_BELOW`] rows under falling
+/// server memory limits, and print the smallest that was enough. The limit that
+/// `home::list` sets, 256 MiB, has to be enough.
+async fn measure_below(pool: &ArangoPool, folder: &str) {
+    let mut smallest = None;
+    let mut refusal = "none was refused".to_string();
+    for mib in [256_u64, 128, 64, 32, 16, 8] {
+        let params = json!({"folder": folder, "below": true, "limit": 2000, "paths": false});
+        let params: ListParams = serde_json::from_value(params).unwrap();
+        match home::list_with_below_limit_for_test(pool, params, mib * 1024 * 1024).await {
+            Ok(reply) => {
+                assert!(!reply["rows"].as_array().unwrap().is_empty());
+                smallest = Some(mib);
+            }
+            Err(error) => {
+                assert_eq!(handler_error_code(&error), "QUERY_FAILED", "{error:?}");
+                let HandlerError::Query { source, .. } = &error else {
+                    panic!("{error:?}");
+                };
+                assert!(matches!(source, ArangoError::Api { .. }), "{source:?}");
+                refusal = format!("{mib} MiB: {source}");
+                break;
+            }
+        }
+    }
+    let smallest = smallest.unwrap_or_else(|| panic!("256 MiB is not enough: {refusal}"));
+    println!(
+        "home map below walk over {ROWS_BELOW} rows: smallest server memory limit that passed: \
+         {smallest} MiB ({refusal})"
+    );
+}
+
+/// Each of the `stored` rows lies in the folder that its `parent` names by
+/// exactly one containing edge, and a `removed` row has neither row nor edge.
+async fn field_and_edge_agree(pool: &ArangoPool, stored: &[u32], removed: &[u32]) {
+    for n in stored.iter().chain(removed) {
+        let mut parents = Vec::new();
+        let mut starts = Vec::new();
+        for collection in [FOLDERS, FILES] {
+            if let Some(row) = find(pool, collection, &key(*n)).await {
+                let parent = row["parent"].as_str().unwrap();
+                parents.push(json!(format!("{FOLDERS}/{parent}")));
+            }
+            let aql = "FOR e IN @@c FILTER e._to == @to RETURN e._from";
+            let to = format!("{collection}/{}", key(*n));
+            starts.extend(rows(pool, aql, json!({"@c": CONTAINS, "to": to})).await);
+        }
+        assert_eq!(parents.len(), usize::from(stored.contains(n)), "row {n}");
+        assert_eq!(starts, parents, "row {n}");
+    }
+}
+
+#[tokio::test]
+async fn the_parent_field_and_the_containing_edge_agree_after_each_op() {
+    with_home("home_agree", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, "root", "b", folder(2)),
+                add(3, &key(1), "sub", folder(3)),
+                add(4, &key(1), "x.md", file(4, 1)),
+            ],
+        )
+        .await;
+        field_and_edge_agree(&pool, &[1, 2, 3, 4], &[]).await;
+
+        applied(
+            &pool,
+            1,
+            vec![
+                move_to(3, &key(2), "sub"),
+                move_to(4, &key(3), "y.md"),
+                // A new name in the folder it is in.
+                move_to(1, "root", "a2"),
+            ],
+        )
+        .await;
+        for (collection, n, parent) in [(FOLDERS, 3, 2), (FILES, 4, 3)] {
+            assert_eq!(row(&pool, collection, n).await["parent"], key(parent));
+        }
+        field_and_edge_agree(&pool, &[1, 2, 3, 4], &[]).await;
+
+        applied(
+            &pool,
+            2,
+            vec![
+                change(1, closed_folder(1, "ignored")),
+                change(4, file(4, 2)),
+            ],
+        )
+        .await;
+        field_and_edge_agree(&pool, &[1, 4], &[]).await;
+
+        // A read file and its folder are kept, and a mapped file is not.
+        insert_read_file(&pool, 5, &key(3), "read.md").await;
+        applied(&pool, 3, vec![gone(4), gone(5), gone(3)]).await;
+        assert_eq!(row(&pool, FILES, 5).await["present"], false);
+        assert_eq!(row(&pool, FOLDERS, 3).await["present"], false);
+        field_and_edge_agree(&pool, &[3, 5], &[4]).await;
+
+        applied(&pool, 4, vec![back(3, folder(3)), back(5, file(5, 10))]).await;
+        assert_eq!(row(&pool, FILES, 5).await["present"], true);
+        field_and_edge_agree(&pool, &[3, 5], &[]).await;
+
+        // An empty folder that nothing was read from is removed.
+        applied(&pool, 5, vec![gone(1)]).await;
+        field_and_edge_agree(&pool, &[2], &[1]).await;
     })
     .await;
 }
@@ -1617,6 +1732,108 @@ async fn paths_for_a_page_of_2000_folders_ten_deep() {
             found,
             expected.map(|(key, path)| (key, path.to_string())).into()
         );
+    })
+    .await;
+}
+
+/// The deepest map a path can name: 2,045 folders with one-byte names, 2,000
+/// folders in the last of them, and one file in each of those (g13 step 1).
+#[tokio::test]
+async fn a_page_at_the_largest_depth_is_cut_before_its_paths_are_made() {
+    with_home("home_deepest", |pool| async move {
+        let mut ops = vec![add(1, "root", "d", folder(1))];
+        ops.extend((2..=2_045).map(|n| add(n, &key(n - 1), "d", folder(n))));
+        let numbers = 0..2_000;
+        ops.extend(
+            numbers
+                .clone()
+                .map(|n| add(10_000 + n, &key(2_045), &format!("{n:03x}"), folder(n))),
+        );
+        ops.extend(numbers.map(|n| add(20_000 + n, &key(10_000 + n), "f", file(n, 1))));
+        // The path of this one would be 4,097 bytes, and of the other 4,096.
+        ops.push(add(30_000, &key(10_000), "fff", file(1, 1)));
+        ops.push(add(30_001, &key(10_000), "ff", file(1, 1)));
+        for (revision, batch) in (0..).zip(ops.chunks(2_000)) {
+            applied(&pool, revision, batch.to_vec()).await;
+        }
+
+        let reply = listed(&pool, json!({"kind": "file", "limit": 2000})).await;
+        assert_eq!(reply["revision"], 4);
+        let rows = reply["rows"].as_array().unwrap();
+        let size = serde_json::to_string(rows).unwrap().len();
+        assert!(size <= 1024 * 1024, "{size}");
+        // Full to within one row.
+        assert!(size > 1024 * 1024 - 5_000, "{size}");
+        let trunk = ["d"; 2_045].join("/");
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row["_key"], json!(key(20_000 + n as u32)));
+            assert_eq!(row["path"], json!(format!("{trunk}/{n:03x}/f")));
+        }
+        let last = key(20_000 + rows.len() as u32 - 1);
+        assert_eq!(reply["next"], json!(format!("files:{last}")));
+
+        let reply = listed(&pool, json!({"folder": key(10_000)})).await;
+        let rows = page(&reply);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["_key"], json!(key(30_000)));
+        assert!(rows[1].get("path").is_none(), "{}", rows[1]);
+        assert_eq!(rows[2]["path"].as_str().unwrap().len(), 4_096);
+    })
+    .await;
+}
+
+/// Rows that `home::apply` does not make, put into the database by hand.
+#[tokio::test]
+async fn a_broken_chain_ends_and_gives_no_path() {
+    with_home("home_broken", |pool| async move {
+        applied(
+            &pool,
+            0,
+            vec![
+                add(1, "root", "a", folder(1)),
+                add(2, "root", "b", folder(2)),
+                add(3, &key(1), "two", folder(3)),
+            ],
+        )
+        .await;
+        let stored = |n: u32, parent: u32| {
+            json!({
+                "_key": key(n), "parent": key(parent), "name": format!("f{n}"),
+                "entry": format!("{}/f{n}", key(parent)), "dev": "66306",
+                "ino": n.to_string(), "first_seen": T1, "present": true, "repo": false,
+            })
+        };
+        // A ring of two, and a folder in one that is not there.
+        let docs = [stored(10, 11), stored(11, 10), stored(12, 99)];
+        insert(&pool, FOLDERS, &docs).await;
+        let mut second = edge(FOLDERS, 3, &key(2));
+        second["_key"] = json!(key(50));
+        let docs = [
+            edge(FOLDERS, 10, &key(11)),
+            edge(FOLDERS, 11, &key(10)),
+            edge(FOLDERS, 12, &key(99)),
+            // A second containing edge that ends at folder 3.
+            second,
+        ];
+        insert(&pool, CONTAINS, &docs).await;
+
+        let keys: Vec<String> = [3, 10, 11, 12].map(key).into();
+        let found = home::paths(&pool, &keys).await.unwrap();
+        assert_eq!(found, HashMap::from([(key(3), "a/two".to_string())]));
+
+        let rows = page(&listed(&pool, json!({})).await);
+        let paths: Vec<Option<&str>> = rows.iter().map(|row| row["path"].as_str()).collect();
+        assert_eq!(
+            paths,
+            [Some("a"), Some("b"), Some("a/two"), None, None, None]
+        );
+        // The walk down a ring ends too. Both rows are in it, and neither has a
+        // path.
+        let below = json!({"folder": key(10), "below": true});
+        let rows = page(&listed(&pool, below).await);
+        let keys: Vec<&Value> = rows.iter().map(|row| &row["_key"]).collect();
+        assert_eq!(keys, [&json!(key(10)), &json!(key(11))]);
+        assert!(rows.iter().all(|row| row.get("path").is_none()));
     })
     .await;
 }

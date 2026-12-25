@@ -571,6 +571,8 @@ pub(crate) mod testing {
                 token_sha256: sha256_hex(&Password::new(name)),
                 default_db: database.map(str::to_string),
                 arango_user: account.map(str::to_string),
+                cert_sha256: None,
+                cert_not_after: None,
             })
             .unwrap();
             doc.save(self.admin().users.gid()).unwrap();

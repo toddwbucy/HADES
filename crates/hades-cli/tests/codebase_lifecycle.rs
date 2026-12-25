@@ -1055,7 +1055,164 @@ async fn account_wall_over_mcp() {
         assert_eq!(oriented["success"], true, "{oriented}");
         assert_eq!(oriented["data"]["database"], fx.b.database, "{oriented}");
 
-        // 7. No secret reached the log or a client. A failure names the kind of
+        // 7. The home map (g13 step 1). The schema file is proven elsewhere: the
+        // two calls need only the three bare collections.
+        use hades_core::db::crud;
+        use hades_core::home::{CONTAINS, FILES, FOLDERS, ROOT_KEY};
+        const DOCUMENT: u32 = 2;
+        const EDGE: u32 = 3;
+        let alpha_db = ArangoPool::new(
+            fx.client(&fx.a, &fx.a.database),
+            fx.client(&fx.a, &fx.a.database),
+        );
+        for (name, kind) in [(FOLDERS, DOCUMENT), (FILES, DOCUMENT), (CONTAINS, EDGE)] {
+            crud::create_collection(&alpha_db, name, Some(kind))
+                .await
+                .unwrap();
+        }
+        let empty = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let empty = tool_envelope(&empty);
+        assert_eq!(empty["success"], true, "{empty}");
+        assert_eq!(empty["data"]["revision"], 0, "{empty}");
+        assert_eq!(empty["data"]["rows"], json!([]), "{empty}");
+
+        let folder = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+        let file = "5c0e7a21d9f64b8a93c1e4d6a8b02f75";
+        let batch = json!({"revision": 0, "ops": [
+            {"op": "add", "key": folder, "parent": ROOT_KEY, "name": "café projects",
+             "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": true}},
+            {"op": "add", "key": file, "parent": folder, "name": "my notes.md",
+             "node": {"kind": "file", "dev": "66306", "ino": "1835044", "size": 2318,
+                      "mtime": "2026-12-24T10:11:12.123456789Z", "link": false}},
+        ]});
+        let applied = call(&alpha, &mut seen, "home_apply", batch.clone()).await;
+        let applied = tool_envelope(&applied);
+        assert_eq!(applied["success"], true, "{applied}");
+        assert_eq!(applied["data"]["revision"], 1, "{applied}");
+        assert_eq!(applied["data"]["applied"]["add"], 2, "{applied}");
+
+        let listed = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let listed = tool_envelope(&listed);
+        assert_eq!(listed["data"]["revision"], 1, "{listed}");
+        let rows: Vec<_> = listed["data"]["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no rows: {listed}"))
+            .iter()
+            .map(|row| json!([row["kind"], row["_key"], row["path"]]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!(["folder", folder, "café projects"]),
+                json!(["file", file, "café projects/my notes.md"]),
+            ],
+            "{listed}"
+        );
+
+        // Read past HADES with alpha's own login. The daemon's login holds
+        // `none` on this database, so the write ran as alpha's account, and
+        // the root row names the client that the credential named.
+        let row = crud::get_document(&alpha_db, FILES, file).await.unwrap();
+        assert_eq!(row["name"], "my notes.md", "{row}");
+        assert_eq!(row["parent"], folder, "{row}");
+        let root = crud::get_document(&alpha_db, FOLDERS, ROOT_KEY)
+            .await
+            .unwrap();
+        assert_eq!(root["revision"], 1, "{root}");
+        assert_eq!(root["applied_by"], "alpha", "{root}");
+
+        // Beta's tier stops the write, the pool lookup keeps it out of alpha's
+        // database, and its own database has no map.
+        let denied = call(&beta, &mut seen, "home_apply", batch).await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        let denied = tool_envelope(&denied);
+        assert_eq!(denied["error_code"], "ACCESS_DENIED", "{denied}");
+        assert_eq!(
+            denied["error"],
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+        let refused = call(&beta, &mut seen, "home_list", json!({"db": fx.a.database})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.a.database, fx.b.database
+            )
+        );
+        let absent = call(&beta, &mut seen, "home_list", json!({})).await;
+        assert_eq!(absent["isError"], true, "{absent}");
+        let absent = tool_envelope(&absent);
+        assert_eq!(absent["error_code"], "NOT_FOUND", "{absent}");
+        // The database's own error follows this text.
+        assert!(
+            absent["error"].as_str().unwrap().starts_with(
+                "this database holds no home map collections. The schema file \
+                 config/schemas/home.yaml creates them, applied on the backend host"
+            ),
+            "{absent}"
+        );
+
+        // 8. A stored text (g10 step 1, s51). Each check that holds leaves one
+        // line in the log of the run, because the runner keeps the log of a
+        // pass too and a test's name does not show what it checked.
+        const MARKER: &str = "alpha keeps this";
+        const REST: &str = "naïve 漢字 😀";
+        const BETA_TEXT: &str = "beta wrote these words: déjà vu";
+        let text = format!("{MARKER}: {REST}");
+        let beta_db = ArangoPool::new(
+            fx.client(&fx.b, &fx.b.database),
+            fx.client(&fx.b, &fx.b.database),
+        );
+        // One id in both databases, so only the words tell whose row answered.
+        for (db, words) in [(&alpha_db, text.as_str()), (&beta_db, BETA_TEXT)] {
+            crud::create_collection(db, "documents", Some(DOCUMENT))
+                .await
+                .unwrap();
+            let row = json!({"_key": "wall_text", "full_text": words});
+            let stored = crud::insert_documents(db, "documents", &[row], false)
+                .await
+                .unwrap();
+            assert_eq!(stored.created, 1);
+        }
+        // libtest leaves its own line open under `--nocapture`.
+        println!();
+        let wanted = json!({"document_id": "documents/wall_text"});
+        let own = call(&alpha, &mut seen, "db_text", wanted.clone()).await;
+        let own = tool_envelope(&own);
+        assert_eq!(own["success"], true, "{own}");
+        assert_eq!(own["data"]["text"], text, "{own}");
+        assert_eq!(own["data"]["total_bytes"], text.len(), "{own}");
+        println!("ACCOUNT_WALL_EVIDENCE db_text: alpha reads its own text whole");
+
+        // The endpoint refuses alpha's name for beta. Without the name, the row
+        // of beta's own database answers.
+        let named = json!({"db": fx.a.database, "document_id": "documents/wall_text"});
+        let refused = call(&beta, &mut seen, "db_text", named).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.a.database, fx.b.database
+            )
+        );
+        println!("ACCOUNT_WALL_EVIDENCE db_text: beta is refused alpha's database by name");
+        let unnamed = call(&beta, &mut seen, "db_text", wanted).await;
+        let envelope = tool_envelope(&unnamed);
+        assert_eq!(envelope["success"], true, "{envelope}");
+        assert_eq!(envelope["data"]["text"], BETA_TEXT, "{envelope}");
+        println!("ACCOUNT_WALL_EVIDENCE db_text: beta gets its own words for the same id");
+        // Beta's earlier answers came before the text was stored.
+        for answer in [&refused, &unnamed] {
+            let answer = answer.to_string();
+            for part in [MARKER, REST] {
+                assert!(!answer.contains(part), "beta received '{part}': {answer}");
+            }
+        }
+        println!("ACCOUNT_WALL_EVIDENCE db_text: no answer to beta holds alpha's text");
+
+        // 9. No secret reached the log or a client. A failure names the kind of
         // secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(

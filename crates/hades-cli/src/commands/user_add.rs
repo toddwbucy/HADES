@@ -599,6 +599,8 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             token_sha256: self.record.token_sha256.clone()?,
             default_db: self.request.database.clone(),
             arango_user: Some(self.request.name.clone()),
+            cert_sha256: None,
+            cert_not_after: None,
         })
     }
 

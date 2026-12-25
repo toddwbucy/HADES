@@ -14,6 +14,9 @@ pub mod model;
 pub mod rules;
 
 pub use apply::apply;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use list::list_with_below_limit_for_test;
 pub use list::{list, paths, revision};
 
 use crate::db::ArangoError;
@@ -61,12 +64,28 @@ pub const MAX_NAME_BYTES: usize = 255;
 /// folders, and the mapper reads a folder by its full path, so on Linux the
 /// mapper cannot make a deeper row.
 pub const MAX_DEPTH: u32 = 4_096;
+/// The longest path a row is shown with, in bytes: the Linux path limit.
+///
+/// `home::apply` accepts rows that lie deeper, from any client that holds an
+/// entry, so the reader cannot count on the mapper here. A row whose path would
+/// be longer is listed without one.
+pub const MAX_PATH_BYTES: usize = 4_096;
 /// The page size of a list call that names none.
 pub const LIST_DEFAULT_LIMIT: u32 = 1_000;
 /// The largest page a list call may ask for.
 pub const LIST_MAX_LIMIT: u32 = 2_000;
 /// The size a list page is held to, in bytes.
 pub const LIST_PAGE_BYTES: usize = 1024 * 1024;
+/// The most memory one list call holds in the daemon, beside its request, for a
+/// map whose documents are rows as [`apply()`] and the other g13 writers store
+/// them. The map may be of any depth and width, and its links may be broken: a
+/// ring, a missing parent, two edges into one folder, a chain that is too long.
+///
+/// It does not hold for a document of another shape: the text that is read of it
+/// is bounded, and its parsed form can be up to 128 times that. Only an admin, or
+/// someone holding the password of the database account, can store one. The sum
+/// stands beside the limits that make it up, in `list.rs`.
+pub const LIST_HELD_BYTES: usize = 16 * 1024 * 1024;
 /// Why the mapper did not look inside a folder.
 pub const CLOSED_REASONS: &[&str] = &[
     "hidden",
