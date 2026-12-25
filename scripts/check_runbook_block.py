@@ -5,25 +5,34 @@ A runner writes each block of the s36 runbook to a file and runs that file. The
 checksum that is compared on the host says that the copy is whole. Only this
 check says that the file is the block of the plan.
 
-It reads two files and prints one line. It never prints a line of either file,
-because a block file could hold something that must not be shown.
+The plan comes out of the commit to deploy, through git, and not out of the
+folder, where a file can differ with no word from git. It reads the plan and one
+file and prints one line. It never prints a line of either, because a block file
+could hold something that must not be shown. It never runs a block. "git show"
+is the one process that it starts.
 
 Exit 0: equal. Exit 1: not equal, with the first line that differs. Exit 2: the
 block was not found, it was found more than once, or an input cannot be read.
 """
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
+COMMIT = re.compile(r'[0-9a-f]{40}')
 FENCE = re.compile(rb'^```([^\s`]*)[ \t]*$')
 STEP = re.compile(rb'^- \[[ xX]\] \*\*Step (\d+):')
+LABELS = ((b'**Rollback:**', 'rollback'), (b'**Last resort', 'last-resort'), (b'**Status look:**', 'status'))
 # A placeholder counts only as a whole word in single quotes. The quotes stay in
 # the file, so a value never meets the shell bare, and shell text such as
 # "< /dev/null" or "<<<" cannot be taken for a placeholder.
 PLACEHOLDER = re.compile(rb"(?<=')<[A-Za-z][^<>'\n]*>(?=')")
-BARE = re.compile(rb'<[A-Za-z][^<>\n]*>')
+# A digit first is no placeholder here. It is refused and not passed over: as
+# plain text, a file that nobody filled in would be equal.
+BARE = re.compile(rb'<[A-Za-z0-9][^<>\n]*>')
 # No quote, blank, "$", backquote, semicolon or newline. A first "-" is refused
 # as well, because ssh and git would read such a value as an option.
 VALUE = rb'([A-Za-z0-9._/:=@+,][A-Za-z0-9._/:=@+,-]*)'
@@ -41,6 +50,10 @@ def blocks_of(plan, task):
     found, headings, labels = [], 0, set()
     inside, label, fence, body = False, None, None, []
     for line in plan.split(b'\n'):
+        if line.startswith(b'````'):
+            # A shell fence inside such a fence is an example. This reader does
+            # not tell the two apart, so it does not guess.
+            raise Refused('the plan has a fence of four backquotes or more')
         mark = FENCE.match(line)
         if fence is not None:
             if mark and not mark.group(1):
@@ -62,12 +75,10 @@ def blocks_of(plan, task):
         step = STEP.match(line)
         if step:
             new = str(int(step.group(1)))
-        elif line.startswith(b'**Rollback:**'):
-            new = 'rollback'
-        elif line.startswith(b'**Last resort'):
-            new = 'last-resort'
         else:
-            continue
+            new = next((name for start, name in LABELS if line.startswith(start)), None)
+            if new is None:
+                continue
         if new in labels:
             raise Refused('task %s has more than one part "%s"' % (task, new))
         labels.add(new)
@@ -106,7 +117,8 @@ def first_difference(want, have):
     """Return the number of the first line that differs, or None when equal."""
     for number, line in enumerate(want, 1):
         if BARE.search(PLACEHOLDER.sub(b'', line)):
-            raise Refused('line %d of the block has a placeholder that is not alone in single quotes' % number)
+            raise Refused('line %d of the block has a placeholder that is not plain and alone in single quotes'
+                          % number)
     # The file ends with one newline, so its last piece is empty.
     want, have, values = want + [b''], have.split(b'\n'), {}
     for number, (line, text) in enumerate(zip(want, have), 1):
@@ -130,16 +142,34 @@ def read(path):
     return path.read_bytes()
 
 
-def main(argv=None):
+def plan_at(commit, path):
+    """Return the plan as the commit holds it, in the checkout this runs in."""
+    # A variable such as GIT_DIR could point git at another repository. A
+    # replace ref could give another plan for the same commit.
+    clean = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    done = subprocess.run(['git', '--no-pager', '--no-replace-objects', 'show', '--no-textconv', commit + ':' + path],
+                          capture_output=True, env=clean)
+    if done.returncode != 0:
+        raise Refused('git does not show that plan at that commit')
+    return done.stdout
+
+
+def main(argv=None, show=plan_at):
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
-    parser.add_argument('--plan', type=Path, required=True, help='the runbook')
+    parser.add_argument('--commit', required=True, help='the commit to deploy, 40 hex digits')
+    parser.add_argument('--plan', required=True, help='the runbook, as a path from the top of the repository')
     parser.add_argument('--task', required=True, help='such as D3')
-    parser.add_argument('--block', required=True, help='a step number, "rollback" or "last-resort"')
+    parser.add_argument('--block', required=True, help='a step number, "rollback", "last-resort" or "status"')
     parser.add_argument('--nth', type=int, help='which shell block, from 1, where a part has more than one')
     parser.add_argument('--file', type=Path, required=True, help='the block file')
     args = parser.parse_args(argv)
     try:
-        want = find_block(read(args.plan), args.task, args.block, args.nth)
+        # A name such as HEAD can move between two checks.
+        if not COMMIT.fullmatch(args.commit):
+            raise Refused('the commit must be 40 hex digits')
+        if not args.plan:
+            raise Refused('the plan has no path')
+        want = find_block(show(args.commit, args.plan), args.task, args.block, args.nth)
         content = read(args.file)
         line = first_difference(want, content)
     except (Refused, OSError) as error:
@@ -149,8 +179,10 @@ def main(argv=None):
         print('differs from the plan, first in line %d' % line)
         return 1
     part = 'step ' + args.block if args.block.isdigit() else args.block
-    print('equal: task %s %s, block %d, sha256 %s'
-          % (args.task, part, args.nth or 1, hashlib.sha256(content).hexdigest()))
+    # "equal" says nothing about the values, so the line says that there are some.
+    filled = len({name for text in want for name in PLACEHOLDER.findall(text)})
+    print('equal: task %s %s, block %d, placeholders filled in: %d, sha256 %s'
+          % (args.task, part, args.nth or 1, filled, hashlib.sha256(content).hexdigest()))
     return 0
 
 
