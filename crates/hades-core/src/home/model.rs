@@ -81,6 +81,15 @@ pub struct ApplyParams {
     pub files: Option<UserFiles>,
 }
 
+/// Why a `home_put` call that is no [`PutParams`] is refused (g13 step 2).
+///
+/// Whoever parses such a call answers with this text and not with serde's, which
+/// repeats what was sent, and that can be the content of a file.
+pub const PUT_SHAPE: &str = "a put holds key, sha256 and mtime as text and size as a whole \
+                             number, and it may hold offset as a whole number and data as \
+                             text. This one lacks a field, holds a value of another type or \
+                             holds a field that is not listed";
+
 /// The arguments of one `home_put` call (g13 step 2).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

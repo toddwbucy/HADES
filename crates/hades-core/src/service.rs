@@ -27,6 +27,7 @@ use crate::dispatch::{
 };
 use crate::figures::AttachScope;
 use crate::home::files::UserFiles;
+use crate::home::model::PUT_SHAPE;
 
 // ---------------------------------------------------------------------------
 // Session policy
@@ -301,17 +302,23 @@ impl ConnectionPolicy {
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope and `home.apply`'s caller (g13
-/// step 1). Their params skip the field on the wire, so a request cannot name
-/// one, and this overwrites whatever the command held, so a command built
-/// in-process cannot carry one past here either.
+/// Today that is `db.figure`'s attach scope, the caller of `home.apply` (g13
+/// step 1) and `home.choose`, and the user's folder of kept copies on
+/// `home.put` and `home.apply` (g13 step 2). Their params skip the field on the
+/// wire, so a request cannot name one, and this overwrites whatever the command
+/// held, so a command built in-process cannot carry one past here either.
 ///
 /// A skipped field is lost when a command is serialized, so this has to run
 /// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
         DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
-        DaemonCommand::HomeApply(params) => params.caller = policy.caller.clone(),
+        DaemonCommand::HomeApply(params) => {
+            params.caller = policy.caller.clone();
+            params.files = policy.user_files.clone();
+        }
+        DaemonCommand::HomeChoose(params) => params.caller = policy.caller.clone(),
+        DaemonCommand::HomePut(params) => params.files = policy.user_files.clone(),
         _ => {}
     }
 }
@@ -386,8 +393,12 @@ pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
         }
     };
 
+    // serde repeats a value of the wrong type and a name it does not know, whole.
+    // In a `home.put` either can be a part of a file (g13 step 2).
+    let put = frame["command"] == "home.put";
     let command: DaemonCommand = serde_json::from_value(frame).map_err(|e| {
-        DaemonResponse::err("UNKNOWN_COMMAND", e.to_string()).with_request_id(request_id.clone())
+        let error = if put { PUT_SHAPE.into() } else { e.to_string() };
+        DaemonResponse::err("UNKNOWN_COMMAND", error).with_request_id(request_id.clone())
     })?;
 
     Ok(ParsedRequest {
@@ -513,11 +524,14 @@ async fn handle_request_in_span(
     // three pieces. This one comes before the provisioning limits, because their
     // refusal names prefixes: a prefix-scoped client would read there that a
     // prefix-named database helps, and none does. The limits then hold
-    // `home.apply` to the own database, and the piece after them holds
-    // `home.list` to it.
+    // `home.apply`, `home.choose` and `home.put` to the own database, and the
+    // piece after them holds `home.list` to it.
     let home_command = matches!(
         cmd,
-        DaemonCommand::HomeList(_) | DaemonCommand::HomeApply(_)
+        DaemonCommand::HomeList(_)
+            | DaemonCommand::HomeApply(_)
+            | DaemonCommand::HomeChoose(_)
+            | DaemonCommand::HomePut(_)
     );
     if home_command && policy.database_scope == DatabaseScope::Transport {
         return DaemonResponse::err(
@@ -550,6 +564,8 @@ async fn handle_request_in_span(
             | DaemonCommand::KgAddEdge(_)
             | DaemonCommand::ReadingPropose(_)
             | DaemonCommand::HomeApply(_)
+            | DaemonCommand::HomeChoose(_)
+            | DaemonCommand::HomePut(_)
     ) {
         let targets = [Some(pool.database()), config.database.name.as_deref()];
         if let Some(name) = targets
@@ -584,9 +600,9 @@ async fn handle_request_in_span(
         }
     }
     // The last piece of the home map rule (g13 step 1). `home.list` is Agent
-    // tier, so the limits above never look at it. `home.apply` was judged there
-    // and is named here too, so that this piece alone keeps both commands in the
-    // own database. Both commands reach the database through the pool only.
+    // tier, so the limits above never look at it. The other three were judged
+    // there and are named here too, so that this piece alone keeps all four in the
+    // own database. They reach the database through the pool only.
     if home_command
         && let DatabaseScope::Own(own) = &policy.database_scope
         && own.as_deref() != Some(pool.database())
@@ -654,8 +670,7 @@ async fn handle_request_in_span(
         _ => {}
     }
 
-    // Preserve command payload for NotImplemented subprocess fallback.
-    let cmd_value = serde_json::to_value(&cmd).ok();
+    let cmd_value = fallback_payload(&cmd);
 
     // The deadline is published to the handlers as well as enforced here, so
     // a handler with optional work (db.query's figures) can stop that work in
@@ -678,6 +693,18 @@ async fn handle_request_in_span(
         }
         Err(_) => DaemonResponse::err("INTERNAL", "request timed out").with_request_id(request_id),
     }
+}
+
+/// The command as it came, for the subprocess fallback of a command without a
+/// native handler (`NotImplemented`).
+///
+/// `home.put` has a handler, and it gets none: that would hold a second copy of
+/// its part, up to 10.7 MiB, for as long as the handler runs (g13 step 2).
+fn fallback_payload(cmd: &DaemonCommand) -> Option<Value> {
+    if matches!(cmd, DaemonCommand::HomePut(_)) {
+        return None;
+    }
+    serde_json::to_value(cmd).ok()
 }
 
 /// Map a [`HandlerError`] to a protocol error code string.
@@ -1537,6 +1564,225 @@ mod provisioning_target_tests {
             mock.events.try_recv().is_err(),
             "a request naming its caller reached the database"
         );
+    }
+
+    // ── Choices and uploads (g13 step 2) ────────────────────────────────
+
+    /// The call of the wire fixture, whose data is the base64 of `hello`.
+    fn home_put() -> Value {
+        let params: Value =
+            serde_json::from_str(include_str!("../testdata/home/put_call.json")).unwrap();
+        json!({"command":"home.put","params":params})
+    }
+
+    fn home_choose() -> Value {
+        let params: Value =
+            serde_json::from_str(include_str!("../testdata/home/choose_call.json")).unwrap();
+        json!({"command":"home.choose","params":params})
+    }
+
+    /// A user files dir with nothing in it, and the folder of `database` there.
+    fn user_files(database: &str) -> (tempfile::TempDir, UserFiles) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(dir.path(), database, limits).unwrap();
+        (dir, files)
+    }
+
+    fn holds_nothing(dir: &tempfile::TempDir) -> bool {
+        std::fs::read_dir(dir.path()).unwrap().next().is_none()
+    }
+
+    #[tokio::test]
+    async fn home_choose_and_put_land_only_in_the_own_database() {
+        let (dir, files) = user_files("other");
+        for request in [home_choose(), home_put()] {
+            let mut policy = own(Some("other"));
+            policy.user_files = Some(files.clone());
+            let error = refused(policy, Some("fixture"), request.clone()).await;
+            assert_eq!(
+                error,
+                "provisioning writes land only in this client's own database 'other'; \
+                 'fixture' is not it"
+            );
+            let error = refused(own(None), Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                "this client holds no database, so no provisioning write can land; \
+                 'fixture' was refused"
+            );
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn home_choose_and_put_are_refused_without_an_own_database() {
+        for request in [home_choose(), home_put()] {
+            for policy in [bident_only(), ConnectionPolicy::local_admin()] {
+                let error = refused(policy, Some("fixture"), request.clone()).await;
+                assert_eq!(error, NO_ACCOUNT);
+            }
+        }
+    }
+
+    /// An agent's entry has the tier `read`. The database and the folder are its
+    /// own here, so only the tier refuses.
+    #[tokio::test]
+    async fn home_choose_and_put_from_a_read_entry_touch_nothing() {
+        let (dir, files) = user_files("fixture");
+        for request in [home_choose(), home_put()] {
+            let mut policy = ConnectionPolicy::agent_only();
+            policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+            policy.user_files = Some(files.clone());
+            let error = refused(policy, Some("fixture"), request.clone()).await;
+            assert_eq!(
+                error,
+                "Agent session cannot invoke Provisioning-tier command on this endpoint"
+            );
+
+            let mut guided = own(Some("fixture"));
+            guided.guided_reading = true;
+            guided.user_files = Some(files.clone());
+            let error = refused(guided, Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                "guided reading permits proposals, not direct graph or ingestion writes"
+            );
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    /// Send `request` as the client `laptop` that owns the database `fixture`.
+    /// The database must not be asked.
+    async fn sent_by_the_owner(files: Option<UserFiles>, request: &Value) -> DaemonResponse {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        policy.user_files = files;
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert!(mock.events.try_recv().is_err(), "the database was asked");
+        resp
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_folder_and_a_request_cannot() {
+        let (dir, files) = user_files("fixture");
+        let (_other_dir, others) = user_files("other");
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+
+        // What a command built in-process holds is overwritten, also by nothing.
+        for given in [Some(files.clone()), None] {
+            policy.user_files = given.clone();
+            let params = home_put()["params"].take();
+            let mut params: crate::home::model::PutParams = serde_json::from_value(params).unwrap();
+            params.files = Some(others.clone());
+            let mut put = DaemonCommand::HomePut(params);
+            apply_transport_authority(&mut put, &policy);
+            assert!(matches!(&put, DaemonCommand::HomePut(p) if p.files == given));
+
+            let mut apply = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+                revision: 0,
+                ops: Vec::new(),
+                caller: None,
+                files: Some(others.clone()),
+            });
+            apply_transport_authority(&mut apply, &policy);
+            assert!(matches!(&apply, DaemonCommand::HomeApply(p) if p.files == given));
+        }
+        let mut choose = DaemonCommand::HomeChoose(crate::home::model::ChooseParams {
+            caller: Some("reader".to_string()),
+            ..Default::default()
+        });
+        apply_transport_authority(&mut choose, &policy);
+        assert!(matches!(
+            &choose,
+            DaemonCommand::HomeChoose(p) if p.caller.as_deref() == Some("laptop")
+        ));
+
+        for (mut request, field) in [
+            (home_put(), "files"),
+            (home_put(), "caller"),
+            (home_put(), "path"),
+            (home_choose(), "caller"),
+        ] {
+            request["params"][field] = json!("x");
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn an_upload_refusal_has_its_own_code() {
+        let resp = sent_by_the_owner(None, &home_put()).await;
+        assert_eq!(resp.error_code.as_deref(), Some("UPLOAD_REFUSED"));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("off: this endpoint keeps no copies of chosen files")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_another_database_is_refused_by_the_service_too() {
+        let (dir, others) = user_files("other");
+        let resp = sent_by_the_owner(Some(others), &home_put()).await;
+        assert_eq!(resp.error_code.as_deref(), Some("SERVICE_ERROR"));
+        assert!(holds_nothing(&dir));
+    }
+
+    /// serde repeats a value of the wrong type and a name it does not know, and
+    /// either can be a part of a file.
+    #[tokio::test]
+    async fn a_refused_put_repeats_nothing_of_what_was_sent() {
+        let (_dir, files) = user_files("fixture");
+        let bytes = "aGVsbG8gd29ybGQh".repeat(1_000);
+        let mut cases = Vec::new();
+        for field in ["offset", "size", "key", "sha256", "mtime", "data", "other"] {
+            let mut request = home_put();
+            request["params"][field] = json!(bytes);
+            cases.push(request);
+        }
+        for value in [json!([bytes]), json!({"x": bytes})] {
+            let mut request = home_put();
+            request["params"]["data"] = value;
+            cases.push(request);
+        }
+        let mut named = home_put();
+        named["params"][&bytes] = json!(1);
+        cases.push(named);
+        let mut bare = home_put();
+        bare["params"] = json!(bytes);
+        cases.push(bare);
+
+        for request in cases {
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            let shown = serde_json::to_string(&resp).unwrap();
+            assert!(!shown.contains("aGVsbG8"), "{:.300}", shown);
+            assert!(shown.len() < 500, "{} bytes", shown.len());
+        }
+    }
+
+    #[test]
+    fn no_second_copy_of_a_part_is_kept() {
+        let command = |request| serde_json::from_value::<DaemonCommand>(request).unwrap();
+        assert_eq!(fallback_payload(&command(home_put())), None);
+        let list = fallback_payload(&command(home_list())).unwrap();
+        assert_eq!(list["command"], "home.list");
     }
 }
 

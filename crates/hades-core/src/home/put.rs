@@ -94,9 +94,11 @@ struct Ask {
 /// making room: the part, and a sweep, 41 MiB (see `sweep`)     49   MiB
 /// ```
 ///
-/// No file is held whole. The request, and the copy of it that the service keeps,
-/// come on top. The database server holds at most what `home::choices` and one
-/// step of `covered::above` allow a query, 64 MiB.
+/// No file is held whole. The request as its transport hands it to the service
+/// comes on top, 10.7 MiB for a full part, and so does what the transport keeps of
+/// it besides. The service keeps no copy of its own. The database server holds at
+/// most what `home::choices` and one step of `covered::above` allow a query, 64
+/// MiB.
 ///
 /// The largest write is the stamp: four fields, under 250 bytes, on one row. Its
 /// body is under 3 KiB, with a name in which JSON writes each byte in six. Before

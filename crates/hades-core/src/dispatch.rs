@@ -1064,6 +1064,14 @@ pub enum DaemonCommand {
     /// Apply one batch of changes to the home folder map. Provisioning tier.
     #[serde(rename = "home.apply")]
     HomeApply(crate::home::model::ApplyParams),
+    /// Set and remove choices of what is read, and list them (g13 step 2).
+    /// Provisioning tier.
+    #[serde(rename = "home.choose")]
+    HomeChoose(crate::home::model::ChooseParams),
+    /// Take one part of a chosen file, or say whether its copy is held (g13 step
+    /// 2). Provisioning tier.
+    #[serde(rename = "home.put")]
+    HomePut(crate::home::model::PutParams),
 
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
@@ -1217,6 +1225,11 @@ impl DaemonCommand {
             Self::HomeList(_) => AccessTier::Agent,
             // It writes, and only the mapper of the database's owner sends it.
             Self::HomeApply(_) => AccessTier::Provisioning,
+            // What is read is the person's to decide, and so is what is sent. An
+            // agent's entry has the tier `read` and is refused both (g13 step 2).
+            // `home.choose` with nothing to change only lists, and stays here: an
+            // agent reads the choices as rows.
+            Self::HomeChoose(_) | Self::HomePut(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1335,6 +1348,8 @@ pub async fn dispatch(
         // ── Home map (g13 step 1) ──────────────────────────────────────
         DaemonCommand::HomeList(p) => crate::home::list(pool, p).await.map_err(Into::into),
         DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeChoose(p) => crate::home::choose(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomePut(p) => crate::home::put(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -8527,6 +8542,30 @@ mod tests {
             serde_json::to_value(&apply).unwrap()["command"],
             "home.apply"
         );
+    }
+
+    /// Both write, so an agent's entry, which has no provisioning, gets neither
+    /// (g13 step 2).
+    #[test]
+    fn the_choose_and_put_commands_have_their_wire_names_and_tiers() {
+        for (name, call) in [
+            (
+                "home.choose",
+                include_str!("../testdata/home/choose_call.json"),
+            ),
+            ("home.put", include_str!("../testdata/home/put_call.json")),
+        ] {
+            let params: Value = serde_json::from_str(call).unwrap();
+            let wire = serde_json::json!({"command": name, "params": params});
+            let cmd: DaemonCommand = serde_json::from_value(wire).unwrap();
+            assert!(matches!(
+                (name, &cmd),
+                ("home.choose", DaemonCommand::HomeChoose(_))
+                    | ("home.put", DaemonCommand::HomePut(_))
+            ));
+            assert_eq!(cmd.access_tier(), AccessTier::Provisioning);
+            assert_eq!(serde_json::to_value(&cmd).unwrap()["command"], name);
+        }
     }
 
     #[test]

@@ -19,6 +19,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Choosing what is read from the home folder, and taking the chosen files (g13 step
+  2). The daemon command `home.choose` sets, removes and lists choices on folders and
+  files, with file name patterns. `home.put` takes a chosen file in parts of at most
+  8 MiB, checks its SHA-256 and keeps one copy of it. A file that is not chosen is
+  refused before anything is written, with the new code `UPLOAD_REFUSED` and a
+  reason. Both are Provisioning tier, and are held only for a client with its own
+  database account, in its own database and folder. `home.list` with `chosen` pages
+  the chosen files and says of each whether its copy is held. A `gone` op of
+  `home.apply` also removes the file's copy, unless the row is kept and a choice
+  still covers it. See `docs/daemon-protocol.md`.
 - A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
   (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
   account has its own part of it, in which `db_figure` shows it the pictures.

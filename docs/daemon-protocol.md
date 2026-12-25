@@ -124,7 +124,7 @@ request content can elevate a connection above what its transport grants.
 | **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. `home.list` is one of them, and it reads only the map in the client's own database. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `home.apply`. Creating and filling a graph, and writing the home map. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `home.apply`, `home.choose`, `home.put`. Creating and filling a graph, writing the home map, choosing what is read from it, and sending the chosen files. |
 
 An `"agent"` session attempting an Internal or Admin command receives
 error code `ACCESS_DENIED`.
@@ -146,8 +146,8 @@ bounds:
   A network client with its own database account is held to that account's one
   database instead of the prefixes and creates none, and a database such a client
   owns is refused to every other network client (s34)
-- `home.apply` is held to the same own database, and no prefix opens it: see
-  [Commands — Home map](#commands--home-map) (g13 step 1)
+- `home.apply`, `home.choose` and `home.put` are held to the same own database, and
+  no prefix opens them: see [Commands — Home map](#commands--home-map) (g13)
 - an ingest path must exist and canonicalize to somewhere inside one of the
   permitted roots, so `..` and symlinks cannot walk out
 
@@ -222,8 +222,9 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` or `home.put` read the folders above its files, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
+| `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -713,17 +714,20 @@ its authored edge dangling; query the graph to inspect those links.
 
 The home map (g13 step 1) holds one row for each folder and each file of one
 user's home folder, in that user's own database. A row says where something is
-and what it looks like from outside. It holds no file content. The collections
-come from `config/schemas/home.yaml`, applied on the backend host. In a database
-without them, both commands fail with `NOT_FOUND` and a message that starts with
+and what it looks like from outside. It holds no file content. Choices on the rows
+say which files are read, and the endpoint keeps copies of chosen files on its own
+disk, outside the database (g13 step 2). The collections come from
+`config/schemas/home.yaml`, applied on the backend host. In a database without
+them, the commands fail with `NOT_FOUND` and a message that starts with
 `this database holds no home map collections`.
 
 **Who reaches a map.** Only a network client with its own database account, and
 only in that account's one database. The access tier is checked first, so a
-connection without provisioning gets the tier refusal for `home.apply`. The
-other refusals are `ACCESS_DENIED` too, and none of them reads the database:
+connection without provisioning gets the tier refusal for `home.apply`,
+`home.choose` and `home.put`. The other refusals are `ACCESS_DENIED` too. None of
+them reads the database or touches the disk:
 
-| The connection | `home.list` | `home.apply` |
+| The connection | `home.list` | `home.apply`, `home.choose`, `home.put` |
 |----------------|-------------|--------------|
 | No database account of its own, the local socket included | `the home map is held only for a client with its own database account, and this connection has none` | the same text |
 | An account that holds no database | `this client holds no database, so it holds no home map` | `this client holds no database, so no provisioning write can land; '{name}' was refused` |
@@ -733,12 +737,13 @@ The MCP endpoint finds the database of an account client before this check, and
 refuses the last two cases there in its own words, which
 [mcp-deployment.md](mcp-deployment.md) gives.
 
-On a guided-reading endpoint `home.apply` is refused with `guided reading permits
+On a guided-reading endpoint those three are refused with `guided reading permits
 proposals, not direct graph or ingestion writes`.
 
 A field in `params` that is not listed below, or a value of another type, fails
-the parse of the request, with the code `UNKNOWN_COMMAND`. The ops of a batch are
-read later and have refusals of their own.
+the parse of the request, with the code `UNKNOWN_COMMAND`. For `home.put` the
+message is one fixed text, because what was sent can be the content of a file. The
+ops of a batch are read later and have refusals of their own.
 
 ### `home.list` (Agent)
 
@@ -757,13 +762,15 @@ One page of the stored map. It takes no lock and writes nothing.
 | `from`       | `string` | null    | A time or the start of one, included. It bounds the date that `date_field` names |
 | `to`         | `string` | null    | A time or the start of one, not included. It bounds the date that `date_field` names |
 | `paths`      | `bool`   | true    | `false` leaves `path` out of every row and saves the queries that make it |
+| `chosen`     | `bool`   | false   | `true` gives only the present files that a choice covers, each with `upload` (g13 step 2) |
 | `limit`      | `u32`    | 1000    | Rows in a page, 1 to 2,000 |
 | `cursor`     | `string` | null    | The `next` of the page before |
 
 A call with neither `folder` nor `path` pages the whole map, with or without
 `below`. The home folder's own row is in no page. Rows that are gone are listed
 too, with `present` false. A `path` leads only through present rows. A `path`
-that names a file gives that one row, whatever the filters say.
+that names a file gives that one row, whatever the filters say. Only `chosen`
+still counts there: a file that no choice covers gives an empty page.
 
 ```jsonc
 {
@@ -819,6 +826,20 @@ that names a file gives that one row, whatever the filters say.
   so it can hold fewer rows than `limit` while `next` is set. The first row is
   always in the page.
 - `limits` are the most ops of one `home.apply` batch and the largest `limit`.
+- With `chosen: true` each row also has `upload`, which says what `home.put` would
+  do with the file:
+
+  | `upload`    | Meaning |
+  |-------------|---------|
+  | `kept`      | A copy is held of the size and the `mtime` that the map shows |
+  | `wanted`    | No copy of what the map shows is held |
+  | `not_taken` | The file is chosen and never uploaded. `why` holds the reason |
+
+  `why` is on no other row. It is `link` for a link, `media` for sound and video,
+  and `unrouted` for a file that no ingest pipeline claims. In a repository, a file
+  of up to 1 MiB is taken although no pipeline claims it.
+- The choices are applied after a page is read. So a page with `chosen` can hold
+  few rows or none while `next` is set.
 
 Before the first batch, a call with neither `folder` nor `path`, and one with
 `folder: "root"` or `path: ""`, gives an empty page at revision 0.
@@ -839,6 +860,9 @@ Before the first batch, a call with neither `folder` nor `path`, and one with
 | `from` or `to` of more than 30 bytes | `INVALID_PARAMS` | `invalid parameter '{name}': a time holds at most 30 bytes` |
 | A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
 | The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
+| `chosen` with `kind: "folder"` | `INVALID_PARAMS` | `invalid parameter 'chosen': chosen is about files` |
+| `chosen`, and the map changed under each of three readings of the folders above the files | `CONFLICT` | `the map changed each time the folders above a file were read` |
+| `chosen`, and a stored choice breaks the rules of `home.choose` | `SERVICE_ERROR` | `service error: home_choices holds a row that home_choose does not write: {key}` |
 
 ### `home.apply` (Provisioning)
 
@@ -893,6 +917,9 @@ What follows from an op:
 - `gone` removes the row of a `mapped` file, and of a folder that no row names
   as its parent. Another row is kept with `present` false and `gone_at`, and its
   place is free for another row.
+- A `gone` op also removes the kept copy of its file, after the batch is stored,
+  unless the row is kept and a choice still covers it (g13 step 2). When that
+  fails, the batch stands, the reply says nothing of it, and the daemon logs it.
 
 ```json
 {"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
@@ -962,6 +989,152 @@ holds `transaction commit outcome uncertain`. The other is `INTERNAL` with
 `request timed out`, when the commit was already sent. The `revision` of a
 `home.list` page shows whether the map moved on.
 
+### `home.choose` (Provisioning)
+
+Set and remove the choices of what is read, all of them or none, and list the
+choices held (g13 step 2). A call with neither `set` nor `remove` changes nothing.
+
+| Param    | Type    | Default | Description |
+|----------|---------|---------|-------------|
+| `set`    | `array` | `[]`    | Choices to store: `{"node", "rule", "patterns"}`. A choice replaces the one of the same node and rule |
+| `remove` | `array` | `[]`    | Choices to remove: `{"node", "rule"}`. Without `rule`, both choices of the node. One that is not held changes nothing |
+
+`node` is the key of a folder or a file, or `root` for the home folder. `rule` is
+`include` or `exclude`. `patterns` may be left out, and only a choice on a folder
+holds any. One call holds at most 100 entries in both lists together, and what it
+removes goes before what it sets. The name of the client is taken from the
+connection and stored as `set_by`.
+
+**Which files are chosen.** The nearest place at or above a file that has something
+to say about its name decides:
+
+- An `exclude` that applies there takes the file out, also when an `include` stands
+  at the same place.
+- Otherwise an `include` there decides alone: the file is chosen when it applies,
+  and not chosen when it does not.
+- An `exclude` that does not apply says nothing, and the next place above is asked.
+- A file for which no place decides is not chosen.
+
+A choice without patterns applies to every name. One with patterns applies to a name
+that matches one of them: `*` is any run of characters, `?` is one character, and
+letter case is ignored.
+
+```json
+{
+  "choices": [
+    {
+      "node": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "rule": "include",
+      "patterns": ["*.pdf", "*.md"],
+      "kind": "folder",
+      "path": "café projects",
+      "present": true,
+      "set_at": "2026-12-24T10:11:12.123456789Z"
+    }
+  ],
+  "more": false
+}
+```
+
+`choices` is in the order of `node` and then `rule`. An entry has no `path` where
+`home.list` would give the row none. `more` is true when the list was cut because it
+passes 1 MiB. A choice whose row has left the map covers nothing. It is not listed,
+and the next call that changes something drops it.
+
+This command removes no kept copy. The copy of a file that is no longer chosen is
+removed later, by a sweep of `home.put` or by a `gone` op of `home.apply`.
+
+A refusal has the code `INVALID_PARAMS` and the message `invalid parameter '{list}':
+{reason}. Nothing was changed`, where `{list}` is `set` or `remove`:
+
+| `{list}` | `{reason}` |
+|----------|------------|
+| `set`, for both lists | `one call holds at most 100 choices and this one holds {count}` |
+| both  | `a node is a row key of the home map, or root` |
+| `set` | `one choice holds at most 16 patterns` |
+| `set` | `a pattern is 1 to 64 bytes and holds no slash and no control character` |
+| `set` | `node {node} is set twice with one rule` |
+| `set` | `node {node} is not a present row of the home map` |
+| `set` | `a choice on a file holds no patterns` |
+| `set` | `folder {node} is closed, and the map holds nothing inside it` |
+| `set` | `one map holds at most 500 choices and this one would hold {held}` |
+
+A stored choice that breaks these rules gives `SERVICE_ERROR`, as for `home.list`
+with `chosen`. The list is read after the change is stored. When only that fails, the
+message starts with `the choices were changed as asked, and only the list of them
+could not be read`. The locks, and the two failures that leave the outcome unknown,
+are as for `home.apply`.
+
+### `home.put` (Provisioning)
+
+Take one part of a chosen file, or say whether its copy is held (g13 step 2). The
+params have no field for a path or a folder. The folder of the copies comes from the
+connection, and a file is named by the key of its row.
+
+| Param    | Type     | Default  | Description |
+|----------|----------|----------|-------------|
+| `key`    | `string` | required | The key of the file's row |
+| `sha256` | `string` | required | The SHA-256 of the whole file, 64 lowercase hex characters |
+| `size`   | `u64`    | required | The size of the whole file, as the map holds it |
+| `mtime`  | `string` | required | The time of the file, as the map holds it |
+| `offset` | `u64`    | 0        | Where `data` starts in the file. Only together with `data` |
+| `data`   | `string` | null     | One part of the file in base64 with padding, 1 byte to 8 MiB before encoding |
+
+**Without `data`** the call asks for the copy. It is held when the bytes under that
+key have that size and hash. When they do not, and another copy of the same user has
+them, they are copied from it and nothing has to be sent. An empty file is written by
+this call.
+
+**With `data`** the parts are sent in order, each at the `offset` where the one
+before ended. A part at 0 starts the upload over. With the last part the endpoint
+hashes the whole file, and puts it in place of the copy held before only when the hash
+is the one named. Until then that copy stays.
+
+```json
+{"key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75", "held": true, "received": 5, "part_bytes": 8388608}
+```
+
+- `held` says whether the whole copy is in place.
+- `received` is how many bytes of the file have arrived: `size` when it is held, and
+  0 after a call without `data` when it is not.
+- `part_bytes` is the largest part, before encoding.
+
+One copy is held for each file. The row then has `content_hash`, `hashed_size`,
+`hashed_mtime` and `kept_at`. Its `state` does not change, because nothing was read.
+
+When the first part finds no room, copies that no choice covers are removed for up to
+10 seconds, with unfinished uploads older than one hour, and the part is tried once
+more.
+
+A value of the right type and the wrong shape gives `INVALID_PARAMS`, and the message
+does not repeat it. A file that is not taken gives `UPLOAD_REFUSED`. The message
+starts with one of these reasons, then `: `. None of them names the folder on the
+backend:
+
+| Reason          | Meaning |
+|-----------------|---------|
+| `off`           | This endpoint keeps no copies |
+| `not_mapped`    | No file with this key is in the map |
+| `gone`          | The file is gone from the home folder, as the map has it |
+| `not_chosen`    | No choice covers the file |
+| `not_taken`     | The file is chosen and never uploaded. The message ends with `(link)`, `(media)` or `(unrouted)`, as `why` in `home.list` |
+| `too_large`     | `size` is over the endpoint's limit for one file |
+| `changed`       | The map holds another size or time for the file, or its row changed while the file was sent |
+| `out_of_order`  | The part does not start where the upload ends. The message says how many bytes are there |
+| `hash_mismatch` | The bytes received do not hash to `sha256`. None were kept |
+| `quota`         | The user's copies are at the most bytes or the most files held for one user |
+| `no_space`      | The disk is at the reserve that the endpoint keeps free |
+| `busy`          | Another upload of the same user was still being written after 10 seconds |
+| `unavailable`   | The user's folder on the backend is not usable. The daemon's log has the cause |
+
+Whether the file is chosen is checked before the disk is touched, and again when the
+call has the folder to itself. A call refused by the first check makes no folder and
+writes nothing.
+
+A call can also fail with `CONFLICT`, when the map changed under each of three readings
+of the folders above the file, and with `SERVICE_ERROR`, when a stored choice breaks
+the rules of `home.choose`.
+
 ### What the map stores
 
 | Collection            | One row for |
@@ -969,6 +1142,7 @@ holds `transaction commit outcome uncertain`. The other is `INTERNAL` with
 | `home_folders`        | each folder, and the home folder itself under the key `root` |
 | `home_files`          | each file, links included |
 | `home_contains_edges` | each folder or file, under the same key: the edge from its folder to it |
+| `home_choices`        | each choice, under the key `<node>-<rule>`, with `node`, `rule`, `patterns`, `set_at` and `set_by` |
 
 The fields of a folder or file row:
 
@@ -987,6 +1161,8 @@ The fields of a folder or file row:
 | `ext`        | files | the extension of the name in lower case without its dot, `""` when there is none |
 | `route`      | files | the ingest pipeline its name selects: `code`, `document` or `unrouted` |
 | `state`      | files | `mapped`, `current`, `drifted` or `gone` |
+| `content_hash`, `hashed_size`, `hashed_mtime` | files that were uploaded | the `sha256`, `size` and `mtime` of the last `home.put` that answered `held: true`. They stay when the copy is removed |
+| `kept_at`    | files with a kept copy | the time of that answer. It is taken off before the copy is replaced or removed |
 | `revision`, `applied_at`, `applied_by` | `root` | the map revision, and the time and client of the last batch that raised it |
 
 A field that these commands do not know, such as one that a reading of the file

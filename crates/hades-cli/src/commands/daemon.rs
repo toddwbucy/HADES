@@ -1342,6 +1342,73 @@ mod tests {
         );
     }
 
+    /// g13 step 2: a part of a file is in the request, and no line of the log at
+    /// `info` or above holds it, whatever becomes of the request. It stands here
+    /// because `hades-core` has no subscriber to read the log with.
+    #[tokio::test]
+    async fn no_log_line_holds_what_an_upload_sent() {
+        use hades_core::home::files::FileLimits;
+        use mcp_server::protocol_tests::LogLines;
+        use std::os::unix::fs::PermissionsExt;
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogLines(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in `mcp_protocol_tests`: with one subscriber alone, another test's
+        // thread could decide that a line is off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::info!("the log is read");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1_000,
+            reserve: 0,
+        };
+        let mut policy = ConnectionPolicy::agent_with_provisioning(Default::default());
+        policy.caller = Some("laptop".into());
+        policy.database_scope = service::DatabaseScope::Own(Some("fixture".into()));
+        policy.user_files = UserFiles::for_database(dir.path(), "fixture", limits);
+
+        let good: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hades-core/testdata/home/put_call.json"
+        ))
+        .unwrap();
+        let with = |field: &str, value: &str| {
+            let mut params = good.clone();
+            params[field] = value.into();
+            params
+        };
+        for (params, code) in [
+            // The database holds no such row.
+            (good.clone(), "UPLOAD_REFUSED"),
+            (with("offset", "aGVsbG8="), "UNKNOWN_COMMAND"),
+            (with("aGVsbG8=", "x"), "UNKNOWN_COMMAND"),
+            (with("data", "aGVsbG8"), "INVALID_PARAMS"),
+        ] {
+            let nothing = serde_json::json!({"result":[null],"hasMore":false});
+            let mock = cursor_mock::Mock::new(vec![cursor_mock::Reply::page(nothing)]).await;
+            let request = serde_json::json!({"command": "home.put", "params": params});
+            let resp = service::handle_request(
+                &mock.pool,
+                &HadesConfig::with_database("fixture"),
+                policy.clone(),
+                &serde_json::to_vec(&request).unwrap(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(resp.error_code.as_deref(), Some(code), "{resp:?}");
+        }
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("the log is read"));
+        assert!(!logged.contains("aGVsbG8"), "{logged}");
+    }
+
     #[tokio::test]
     async fn test_frame_roundtrip() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
