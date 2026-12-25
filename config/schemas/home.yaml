@@ -13,6 +13,7 @@
 #   the mapper   home_folders, home_files, home_contains_edges
 #   the user     home_choices
 #   ingest       home_reading_edges, and the code and document collections
+#   a saved workspace   saved_workspaces, saved_holds_edges, saved_workspace_embeddings
 #
 # The code layer is a copy of `codebase.yaml`, because a schema file has no
 # include. A test in `schema_apply.rs` fails when the two copies differ.
@@ -74,6 +75,17 @@ collections:
     type: edge
   - name: home_reading_edges
     type: edge
+  # An authored note is an end of a saved workspace. The workspace store makes
+  # the graph `notes` around this collection when it finds it empty (g12).
+  - name: notes_nodes
+    type: document
+  # Saved workspaces (g12 step 1). Only a commit of a save writes them.
+  - name: saved_workspaces
+    type: document
+  - name: saved_workspace_embeddings
+    type: document
+  - name: saved_holds_edges
+    type: edge
 
 edge_definitions:
   - name: codebase_defines_edges
@@ -100,6 +112,10 @@ edge_definitions:
     from_collections: [home_files]
     to_collections: [documents, codebase_files]
     description: "A mapped file was read into this document or code file."
+  - name: saved_holds_edges
+    from_collections: [saved_workspaces]
+    to_collections: [documents, codebase_files, codebase_symbols, home_files, home_folders, notes_nodes, saved_workspaces]
+    description: "A saved workspace holds an item."
 
 named_graphs:
   - name: codebase_graph
@@ -112,6 +128,9 @@ named_graphs:
   - name: home_map
     edges: [home_contains_edges, home_reading_edges]
     description: "The home folder, its files, and what was read from them."
+  - name: workspace_graph
+    edges: [saved_holds_edges]
+    description: "Saved workspaces and what each one holds."
 
 relation_order:
   - codebase_defines_edges

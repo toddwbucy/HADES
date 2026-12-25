@@ -1261,4 +1261,33 @@ edge_definitions:
         assert_eq!(trained.relation_order[..4], code.relation_order);
         assert_eq!(trained.relation_order[4..], MAP);
     }
+
+    #[test]
+    fn home_yaml_holds_the_saved_workspace_layer() {
+        // No code makes the layer, so a name that differs between this file and
+        // the commit of a save would show only at a user's first save (g12).
+        use crate::workspace::{SAVED_EDGES, SAVED_GRAPH, SAVED_NODES, SAVED_VECTORS};
+        let home = parse(HOME_YAML).unwrap();
+
+        for (name, kind) in [
+            (SAVED_NODES, CollectionType::Document),
+            (SAVED_VECTORS, CollectionType::Document),
+            (SAVED_EDGES, CollectionType::Edge),
+        ] {
+            let got = home.collections.iter().find(|c| c.name == name);
+            let got = got.unwrap_or_else(|| panic!("home.yaml lacks collection '{name}'"));
+            assert_eq!(got.collection_type, kind, "{name}");
+        }
+
+        let holds = home.edge_definitions.iter().find(|e| e.name == SAVED_EDGES);
+        let holds = holds.expect("the edge of a save is defined");
+        assert_eq!(holds.from_collections, [SAVED_NODES]);
+
+        let graph = home.named_graphs.iter().find(|g| g.name == SAVED_GRAPH);
+        let graph = graph.expect("the graph of saves is declared");
+        assert_eq!(graph.edges, [SAVED_EDGES]);
+
+        // A place in the list is a relation's id in a trained model for good.
+        assert!(!home.relation_order.iter().any(|r| r == SAVED_EDGES));
+    }
 }

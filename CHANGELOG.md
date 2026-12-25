@@ -19,6 +19,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `config/schemas/home.yaml` declares saved workspaces (g12): the collections
+  `saved_workspaces`, `saved_holds_edges` and `saved_workspace_embeddings`, and
+  the graph `workspace_graph`. It also declares `notes_nodes`, because a note can
+  be an item of a save. No operation writes them yet, and `relation_order` is
+  unchanged. A database made from an earlier copy of the file gets them from
+  `hades --db <database> schema apply config/schemas/home.yaml --force`, which
+  skips the collections and graphs that exist and writes only `hades_schema`
+  rows.
 - A workspace shows `saved` and `changed_since_save` (g12), in `list` and in
   `state`: what its last save left, and whether a rename or a change of an item
   or a note came after what that save holds. Pins, proposals, a discard and a
