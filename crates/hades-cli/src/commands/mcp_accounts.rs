@@ -71,7 +71,11 @@ impl AccountSet {
                      is set: give --mcp-users-dir or HADES_MCP_USERS_DIR"
                 )
             })?;
-            let password = read_password(name, &dir.join(format!("{user}.password")))?;
+            let password = read_secret_file(
+                &format!("MCP client '{name}'"),
+                &dir.join(format!("{user}.password")),
+                0o007,
+            )?;
             let account = Account {
                 user: user.clone(),
                 password,
@@ -108,30 +112,42 @@ impl AccountSet {
     }
 }
 
-/// The password in `path`, for the client called `name`.
-fn read_password(name: &str, path: &Path) -> Result<Password> {
-    let at = || format!("MCP client '{name}': password file {}", path.display());
+/// The password in `path`, which belongs to `owner`: a client here, or the
+/// ArangoDB root user in `hades user` (s35). A file with any permission in
+/// `forbidden_mode` is refused: `0o007` lets the group read it, `0o077` does not.
+pub(crate) fn read_secret_file(owner: &str, path: &Path, forbidden_mode: u32) -> Result<Password> {
+    let at = || format!("{owner}: password file {}", path.display());
     let file = match open_password_file(path) {
         Ok(Some(file)) => file,
         Ok(None) => anyhow::bail!("{} is not a regular file", at()),
         Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!("{} is missing", at()),
         Err(e) => return Err(e).with_context(|| format!("{} cannot be read", at())),
     };
-    password_from(name, path, file)
+    password_from(owner, path, forbidden_mode, file)
 }
 
 /// The password in `file`, which was opened from `path`. Every check and the
 /// read go through the handle, and `path` is only named in messages: a file
 /// put under that name after the open is never looked at (s34).
-fn password_from(name: &str, path: &Path, mut file: File) -> Result<Password> {
-    let at = || format!("MCP client '{name}': password file {}", path.display());
+fn password_from(
+    owner: &str,
+    path: &Path,
+    forbidden_mode: u32,
+    mut file: File,
+) -> Result<Password> {
+    let at = || format!("{owner}: password file {}", path.display());
     let meta = file
         .metadata()
         .with_context(|| format!("{} cannot be read", at()))?;
     anyhow::ensure!(meta.is_file(), "{} is not a regular file", at());
+    let rule = if forbidden_mode & 0o070 == 0 {
+        "is readable by others: remove every permission for others (mode 0640)"
+    } else {
+        "is readable by group or others: remove every permission for both (mode 0600)"
+    };
     anyhow::ensure!(
-        meta.permissions().mode() & 0o007 == 0,
-        "{} is readable by others: remove every permission for others (mode 0640)",
+        meta.permissions().mode() & forbidden_mode == 0,
+        "{} {rule}",
         at()
     );
     let mut password = String::new();
@@ -293,7 +309,7 @@ mod tests {
         let other = dir.path().join("other.password");
         let file = File::open(&path).unwrap();
         std::fs::rename(&other, &path).unwrap();
-        let password = password_from("alpha", &path, file).unwrap();
+        let password = password_from("MCP client 'alpha'", &path, 0o007, file).unwrap();
         assert_eq!(password.expose(), "s3cret-value");
         // The other way round: a good file under the name does not vouch for
         // an open one that others can read.
@@ -301,7 +317,10 @@ mod tests {
         std::fs::write(&other, "s3cret-value\n").unwrap();
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::rename(&other, &path).unwrap();
-        let m = format!("{:#}", password_from("alpha", &path, file).unwrap_err());
+        let m = format!(
+            "{:#}",
+            password_from("MCP client 'alpha'", &path, 0o007, file).unwrap_err()
+        );
         assert!(m.contains("readable by others"), "{m}");
         assert!(!m.contains("swapped-in"), "{m}");
     }
@@ -318,11 +337,14 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o640) }, 0);
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = send.send(format!("{:#}", read_password("alpha", &path).unwrap_err()));
+            let _ = send.send(format!(
+                "{:#}",
+                read_secret_file("MCP client 'alpha'", &path, 0o007).unwrap_err()
+            ));
         });
         let m = receive
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("read_password waited on a FIFO");
+            .expect("read_secret_file waited on a FIFO");
         assert!(m.contains("is not a regular file"), "{m}");
     }
 
