@@ -234,7 +234,7 @@ impl<B: UserBackend> Admin<'_, B> {
     ///
     /// A transfer that stopped before the mark leaves its target with `rw`.
     /// When the database then goes elsewhere, no file says so any more, and
-    /// only the grants show it. A grant on `*`, or `rw` on `_system`, opens the
+    /// only the grants show it. A `ro` or `rw` on `*` or on `_system` opens the
     /// database too, and an explicit `none` there is what closes it (s35).
     pub(crate) async fn others_with_access(
         &self,

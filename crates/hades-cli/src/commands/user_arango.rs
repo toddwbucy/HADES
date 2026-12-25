@@ -695,22 +695,42 @@ pub(crate) enum Reach {
     Own(Grant),
     /// The one on `*`.
     Default(Grant),
-    /// `rw` on `_system`.
-    System,
+    /// The one on `_system`, `ro` as well as `rw`.
+    System(Grant),
 }
 
-/// How an account with these grants reaches `database`, or `None` when it does
-/// not. Only without an explicit grant there do the other two count, so an
-/// explicit `none` always closes it: `server_an_explicit_none_wins_over_the_default_grant`
-/// and the contract walk pin that.
-pub(crate) fn reach(grants: &BTreeMap<String, Grant>, database: &str) -> Option<Reach> {
-    match (holds(grants, database), holds(grants, EVERY_DATABASE)) {
-        (Grant::Unset, Grant::Rw) => Some(Reach::Default(Grant::Rw)),
-        // Named before a `ro` on `*`, because it gives more.
-        (Grant::Unset, _) if holds(grants, SYSTEM) == Grant::Rw => Some(Reach::System),
-        (Grant::Unset, Grant::Ro) => Some(Reach::Default(Grant::Ro)),
-        (own, _) => gives_access(own).then_some(Reach::Own(own)),
+/// Through which grant an account gets into a database, or `None` when it does
+/// not: from its explicit grant there, the one on `*` and the one on `_system`.
+///
+/// The explicit grant decides alone, so an explicit `none` always closes the
+/// database. Without one, the account gets the higher of the other two:
+///
+/// | `_system` | `*` unset | `*` none | `*` ro | `*` rw |
+/// | --- | --- | --- | --- | --- |
+/// | unset | none | none | ro | rw |
+/// | none | none | none | ro | rw |
+/// | ro | ro | ro | ro | rw |
+/// | rw | rw | rw | rw | rw |
+///
+/// ArangoDB 3.12 gave these answers, and
+/// `server_what_an_account_reaches_without_its_own_grant` holds it to them. When
+/// both give the same level, the one on `*` is named.
+///
+/// This is the only place with the rule. The tests' fake uses it too (s35).
+fn access(own: Grant, every: Grant, system: Grant) -> Option<Reach> {
+    match (own, every, system) {
+        (Grant::Unset, Grant::Rw, _) => Some(Reach::Default(Grant::Rw)),
+        (Grant::Unset, _, Grant::Rw) => Some(Reach::System(Grant::Rw)),
+        (Grant::Unset, Grant::Ro, _) => Some(Reach::Default(Grant::Ro)),
+        (Grant::Unset, _, Grant::Ro) => Some(Reach::System(Grant::Ro)),
+        (own, _, _) => gives_access(own).then_some(Reach::Own(own)),
     }
+}
+
+/// How an account with these grants reaches `database`, by [`access`].
+pub(crate) fn reach(grants: &BTreeMap<String, Grant>, database: &str) -> Option<Reach> {
+    let grant = |on| holds(grants, on);
+    access(grant(database), grant(EVERY_DATABASE), grant(SYSTEM))
 }
 
 #[cfg(test)]
@@ -725,10 +745,9 @@ pub(crate) mod testing {
     /// ArangoDB in memory. What it does is what the contract walk in this
     /// file's tests shows the server doing.
     ///
-    /// Access through `rw` on `*` is pinned by
-    /// `server_an_explicit_none_wins_over_the_default_grant`. What no test pins,
-    /// so this fake's answer is unproven: access through `ro` on `*`, and `*` =
-    /// `none` beside `rw` on `_system`, which gives access here.
+    /// Who gets into a database is the rule of the command itself, [`access`].
+    /// `server_what_an_account_reaches_without_its_own_grant` measures the
+    /// server's answers for every pair of grants on `_system` and `*`.
     pub struct FakeArango(RefCell<State>);
 
     #[derive(Default)]
@@ -756,16 +775,10 @@ pub(crate) mod testing {
             self.grants.get(&key).copied().unwrap_or(Grant::Unset)
         }
 
-        /// The grant with that name, else the default one. `rw` on `_system`
-        /// is `rw` on every database without a grant of its own (g7).
+        /// By [`access`], at either level.
         fn has_access(&self, account: &str, database: &str) -> bool {
-            match self.grant(account, database) {
-                Grant::Unset => {
-                    gives_access(self.grant(account, EVERY_DATABASE))
-                        || self.grant(account, SYSTEM) == Grant::Rw
-                }
-                grant => gives_access(grant),
-            }
+            let grant = |on| self.grant(account, on);
+            access(grant(database), grant(EVERY_DATABASE), grant(SYSTEM)).is_some()
         }
 
         /// A new and empty database, in place of one with that name.
@@ -2267,7 +2280,7 @@ mod tests {
             listed: "unset".into(),
             read: pair("ok", "ok"),
             write: pair("refused", "NotFound:404:1203"),
-            code: "none".into(),
+            code: "system:ro".into(),
             asked: 2,
         };
         let after = Probe {
@@ -2279,7 +2292,7 @@ mod tests {
         assert_eq!(
             probe_line(Grant::Ro, Grant::None, &before, &after),
             "PROBE reach: _system=ro *=none | reported=ro listed=unset read=ok/ok \
-             write=refused/NotFound:404:1203 code=none | after none: reported=none \
+             write=refused/NotFound:404:1203 code=system:ro | after none: reported=none \
              read=refused/refused | asked=2+1"
         );
         let failed = |status| ArangoError::Http {
@@ -2290,6 +2303,124 @@ mod tests {
             assert_eq!(answer(Err(failed(status))), want);
         }
         assert_eq!(answer(Ok(Value::Null)), "ok");
+    }
+
+    /// The rows and the columns of [`MEASURED`], in this order.
+    const GRANTS: [Grant; 4] = [Grant::Unset, Grant::None, Grant::Ro, Grant::Rw];
+
+    /// What ArangoDB 3.12 gives an account on a database where it has no grant
+    /// of its own. A row for each grant on `_system`, a column for each on `*`.
+    /// Measured on a server, and not derived from the code (s35).
+    const MEASURED: [[Grant; 4]; 4] = [
+        [Grant::None, Grant::None, Grant::Ro, Grant::Rw],
+        [Grant::None, Grant::None, Grant::Ro, Grant::Rw],
+        [Grant::Ro, Grant::Ro, Grant::Ro, Grant::Rw],
+        [Grant::Rw, Grant::Rw, Grant::Rw, Grant::Rw],
+    ];
+
+    /// All sixteen: the grant on `_system`, the one on `*`, and the level.
+    fn measured() -> impl Iterator<Item = (Grant, Grant, Grant)> {
+        GRANTS.into_iter().zip(MEASURED).flat_map(|(system, row)| {
+            let row = GRANTS.into_iter().zip(row);
+            row.map(move |(every, level)| (system, every, level))
+        })
+    }
+
+    /// `none`, or the kind of the grant and its level.
+    fn reach_text(reach: Option<Reach>) -> String {
+        match reach {
+            None => "none".into(),
+            Some(Reach::Own(grant)) => format!("own:{grant}"),
+            Some(Reach::Default(grant)) => format!("default:{grant}"),
+            Some(Reach::System(grant)) => format!("system:{grant}"),
+        }
+    }
+
+    /// The level in a [`reach_text`].
+    fn level_of(text: &str) -> &str {
+        text.rsplit(':').next().unwrap()
+    }
+
+    #[test]
+    fn the_rule_gives_what_arangodb_gives() {
+        let mut wrong = Vec::new();
+        for (system, every, level) in measured() {
+            let mut grants = BTreeMap::from([
+                (SYSTEM.to_string(), system),
+                (EVERY_DATABASE.to_string(), every),
+            ]);
+            let got = reach_text(reach(&grants, "kb"));
+            if level_of(&got) != level.to_string() {
+                wrong.push(format!("_system={system} *={every}: {got}, not {level}"));
+            }
+            grants.insert("kb".into(), Grant::None);
+            assert_eq!(reach(&grants, "kb"), None, "_system={system} *={every}");
+            // A grant of its own decides alone, also a lower one.
+            grants.insert("kb".into(), Grant::Ro);
+            assert_eq!(reach(&grants, "kb"), Some(Reach::Own(Grant::Ro)));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The one on `*` is named when both give the same.
+        for grant in [Grant::Ro, Grant::Rw] {
+            let same = access(Grant::Unset, grant, grant);
+            assert_eq!(same, Some(Reach::Default(grant)));
+        }
+    }
+
+    /// Whether the server's answers are the ones of the table, and the rule of
+    /// the command gives the same level as the server reports.
+    fn agrees(level: Grant, before: &Probe, after: &Probe) -> bool {
+        let all = |answers: &[String; 2], allowed: bool| {
+            let want = if allowed { "ok" } else { "refused" };
+            answers.iter().all(|answer| answer == want)
+        };
+        before.reported == level.to_string()
+            && before.listed == "unset"
+            && all(&before.read, gives_access(level))
+            && all(&before.write, level == Grant::Rw)
+            && level_of(&before.code) == before.reported
+            && closed(after)
+    }
+
+    /// Whether the explicit `none` closed the database.
+    fn closed(after: &Probe) -> bool {
+        after.reported == "none" && after.read.iter().all(|read| read == "refused")
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_tables_is_found() {
+        let pair = |answer: &str| [answer.to_string(), answer.to_string()];
+        let before = Probe {
+            reported: "ro".into(),
+            listed: "unset".into(),
+            read: pair("ok"),
+            write: pair("refused"),
+            code: "system:ro".into(),
+            asked: 2,
+        };
+        let after = Probe {
+            reported: "none".into(),
+            read: pair("refused"),
+            ..Probe::default()
+        };
+        assert!(agrees(Grant::Ro, &before, &after));
+        for level in [Grant::None, Grant::Rw] {
+            assert!(!agrees(level, &before, &after), "{level}");
+        }
+        let changes: [fn(&mut Probe, &mut Probe); 7] = [
+            |before, _| before.reported = "rw".into(),
+            |before, _| before.listed = "ro".into(),
+            |before, _| before.read[1] = "refused".into(),
+            |before, _| before.write[0] = "ok".into(),
+            |before, _| before.code = "none".into(),
+            |_, after| after.reported = "ro".into(),
+            |_, after| after.read[0] = "ok".into(),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let (mut before, mut after) = (before.clone(), after.clone());
+            change(&mut before, &mut after);
+            assert!(!agrees(Grant::Ro, &before, &after), "change {n}");
+        }
     }
 
     /// Root's collection in the probed database, and its one document.
@@ -2313,12 +2444,7 @@ mod tests {
         let (listed, code) = match arango.explicit_grants(account).await {
             Ok(grants) => (
                 holds(&grants, database).to_string(),
-                match reach(&grants, database) {
-                    None => "none".into(),
-                    Some(Reach::Own(grant)) => format!("own:{grant}"),
-                    Some(Reach::Default(grant)) => format!("default:{grant}"),
-                    Some(Reach::System) => "system".into(),
-                },
+                reach_text(reach(&grants, database)),
             ),
             Err(_) => ("error".into(), "error".into()),
         };
@@ -2354,18 +2480,15 @@ mod tests {
         }
     }
 
-    /// Measures what an account without a grant of its own on a database
-    /// reaches there, for every pair of grants on `_system` and `*`.
+    /// What an account without a grant of its own on a database reaches there,
+    /// for every pair of grants on `_system` and `*`: the answers of
+    /// [`MEASURED`], and [`reach`] gives the same.
     ///
-    /// It asserts one fact only: an explicit `none` on the database refuses
-    /// both reads, for all sixteen pairs. `remove` and `transfer` lean on that.
-    /// The other answers are printed and not asserted, because nobody has
-    /// measured them yet and this commit must pass whichever way they fall. The
-    /// assertions of the table follow in the next commit (s35).
+    /// Then `remove` and `transfer` send an explicit `none` on the database, and
+    /// that closes it for all sixteen (s35).
     #[tokio::test]
     async fn server_what_an_account_reaches_without_its_own_grant() {
         with_auth_server("reach", |fx| async move {
-            const GRANTS: [Grant; 4] = [Grant::Unset, Grant::None, Grant::Ro, Grant::Rw];
             const PASSWORD: &str = "fake-pw-reach";
             let arango = as_root(&fx).await;
             let database = fx.name("kb");
@@ -2378,13 +2501,11 @@ mod tests {
                 .unwrap();
             root.post(&into, &json!({ "_key": key })).await.unwrap();
 
-            let (mut lines, mut open) = (Vec::new(), Vec::new());
-            let pairs = GRANTS.iter().flat_map(|s| GRANTS.map(|e| (*s, e)));
-            for (n, (system, every)) in pairs.enumerate() {
+            let (mut lines, mut wrong) = (Vec::new(), Vec::new());
+            for (n, (system, every, level)) in measured().enumerate() {
                 // A fresh account for each pair, so that no state carries over.
                 let account = fx.name(&format!("u{n}"));
-                let refused = |now: &Probe| now.read.iter().all(|read| read == "refused");
-                let measured: Result<(Probe, Probe)> = async {
+                let answers: Result<(Probe, Probe)> = async {
                     let password = Password::new(PASSWORD);
                     arango.create_account(&account, &password).await?;
                     for (on, grant) in [(SYSTEM, system), (EVERY_DATABASE, every)] {
@@ -2393,8 +2514,8 @@ mod tests {
                         }
                     }
                     let ask = || probe_reads(&fx, &arango, &account, PASSWORD, &database);
-                    // No answer is known to be the right one, so two in a row
-                    // that are the same count.
+                    // Two in a row that are the same count. It does not wait for
+                    // the answer of the table, which would hide a late one.
                     let mut before = probe_until(&ask, |last, now| last == Some(now)).await;
                     // After the reads. ArangoDB may give the account a grant on
                     // a collection that it makes, so that comes last.
@@ -2404,24 +2525,26 @@ mod tests {
                         answer(client.post(&into, &json!({ "by": n })).await),
                         answer(client.post("collection", &made).await),
                     ];
+                    // The call that `remove` and `transfer` make.
                     let none = arango.set_grant(&account, &database, Grant::None);
                     none.await?;
-                    let after = probe_until(&ask, |_, now| refused(now)).await;
+                    let after = probe_until(&ask, |_, now| closed(now)).await;
                     Ok((before, after))
                 }
                 .await;
                 // A failed request of the setup must not lose the other lines.
-                let (line, closed) = match measured {
-                    Ok((before, after)) => {
-                        (probe_line(system, every, &before, &after), refused(&after))
-                    }
+                let (line, right) = match answers {
+                    Ok((before, after)) => (
+                        probe_line(system, every, &before, &after),
+                        agrees(level, &before, &after),
+                    ),
                     Err(e) => (
                         format!("PROBE reach: _system={system} *={every} | not measured: {e:#}"),
                         false,
                     ),
                 };
-                if !closed {
-                    open.push(line.clone());
+                if !right {
+                    wrong.push(format!("{line} | expected {level}"));
                 }
                 lines.push(line);
             }
@@ -2429,10 +2552,7 @@ mod tests {
             // because the test's name stands on this one.
             eprintln!("\n{}", lines.join("\n"));
             assert_eq!(lines.len(), 16);
-            assert!(
-                open.is_empty(),
-                "not shown to be closed by `none`: {open:#?}"
-            );
+            assert!(wrong.is_empty(), "not as in the table: {wrong:#?}");
         })
         .await;
     }

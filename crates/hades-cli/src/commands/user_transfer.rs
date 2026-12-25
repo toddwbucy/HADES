@@ -712,25 +712,74 @@ mod tests {
     /// `none` on this one database, also when all the rest is done already.
     #[tokio::test]
     async fn a_transfer_shuts_out_a_user_whose_access_is_inherited() {
-        for on in ["*", "_system"] {
+        // `reader` holds `none` on `_system` and nothing on `*` until then.
+        let cases: [&[(&str, Grant)]; 5] = [
+            &[("*", Grant::Rw)],
+            &[("*", Grant::Ro)],
+            &[("_system", Grant::Rw)],
+            &[("_system", Grant::Ro)],
+            &[("_system", Grant::Ro), ("*", Grant::None)],
+        ];
+        for grants in cases {
             for moved_before in [false, true] {
                 let fx = two_users().await;
                 fx.add_without_database("reader").await.unwrap();
                 if moved_before {
                     fx.transfer("laptop_kb", "desk").await.unwrap();
                 }
-                let stray = (*fx.arango).set_grant("reader", on, Grant::Rw);
-                stray.await.unwrap();
+                for (on, grant) in grants {
+                    let stray = (*fx.arango).set_grant("reader", on, *grant);
+                    stray.await.unwrap();
+                }
+                let login = fx.password("reader");
+                let reaches = || (*fx.arango).login_works("reader", &login, "laptop_kb");
+                assert!(reaches().await.unwrap(), "{grants:?}");
                 fx.arango.clear();
-                assert!(fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+                let moved = fx.transfer("laptop_kb", "desk").await.unwrap();
+                assert!(moved.changed, "{grants:?}");
                 let writes = fx.arango.writes();
                 let closed = writes.iter().filter(|w| w.contains(" reader "));
                 let closed: Vec<_> = closed.collect();
-                assert_eq!(closed, ["set_grant reader laptop_kb none"], "{on}");
-                assert_eq!(fx.arango.grant("reader", on), Grant::Rw);
+                assert_eq!(closed, ["set_grant reader laptop_kb none"], "{grants:?}");
+                assert!(!reaches().await.unwrap(), "{grants:?}");
+                for (on, grant) in grants {
+                    assert_eq!(fx.arango.grant("reader", on), *grant);
+                }
                 fx.assert_finished("desk", "laptop_kb");
                 // Nothing is left to do, though that grant is still there.
                 assert!(!fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+            }
+        }
+    }
+
+    /// Wherever the first run stops, the second one shuts `reader` out.
+    #[tokio::test]
+    async fn a_stopped_transfer_shuts_out_an_inherited_reader_on_the_second_run() {
+        let start = async || {
+            let fx = two_users().await;
+            fx.add_without_database("reader").await.unwrap();
+            let stray = (*fx.arango).set_grant("reader", "_system", Grant::Ro);
+            stray.await.unwrap();
+            fx.arango.clear();
+            fx
+        };
+        let clean = start().await;
+        clean.transfer("laptop_kb", "desk").await.unwrap();
+        for lost in [false, true] {
+            for stop in 1..=clean.arango.calls().len() {
+                let fx = start().await;
+                if lost {
+                    fx.arango.lose_answer_on(stop);
+                } else {
+                    fx.arango.fail_on(stop);
+                }
+                let first = fx.transfer("laptop_kb", "desk").await;
+                first.expect_err("the first run stops");
+                fx.transfer("laptop_kb", "desk")
+                    .await
+                    .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
+                assert_eq!(fx.arango.grant("reader", "laptop_kb"), Grant::None);
+                assert_eq!(fx.state("laptop_kb"), clean.state("laptop_kb"), "{stop}");
             }
         }
     }

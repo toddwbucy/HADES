@@ -269,7 +269,7 @@ impl<'a, B: UserBackend> Removal<'a, B> {
                     "A transfer that stopped may have left this one",
                 ),
                 Reach::Default(grant) => inherited(format!("{grant} on every database by default")),
-                Reach::System => inherited("rw on '_system'".into()),
+                Reach::System(grant) => inherited(format!("{grant} on '_system'")),
             };
             self.leave(
                 what,
@@ -651,15 +651,29 @@ mod tests {
 
     // ── access through a grant that is not on the database ─────────
 
-    /// `laptop` with its database, and `reader` with none that holds `grant` on
-    /// `on`. The log is empty.
-    async fn beside_a_reader_with(on: &str, grant: Grant) -> Fx {
+    /// `laptop` with its database, and `reader` with none that holds `grants`.
+    /// The log is empty.
+    async fn beside_a_reader_with(grants: &[(&str, Grant)]) -> Fx {
         let fx = finished().await;
         fx.add_without_database("reader").await.unwrap();
-        (*fx.arango).set_grant("reader", on, grant).await.unwrap();
+        for (on, grant) in grants {
+            (*fx.arango).set_grant("reader", on, *grant).await.unwrap();
+        }
         fx.arango.clear();
         fx
     }
+
+    /// Each lets `reader` in, with what a report says of it.
+    const INHERITED: [(&[(&str, Grant)], &str); 5] = [
+        (&[("*", Grant::Rw)], "rw on every database by default"),
+        (&[("*", Grant::Ro)], "ro on every database by default"),
+        (&[("_system", Grant::Rw)], "rw on '_system'"),
+        (&[("_system", Grant::Ro)], "ro on '_system'"),
+        (
+            &[("_system", Grant::Ro), ("*", Grant::None)],
+            "ro on '_system'",
+        ),
+    ];
 
     async fn reader_reaches(fx: &Fx) -> bool {
         let login = fx.password("reader");
@@ -669,11 +683,11 @@ mod tests {
 
     #[tokio::test]
     async fn remove_shuts_out_a_user_whose_access_is_inherited() {
-        for (on, grant) in [("*", Grant::Rw), ("*", Grant::Ro), ("_system", Grant::Rw)] {
-            let fx = beside_a_reader_with(on, grant).await;
-            assert!(reader_reaches(&fx).await, "{on}");
+        for (grants, _) in INHERITED {
+            let fx = beside_a_reader_with(grants).await;
+            assert!(reader_reaches(&fx).await, "{grants:?}");
             let outcome = fx.remove("laptop").await.unwrap();
-            assert!(!reader_reaches(&fx).await, "{on}");
+            assert!(!reader_reaches(&fx).await, "{grants:?}");
             // One explicit `none`, and the grant it came from is as it was.
             assert_eq!(
                 fx.arango.writes(),
@@ -682,23 +696,51 @@ mod tests {
                     "set_grant reader laptop_kb none",
                     "write_mark laptop_kb",
                 ],
-                "{on}"
+                "{grants:?}"
             );
-            assert_eq!(fx.arango.grant("reader", on), grant);
+            for (on, grant) in grants {
+                assert_eq!(fx.arango.grant("reader", on), *grant);
+            }
             assert!(outcome.left().is_empty(), "{:?}", outcome.left());
+        }
+    }
+
+    /// Wherever the first run stops, the second one shuts `reader` out.
+    #[tokio::test]
+    async fn a_stopped_remove_shuts_out_an_inherited_reader_on_the_second_run() {
+        let start = || beside_a_reader_with(&[("_system", Grant::Ro)]);
+        let clean = start().await;
+        clean.remove("laptop").await.unwrap();
+        for lost in [false, true] {
+            for stop in 1..=clean.arango.calls().len() {
+                let fx = start().await;
+                if lost {
+                    fx.arango.lose_answer_on(stop);
+                } else {
+                    fx.arango.fail_on(stop);
+                }
+                fx.remove("laptop").await.expect_err("the first run stops");
+                fx.remove("laptop")
+                    .await
+                    .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
+                assert!(!reader_reaches(&fx).await, "{stop}");
+                assert_eq!(fx.state("laptop_kb"), clean.state("laptop_kb"), "{stop}");
+            }
         }
     }
 
     #[tokio::test]
     async fn remove_leaves_a_grant_that_gives_no_access() {
-        // An explicit `none` wins over `*`, and `ro` on `_system` reaches only
-        // `_system`.
-        let refused = beside_a_reader_with("*", Grant::Rw).await;
-        let none = (*refused.arango).set_grant("reader", "laptop_kb", Grant::None);
-        none.await.unwrap();
-        let system = beside_a_reader_with("_system", Grant::Ro).await;
-        for fx in [refused, system] {
-            assert!(!reader_reaches(&fx).await);
+        const CLOSED: (&str, Grant) = ("laptop_kb", Grant::None);
+        // An explicit `none` on the database wins, and two grants of `none`
+        // elsewhere give nothing.
+        for grants in [
+            [("*", Grant::Rw), CLOSED],
+            [("_system", Grant::Ro), CLOSED],
+            [("_system", Grant::None), ("*", Grant::None)],
+        ] {
+            let fx = beside_a_reader_with(&grants).await;
+            assert!(!reader_reaches(&fx).await, "{grants:?}");
             fx.remove("laptop").await.unwrap();
             let writes = ["delete_account laptop", "write_mark laptop_kb"];
             assert_eq!(fx.arango.writes(), writes);
@@ -709,12 +751,8 @@ mod tests {
     /// which one the account gets in.
     #[tokio::test]
     async fn inherited_access_to_a_database_with_an_unusable_mark_is_named() {
-        for (on, grant, shown) in [
-            ("*", Grant::Rw, "rw on every database by default"),
-            ("*", Grant::Ro, "ro on every database by default"),
-            ("_system", Grant::Rw, "rw on '_system'"),
-        ] {
-            let fx = beside_a_reader_with(on, grant).await;
+        for (grants, shown) in INHERITED {
+            let fx = beside_a_reader_with(grants).await;
             fx.arango.break_mark("laptop_kb");
             let outcome = fx.remove("laptop").await.unwrap();
             assert_eq!(
