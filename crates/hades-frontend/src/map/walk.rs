@@ -21,11 +21,9 @@ use anyhow::Context;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ignore::gitignore::Gitignore;
 
-use super::rules::{Level, Rules, global_rules, ignored, in_repo, parse_rules};
-use super::settings::Settings;
+use super::rules::{Dialect, Global, Level, global_rules, ignored, in_repo, parse_rules};
+use super::settings::{Identity, Marked, Settings, identity};
 use super::{SKIP_DIRS, read_capped};
-
-const HADESIGNORE: &str = ".hadesignore";
 
 /// The longest name the map takes, in bytes.
 const MAX_NAME: usize = 255;
@@ -36,7 +34,8 @@ pub enum Kind {
         /// Why the walk did not look inside. `None` for an open folder.
         closed: Option<&'static str>,
         /// Whether it holds a `.git` entry. False for a closed folder, because
-        /// nothing looked.
+        /// nothing looked, and for one that is only the way down to an opened
+        /// hidden folder, because it shows nothing but the way.
         repo: bool,
     },
     File {
@@ -85,36 +84,129 @@ pub struct Walk {
     /// of one folder are in the order of their names' bytes.
     pub entries: Vec<Entry>,
     pub skipped: Skipped,
-    /// Lines of git's files and of `.ignore` that did not parse. Git leaves
-    /// such a line out, and so does the walk. The user is told before anything
-    /// is sent, because the line can have been meant to hide something.
+    /// How many lines of git's files and of `.ignore` were not taken for a
+    /// rule, because it is not certain what they hide. Git may read such a
+    /// line. The lines of a folder that was closed are not counted. The user
+    /// is told before anything is sent, because the line can have been meant
+    /// to hide something.
     pub rules_left_out: u64,
+    /// What the person must know about their rule files, at most
+    /// [`MAX_NOTICES`]. It never leaves the machine: Task 9 prints it on the
+    /// person's own screen before anything is sent, and never puts it in a
+    /// request.
+    pub notices: Vec<Notice>,
+    /// How many notices there were beyond those. For the same screen only.
+    pub notices_left_out: u64,
+}
+
+/// The most notices that are kept, so that a large tree cannot make the list
+/// grow without end.
+pub const MAX_NOTICES: usize = 100;
+
+/// One thing to tell the person about a rule file, on their own screen and
+/// never in a request. It holds no text of a line, and no name of or in a
+/// private folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// The path of the file below the root, with `/`. For a git config file
+    /// and git's global ignore file, its full path.
+    pub place: String,
+    /// The number of the line, where it is about one.
+    pub line: Option<u64>,
+    pub kind: NoticeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A line was not taken for a rule, and the other lines count.
+    LineLeftOut,
+    /// The folder that holds the file was closed because of it.
+    FolderClosed(Why),
+    /// A `.gitignore` in no repository. It was not opened and hides nothing.
+    GitignoreOutsideRepository,
+    /// A git config file includes others. They are not read, so an
+    /// `excludesFile` that is set in one of them is not seen.
+    IncludeNotFollowed,
+}
+
+/// Why a rule file closed its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Link,
+    /// A folder, a pipe, a socket or a device.
+    NotAFile,
+    TooLarge,
+    CannotBeRead,
+    /// A line of `.hadesignore` that can hide nothing or is in doubt.
+    LineNotParsed,
+}
+
+/// What the walk has to tell. It becomes the fields of [`Walk`].
+#[derive(Default)]
+struct Told {
+    rules_left_out: u64,
+    notices: Vec<Notice>,
+    notices_left_out: u64,
+}
+
+impl Told {
+    fn add(&mut self, place: &str, line: Option<u64>, kind: NoticeKind) {
+        if self.notices.len() == MAX_NOTICES {
+            self.notices_left_out += 1;
+            return;
+        }
+        self.notices.push(Notice {
+            place: place.to_owned(),
+            line,
+            kind,
+        });
+    }
+
+    fn add_lines(&mut self, place: &str, lines: &[u64]) {
+        for line in lines {
+            self.rules_left_out += 1;
+            self.add(place, Some(*line), NoticeKind::LineLeftOut);
+        }
+    }
 }
 
 /// Walks the folder tree at `root`.
 ///
-/// A folder that cannot be read becomes a closed entry and the walk goes on.
-/// A root that cannot be read is an error. So is a settings entry that names
-/// no folder, and a global ignore file of git that cannot be read.
+/// A folder that may not be read becomes a closed entry and the walk goes on.
+/// What stops the run, so that nothing is sent:
+/// - a root that cannot be read,
+/// - a settings entry that names no folder, or another one at the end of the
+///   walk than at its start,
+/// - git's global ignore file in doubt (see [`global_rules`]),
+/// - an error of the system on a folder, such as a dead mount. A map without
+///   that folder would report as gone what is still there.
 pub fn walk(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
     // The only reads outside the root: the user's git config and global ignore
-    // file, found through HOME. No test runs these lines, because no test may
-    // read the real HOME. The reviewer reads them instead.
-    let (home, xdg) = (env::var_os("HOME"), env::var_os("XDG_CONFIG_HOME"));
-    let global = global_rules(home.as_deref(), xdg.as_deref())?;
-    walk_with(root, settings, global, &mut open_ignore_file)
+    // file, found through these variables. No test runs these lines, because
+    // no test may read the real HOME. The reviewer reads them instead.
+    let [home, xdg, config] = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"].map(env::var_os);
+    let global = global_rules(home.as_deref(), xdg.as_deref(), config.as_deref())?;
+    let mark = &mut |root: &Path| settings.check_folders(root);
+    walk_with(root, settings, global, &mut open_ignore_file, mark)
 }
 
 /// Opens one ignore file. A parameter of the walk, so that a test sees every
 /// open.
 type Open<'a> = &'a mut dyn FnMut(&Path) -> io::Result<File>;
 
+/// Gives the identities of the private and closed folders below a root. A
+/// parameter of the walk, so that a test gives a folder the identity it has
+/// under another name: no file system here ignores letter case.
+type Mark<'a> = &'a mut dyn FnMut(&Path) -> anyhow::Result<Marked>;
+
 fn walk_with(
     root: &Path,
     settings: &Settings,
-    global: Rules,
+    global: Global,
     open: Open<'_>,
+    mark: Mark<'_>,
 ) -> anyhow::Result<Walk> {
+    let named = root;
     // The user named the root, so a link there is followed. Nothing below it is.
     let root = root
         .canonicalize()
@@ -123,15 +215,35 @@ fn walk_with(
         .symlink_metadata()
         .context("the folder to map cannot be read")?;
     anyhow::ensure!(meta.is_dir(), "the folder to map is not a folder");
-    settings.check_folders(&root)?;
+    let marked = mark(&root)?;
 
+    let mut told = Told::default();
+    for config in &global.includes {
+        let place = outside_place(config, "git's configuration", &marked);
+        told.add(&place, None, NoticeKind::IncludeNotFollowed);
+    }
+    if !global.left_out.is_empty() {
+        let place = outside_place(&global.place, "git's global ignore file", &marked);
+        told.add_lines(&place, &global.left_out);
+    }
+
+    // As it was named and as it is, because a rule can hold either. The root
+    // of the file system would be the start of every anchored rule.
+    let roots = [named, &root]
+        .into_iter()
+        .filter_map(|path| path.to_str())
+        .map(|path| path.trim_end_matches('/'))
+        .filter(|path| path.starts_with('/'))
+        .map(str::to_owned)
+        .collect();
     let mut walker = Walker {
         root_dev: meta.dev(),
         root,
+        roots,
         settings,
+        marked,
         global: global.matcher,
         open,
-        rules_left_out: global.left_out,
     };
     let mut entries: Vec<Entry> = Vec::new();
     let mut skipped = Skipped::default();
@@ -156,21 +268,40 @@ fn walk_with(
                     repo: listing.repo,
                 };
                 skipped.add(&listing.skipped);
+                for (place, lines) in &listing.left_out {
+                    told.add_lines(place, lines);
+                }
+                if let Some(place) = &listing.stray {
+                    told.add(place, None, NoticeKind::GitignoreOutsideRepository);
+                }
                 stack.extend(listing.children.into_iter().rev());
+            }
+            Err(Stop::Failed(error)) => {
+                let folder = match folder.rel.as_str() {
+                    "" => "the folder to map".to_owned(),
+                    rel => format!("the folder '{rel}'"),
+                };
+                return Err(error.context(format!(
+                    "{folder} cannot be read to its end, and a map without it would \
+                     report as gone what is still there"
+                )));
             }
             // Without its root there is no map, and an empty one would tell
             // the backend that everything is gone.
             Err(Stop::Vanished) if entries.is_empty() => {
                 anyhow::bail!("the folder to map went away while it was read")
             }
-            Err(Stop::Unreadable(error)) if entries.is_empty() => {
+            Err(Stop::Unreadable { error, .. }) if entries.is_empty() => {
                 return Err(error.context("the folder to map cannot be read"));
             }
             Err(Stop::Vanished) => {
                 skipped.vanished += 1;
                 continue;
             }
-            Err(Stop::Unreadable(_)) => {
+            Err(Stop::Unreadable { because, .. }) => {
+                if let Some(Because { place, line, why }) = because {
+                    told.add(&place, line, NoticeKind::FolderClosed(why));
+                }
                 entry.kind = Kind::Folder {
                     closed: Some("unreadable"),
                     repo: false,
@@ -179,11 +310,39 @@ fn walk_with(
         }
         entries.push(entry);
     }
+
+    // A private folder that was moved or replaced meanwhile can have been
+    // walked under a name that no entry holds.
+    let marked = mark(&walker.root)
+        .context("the private and closed folders changed while the map was made")?;
+    anyhow::ensure!(
+        marked == walker.marked,
+        "a private or closed folder of the settings was replaced while the map was \
+         made. Start it again"
+    );
     Ok(Walk {
         entries,
         skipped,
-        rules_left_out: walker.rules_left_out,
+        rules_left_out: told.rules_left_out,
+        notices: told.notices,
+        notices_left_out: told.notices_left_out,
     })
+}
+
+/// How a notice names a file of git's that can lie anywhere: by its path, but
+/// without one when it is inside a private folder.
+fn outside_place(path: &Path, what: &str, marked: &Marked) -> String {
+    let private = |path: &Path| {
+        path.ancestors()
+            .filter_map(|above| above.metadata().ok())
+            .any(|meta| marked.private.contains(&identity(&meta)))
+    };
+    // The path as it is written, and where its links lead.
+    if private(path) || path.canonicalize().is_ok_and(|path| private(&path)) {
+        format!("{what}, in a private folder")
+    } else {
+        path.display().to_string()
+    }
 }
 
 const OPEN_FOLDER: Kind = Kind::Folder {
@@ -212,27 +371,66 @@ struct Listing {
     children: Vec<Pending>,
     /// Counted here first, so a folder that fails halfway adds nothing.
     skipped: Skipped,
+    left_out: LeftOut,
+    /// The path of a `.gitignore` that no repository holds.
+    stray: Option<String>,
 }
+
+/// The path of each rule file of a folder with the lines that were left out.
+type LeftOut = Vec<(String, Vec<u64>)>;
 
 /// Why a folder could not be listed.
 enum Stop {
     Vanished,
-    Unreadable(anyhow::Error),
+    /// The folder is closed, and the walk goes on.
+    Unreadable {
+        error: anyhow::Error,
+        /// The rule file that closed it, if one did.
+        because: Option<Because>,
+    },
+    /// The run stops.
+    Failed(anyhow::Error),
 }
 
+struct Because {
+    place: String,
+    line: Option<u64>,
+    why: Why,
+}
+
+impl Because {
+    fn stop(place: String, line: Option<u64>, why: Why, error: anyhow::Error) -> Stop {
+        Stop::Unreadable {
+            error: error.context(place.clone()),
+            because: Some(Self { place, line, why }),
+        }
+    }
+}
+
+/// Only what is gone counts as vanished. Any error that is neither that nor a
+/// missing right, such as a dead mount, says nothing about what is there.
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        Self::Unreadable(error.into())
+        match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => Self::Vanished,
+            ErrorKind::PermissionDenied => Self::Unreadable {
+                error: error.into(),
+                because: None,
+            },
+            _ => Self::Failed(error.into()),
+        }
     }
 }
 
 struct Walker<'a> {
     root: PathBuf,
     root_dev: u64,
+    /// The paths of the root, for [`parse_rules`].
+    roots: Vec<String>,
     settings: &'a Settings,
+    marked: Marked,
     global: Gitignore,
     open: Open<'a>,
-    rules_left_out: u64,
 }
 
 impl Walker<'_> {
@@ -244,7 +442,8 @@ impl Walker<'_> {
             self.root.join(&folder.rel)
         };
         recheck(&path, entry.dev, entry.ino)?;
-        let (rules, repo) = self.rules_of(&path, folder)?;
+        let mut left_out = LeftOut::new();
+        let (rules, repo) = self.rules_of(&path, folder, &mut left_out)?;
 
         // All names first, so the handle is closed before the walk goes on.
         let mut names = std::fs::read_dir(&path)?
@@ -255,23 +454,37 @@ impl Walker<'_> {
         let mut skipped = Skipped::default();
         let mut children = Vec::new();
         for name in &names {
-            let name = name.to_str();
-            if folder.way && !name.is_some_and(|name| self.on_the_way(&join(&folder.rel, name))) {
+            let rel = name.to_str().map(|name| join(&folder.rel, name));
+            if folder.way && !rel.as_ref().is_some_and(|rel| self.on_the_way(rel)) {
                 continue;
             }
-            let Some(name) = name else {
+            // Before anything else, so a private folder is not even counted.
+            if rel
+                .as_ref()
+                .is_some_and(|rel| self.settings.private.contains(rel))
+            {
+                continue;
+            }
+            let meta = match read_metadata(&path.join(name), &mut skipped) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => continue,
+                Err(Stop::Failed(error)) => {
+                    let name = name.display();
+                    return Err(Stop::Failed(
+                        error.context(format!("'{name}' in it cannot be read")),
+                    ));
+                }
+                Err(stop) => return Err(stop),
+            };
+            let is_dir = meta.is_dir();
+            // The same folder under another name. See [`Marked`].
+            if is_dir && is_marked(&self.marked.private, &meta) {
+                continue;
+            }
+            let (Some(name), Some(rel)) = (name.to_str(), rel) else {
                 skipped.not_utf8 += 1;
                 continue;
             };
-            let rel = join(&folder.rel, name);
-            // Before anything else, so a private folder is not even counted.
-            if self.settings.private.contains(&rel) {
-                continue;
-            }
-            let Some(meta) = read_metadata(&path.join(name), &mut skipped) else {
-                continue;
-            };
-            let is_dir = meta.is_dir();
             let ignored = ignored(&self.global, rules.as_deref(), &rel, is_dir);
             if !is_dir && (ignored || folder.way || name.starts_with('.')) {
                 continue;
@@ -299,6 +512,8 @@ impl Walker<'_> {
             // A hidden folder can be ignored too. That reason comes first.
             let verdict = if ignored {
                 Verdict::Closed("ignored")
+            } else if is_marked(&self.marked.closed, &meta) {
+                Verdict::Closed("settings")
             } else {
                 verdict(name, &rel, meta.dev(), self.root_dev, self.settings)
             };
@@ -326,10 +541,19 @@ impl Walker<'_> {
                 enter,
             });
         }
+        // Looked at and not opened. A folder with this name is no rule file.
+        let stray = !in_repo(rules.as_deref())
+            && names.iter().any(|name| name == ".gitignore")
+            && path
+                .join(".gitignore")
+                .symlink_metadata()
+                .is_ok_and(|meta| !meta.is_dir());
         Ok(Listing {
-            repo,
+            repo: repo && !folder.way,
             children,
             skipped,
+            left_out,
+            stray: stray.then(|| join(&folder.rel, ".gitignore")),
         })
     }
 
@@ -347,36 +571,48 @@ impl Walker<'_> {
         &mut self,
         path: &Path,
         folder: &Folder,
+        left_out: &mut LeftOut,
     ) -> Result<(Option<Rc<Level>>, bool), Stop> {
-        let hadesignore = self.read_rules(path, HADESIGNORE)?;
-        let ignore = self.read_rules(path, ".ignore")?;
+        let rel = folder.rel.as_str();
+        let mut read = |name, dialect| self.read_rules(path, rel, name, dialect, left_out);
+        let hadesignore = read(".hadesignore", Dialect::Hadesignore)?;
+        let ignore = read(".ignore", Dialect::Ignore)?;
 
         let git = match path.join(".git").symlink_metadata() {
             Ok(meta) => Some(meta),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        // A private `.git` leaves no trace: the folder is not marked as a
-        // repository and nothing in it is read. The `.gitignore` beside it
-        // still holds, because more would leave the machine without it.
-        let git_rel = join(&folder.rel, ".git");
-        let private = self.settings.private.contains(&git_rel);
+        // The settings refuse an entry for a `.git`. One that is a private
+        // folder all the same, by a bind mount, leaves no trace: the folder is
+        // not marked as a repository and nothing in it is read. The
+        // `.gitignore` beside it still holds, because more would leave the
+        // machine without it.
+        let is_private = |meta: &Metadata| is_marked(&self.marked.private, meta);
+        let private = git.as_ref().is_some_and(is_private);
 
         let mut gitignore = Gitignore::empty();
         let mut exclude = Gitignore::empty();
         if git.is_some() || in_repo(folder.rules.as_deref()) {
-            gitignore = self.read_rules(path, ".gitignore")?;
+            gitignore = self.read_rules(path, rel, ".gitignore", Dialect::Git, left_out)?;
         }
         // A worktree's `.git` is a file that points at another folder, which
         // can be outside the root. It is neither opened nor followed.
         if !private && git.as_ref().is_some_and(Metadata::is_dir) {
             match path.join(".git/info").symlink_metadata() {
+                Ok(info) if is_marked(&self.marked.private, &info) => {}
                 Ok(info) if info.is_dir() => {
-                    exclude = self.read_rules(path, ".git/info/exclude")?;
+                    let name = ".git/info/exclude";
+                    exclude = self.read_rules(path, rel, name, Dialect::Git, left_out)?;
                 }
-                Ok(_) => {
-                    let error = anyhow::anyhow!(".git/info is not a folder");
-                    return Err(Stop::Unreadable(error));
+                Ok(info) => {
+                    let why = if info.is_symlink() {
+                        Why::Link
+                    } else {
+                        Why::NotAFile
+                    };
+                    let error = anyhow::anyhow!("it is not a folder");
+                    return Err(Because::stop(join(rel, ".git/info"), None, why, error));
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -384,12 +620,17 @@ impl Walker<'_> {
         }
 
         let repo = git.is_some();
+        let border = match &git {
+            Some(git) => is_border(path, git)?,
+            None => false,
+        };
         let files = [&hadesignore, &ignore, &gitignore, &exclude];
         let rules = if repo || files.iter().any(|rules| !rules.is_empty()) {
             Some(Rc::new(Level {
                 above: folder.rules.clone(),
-                start: join(&folder.rel, "").len(),
+                start: join(rel, "").len(),
                 repo,
+                border,
                 hadesignore,
                 ignore,
                 gitignore,
@@ -401,25 +642,85 @@ impl Walker<'_> {
         Ok((rules, repo && !private))
     }
 
-    /// The rules of one ignore file, empty when there is none.
-    fn read_rules(&mut self, folder: &Path, name: &str) -> Result<Gitignore, Stop> {
-        let unreadable = |error: anyhow::Error| Stop::Unreadable(error.context(name.to_owned()));
-        let file = match (self.open)(&folder.join(name)) {
-            Ok(file) => file,
+    /// The rules of the ignore file `name` in the folder `path`, which is `rel`
+    /// below the root. Empty when there is none.
+    fn read_rules(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        name: &str,
+        dialect: Dialect,
+        left_out: &mut LeftOut,
+    ) -> Result<Gitignore, Stop> {
+        let place = join(rel, name);
+        let path = path.join(name);
+        let bytes = match (self.open)(&path).and_then(read_capped) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Gitignore::empty()),
-            Err(error) => return Err(unreadable(error.into())),
+            Err(error) => {
+                return Err(match why(&error, &path) {
+                    Some(why) => Because::stop(place, None, why, error.into()),
+                    None => error.into(),
+                });
+            }
         };
-        let bytes = read_capped(file).map_err(unreadable)?;
-        let rules = parse_rules(&bytes).map_err(unreadable)?;
+        // The only error here is a set of rules too large to be built.
+        let rules = parse_rules(&bytes, dialect, &self.roots)
+            .map_err(|error| Because::stop(place.clone(), None, Why::TooLarge, error))?;
         // This file is there only to keep names in. A line of it that means
         // nothing is a doubt about what leaves, so the folder is closed.
-        if name == HADESIGNORE && rules.left_out > 0 {
-            let error = anyhow::anyhow!("a line does not parse");
-            return Err(unreadable(error));
+        if let (Dialect::Hadesignore, Some(line)) = (dialect, rules.left_out.first()) {
+            let error = anyhow::anyhow!("it is not certain what line {line} hides");
+            return Err(Because::stop(place, Some(*line), Why::LineNotParsed, error));
         }
-        self.rules_left_out += rules.left_out;
+        if !rules.left_out.is_empty() {
+            left_out.push((place, rules.left_out));
+        }
         Ok(rules.matcher)
     }
+}
+
+/// Why the rule file at `path` closes its folder, or `None` when the error is
+/// not about the file.
+fn why(error: &io::Error, path: &Path) -> Option<Why> {
+    match (error.raw_os_error(), error.kind()) {
+        (Some(libc::ELOOP), _) => Some(Why::Link),
+        // The two refusals of [`read_capped`], and an open of a socket or of a
+        // device that has no driver.
+        (None, ErrorKind::InvalidInput) | (Some(libc::ENXIO | libc::ENODEV), _) => {
+            Some(Why::NotAFile)
+        }
+        (None, ErrorKind::FileTooLarge) => Some(Why::TooLarge),
+        // Without a right on the folder, nobody knows that the file is there.
+        (_, ErrorKind::PermissionDenied) if path.symlink_metadata().is_ok() => {
+            Some(Why::CannotBeRead)
+        }
+        _ => None,
+    }
+}
+
+/// Whether git's rules from above end at a folder with this `.git`: a file, as
+/// a worktree has it, or a real folder with a `HEAD`, as every repository has.
+///
+/// Anything else is not taken for one, because then a downloaded folder with
+/// an empty `.git` would switch off the rules around it.
+fn is_border(folder: &Path, git: &Metadata) -> io::Result<bool> {
+    if git.is_file() {
+        return Ok(true);
+    }
+    if !git.is_dir() {
+        return Ok(false);
+    }
+    match folder.join(".git/HEAD").symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the settings name this folder, under whatever name it was met.
+fn is_marked(marked: &[Identity], meta: &Metadata) -> bool {
+    marked.contains(&identity(meta))
 }
 
 /// O_NOFOLLOW: a link can point outside the root. O_NONBLOCK: a pipe opens at
@@ -433,12 +734,14 @@ fn open_ignore_file(path: &Path) -> io::Result<File> {
 
 /// Makes sure that a folder is still the one that was seen in its parent.
 ///
-/// This narrows the time in which it could be swapped for a link. It does not
-/// close it: the standard library cannot list a folder without following a
-/// link that took its place.
+/// This narrows the time in which it could be swapped for a link, and does not
+/// close it. On Linux it could be closed: open the folder with
+/// `O_DIRECTORY | O_NOFOLLOW`, compare on the handle, and list it through
+/// `/proc/self/fd`. That is not built in this step, and it is a stated limit.
+/// Only a process that already runs as this user can use the gap.
 fn recheck(path: &Path, dev: u64, ino: u64) -> Result<(), Stop> {
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_dir() && meta.dev() == dev && meta.ino() == ino => Ok(()),
+        Ok(meta) if meta.is_dir() && identity(&meta) == (dev, ino) => Ok(()),
         Ok(_) => Err(Stop::Vanished),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Err(Stop::Vanished)
@@ -447,16 +750,18 @@ fn recheck(path: &Path, dev: u64, ino: u64) -> Result<(), Stop> {
     }
 }
 
-/// The metadata of an entry itself, never of a link's target.
-///
-/// An entry that is gone is counted. So is one whose metadata cannot be read
-/// for another reason: without a device and inode there is no entry to make.
-fn read_metadata(path: &Path, skipped: &mut Skipped) -> Option<Metadata> {
-    let meta = path.symlink_metadata().ok();
-    if meta.is_none() {
-        skipped.vanished += 1;
+/// The metadata of an entry itself, never of a link's target. An entry that is
+/// gone is counted and gives `None`. Any other error is about the folder that
+/// is listed.
+fn read_metadata(path: &Path, skipped: &mut Skipped) -> Result<Option<Metadata>, Stop> {
+    match path.symlink_metadata().map_err(Stop::from) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(Stop::Vanished) => {
+            skipped.vanished += 1;
+            Ok(None)
+        }
+        Err(stop) => Err(stop),
     }
-    meta
 }
 
 fn name_fits(name: &str, skipped: &mut Skipped) -> bool {
@@ -578,13 +883,43 @@ mod tests {
     /// global git ignore file left out. So no test reads `HOME` or a file
     /// outside its temporary folder.
     fn try_map(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
-        walk_with(root, settings, Rules::none(), &mut open_ignore_file)
+        walk_from(root, settings, Global::none())
+    }
+
+    fn walk_from(root: &Path, settings: &Settings, global: Global) -> anyhow::Result<Walk> {
+        let mark = &mut |root: &Path| settings.check_folders(root);
+        walk_with(root, settings, global, &mut open_ignore_file, mark)
+    }
+
+    /// The walk when the settings' check gives these identities.
+    fn map_marked(root: &Path, marked: &Marked) -> Walk {
+        let mark = &mut |_: &Path| Ok(marked.clone());
+        let settings = Settings::default();
+        walk_with(root, &settings, Global::none(), &mut open_ignore_file, mark).unwrap()
+    }
+
+    fn identity_of(path: &Path) -> Identity {
+        identity(&fs::symlink_metadata(path).unwrap())
+    }
+
+    fn notice(place: &str, line: Option<u64>, kind: NoticeKind) -> Notice {
+        Notice {
+            place: place.to_owned(),
+            line,
+            kind,
+        }
     }
 
     /// The walk with `text` as git's global ignore file.
     fn map_with_global(root: &Path, text: &str) -> Walk {
-        let global = parse_rules(text.as_bytes()).unwrap();
-        walk_with(root, &Settings::default(), global, &mut open_ignore_file).unwrap()
+        let rules = parse_rules(text.as_bytes(), Dialect::Git, &[]).unwrap();
+        let global = Global {
+            matcher: rules.matcher,
+            place: "/elsewhere/ignore".into(),
+            left_out: rules.left_out,
+            includes: Vec::new(),
+        };
+        walk_from(root, &Settings::default(), global).unwrap()
     }
 
     /// The message with which the walk stops.
@@ -599,12 +934,13 @@ mod tests {
     /// The walk, and the path below the root of each ignore file it opened.
     fn map_and_opened(root: &Path, settings: &Settings) -> (Walk, Vec<String>) {
         let mut opened = Vec::new();
-        let walk = walk_with(root, settings, Rules::none(), &mut |path| {
+        let open = &mut |path: &Path| {
             let file = open_ignore_file(path)?;
             opened.push(path.to_path_buf());
             Ok(file)
-        })
-        .unwrap();
+        };
+        let mark = &mut |root: &Path| settings.check_folders(root);
+        let walk = walk_with(root, settings, Global::none(), open, mark).unwrap();
         let root = root.canonicalize().unwrap();
         let mut opened: Vec<String> = opened
             .iter()
@@ -833,7 +1169,7 @@ mod tests {
         put(root, ".gitignore", "*.tmp\nshut/\n");
         put(root, ".hadesignore", "*.bak\n");
         for folder in ["inner", "shut"] {
-            fs::create_dir_all(root.join(folder).join(".git")).unwrap();
+            put(root, &format!("{folder}/.git/HEAD"), "");
             put(root, &format!("{folder}/a.tmp"), "");
             put(root, &format!("{folder}/a.bak"), "");
         }
@@ -886,21 +1222,162 @@ mod tests {
         assert_eq!(opened, ["real/.git/info/exclude"]);
     }
 
-    /// The order of `ignore` 0.4.25, `dir.rs`, `matched_ignore`.
+    /// Git's files have git's order among them. A `!` in one kind of file takes
+    /// back nothing that another kind hides, so `1` and `2` stay hidden.
     #[test]
-    fn the_kinds_of_ignore_file_have_one_order() {
+    fn a_kind_of_ignore_file_takes_back_only_its_own_rules() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         // Each file lets back in what the next one in the order ignores.
-        put(root, ".hadesignore", "!1\n");
-        put(root, ".ignore", "1\n!2\n");
+        put(root, ".hadesignore", "!1\n!7\n");
+        put(root, ".ignore", "1\n!2\n!7\n");
         put(root, ".gitignore", "2\n!3\n");
         put(root, ".git/info/exclude", "3\n!4\n5\n");
-        for name in ["1", "2", "3", "4", "5", "6"] {
+        for name in ["1", "2", "3", "4", "5", "6", "7", "8"] {
             put(root, name, "");
         }
-        let walk = map_with_global(root, "4\n6\n");
-        assert_eq!(paths(&walk), [".git", "1", "2", "3", "4"]);
+        let walk = map_with_global(root, "4\n6\n7\n");
+        assert_eq!(paths(&walk), [".git", "3", "4", "8"]);
+    }
+
+    /// Inside one kind the deeper file still wins, for each kind.
+    #[test]
+    fn a_deeper_file_of_one_kind_wins_over_a_higher_one() {
+        for name in [".hadesignore", ".ignore", ".gitignore"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join(".git")).unwrap();
+            put(dir.path(), name, "*.x\n");
+            put(dir.path(), &format!("sub/{name}"), "!keep.x\n");
+            put(dir.path(), "sub/keep.x", "");
+            put(dir.path(), "sub/other.x", "");
+            let walk = map(dir.path());
+            assert_eq!(paths(&walk), [".git", "sub", "sub/keep.x"], "{name}");
+        }
+    }
+
+    /// Anything can be named `.git`. Only what a repository surely has ends
+    /// the rules around it, and all of it makes git's rules count.
+    #[test]
+    fn a_git_entry_that_is_no_repository_switches_off_no_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        put(root, ".gitignore", "*.tmp\n");
+        put(root, ".git/info/exclude", "*.x\n");
+        fs::create_dir_all(root.join("empty/.git")).unwrap();
+        put(root, "real/.git/HEAD", "");
+        put(root, "file/.git", "");
+        fs::create_dir(root.join("link")).unwrap();
+        symlink("../real/.git", root.join("link/.git")).unwrap();
+        fs::create_dir(root.join("pipe")).unwrap();
+        make_pipe(&root.join("pipe/.git"));
+        for folder in ["empty", "real", "file", "link", "pipe"] {
+            for name in ["a.tmp", "a.x", "a.global"] {
+                put(root, &format!("{folder}/{name}"), "");
+            }
+        }
+        let walk = map_with_global(root, "*.global\n");
+        assert_eq!(
+            paths(&walk),
+            [
+                ".git",
+                "empty",
+                "empty/.git",
+                "file",
+                "file/a.tmp",
+                "file/a.x",
+                "link",
+                "pipe",
+                "real",
+                "real/.git",
+                "real/a.tmp",
+                "real/a.x"
+            ]
+        );
+        for folder in ["empty", "real", "file", "link", "pipe"] {
+            assert!(is_repo(&walk, folder), "{folder}");
+        }
+    }
+
+    /// The rule counts from the top of the repository, which an empty `.git`
+    /// below it does not move.
+    #[test]
+    fn an_empty_git_folder_does_not_move_an_anchored_global_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "repo/.git/HEAD", "");
+        fs::create_dir_all(dir.path().join("repo/sub/.git")).unwrap();
+        put(dir.path(), "repo/sub/out/file", "");
+        put(dir.path(), "repo/sub/top/file", "");
+        let walk = map_with_global(dir.path(), "/sub/out\n/top\n");
+        assert_eq!(closed(&walk, "repo/sub/out"), Some("ignored"));
+        assert_eq!(closed(&walk, "repo/sub/top"), Some("ignored"));
+    }
+
+    /// The path a rule is matched on starts at the folder of its file.
+    #[test]
+    fn a_rule_in_a_folder_below_the_root_counts_from_there() {
+        for name in [".hadesignore", ".ignore", ".gitignore"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir(root.join(".git")).unwrap();
+            put(root, &format!("p/q/{name}"), "/x\na/b\nf/\n");
+            for path in ["x", "p/q/x", "p/q/r/x", "a/b", "p/q/a/b", "p/q/r/a/b"] {
+                put(root, path, "");
+            }
+            // `f/` is about folders only.
+            put(root, "p/q/f", "");
+            put(root, "p/q/r/f/file", "");
+            let walk = map(root);
+            assert_eq!(
+                paths(&walk),
+                [
+                    ".git",
+                    "a",
+                    "a/b",
+                    "p",
+                    "p/q",
+                    "p/q/a",
+                    "p/q/f",
+                    "p/q/r",
+                    "p/q/r/a",
+                    "p/q/r/a/b",
+                    "p/q/r/f",
+                    "p/q/r/x",
+                    "x"
+                ],
+                "{name}"
+            );
+            assert_eq!(closed(&walk, "p/q/r/f"), Some("ignored"));
+        }
+    }
+
+    #[test]
+    fn the_ignore_files_of_a_folder_that_is_only_the_way_count_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), ".config/.hadesignore", "*.key\n/app/out/\n");
+        put(dir.path(), ".config/app/a.key", "");
+        put(dir.path(), ".config/app/out/file", "");
+        let settings = Settings {
+            open: list(&[".config/app"]),
+            ..Settings::default()
+        };
+        let walk = try_map(dir.path(), &settings).unwrap();
+        assert_eq!(paths(&walk), [".config", ".config/app", ".config/app/out"]);
+        assert_eq!(closed(&walk, ".config/app/out"), Some("ignored"));
+    }
+
+    #[test]
+    fn a_folder_that_is_only_the_way_does_not_tell_that_it_is_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), ".config/.git/HEAD", "");
+        put(dir.path(), ".config/app/.git/HEAD", "");
+        let settings = Settings {
+            open: list(&[".config/app"]),
+            ..Settings::default()
+        };
+        let walk = try_map(dir.path(), &settings).unwrap();
+        assert!(!is_repo(&walk, ".config"));
+        assert!(is_repo(&walk, ".config/app"));
     }
 
     #[test]
@@ -922,8 +1399,8 @@ mod tests {
     fn an_anchored_global_rule_counts_from_the_top_of_each_repository() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir_all(root.join("repo/.git")).unwrap();
-        fs::create_dir_all(root.join("repo/nested/.git")).unwrap();
+        put(root, "repo/.git/HEAD", "");
+        put(root, "repo/nested/.git/HEAD", "");
         for folder in [
             "repo",
             "repo/sub",
@@ -951,22 +1428,298 @@ mod tests {
         fs::create_dir(dir.path().join(".git")).unwrap();
         // A byte order mark, a line that is not UTF-8, a bad glob, and a line
         // that ends as Windows ends it.
-        let rules = b"\xef\xbb\xbfone\n\xff\xfe\na{b\ntwo\r\n";
+        let rules = b"\xef\xbb\xbfone\n\xff\xfe\n[z-a]\ntwo\r\n";
         fs::write(dir.path().join(".gitignore"), rules).unwrap();
         put(dir.path(), ".ignore", "a{b\n");
         for name in ["one", "two", "three"] {
             put(dir.path(), name, "");
         }
-        let walk = map_with_global(dir.path(), "a{b\n");
+        let walk = map_with_global(dir.path(), "# mine\n[z-a]\n");
         assert_eq!(paths(&walk), [".git", "three"]);
         assert_eq!(walk.rules_left_out, 4);
+        assert_eq!(
+            walk.notices,
+            [
+                notice("/elsewhere/ignore", Some(2), NoticeKind::LineLeftOut),
+                notice(".ignore", Some(1), NoticeKind::LineLeftOut),
+                notice(".gitignore", Some(2), NoticeKind::LineLeftOut),
+                notice(".gitignore", Some(3), NoticeKind::LineLeftOut),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_notice_says_which_rule_file_closed_a_folder_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        symlink("nowhere", {
+            fs::create_dir(root.join("a")).unwrap();
+            root.join("a/.ignore")
+        })
+        .unwrap();
+        fs::create_dir_all(root.join("b/.hadesignore")).unwrap();
+        put(root, "c/.ignore", &"#".repeat(MAX_READ as usize + 1));
+        // The lines of `.ignore` are not told, because the folder is closed.
+        put(root, "d/.ignore", "a{b\n");
+        put(root, "d/.hadesignore", "fine\n./Secret\n~/Secret\n");
+        put(root, "e/.git/info", "");
+        put(root, "f/.ignore", "x\n");
+        let _locked = (!is_superuser()).then(|| Locked::new(root.join("f/.ignore")));
+        let walk = map(root);
+        let closed_by = |place, line, why| notice(place, line, NoticeKind::FolderClosed(why));
+        let mut expected = vec![
+            closed_by("a/.ignore", None, Why::Link),
+            closed_by("b/.hadesignore", None, Why::NotAFile),
+            closed_by("c/.ignore", None, Why::TooLarge),
+            closed_by("d/.hadesignore", Some(2), Why::LineNotParsed),
+            closed_by("e/.git/info", None, Why::NotAFile),
+        ];
+        if !is_superuser() {
+            expected.push(closed_by("f/.ignore", None, Why::CannotBeRead));
+        }
+        assert_eq!(walk.notices, expected);
+        assert_eq!(walk.rules_left_out, 0);
+        let text = format!("{:?}", walk.notices);
+        assert!(!text.contains("Secret"), "{text}");
+        // At the root the message says the same.
+        let error = refusal(&root.join("d"), &Settings::default());
+        assert!(error.contains(".hadesignore") && error.contains("line 2"));
+        assert!(!error.contains("Secret"), "{error}");
+    }
+
+    #[test]
+    fn a_gitignore_that_no_repository_holds_is_told_and_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "plain/.gitignore", "a{b\n");
+        put(dir.path(), ".way/.gitignore", "");
+        fs::create_dir_all(dir.path().join(".way/on")).unwrap();
+        put(dir.path(), "repo/.gitignore", "");
+        fs::create_dir(dir.path().join("repo/.git")).unwrap();
+        fs::create_dir_all(dir.path().join("folder/.gitignore")).unwrap();
+        let settings = Settings {
+            open: list(&[".way/on"]),
+            ..Settings::default()
+        };
+        let (walk, opened) = map_and_opened(dir.path(), &settings);
+        let stray = |place| notice(place, None, NoticeKind::GitignoreOutsideRepository);
+        assert_eq!(
+            walk.notices,
+            [stray(".way/.gitignore"), stray("plain/.gitignore")]
+        );
+        assert_eq!(opened, ["repo/.gitignore"]);
+        assert_eq!(closed(&walk, "folder/.gitignore"), Some("hidden"));
+    }
+
+    #[test]
+    fn the_notices_have_a_limit_and_the_rest_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), ".ignore", &"a{b\n".repeat(MAX_NOTICES + 5));
+        put(dir.path(), "sub/.gitignore", "");
+        let walk = map(dir.path());
+        assert_eq!(walk.notices.len(), MAX_NOTICES);
+        assert_eq!(walk.notices_left_out, 6);
+        assert_eq!(walk.rules_left_out, 105);
+    }
+
+    /// Nothing in a private folder is read, whether the folder is met under
+    /// the name in the settings or under another one.
+    #[test]
+    fn no_notice_is_about_a_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "diary/.hadesignore", "./x\n");
+        put(root, "diary/.ignore", "a{b\n");
+        put(root, "diary/.gitignore", "");
+        put(root, "diary/git/config", "[include]\n");
+        let settings = Settings {
+            private: list(&["diary"]),
+            ..Settings::default()
+        };
+        let global = || Global {
+            place: root.join("diary/git/ignore"),
+            left_out: vec![3],
+            includes: vec![root.join("diary/git/config")],
+            ..Global::none()
+        };
+        // Git's own files are read there. The notice says so without a path.
+        let walk = walk_from(root, &settings, global()).unwrap();
+        assert_eq!(walk.notices.len(), 2);
+        assert_eq!(walk.notices[0].kind, NoticeKind::IncludeNotFollowed);
+        assert_eq!(walk.notices[1].line, Some(3));
+        let text = format!("{:?}", walk.notices);
+        assert!(!text.contains("diary"), "{text}");
+        assert!(paths(&walk).is_empty());
+
+        let marked = Marked {
+            private: vec![identity_of(&root.join("diary"))],
+            ..Marked::default()
+        };
+        assert!(map_marked(root, &marked).notices.is_empty());
+        // Outside a private folder the path is told.
+        let walk = walk_from(root, &Settings::default(), global()).unwrap();
+        let config = root.join("diary/git/config");
+        assert_eq!(walk.notices[0].place, config.to_str().unwrap());
+    }
+
+    /// As a file system does that ignores letter case, or a bind mount: the
+    /// settings' check finds the folder, and the walk meets another name.
+    #[test]
+    fn a_private_or_closed_folder_is_known_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Secret/file", "");
+        put(root, "Big/file", "");
+        put(root, "other/file", "");
+        put(root, "repo/.git/info/exclude", "*.x\n");
+        put(root, "repo/a.x", "");
+        let odd = root.join(OsStr::from_bytes(b"odd\xff"));
+        fs::create_dir(&odd).unwrap();
+        let marked = Marked {
+            private: vec![
+                identity_of(&root.join("Secret")),
+                identity_of(&root.join("repo/.git")),
+                identity_of(&odd),
+            ],
+            closed: vec![identity_of(&root.join("Big"))],
+        };
+        // A rule does not turn the private folder into a closed row.
+        put(root, ".hadesignore", "Secret\n");
+        let walk = map_marked(root, &marked);
+        assert_eq!(
+            paths(&walk),
+            ["Big", "other", "other/file", "repo", "repo/a.x"]
+        );
+        assert_eq!(closed(&walk, "Big"), Some("settings"));
+        assert!(!is_repo(&walk, "repo"));
+        assert_eq!(walk.skipped, Skipped::default());
+    }
+
+    #[test]
+    fn a_private_folder_that_changes_during_the_walk_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "diary/file", "");
+        let settings = Settings::default();
+        let run = |after: anyhow::Result<Marked>| {
+            let mut answers = vec![after, Ok(Marked::default())];
+            let mark = &mut |_: &Path| answers.pop().expect("two checks");
+            let global = Global::none();
+            walk_with(dir.path(), &settings, global, &mut open_ignore_file, mark)
+        };
+        assert!(run(Ok(Marked::default())).is_ok());
+        let replaced = Marked {
+            private: vec![(1, 2)],
+            ..Marked::default()
+        };
+        let error = format!("{:#}", run(Ok(replaced)).unwrap_err());
+        assert!(error.contains("was replaced"), "{error}");
+        let error = format!("{:#}", run(Err(anyhow::anyhow!("gone"))).unwrap_err());
+        assert!(error.contains("changed while") && error.contains("gone"));
+    }
+
+    #[test]
+    fn only_what_is_gone_counts_as_vanished() {
+        let of = |number| Stop::from(io::Error::from_raw_os_error(number));
+        for number in [libc::ENOENT, libc::ENOTDIR] {
+            assert!(matches!(of(number), Stop::Vanished), "{number}");
+        }
+        for number in [libc::EACCES, libc::EPERM] {
+            let stop = of(number);
+            assert!(matches!(stop, Stop::Unreadable { because: None, .. }));
+        }
+        for number in [
+            libc::EIO,
+            libc::ESTALE,
+            libc::ENOTCONN,
+            libc::ENAMETOOLONG,
+            libc::ELOOP,
+        ] {
+            assert!(matches!(of(number), Stop::Failed(_)), "{number}");
+        }
+    }
+
+    /// A path longer than the system takes is a real error of that sort.
+    #[test]
+    fn an_error_of_the_system_on_a_folder_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "d".repeat(250);
+        // Each folder is made through the handle of the one above it, because
+        // the whole path is too long to be used.
+        let mut above = fs::File::open(dir.path()).unwrap();
+        for _ in 0..17 {
+            let path = format!("/proc/self/fd/{}/{name}", above.as_raw_fd());
+            fs::create_dir(&path).unwrap();
+            above = fs::File::open(&path).unwrap();
+        }
+        let error = refusal(dir.path(), &Settings::default());
+        let folder = format!("the folder '{name}/{name}");
+        assert!(error.starts_with(&folder), "{error}");
+        assert!(error.contains("report as gone"), "{error}");
+    }
+
+    #[test]
+    fn an_error_on_the_metadata_of_an_entry_stops_the_run() {
+        let mut skipped = Skipped::default();
+        let long = PathBuf::from("/").join("d".repeat(300));
+        let result = read_metadata(&long, &mut skipped);
+        assert!(matches!(result, Err(Stop::Failed(_))));
+        assert_eq!(skipped, Skipped::default());
+    }
+
+    #[test]
+    fn a_device_or_a_folder_as_an_ignore_file_closes_its_folder() {
+        for name in [".hadesignore", ".ignore", ".gitignore"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("sub/.git")).unwrap();
+            fs::create_dir(dir.path().join("sub").join(name)).unwrap();
+            let walk = map(dir.path());
+            assert_eq!(paths(&walk), ["sub"]);
+            assert_eq!(closed(&walk, "sub"), Some("unreadable"), "{name}");
+
+            // Only root can make a device, so the open gives one.
+            let settings = Settings::default();
+            let open = &mut |path: &Path| match path.ends_with(Path::new("sub").join(name)) {
+                true => open_ignore_file(Path::new("/dev/null")),
+                false => open_ignore_file(path),
+            };
+            let mark = &mut |_: &Path| Ok(Marked::default());
+            let walk = walk_with(dir.path(), &settings, Global::none(), open, mark).unwrap();
+            assert_eq!(closed(&walk, "sub"), Some("unreadable"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_hadesignore_with_the_path_of_the_root_closes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        put(&real, "sub/file", "");
+        symlink("real", &link).unwrap();
+        for path in [&real, &link] {
+            let rule = format!("{}/sub/file\n", path.display());
+            put(&real, "sub/.hadesignore", &rule);
+            assert_eq!(paths(&map(&link)), ["sub"], "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_braces_in_its_name_is_ignored_by_git_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        put(dir.path(), ".gitignore", "{old}\n");
+        put(dir.path(), ".git/info/exclude", "a{b\n");
+        for name in ["{old}", "old", "a{b", "{global}"] {
+            put(dir.path(), name, "");
+        }
+        let walk = map_with_global(dir.path(), "{global}\n");
+        assert_eq!(paths(&walk), [".git", "old"]);
+        assert_eq!(walk.rules_left_out, 0);
     }
 
     #[test]
     fn one_bad_line_of_a_gitignore_is_counted_once() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("proj/.git")).unwrap();
-        put(dir.path(), "proj/.gitignore", "a{b\n*.o\n");
+        put(dir.path(), "proj/.gitignore", "[z-a]\n*.o\n");
         put(dir.path(), "proj/sub/x.o", "");
         let walk = map(dir.path());
         assert_eq!(paths(&walk), ["proj", "proj/.git", "proj/sub"]);
@@ -1334,7 +2087,8 @@ mod tests {
     fn a_file_that_vanished_is_counted_and_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let mut skipped = Skipped::default();
-        assert!(read_metadata(&dir.path().join("gone"), &mut skipped).is_none());
+        let result = read_metadata(&dir.path().join("gone"), &mut skipped);
+        assert!(matches!(result, Ok(None)));
         let expected = Skipped {
             vanished: 1,
             ..Skipped::default()
@@ -1369,21 +2123,54 @@ mod tests {
         assert_eq!(walk.skipped, Skipped::default());
     }
 
+    /// It would switch off `info/exclude`, so the names there would be sent.
     #[test]
-    fn a_private_git_folder_leaves_no_trace_and_the_rules_beside_it_hold() {
+    fn a_private_or_closed_git_folder_stops_the_run() {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "proj/.git/info/exclude", "*.x\n");
-        put(dir.path(), "proj/.gitignore", "*.o\n");
-        put(dir.path(), "proj/a.o", "");
         put(dir.path(), "proj/a.x", "");
+        let entries = list(&["proj/.git"]);
+        for settings in [
+            Settings {
+                private: entries.clone(),
+                ..Settings::default()
+            },
+            Settings {
+                closed: entries,
+                ..Settings::default()
+            },
+        ] {
+            let error = refusal(dir.path(), &settings);
+            assert!(error.contains("the folder that holds it"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_private_folder_below_an_opened_one_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), ".config/app/keys/file", "");
+        put(dir.path(), ".config/app/file", "");
         let settings = Settings {
-            private: list(&["proj/.git"]),
+            open: list(&[".config/app"]),
+            private: list(&[".config/app/keys"]),
             ..Settings::default()
         };
-        let (walk, opened) = map_and_opened(dir.path(), &settings);
-        assert_eq!(paths(&walk), ["proj", "proj/a.x"]);
-        assert!(!is_repo(&walk, "proj"));
-        assert_eq!(opened, ["proj/.gitignore"]);
+        let walk = try_map(dir.path(), &settings).unwrap();
+        assert_eq!(paths(&walk), [".config", ".config/app", ".config/app/file"]);
+    }
+
+    /// Names are bytes on this file system. On one that ignores letter case
+    /// the entry finds the folder, and its identity hides it.
+    #[test]
+    fn a_private_entry_in_other_letters_than_the_disk_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Secret")).unwrap();
+        let settings = Settings {
+            private: list(&["secret"]),
+            ..Settings::default()
+        };
+        let error = refusal(dir.path(), &settings);
+        assert!(error.contains("'secret' is not there"), "{error}");
     }
 
     #[test]

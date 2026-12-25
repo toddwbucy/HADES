@@ -11,7 +11,7 @@ mod walk;
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -47,7 +47,7 @@ fn read_configured(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
         .custom_flags(libc::O_NONBLOCK)
         .open(path);
     let bytes = match opened {
-        Ok(file) => read_capped(file),
+        Ok(file) => read_capped(file).map_err(anyhow::Error::from),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
@@ -60,18 +60,24 @@ fn read_configured(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 /// Type and size are taken from the open file, so nothing can be put in its
 /// place in between.
-fn read_capped(file: File) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(file.metadata()?.is_file(), "it is not a regular file");
+///
+/// Its own two refusals are `InvalidInput` for what is no regular file and
+/// `FileTooLarge`. They carry no error number, where one of the system does.
+fn read_capped(file: File) -> io::Result<Vec<u8>> {
+    if !file.metadata()?.is_file() {
+        let error = "it is not a regular file";
+        return Err(io::Error::new(ErrorKind::InvalidInput, error));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_READ + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_READ,
-        "it is longer than {MAX_READ} bytes, the most that is read"
-    );
+    if bytes.len() as u64 > MAX_READ {
+        let error = format!("it is longer than {MAX_READ} bytes, the most that is read");
+        return Err(io::Error::new(ErrorKind::FileTooLarge, error));
+    }
     Ok(bytes)
 }
 
-/// The folder the map stands for:the one the flag names, or else the value of
+/// The folder the map stands for: the one the flag names, or else the value of
 /// `HOME` that the caller passes in. g10's viewer calls this to find a file on
 /// disk.
 pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
