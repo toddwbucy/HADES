@@ -28,6 +28,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   one when the memory limit of the query stops the cut. `content_hash` is the
   hash of the file the document was read from, for the documents of both
   pipelines. See `docs/daemon-protocol.md`.
+- The MCP tool `db_text` (g10 step 1, s51) offers `db.text` to every client of
+  the endpoint. The largest part fits the endpoint's reply limit, whatever
+  characters the text holds.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its

@@ -1924,7 +1924,7 @@ mod handlers {
     struct TextRow {
         found: bool,
         held: bool,
-        /// The text is longer than the bound, and nothing was built from it.
+        /// The text is longer than the bound, and was not converted or cut.
         over: bool,
         /// A float, because AQL's `/` gives one. A byte count is exact in it.
         total: Option<f64>,
@@ -1939,8 +1939,8 @@ mod handlers {
     /// character. A character is at most 4 bytes, so one of four end positions
     /// fits, and when none does it is the start that is inside a character.
     ///
-    /// The length is tested first, and nothing is built from a text over
-    /// `@most`. Each test stands in the expression it guards, because the
+    /// The length is tested first, and a text over `@most` is not converted or
+    /// cut. Each test stands in the expression it guards, because the
     /// server may run a calculation before a `FILTER` above it.
     ///
     /// The hash is the one of the file the document was read from. The profiled

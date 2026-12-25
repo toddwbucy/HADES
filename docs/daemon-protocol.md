@@ -459,7 +459,7 @@ back with the total and `next`. The server reads the whole text for each part,
 whatever the `size`.
 
 A text of more than 16,777,216 characters is refused with `TEXT_TOO_LARGE`, at
-every `offset`. The server checks the length before it builds anything from the
+every `offset`. The server checks the length before it converts or cuts the
 text. The text of such a row is not available through `db.text`. The query also
 runs with a memory limit of 256 MiB, which does not count every temporary string
 the server builds. When that limit stops the query, a shorter text is refused

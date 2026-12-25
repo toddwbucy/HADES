@@ -428,7 +428,7 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 27, "found only {} texts", texts.len());
+    assert!(texts.len() > 28, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -469,7 +469,27 @@ async fn the_instructions_name_the_refusals_that_pass() {
 
 #[test]
 fn the_new_refusals_read_as_a_catalog() {
+    // The one refusal of `db_text` with a sentence of its own type, so it is
+    // taken from there and not copied (g10 step 1, s51).
+    let text_too_large = hades_core::dispatch::HandlerError::TextTooLarge {
+        collection: "documents".into(),
+        key: "lake_report".into(),
+    }
+    .to_string();
     for text in [
+        text_too_large.as_str(),
+        // The others of `db_text`, from `handlers::db_text` in `dispatch.rs`.
+        "invalid parameter 'document_id': only rows of documents are read here. The text of a \
+         code file is in codebase_chunks, one row for each chunk, found by file_key",
+        "invalid parameter 'document_id': a document id has the form documents/KEY",
+        "invalid parameter 'document_id': documents/lake_report holds no stored text",
+        "invalid parameter 'size': a part is 1024 to 262144 bytes",
+        "invalid parameter 'offset': documents/lake_report holds 5 bytes of text, and 6 is past \
+         the end",
+        "invalid parameter 'offset': 2 is inside a character of documents/lake_report. The next \
+         value of a reply is always the start of one",
+        "document not found: documents/lake_report",
+        "failed to read the text of documents/lake_report",
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
         "this credential has no database of its own, and a reading call runs only against a \
@@ -524,6 +544,22 @@ async fn dispatched_frame(tool: &str, arguments: Value) -> Value {
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{value}");
     calls[0].2.clone()
+}
+
+#[tokio::test]
+async fn db_text_reaches_the_dispatcher_with_its_three_values() {
+    let arguments = json!({"document_id": "documents/lake_report", "offset": 5, "size": 2048});
+    assert_eq!(
+        dispatched_frame("db_text", arguments.clone()).await,
+        json!({"command": "db.text", "params": arguments})
+    );
+
+    // The daemon holds the defaults, so an absent number is not sent.
+    let arguments = json!({"document_id": "documents/lake_report"});
+    assert_eq!(
+        dispatched_frame("db_text", arguments.clone()).await,
+        json!({"command": "db.text", "params": arguments})
+    );
 }
 
 #[tokio::test]
@@ -604,7 +640,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
 }
 
 #[tokio::test]
@@ -619,7 +655,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a

@@ -37,7 +37,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 
 | Stored kind | MCP route | Status |
 | --- | --- | --- |
-| `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_lookup`, `db_count`, `orient` | ROUTE |
+| `documents`, `codebase_files` | `db_list`, `db_query`, `db_get`, `db_text` (the stored text of a `documents` row, in parts), `db_lookup`, `db_count`, `orient` | ROUTE |
 | `chunks`, `codebase_chunks` | `db_query` hits, `db_get`, `db_lookup` by parent | ROUTE |
 | `embeddings`, `codebase_embeddings` | `db_get` or `db_lookup` with `fields: ["embedding"]` | ROUTE |
 | `figures` | `db_query` figures list, `db_figure`, `db_get` | ROUTE |

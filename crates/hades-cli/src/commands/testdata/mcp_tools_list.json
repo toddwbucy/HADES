@@ -304,6 +304,48 @@
     "name": "db_schema_init"
   },
   {
+    "description": "Read a document's stored text in parts. `document_id` has the form documents/KEY. `offset` and `size` count bytes of UTF-8: offset 0 and size 32768 by default, and a size from 1024 to 262144. Returns document_id, content_hash, total_bytes, offset, next and text. `next` is the offset of the following part, and null at the end. The parts in order join to the whole text. A part ends between characters, so one before the last is at most 3 bytes under `size`. 32768 bytes of English is roughly 8,000 tokens. A chunk's start_char and end_char, or span.start_byte and span.end_byte, are byte positions in the same text, not character counts. content_hash is the hash of the file the document was read from, as stored when it was read, and null when the row holds none. Two parts with different hashes come from two readings. A text of more than 16777216 characters is not held by db_text, and neither is a shorter one that the database server's memory limit stops: the refusal is TEXT_TOO_LARGE. Only rows of documents are read. The text of a code file is in codebase_chunks, one row for each chunk, found by file_key.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "document_id": {
+          "description": "The document's id, such as documents/lake_report",
+          "type": "string"
+        },
+        "offset": {
+          "description": "First byte of the part. 0 when absent",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Longest part in bytes, 1024 to 262144. 32768 when absent",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "document_id"
+      ],
+      "type": "object"
+    },
+    "name": "db_text"
+  },
+  {
     "description": "List the named graphs in a database with their edge definitions. graph_traverse and graph_neighbors take one of these names. An empty list means the database defines no graph.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -53,9 +53,9 @@ use hades_core::db::ArangoPool;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
-    IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams, KgCreateParams,
-    OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
-    TaskUpdateParams,
+    DbTextParams, IngestStartParams, IngestStatusParams, KgAddEdgeParams, KgAddNodeParams,
+    KgCreateParams, OrientParams, SmellReportParams, TaskCreateParams, TaskListParams,
+    TaskShowParams, TaskUpdateParams,
 };
 #[cfg(test)]
 use hades_core::service::DatabaseScope;
@@ -1254,6 +1254,20 @@ struct DbGetArgs {
     key: String,
 }
 
+/// The arguments of `db_text` (g10 step 1, s51). The figures are literals here,
+/// and `the_figures_in_db_text_are_the_constants` holds them to the daemon's.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct DbTextArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "The document's id, such as documents/lake_report")]
+    document_id: String,
+    #[schemars(description = "First byte of the part. 0 when absent")]
+    offset: Option<u64>,
+    #[schemars(description = "Longest part in bytes, 1024 to 262144. 32768 when absent")]
+    size: Option<u32>,
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct DbFigureArgs {
     #[schemars(description = db_field_doc!())]
@@ -1662,6 +1676,13 @@ const _: () = assert!(
     "db_figure's base64 budget leaves no room for its text block"
 );
 
+// The worst byte of a text is a control character: six bytes in the envelope,
+// and a seventh because the envelope is a JSON string itself (g10 step 1, s51).
+const _: () = assert!(
+    hades_core::dispatch::MAX_TEXT_PART as usize * 7 + 64 * 1024 <= MAX_RESPONSE,
+    "db_text's largest part could pass the reply limit"
+);
+
 #[tool_router]
 impl HadesMcpServer {
     #[tool(
@@ -1969,6 +1990,27 @@ impl HadesMcpServer {
     }
 
     #[tool(
+        description = "Read a document's stored text in parts. `document_id` has the form documents/KEY. `offset` and `size` count bytes of UTF-8: offset 0 and size 32768 by default, and a size from 1024 to 262144. Returns document_id, content_hash, total_bytes, offset, next and text. `next` is the offset of the following part, and null at the end. The parts in order join to the whole text. A part ends between characters, so one before the last is at most 3 bytes under `size`. 32768 bytes of English is roughly 8,000 tokens. A chunk's start_char and end_char, or span.start_byte and span.end_byte, are byte positions in the same text, not character counts. content_hash is the hash of the file the document was read from, as stored when it was read, and null when the row holds none. Two parts with different hashes come from two readings. A text of more than 16777216 characters is not held by db_text, and neither is a shorter one that the database server's memory limit stops: the refusal is TEXT_TOO_LARGE. Only rows of documents are read. The text of a code file is in codebase_chunks, one row for each chunk, found by file_key."
+    )]
+    async fn db_text(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<DbTextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "db_text",
+            &parts,
+            a.db,
+            DaemonCommand::DbText(DbTextParams {
+                document_id: a.document_id,
+                offset: a.offset,
+                size: a.size,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
     )]
     async fn db_figure(
@@ -2260,7 +2302,8 @@ impl ServerHandler for HadesMcpServer {
              Searching: `db_query` takes a collection *profile*, not a collection. \
              `codebase` holds code and the default profile holds documents. Each is \
              embedded with a different model adapter, and the two do not share a \
-             vector space.\n\n\
+             vector space. `db_text` reads a document's stored text in parts, and `db_get` \
+             leaves that text out of its default reply.\n\n\
              Traversal: `graph_traverse` and `graph_neighbors` resolve the graph \
              when the database has exactly one, and otherwise the error names the \
              graphs to choose from. A code graph built by ingest is \
@@ -3840,7 +3883,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 27);
+        assert_eq!(listed.len(), 28);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3876,6 +3919,7 @@ mod tests {
                 "db_lookup",
                 "db_query",
                 "db_schema_init",
+                "db_text",
                 "graph_list",
                 "graph_neighbors",
                 "graph_traverse",
@@ -4221,7 +4265,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 28);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
@@ -4236,6 +4280,62 @@ mod tests {
             .unwrap();
         assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The texts of `db_text` give its limits as figures, because an attribute
+    /// holds a literal. They are the daemon's constants (g10 step 1, s51).
+    #[test]
+    fn the_figures_in_db_text_are_the_constants() {
+        use hades_core::dispatch::{
+            DEFAULT_TEXT_PART, MAX_TEXT_CHARACTERS, MAX_TEXT_PART, MIN_TEXT_PART,
+        };
+        let tool = HadesMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "db_text")
+            .expect("db_text is listed");
+        let description = tool.description.as_deref().unwrap();
+        for figure in [
+            format!(
+                "offset 0 and size {DEFAULT_TEXT_PART} by default, and a size from \
+                 {MIN_TEXT_PART} to {MAX_TEXT_PART}."
+            ),
+            format!("at most {} bytes under `size`", char::MAX.len_utf8() - 1),
+            // Four bytes of English to a token, in thousands.
+            format!(
+                "{DEFAULT_TEXT_PART} bytes of English is roughly {},000 tokens",
+                DEFAULT_TEXT_PART / 4 / 1000
+            ),
+            format!("more than {MAX_TEXT_CHARACTERS} characters"),
+        ] {
+            assert!(description.contains(&figure), "no '{figure}'");
+        }
+        assert_eq!(
+            tool.input_schema["properties"]["size"]["description"],
+            format!(
+                "Longest part in bytes, {MIN_TEXT_PART} to {MAX_TEXT_PART}. {DEFAULT_TEXT_PART} \
+                 when absent"
+            )
+        );
+    }
+
+    /// JSON writes a control character as six bytes, and the envelope is JSON
+    /// inside a JSON string, which makes it seven (g10 step 1, s51).
+    #[test]
+    fn the_worst_part_fits_the_reply() {
+        let size = hades_core::dispatch::MAX_TEXT_PART as usize;
+        let text = "\u{1}".repeat(size);
+        let reply = DaemonResponse::ok(serde_json::json!({
+            "document_id": format!("documents/{}", "k".repeat(254)),
+            "content_hash": "h".repeat(128),
+            "total_bytes": u64::MAX,
+            "offset": u64::MAX,
+            "next": u64::MAX,
+            "text": text,
+        }));
+        let result = envelope_result(&reply).expect("the largest part passes the reply limit");
+        assert_ne!(result.is_error, Some(true));
+        assert!(serde_json::to_string(&result).unwrap().len() > size * 7);
     }
 
     #[test]
