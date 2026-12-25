@@ -111,7 +111,7 @@ pub fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
     check_folder(dir, user)?;
     let endpoint = dir.join("endpoint.crt");
     Ok(Identity {
-        token: read_token(&dir.join("client.token"))?,
+        token: read_token(&dir.join("client.token"), user)?,
         endpoint_certs: read_certs(&endpoint, user)?
             .with_context(|| format!("{} is missing", endpoint.display()))?,
         client: client_identity(dir, user)?,
@@ -176,8 +176,9 @@ fn effective_user() -> u32 {
 ///
 /// The limit of this check: the folder may be reached through a link, the
 /// folders above it are not looked at, and the files are then opened by path.
-/// A link at the folder's own path, like a rename of the folder, can be changed
-/// only by someone who can write the folder above.
+/// So which folder the path leads to can be changed, by a link or a rename, by
+/// anyone who can write any folder on the way to it, the parent of a link's
+/// target included.
 fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
     let at = dir.display();
     let folder = match OpenOptions::new()
@@ -277,10 +278,20 @@ fn read_checked(
 }
 
 /// The token in `path`.
-fn read_token(path: &Path) -> anyhow::Result<Token> {
+///
+/// It must belong to `user` or to root, as `endpoint.crt` must, and nobody else
+/// may read it. For most processes the mode alone implies the owner: a private
+/// file that opens is our own. A process that runs as root opens any file, and
+/// there only the owner check stops it from sending a token that another
+/// account wrote (the coordinator's ruling on the token file's owner, g13
+/// step 1).
+fn read_token(path: &Path, user: u32) -> anyhow::Result<Token> {
     let at = path.display();
-    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| check_private(path, meta))?
-        .with_context(|| format!("{at} is missing"))?;
+    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| {
+        check_owner(path, meta.uid(), user)?;
+        check_private(path, meta)
+    })?
+    .with_context(|| format!("{at} is missing"))?;
     // One line break, the one an editor adds.
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -1368,6 +1379,30 @@ mod tests {
         ] {
             assert!(shown(&refused.unwrap()).contains("belongs to another user"));
         }
+    }
+
+    #[test]
+    fn a_token_file_of_another_user_is_refused_before_it_is_read() {
+        // As in the test above: this user's file, read as if for another one.
+        let user = effective_user();
+        if user == 0 {
+            return;
+        }
+        let dir = identity_dir(&[&made().cert]);
+        let token = dir.path().join("client.token");
+        assert!(read_token(&token, user).is_ok());
+        // An empty file is refused for its content once it is read, so a
+        // refusal for its owner came first.
+        std::fs::write(&token, "").unwrap();
+        let error = shown(&read_token(&token, user).err().unwrap());
+        assert!(error.contains("is empty"), "{error}");
+        let error = shown(&read_token(&token, user + 1).err().unwrap());
+        let expected = format!(
+            "{} belongs to another user (uid {user}), and the owner it needs is uid {} or root",
+            token.display(),
+            user + 1
+        );
+        assert!(error.contains(&expected), "{error}");
     }
 
     #[tokio::test]

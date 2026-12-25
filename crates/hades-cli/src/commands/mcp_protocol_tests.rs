@@ -502,6 +502,11 @@ fn the_new_refusals_read_as_a_catalog() {
         "a folder cannot move into itself",
         "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is a folder",
         "folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 still holds present rows",
+        "parent 3f8a1c5e9b2d4760a1c3e5f7092b4d68 does not reach the home folder within \
+         4096 folders",
+        "the ways from the parents of this batch to the home folder pass more than \
+         524288 folders",
+        "the key of a parent holds at most 32 bytes",
         // `home_list`, from `home/list.rs`.
         "folder and path name the same thing and one call takes one of them",
         "kind is one of folder, file",
@@ -509,6 +514,10 @@ fn the_new_refusals_read_as_a_catalog() {
         "the cursor is not one this operation returned",
         "home map row at path 'projects/notes.md'",
         "a path holds at most 4096 bytes",
+        "the key of a folder holds at most 32 bytes",
+        "a name holds at most 255 bytes",
+        "an extension holds at most 379 bytes",
+        "a time holds at most 30 bytes",
         "two walks below a folder are running, and no more than two run at once",
         "the map changed each time the paths of this page were read",
     ] {
