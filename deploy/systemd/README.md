@@ -710,7 +710,9 @@ client needs its new token.
 3. Make the users folder.
 4. Make the users with the new binary, with `--clients-file` naming the new file. The
    first `add` makes the file. `hades user list` on it must then exit with 0. It exits
-   non-zero when it finds a difference.
+   non-zero when it finds a difference. Record each check database with
+   `record-check-db` right after its `add`. After `remove` it cannot be recorded any
+   more.
 5. Prove the wall on the sockets, with each user's own login.
 6. Carry each token to its client as a file of mode 0600, then delete it on the server.
 7. Switch.
@@ -733,9 +735,13 @@ because the switch restarts the daemon. After the switch, restart the daemon aft
 With `--mcp-require-accounts`, an entry without an `arango_user` stops the daemon at
 startup, and the error names the client. The Unix socket is down with it.
 
+A restart of the daemon ends an ingest that a client started. Wait for a running ingest
+to end before each restart.
+
 **The rollback puts the same four files back**, from the copies of step 2. Put the clients
 file back first and the binary after it, so that the old binary never starts with the
-users' clients file.
+users' clients file. After a rollback each client needs its old token again, so keep the
+old tokens until you no longer need the way back.
 
 Run `systemctl reset-failed hades-daemon` before the restart, in the switch and in the
 rollback. The shipped unit allows three starts in five minutes, and a daemon that used
@@ -765,9 +771,11 @@ reaches it only on standard input. `drop-check-db` sends its last check of the m
 its DELETE itself, from Python, over one connection. Only a 200 with the revision that it
 read before lets the DELETE go.
 
-A drop takes its name only from the list. The name starts with `zz_`, the mark has no
-owner, and the id in the mark is the one on the list. So `hades user remove` comes first.
-Start a new list for each run, because the script cannot tell an old line from a new one.
+You give the database with `--name`, and that name must be on the list. The name starts
+with `zz_`, the mark has no owner, and the id in the mark is the one on the list. So
+`hades user remove` comes before the drop. Record each check database right after its
+`add`: `record-check-db` needs a mark that names the user, and after `remove` the mark
+names nobody. A database that was not recorded cannot be dropped with this script. Start a new list for each run, because the script cannot tell an old line from a new one.
 Run it once with `--dry-run` and read the report. ArangoDB has no conditional drop, so a
 change of the mark between the last check and the DELETE is not seen. If the DELETE gets
 no answer, look whether the database is still there.

@@ -478,7 +478,8 @@ refusal counts only when the same login and password got the 200. If a refusal
 line answers 200, the grant is wrong or authentication is off.
 
 **Without a password prompt.** `scripts/arango_login.py` reads each password from
-a file that others cannot read. Its `get` mode reads the configured grants. The
+a file that others cannot read. Run it as root. The root password file and the
+users folder are closed to an ordinary login. Its `get` mode reads the configured grants. The
 root password file is one that you make, with mode 0600:
 
 ```bash
@@ -486,7 +487,7 @@ python3 -I scripts/arango_login.py get --user root --password-file <root-passwor
   --path '/_api/user/hades/database?full=true'
 ```
 
-Its `wall` mode tries the wall. Each account has its password file in the users
+Its `wall` mode tries the wall, as root too. Each account has its password file in the users
 folder. This example needs `reader` to have an account and a database
 `reader_kb` too:
 
@@ -535,7 +536,9 @@ check, and so does an answer.
 - `--also-refused <db> ...` adds databases that every client must be refused. With
   it, one client is enough.
 - `--expect-empty <name> ...` also requires that the client's database holds no
-  documents, apart from HADES's own collections.
+  documents, apart from HADES's own collections. The list must show at least one
+  collection whose name starts with `hades_`. A list without one fails, because it
+  does not show that the database was read.
 - `--retired-token-file <file> ...` requires a 401 for each token that must no
   longer work.
 
@@ -558,7 +561,7 @@ With the token of `laptop`:
 1. `db_collections {}` succeeds, and its `data.database` is `laptop_kb`. This
    call logs in to ArangoDB, so it also shows that the password works and that
    the account can read `laptop_kb`. It does not show `rw`. A new database lists
-   no collections, which is a pass.
+   its collections with no documents, apart from HADES's own.
 2. `db_collections {"db":"<another-db>"}` is refused with
    `database '<another-db>' is not held for this client (held: laptop_kb)`.
 
