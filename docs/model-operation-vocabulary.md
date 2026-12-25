@@ -351,8 +351,10 @@ The build adds to the time the job runs: in the worst case about 330 seconds for
 each vector collection.
 
 A job that is stopped during this step is recorded as `failed` with no result,
-although its rows are stored. A new ingest of the same directory skips the unchanged
-files and applies the index rule.
+although its rows are stored. On a database that is not managed, a new ingest of the
+same directory skips the unchanged files and applies the index rule. On a managed one a
+file that is already stored fails with `source already exists` unless the call sets
+`force`, which ingests it again, and no index is built.
 
 ### Consistent Git provenance for ingestion (#186)
 

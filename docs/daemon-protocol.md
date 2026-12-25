@@ -1187,8 +1187,11 @@ It is there also when nothing was built. An ingest of named files and
 A job stores the whole envelope, so `ingest.status` returns the reports at
 `result.data.vector_index`. The envelope is printed after this step. A job that is
 stopped during it, by the job time limit of six hours or a service shutdown, is
-recorded as `failed` with `result: null`, although its rows are stored. Running the
-ingest again skips the unchanged files and applies the rule.
+recorded as `failed` with `result: null`, although its rows are stored. On a
+database that is not managed, running the ingest again skips the unchanged files and
+applies the rule. On a managed one a file that is already stored fails with
+`source already exists` unless the request sets `force`, which ingests it again, and the
+step answers `skipped` (`managed_database`).
 
 ### Ingest provenance handoff (#186)
 
