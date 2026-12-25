@@ -1,0 +1,35 @@
+{
+  "graphs": [
+    {
+      "name": "codebase_graph",
+      "edge_definitions": [
+        {
+          "collection": "codebase_calls_edges",
+          "from": ["codebase_symbols"],
+          "to": ["codebase_symbols"]
+        },
+        {
+          "collection": "codebase_defines_edges",
+          "from": ["codebase_files"],
+          "to": ["codebase_symbols"]
+        },
+        {
+          "collection": "codebase_implements_edges",
+          "from": ["codebase_symbols"],
+          "to": ["codebase_symbols"]
+        },
+        {
+          "collection": "codebase_imports_edges",
+          "from": ["codebase_files"],
+          "to": ["codebase_files", "codebase_symbols"]
+        }
+      ]
+    },
+    {
+      "name": "papers",
+      "edge_definitions": [
+        {"collection": "paper_chunk_edges", "from": ["documents"], "to": ["chunks"]}
+      ]
+    }
+  ]
+}

@@ -8,6 +8,7 @@
 //!     (proves the coupling contract with no frontend involved).
 //!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
 
+mod access;
 mod assemble;
 mod backend_process;
 mod contract;

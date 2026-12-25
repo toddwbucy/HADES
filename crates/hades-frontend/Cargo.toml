@@ -23,6 +23,7 @@ clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

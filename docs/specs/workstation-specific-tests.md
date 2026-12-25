@@ -175,17 +175,3 @@ ignored `verified_jina_documents` test. Its owner selects `--verified-jina` plus
 a new `--verified-jina-report` on the same strict runner. It is separate from the
 default matrix and cannot turn absent real-model/GPU prerequisites into passing
 qualification evidence.
-
-## Codex reading contracts
-
-The isolated database matrix includes `reading_chat`: durable request deduplication,
-immutable passage/reference context, ownership exclusion, approvals, interruption,
-receipt reconciliation, and transcript pagination. It uses a deterministic App
-Server fixture and requires no Codex account. CI also runs
-`node crates/hades-frontend/web/tests/reading-chat.test.cjs` for browser recovery
-and stale response handling.
-
-The opt-in [browser and real Codex checks](../codex-reading.md#limits-and-validation)
-use the same private server runner and `with_temp_db`. They exercise the actual
-viewer/daemon/MCP path, human graph acceptance, and worker reconnect. Real inference
-requires explicit authentication input; it is not a CI prerequisite.
