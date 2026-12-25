@@ -5,7 +5,7 @@
 //! clients file and the users folder, so nothing that a socket carries may
 //! reach it: there is no `DaemonCommand` for any of this.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
 use super::output::{self, OutputFormat};
-use super::user_add::{AddOutcome, AddRequest, add};
+use super::user_add::{AddOutcome, AddRequest, Credentials, Delivered, add};
 use super::user_arango::{
     Grant, MARK_COLLECTION, RootArango, UserBackend, gives_access, holds, refuse_proxy_socket,
 };
+use super::user_certs::EndpointCert;
 use super::user_remove::{RemoveOutcome, remove};
 use super::user_secrets::{ROOT_PASSWORD_ENV, root_password};
 use super::user_store::UsersDir;
@@ -25,7 +26,8 @@ use super::user_transfer::{TransferOutcome, TransferRequest, check_names, transf
 #[derive(Debug, clap::Subcommand)]
 pub enum UserCmd {
     /// Make a user: an ArangoDB account, its private database (`--db`), a
-    /// password file, a token file and an entry in the clients file.
+    /// password file, a token file or an identity folder, and an entry in the
+    /// clients file.
     ///
     /// A run that stopped is finished by the same command. An account or a
     /// database that this command did not make is never taken over.
@@ -71,12 +73,20 @@ pub struct UserArgs {
     #[arg(long, default_value = "hades")]
     pub service_account: String,
 
+    /// The endpoint's own certificate, as the daemon's --mcp-tls-cert. An identity
+    /// folder gets a copy of it. Without --identity-dir it is not read.
+    #[arg(long, env = "HADES_MCP_TLS_CERT")]
+    pub endpoint_cert: Option<PathBuf>,
+
     /// Exists only to be refused. A `Password`, so no debug print shows it.
     #[arg(long, hide = true)]
     pub root_password: Option<Password>,
 }
 
 #[derive(Debug, clap::Args)]
+#[command(group = clap::ArgGroup::new("credentials")
+    .required(true)
+    .args(["token_file", "identity_dir"]))]
 pub struct AddArgs {
     /// The user's name, which is also its client name and its ArangoDB account.
     pub name: String,
@@ -84,7 +94,14 @@ pub struct AddArgs {
     /// Where the user's new bearer token is written, mode 0600. The file must
     /// not exist.
     #[arg(long)]
-    pub token_file: PathBuf,
+    pub token_file: Option<PathBuf>,
+
+    /// Where the user's identity folder is made, mode 0700: a new token, a new
+    /// client certificate with its key, and the endpoint's certificate. The
+    /// folder must not exist. The one it goes in must exist, and only the user
+    /// who runs this command may be able to write there.
+    #[arg(long)]
+    pub identity_dir: Option<PathBuf>,
 
     /// What the user may do over MCP.
     #[arg(long, value_enum, default_value = "read")]
@@ -227,7 +244,7 @@ pub async fn run(
                 Some(database),
                 args.tier,
                 args.schema.as_deref(),
-                &args.token_file,
+                credentials(&args)?,
                 &common.service_account,
             )?;
             let (users, arango) = open(config, common).await?;
@@ -237,6 +254,9 @@ pub async fn run(
             output::print_output_with_success("user.add", report, &format, success);
             result?;
             eprintln!("Restart the daemon to load client '{}'.", request.name);
+            if let Some(notice) = token_only_notice(&common.clients_file, &request.name) {
+                eprintln!("{notice}");
+            }
             Ok(())
         }
         UserCmd::Transfer(args) => {
@@ -255,7 +275,7 @@ pub async fn run(
                     None,
                     args.tier,
                     None,
-                    token_file,
+                    Credentials::TokenFile(token_file.clone()),
                     &common.service_account,
                 )?),
                 _ => None,
@@ -271,6 +291,13 @@ pub async fn run(
             output::print_output_with_success("user.transfer", report, &format, success);
             result?;
             eprintln!("Restart the daemon to load the new owner of '{database}'.");
+            // Not only when this run made the user: one that stopped after it
+            // made the user did not say it.
+            if args.new
+                && let Some(notice) = token_only_notice(&common.clients_file, &args.to)
+            {
+                eprintln!("{notice}");
+            }
             Ok(())
         }
         UserCmd::Remove(args) => {
@@ -321,6 +348,26 @@ fn check_force(args: &RemoveArgs) -> Result<()> {
     Ok(())
 }
 
+/// How `user add` hands over the secrets. The endpoint's certificate is read
+/// here, before the users folder is opened, so a wrong path touches nothing.
+fn credentials(args: &AddArgs) -> Result<Credentials> {
+    if let Some(dir) = &args.identity_dir {
+        let endpoint_cert = args.common.endpoint_cert.as_deref().context(
+            "--identity-dir needs the endpoint's certificate to copy: give --endpoint-cert or \
+             HADES_MCP_TLS_CERT",
+        )?;
+        return Ok(Credentials::IdentityDir {
+            dir: dir.clone(),
+            endpoint_cert: EndpointCert::read(endpoint_cert)?,
+            today: chrono::Utc::now().date_naive(),
+        });
+    }
+    let token_file = args.token_file.clone();
+    token_file
+        .map(Credentials::TokenFile)
+        .context("user add needs --token-file or --identity-dir")
+}
+
 /// The refusals that need nothing but the arguments and the config.
 fn check_common(config: &HadesConfig, args: &UserArgs) -> Result<()> {
     ensure!(
@@ -356,22 +403,41 @@ fn add_envelope<B: UserBackend>(
     request: &AddRequest,
     result: &Result<AddOutcome>,
 ) -> (bool, Value) {
+    let shown = |path: &Path| path.display().to_string();
     let report = match result {
-        Ok(outcome) => json!({
-            "name": request.name,
-            "arango_user": request.name,
-            "database": request.database,
-            "tier": request.tier,
-            // The database is closed to this one, so the operator can see that
-            // it is the account the daemon uses.
-            "service_account": admin.service_account,
-            "clients_file": admin.clients_file.display().to_string(),
-            "password_file": outcome.password_file.display().to_string(),
-            "token_file": outcome.token_file.display().to_string(),
-            "resumed": outcome.resumed,
-            // The daemon reads the clients file only when it starts.
-            "restart_required": true,
-        }),
+        Ok(outcome) => {
+            let (token_file, identity_dir, cert, not_after) = match &outcome.delivered {
+                Delivered::TokenFile(path) => (Some(shown(path)), None, None, None),
+                Delivered::IdentityDir {
+                    dir,
+                    cert_sha256,
+                    cert_not_after,
+                } => (
+                    None,
+                    Some(shown(dir)),
+                    Some(cert_sha256),
+                    Some(cert_not_after),
+                ),
+            };
+            json!({
+                "name": request.name,
+                "arango_user": request.name,
+                "database": request.database,
+                "tier": request.tier,
+                // The database is closed to this one, so the operator can see that
+                // it is the account the daemon uses.
+                "service_account": admin.service_account,
+                "clients_file": shown(&admin.clients_file),
+                "password_file": shown(&outcome.password_file),
+                "token_file": token_file,
+                "identity_dir": identity_dir,
+                "cert_sha256": cert,
+                "cert_not_after": not_after,
+                "resumed": outcome.resumed,
+                // The daemon reads the clients file only when it starts.
+                "restart_required": true,
+            })
+        }
         Err(e) => json!({
             "name": request.name,
             "database": request.database,
@@ -379,6 +445,22 @@ fn add_envelope<B: UserBackend>(
         }),
     };
     (result.is_ok(), report)
+}
+
+/// What is said after a command that made the user `name` with a token alone.
+/// `None` when the entry lists a certificate (g9).
+///
+/// The entry is read back, because `transfer --new` may have found a user that
+/// was there. A file that cannot be read gives no notice: the command is done.
+fn token_only_notice(clients_file: &Path, name: &str) -> Option<String> {
+    let doc = ClientsDoc::load(clients_file).ok()?;
+    doc.entry(name)?.cert_sha256.is_none().then(|| {
+        format!(
+            "Client '{name}' lists no certificate. A daemon that requires client certificates \
+             (--mcp-require-client-certs) refuses to start with this entry. A certificate is \
+             given by: hades user rotate {name} --identity-dir <folder>"
+        )
+    })
 }
 
 /// As [`add_envelope`], for `user.transfer`.
@@ -455,10 +537,10 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
             left.what, left.why
         ));
     }
-    // The record of a setup does not hold the path of its token file.
+    // The record of a setup does not hold the path of either.
     notices.push(format!(
-        "Restart the daemon, and it no longer knows client '{name}'. The token file that this \
-         user was given can be deleted."
+        "Restart the daemon, and it no longer knows client '{name}'. The token file or the \
+         identity folder that this user was given can be deleted."
     ));
     if outcome.clients_left == 0 {
         notices.push(
@@ -474,16 +556,18 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
 pub(crate) mod testing {
     use std::ops::Deref;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
+    use chrono::NaiveDate;
     use hades_core::test_support::AuthServer;
 
     use super::*;
     use crate::commands::mcp_accounts::AccountSet;
     use crate::commands::mcp_clients::{ClientSet, ClientsDoc, FileEntry};
-    use crate::commands::user_add::AddOutcome;
+    use crate::commands::user_add::{AddOutcome, Credentials};
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, UserBackend};
+    use crate::commands::user_certs::testing::{endpoint_cert, key_fits};
+    use crate::commands::user_certs::{TOKEN_FILE, identity_dir_hashes};
     use crate::commands::user_secrets::sha256_hex;
 
     /// The files of one install in a temporary folder, and a backend.
@@ -548,10 +632,55 @@ pub(crate) mod testing {
                 database,
                 ClientTier::Read,
                 None,
-                &token,
+                Credentials::TokenFile(token),
                 &self.service,
             )
             .unwrap()
+        }
+
+        pub(crate) fn identity_dir(&self, name: &str) -> PathBuf {
+            self.token_dir().join(format!("{name}.identity"))
+        }
+
+        /// [`Self::request`] with an identity folder in place of the token file.
+        pub(crate) fn identity_request(
+            &self,
+            name: &str,
+            database: &str,
+            today: NaiveDate,
+        ) -> AddRequest {
+            self.identity_request_at(&self.identity_dir(name), name, database, today)
+        }
+
+        pub(crate) fn identity_request_at(
+            &self,
+            dir: &Path,
+            name: &str,
+            database: &str,
+            today: NaiveDate,
+        ) -> AddRequest {
+            AddRequest {
+                credentials: Credentials::IdentityDir {
+                    dir: dir.into(),
+                    endpoint_cert: endpoint_cert(),
+                    today,
+                },
+                ..self.request(name, Some(database))
+            }
+        }
+
+        /// The token file of a finished user. With a certificate in the entry it
+        /// is the one in the identity folder, which must hold that certificate,
+        /// its key and that token: a pair of two issues opens nothing (g9).
+        fn delivered_token(&self, name: &str, entry: &FileEntry) -> PathBuf {
+            let Some(cert) = &entry.cert_sha256 else {
+                return self.token_dir().join(format!("{name}.token"));
+            };
+            let dir = self.identity_dir(name);
+            let (held, token) = identity_dir_hashes(&dir).unwrap().unwrap();
+            assert_eq!((&held.to_string(), &token), (cert, &entry.token_sha256));
+            assert!(key_fits(&dir));
+            dir.join(TOKEN_FILE)
         }
 
         pub(crate) async fn add(&self, name: &str, database: &str) -> Result<AddOutcome> {
@@ -644,11 +773,9 @@ pub(crate) mod testing {
             assert_eq!(entry.default_db.as_deref(), Some(database));
             assert_eq!(entry.tier, ClientTier::Read);
 
-            let token = self.token(name);
-            assert_eq!(
-                mode_of(&self.token_dir().join(format!("{name}.token"))),
-                0o600
-            );
+            let token_path = self.delivered_token(name, entry);
+            let token = std::fs::read_to_string(&token_path).unwrap();
+            assert_eq!(mode_of(&token_path), 0o600);
             let token = token.strip_suffix('\n').expect("one line");
             assert_eq!(sha256_hex(&Password::new(token)), entry.token_sha256);
             let client = clients.authenticate(token).map(|c| c.name.as_str());
@@ -800,11 +927,13 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+
+    use chrono::NaiveDate;
 
     use super::testing::Fx;
     use super::*;
     use crate::commands::user_arango::testing::FakeArango;
+    use crate::commands::user_certs::TOKEN_FILE;
     use crate::commands::user_remove::Left;
 
     /// Arguments that nothing is wrong with, over a users folder in `dir`.
@@ -814,7 +943,8 @@ mod tests {
         std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
         AddArgs {
             name: "laptop".into(),
-            token_file: dir.join("t"),
+            token_file: Some(dir.join("t")),
+            identity_dir: None,
             tier: ClientTier::Read,
             schema: None,
             common: UserArgs {
@@ -825,6 +955,7 @@ mod tests {
                 // reads no variable of the test's own environment.
                 root_password_file: Some(dir.join("absent.pw")),
                 service_account: "hades".into(),
+                endpoint_cert: None,
                 root_password: None,
             },
         }
@@ -946,6 +1077,9 @@ mod tests {
                 "clients_file": path(fx.clients_file()),
                 "password_file": path(admin.users.password_path("laptop")),
                 "token_file": path(fx.token_dir().join("laptop.token")),
+                "identity_dir": null,
+                "cert_sha256": null,
+                "cert_not_after": null,
                 "resumed": false,
                 "restart_required": true,
             })
@@ -953,6 +1087,95 @@ mod tests {
         let text = report.to_string();
         let password = fx.arango.password_of("laptop").unwrap();
         assert!(!text.contains(password.expose()) && !text.contains(fx.token("laptop").trim()));
+    }
+
+    #[tokio::test]
+    async fn the_report_names_the_identity_folder_and_no_secret() {
+        let fx = Fx::new();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let request = fx.identity_request("laptop", "laptop_kb", today);
+        let admin = fx.admin();
+        let result = add(&admin, &request).await;
+        let (success, report) = add_envelope(&admin, &request, &result);
+        assert!(success);
+        let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        let dir = fx.identity_dir("laptop");
+        assert_eq!(report["token_file"], Value::Null);
+        assert_eq!(report["identity_dir"], dir.display().to_string());
+        assert_eq!(
+            report["cert_sha256"].as_str(),
+            doc.entry("laptop").unwrap().cert_sha256.as_deref()
+        );
+        assert_eq!(report["cert_not_after"], "2029-03-28");
+        let text = report.to_string();
+        let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap();
+        assert!(!text.contains(token.trim()) && !text.contains("BEGIN"));
+    }
+
+    /// `--endpoint-cert` is checked with the arguments, before anything is made.
+    #[tokio::test]
+    async fn an_identity_folder_needs_the_endpoints_certificate() {
+        let m = refused(&HadesConfig::default(), Some("laptop_kb"), |a| {
+            a.identity_dir = a.token_file.take();
+        })
+        .await;
+        assert!(
+            m.contains(
+                "--identity-dir needs the endpoint's certificate to copy: give --endpoint-cert or \
+                 HADES_MCP_TLS_CERT"
+            ),
+            "{m}"
+        );
+        let m = refused(&HadesConfig::default(), Some("laptop_kb"), |a| {
+            a.identity_dir = a.token_file.take();
+            a.common.endpoint_cert = Some("/nonexistent/endpoint.crt".into());
+        })
+        .await;
+        assert!(
+            m.contains("/nonexistent/endpoint.crt cannot be read"),
+            "{m}"
+        );
+    }
+
+    /// The other side of it: a good certificate gets as far as good arguments
+    /// do. The daemon's variable is no reason to stop a token file.
+    #[tokio::test]
+    async fn a_good_endpoint_certificate_gets_to_the_root_password() {
+        for with_folder in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = args(dir.path());
+            let cert = dir.path().join("endpoint.crt");
+            if with_folder {
+                let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                std::fs::write(&cert, made.cert.pem()).unwrap();
+                args.identity_dir = args.token_file.take();
+            }
+            args.common.endpoint_cert = Some(cert);
+            let command = UserCmd::Add(args);
+            let e = run(&HadesConfig::default(), command, Some("laptop_kb"), "json").await;
+            let m = format!("{:#}", e.unwrap_err());
+            assert!(m.contains("absent.pw") && m.contains("is missing"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_without_a_certificate_gets_a_notice() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let notice = |name: &str| token_only_notice(&fx.clients_file(), name);
+        assert_eq!(
+            notice("laptop").unwrap(),
+            "Client 'laptop' lists no certificate. A daemon that requires client certificates \
+             (--mcp-require-client-certs) refuses to start with this entry. A certificate is given \
+             by: hades user rotate laptop --identity-dir <folder>"
+        );
+        fx.transfer_new("laptop_kb", "desk").await.unwrap();
+        assert!(notice("desk").unwrap().contains("Client 'desk' lists no"));
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let request = fx.identity_request("reader", "reader_kb", today);
+        add(&fx.admin(), &request).await.unwrap();
+        assert_eq!(notice("reader"), None);
     }
 
     #[tokio::test]

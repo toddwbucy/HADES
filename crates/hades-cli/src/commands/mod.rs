@@ -44,6 +44,7 @@ pub mod tools;
 pub mod user;
 pub mod user_add;
 pub mod user_arango;
+pub mod user_certs;
 pub mod user_remove;
 pub mod user_secrets;
 pub mod user_store;

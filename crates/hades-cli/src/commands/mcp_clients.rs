@@ -461,6 +461,23 @@ impl ClientsDoc {
         Ok(())
     }
 
+    /// List `cert` with its stated end date, or clear both with `None` (g9). A
+    /// caller that gives a certificate sets the hash of the token made with it
+    /// before the same `save`: the endpoint accepts only the two together.
+    // Not called yet: it waits for `hades user rotate` (g9).
+    #[allow(dead_code)]
+    pub fn set_cert(
+        &mut self,
+        name: &str,
+        cert: Option<(&CertFingerprint, chrono::NaiveDate)>,
+    ) -> Result<()> {
+        let at = self.position(name)?;
+        let entry = &mut self.entries[at];
+        entry.cert_sha256 = cert.map(|(fingerprint, _)| fingerprint.to_string());
+        entry.cert_not_after = cert.map(|(_, not_after)| not_after.to_string());
+        Ok(())
+    }
+
     /// Replace the file. `new_file_gid` is used only when the file did not exist.
     ///
     /// The new file replaces the old one only after the daemon's own loader has
@@ -1577,7 +1594,7 @@ mod tests {
     #[test]
     fn every_change_of_the_clients_file_keeps_a_certificate() {
         type Change = fn(&mut ClientsDoc) -> Result<()>;
-        let changes: [(&str, Change); 7] = [
+        let changes: [(&str, Change); 8] = [
             ("no change", |_| Ok(())),
             ("add another", |doc| {
                 doc.add(file_entry("desk", &"e".repeat(64), true, Some("desk_kb")))
@@ -1588,6 +1605,10 @@ mod tests {
             }),
             ("token of another", |doc| {
                 doc.set_token_hash("beta", &"e".repeat(64))
+            }),
+            ("certificate of another", |doc| {
+                let other = CertFingerprint::parse(&"e".repeat(64)).unwrap();
+                doc.set_cert("beta", Some((&other, day(2030, 1, 2))))
             }),
             ("its own default_db", |doc| {
                 doc.set_default_db("alpha", Some("alpha_kb"))
@@ -1619,19 +1640,48 @@ mod tests {
                 assert_eq!(alpha.cert_sha256.as_deref(), Some(&cert[..]), "{what}");
                 assert_eq!(alpha.cert_not_after.as_deref(), Some("2029-03-28"));
 
-                // The daemon reads the same, and no other entry gained one.
+                // The daemon reads the same, and no other entry gained one that it
+                // was not given.
                 let set = ClientSet::load(&path).unwrap();
                 let fingerprint = CertFingerprint::parse(&cert).unwrap();
                 assert_eq!(set.by_cert(&fingerprint).unwrap().name, "alpha", "{what}");
-                assert_eq!(
-                    set.clients()[0].cert_not_after,
-                    chrono::NaiveDate::from_ymd_opt(2029, 3, 28)
-                );
-                assert_eq!(set.clients().iter().filter(|c| c.cert.is_some()).count(), 1);
+                assert_eq!(set.clients()[0].cert_not_after, Some(day(2029, 3, 28)));
+                let listed = 1 + usize::from(what == "certificate of another");
+                let certs = set.clients().iter().filter(|c| c.cert.is_some());
+                assert_eq!(certs.count(), listed, "{what}");
                 let body = std::fs::read_to_string(&path).unwrap();
-                assert_eq!(body.matches("cert_").count(), 2, "{what}: {body}");
+                assert_eq!(body.matches("cert_").count(), 2 * listed, "{what}: {body}");
             }
         }
+    }
+
+    #[test]
+    fn a_certificate_is_set_with_its_date_and_cleared_with_it() {
+        let (dir, path) = write(&format!("clients:\n{}", entry("alpha", "read", ALPHA)));
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let cert = CertFingerprint::parse(CERT_A).unwrap();
+        doc.set_cert("alpha", Some((&cert, day(2029, 3, 28))))
+            .unwrap();
+        doc.save(gid).unwrap();
+        let set = ClientSet::load(&path).unwrap();
+        let alpha = set.by_cert(&cert).unwrap();
+        assert_eq!(alpha.name, "alpha");
+        assert_eq!(alpha.cert_not_after, Some(day(2029, 3, 28)));
+
+        doc.set_cert("alpha", None).unwrap();
+        doc.save(gid).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains("cert_"), "{body}");
+
+        let before = doc.entries().to_vec();
+        let m = doc.set_cert("beta", None).unwrap_err().to_string();
+        assert!(m.contains("there is no client 'beta'"), "{m}");
+        assert_eq!(doc.entries(), before);
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap()
     }
 
     #[test]

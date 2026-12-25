@@ -57,6 +57,13 @@ pub struct SetupRecord {
     /// The request of `next` was sent, or is about to be.
     pub in_flight: bool,
     pub token_sha256: Option<String>,
+    /// The certificate that was made with that token, and its stated end date
+    /// (g9). They change with the token, in one save, or the entry could get two
+    /// halves that do not work together. Absent in a record from before g9.
+    #[serde(default)]
+    pub cert_sha256: Option<String>,
+    #[serde(default)]
+    pub cert_not_after: Option<String>,
 }
 
 pub const RECORD_FORMAT: &str = "hades-user-setup-v1";
@@ -398,7 +405,7 @@ fn remove_leftovers(dir: &Path) -> Result<()> {
 
 /// The name of the new file that a write to `target` makes: hidden, and with an
 /// ending no reader of the folder looks for.
-fn temporary_name(target: &str) -> Result<String> {
+pub(crate) fn temporary_name(target: &str) -> Result<String> {
     Ok(format!(
         ".{target}.{}{NEW_SUFFIX}",
         random_hex(NEW_ID_BYTES)?
@@ -509,7 +516,7 @@ pub fn write_token_file(path: &Path, token: &Password) -> Result<()> {
 ///
 /// Checked and read through one handle that follows no link and waits on no
 /// FIFO, like a password file: root reads the path that an operator typed (s35).
-fn read_regular(what: &str, path: &Path) -> Result<Option<(String, Metadata)>> {
+pub(crate) fn read_regular(what: &str, path: &Path) -> Result<Option<(String, Metadata)>> {
     let at = || format!("{what} {}", path.display());
     let cannot = || format!("{} cannot be read", at());
     let opened = match open_password_file(path) {
@@ -590,7 +597,7 @@ pub(crate) fn write_atomic(
 
 /// A file that did not exist, mode exactly 0600. `create_new` refuses a link
 /// too, so nothing is written through one.
-fn new_private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn new_private_file(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -634,7 +641,7 @@ fn remove_file(path: &Path) -> Result<bool> {
 }
 
 /// A rename, a new name or a removal lasts only once the folder is synced.
-fn sync_folder_of(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_folder_of(path: &Path) -> std::io::Result<()> {
     File::open(folder_of(path))?.sync_all()
 }
 
@@ -687,7 +694,40 @@ mod tests {
             next: AddStep::PasswordFile,
             in_flight: true,
             token_sha256: Some(sha256_hex(&Password::new("fake-t0ken"))),
+            cert_sha256: Some("c".repeat(64)),
+            cert_not_after: Some("2029-03-28".into()),
         }
+    }
+
+    /// A setup that stopped before the update that added the certificate must
+    /// still be finished after it (g9). The text is what that version wrote.
+    #[test]
+    fn a_record_from_before_the_certificates_still_reads() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        let path = dir.path().join("laptop.setup.json");
+        let old = r#"{
+  "format": "hades-user-setup-v1",
+  "name": "laptop",
+  "database": "laptop_kb",
+  "tier": "read",
+  "schema_sha256": null,
+  "service_account": "hades",
+  "setup_id": "00ff",
+  "next": "password_file",
+  "in_flight": true,
+  "token_sha256": null
+}
+"#;
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let want = SetupRecord {
+            token_sha256: None,
+            cert_sha256: None,
+            cert_not_after: None,
+            ..record_of("laptop")
+        };
+        assert_eq!(users.record("laptop").unwrap(), Some(want));
     }
 
     /// True when the tests run as root, whom no file mode stops.
@@ -872,6 +912,8 @@ mod tests {
         assert_eq!(
             fields,
             [
+                "cert_not_after",
+                "cert_sha256",
                 "database",
                 "format",
                 "in_flight",
