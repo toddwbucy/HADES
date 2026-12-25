@@ -115,9 +115,13 @@ pub(crate) fn list_notices(report: &Value) -> Vec<String> {
             Some(database) => format!(" with database '{database}'"),
             None => String::new(),
         };
+        // This command takes no lock, so the setup may be going on right now, and
+        // then the removal would take a good user away (s35).
         notices.push(format!(
-            "The setup of user '{name}'{database} is unfinished, at step '{}'. Finish it with the \
-             command that began it, or clear it with `hades user remove {name} --force`.",
+            "The setup of user '{name}'{database} is unfinished, at step '{}'. A `hades user add` \
+             or `hades user transfer --new` that is running now shows the same way. If no command \
+             is working on it, finish it with the command that began it, or clear it with `hades \
+             user remove {name} --force`.",
             text(&setup["next"])
         ));
     }
@@ -711,8 +715,9 @@ mod tests {
                 format!("User 'laptop': {}", differs[1]),
                 format!("Problem: {problem}"),
                 "The setup of user 'desk' with database 'desk_kb' is unfinished, at step \
-                 'database'. Finish it with the command that began it, or clear it with `hades \
-                 user remove desk --force`."
+                 'database'. A `hades user add` or `hades user transfer --new` that is running now \
+                 shows the same way. If no command is working on it, finish it with the command \
+                 that began it, or clear it with `hades user remove desk --force`."
                     .to_owned(),
                 format!(
                     "Database 'reader_kb' has no owner. Its user 'reader' was removed at {}.",
