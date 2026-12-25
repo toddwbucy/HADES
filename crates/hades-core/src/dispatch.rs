@@ -16,9 +16,6 @@ use crate::config::HadesConfig;
 use crate::cursor_mock;
 use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_endpoint, kg_layout, kg_names};
-// The workspace commit is the first user outside this module (g8 step 2). This
-// line joins the one above when it lands.
-#[allow(unused_imports)]
 pub(crate) use handlers::{kg_edge_row, kg_node_row};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.

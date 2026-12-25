@@ -14,6 +14,13 @@ pub const PROPOSALS: &str = "hades_ws_proposals";
 pub const EVENTS: &str = "hades_ws_events";
 pub const COLLECTIONS: [&str; 4] = [WORKSPACES, ENTRIES, PROPOSALS, EVENTS];
 
+/// The graph layer of a saved workspace. `config/schemas/home.yaml` declares
+/// it, and no code makes it (g12).
+pub const SAVED_NODES: &str = "saved_workspaces";
+pub const SAVED_EDGES: &str = "saved_holds_edges";
+pub const SAVED_VECTORS: &str = "saved_workspace_embeddings";
+pub const SAVED_GRAPH: &str = "workspace_graph";
+
 pub const ROW_FORMAT: u32 = 1;
 pub const MAX_ADD: usize = 100;
 pub const MAX_LIVE_ENTRIES: u64 = 5_000;

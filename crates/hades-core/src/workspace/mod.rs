@@ -7,6 +7,7 @@
 
 mod draft;
 mod model;
+mod save;
 mod store;
 
 pub use draft::*;
