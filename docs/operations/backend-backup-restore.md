@@ -417,9 +417,17 @@ rootcurl() {
 }
 ```
 
-**Read the answer to every `PUT` and `DELETE`.** It must hold `"error":false`.
-Anything else means that nothing was done: the grant was not set. `rootcurl` exits
-0 also then.
+**Read the answer to every `PUT` and `DELETE`.** It must hold `"error":false`. Do
+not count anything else as done, an empty answer too: read the state back. Do not
+go by the exit code. `rootcurl` exits 0 when ArangoDB answers with an error, and
+not 0 when it gets no connection. Read a grant back with a `GET` of the same
+address (`result` is the grant), and a deleted database with the list of
+databases:
+
+```sh
+rootcurl http://localhost/_api/user/laptop/database/alpha_kb_check
+rootcurl http://localhost/_api/database
+```
 
 ### 4.1 Pick the backup
 
@@ -514,8 +522,8 @@ use the `hades` commands on it:
 rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"ro"}'
 ```
 
-Close it again when you have looked. Without `"error":false` in the answer it is
-still open:
+Close it again when you have looked. Without `"error":false` in the answer, count
+it as still open and read the grant back:
 
 ```sh
 rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"none"}'
@@ -645,7 +653,13 @@ databases could take a name before its restore.
    - Make each client account in `arangosh` with the `users.save` call of that
      step, but **not with the grants of `hades`**. Its password must be the one in
      the client's password file. Its own database does not exist yet, so the only
-     grant now is `none` on `_system`. With `rootcurl` from section 4:
+     grant now is `none` on `_system`.
+
+     That call needs the root password file and `rootcurl`. If you have no such
+     file, make it now as in [step 2.5](#25-make-the-backup-account): empty with
+     mode 0600 first, and only then edited. Then set `ROOT_PW` and define
+     `rootcurl` as at the start of [section 4](#4-restore-one-database). Steps 4 to
+     7 use both too, so stay in this shell.
 
      ```sh
      rootcurl -X PUT http://localhost/_api/user/laptop/database/_system -d '{"grant":"none"}'
@@ -666,17 +680,19 @@ databases could take a name before its restore.
    hades-backup verify --database alpha_kb
    ```
 
-6. **Restore each database under its own name,** the endpoint's database too. No
-   such name exists yet, if you made none in step 2:
+6. **Restore each database that you want back, under its own name,** the endpoint's
+   database too. Not every name in the list is one: check copies, and databases
+   that were removed on purpose, have backups for a time. No such name exists yet,
+   if you made none in step 2:
 
    ```sh
    hades-backup restore --database alpha_kb --as alpha_kb --root-password-file "$ROOT_PW"
    ```
 
    Read the result as in 4.2. The database `beta_kb` gets the same command with
-   its own name, and so does every other one in the list. If a name does exist, do
-   not remove that database unseen: restore under another name and swap as in
-   [4.5](#45-swap).
+   its own name. If a name does exist, do not remove that database unseen: restore
+   under another name and swap as in [4.5](#45-swap). Leave out the daemon commands
+   there, because on a new host the daemon starts only in step 8.
 7. **Open the databases again.** Each one is now closed to every account but
    `root` and the backup account, and so to `hades` too. The old grants are in no
    backup: the clients file and the daemon's settings say who uses which database.
@@ -689,7 +705,8 @@ databases could take a name before its restore.
    ```
 
    A database that the daemon opens on the shared login, for `hades`. The
-   endpoint's own database (`HADES_DATABASE`) is one of these:
+   endpoint's own database (`HADES_DATABASE`) is one of these, unless it is
+   `_system`:
 
    ```sh
    rootcurl -X PUT http://localhost/_api/user/hades/database/beta_kb -d '{"grant":"rw"}'
@@ -698,14 +715,21 @@ databases could take a name before its restore.
    `rw` is what the installation page gives `hades` on every new database. Write
    `ro` for one that `hades` may only read. Give `hades` nothing on a client's own
    database. Then [check the grants](../mcp-deployment.md#check-the-grants).
-8. **Start the daemon,** last. If `HADES_DATABASE` names a database that was in no
-   backup, make it now with the two commands you left out and its own name in place
-   of `mcp_home`. Then go on with step 7
-   of the installation page, and on a proxy-only host with the restarts you left
-   out.
-9. **Finish the install** with steps 2.6 to 2.8. The first run deletes old backups
-   as step 4 says, now only of databases that you did not restore. Copy those out
-   first if you want to keep them.
+8. **Start the daemon,** last. If `HADES_DATABASE` is `_system`, there is nothing to
+   make: it exists on every server, and is never made or seeded by hand. If it
+   names another database, and that one was in no backup, make it now with the two
+   commands you left out, and its own name in place of `mcp_home`. Then go on with
+   step 7 of the installation page, and on a proxy-only host with the restarts you
+   left out.
+9. **Finish the install** with steps 2.6 to 2.8. The first run deletes:
+
+   - every failed backup;
+   - all backups and the export of a database that you did not restore, if its
+     newest good backup is more than 30 days old;
+   - of the other databases, the backups that the daily and weekly slots no longer
+     keep ([What is kept](#what-is-kept)).
+
+   Copy out first whatever of these you want to keep.
 
 ## 6. The drill
 
