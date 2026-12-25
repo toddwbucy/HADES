@@ -1097,6 +1097,41 @@ struct UserCli {
 }
 
 impl UserCli {
+    /// Register what a run with `args` may have written: every password file, and
+    /// the file its `--token-file` names. A run that failed may have written them
+    /// too, and one that is not there is no error (s35). A secret that is known
+    /// already is not added again.
+    fn learn_secrets(&mut self, args: &[&str]) {
+        // A failure names the file and never what it holds.
+        let read = |path: &Path| match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("{} cannot be read: {e}", path.display()),
+        };
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&self.users).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "password") {
+                let account = path.file_stem().unwrap().to_string_lossy();
+                let password = read(&path);
+                if !password.is_empty() {
+                    found.extend(password_forms(&account, &password));
+                }
+            }
+        }
+        if let Some(at) = args.iter().position(|arg| *arg == "--token-file") {
+            let token = read(Path::new(args[at + 1]));
+            if !token.is_empty() {
+                found.push(("the token of this run".to_string(), token));
+            }
+        }
+        for (kind, secret) in found {
+            if self.secrets.iter().all(|(_, known)| *known != secret) {
+                self.secrets.push((kind, secret));
+            }
+        }
+    }
+
     /// `text` from a child process, fit to be printed.
     fn hide(&self, text: impl std::fmt::Display) -> String {
         hide_secrets(&text.to_string(), &self.secrets)
@@ -1142,7 +1177,9 @@ impl UserCli {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         // CI keeps this text, so a leak must not be printed by the very run
-        // that shows it.
+        // that shows it. That run may also be the one that made the secret, so
+        // its files are read before any failure text is formed.
+        self.learn_secrets(args);
         let shown = self.hide(format!("stdout={stdout}\nstderr={stderr}"));
         assert!(output.status.success(), "user {subcommand}: {shown}");
         let report: Value = serde_json::from_str(&stdout)
@@ -1307,6 +1344,50 @@ fn a_childs_output_is_printed_without_the_logins() {
          svc=<the password of 'svc'>, Basic <the Basic credentials of 'svc'>, again \
          <the password of 'root'> end"
     );
+}
+
+/// What a run wrote is hidden in that run's own output, also when the test has
+/// not read it yet. No server and no child process, so its name is outside the
+/// `account_wall_` filter, as above (s35).
+#[test]
+fn what_a_run_wrote_is_hidden_in_its_own_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = UserCli {
+        socket: dir.path().join("absent.sock"),
+        root_password: "fake-pw-root".into(),
+        service: "svc".into(),
+        clients: dir.path().join("clients.yaml"),
+        users: dir.path().join("users"),
+        printed: Vec::new(),
+        secrets: Vec::from(password_forms("root", "fake-pw-root")),
+    };
+    std::fs::create_dir(&cli.users).unwrap();
+    let token = dir.path().join("laptop.token");
+    let args = ["laptop", "--token-file", token.to_str().unwrap()];
+    // A run that stopped before it wrote anything.
+    cli.learn_secrets(&args);
+    assert_eq!(cli.secrets.len(), 2);
+
+    // `add`, then `rotate --password`, which has no token file.
+    let text = "fake-pw-one, Basic bGFwdG9wOmZha2UtcHctb25l, fake-t0ken, fake-pw-root";
+    let hidden = "<the password of 'laptop'>, Basic <the Basic credentials of 'laptop'>, \
+                  <the token of this run>, <the password of 'root'>";
+    std::fs::write(cli.password_file("laptop"), "fake-pw-one\n").unwrap();
+    std::fs::write(&token, "fake-t0ken\n").unwrap();
+    cli.learn_secrets(&args);
+    assert_eq!(cli.hide(text), hidden);
+    std::fs::write(cli.password_file("laptop"), "fake-pw-two\n").unwrap();
+    cli.learn_secrets(&["laptop", "--password"]);
+    assert_eq!(cli.hide("fake-pw-two"), "<the password of 'laptop'>");
+
+    // The test registers the same secrets again, under its own names.
+    cli.secrets.extend(password_forms("laptop", "fake-pw-one"));
+    let own = ("the token of 'laptop'".to_string(), "fake-t0ken".into());
+    cli.secrets.push(own);
+    assert_eq!(cli.hide(text), hidden);
+    let known = cli.secrets.len();
+    cli.learn_secrets(&args);
+    assert_eq!(cli.secrets.len(), known, "nothing is added twice");
 }
 
 /// `hades user add` makes two users, and the real daemon serves them from the
