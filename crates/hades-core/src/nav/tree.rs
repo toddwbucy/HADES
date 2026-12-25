@@ -15,6 +15,7 @@
 //! | It is not present | not counted as a folder. It has a row, and its files count |
 //! | It is not present and closed | not counted as a folder, no row |
 
+use super::MAX_FOLDERS;
 use super::model::Counts;
 use crate::home::ROOT_KEY;
 use crate::home::rules::valid_key;
@@ -83,7 +84,9 @@ fn number_of(key: &str) -> Option<u128> {
 }
 
 impl Tree {
+    /// Room for `folders` folders, at most [`MAX_FOLDERS`].
     pub(crate) fn with_capacity(folders: usize) -> Self {
+        debug_assert!(folders <= MAX_FOLDERS, "a tree of {folders} folders");
         Self {
             folders: Vec::with_capacity(folders),
             capacity: folders,
@@ -131,7 +134,14 @@ impl Tree {
     }
 
     /// Sort the folders and find each one's parent. Every row was pushed.
+    ///
+    /// Once for each tree: a second time would count the folders in each folder
+    /// twice, and then [`sum`](Self::sum) would wait for some that never come.
     pub(crate) fn seal(&mut self) {
+        debug_assert!(
+            self.folders.iter().all(|f| f.reach == Reach::Unknown),
+            "a tree is sealed once"
+        );
         // The sort that keeps equal rows in order would allocate half the list
         // again, so the order of pushing is part of what is compared.
         self.folders.sort_unstable_by_key(|f| (f.key, f.pushed));
@@ -478,6 +488,20 @@ mod tests {
         assert_eq!(tree.push(&key(3), "root", true, false), Err(Full));
         tree.seal();
         assert_eq!(tree.sum().0.0[Counts::FOLDERS], 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a tree is sealed once")]
+    fn a_second_seal_is_a_mistake_of_the_caller() {
+        tree(&[(&key(1), "root")]).seal();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a tree of 500001 folders")]
+    fn a_tree_for_too_many_folders_is_a_mistake_of_the_caller() {
+        Tree::with_capacity(MAX_FOLDERS + 1);
     }
 
     #[test]

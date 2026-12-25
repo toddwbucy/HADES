@@ -9,10 +9,10 @@ use crate::db::query::{self, ExecutionTarget};
 use crate::db::{ArangoError, ArangoPool};
 
 /// ArangoDB's "write-write conflict": another write holds the head row.
-const WRITE_CONFLICT: u32 = 1200;
+pub(super) const WRITE_CONFLICT: u32 = 1200;
 /// ArangoDB's "unique constraint violated": of two first marks, the other one
 /// made the head row.
-const UNIQUE_VIOLATED: u32 = 1210;
+pub(super) const UNIQUE_VIOLATED: u32 = 1210;
 /// ArangoDB's "collection or view not found".
 const COLLECTION_NOT_FOUND: u32 = 1203;
 /// How often a mark is tried when another write got in its way.

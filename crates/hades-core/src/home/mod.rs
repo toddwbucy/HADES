@@ -17,6 +17,7 @@ pub use apply::apply;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use list::list_with_below_limit_for_test;
+pub(crate) use list::revision_aql;
 pub use list::{list, paths, revision};
 
 use crate::db::ArangoError;

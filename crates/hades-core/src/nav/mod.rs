@@ -14,14 +14,15 @@ mod mark;
     reason = "the read of the map (g11, s55, task 4) is the first caller and ends this"
 )]
 mod model;
-#[allow(
-    dead_code,
-    reason = "the pass (g11, s55, task 3) is the first caller and ends this"
-)]
+mod pass;
 mod tree;
 
 pub use mark::mark_old;
 pub use model::OverviewParams;
+pub use pass::{PassOutcome, PassStats, remake};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use pass::{Stage, remake_for_test};
 
 use crate::home::{MAX_NAME_BYTES, MAX_PATH_BYTES};
 
@@ -48,6 +49,19 @@ pub const NEVER_GROUPS: &[&str] = &[
 ];
 /// Rows whose place is inside a document or a code file.
 pub const HELD_ELSEWHERE: &[&str] = &["chunks", "figures", "codebase_chunks", "codebase_symbols"];
+/// What a summary is made from. The head row keeps the number of rows of each, and
+/// a reader compares them, so a change that left no mark is noticed.
+pub(crate) const WATCHED: [&str; 9] = [
+    "home_folders",
+    "home_files",
+    "home_reading_edges",
+    "documents",
+    "codebase_files",
+    "chunks",
+    "codebase_chunks",
+    "codebase_symbols",
+    "figures",
+];
 
 const MIB: usize = 1024 * 1024;
 
@@ -165,7 +179,8 @@ pub const PASS_RESPONSE_ROWS: u32 = 2_000;
 /// The folders or files that one query reads. The next one goes on after the
 /// last key.
 pub const PASS_WINDOW: u32 = 50_000;
-/// The readings that one query reads. Each costs four counts on the server.
+/// The files whose readings one query reads. Each reading costs four counts on the
+/// server.
 pub const PASS_READING_WINDOW: u32 = 2_000;
 /// The rows in one write.
 pub const PASS_WRITE_ROWS: usize = 1_000;
@@ -177,22 +192,28 @@ pub const PASS_DELETE_ROWS: u32 = 5_000;
 pub const PASS_SECONDS: u64 = 600;
 /// The most memory a pass holds in the daemon, reached at [`MAX_FOLDERS`]. Worked
 /// out below, and not measured. A million files in 150,000 folders need about
-/// 41 MiB of it by the same sum.
+/// 44 MiB of it by the same sum.
 pub const PASS_HELD_BYTES: usize = 112 * MIB;
 
 /// A short list of values, as the pass reads its rows, once it is parsed.
 const PARSED_LIST: usize = 1_024;
+/// The key of a file that was read, as the pass keeps it until its readings are
+/// read too: at most one for each file of a window.
+const READ_FILE: usize = 16;
 
 // The sum behind `PASS_HELD_BYTES`. Every figure is worked out and not measured:
 //   the folders, in one list that never grows: 500,000 x 192   91.6 MiB
 //   one response, twice while the transport joins it            2.0 MiB
 //   what the 2,000 rows of it cost parsed                       2.0 MiB
 //   one write, as values and as text twice                      9.8 MiB
-//                                                             105.3 MiB
+//   the files of a window that were read, three times, for a
+//     list that grows holds two copies of itself                2.3 MiB
+//                                                             107.6 MiB
 const _: () = assert!(
     MAX_FOLDERS * FOLDER_BYTES
         + 2 * RESPONSE_BYTES
         + PASS_RESPONSE_ROWS as usize * PARSED_LIST
         + PASS_WRITE_ROWS * (PARSED_ROW + 2 * PASS_ROW_BYTES)
+        + 3 * PASS_WINDOW as usize * READ_FILE
         <= PASS_HELD_BYTES
 );
