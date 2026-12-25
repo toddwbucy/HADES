@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::db::segment::{collection_segment, key_segment};
 use crate::dispatch::HandlerError;
 
 pub const WORKSPACES: &str = "hades_ws_workspaces";
@@ -79,6 +80,8 @@ pub enum NewEntry {
     Item {
         /// A pointer to an existing row of this database, as collection/key.
         /// Collections whose names start with _ or hades_ are refused.
+        /// A collection or key that cannot be a request path segment, such as the
+        /// key . or .., is refused.
         target: String,
         /// Text held beside the pointer, at most 12000 bytes.
         #[serde(default)]
@@ -89,6 +92,8 @@ pub enum NewEntry {
     Pin {
         /// A pointer to an existing row of this database, as collection/key.
         /// Collections whose names start with _ or hades_ are refused.
+        /// A collection or key that cannot be a request path segment, such as the
+        /// key . or .., is refused.
         target: String,
         /// Text held with the pin, at most 12000 bytes. It can be empty.
         #[serde(default)]
@@ -347,10 +352,11 @@ impl DecideOp {
     }
 }
 
-/// `collection/key`, with the collection rule below applied.
+/// `collection/key`, with the rules below applied.
 ///
 /// Collections that start with `_` are ArangoDB's and those that start with
-/// `hades_` are HADES's own records, which are not library rows (g8).
+/// `hades_` are HADES's own records, which are not library rows (g8). Both
+/// halves also pass `db::segment` (s37).
 pub fn split_target(target: &str) -> Result<(&str, &str), String> {
     let shaped = target.split_once('/').filter(|(collection, key)| {
         (1..=MAX_COLLECTION_BYTES).contains(&collection.len())
@@ -366,6 +372,13 @@ pub fn split_target(target: &str) -> Result<(&str, &str), String> {
             "collection '{collection}' holds HADES's own records and no entry points into it"
         ));
     }
+    // Later builds open a pointer's row through the checked path, so an entry
+    // whose path s37 would refuse could be stored and never opened (g8). The
+    // helpers are asked and not copied, so the two rules cannot drift. Their
+    // encoded text is dropped: a pointer is kept as the caller wrote it.
+    collection_segment(collection)
+        .and_then(|_| key_segment(key))
+        .map_err(|refusal| refusal.to_string())?;
     Ok((collection, key))
 }
 
@@ -642,6 +655,50 @@ mod tests {
                     "collection '{collection}' holds HADES's own records and no entry points into it"
                 ),
             );
+        }
+    }
+
+    /// s37's helpers own both the rule and its words. The value is shown escaped
+    /// and cut, so a refusal never repeats the caller's bytes raw.
+    #[test]
+    fn a_pointer_the_request_path_would_refuse_is_refused() {
+        let long = format!("{}?", "k".repeat(80));
+        let cut = format!("{}\u{2026}", "k".repeat(64));
+        for (key, shown, why) in [
+            ("..", "..", "it is a relative path segment"),
+            (".", ".", "it is a relative path segment"),
+            ("a?b", "a?b", "it holds '?'"),
+            ("a#b", "a#b", "it holds '#'"),
+            ("a\\b", r"a\\b", "it holds a backslash"),
+            (long.as_str(), cut.as_str(), "it holds '?'"),
+        ] {
+            refused(
+                check_add(json!({"kind": "item", "target": format!("documents/{key}")})),
+                "entries[0].target",
+                &format!("the document key \"{shown}\" was refused because {why}"),
+            );
+        }
+        // The older rule meets a space first, and keeps its words.
+        refused(
+            check_add(json!({"kind": "pin", "target": "documents/a b"})),
+            "entries[0].target",
+            "'documents/a b' is not collection/key",
+        );
+    }
+
+    /// Encoding is for the request path only: the key comes back as written.
+    #[test]
+    fn a_pointer_key_holds_every_character_arangodb_allows() {
+        for c in ":@()+,=;$!*'%_-.".chars() {
+            let target = format!("documents/a{c}b");
+            let key = &target["documents/".len()..];
+            assert_eq!(split_target(&target), Ok(("documents", key)), "{c}");
+            check_add(json!({"kind": "item", "target": target})).unwrap();
+        }
+        // Only the whole keys `.` and `..` are relative segments.
+        for key in ["...", "..a", "%2E%2E", "a%2Fb"] {
+            let target = format!("documents/{key}");
+            assert_eq!(split_target(&target), Ok(("documents", key)));
         }
     }
 

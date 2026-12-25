@@ -2183,6 +2183,12 @@ async fn workspace_refusals() -> Vec<String> {
             "holds HADES's own records and no entry points into it",
         ),
         (
+            "workspace_add",
+            add(item("documents/..")),
+            vec![],
+            "'entries[0].target': the document key \"..\" was refused because it is a relative path segment",
+        ),
+        (
             "workspace_change",
             change(json!({})),
             vec![],

@@ -1122,7 +1122,7 @@
                   "type": "string"
                 },
                 "target": {
-                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.",
+                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.\nA collection or key that cannot be a request path segment, such as the\nkey . or .., is refused.",
                   "type": "string"
                 }
               },
@@ -1146,7 +1146,7 @@
                   "type": "string"
                 },
                 "target": {
-                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.",
+                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.\nA collection or key that cannot be a request path segment, such as the\nkey . or .., is refused.",
                   "type": "string"
                 }
               },

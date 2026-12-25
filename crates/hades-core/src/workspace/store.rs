@@ -3,9 +3,11 @@
 //!
 //! Every write is one transaction that changes its rows and appends its event,
 //! or does nothing. A string that came from a caller reaches ArangoDB only as
-//! an AQL bind variable or through `db::crud`. The only request paths built
-//! here hold one of the four fixed collection names, and those go through
-//! `db::segment` too: s37's rule has no exception for a name of our own.
+//! an AQL bind variable, in a JSON body or through `db::crud`. The only request
+//! paths built here hold one of the four fixed collection names, and those go
+//! through `db::segment` too: s37's rule has no exception for a name of our own.
+//! A stored pointer always passes the segment helpers, so a later build can open
+//! its row by path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1834,7 +1836,25 @@ mod tests {
                 other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
             }
         }
-        // Control: a legal pointer is sent.
+        // These the segment helpers refuse, in their own words.
+        for (bad, reason) in [
+            (
+                "documents/..",
+                r#"the document key ".." was refused because it is a relative path segment"#,
+            ),
+            (
+                "documents/a?b",
+                r#"the document key "a?b" was refused because it holds '?'"#,
+            ),
+        ] {
+            match add(bad).await {
+                Err(HandlerError::InvalidParameter { name, reason: got }) => {
+                    assert_eq!((name.as_str(), got.as_str()), ("entries[0].target", reason));
+                }
+                other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
+            }
+        }
+        // Control: a call with a legal pointer gets as far as sending.
         match add("documents/p").await {
             Err(HandlerError::Query {
                 source: ArangoError::EndpointUnavailable { .. },
@@ -1844,39 +1864,59 @@ mod tests {
         }
     }
 
-    /// The pointer rule lets these keys pass although s37 refuses them in a
-    /// path. They are safe because the store never builds a path from a pointer:
-    /// they travel as bind variables, where they can only name a row.
+    /// A whole `add` of a pointer whose key a request path would encode (g8,
+    /// s37). Encoding is for a path, so the row, the event and every lookup hold
+    /// the pointer as the caller wrote it. Every request is compared, so a path
+    /// built from a pointer anywhere in the call would show here.
     #[tokio::test]
-    async fn a_pointer_key_no_path_can_hold_travels_only_as_a_bind_variable() {
-        let bad = ["..", "a#b", "a?b", "a\\b"];
-        for key in bad {
-            crate::db::segment::harness::assert_refused(crate::db::segment::key_segment(key));
-        }
-        let mut mock = Mock::new(vec![not_found(1202), cursor(json!([]))]).await;
-        let items: Vec<Value> = bad
-            .iter()
-            .map(|key| json!({"kind": "item", "target": format!("documents/{key}")}))
-            .collect();
+    async fn a_pointer_key_a_path_would_encode_is_stored_as_written() {
+        const KEY: &str = "all_-.@()+,=;$!*'%:end";
+        let target = format!("documents/{KEY}");
+        assert_ne!(crate::db::segment::key_segment(KEY).unwrap(), KEY);
         let sent = request(
             "r1",
-            json!({"op": "add", "workspace": WS, "entries": items}),
+            json!({"op": "add", "workspace": WS, "entries": [{"kind": "item", "target": target}]}),
         );
         let event_key = call(&sent).key;
-        match write(&mock.pool, sent).await {
-            Err(HandlerError::InvalidParameter { name, reason }) => {
-                assert_eq!(name, "entries[0].target");
-                assert_eq!(reason, "no row 'documents/..' in database 'fixture'");
-            }
-            other => panic!("expected a refusal, got {other:?}"),
-        }
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            cursor(json!([target])),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([to_row(&workspace()).unwrap()])),
+            cursor(json!([])),
+            Reply::page(json!([{"_key": format!("{WS}-1")}])),
+            cursor(json!([])),
+            Reply::page(json!([{"_key": event_key}])),
+            Reply::page(json!({"result": {"id": "123", "status": "committed"}})),
+        ])
+        .await;
+        let receipt = write(&mock.pool, sent).await.unwrap();
+        assert_eq!(receipt["entries"][0]["added"], true);
+
         mock.event(&format!("GET document/{EVENTS}/{event_key}"))
             .await;
         let look = mock.event("POST cursor").await;
         assert_eq!(
             look["bindVars"],
-            json!({"@collection": "documents", "keys": bad})
+            json!({"@collection": "documents", "keys": [KEY]})
         );
+        mock.event("POST transaction/begin").await;
+        // The event of a repeat, then the workspace.
+        mock.event("POST cursor").await;
+        mock.event("POST cursor").await;
+        let held = mock.event("POST cursor").await;
+        assert_eq!(held["bindVars"]["targets"], json!([target]));
+        let rows = mock.event(&format!("POST document/{ENTRIES}")).await;
+        assert_eq!(rows[0]["target"], target);
+        // The workspace row is replaced.
+        mock.event("POST cursor").await;
+        let events = mock.event(&format!("POST document/{EVENTS}")).await;
+        assert_eq!(
+            events[0]["request"]["operation"]["entries"][0]["target"],
+            target
+        );
+        mock.event("PUT transaction/123").await;
         assert!(mock.events.try_recv().is_err());
     }
 
