@@ -226,17 +226,21 @@ test('five hundred marks on three MiB are split', t => {
 
 const lines = draft => M.rows(draft).map(row => `${row.what}: ${row.text}`);
 
+// As the server serializes them: every key is there, and an absent value is null or empty.
+const said = (text, entry = null) => ({text, entry});
+const link = (to, relation, text = '') => ({to, relation, text});
+
 test('each draft has its rows', () => {
   const evidence = ['e1'];
   assert.deepEqual(M.rows({kind: 'node', graph: 'notes', label: 'A <b>note</b>', text: 'words', is: [], is_not: [], links: [], evidence, inferred: false, rationale: null}),
     [{what: 'One note in notes', text: '"A <b>note</b>"'}, {what: 'Text', text: 'words'}]);
   assert.deepEqual(lines({kind: 'node', graph: 'notes', label: 'Recall', text: 'It drops.', type: 'claim',
-    is: [{text: 'measured'}, {text: 'large'}], is_not: [{text: 'proven'}],
-    links: [{to: 'documents/d', relation: 'found_in'}, {to: 'notes_nodes/n', relation: 'cites'}],
+    is: [said('measured'), said('large')], is_not: [said('proven')],
+    links: [link('documents/d', 'found_in'), link('notes_nodes/n', 'cites')],
     evidence, inferred: true, rationale: 'Two tables agree.'}), [
     'One note in notes: "Recall"', 'Type: claim', 'Text: It drops.', 'Is: measured', 'Is: large', 'Is not: proven',
     'One link from the note to documents/d: found_in', 'One link from the note to notes_nodes/n: cites', 'Inferred: Two tables agree.']);
-  const edge = {kind: 'edge', graph: 'notes', from: 'documents/d', to: 'notes_nodes/n', relation: 'ties_to', text: 'why', evidence, inferred: false, rationale: ''};
+  const edge = {kind: 'edge', graph: 'notes', from: 'documents/d', to: 'notes_nodes/n', relation: 'ties_to', text: 'why', evidence, inferred: false, rationale: null};
   assert.deepEqual(lines(edge), ['One link in notes from documents/d to notes_nodes/n: ties_to', 'Text: why']);
   assert.deepEqual(lines({...edge, text: '', inferred: true, rationale: 'r'}),
     ['One link in notes from documents/d to notes_nodes/n: ties_to', 'Inferred: r']);
@@ -255,13 +259,35 @@ test('an unknown draft shows its JSON', () => {
 test('a field that is not named shows its JSON before the inferred line', () => {
   const node = {kind: 'node', graph: 'notes', label: 'L', text: 't', weight: 0, tags: ['x'], blank: '', none: null, inferred: true, rationale: 'r'};
   assert.deepEqual(lines(node), ['One note in notes: "L"', 'Text: t', 'weight: 0', 'tags: ["x"]', 'Inferred: r']);
-  assert.deepEqual(lines({...node, weight: null, tags: [], is: [{text: 'a', by: 'reader'}], links: [{to: 'x/y', relation: 'r', note: 'n'}]}),
-    ['One note in notes: "L"', 'Text: t', 'Is: {"text":"a","by":"reader"}',
-      'One link from the note: {"to":"x/y","relation":"r","note":"n"}', 'Inferred: r'], 'nothing inside a list is hidden');
   assert.deepEqual(lines({kind: 'edge', graph: 'g', from: 'a/1', to: 'b/2', relation: 'r', inferred: false, rationale: 'kept'}),
     ['One link in g from a/1 to b/2: r', 'rationale: "kept"'], 'a rationale without the inferred mark is still written');
-  assert.deepEqual(lines({kind: 'edge', graph: 'g', from: 'a/1', to: 'b/2', relation: 'r', inferred: true, rationale: ''}),
+  assert.deepEqual(lines({kind: 'edge', graph: 'g', from: 'a/1', to: 'b/2', relation: 'r', inferred: true, rationale: null}),
     ['One link in g from a/1 to b/2: r', 'Inferred: '], 'that it was inferred is never hidden');
+});
+
+// The lines of one note's statements and links, without its headline.
+const inside = lists => lines({kind: 'node', graph: 'notes', label: 'L', text: '', is: [], is_not: [], links: [],
+  evidence: [], inferred: false, rationale: null, ...lists}).slice(1);
+
+test('a filled entry follows its statement', () => {
+  assert.deepEqual(inside({is: [said('a', 'ws-17'), said('b')], is_not: [said('c', 'ws-18')]}),
+    ['Is: a', 'entry: "ws-17"', 'Is: b', 'Is not: c', 'entry: "ws-18"']);
+});
+
+test('a filled link text follows its link', () => {
+  assert.deepEqual(inside({links: [link('x/y', 'cites', 'why'), link('x/z', 'found_in')]}),
+    ['One link from the note to x/y: cites', 'text: "why"', 'One link from the note to x/z: found_in']);
+});
+
+test('an unknown key in a list follows its item, unless it is empty', () => {
+  assert.deepEqual(inside({is: [{...said('a'), by: 'reader', tags: [], none: null}], links: [{...link('x/y', 'cites'), weight: 0}]}),
+    ['Is: a', 'by: "reader"', 'One link from the note to x/y: cites', 'weight: 0']);
+});
+
+test('an item without its named words shows its JSON', () => {
+  assert.deepEqual(inside({is: [{entry: 'ws-17'}, said(5), 'bare', null], links: [{to: 'x/y', relation: null, text: ''}]}),
+    ['Is: {"entry":"ws-17"}', 'Is: {"text":5,"entry":null}', 'Is: "bare"', 'Is: null',
+      'One link from the note: {"to":"x/y","relation":null,"text":""}']);
 });
 
 test('a mark whose words differ does not fit', () => {

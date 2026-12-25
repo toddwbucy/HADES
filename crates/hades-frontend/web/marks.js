@@ -138,8 +138,6 @@
 
   const empty = value => value === undefined || value === null || value === "" || (Array.isArray(value) && !value.length);
   const shown = value => typeof value === "string" ? value : empty(value) ? "" : JSON.stringify(value);
-  const holdsOnly = (item, keys) => item !== null && typeof item === "object" && !Array.isArray(item)
-    && Object.keys(item).every(key => keys.includes(key)) && keys.every(key => typeof item[key] === "string");
 
   /** What a commit writes. A person commits on the strength of these lines, so whatever has no line of its own is shown
       as its name and its JSON, also inside a list. `evidence` alone is left out: the card shows the marked words. */
@@ -150,9 +148,19 @@
     const take = key => { named.add(key); return shown(draft[key]); };
     const field = (key, what) => { if (!empty(draft[key])) line(what, take(key)); };
     const each = (key, add) => { if (Array.isArray(draft[key])) { named.add(key); draft[key].forEach(add); } };
+    const rest = (item, known) => {
+      for (const key of Object.keys(item)) if (!known.has(key) && !empty(item[key])) line(key, JSON.stringify(item[key]));
+    };
+    // The server sends every key of an item, most of them empty. A filled one has its own line after the item's.
     const statement = what => item => {
-      if (!holdsOnly(item, ["text"])) line(what, JSON.stringify(item));
-      else if (item.text) line(what, item.text);
+      if (typeof item?.text !== "string") return line(what, JSON.stringify(item));
+      line(what, item.text);
+      rest(item, new Set(["text"]));
+    };
+    const link = item => {
+      if (typeof item?.to !== "string" || typeof item.relation !== "string") return line("One link from the note", JSON.stringify(item));
+      line(`One link from the note to ${item.to}`, item.relation);
+      rest(item, new Set(["to", "relation"]));
     };
 
     if (draft.kind === "node") {
@@ -161,9 +169,7 @@
       field("text", "Text");
       each("is", statement("Is"));
       each("is_not", statement("Is not"));
-      each("links", item => holdsOnly(item, ["to", "relation"])
-        ? line(`One link from the note to ${item.to}`, item.relation)
-        : line("One link from the note", JSON.stringify(item)));
+      each("links", link);
     } else if (draft.kind === "edge") {
       line(`One link in ${take("graph")} from ${take("from")} to ${take("to")}`, take("relation"));
       field("text", "Text");
@@ -175,7 +181,7 @@
       Object.keys(draft).forEach(key => named.add(key));
     }
     if (draft.inferred) named.add("rationale");
-    for (const key of Object.keys(draft)) if (!named.has(key) && !empty(draft[key])) line(key, JSON.stringify(draft[key]));
+    rest(draft, named);
     if (draft.inferred) line("Inferred", shown(draft.rationale));
     return lines;
   }
