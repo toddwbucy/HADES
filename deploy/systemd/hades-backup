@@ -1885,8 +1885,12 @@ def confirm_closed(root: Arango, new: str, accounts: list[str], closed_to: list[
     of the answers. closed_to is filled as the answers come, so that a stop half
     way still finds what is known.
 
-    The limit: this shows that the grant took. That `none` shuts out an account
-    with rw on _system is proven by check 10 of the contract in CI, not here.
+    The limit (s33): for an account that had access to the new database before,
+    by a wildcard grant or one of its own, `none` shows that the grant took. For
+    an account that had no access of its own, the server may answer `none`
+    whether or not the grant took, so the answer shows nothing. That an explicit
+    `none` shuts out an account with rw on _system is proven by check 10 of the
+    contract, on a real server, and not by this read-back.
     """
     for account in accounts:
         with contextlib.suppress(OSError, http.client.HTTPException):
