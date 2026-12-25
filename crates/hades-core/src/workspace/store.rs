@@ -3,9 +3,11 @@
 //!
 //! Every write is one transaction that changes its rows and appends its event,
 //! or does nothing. A `delete` is a series of such transactions. A string that
-//! came from a caller reaches ArangoDB only as an AQL bind variable or through
-//! `db::crud`. The only request paths built here hold one of the four fixed
-//! collection names.
+//! came from a caller reaches ArangoDB only as an AQL bind variable, in a JSON
+//! body or through `db::crud`. The only request paths built here hold one of the
+//! four fixed collection names, and those go through `db::segment` too: s37's
+//! rule has no exception for a name of our own. A stored pointer always passes
+//! the segment helpers, so a later build can open its row by path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +20,7 @@ use super::draft::DEFAULT_GRAPH;
 use super::model::*;
 use super::proposals;
 use crate::db::query::{self, FoldLimits};
+use crate::db::segment::collection_segment;
 use crate::db::transaction::MAX_TRANSACTION_BYTES;
 use crate::db::{ArangoClient, ArangoError, ArangoPool, crud, index, transaction};
 use crate::dispatch::{HandlerError, db_graph_list, kg_create};
@@ -319,7 +322,8 @@ pub(super) fn missing(collection: &str, key: &str) -> HandlerError {
 /// may not create a collection can still call it once they exist (build step 3).
 pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
     for name in COLLECTIONS {
-        let path = format!("collection/{name}/properties");
+        let segment = collection_segment(name).map_err(db_error)?;
+        let path = format!("collection/{segment}/properties");
         let (properties, made) = match pool.writer().get(&path).await {
             Ok(properties) => (properties, false),
             Err(error) if no_collection(&error) => {
@@ -974,9 +978,10 @@ impl Tx {
         collection: &'static str,
         rows: &[Value],
     ) -> Result<(), HandlerError> {
+        let segment = collection_segment(collection).map_err(db_error)?;
         let reply = self
             .client
-            .post(&format!("document/{collection}"), &json!(rows))
+            .post(&format!("document/{segment}"), &json!(rows))
             .await
             .map_err(db_error)?;
         let stored = reply.as_array().is_some_and(|acks| {
@@ -1929,6 +1934,121 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// s37: a pointer that would leave a request path if it were put into one is
+    /// refused by the pointer rule. The pool reaches no server, so a request that
+    /// was sent fails as `EndpointUnavailable` and cannot pass for a refusal.
+    #[tokio::test]
+    async fn a_pointer_that_would_leave_a_path_is_refused_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let add = |target: &str| {
+            let item = json!([{"kind": "item", "target": target}]);
+            write(
+                &pool,
+                request("r1", json!({"op": "add", "workspace": WS, "entries": item})),
+            )
+        };
+        for bad in [
+            "../k",
+            "./k",
+            "a?b/k",
+            "a#b/k",
+            "documents/../../_api/version",
+            "documents/a/b",
+            "documents/a\nb",
+            "documents/",
+        ] {
+            match add(bad).await {
+                Err(HandlerError::InvalidParameter { name, reason }) => {
+                    assert_eq!(name, "entries[0].target", "{bad:?}");
+                    assert_eq!(reason, format!("'{bad}' is not collection/key"));
+                }
+                other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
+            }
+        }
+        // These the segment helpers refuse, in their own words.
+        for (bad, reason) in [
+            (
+                "documents/..",
+                r#"the document key ".." was refused because it is a relative path segment"#,
+            ),
+            (
+                "documents/a?b",
+                r#"the document key "a?b" was refused because it holds '?'"#,
+            ),
+        ] {
+            match add(bad).await {
+                Err(HandlerError::InvalidParameter { name, reason: got }) => {
+                    assert_eq!((name.as_str(), got.as_str()), ("entries[0].target", reason));
+                }
+                other => panic!("{bad:?}: expected a refusal before sending, got {other:?}"),
+            }
+        }
+        // Control: a call with a legal pointer gets as far as sending.
+        match add("documents/p").await {
+            Err(HandlerError::Query {
+                source: ArangoError::EndpointUnavailable { .. },
+                ..
+            }) => {}
+            other => panic!("expected the request to be sent, got {other:?}"),
+        }
+    }
+
+    /// A whole `add` of a pointer whose key a request path would encode (g8,
+    /// s37). Encoding is for a path, so the row, the event and every lookup hold
+    /// the pointer as the caller wrote it. Every request is compared, so a path
+    /// built from a pointer anywhere in the call would show here.
+    #[tokio::test]
+    async fn a_pointer_key_a_path_would_encode_is_stored_as_written() {
+        const KEY: &str = "all_-.@()+,=;$!*'%:end";
+        let target = format!("documents/{KEY}");
+        assert_ne!(crate::db::segment::key_segment(KEY).unwrap(), KEY);
+        let sent = request(
+            "r1",
+            json!({"op": "add", "workspace": WS, "entries": [{"kind": "item", "target": target}]}),
+        );
+        let event_key = call(&sent).key;
+        let mut mock = Mock::new(vec![
+            not_found(1202),
+            cursor(json!([target])),
+            begun(),
+            cursor(json!([])),
+            cursor(json!([to_row(&workspace()).unwrap()])),
+            cursor(json!([])),
+            Reply::page(json!([{"_key": format!("{WS}-1")}])),
+            cursor(json!([])),
+            Reply::page(json!([{"_key": event_key}])),
+            Reply::page(json!({"result": {"id": "123", "status": "committed"}})),
+        ])
+        .await;
+        let receipt = write(&mock.pool, sent).await.unwrap();
+        assert_eq!(receipt["entries"][0]["added"], true);
+
+        mock.event(&format!("GET document/{EVENTS}/{event_key}"))
+            .await;
+        let look = mock.event("POST cursor").await;
+        assert_eq!(
+            look["bindVars"],
+            json!({"@collection": "documents", "keys": [KEY]})
+        );
+        mock.event("POST transaction/begin").await;
+        // The event of a repeat, then the workspace.
+        mock.event("POST cursor").await;
+        mock.event("POST cursor").await;
+        let held = mock.event("POST cursor").await;
+        assert_eq!(held["bindVars"]["targets"], json!([target]));
+        let rows = mock.event(&format!("POST document/{ENTRIES}")).await;
+        assert_eq!(rows[0]["target"], target);
+        // The workspace row is replaced.
+        mock.event("POST cursor").await;
+        let events = mock.event(&format!("POST document/{EVENTS}")).await;
+        assert_eq!(
+            events[0]["request"]["operation"]["entries"][0]["target"],
+            target
+        );
+        mock.event("PUT transaction/123").await;
+        assert!(mock.events.try_recv().is_err());
     }
 
     #[tokio::test]

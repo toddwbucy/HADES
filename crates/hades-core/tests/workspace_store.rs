@@ -539,6 +539,35 @@ async fn a_pointer_stays_inside_the_library() {
     .await;
 }
 
+/// Every special character ArangoDB allows in a key, all but a few of which a
+/// request path would encode (s37). The pointer is stored as the caller wrote
+/// it, and the part after the collection still opens the row through the checked
+/// path, which is how later builds read it (g8).
+#[tokio::test]
+async fn a_pointer_is_stored_as_written_whatever_its_key_holds() {
+    with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
+        const KEY: &str = "all_-.@()+,=;$!*'%:end";
+        let target = format!("documents/{KEY}");
+        seed_document(&pool, KEY).await;
+        let id = create(&pool, person(), "r1", "n").await;
+        add(
+            &pool,
+            person(),
+            "r2",
+            &id,
+            json!([{"kind": "item", "target": target}]),
+        )
+        .await;
+        let state = read_state(&pool, &id).await;
+        assert_eq!(state["entries"][0]["target"], target);
+
+        let (collection, key) = target.split_once('/').unwrap();
+        let row = crud::get_document(&pool, collection, key).await.unwrap();
+        assert_eq!(row["_id"], target);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_note_sits_on_a_live_entry_of_its_own_workspace() {
     with_temp_db("ws_store", Fixtures::Empty, |pool| async move {
