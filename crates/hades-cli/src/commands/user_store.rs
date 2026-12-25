@@ -317,10 +317,17 @@ impl Drop for UsersDir {
 /// the mode says: it can change the mode. The numbers are parameters so that a
 /// test needs no file of another user, which only root can make.
 pub(crate) fn check_writers(what: &str, owner: u32, mode: u32, me: u32, fix: &str) -> Result<()> {
+    // What root owns has the owner it should have. Most likely the operator left
+    // out `sudo`, and `fix` would have them change a file that is right.
+    let advice = if owner == 0 {
+        "run this command as root"
+    } else {
+        fix
+    };
     anyhow::ensure!(
         owner == me,
         "{what} is owned by user id {owner}, and this command, which is meant to run as root, \
-         runs as user id {me}: {fix}"
+         runs as user id {me}: {advice}"
     );
     anyhow::ensure!(
         mode & 0o022 == 0,
@@ -331,8 +338,8 @@ pub(crate) fn check_writers(what: &str, owner: u32, mode: u32, me: u32, fix: &st
 
 /// The user this command runs as.
 ///
-/// From `/proc`, because the standard library has no call for it, and the one in
-/// `libc` would be an `unsafe` block in a command that runs as root (s35).
+/// From `/proc`, because the standard library has no call for it, and `libc`,
+/// which has one, is only a dev-dependency of this crate (s35).
 pub(crate) fn effective_uid() -> Result<u32> {
     const STATUS: &str = "/proc/self/status";
     let status =
@@ -1069,15 +1076,19 @@ mod tests {
         // Numbers, because only root can give a file to another user.
         check_writers("the thing", 0, 0o750, 0, "fix it").unwrap();
         check_writers("the thing", 1000, 0o640, 1000, "fix it").unwrap();
-        // A mode that shuts everyone else out says nothing about the owner. Nor
-        // does root's ownership help a command that does not run as root.
-        for (owner, me) in [(990, 0), (0, 1000), (990, 1000)] {
+        // A mode that shuts everyone else out says nothing about the owner. What
+        // root owns is as it should be, so there only the command is at fault.
+        for (owner, me, advice) in [
+            (990, 0, "fix it"),
+            (990, 1000, "fix it"),
+            (0, 1000, "run this command as root"),
+        ] {
             let refused = check_writers("the thing", owner, 0o700, me, "fix it");
             assert_eq!(
                 refused.unwrap_err().to_string(),
                 format!(
                     "the thing is owned by user id {owner}, and this command, which is meant \
-                     to run as root, runs as user id {me}: fix it"
+                     to run as root, runs as user id {me}: {advice}"
                 )
             );
         }
@@ -1106,7 +1117,29 @@ mod tests {
         );
         assert!(m.contains(dir.path().to_str().unwrap()), "{m}");
         assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
-        assert!(m.contains("root-owned, group hades, mode 0750"), "{m}");
+        // When root runs the tests, the folder is root's.
+        let advice = if owner == 0 {
+            "run this command as root"
+        } else {
+            "root-owned, group hades, mode 0750"
+        };
+        assert!(m.contains(advice), "{m}");
+    }
+
+    /// Through the public function, so that the user it compares with is the one
+    /// the command runs as. `/root` passes every check of the mode.
+    #[test]
+    fn a_users_folder_of_root_is_refused_when_root_does_not_run_the_command() {
+        if effective_uid().unwrap() == 0 {
+            // Root owns `/root`, so there is nothing to refuse.
+            return;
+        }
+        let m = format!("{:#}", UsersDir::read_only(Path::new("/root")).unwrap_err());
+        assert!(
+            m.starts_with("users folder /root is owned by user id 0,"),
+            "{m}"
+        );
+        assert!(m.ends_with(": run this command as root"), "{m}");
     }
 
     #[test]
@@ -1125,7 +1158,6 @@ mod tests {
             all.map(|(file, result)| {
                 let m = format!("{:#}", result.unwrap_err());
                 assert!(m.contains(file), "{m}");
-                assert!(m.contains("remove it by hand"), "{m}");
                 m
             })
         };
@@ -1136,6 +1168,7 @@ mod tests {
         }
         for m in refusals(&users) {
             assert!(m.contains("written by more than its owner"), "{m}");
+            assert!(m.contains("remove it by hand"), "{m}");
         }
         for file in files {
             let path = dir.path().join(file);
@@ -1145,9 +1178,16 @@ mod tests {
 
         // A folder that was the daemon's and is now root's still holds the files
         // that the daemon made there. Here the command is the one that changes.
+        // When root runs the tests, the records are root's, and stay.
+        let advice = if users.me == 0 {
+            "run this command as root"
+        } else {
+            "remove it by hand"
+        };
         users.me += 1;
         for m in refusals(&users) {
             assert!(m.contains("is owned by user id"), "{m}");
+            assert!(m.contains(advice), "{m}");
         }
     }
 

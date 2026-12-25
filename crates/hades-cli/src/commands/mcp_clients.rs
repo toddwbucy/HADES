@@ -1344,6 +1344,25 @@ mod tests {
         assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
     }
 
+    /// Through the public functions, so that the user they compare with is the
+    /// one the command runs as. The folder `/etc` passes the check of the mode.
+    #[test]
+    fn a_clients_file_of_root_is_refused_when_root_does_not_run_the_command() {
+        if effective_uid().unwrap() == 0 {
+            // Root owns `/etc`, so there is nothing to refuse.
+            return;
+        }
+        let path = Path::new("/etc/passwd");
+        for result in [ClientsDoc::load(path), ClientsDoc::load_or_new(path)] {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(
+                m.starts_with("the folder /etc of the MCP clients file is owned by user id 0,"),
+                "{m}"
+            );
+            assert!(m.ends_with(": run this command as root"), "{m}");
+        }
+    }
+
     #[test]
     fn a_clients_file_that_its_group_or_others_could_write_is_refused() {
         let mode = |path: &Path, mode| {
