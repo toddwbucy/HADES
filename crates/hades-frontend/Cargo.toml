@@ -18,7 +18,9 @@ tokio.workspace = true
 axum.workspace = true
 base64.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value` gives the bytes of one member, so that a settings file can be
+# changed as text (g9 step 3).
+serde_json = { workspace = true, features = ["raw_value"] }
 chrono.workspace = true
 clap.workspace = true
 anyhow.workspace = true

@@ -11,7 +11,9 @@
 mod assemble;
 mod backend_process;
 mod channel;
+mod claude_setup;
 mod contract;
+mod hook;
 mod packet;
 mod pairing;
 mod payload;
