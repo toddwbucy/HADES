@@ -61,8 +61,8 @@ class BackupContract(unittest.TestCase):
             raise RuntimeError("the socket is not the private server's of this run, so nothing was started")
 
         prefix = f"bk{os.getpid()}_"
-        cls.a, cls.b, cls.c, cls.copy_a, cls.copy_b, cls.never = (
-            prefix + name for name in ("a", "b", "c", "r", "rb", "never"))
+        cls.a, cls.b, cls.c, cls.copy_a, cls.copy_b, cls.owned, cls.copy_owned, cls.never = (
+            prefix + name for name in ("a", "b", "c", "r", "rb", "owned", "ro", "never"))
         cls.backup_user, cls.shared_user, cls.person = (prefix + name for name in ("backup", "shared", "person"))
         cls.shared_password, cls.person_password = (
             f"fake-{role}-{secrets.token_urlsafe(16)}" for role in ("shared", "person"))
@@ -82,12 +82,13 @@ class BackupContract(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        # These and the one in check 13 are the only DELETE calls of s33 (#118),
+        # These and the ones in checks 13 and 14 are the only DELETE calls of s33 (#118),
         # all on names made above. A name that was never made answers 404.
         # Trouble is told and not raised, as with_temp_accounts does it: the
         # server is thrown away after this, and the checks have already said
         # what matters.
-        paths = [f"/_api/database/{name}" for name in (cls.a, cls.b, cls.c, cls.copy_a, cls.copy_b, cls.never)]
+        paths = [f"/_api/database/{name}" for name in (cls.a, cls.b, cls.c, cls.copy_a, cls.copy_b,
+                                                       cls.owned, cls.copy_owned, cls.never)]
         paths += [f"/_api/user/{name}" for name in (cls.backup_user, cls.shared_user, cls.person)]
         for path in paths:
             try:
@@ -195,6 +196,28 @@ class BackupContract(unittest.TestCase):
         """The folder and manifest of the newest finished backup."""
         folder = max((self.backups / "runs").glob(f"*/{database}"))
         return folder, json.loads((folder / "manifest.json").read_text())
+
+    def vector_index(self, database, wait=120):
+        """The vector index of `embeddings`, once the server says it is trained."""
+        deadline, seen = time.monotonic() + wait, []
+        while True:
+            _, answer = self.root.request("GET", f"/_db/{database}/_api/index?collection=embeddings&withHidden=true")
+            found = [index for index in answer.get("indexes", []) if index["type"] == "vector"]
+            state = [index.get("trainingState") for index in found]
+            if state not in seen:
+                seen.append(state)
+            if state == ["ready"] or time.monotonic() >= deadline:
+                print(f"    the vector index of {database} went through {seen}", flush=True)
+                self.assertEqual(state, ["ready"], f"the server says {found}")
+                return found[0]
+            time.sleep(0.25)
+
+    def nearest(self, client, database, vector):
+        """The key of the nearest row, found through the vector index."""
+        query = ("FOR e IN embeddings SORT APPROX_NEAR_COSINE(e.embedding, @q, {nProbe: 8}) DESC "
+                 "LIMIT 1 RETURN e._key")
+        return self.ask(client, "POST", f"/_db/{database}/_api/cursor",
+                        {"query": query, "bindVars": {"q": vector}}, (201,))["result"]
 
     def mark(self):
         return self.ask(self.root, "GET", f"/_api/user/{self.backup_user}").get("extra")
@@ -396,7 +419,72 @@ class BackupContract(unittest.TestCase):
             self.assertEqual(self.newest(self.c), (before, manifest))
             self.assertEqual(self.backup("verify", "--database", self.c)["run"], before.parent.name)
 
-        with self.check("13a", "no password is in any output or JSON file of the whole contract"):
+        with self.check(14, "a database that is gone keeps its last backup and fails neither run nor check"):
+            before, manifest = self.newest(self.c)
+            self.ask(root, "DELETE", f"/_api/database/{self.c}")
+            status = self.backup("run")
+            self.assertEqual((status["ok"], status["gone"]), (True, {self.c: manifest["finished"]}))
+            self.assertEqual(self.backup("check")["gone"], {self.c: manifest["finished"]})
+            self.assertEqual(self.newest(self.c), (before, manifest))
+            self.assertTrue((self.backups / "export" / self.c / "manifest.json").is_file())
+
+        # What `hades user add` (s35) leaves on the server, in its order: the shared
+        # account shut out before the database is there, the mark, and the grants.
+        person = self.Arango(self.socket, self.person, self.person_password)
+        user_mark = {"_key": "mark", "format": "hades-user-database-v1", "setup_id": "fake-setup-id",
+                     "owner": self.person, "made_at": "2026-12-25T00:00:00Z"}
+        rows = []
+        for i in range(256):        # eight centers, each row with a small offset of its own
+            vector = [0.0] * 16
+            vector[i % 8], vector[8 + i // 8 % 8] = 1.0, 0.01 * (i // 8 + 1)
+            rows.append({"_key": f"v{i}", "embedding": vector})
+        index = {"type": "vector", "name": "hades_vec_256_0123abcd", "fields": ["embedding"], "inBackground": True,
+                 "params": {"metric": "cosine", "dimension": 16, "nLists": 8, "defaultNProbe": 8}}
+
+        with self.check(15, "a user's database that the shared account cannot read is backed up", needed=True):
+            self.ask(root, "PUT", f"/_api/user/{self.shared_user}/database/{self.owned}", {"grant": "none"})
+            self.ask(root, "POST", "/_api/database", {"name": self.owned}, (201,))
+            for name in ("hades_user_mark", "embeddings"):
+                self.ask(root, "POST", f"/_db/{self.owned}/_api/collection", {"name": name, "type": 2})
+            self.ask(root, "POST", f"/_db/{self.owned}/_api/document/hades_user_mark", user_mark, (201, 202))
+            self.ask(root, "POST", f"/_db/{self.owned}/_api/document/embeddings", rows, (201, 202))
+            self.assertEqual(self.count(self.owned, "embeddings"), 256)
+            self.ask(root, "POST", f"/_db/{self.owned}/_api/index?collection=embeddings", index, (200, 201, 202))
+            self.vector_index(self.owned)
+            self.ask(root, "PUT", f"/_api/user/{self.person}/database/{self.owned}", {"grant": "rw"})
+            self.ask(root, "PUT", f"/_api/user/{self.person}/database/_system", {"grant": "none"})
+            self.ask(shared, "GET", f"/_db/{self.owned}/_api/collection", expected=(401, 403))
+            self.assertEqual(self.nearest(person, self.owned, rows[9]["embedding"]), ["v9"])
+            status = self.backup("run")
+            self.assertIs(status["databases"][self.owned]["ok"], True)
+            found = self.newest(self.owned)[1]["collections"]
+            self.assertEqual((found["hades_user_mark"]["documents"], found["embeddings"]["documents"]), (1, 256))
+            self.assertEqual([i["type"] for i in found["embeddings"]["indexes"]], ["vector"])
+
+        with self.check("15a", "its restore brings the mark of hades user back and closes every account out", needed=True):
+            result = self.backup("restore", "--database", self.owned, "--as", self.copy_owned, as_root=True)
+            print(f"    warnings: {result['warnings']}", flush=True)
+            self.assertEqual((result["differences"], result["warnings"]), ([], []))
+            self.assertEqual(sorted(result["closed_to"]), sorted([self.shared_user, self.person]))
+            back = self.ask(root, "GET", f"/_db/{self.copy_owned}/_api/document/hades_user_mark/mark")
+            self.assertEqual({name: back.get(name) for name in user_mark}, user_mark)
+            # The owner too: no grant comes out of a backup.
+            for client in (shared, person):
+                self.ask(client, "GET", f"/_db/{self.copy_owned}/_api/collection", expected=(401, 403))
+
+        with self.check("15b", "one grant gives the copy to its owner, and the shared account stays out"):
+            self.ask(root, "PUT", f"/_api/user/{self.person}/database/{self.copy_owned}", {"grant": "rw"})
+            self.ask(person, "GET", f"/_db/{self.copy_owned}/_api/document/hades_user_mark/mark")
+            self.ask(shared, "GET", f"/_db/{self.copy_owned}/_api/collection", expected=(401, 403))
+
+        with self.check(16, "the vector index comes back with the restore and answers a search"):
+            restored = self.vector_index(self.copy_owned)
+            # The name holds the row count that the rule of s32 goes by.
+            self.assertEqual((restored["name"], restored["fields"]), (index["name"], index["fields"]))
+            self.assertEqual({name: restored["params"].get(name) for name in index["params"]}, index["params"])
+            self.assertEqual(self.nearest(root, self.copy_owned, rows[9]["embedding"]), ["v9"])
+
+        with self.check("16a", "no password is in any output or JSON file of the whole contract"):
             self.no_password_shows()
 
         if self.failures:

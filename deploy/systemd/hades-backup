@@ -2321,8 +2321,8 @@ def restore(cfg: Config, args: argparse.Namespace, password: str) -> tuple[bool,
         return False, data
     log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
     log("Only root can open it" + (f", and {cfg.user} can read it." if len(copy.allowed) > 1 else "."))
-    log('Give its owner access by hand, or with "hades user transfer" once that command is installed '
-        "(it arrives with s35).")
+    log("No grant comes out of a backup, so give its owner access by hand. The backup runbook says how, "
+        'also for a database that "hades user" made.')
     return True, data
 
 

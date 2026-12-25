@@ -2939,8 +2939,8 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(done.stderr.splitlines(), [
             f"'alpha_kb' from run {run} is restored as 'alpha_check'.",
             "Only root can open it, and hades_backup can read it.",
-            'Give its owner access by hand, or with "hades user transfer" once that command is '
-            "installed (it arrives with s35)."])
+            "No grant comes out of a backup, so give its owner access by hand. The backup runbook says how, "
+            'also for a database that "hades user" made.'])
         self.assertEqual(self.fx.databases()["alpha_check"]["graphs"][0]["_key"], "notes_graph")
 
     def test_the_load_is_one_call_that_cannot_make_drop_or_overwrite(self):
