@@ -62,6 +62,16 @@ pub enum ArangoError {
         text: Box<str>,
     },
 
+    /// A name, key or id that cannot be a segment of a request path. Nothing
+    /// was sent. Built only by `db::segment` (s37), which escapes `shown`, so
+    /// no control character a caller supplied is echoed back.
+    #[error("the {what} \"{shown}\" was refused because {reason}")]
+    InvalidSegment {
+        what: &'static str,
+        shown: Box<str>,
+        reason: &'static str,
+    },
+
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -84,7 +94,9 @@ impl ArangoError {
             Self::ProxyRefused { .. } => ArangoErrorKind::Forbidden,
             Self::Transport(_) => ArangoErrorKind::Transport,
             Self::Request(_) => ArangoErrorKind::Transport,
-            Self::Json(_) | Self::Config(_) => ArangoErrorKind::Client,
+            Self::Json(_) | Self::Config(_) | Self::InvalidSegment { .. } => {
+                ArangoErrorKind::Client
+            }
         }
     }
 
