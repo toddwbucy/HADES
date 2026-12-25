@@ -330,11 +330,47 @@ class GuardedDelete(unittest.TestCase):
     def test_no_answer_or_a_broken_one_to_the_check_sends_no_delete(self):
         good = b'{"_rev": "_jK2abc---"}'
         for raw in (b'', b'junk\r\n\r\n', b'HTTP/1.1 200 cut\r\nContent-Le',
-                    b'HTTP/1.1 200 cut\r\nContent-Length: 500\r\n\r\n' + good):
+                    b'HTTP/1.1 200 cut\r\nContent-Length: 500\r\n\r\n' + good,
+                    # http.client raises a bare ValueError at a chunk with a negative size.
+                    b'HTTP/1.1 200 cut\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\n' + good):
             with self.subTest(raw=raw):
                 got, peer = self.run_against(GET=raw)
                 self.assertEqual(peer.seen, [self.CHECK])
                 self.assertRegex(str(got), 'check of the mark.*Nothing was dropped')
+
+    def test_a_200_that_the_proxy_marked_as_refused_sends_no_delete(self):
+        for line in (b'X-Arango-Proxy: refused', b'x-arango-proxy:  refused ',
+                     b'X-Arango-Proxy: passed\r\nX-Arango-Proxy: refused'):
+            with self.subTest(line=line):
+                raw = b'HTTP/1.1 200 R\r\n' + line + b'\r\nContent-Length: 22\r\n\r\n{"_rev": "_jK2abc---"}'
+                got, peer = self.run_against(GET=raw)
+                self.assertEqual(peer.seen, [self.CHECK])
+                self.assertRegex(str(got), 'proxy refused.*Nothing was dropped')
+
+    def test_a_peer_that_goes_silent_does_not_hold_the_drop_for_ever(self):
+        self.assertEqual(login.DROP_TIMEOUT, 30)
+        self.assertIn('30 seconds', login.__doc__)
+        # The connection stays open in each case, so only the time limit ends the wait.
+        cut_head, cut_body = b'HTTP/1.1 ', b'HTTP/1.1 200 R\r\nContent-Length: 500\r\n\r\n{'
+        with mock.patch.object(login, 'DROP_TIMEOUT', 0.2):
+            for raw in (cut_head, cut_body):
+                with self.subTest(check=raw):
+                    got, peer = self.run_against(GET=raw)
+                    self.assertEqual(peer.seen, [self.CHECK])
+                    self.assertRegex(str(got), 'check of the mark.*Nothing was dropped')
+            got, peer = self.run_against(DELETE=cut_head)
+            self.assertEqual([method for method, _ in peer.seen], ['GET', 'DELETE'])
+            self.assertRegex(str(got), 'DELETE.*not known')
+
+    def test_the_link_may_not_open_itself_again(self):
+        links, real = [], login.http.client.HTTPConnection
+
+        def keep(*args):
+            links.append(real(*args))
+            return links[-1]
+        with mock.patch.object(login.http.client, 'HTTPConnection', keep):
+            self.run_against()
+        self.assertEqual([link.auto_open for link in links], [0])
 
     def test_a_200_without_the_revision_in_its_body_sends_no_delete(self):
         for body in (b'', b'{}', b'[]', b'null', b'no', b'\xff', b'{"_rev": null}', b'{"_rev": "_another"}',

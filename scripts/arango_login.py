@@ -3,6 +3,10 @@
 
 This file runs as root against a live server. It is installed as one file and run
 with `python3 -I`, so it uses the standard library only and imports no neighbour.
+
+The last check of a mark and the drop after it wait at most 30 seconds each time
+that the server is silent. Then the command stops. It says that nothing was
+dropped, or, when the DELETE was already sent, that the outcome is not known.
 """
 import argparse
 import base64
@@ -19,6 +23,7 @@ DIRECT = '/run/arangodb3/arangodb.sock'
 CHECK_DB = re.compile(r'zz_[a-z0-9_]{1,60}')     # used with fullmatch
 MARK_FORMAT = 'hades-user-database-v1'
 MARK_PATH = '/_db/%s/_api/document/hades_user_mark/mark'
+DROP_TIMEOUT = 30     # seconds for each wait on the connection that drops
 
 SETUP_ID = re.compile(r'[0-9a-f]{8,64}')
 REVISION = re.compile(r'[A-Za-z0-9_-]{1,64}')
@@ -303,6 +308,7 @@ def delete_if_mark_unchanged(socket_path, password, name, rev):
     # Without this a closed link would open itself again, over TCP.
     link.auto_open = 0
     link.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    link.sock.settimeout(DROP_TIMEOUT)
     try:
         try:
             link.sock.connect(socket_path)
@@ -310,10 +316,15 @@ def delete_if_mark_unchanged(socket_path, password, name, rev):
             answer = link.getresponse()
             if answer.status != 200:
                 return answer.status, None, False
+            marks = answer.headers.get_all('X-Arango-Proxy', [])
             body = answer.read()
-        except (OSError, http.client.HTTPException) as error:
+        # http.client raises a bare ValueError at a chunk with a negative size.
+        except (OSError, http.client.HTTPException, ValueError) as error:
             raise RuntimeError('the second check of the mark got no whole HTTP answer (%s). Nothing was dropped.'
                                % _reason(error)) from None
+        # Refused here as `_ask` does: a proxy that says no is not ArangoDB's answer.
+        if any(mark.strip() == 'refused' for mark in marks):
+            raise RuntimeError('the proxy refused the second check of the mark. Nothing was dropped.')
         try:
             mark = json.loads(body, object_pairs_hook=_single_keys)
         except (ValueError, RecursionError):

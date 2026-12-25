@@ -239,6 +239,11 @@ def block_syntax_faults(plan, tasks):
     return faults
 
 
+def task_block(task, block, nth=None):
+    """Return the lines of one block of the plan, at the checker's address."""
+    return [line.decode('utf-8') for line in check.find_block(PLAN.read_bytes(), task, block, nth)]
+
+
 class Syntax(unittest.TestCase):
     """The syntax check itself, on made-up text."""
     # Each holds the word "plum", which no message may repeat.
@@ -421,6 +426,16 @@ class Runbook(unittest.TestCase):
 
     def test_every_block_parses(self):
         self.assertEqual(block_syntax_faults(PLAN.read_bytes(), TASKS), [])
+
+    def test_the_drop_block_takes_one_answer_only_from_the_right_helper(self):
+        block = [line.strip() for line in task_block('D9', '4')]
+        # An open end here took a drop over a second connection for a good one.
+        self.assertIn('"0 [\\"$d\\",true,false,true]") ;;', block)
+        self.assertEqual([line for line in block if '"*)' in line and 'true' in line], [])
+        compared = block.index('if [ "${#want}" -ne 40 ] || [ "$have" != "$want" ]; then')
+        drops = [n for n, line in enumerate(block) if 'arango_login.py drop-check-db' in line]
+        self.assertEqual(len(drops), 1)
+        self.assertLess(compared, drops[0])
 
     def test_each_shipped_script_parses_in_the_shell_that_it_names(self):
         folder = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / 'deploy' / 's36').glob('*.sh'))
