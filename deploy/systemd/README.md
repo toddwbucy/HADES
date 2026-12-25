@@ -316,17 +316,20 @@ new index that way at first (one to two seconds in the test runs), with the mess
 HADES waits it out. An index that a later call finds, waits for, and still sees as `unusable` at the end of its wait is dropped,
 and the report is `failed` with the server's message, or `untrained` without one.
 
-**`--force` can leave a time with no index.** A forced rebuild at an unchanged row
-count asks for an index of the same definition as the old one. When the server hands
-back the old index in place of a new one, HADES drops the old one and asks again.
-Searches then scan until the new one is ready, and over 100,000 vectors they are
-refused. If that second build fails, there is no index. In every other rebuild the old
-index stays until the new one is ready, and a refused build leaves it in place.
+**`--force` can leave a time with no index.** The definition of an index is its list
+count, its default probe count, the metric and the dimension. The row count is not part
+of it. So a forced rebuild can ask for the definition of the old index again, always at
+an unchanged row count and often after a small change. When the server hands back the old
+index in place of a new one, HADES drops the old one and asks again. Searches then scan
+until the new one is ready, and over 100,000 vectors they are refused. If that second
+build fails, there is no index. When the new definition differs, the old index stays
+until the new one is ready. A refused build leaves it in place.
 
 **Several calls at once.** When more than one index that HADES named is ready, every call
 keeps the same one, the one with the greatest number in its id, and drops the others. So
 two calls do not each drop what the other keeps. A build can end after a newer one of
-another call. Then its own index goes, and its report names the index that stays. An index
+another call. Then its own index goes, and its report names the index that stays, also
+when the other call has dropped it already. An index
 that is still being built is left to the call that builds it. When its request fails, a
 build drops only what that request left behind, which it knows by the name, and not an
 index that is ready. Two ready indexes can be left for a time. Searches use them, and the

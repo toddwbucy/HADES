@@ -514,7 +514,7 @@ async fn apply_rule(
     // An index that shows up during the wait is another caller's fresh build. It
     // has not had the whole budget, so it is never dropped as untrained (s32).
     let there_at_first: Vec<String> = indexes.iter().map(|i| i.id.clone()).collect();
-    let mut finished: Option<String> = None;
+    let mut waited: Option<IndexInfo> = None;
     while let Some(building) = indexes
         .iter()
         .find(|i| trained_count(&i.name).is_some() && !is_ready(i))
@@ -530,9 +530,8 @@ async fn apply_rule(
                 report.index = Some(building.name.clone());
                 return Ok(Outcome::TimedOut);
             }
-            Settled::Ready(_) => finished = Some(building.id.clone()),
             // The plan below starts from what is there now.
-            Settled::Gone => {}
+            Settled::Ready(_) | Settled::Gone(_) => waited = Some(building.clone()),
         }
         (status, indexes) = inspect(pool, cfg, collection).await?;
     }
@@ -542,7 +541,14 @@ async fn apply_rule(
     // where the rule would keep what is there now, no other one is started. Which
     // index stays is not for this call to say by what it waited for: that is the
     // newest ready one, as for every caller (s32).
-    let waited_for = finished.is_some_and(|id| indexes.iter().any(|i| i.id == id));
+    //
+    // The build may be gone because a newer one, which came up during the wait,
+    // was ready first. That one is as fresh and stands for it.
+    let waited_for = waited.is_some_and(|build| {
+        indexes.iter().any(|i| i.id == build.id)
+            || survivor(&indexes)
+                .is_some_and(|i| age(i) > age(&build) && !there_at_first.contains(&i.id))
+    });
 
     let action = match status.action {
         Action::Keep if waited_for => Action::Keep,
@@ -633,7 +639,9 @@ async fn build(
     };
 
     let mut result = create().await;
-    // Only an old index that is handed back is in the way. After an error the
+    // Only an old index that is handed back is in the way. It is when the numbers
+    // above come out as they did for it, which a changed row count does not rule
+    // out: 128 and 130 rows give one definition (s32). After an error the
     // drop would lose a good index, and the second create would fail the same way.
     let retry = matches!(&result, Ok(index) if stood_before(index));
     if retry {
@@ -696,10 +704,28 @@ async fn build(
             report.n_lists = Some(lists);
             Ok(Outcome::TimedOut)
         }
-        Settled::Gone => Ok(Outcome::Failed(format!(
-            "index '{}' was gone before it was ready",
-            new.name
-        ))),
+        Settled::Gone(indexes) => {
+            // Another caller that saw a newer one ready has dropped this one, as
+            // the `Ready` arm would have. An older one is no answer: it is what
+            // this build was to replace (s32).
+            let fits = |index: &&IndexInfo| {
+                let params = index.params.as_ref();
+                let metric = params.and_then(|params| params["metric"].as_str());
+                age(index) > age(&new)
+                    && metric == Some(VectorMetric::Cosine.as_str())
+                    && listed_param(index, "dimension") == Some(u64::from(dimension))
+                    && plan(rows, cfg.min_vectors, trained_count(&index.name)) == Action::Keep
+            };
+            if let Some(stays) = survivor(&indexes).filter(fits) {
+                report.index = Some(stays.name.clone());
+                report.n_lists = listed_n_lists(stays);
+                return Ok(done);
+            }
+            Ok(Outcome::Failed(format!(
+                "index '{}' was gone before it was ready",
+                new.name
+            )))
+        }
     }
 }
 
@@ -787,8 +813,9 @@ async fn stored_dimension(
 enum Settled {
     /// With every vector index on the field, the new one included.
     Ready(Vec<IndexInfo>),
-    /// No longer listed: dropped by someone, or its build failed.
-    Gone,
+    /// No longer listed: dropped by someone, or its build failed. With the vector
+    /// indexes that are on the field instead.
+    Gone(Vec<IndexInfo>),
     Pending,
 }
 
@@ -809,7 +836,7 @@ async fn wait_until_settled(
         };
         let indexes = indexes?;
         let Some(index) = indexes.iter().find(|index| index.id == id) else {
-            return Ok(Settled::Gone);
+            return Ok(Settled::Gone(indexes));
         };
         if is_ready(index) {
             return Ok(Settled::Ready(indexes));
@@ -2077,6 +2104,114 @@ mod tests {
             assert_eq!(told(&report), ("kept", None), "{force}");
             assert_eq!(report.index.as_deref(), Some("hades_vec_60"), "{force}");
             assert_eq!(seen[3..], [COUNT, LIST, "DELETE index/embeddings/2"]);
+        }
+    }
+
+    /// A build over 128 rows beside an index of 64, whose own index is no longer
+    /// in the list that comes back after the create call.
+    async fn build_gone(after: &[Value]) -> (IndexReport, Vec<String>) {
+        scripted(
+            vec![
+                count(128),
+                listed(&[vector(1, "hades_vec_64", json!({}))]),
+                one_shape(128),
+                created(2, OURS_128, true),
+                listed(after),
+            ],
+            64,
+            false,
+            LONG,
+        )
+        .await
+    }
+
+    /// Another caller tidied between two looks: its newer index was ready, so
+    /// this caller's went. The field has a good index, and that is no failure
+    /// (s32).
+    #[tokio::test]
+    async fn a_build_whose_index_was_replaced_reports_the_newer_one() {
+        let old = vector(1, "hades_vec_64", json!({}));
+        let newer = vector(3, "hades_vec_130_0000000b", json!({}));
+        for after in [vec![newer.clone()], vec![old, newer]] {
+            let (report, seen) = build_gone(&after).await;
+            assert_eq!(told(&report), ("rebuilt", None));
+            assert_eq!(report.index.as_deref(), Some("hades_vec_130_0000000b"));
+            assert_eq!(report.n_lists, Some(8));
+            assert_eq!(seen, [COUNT, LIST, SHAPE, CREATE, LIST]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_index_is_gone_does_not_hide_behind_an_older_one() {
+        let newer = |extra| vector(3, "hades_vec_130_0000000b", extra);
+        let shape = |metric: &str, dimension: u32| json!({"params": {"metric": metric, "dimension": dimension, "nLists": 8}});
+        for after in [
+            vec![],
+            vec![vector(1, "hades_vec_64", json!({}))],
+            // An older one the rule would keep is still not what was asked for.
+            vec![vector(1, "hades_vec_128", json!({}))],
+            // Newer, but not ready, not HADES's own, or not fit for the rows.
+            vec![newer(json!({"trainingState": "training"}))],
+            vec![vector(3, "idx_3", json!({}))],
+            vec![vector(3, "hades_vec_64_0000000b", json!({}))],
+            vec![newer(shape("l2", 16))],
+            vec![newer(shape("cosine", 32))],
+        ] {
+            let (report, seen) = build_gone(&after).await;
+            let words = "index 'hades_vec_128_0000000a' was gone before it was ready";
+            assert_eq!(told(&report), ("failed", Some(words)), "{after:?}");
+            assert_eq!(report.index, None, "{after:?}");
+            assert_eq!(deletes(&seen), Vec::<&str>::new(), "{after:?}");
+        }
+    }
+
+    /// The build a forced call waited for is gone. A newer one that came up
+    /// meanwhile replaced it and is as fresh, so no other is started. One that
+    /// was ready before the call is what `force` was to replace (s32).
+    #[tokio::test]
+    async fn a_forced_call_takes_the_index_that_replaced_the_build_it_waited_for() {
+        let building = vector(2, "hades_vec_64", json!({"trainingState": "training"}));
+        let newer = vector(3, "hades_vec_60", json!({}));
+        let only = || listed(std::slice::from_ref(&newer));
+        let (report, seen) = scripted(
+            vec![
+                count(64),
+                listed(std::slice::from_ref(&building)),
+                only(),
+                count(64),
+                only(),
+            ],
+            64,
+            true,
+            LONG,
+        )
+        .await;
+        assert_eq!(told(&report), ("kept", None));
+        assert_eq!(report.index.as_deref(), Some("hades_vec_60"));
+        assert_eq!(seen, [COUNT, LIST, LIST, COUNT, LIST]);
+
+        for there in [vector(1, "hades_vec_60", json!({})), newer.clone()] {
+            let only = || listed(std::slice::from_ref(&there));
+            let made = vector(4, OURS_64, json!({}));
+            let (report, seen) = scripted(
+                vec![
+                    count(64),
+                    listed(&[there.clone(), building.clone()]),
+                    only(),
+                    count(64),
+                    only(),
+                    one_shape(64),
+                    created(4, OURS_64, true),
+                    listed(&[there.clone(), made]),
+                    dropped(),
+                ],
+                64,
+                true,
+                LONG,
+            )
+            .await;
+            assert_eq!(told(&report), ("rebuilt", None), "{there}");
+            assert!(seen.iter().any(|r| r == CREATE), "{there}");
         }
     }
 
