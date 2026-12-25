@@ -52,8 +52,15 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 /// not one.
 const TRANSPORT: &str = "TRANSPORT";
 
-/// The code of a refusal that names none itself.
+/// The code of an envelope that reports a failure and names no code.
 const TOOL_ERROR: &str = "TOOL_ERROR";
+
+/// The code of the endpoint's own refusal, which is plain text and no envelope.
+/// It has a code of its own because the viewer answers it with 403 (g9 step 2).
+const REFUSED: &str = "REFUSED";
+
+/// The code of a JSON-RPC error whose text names none (g9 step 2).
+const RPC_ERROR: &str = "RPC_ERROR";
 
 // ---------------------------------------------------------------------------
 // The identity folder
@@ -409,7 +416,7 @@ impl ToolError {
         };
         match text.split_once(": ") {
             Some((code, rest)) if is_code(code) => Self::new(code, rest),
-            _ => Self::new(TOOL_ERROR, text),
+            _ => Self::new(RPC_ERROR, text),
         }
     }
 }
@@ -633,14 +640,13 @@ fn tool_data(result: &Value) -> Result<Value, ToolError> {
         )),
         // The endpoint's own refusals are plain text, for example for a
         // database that the client does not hold (s34).
-        Err(_) if refused => Err(ToolError::new(TOOL_ERROR, text)),
+        Err(_) if refused => Err(ToolError::new(REFUSED, text)),
         Err(_) => Err(ToolError::transport("the tool result is not an envelope")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
     use std::fmt::{Debug, Display};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
@@ -773,6 +779,8 @@ mod tests {
         },
         /// The request is read and never answered.
         Never,
+        /// The request is read and the connection is closed.
+        Gone,
     }
 
     fn reply(status: u16, body: String) -> Reply {
@@ -801,13 +809,18 @@ mod tests {
         tool_result(message, false, &text.to_string())
     }
 
+    /// The contract file of `orient`, which hades-core checks against the
+    /// handler. `connect` makes that call, so it is read here and not in
+    /// `calls` (g9 step 2).
+    const ORIENT: &str = include_str!("../../hades-core/testdata/viewer/replies/orient.json");
+
     /// What a healthy endpoint answers.
     fn healthy(message: &Value) -> Reply {
         match message["method"].as_str() {
             Some("initialize") => rpc_result(message, json!({"protocolVersion": "2025-03-26"})),
             Some("notifications/initialized") => reply(202, String::new()),
             _ if message["params"]["name"] == "orient" => {
-                envelope(message, json!({"database": "laptop_kb"}))
+                envelope(message, serde_json::from_str(ORIENT).unwrap())
             }
             _ => envelope(message, json!({"rows": []})),
         }
@@ -887,7 +900,7 @@ mod tests {
         request: hyper::Request<Incoming>,
         record: Arc<Mutex<Vec<Seen>>>,
         answers: fn(&Value) -> Reply,
-    ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+    ) -> std::io::Result<hyper::Response<Full<Bytes>>> {
         let header = |name: &str| {
             let value = request.headers().get(name);
             value.map_or(String::new(), |value| value.to_str().unwrap().to_string())
@@ -905,6 +918,7 @@ mod tests {
         record.lock().unwrap().push(seen);
         match answer {
             Reply::Never => std::future::pending().await,
+            Reply::Gone => Err(ErrorKind::ConnectionAborted.into()),
             Reply::Http {
                 status,
                 headers,
@@ -1212,7 +1226,7 @@ mod tests {
                 headers: vec![("connection", "close")],
                 body,
             },
-            never => never,
+            other => other,
         })
         .await;
         let client = McpClient::connect(&listener.url, identity(&[&pair.cert]))
@@ -1442,7 +1456,7 @@ mod tests {
         let (_listener, client) =
             connected(|message| rpc_error(message, "tool not found: home_list")).await;
         let error = call_err(&client).await;
-        assert_eq!(error.code, "TOOL_ERROR");
+        assert_eq!(error.code, "RPC_ERROR");
         assert_eq!(error.message, "tool not found: home_list");
     }
 
@@ -1463,8 +1477,68 @@ mod tests {
         })
         .await;
         let error = call_err(&client).await;
-        assert_eq!(error.code, "TOOL_ERROR");
+        assert_eq!(error.code, "REFUSED");
         assert_eq!(error.message, "this client holds no database");
+    }
+
+    #[tokio::test]
+    async fn a_plain_text_refusal_is_refused_with_its_text() {
+        const TEXT: &str = "database 'a' is not held for this client (held: b)";
+        let (_listener, client) = connected(|message| {
+            home_list_answers(message, |message| tool_result(message, true, TEXT))
+        })
+        .await;
+        let error = call_err(&client).await;
+        assert_eq!(error.code, "REFUSED");
+        assert_eq!(error.message, TEXT);
+
+        // An envelope that names no code is not such a refusal.
+        let (_listener, client) = connected(|message| {
+            home_list_answers(message, |message| {
+                tool_result(message, true, r#"{"success": false, "error": "no reason"}"#)
+            })
+        })
+        .await;
+        let error = call_err(&client).await;
+        assert_eq!(error.code, "TOOL_ERROR");
+        assert_eq!(error.message, "no reason");
+    }
+
+    #[tokio::test]
+    async fn a_reply_the_endpoint_would_not_send_keeps_its_code() {
+        let (_listener, client) = connected(|message| {
+            rpc_error(
+                message,
+                "MCP_RESPONSE_TOO_LARGE: serialized response exceeds 2 MiB",
+            )
+        })
+        .await;
+        let error = call_err(&client).await;
+        assert_eq!(error.code, "MCP_RESPONSE_TOO_LARGE");
+        assert_eq!(error.message, "serialized response exceeds 2 MiB");
+    }
+
+    #[tokio::test]
+    async fn the_client_works_again_after_the_endpoint_comes_back() {
+        // The first call loses its connection, as when the endpoint stops.
+        let (listener, client) = connected(|message| {
+            home_list_answers(message, |message| {
+                if message["params"]["arguments"]["limit"] == 1 {
+                    Reply::Gone
+                } else {
+                    healthy(message)
+                }
+            })
+        })
+        .await;
+        let lost = client.call("home_list", json!({"limit": 1})).await;
+        let error = lost.expect_err("the connection was closed");
+        shown(&error);
+        assert_eq!(error.code, "TRANSPORT");
+        let data = client.call("home_list", json!({})).await.unwrap();
+        assert_eq!(data, json!({"rows": []}));
+        // The client does not send a call twice on its own.
+        assert_eq!(listener.calls_of("home_list"), 2);
     }
 
     #[tokio::test]
