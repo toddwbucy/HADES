@@ -5,7 +5,9 @@ use axum::{
     routing::{get, post},
 };
 use hades_core::db::{ArangoPool, keys};
-use hades_core::test_support::{Fixtures, with_temp_accounts, with_temp_db};
+use hades_core::test_support::{
+    AuthServer, Fixtures, with_auth_server, with_temp_accounts, with_temp_db,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -1076,6 +1078,468 @@ async fn account_wall_over_mcp() {
                 "a tool result holds {kind}"
             );
         }
+    })
+    .await;
+}
+
+/// Runs `hades user` as an operator does, and keeps all it printed for the
+/// secret checks (s35).
+struct UserCli {
+    socket: PathBuf,
+    root_password: String,
+    service: String,
+    clients: PathBuf,
+    users: PathBuf,
+    /// What each run printed, named by its subcommand and stream.
+    printed: Vec<(String, String)>,
+}
+
+impl UserCli {
+    /// One run, which must exit 0 and report success. Returns its `data`.
+    async fn run(&mut self, subcommand: &str, args: &[&str]) -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hades"));
+        command
+            .args(["user", subcommand])
+            .args(args)
+            .arg("--clients-file")
+            .arg(&self.clients)
+            .arg("--users-dir")
+            .arg(&self.users)
+            .arg("--arango-socket")
+            .arg(&self.socket)
+            .args(["--service-account", &self.service])
+            // The only way the root password gets in.
+            .env("ARANGO_ROOT_PASSWORD", &self.root_password)
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            // Every line the command can log, so the secret checks see it all.
+            .env("RUST_LOG", "trace")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("hades user {subcommand} did not finish"))
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        // CI keeps this text, so a leak must not be printed by the very run
+        // that shows it.
+        let shown = format!("stdout={stdout}\nstderr={stderr}")
+            .replace(&self.root_password, "<the root password>");
+        assert!(output.status.success(), "user {subcommand}: {shown}");
+        let report: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|_| panic!("user {subcommand} printed no envelope: {shown}"));
+        assert_eq!(report["success"], true, "user {subcommand}: {shown}");
+        assert_eq!(report["command"], format!("user.{subcommand}"), "{shown}");
+        // Without this a silent log would pass the secret checks.
+        assert!(
+            stderr.contains("ArangoDB request"),
+            "user {subcommand} logged no request at trace level"
+        );
+        let run = self.printed.len() / 2 + 1;
+        for (stream, text) in [("stdout", stdout), ("stderr", stderr)] {
+            let place = format!("the {stream} of run {run}, user {subcommand}");
+            self.printed.push((place, text));
+        }
+        report["data"].clone()
+    }
+
+    /// `user list` finds exactly these users, each as (name, tier, database),
+    /// and nothing wrong. It has asked ArangoDB.
+    async fn assert_list_is_clean(&mut self, users: &[(&str, &str, &str)]) {
+        let data = self.run("list", &[]).await;
+        let rows: Vec<Value> = users
+            .iter()
+            .map(|(name, tier, database)| {
+                json!({"name":name, "tier":tier, "arango_user":name, "database":database,
+                    "differs":[]})
+            })
+            .collect();
+        assert_eq!(data["users"], json!(rows), "{data}");
+        assert_eq!(data["arango_checked"], true, "{data}");
+        for none in ["other_clients", "unfinished_setups", "problems"] {
+            assert_eq!(data[none], json!([]), "{none}: {data}");
+        }
+    }
+
+    fn password_file(&self, account: &str) -> PathBuf {
+        self.users.join(format!("{account}.password"))
+    }
+
+    /// The clients file, and every file of the users folder but the password
+    /// files of `accounts`, as (place, text).
+    fn files_without_secrets(&self, accounts: &[&str]) -> Vec<(String, String)> {
+        let mut files = vec![self.clients.clone()];
+        files.extend(
+            std::fs::read_dir(&self.users)
+                .unwrap()
+                .map(|entry| entry.unwrap().path()),
+        );
+        files.retain(|path| !accounts.iter().any(|a| *path == self.password_file(a)));
+        files
+            .iter()
+            .map(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                (
+                    path.display().to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Whether ArangoDB itself lets this login list the collections of `database`.
+/// No HADES check is in the path. Any answer but yes or a refusal is a failure:
+/// a database that is missing must not look like a closed one (s35).
+async fn arango_lets_in(
+    server: &AuthServer,
+    account: &str,
+    password: &str,
+    database: &str,
+) -> bool {
+    use hades_core::db::ArangoErrorKind::{Forbidden, Unauthorized};
+    let client = server.client(account, password, database);
+    match client.get("collection").await {
+        Ok(_) => true,
+        Err(e) if matches!(e.kind(), Unauthorized | Forbidden) => false,
+        Err(e) => panic!("the login of '{account}' to '{database}' could not be tried: {e}"),
+    }
+}
+
+/// A failure names the kind of secret and the place, and never the secret.
+fn assert_no_secret(places: &[(String, String)], secrets: &[(String, String)]) {
+    for (place, text) in places {
+        for (kind, secret) in secrets {
+            assert!(!secret.is_empty(), "{kind} is empty");
+            assert!(!text.contains(secret.as_str()), "{place} holds {kind}");
+        }
+    }
+}
+
+/// A login's password, as it is and as the Basic header sends it.
+fn password_forms(account: &str, password: &str) -> [(String, String); 2] {
+    use base64::Engine;
+    let header = base64::engine::general_purpose::STANDARD.encode(format!("{account}:{password}"));
+    [
+        (format!("the password of '{account}'"), password.to_string()),
+        (format!("the Basic credentials of '{account}'"), header),
+    ]
+}
+
+/// `hades user add` makes two users, and the real daemon serves them from the
+/// files the command wrote, with nothing done by hand between the two (g7, s35).
+/// Like `account_wall_over_mcp` it needs a server with logins on, so only
+/// `test_isolated_database.py --accounts` runs it for real.
+#[tokio::test]
+async fn account_wall_users_made_by_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const SERVICE_PASSWORD: &str = "fake-pw-shared-for-tests";
+
+    with_auth_server("usercmd", |fx| async move {
+        // Printed for whoever reads the CI log, and kept for the secret checks.
+        let mut said: Vec<(String, String)> = Vec::new();
+        let mut say = |line: String| {
+            eprintln!("E2E: {line}");
+            said.push(("a printed line".into(), line));
+        };
+
+        // A stand-in for the shared account. `rw` on `_system` opens to it every
+        // database without an explicit grant, so only the command's `none` can
+        // shut it out (g7).
+        let (service, service_db) = (fx.name("svc"), fx.name("svcdb"));
+        let root = fx.root();
+        root.post("database", &json!({"name":service_db}))
+            .await
+            .unwrap();
+        let account = json!({"user":service, "passwd":SERVICE_PASSWORD, "active":true});
+        root.post("user", &account).await.unwrap();
+        for database in ["_system", service_db.as_str()] {
+            root.put(
+                &format!("user/{service}/database/{database}"),
+                &json!({"grant":"rw"}),
+            )
+            .await
+            .unwrap();
+        }
+
+        // The command refuses folders that others can write, and a new folder's
+        // mode follows the umask, so every mode is set here.
+        let private = tempfile::tempdir().unwrap();
+        let folder = |name: &str, mode: u32| {
+            let path = private.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let tokens = folder("tokens", 0o700);
+        let tls = folder("tls", 0o700);
+        let mut cli = UserCli {
+            socket: fx.socket.clone(),
+            root_password: fx.root_password.clone(),
+            service: service.clone(),
+            // Its own folder: `mcp_endpoint_file` writes a clients file too.
+            clients: folder("etc", 0o750).join("clients.yaml"),
+            users: folder("users", 0o750),
+            printed: Vec::new(),
+        };
+
+        // 1. The command makes both users.
+        let (alpha, alpha_db) = (fx.name("alpha"), fx.name("alphadb"));
+        let (beta, beta_db) = (fx.name("beta"), fx.name("betadb"));
+        let users = [
+            (alpha.as_str(), "provision", alpha_db.as_str()),
+            (beta.as_str(), "read", beta_db.as_str()),
+        ];
+        let mut secrets = Vec::from(password_forms("root", &fx.root_password));
+        secrets.extend(password_forms(&service, SERVICE_PASSWORD));
+        let (mut passwords, mut bearers) = (Vec::new(), Vec::new());
+        for (name, tier, database) in users {
+            let token_file = tokens.join(name);
+            let token_path = token_file.to_str().unwrap();
+            let args = [
+                name,
+                "--db",
+                database,
+                "--tier",
+                tier,
+                "--token-file",
+                token_path,
+            ];
+            let made = cli.run("add", &args).await;
+            for (field, want) in [
+                ("name", json!(name)),
+                ("arango_user", json!(name)),
+                ("database", json!(database)),
+                ("tier", json!(tier)),
+                ("service_account", json!(service)),
+                ("resumed", json!(false)),
+                ("restart_required", json!(true)),
+            ] {
+                assert_eq!(made[field], want, "{field}: {made}");
+            }
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap().trim().to_string();
+            let (password, token) = (read(&cli.password_file(name)), read(&token_file));
+            secrets.extend(password_forms(name, &password));
+            secrets.push((format!("the token of '{name}'"), token.clone()));
+            passwords.push(password);
+            bearers.push(token);
+        }
+
+        // 2. ArangoDB is asked directly. Each login has a database that it gets
+        // into, so a refusal is about the database and not about the password.
+        for (account, password, open, closed) in [
+            (
+                &alpha,
+                passwords[0].as_str(),
+                &alpha_db,
+                [&beta_db, "_system"],
+            ),
+            (
+                &beta,
+                passwords[1].as_str(),
+                &beta_db,
+                [&alpha_db, "_system"],
+            ),
+            (
+                &service,
+                SERVICE_PASSWORD,
+                &service_db,
+                [&alpha_db, &beta_db],
+            ),
+        ] {
+            assert!(
+                arango_lets_in(&fx, account, password, open).await,
+                "'{account}' does not reach '{open}'"
+            );
+            for database in closed {
+                assert!(
+                    !arango_lets_in(&fx, account, password, database).await,
+                    "'{account}' reaches '{database}'"
+                );
+            }
+            say(format!(
+                "ArangoDB lets '{account}' into '{open}' and refuses it {closed:?}"
+            ));
+        }
+
+        // 3. The daemon starts as the stand-in on the files as they are.
+        let embedder = Embedder::new().await;
+        let tree = tempfile::tempdir().unwrap();
+        let tls_token = tls.join("token");
+        std::fs::write(&tls_token, "private-fixture-token\n").unwrap();
+        let socket = private.path().join("daemon.sock");
+        let log = private.path().join("daemon.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+            .args(["--db", &service_db, "daemon", "--socket"])
+            .arg(&socket)
+            .args(["--mcp-bind", &address.to_string()])
+            .arg("--mcp-clients-file")
+            .arg(&cli.clients)
+            .arg("--mcp-users-dir")
+            .arg(&cli.users)
+            .args([
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&tls_token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&tls_token, McpFile::Key).as_str(),
+                "--mcp-require-accounts",
+                // Matches no database here.
+                "--mcp-db-prefix",
+                "zz_unused_",
+            ])
+            .arg("--mcp-ingest-root")
+            .arg(tree.path())
+            .env("ARANGO_SOCKET", &fx.socket)
+            .env("ARANGO_RO_SOCKET", &fx.socket)
+            .env("ARANGO_RW_SOCKET", &fx.socket)
+            .env("ARANGO_USERNAME", &service)
+            .env("ARANGO_PASSWORD", SERVICE_PASSWORD)
+            // The root login must not be what makes a call work.
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            .env_remove("ARANGO_ROOT_PASSWORD")
+            .env("HADES_EMBEDDER_SOCKET", &embedder.socket)
+            .env(
+                "HADES_EXTRACTOR_SOCKET",
+                embedder._directory.path().join("absent-extractor.sock"),
+            )
+            .env_remove("HADES_DISABLE_LATE_CHUNKING")
+            .env_remove("HADES_DEFAULT_COLLECTION")
+            .env("HADES_USE_GPU", "false")
+            .env("TOKIO_WORKER_THREADS", "2")
+            // The checks below read this log, so its level and form are fixed.
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut daemon = PrivateDaemon {
+            child,
+            ingests: Vec::new(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none(),
+                    "{}",
+                    std::fs::read_to_string(&log).unwrap()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the daemon did not start");
+
+        // 4. Each token opens its own user's database, and no other. No call
+        // names a database but the refused one.
+        //
+        // The daemon's log names the client of a call and not the ArangoDB
+        // account, so the proof of the account is ArangoDB's. `db_collections`
+        // sends the request that step 2 saw refused to both other logins the
+        // daemon has, the stand-in and the other user. An answer from alpha's
+        // database can therefore only have come to alpha's account.
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for ((name, _, database), bearer) in users.iter().zip(&bearers) {
+            let mcp = PrivateMcp::connect_as(address, bearer).await;
+            for tool in ["orient", "db_collections"] {
+                let result = mcp.call_tool_result(tool, json!({})).await;
+                seen.push((format!("a {tool} result"), result.to_string()));
+                let answer = tool_envelope(&result);
+                assert_eq!(answer["success"], true, "{name} {tool}: {answer}");
+                assert_eq!(answer["data"]["database"], *database, "{name}: {answer}");
+                if tool == "db_collections" {
+                    let held = answer["data"]["collections"].as_array().unwrap();
+                    // The mark that `user add` puts into the database it made.
+                    assert!(
+                        held.iter().any(|c| c["name"] == "hades_user_mark"),
+                        "{name}: {answer}"
+                    );
+                }
+                say(format!(
+                    "{tool} with the token of '{name}' answered from '{database}', which \
+                     ArangoDB opens to no other login the daemon has: it ran as '{name}'"
+                ));
+            }
+        }
+        let mcp = PrivateMcp::connect_as(address, &bearers[0]).await;
+        let refused = mcp
+            .call_tool_result("db_collections", json!({"db":beta_db}))
+            .await;
+        seen.push(("a refusal".into(), refused.to_string()));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!("database '{beta_db}' is not held for this client (held: {alpha_db})")
+        );
+        say(format!("'{alpha}' is refused '{beta_db}' by the daemon"));
+
+        // 5. The files and ArangoDB agree about both users.
+        cli.assert_list_is_clean(&users).await;
+        say("user list finds nothing that differs".into());
+
+        // 6. No secret got out, in all that was written so far.
+        let written = |cli: &UserCli| {
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                log.contains("mcp tool call"),
+                "the daemon log was not captured"
+            );
+            let mut places = cli.files_without_secrets(&[&alpha, &beta]);
+            places.push(("the daemon log".into(), log));
+            places.extend(cli.printed.iter().cloned());
+            places
+        };
+        assert_no_secret(&written(&cli), &secrets);
+        assert_no_secret(&seen, &secrets);
+
+        // 7. Last, because the running daemon still holds the old password:
+        // nothing is asked of it after this. The only run of the command's own
+        // `rotate --password` against a server.
+        let rotated = cli.run("rotate", &[&alpha, "--password"]).await;
+        for (field, want) in [
+            ("name", json!(alpha)),
+            ("password_rotated", json!(true)),
+            ("token_rotated", json!(false)),
+            ("restart_required", json!(true)),
+        ] {
+            assert_eq!(rotated[field], want, "{field}: {rotated}");
+        }
+        let old = &passwords[0];
+        let new = std::fs::read_to_string(cli.password_file(&alpha)).unwrap();
+        let new = new.trim();
+        // Not `assert_ne`, which would print both.
+        assert!(new != old, "the password file still holds the old password");
+        secrets.extend(password_forms(&alpha, new));
+        assert!(
+            arango_lets_in(&fx, &alpha, new, &alpha_db).await,
+            "the new password is refused"
+        );
+        let started = std::time::Instant::now();
+        while arango_lets_in(&fx, &alpha, old, &alpha_db).await {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the old password still works"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        cli.assert_list_is_clean(&users).await;
+        say(format!(
+            "after user rotate, ArangoDB takes the new password of '{alpha}' and refuses the old"
+        ));
+
+        // 6 again, now with the new password and the two last runs.
+        let places = written(&cli);
+        assert_no_secret(&places, &secrets);
+        assert_no_secret(&seen, &secrets);
+        assert_no_secret(&said, &secrets);
+        eprintln!("E2E: no secret in {} outputs and files", places.len());
     })
     .await;
 }
