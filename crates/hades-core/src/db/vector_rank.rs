@@ -5,7 +5,7 @@
 //! goes through the same [`TopK`] the scan uses, so scores, tie order and the
 //! checks on a stored row do not depend on the path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -406,6 +406,11 @@ pub enum VerifyError {
          {MAX_SCANNED_EMBEDDINGS}, so there is no scan to compare the index with"
     )]
     AboveScanCap { collection: String, vectors: u64 },
+    #[error(
+        "the vector index of '{collection}' changed during the check, so the answers \
+         are not all from the index the check began with; run it again"
+    )]
+    IndexChanged { collection: String },
     #[error("reading the stored vectors failed")]
     Db(#[from] ArangoError),
     /// Kept whole: it says why the index was not used when the scan that stood
@@ -480,8 +485,8 @@ async fn probe_at(
 /// How far under the bar a mean overlap may be and still meet it.
 ///
 /// Adding floats can leave a mean that is exactly the bar a hair under it, 2e-16
-/// or so. Two different means are at least 5e-6 apart (200 probes of 1,000 rows),
-/// so this lets no mean pass that is really lower (s32).
+/// or so. One row missing from one answer lowers the mean by 5e-6 or more (200
+/// probes of 1,000 rows), so the tolerance hides no missing row (s32).
 const MEAN_TOLERANCE: f64 = 1e-9;
 
 fn mean(values: &[f64]) -> f64 {
@@ -538,7 +543,11 @@ pub async fn verify(
     // More probes than rows would rank the same row again.
     let probes = u64::from(probes.max(1)).min(vectors);
 
+    let ids = |indexes: &[IndexInfo]| -> BTreeSet<String> {
+        on_field(indexes).map(|index| index.id.clone()).collect()
+    };
     let mut index = None;
+    let mut checked = BTreeSet::new();
     let mut overlaps = Vec::new();
     let (mut index_times, mut scan_times) = (Vec::new(), Vec::new());
     let (mut identical, mut fallbacks) = (0, 0);
@@ -550,6 +559,7 @@ pub async fn verify(
                 RankPath::Index { .. } => {
                     let names: Vec<_> = on_field(&indexes).map(|i| i.name.as_str()).collect();
                     index = Some(names.join(", "));
+                    checked = ids(&indexes);
                 }
                 RankPath::Scan { reason } => {
                     return Err(VerifyError::NoIndex { collection, reason });
@@ -572,6 +582,12 @@ pub async fn verify(
         fallbacks += u32::from(by_index.ranking != "index");
         identical += u32::from(by_index.items == by_scan.items);
         overlaps.push(overlap(&by_index.items, &by_scan.items));
+    }
+    // Each probe took whatever index was there. After a rebuild in between the
+    // numbers belong to two indexes, and the report would name one (s32).
+    let now = index::list_indexes_via(pool.writer(), source.collection).await?;
+    if ids(&now) != checked {
+        return Err(VerifyError::IndexChanged { collection });
     }
 
     let mean_overlap = mean(&overlaps);
@@ -1197,6 +1213,7 @@ mod tests {
             found["model"] = json!(model);
             replies.extend([listed(3), page(vec![found.clone()]), page(vec![found])]);
         }
+        replies.push(listed(3));
         let (report, seen) = verified(replies, 8, 1).await;
         let report = report.unwrap();
         assert_eq!((report.probes, report.vectors, report.limit), (3, 3, 1));
@@ -1208,7 +1225,10 @@ mod tests {
 
         let first = [COUNT, CURSOR, LIST, LIST, CURSOR, CURSOR];
         let next = [CURSOR, LIST, CURSOR, CURSOR];
-        assert_eq!(requests(&seen), [&first[..], &next, &next].concat());
+        assert_eq!(
+            requests(&seen),
+            [&first[..], &next, &next, &[LIST]].concat()
+        );
         let bound = |name: &str| -> Vec<Value> {
             seen.iter()
                 .filter_map(|(_, body)| body["bindVars"].get(name).cloned())
@@ -1234,6 +1254,7 @@ mod tests {
                 }
                 replies.extend([listed(rows), page(best(2, "k1")), page(best(2, "k1"))]);
             }
+            replies.push(listed(rows));
             let (report, seen) = verified(replies, probes, 2).await;
             assert_eq!(report.unwrap().probes, probes);
             let offsets: Vec<_> = seen
@@ -1255,6 +1276,7 @@ mod tests {
             listed_two(),
             rows(),
             rows(),
+            listed_two(),
         ];
         let (report, _) = verified(replies, 1, 1).await;
         let report = report.unwrap();
@@ -1363,6 +1385,7 @@ mod tests {
             refused(400, 1554),
             page(best(1, "a")),
             page(best(1, "a")),
+            listed(1),
         ];
         let (report, _) = verified(replies, 1, 1).await;
         let report = report.unwrap();
@@ -1383,6 +1406,7 @@ mod tests {
             listed(2),
             page(best(2, "x")),
             page(best(2, "k1")),
+            listed(2),
         ];
         let (report, _) = verified(replies, 2, 2).await;
         let report = report.unwrap();
@@ -1405,6 +1429,7 @@ mod tests {
             let last = if i < 10 { "k9" } else { "x" };
             replies.extend([listed(20), page(best(10, last)), page(best(10, "k9"))]);
         }
+        replies.push(listed(20));
         let (report, _) = verified(replies, 20, 10).await;
         let report = report.unwrap();
         assert_eq!((report.mean_overlap, report.min_overlap), (0.95, 0.9));
@@ -1426,10 +1451,67 @@ mod tests {
                 let found = if i == 0 { "a" } else { "x" };
                 replies.extend([listed(3), page(best(1, found)), page(best(1, "a"))]);
             }
+            replies.push(listed(3));
             let (report, _) = verified_at(Mock::new(replies).await, 3, 1, bar).await;
             let report = report.unwrap();
             assert_eq!(report.pass, pass, "{report:?}");
             assert_eq!(report.required_overlap, bar);
+        }
+    }
+
+    /// Each probe takes whatever index is there, so after a rebuild the numbers
+    /// belong to two indexes and the report names one (s32).
+    #[tokio::test]
+    async fn an_index_that_changed_during_the_check_gives_no_report() {
+        let rebuilt = || {
+            let mut list = listed(1);
+            list.body["indexes"][0]["id"] = json!("embeddings/9");
+            list
+        };
+        let swapped = || {
+            let mut list = listed_two();
+            list.body["indexes"].as_array_mut().unwrap().reverse();
+            list
+        };
+        let none = || Reply::page(json!({"indexes": []}));
+        for (before, after, same) in [
+            (listed(1), listed(1), true),
+            (listed_two(), swapped(), true),
+            (listed(1), rebuilt(), false),
+            (listed(1), listed_two(), false),
+            (listed(1), none(), false),
+        ] {
+            let case = format!("{} then {}", before.body, after.body);
+            let during = Reply::page(before.body.clone());
+            let replies = vec![
+                count(1),
+                probe("m", [1.0, 0.0]),
+                before,
+                during,
+                page(best(1, "a")),
+                page(best(1, "a")),
+                after,
+            ];
+            let (answer, seen) = verified(replies, 1, 1).await;
+            match answer {
+                Ok(report) => assert!(same && report.pass, "{case}: {report:?}"),
+                Err(error) => {
+                    assert!(!same, "{case}: {error}");
+                    assert!(
+                        matches!(error, VerifyError::IndexChanged { .. }),
+                        "{error:?}"
+                    );
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("'embeddings'")
+                            && message.contains("changed during the check")
+                            && message.contains("run it again"),
+                        "{message}"
+                    );
+                }
+            }
+            let expected = [COUNT, CURSOR, LIST, LIST, CURSOR, CURSOR, LIST];
+            assert_eq!(requests(&seen), expected, "{case}");
         }
     }
 

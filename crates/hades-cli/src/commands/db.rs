@@ -292,7 +292,8 @@ pub enum DbCmd {
     /// ranks each one both ways. Needs no embedder and changes nothing. Exits
     /// non-zero when the mean overlap is under the bar or when a probe was not
     /// answered by the index. Refused without a usable index, and above the
-    /// 100,000 vectors a scan reads.
+    /// 100,000 vectors a scan reads. Gives an error and no numbers when the
+    /// index changed during the check.
     IndexVerify {
         /// Vector collection. The default profile's text vectors when left out.
         #[arg(short = 'c', long)]

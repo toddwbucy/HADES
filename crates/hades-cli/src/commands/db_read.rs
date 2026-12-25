@@ -425,7 +425,11 @@ pub async fn run_index_verify(
         Ok(report) => report,
         // A refusal is an answer to the question asked, so a script gets it on
         // stdout. `main` puts the same words on stderr.
-        Err(refusal @ (VerifyError::NoIndex { .. } | VerifyError::AboveScanCap { .. })) => {
+        Err(
+            refusal @ (VerifyError::NoIndex { .. }
+            | VerifyError::AboveScanCap { .. }
+            | VerifyError::IndexChanged { .. }),
+        ) => {
             output::print_error_envelope(COMMAND, &refusal.to_string(), None);
             return Err(refusal.into());
         }

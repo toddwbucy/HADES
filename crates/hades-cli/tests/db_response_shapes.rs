@@ -1032,7 +1032,8 @@ async fn an_unused_index_is_logged_and_no_index_is_not() {
 }
 
 /// What `db index-verify --probes 1 --limit 1` reads: the count, the probed
-/// row, the index list, then the index's answer `found` and the scan's, `a`.
+/// row, the index list, then the index's answer `found` and the scan's, `a`, and
+/// the index list once more.
 fn verify_pages(found: &str) -> Vec<Value> {
     let page = |rows| json!({"result":rows,"hasMore":false});
     let row = |key| {
@@ -1045,9 +1046,10 @@ fn verify_pages(found: &str) -> Vec<Value> {
         json!({"count":2}),
         page(json!([{"model":"m","embedding":[1.0,0.0]}])),
         list.clone(),
-        list,
+        list.clone(),
         row(found),
         row("a"),
+        list,
     ]
 }
 
@@ -1072,7 +1074,7 @@ async fn index_verify_exits_by_what_it_measured() {
             "GET /_db/fixture/_api/index",
             "POST /_db/fixture/_api/cursor",
         );
-        assert_eq!(calls, [count, cursor, index, index, cursor, cursor]);
+        assert_eq!(calls, [count, cursor, index, index, cursor, cursor, index]);
     }
 }
 
@@ -1103,6 +1105,7 @@ async fn index_verify_passes_each_argument_where_it_belongs() {
             ranked(["a", "b", "c"]),
         ]);
     }
+    pages.push(list);
     let args = [
         "db",
         "index-verify",
@@ -1147,13 +1150,25 @@ async fn index_verify_refuses_in_an_envelope() {
     let mut no_index = verify_pages("a");
     no_index.truncate(2);
     no_index.push(json!({"indexes":[]}));
+    let mut changed = verify_pages("a");
+    *changed.last_mut().unwrap() = json!({"indexes":[]});
     for (pages, reason) in [
         (no_index, "no_index"),
+        (changed, "changed during the check"),
         (vec![json!({"count":0})], "no_vectors"),
         (vec![json!({"count":100_001})], "100001"),
     ] {
         for format in ["json", "jsonl", "table"] {
-            let (output, _) = run(&["index-verify", "-f", format], pages.clone()).await;
+            let args = [
+                "index-verify",
+                "--probes",
+                "1",
+                "--limit",
+                "1",
+                "-f",
+                format,
+            ];
+            let (output, _) = run(&args, pages.clone()).await;
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(reason), "{stderr}");

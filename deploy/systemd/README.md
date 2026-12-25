@@ -343,6 +343,9 @@ mean overlap is under the bar, or when the scan answered for the index on any pr
 and it leaves the index as it is. It is refused for a managed database
 (`managed_database`), an empty collection (`no_vectors`), more than 100,000 vectors,
 and a collection with no index a search would use, with the reason a search gives.
+After the last probe it reads the index list again. When the vector indexes on the field
+are not the ones it began with, it ends with an error that says the index changed during
+the check, and gives no numbers. Run it again then.
 
 **Known gap: searches scan while a new index trains.** During a rebuild both indexes
 are listed. A search scans (`index_not_ready`) until the new one is ready. Over 100,000
