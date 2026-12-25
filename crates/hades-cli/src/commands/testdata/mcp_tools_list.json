@@ -1240,5 +1240,604 @@
       "type": "object"
     },
     "name": "task_update"
+  },
+  {
+    "description": "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in a collection whose name holds only ASCII letters, digits, _ and -, and does not start with _ or hades_. A pointer to a row whose key is . or .. is refused. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries.",
+    "inputSchema": {
+      "$defs": {
+        "NewEntry": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A pointer to a library row, with an optional excerpt.",
+              "properties": {
+                "excerpt": {
+                  "default": null,
+                  "description": "Text held beside the pointer, at most 12000 bytes.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "item",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.\nA collection or key that cannot be a request path segment, such as the\nkey . or .., is refused.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A pointer to a library row, with a note for the other party and a seen\nflag.",
+              "properties": {
+                "kind": {
+                  "const": "pin",
+                  "type": "string"
+                },
+                "note": {
+                  "default": "",
+                  "description": "Text held with the pin, at most 12000 bytes. It can be empty.",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "A pointer to an existing row of this database, as collection/key.\nCollections whose names start with _ or hades_ are refused.\nA collection or key that cannot be a request path segment, such as the\nkey . or .., is refused.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Text on the workspace or on another entry.",
+              "properties": {
+                "kind": {
+                  "const": "note",
+                  "type": "string"
+                },
+                "on": {
+                  "default": null,
+                  "description": "The id of the entry the note is on, when it is on one: a live entry\nof the same workspace. Any other id is refused.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "text": {
+                  "description": "The note itself, 1 to 12000 bytes.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entries": {
+          "description": "The entries, each an item, a pin or a note.",
+          "items": {
+            "$ref": "#/$defs/NewEntry"
+          },
+          "type": "array"
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_add"
+  },
+  {
+    "description": "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entry": {
+          "description": "An entry id, as workspace_add and workspace_state return it.",
+          "type": "string"
+        },
+        "excerpt": {
+          "description": "An item's new excerpt, at most 12000 bytes. Omitted: unchanged. Only an item holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "A pin's new note, at most 12000 bytes. Omitted: unchanged. Only a pin holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The entry's revision, as workspace_state reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seen": {
+          "description": "A pin's seen flag. Omitted: unchanged. Only a pin holds one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "A note's new text, 1 to 12000 bytes. Omitted: unchanged. Only a note holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace",
+        "entry",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_change"
+  },
+  {
+    "description": "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The workspace's name, 1 to 200 bytes. Spaces at its ends are dropped.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "What the workspace is for, at most 2000 bytes. Omitted: empty.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_create"
+  },
+  {
+    "description": "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_delete"
+  },
+  {
+    "description": "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_discard"
+  },
+  {
+    "description": "The events of one workspace, oldest first: each write with the credential that made it, its role, the user it acts for, the time, the request and its result. Each event carries the hash of the one before it. At most limit events a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. A deleted workspace returns one event, the delete.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "after": {
+          "description": "The more value of the page before. Omitted: the first page. more is null on the last page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "The most rows of one page, 1 to 500 (default 100).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_history"
+  },
+  {
+    "description": "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "discarded": {
+          "description": "True returns the discarded workspaces in place of the live ones. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "workspace_list"
+  },
+  {
+    "description": "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entry": {
+          "description": "An entry id, as workspace_add and workspace_state return it.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The entry's revision, as workspace_state reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace",
+        "entry",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_remove"
+  },
+  {
+    "description": "Changes a workspace's name, its purpose, or both. Refused: a discarded workspace, and a call that names neither.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The new name, 1 to 200 bytes. Spaces at its ends are dropped. Omitted: unchanged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "purpose": {
+          "description": "The new purpose, at most 2000 bytes. Omitted: unchanged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_rename"
+  },
+  {
+    "description": "Brings a discarded workspace back into workspace_list.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_restore"
+  },
+  {
+    "description": "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database.",
+    "inputSchema": {
+      "$defs": {
+        "EntryKind": {
+          "oneOf": [
+            {
+              "const": "item",
+              "description": "A pointer to a library row, with an optional excerpt.",
+              "type": "string"
+            },
+            {
+              "const": "pin",
+              "description": "A pointer to a library row, with a note for the other party and a seen\nflag.",
+              "type": "string"
+            },
+            {
+              "const": "note",
+              "description": "Text on the workspace or on another entry.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "after": {
+          "description": "The more value of the page before. Omitted: the first page. more is null on the last page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kinds": {
+          "description": "The kinds of entry returned. Omitted: every kind.",
+          "items": {
+            "$ref": "#/$defs/EntryKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "The most rows of one page, 1 to 500 (default 100).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "removed": {
+          "description": "True returns the removed entries too. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_state"
   }
 ]

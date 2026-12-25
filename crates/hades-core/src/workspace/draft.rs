@@ -254,6 +254,12 @@ pub(super) fn save_not_committed() -> HandlerError {
     invalid("draft.kind", "a save is not committed by this build")
 }
 
+/// As `save_not_committed`, for a retract. No save is committed yet, so none is
+/// there to retract. A later change of g12 brings both.
+pub(super) fn save_not_retracted() -> HandlerError {
+    invalid("draft.kind", "a save is not retracted by this build")
+}
+
 /// The graph's node collection. `kg_names` calls its parameter `graph`, and a
 /// draft names it by its path.
 fn check_graph(graph: &str) -> Result<String, HandlerError> {
@@ -332,7 +338,7 @@ fn check_relation(name: &str, relation: &str) -> Result<(), HandlerError> {
     Ok(())
 }
 
-fn check_line(name: &str, line: &str) -> Result<(), HandlerError> {
+pub(super) fn check_line(name: &str, line: &str) -> Result<(), HandlerError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(invalid(name, format!("at most {MAX_LINE_BYTES} bytes")));
     }

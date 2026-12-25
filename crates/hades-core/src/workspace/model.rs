@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::draft::Draft;
+use super::draft::{Draft, check_line};
+use crate::db::segment::{collection_segment, key_segment};
 use crate::dispatch::HandlerError;
 
 pub const WORKSPACES: &str = "hades_ws_workspaces";
@@ -92,7 +93,9 @@ pub enum NewEntry {
     /// A pointer to a library row, with an optional excerpt.
     Item {
         /// A pointer to an existing row of this database, as collection/key.
-        /// Collections whose names start with `_` or `hades_` are refused.
+        /// Collections whose names start with _ or hades_ are refused.
+        /// A collection or key that cannot be a request path segment, such as the
+        /// key . or .., is refused.
         target: String,
         /// Text held beside the pointer, at most 12000 bytes.
         #[serde(default)]
@@ -102,7 +105,9 @@ pub enum NewEntry {
     /// flag.
     Pin {
         /// A pointer to an existing row of this database, as collection/key.
-        /// Collections whose names start with `_` or `hades_` are refused.
+        /// Collections whose names start with _ or hades_ are refused.
+        /// A collection or key that cannot be a request path segment, such as the
+        /// key . or .., is refused.
         target: String,
         /// Text held with the pin, at most 12000 bytes. It can be empty.
         #[serde(default)]
@@ -279,6 +284,18 @@ pub enum DecideOp {
         proposal: String,
         revision: u64,
     },
+    /// Close a pending proposal and write nothing to the graph.
+    Decline {
+        proposal: String,
+        revision: u64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Remove the rows a commit wrote. The revision is the committed one.
+    Retract {
+        proposal: String,
+        revision: u64,
+    },
 }
 
 impl ReadRequest {
@@ -403,7 +420,21 @@ impl DecideRequest {
             DecideOp::Commit {
                 proposal,
                 revision: _,
+            }
+            | DecideOp::Retract {
+                proposal,
+                revision: _,
             } => proposal_workspace(proposal).map(drop),
+            DecideOp::Decline {
+                proposal,
+                revision: _,
+                reason,
+            } => {
+                proposal_workspace(proposal)?;
+                reason
+                    .as_deref()
+                    .map_or(Ok(()), |reason| check_line("reason", reason))
+            }
         }
     }
 }
@@ -431,14 +462,17 @@ impl DecideOp {
         match self {
             Self::Delete { .. } => "delete",
             Self::Commit { .. } => "commit",
+            Self::Decline { .. } => "decline",
+            Self::Retract { .. } => "retract",
         }
     }
 }
 
-/// `collection/key`, with the collection rule below applied.
+/// `collection/key`, with the rules below applied.
 ///
 /// Collections that start with `_` are ArangoDB's and those that start with
-/// `hades_` are HADES's own records, which are not library rows (g8).
+/// `hades_` are HADES's own records, which are not library rows (g8). Both
+/// halves also pass `db::segment` (s37).
 pub fn split_target(target: &str) -> Result<(&str, &str), String> {
     let shaped = target.split_once('/').filter(|(collection, key)| {
         (1..=MAX_COLLECTION_BYTES).contains(&collection.len())
@@ -454,6 +488,13 @@ pub fn split_target(target: &str) -> Result<(&str, &str), String> {
             "collection '{collection}' holds HADES's own records and no entry points into it"
         ));
     }
+    // Later builds open a pointer's row through the checked path, so an entry
+    // whose path s37 would refuse could be stored and never opened (g8). The
+    // helpers are asked and not copied, so the two rules cannot drift. Their
+    // encoded text is dropped: a pointer is kept as the caller wrote it.
+    collection_segment(collection)
+        .and_then(|_| key_segment(key))
+        .map_err(|refusal| refusal.to_string())?;
     Ok((collection, key))
 }
 
@@ -762,6 +803,50 @@ mod tests {
         }
     }
 
+    /// s37's helpers own both the rule and its words. The value is shown escaped
+    /// and cut, so these refusals never repeat the caller's bytes raw.
+    #[test]
+    fn a_pointer_the_request_path_would_refuse_is_refused() {
+        let long = format!("{}?", "k".repeat(80));
+        let cut = format!("{}\u{2026}", "k".repeat(64));
+        for (key, shown, why) in [
+            ("..", "..", "it is a relative path segment"),
+            (".", ".", "it is a relative path segment"),
+            ("a?b", "a?b", "it holds '?'"),
+            ("a#b", "a#b", "it holds '#'"),
+            ("a\\b", r"a\\b", "it holds a backslash"),
+            (long.as_str(), cut.as_str(), "it holds '?'"),
+        ] {
+            refused(
+                check_add(json!({"kind": "item", "target": format!("documents/{key}")})),
+                "entries[0].target",
+                &format!("the document key \"{shown}\" was refused because {why}"),
+            );
+        }
+        // The older rule meets a space first, and keeps its words.
+        refused(
+            check_add(json!({"kind": "pin", "target": "documents/a b"})),
+            "entries[0].target",
+            "'documents/a b' is not collection/key",
+        );
+    }
+
+    /// Encoding is for the request path only: the key comes back as written.
+    #[test]
+    fn a_pointer_key_holds_every_character_arangodb_allows() {
+        for c in ":@()+,=;$!*'%_-.".chars() {
+            let target = format!("documents/a{c}b");
+            let key = &target["documents/".len()..];
+            assert_eq!(split_target(&target), Ok(("documents", key)), "{c}");
+            check_add(json!({"kind": "item", "target": target})).unwrap();
+        }
+        // Only the whole keys `.` and `..` are relative segments.
+        for key in ["...", "..a", "%2E%2E", "a%2Fb"] {
+            let target = format!("documents/{key}");
+            assert_eq!(split_target(&target), Ok(("documents", key)));
+        }
+    }
+
     #[test]
     fn every_operation_parses_from_its_wire_shape() {
         let entry = format!("{WS}-1");
@@ -827,12 +912,28 @@ mod tests {
             assert_eq!(request.operation.name(), name);
             request.check().unwrap();
         }
-        let request: DecideRequest = serde_json::from_value(write(
-            json!({"op": "commit", "proposal": id, "revision": 1}),
-        ))
-        .unwrap();
-        assert_eq!(request.operation.name(), "commit");
-        request.check().unwrap();
+        for (name, operation) in [
+            (
+                "commit",
+                json!({"op": "commit", "proposal": id, "revision": 1}),
+            ),
+            (
+                "decline",
+                json!({"op": "decline", "proposal": id, "revision": 1}),
+            ),
+            (
+                "decline",
+                json!({"op": "decline", "proposal": id, "revision": 1, "reason": "no"}),
+            ),
+            (
+                "retract",
+                json!({"op": "retract", "proposal": id, "revision": 1}),
+            ),
+        ] {
+            let request: DecideRequest = serde_json::from_value(write(operation)).unwrap();
+            assert_eq!(request.operation.name(), name);
+            request.check().unwrap();
+        }
         check_read(json!({"op": "proposals"})).unwrap();
         for status in ["pending", "committed", "declined", "retracted"] {
             check_read(json!({
@@ -900,19 +1001,31 @@ mod tests {
                 "proposal",
                 reason,
             );
-            refused(
-                check_decide(write(
-                    json!({"op": "commit", "proposal": bad, "revision": 1}),
-                )),
-                "proposal",
-                reason,
-            );
+            for op in ["commit", "decline", "retract"] {
+                refused(
+                    check_decide(write(json!({"op": op, "proposal": bad, "revision": 1}))),
+                    "proposal",
+                    reason,
+                );
+            }
             refused(
                 check_read(json!({"op": "proposals", "after": bad})),
                 "after",
                 reason,
             );
         }
+    }
+
+    #[test]
+    fn a_decline_reason_is_at_most_2000_bytes() {
+        let decline = |reason: String| {
+            let id = format!("{WS}-p1");
+            check_decide(write(
+                json!({"op": "decline", "proposal": id, "revision": 1, "reason": reason}),
+            ))
+        };
+        decline("é".repeat(1_000)).unwrap();
+        refused(decline("é".repeat(1_001)), "reason", "at most 2000 bytes");
     }
 
     #[test]

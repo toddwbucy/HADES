@@ -8,6 +8,7 @@ use tracing::{debug, instrument, trace, warn};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
+use super::segment::{collection_segment, document_path};
 
 /// Default number of documents per batch for bulk inserts.
 const DEFAULT_CHUNK_SIZE: usize = 1000;
@@ -26,7 +27,7 @@ pub async fn get_document(
     collection: &str,
     key: &str,
 ) -> Result<Value, ArangoError> {
-    let path = format!("document/{collection}/{key}");
+    let path = document_path(collection, key)?;
     pool.reader().get(&path).await
 }
 
@@ -41,7 +42,7 @@ pub async fn insert_document(
     collection: &str,
     data: &Value,
 ) -> Result<Value, ArangoError> {
-    let path = format!("document/{collection}");
+    let path = format!("document/{}", collection_segment(collection)?);
     pool.writer().post(&path, data).await
 }
 
@@ -52,7 +53,7 @@ pub async fn delete_document(
     collection: &str,
     key: &str,
 ) -> Result<Value, ArangoError> {
-    let path = format!("document/{collection}/{key}");
+    let path = document_path(collection, key)?;
     pool.writer().delete(&path).await
 }
 
@@ -67,7 +68,7 @@ pub async fn update_document(
     key: &str,
     data: &Value,
 ) -> Result<Value, ArangoError> {
-    let path = format!("document/{collection}/{key}");
+    let path = document_path(collection, key)?;
     pool.writer().patch(&path, data).await
 }
 
@@ -81,7 +82,7 @@ pub async fn replace_document(
     key: &str,
     data: &Value,
 ) -> Result<Value, ArangoError> {
-    let path = format!("document/{collection}/{key}");
+    let path = document_path(collection, key)?;
     pool.writer().put(&path, data).await
 }
 
@@ -157,10 +158,11 @@ pub async fn insert_documents(
     // Per-document upsert when overwrite=true; default duplicate-rejection
     // (`error`) otherwise. Never set ArangoDB's `overwrite=true` query
     // parameter — that's the destructive collection-truncate semantic.
+    let segment = collection_segment(collection)?;
     let path = if overwrite {
-        format!("import?collection={collection}&type=documents&complete=true&onDuplicate=replace")
+        format!("import?collection={segment}&type=documents&complete=true&onDuplicate=replace")
     } else {
-        format!("import?collection={collection}&type=documents&complete=true")
+        format!("import?collection={segment}&type=documents&complete=true")
     };
 
     // Build NDJSON body: one JSON object per line, no trailing newline
@@ -219,12 +221,13 @@ pub async fn insert_documents_detailed(
         return Ok((ImportResult::empty(), Vec::new()));
     }
 
+    let segment = collection_segment(collection)?;
     let path = if overwrite {
         format!(
-            "import?collection={collection}&type=documents&complete=false&details=true&onDuplicate=replace"
+            "import?collection={segment}&type=documents&complete=false&details=true&onDuplicate=replace"
         )
     } else {
-        format!("import?collection={collection}&type=documents&complete=false&details=true")
+        format!("import?collection={segment}&type=documents&complete=false&details=true")
     };
 
     let mut ndjson = String::new();
@@ -373,8 +376,9 @@ pub async fn upsert_documents(
         return Ok(ImportResult::empty());
     }
 
+    let segment = collection_segment(collection)?;
     let path =
-        format!("import?collection={collection}&type=documents&complete=false&onDuplicate=replace");
+        format!("import?collection={segment}&type=documents&complete=false&onDuplicate=replace");
 
     let mut ndjson = String::new();
     for (i, doc) in docs.iter().enumerate() {
@@ -426,6 +430,8 @@ pub struct CollectionInfo {
 impl CollectionInfo {
     /// ArangoDB type code for document collections.
     pub const DOCUMENT_TYPE: u32 = 2;
+    /// ArangoDB type code for edge collections.
+    pub const EDGE_TYPE: u32 = 3;
 }
 
 /// List collections in the database, optionally filtering system collections.
@@ -465,7 +471,7 @@ pub async fn list_collections(
 /// Get the document count for a collection.
 #[instrument(skip(pool), fields(db = %pool.database()))]
 pub async fn count_collection(pool: &ArangoPool, collection: &str) -> Result<u64, ArangoError> {
-    let path = format!("collection/{collection}/count");
+    let path = format!("collection/{}/count", collection_segment(collection)?);
     let resp = pool.reader().get(&path).await?;
     resp["count"].as_u64().ok_or_else(|| {
         ArangoError::Request(format!(
@@ -500,7 +506,7 @@ pub async fn drop_collection(
     name: &str,
     ignore_missing: bool,
 ) -> Result<Value, ArangoError> {
-    let path = format!("collection/{name}");
+    let path = format!("collection/{}", collection_segment(name)?);
     match pool.writer().delete(&path).await {
         Ok(resp) => Ok(resp),
         Err(e) if ignore_missing && e.is_not_found() => {
@@ -522,7 +528,7 @@ pub async fn truncate_collection(
     name: &str,
     ignore_missing: bool,
 ) -> Result<Value, ArangoError> {
-    let path = format!("collection/{name}/truncate");
+    let path = format!("collection/{}/truncate", collection_segment(name)?);
     match pool.writer().put(&path, &serde_json::json!({})).await {
         Ok(resp) => Ok(resp),
         Err(e) if ignore_missing && e.is_not_found() => {
@@ -530,5 +536,55 @@ pub async fn truncate_collection(
             Ok(serde_json::json!({"truncated": false, "name": name}))
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::segment::harness::{assert_refused, assert_sent, unreachable_pool};
+    use serde_json::json;
+
+    /// s37: every function here that takes a collection refuses one that would
+    /// leave the path, before a request is sent. `ok` is the control.
+    macro_rules! refuses_bad_collection {
+        ($($test:ident: |$pool:ident, $collection:ident| $call:expr;)*) => {$(
+            #[tokio::test]
+            async fn $test() {
+                let (_dir, $pool) = unreachable_pool();
+                for $collection in ["../../_api/version", "..", "a\nb", ""] {
+                    assert_refused($call.await);
+                }
+                let $collection = "ok";
+                assert_sent($call.await);
+            }
+        )*};
+    }
+
+    refuses_bad_collection! {
+        get_document_checks_the_collection: |pool, c| get_document(&pool, c, "k");
+        insert_document_checks_the_collection: |pool, c| insert_document(&pool, c, &json!({}));
+        delete_document_checks_the_collection: |pool, c| delete_document(&pool, c, "k");
+        update_document_checks_the_collection: |pool, c| update_document(&pool, c, "k", &json!({}));
+        replace_document_checks_the_collection: |pool, c| replace_document(&pool, c, "k", &json!({}));
+        insert_documents_checks_the_collection: |pool, c| insert_documents(&pool, c, &[json!({})], false);
+        insert_documents_overwrite_checks_the_collection: |pool, c| insert_documents(&pool, c, &[json!({})], true);
+        insert_documents_detailed_checks_the_collection: |pool, c| insert_documents_detailed(&pool, c, &[json!({})], false);
+        insert_documents_detailed_overwrite_checks_the_collection: |pool, c| insert_documents_detailed(&pool, c, &[json!({})], true);
+        upsert_documents_checks_the_collection: |pool, c| upsert_documents(&pool, c, &[json!({})]);
+        count_collection_checks_the_collection: |pool, c| count_collection(&pool, c);
+        drop_collection_checks_the_collection: |pool, c| drop_collection(&pool, c, true);
+        truncate_collection_checks_the_collection: |pool, c| truncate_collection(&pool, c, true);
+    }
+
+    #[tokio::test]
+    async fn every_document_call_checks_the_key() {
+        let (_dir, pool) = unreachable_pool();
+        for key in ["../../x", "..", "a?keepNull=false", "a#b", "a b", ""] {
+            assert_refused(get_document(&pool, "c", key).await);
+            assert_refused(delete_document(&pool, "c", key).await);
+            assert_refused(update_document(&pool, "c", key, &json!({})).await);
+            assert_refused(replace_document(&pool, "c", key, &json!({})).await);
+        }
     }
 }

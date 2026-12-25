@@ -140,7 +140,7 @@ pub(super) async fn look_for_pending(
 }
 
 /// Refuse a proposal that is decided, or that moved past the revision the call
-/// names. Status comes first: it says why no newer revision would pass either.
+/// names.
 pub(super) fn check_pending(
     id: &str,
     status: ProposalStatus,
@@ -148,10 +148,25 @@ pub(super) fn check_pending(
     named: u64,
     operation: &str,
 ) -> Result<(), HandlerError> {
-    if status != ProposalStatus::Pending {
+    check_standing(id, ProposalStatus::Pending, status, held, named, operation)
+}
+
+/// Refuse a proposal that does not stand at `wanted`, or that is at another
+/// revision than the call names. Status comes first: it says why no other
+/// revision would pass either.
+pub(super) fn check_standing(
+    id: &str,
+    wanted: ProposalStatus,
+    status: ProposalStatus,
+    held: u64,
+    named: u64,
+    operation: &str,
+) -> Result<(), HandlerError> {
+    if status != wanted {
         return Err(HandlerError::Conflict(format!(
-            "proposal '{id}' is {}, and {operation} takes a pending proposal",
-            status.name()
+            "proposal '{id}' is {}, and {operation} takes a {} proposal",
+            status.name(),
+            wanted.name()
         )));
     }
     if held != named {
@@ -268,9 +283,14 @@ impl Tx {
         proposal.revision += 1;
         proposal.revised_by = Some(self.call.caller.clone());
         proposal.revised_at = Some(self.at.clone());
-        let row = serde_json::to_value(&proposal).map_err(json_error)?;
-        self.replace(PROPOSALS, id, &row).await?;
+        self.store_proposal(&proposal).await?;
         self.finish(workspace, proposal.receipt()).await
+    }
+
+    /// Replace the stored row of a proposal that moved.
+    pub(super) async fn store_proposal(&self, proposal: &Proposal) -> Result<(), HandlerError> {
+        let row = serde_json::to_value(proposal).map_err(json_error)?;
+        self.replace(PROPOSALS, &proposal.key, &row).await
     }
 
     pub(super) async fn proposal(&self, id: &str) -> Result<Proposal, HandlerError> {
@@ -441,11 +461,22 @@ pub(super) async fn list(
     let scope = match workspace {
         Some(id) => {
             // An empty page for a mistyped id would read as "nothing pending".
-            held_workspace(pool, id).await?;
+            let held = held_workspace(pool, id).await?;
+            // A delete erases them in batches, so a page would show some. The
+            // one `after` names can be gone, so it is not looked up (g8).
+            if held.deleting.is_some() {
+                return Ok(json!({
+                    "database": pool.database(), "proposals": [], "more": null,
+                }));
+            }
             bind["workspace"] = json!(id);
-            "FILTER p.workspace == @workspace "
+            bind["@workspaces"] = json!(WORKSPACES);
+            // A delete can begin after that look.
+            "FILTER p.workspace == @workspace \
+             FOR w IN @@workspaces FILTER w._key == @workspace AND w.deleting == null "
         }
-        // None of a discarded workspace's proposals can be decided.
+        // None of a discarded workspace's proposals can be decided. One that is
+        // being deleted is discarded too.
         None => {
             bind["@workspaces"] = json!(WORKSPACES);
             "FOR w IN @@workspaces FILTER w._key == p.workspace AND w.discarded == false "
@@ -571,8 +602,10 @@ pub(super) async fn put_heads(
 #[cfg(test)]
 mod tests {
     use super::super::mocks::*;
+    use super::super::store::decide;
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
+    use crate::db::ArangoError;
 
     fn node() -> Value {
         json!({"kind": "node", "label": "Claim"})
@@ -586,6 +619,91 @@ mod tests {
         json!({
             "op": "revise", "proposal": format!("{WS}-p1"), "revision": revision, "draft": draft,
         })
+    }
+
+    /// s37: no name a caller gives a proposal or a decision comes into a request
+    /// path, and one that would leave a path is refused before anything is sent.
+    /// The pool reaches no server, so a request that was sent fails as
+    /// `EndpointUnavailable` and cannot pass for a refusal.
+    #[tokio::test]
+    async fn a_name_that_would_leave_a_path_is_refused_before_sending() {
+        let (_dir, pool) = crate::db::segment::harness::unreachable_pool();
+        let of_proposal = |op: &str, id: &str| json!({"op": op, "proposal": id, "revision": 1});
+        let edge = |from: &str| {
+            propose(json!({
+                "kind": "edge", "from": from, "to": "documents/b", "relation": "cites",
+            }))
+        };
+        let with = |field: &str, value: Value| {
+            let mut draft = node();
+            draft[field] = value;
+            propose(draft)
+        };
+        let link = |to: &str| with("links", json!([{"to": to, "relation": "cites"}]));
+
+        let mut writes = Vec::new();
+        let mut decisions = Vec::new();
+        let mut reads = Vec::new();
+        for bad in ["../../_api/version", "..", "a\nb", ""] {
+            writes.extend([
+                json!({"op": "propose", "workspace": bad, "draft": node()}),
+                json!({"op": "revise", "proposal": bad, "revision": 1, "draft": node()}),
+                with("graph", json!(bad)),
+                with("evidence", json!([bad])),
+            ]);
+            decisions.extend(["commit", "decline", "retract"].map(|op| of_proposal(op, bad)));
+            decisions.push(json!({"op": "delete", "workspace": bad}));
+            reads.extend([
+                json!({"op": "proposals", "workspace": bad}),
+                json!({"op": "proposals", "after": bad}),
+            ]);
+        }
+        for bad in [
+            "../k",
+            "documents/../../_api/version",
+            "documents/a\nb",
+            "documents/",
+        ] {
+            writes.extend([edge(bad), link(bad)]);
+        }
+        #[track_caller]
+        fn not_sent(result: Result<Value, HandlerError>, operation: &Value) {
+            assert!(
+                matches!(result, Err(HandlerError::InvalidParameter { .. })),
+                "{operation}: {result:?}"
+            );
+        }
+        for operation in writes {
+            not_sent(send(&pool, operation.clone()).await, &operation);
+        }
+        for operation in decisions {
+            let request = decision("d1", operation.clone());
+            not_sent(decide(&pool, request).await, &operation);
+        }
+        for operation in reads {
+            not_sent(ask(&pool, operation.clone()).await, &operation);
+        }
+
+        // Control: legal names are sent.
+        #[track_caller]
+        fn sent(result: Result<Value, HandlerError>) {
+            match result {
+                Err(HandlerError::Query {
+                    source: ArangoError::EndpointUnavailable { .. },
+                    ..
+                }) => {}
+                other => panic!("expected the request to be sent, got {other:?}"),
+            }
+        }
+        let id = format!("{WS}-p1");
+        sent(send(&pool, edge("documents/a")).await);
+        sent(send(&pool, revise(1, node())).await);
+        for op in ["commit", "decline", "retract"] {
+            sent(decide(&pool, decision("d1", of_proposal(op, &id))).await);
+        }
+        let delete = json!({"op": "delete", "workspace": WS});
+        sent(decide(&pool, decision("d1", delete)).await);
+        sent(ask(&pool, json!({"op": "proposals", "after": id})).await);
     }
 
     #[test]
@@ -1108,6 +1226,57 @@ mod tests {
         );
     }
 
+    /// Some of the rows a save would hold are gone once a delete has begun (g12).
+    #[tokio::test]
+    async fn a_workspace_being_deleted_takes_no_save() {
+        let message = format!(
+            "workspace '{WS}' is being deleted and takes no other write. Another delete of it continues where the last one stopped"
+        );
+        let deleting = || {
+            let mark = json!({
+                "event": "k", "entries_erased": 0, "proposals_erased": 0, "events_erased": 0,
+            });
+            cursor(json!([workspace_row(
+                json!({"discarded": true, "deleting": mark})
+            )]))
+        };
+        let held = json!({"name": "n", "purpose": "", "notes": [], "entries": []});
+        let stored = json!({"kind": "workspace", "sequence": 3, "held": held});
+        for (operation, is_revise) in [(propose(save(5)), false), (revise(1, save(5)), true)] {
+            let looked = || {
+                let mut replies = vec![not_found(1202)];
+                if is_revise {
+                    replies.push(cursor(json!([{"status": "pending", "revision": 1}])));
+                }
+                replies
+            };
+            // The delete had begun before the call.
+            let mut replies = looked();
+            replies.push(deleting());
+            let mut mock = Mock::new(replies).await;
+            conflict(send(&mock.pool, operation.clone()).await, &message);
+            let sent = seen(&mut mock);
+            assert!(
+                sent.iter().all(|call| !call.contains("transaction")),
+                "{sent:?}"
+            );
+
+            // It began between the look and the lock.
+            let mut replies = looked();
+            replies.push(cursor(json!([workspace_row(json!({}))])));
+            let (collections, graphs) = layer();
+            replies.extend(listed(collections, graphs));
+            replies.extend([begun(), cursor(json!([]))]);
+            if is_revise {
+                replies.push(cursor(json!([proposal_row(stored.clone(), json!([]))])));
+            }
+            replies.extend([deleting(), ended("aborted")]);
+            let mut mock = Mock::new(replies).await;
+            conflict(send(&mock.pool, operation).await, &message);
+            assert_eq!(seen(&mut mock).last().unwrap(), "DELETE transaction/123");
+        }
+    }
+
     #[tokio::test]
     async fn a_read_shows_the_first_entries_of_a_save() {
         let note = json!({
@@ -1396,14 +1565,35 @@ mod tests {
         assert_eq!(
             scan["query"],
             "FOR p IN @@proposals FILTER p.status == @status FILTER p.workspace == @workspace \
+             FOR w IN @@workspaces FILTER w._key == @workspace AND w.deleting == null \
              SORT p.proposed_at ASC, p._key ASC LIMIT @limit RETURN p._key"
         );
         assert_eq!(
             scan["bindVars"],
             json!({
-                "@proposals": PROPOSALS, "status": "declined", "workspace": WS, "limit": 101,
+                "@proposals": PROPOSALS, "@workspaces": WORKSPACES, "status": "declined",
+                "workspace": WS, "limit": 101,
             })
         );
+    }
+
+    /// A batch of the delete can have erased the proposal a page ended with, so
+    /// `after` is not looked up. One reply: any further request would fail.
+    #[tokio::test]
+    async fn a_page_of_a_workspace_being_deleted_is_empty_whatever_it_follows() {
+        let deleting = json!({
+            "event": "k", "entries_erased": 0, "proposals_erased": 1, "events_erased": 0,
+        });
+        let row = workspace_row(json!({"discarded": true, "deleting": deleting}));
+        for after in [None, Some(format!("{WS}-p1"))] {
+            let mut mock = Mock::new(vec![cursor(json!([row]))]).await;
+            let operation = json!({"op": "proposals", "workspace": WS, "after": after});
+            assert_eq!(
+                ask(&mock.pool, operation).await.unwrap(),
+                json!({"proposals": [], "more": null, "database": "fixture"})
+            );
+            assert_eq!(seen(&mut mock), ["POST cursor"]);
+        }
     }
 
     /// An empty page would read as "nothing pending". The workspace is asked
