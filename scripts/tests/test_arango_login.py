@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socketserver
 import subprocess
@@ -405,6 +406,18 @@ class Wall(unittest.TestCase):
         rows, ok = login.wall(SOCKETS, LOGINS, rounds=1, do=server(GOOD, {('/r.sock', 'a', 'db_b')}))
         self.assertFalse(ok)
 
+    def test_wall_refuses_a_bad_database_name_before_any_request(self):
+        for name in ('', '.', '..', 'a/b', '/', 'a%2fb', '%2e%2e', 'a\n', 'a\tb', 'a\0b', 'a\x7fb'):
+            asked = []
+
+            def do(*args):
+                asked.append(args)
+                return 200, False, '{}'
+            # The good login comes first, so a check made row by row would show.
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                login.wall(SOCKETS, [LOGINS[0], ('b', 'pw-b', name)], do=do)
+            self.assertEqual(asked, [])
+
     def test_two_requests_in_a_row_on_a_socket_come_from_two_logins(self):
         rows, _ = login.wall(SOCKETS, LOGINS, rounds=2, do=server(GOOD))
         self.assertEqual([(row['socket'], row['database'], row['login']) for row in rows[:5]],
@@ -640,6 +653,51 @@ class Drop(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'list the databases'):
             login.drop_check_db('/d.sock', 'pw', 'zz_s36_check_a', MADE,
                                 do=mock.Mock(side_effect=RuntimeError('curl failed')), delete=None)
+
+
+class Encoding(unittest.TestCase):
+    """A name goes into a request path encoded, whatever the name check lets through (s36).
+
+    Today that check admits only names that encoding does not change. So these
+    tests open the check, to see that the second guard is there."""
+    ODD = 'a/../b%2f?c#d e'
+    ENCODED = 'a%2F..%2Fb%252f%3Fc%23d%20e'
+
+    def setUp(self):
+        for check in ('DATABASE', 'CHECK_DB'):
+            opened = mock.patch.object(login, check, re.compile('.+'))
+            opened.start()
+            self.addCleanup(opened.stop)
+
+    def test_the_wall_encodes_the_database(self):
+        paths = []
+
+        def do(socket_path, user, password, path, method='GET'):
+            paths.append(path)
+            return 200, False, '{}'
+        login.wall({'direct': '/d.sock'}, [('a', 'pw-a', self.ODD)], do=do)
+        self.assertEqual(paths, ['/_db/%s/_api/collection' % self.ENCODED])
+
+    def test_the_mark_of_a_record_and_of_a_drop_is_read_at_the_encoded_name(self):
+        mark = '/_db/%s/_api/document/hades_user_mark/mark' % self.ENCODED
+        peer = Arango(name=self.ODD)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+            login.record_check_db('/d.sock', 'pw', tmp + '/made', self.ODD, 's36-check-a', do=peer.do)
+        self.assertEqual(peer.calls, [('GET', mark)])
+        peer = Arango(name=self.ODD)
+        with self.assertRaises(RuntimeError):
+            peer.drop(made={self.ODD: ID_A})
+        self.assertEqual(peer.calls, [('GET', '/_api/database'), ('GET', mark)])
+
+    def test_the_guarded_delete_encodes_the_name_in_both_urls(self):
+        done = subprocess.CompletedProcess([], 0, b'200 1\n200 0\n', b'')
+        with mock.patch.object(login, '_curl', return_value=done) as curl:
+            login.delete_if_mark_unchanged('/d.sock', SECRET, self.ODD, '_abc')
+        config = curl.call_args.args[1]
+        urls = [line for line in config.splitlines() if line.startswith('url')]
+        self.assertEqual(urls, [
+            'url = "http://localhost/_db/%s/_api/document/hades_user_mark/mark"' % self.ENCODED,
+            'url = "http://localhost/_api/database/%s"' % self.ENCODED])
 
 
 class Files(unittest.TestCase):

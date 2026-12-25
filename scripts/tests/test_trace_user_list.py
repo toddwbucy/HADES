@@ -352,6 +352,27 @@ assert read(link, link.makefile('rb'))[0] == 200
 ''')
         self.assertTrue(report['success'], (report, self.errors))
 
+    def test_the_script_sets_the_modes_that_hades_checks(self):
+        # `hades user` refuses these three when group or others can write them.
+        # So the modes may not rest on the umask or on what tempfile does (s36).
+        make = tempfile.mkdtemp
+
+        def loose(*args, **options):
+            folder = make(*args, **options)
+            os.chmod(folder, 0o777)
+            return folder
+        seen = Path(self.tmp.name) / 'modes'
+        self.addCleanup(os.umask, os.umask(0))
+        with mock.patch.object(tempfile, 'mkdtemp', loose):
+            report = self.raw('''
+clients = value('--clients-file')
+paths = (os.path.dirname(clients), value('--users-dir'), clients)
+with open(%r, 'w') as out:
+    json.dump([oct(os.stat(path).st_mode & 0o7777) for path in paths], out)
+''' % str(seen))
+        self.assertEqual(report['exit_code'], 0, self.errors)
+        self.assertEqual(json.loads(seen.read_text()), ['0o700', '0o750', '0o600'])
+
     def test_the_config_leaves_no_way_to_a_real_server(self):
         report = self.raw('''
 folder = os.getcwd()

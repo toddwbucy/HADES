@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 DIRECT = '/run/arangodb3/arangodb.sock'
 CHECK_DB = re.compile(r'zz_[a-z0-9_]{1,60}')     # used with fullmatch
@@ -124,6 +125,15 @@ def request(socket_path, user, password, path, method='GET'):
     return status, refused, rest.decode('utf-8', 'replace')
 
 
+def _segment(name):
+    """`name` as one segment of a request path (s36).
+
+    The name check comes first and admits only names that this does not change.
+    This is the second guard: a looser check later still cannot let a name
+    reach another path. It does not change '.' or '..', so the check stays."""
+    return quote(name, safe='')
+
+
 def wall(sockets, logins, rounds=1, do=request):
     """Every login against every login's own database, on every socket.
     sockets: {label: path}. logins: [(name, password, own_database)].
@@ -138,7 +148,8 @@ def wall(sockets, logins, rounds=1, do=request):
             for database in databases:
                 for name, password, own in logins:
                     try:
-                        status, refused, _ = do(socket_path, name, password, '/_db/%s/_api/collection' % database)
+                        status, refused, _ = do(socket_path, name, password,
+                                                '/_db/%s/_api/collection' % _segment(database))
                     except RuntimeError as error:
                         raise RuntimeError('Login %s on socket %s: %s' % (name, label, error)) from None
                     if database == own:
@@ -224,7 +235,7 @@ def _list_databases(step, do, socket_path, password):
 
 
 def _read_mark(step, do, socket_path, password, name):
-    mark = _ask(step, do, socket_path, password, MARK_PATH % name)
+    mark = _ask(step, do, socket_path, password, MARK_PATH % _segment(name))
     if mark.get('error', False) is not False or mark.get('format') != MARK_FORMAT:
         raise _failed(step, 200, 'the mark does not have the format %s.' % MARK_FORMAT)
     setup_id = mark.get('setup_id')
@@ -284,8 +295,8 @@ def delete_if_mark_unchanged(socket_path, password, name, rev):
     common = ('silent\nshow-error\nunix-socket = %s\n%soutput = "/dev/null"\n'
               'write-out = "%%{http_code} %%{num_connects}\\n"\n' % (_quoted(socket_path), curl_config('root', password)))
     check = common + 'fail\nheader = %s\nurl = %s\n' % (
-        _quoted('If-Match: "%s"' % rev), _quoted('http://localhost' + MARK_PATH % name))
-    drop = common + 'request = "DELETE"\nurl = %s\n' % _quoted('http://localhost/_api/database/' + name)
+        _quoted('If-Match: "%s"' % rev), _quoted('http://localhost' + MARK_PATH % _segment(name)))
+    drop = common + 'request = "DELETE"\nurl = %s\n' % _quoted('http://localhost/_api/database/' + _segment(name))
     done = _curl(['--fail-early', '-K', '-'], check + 'next\n' + drop)
     sent = re.findall(r'([0-9]{3}) ([0-9]+)\n', done.stdout.decode('ascii', 'replace'))
     whole = ''.join('%s %s\n' % pair for pair in sent).encode('ascii') == done.stdout

@@ -370,6 +370,9 @@ def run(hades, timeout=60):
     hades = os.path.abspath(hades)
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
+        # hades refuses a clients file whose folder others can write. So this
+        # mode is set here too, and not left to tempfile (s36).
+        folder.chmod(0o700)
         # Short names: the path of a Unix socket holds about 100 characters.
         sock, config, clients, users, root, errors = (
             folder / short for short in ('a', 'hades.yaml', 'clients.yaml', 'users', 'root.pw', 'err'))
