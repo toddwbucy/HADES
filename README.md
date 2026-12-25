@@ -38,10 +38,8 @@ for the workflows you use.
 
 The graph explorer offers Read, Split, and Graph views with Auto, Wide, and
 Compact layouts. The guided-reading desk has its own converted/original PDF
-controls and side-by-side layout. Its optional **Chat** tab connects a saved reading
-to a local Codex conversation, whose history Codex keeps (see
-[Reading with Codex](docs/codex-reading.md)). Other agent conversations remain in the
-agent's terminal or client.
+controls and side-by-side layout. Agent conversations remain in the agent's
+terminal or client.
 
 ## Requirements
 
@@ -184,8 +182,7 @@ an agent turn.
 This slice accepts originals up to **8 MiB** and converted surfaces up to **4 MiB**.
 It does not automatically embed accepted notes or corrections. See
 [Guided document reading](docs/guided-reading.md) for recovery, attribution,
-stage requirements, and session limits, and [Reading with Codex](docs/codex-reading.md)
-to discuss a reading with a local Codex conversation.
+stage requirements, and session limits.
 
 ### Import an already graphable document
 

@@ -94,10 +94,19 @@ jobs:
       - name: Frontend workspace projections
         run: |
           node crates/hades-frontend/web/tests/workspace.test.cjs
-          node crates/hades-frontend/web/tests/workspace-chat.test.cjs
           node crates/hades-frontend/web/tests/reading-poll.test.cjs
           node crates/hades-frontend/web/tests/reading-desk.test.cjs
-          node crates/hades-frontend/web/tests/reading-chat.test.cjs
+          node crates/hades-frontend/web/tests/map-model.test.cjs
+          node crates/hades-frontend/web/tests/map-layout.test.cjs
+          node crates/hades-frontend/web/tests/open.test.cjs
+
+      # The runner image brings Chrome. The variable makes its absence a failure
+      # by name: without it these tests would be skipped and still pass (g11, s57).
+      - name: Frontend in a browser
+        env:
+          HADES_BROWSER_TESTS: 1
+        run: |
+          node crates/hades-frontend/web/tests/chrome.test.cjs
 
       - name: cargo build
         run: cargo build --workspace --verbose

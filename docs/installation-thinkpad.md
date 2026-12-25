@@ -503,7 +503,7 @@ Preserve logs, JSON reports, and screenshots from `/tmp/hades-tests-*` under
 - Service restart persistence: passed. Reboot/login startup passed for ArangoDB,
   extractor, daemon, and viewer. Embedder enabled afterward and restart-tested.
 
-## Codex chat deployment after PR #218
+## Deployment after PR #218
 
 On 2026-10-18, merge commit `557477973665c5dc53ee9ef11df02f282f63c4dc`
 was built with:
@@ -517,20 +517,11 @@ The release `hades` and `hades-viewer` binaries were installed atomically into
 `~/.local/share/hades/backups/pr218-20261018T180539Z/`. Both application services
 were restarted; ArangoDB, extraction, and embedding stayed running.
 
-Codex chat uses `/usr/bin/codex` version 0.163.0, the existing authenticated
-`~/.codex` history, and a dedicated `~/.local/share/hades/reading-workspace/`.
-The MCP token is supplied through a private daemon-only environment file and
-systemd drop-in. Exact configuration is in the
-[service snapshot](installation-thinkpad-services.md#codex-reading-chat).
-
 Installed checks confirmed matching release hashes and running executable
 paths, all five services enabled/active, daemon database readiness, authenticated
 browser HTTP 200, unauthenticated HTTP 401, and MCP discovery. Both browser
-pages loaded without JavaScript errors. The reading chat API reported enabled
-and successfully listed existing Codex conversations. These deployment checks
-did not resume a conversation, send a model message, or write research records;
-they are distinct from the isolated chat contracts described in
-[Reading with Codex](codex-reading.md#limits-and-validation).
+pages loaded without JavaScript errors. These deployment checks did not resume a
+conversation, send a model message, or write research records.
 
 Local evidence is saved in `.local-install/reading-chat-deployment.json`,
 `.local-install/installed-reading-chat-check.json`,
@@ -559,7 +550,7 @@ kept their existing process IDs throughout the deployment.
 The preflight found six saved readings, three saved conversations, and no active
 conversation turns. Installed checks confirmed all five services enabled/active,
 matching running release binaries, authenticated HTTP 200, unauthenticated HTTP
-401, MCP discovery, and Codex history discovery. All six reading identities and
+401, and MCP discovery. All six reading identities and
 source hashes remained present. The browser loaded without JavaScript errors,
 showed removal/archive controls, and widened both side panels. At 1800px, chat
 expanded from 576px to 684px and the reading desk from 220px to 324px.
@@ -570,6 +561,8 @@ Refresh an existing browser tab to load the new assets. In a saved conversation,
 that preference automatically. Use **Resume** if the conversation was disconnected
 by the daemon restart. Reading removal/restoration and duplicate prevention are
 described in [Guided document reading](guided-reading.md).
+
+> g9 step 2 removed the conversation controls named here (December 2026).
 
 Deployment checks issued no research mutations or model messages. Functional
 mutation tests ran separately against disposable databases before merging.
@@ -915,8 +908,10 @@ The step checks the build's hashes and refuses unless `~/.local/bin` holds eithe
 the old executables, `hades.yaml` and a `before.json` snapshot; the preflight, which
 must report zero active conversations; the viewer and the daemon stopped; a staged
 install; the daemon's readiness check; and the
-[post-install checks](#post-install-checks-for-52d04d4) with the new hashes. It records
-the backup directory as the marker `install-main.backup` before stopping anything, and
+[post-install checks](#post-install-checks-for-52d04d4) with the new hashes, except
+`check-installed-workspace-chat.cjs`: the `09df08f` build still contains the reading
+chat, and since g9 step 2 the step no longer checks it. The step records the backup
+directory as the marker `install-main.backup` before stopping anything, and
 `install-main.checked` once the checks pass. A re-run after a failure finds the new
 executables and the backup marker, starts the daemon and the viewer if they are
 stopped, and repeats the checks. If the executables were installed some other way, the
@@ -924,9 +919,7 @@ step refuses and names the marker to write after running the checks by hand. Loo
 
 - the hash and executable checks (`install-sha256.txt`, `install-exe.txt`, no
   `(deleted)`), all five units active, and a silent `cmp` of the before and after
-  snapshots. `check-installed-workspace-chat.cjs` chooses its conversation from
-  `.local-install/preflight-224.json` (2026-10-19) and fails if that conversation has
-  since been removed.
+  snapshots.
 
 The step then holds the checkout's `services/` and `scripts/check_daemon_ready.py` at
 the commit the script runs from, not at `09df08f`: the change that added this script
@@ -994,7 +987,7 @@ switch, the step prints how to switch back and refuses.
 While the verified unit holds the card, these legacy paths fail with a connection error:
 `hades embed`, `hades codebase ingest` and code embedding, `hades ingest` into a legacy
 database, and semantic search of a legacy database.
-Guided reading, the reading desk, Codex chat and graph reads do not use the embedder.
+Guided reading, the reading desk and graph reads do not use the embedder.
 The older sections of this record still say
 `systemctl --user restart hades-embedder.service`; after this step that would start the
 disabled legacy unit beside the verified service, which never idles out. Switch units
@@ -1068,7 +1061,7 @@ completed one:
    then a content digest per collection (`contents-source.json`,
    `contents-backup.json`). The digest is the manifest's own: SHA-256 of the documents
    sorted by `_key`, without `_rev`, as canonical JSON. Counts alone cannot see a
-   record updated in place, as the desk's chat reconcile updates exchanges. A reading
+   record updated in place, as extracting an archived source updates its row. A reading
    changed after the backup, or a resume days later over a changed desk, fails here;
    the step removes the final backup's markers, so the re-run takes a fresh one.
 3. The final backup verified in isolation (`conveyance-kg-final-verify-result.json`);
@@ -1182,6 +1175,5 @@ All five user services are enabled and active. Guided reading is available at
 `http://127.0.0.1:8087/v1`, and MCP uses `http://127.0.0.1:10444/mcp`.
 The model unloads after 900 idle seconds and reloads on demand. Check
 `systemctl --user status hades-embedder.service` and `/v1/models` when diagnosing
-embedding availability. Codex chat is enabled in the reading desk; open a saved
-reading and select **Chat** to create or explicitly resume a conversation.
+embedding availability.
 No Olympus data has been restored.

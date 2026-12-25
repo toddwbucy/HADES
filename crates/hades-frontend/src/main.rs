@@ -8,9 +8,15 @@
 //!     (proves the coupling contract with no frontend involved).
 //!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
 
+mod access;
 mod assemble;
 mod backend_process;
+mod calls;
 mod contract;
+// Nothing outside its tests calls the client yet. Task 9 of g13 step 1, the
+// mapper's `map` command, is its first caller and removes this allow.
+#[allow(dead_code)]
+mod mcp_client;
 mod payload;
 mod reading;
 mod server;

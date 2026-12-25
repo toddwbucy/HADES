@@ -1,0 +1,8 @@
+{
+  "collection": "chunks",
+  "documents": [
+    {"chunk_index": 0, "text": "Late chunking reads the whole window first."},
+    {"chunk_index": 1, "text": "Each passage is then pooled from its own tokens."}
+  ],
+  "count": 2
+}

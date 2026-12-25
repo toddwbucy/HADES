@@ -19,6 +19,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The levels of the viewer's map (g11, s57): `web/map-model.js` decides what the
+  graph page holds when it opens one group at a time. All levels, their rims and
+  the neighbors of a node are at most 600 nodes together. Levels far above the
+  open one are forgotten to make room, and an add that still does not fit changes
+  nothing. No page uses the script yet.
+- The places of the map's nodes (g11, s57): `web/map-layout.js` puts each node of
+  a level by its name and a fixed number of layout passes, so the same names give
+  the same picture, and nodes added later move none. Nodes keep their room, so
+  that two folders do not cover each other. Neighbors from elsewhere stand just
+  outside the level's square. No page uses the script yet.
+- Page tests in a real Chrome (g11, s57): a test opens the viewer's page over
+  Chrome's debugging pipe and answers every request itself, under the viewer's own
+  content policy and behind its page key and database checks. It opens no port,
+  reaches no network and needs no package. The tests are skipped where there is no
+  Chrome, and `HADES_BROWSER_TESTS=1`, which CI sets, makes that a failure. See
+  `docs/specs/workstation-specific-tests.md`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
@@ -30,6 +46,24 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   and only in its own database. The map relations are not in the file's
   `relation_order`, so a graph load and training do not see the map. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- Client certificates on the MCP endpoint (g9): a clients file entry may list
+  the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
+  last day of its stated lifetime with `cert_not_after`. That client then needs
+  its certificate and its token on every request. While no entry lists one, the
+  handshake asks for none. Once one does, a certificate on no entry, or one whose
+  key the client does not hold, fails the handshake. A certificate and a token
+  that do not belong to the same entry get the 401 that a wrong token gets, and
+  so does the token without its certificate while the flag below is off.
+  `--mcp-require-client-certs` (`HADES_MCP_REQUIRE_CLIENT_CERTS`) refuses a client
+  with no certificate, and refuses to start while an entry lists none. Startup
+  warns from 30 days before `cert_not_after`, and nothing enforces that date. See
+  `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content. No `hades-viewer`
+  command uses this client yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -505,13 +539,21 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
+
+- The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
+  handshake, with or without client certificates.
+- With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
+  client certificate too (g9). It still needs no token.
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
-  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
-  `scripts/test_reading_chat.cjs` stops with that reason.
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
@@ -681,6 +723,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 27 tools, the two of
+  the home map included), the `reading_chat` config block and
+  `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,
