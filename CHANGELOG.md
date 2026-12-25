@@ -43,6 +43,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
   `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content. No `hades-viewer`
+  command uses this client yet.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -534,6 +540,20 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
+  each start, where it took `127.0.0.1:8088` (g9 step 2). It prints the address on
+  stdout, with or without `--bind`. Another user's program can no longer know the
+  port ahead and leave a page there that acts as the viewer's own. After a restart,
+  old view links stop working and what the pages keep in the browser starts empty.
+  `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
+  `docs/frontend-workspace.md`. The systemd unit passes `--bind` and keeps its port.
+
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
+
 - The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
   handshake, with or without client certificates.
 - With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
@@ -542,9 +562,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
-  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
-  `scripts/test_reading_chat.cjs` stops with that reason.
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
@@ -714,6 +732,30 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 27 tools, the two of
+  the home map included), the `reading_chat` config block and
+  `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,

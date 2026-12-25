@@ -23,6 +23,7 @@ clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+rand.workspace = true
 # The MCP client (g13 step 1). It speaks rustls with a configuration of its own,
 # never the native-tls backend that reqwest's default features also build.
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }

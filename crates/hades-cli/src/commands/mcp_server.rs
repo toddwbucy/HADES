@@ -564,12 +564,24 @@ impl PoolCache {
     }
 
     /// The database of a client on the shared login: the one the call named,
-    /// else the client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, and an owned database to none of
-    /// these clients (s34).
+    /// else the client's default, else the endpoint's own (s30), except for a
+    /// call that takes no endpoint default (g9 step 2). A client's default is
+    /// served to that client only, and an owned database to none of these
+    /// clients (s34).
     fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
-        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
+        let name = match target.named.as_deref().or(own) {
+            Some(name) => name,
+            None if target.no_endpoint_default => {
+                return Err(format!(
+                    "this credential has no database of its own, and a reading call runs \
+                     only against a named one: `db` was empty (served: {}){}",
+                    self.served_list(None),
+                    self.prefix_hint()
+                ));
+            }
+            None => &self.default_db,
+        };
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -583,27 +595,38 @@ impl PoolCache {
         if served && !self.owned.contains(name) {
             return Ok(name);
         }
-        // What this client can read: the endpoint's set plus its own default,
-        // less every owned database. Another client's default is listed only
-        // when it is one of those, so a refusal never reveals one this client
-        // cannot read (s30).
+        Err(format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it{}",
+            self.served_list(own),
+            self.prefix_hint()
+        ))
+    }
+
+    /// What a client with the default `own` can read by name: the endpoint's
+    /// set plus that default, less every owned database. Another client's
+    /// default is listed only when it is one of those, so a refusal never
+    /// reveals one this client cannot read (s30). Both refusals of
+    /// [`Self::served_name`] list from here.
+    fn served_list(&self, own: Option<&str>) -> String {
         let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         served.extend(own);
         served.retain(|name| !self.owned.contains(*name));
         served.sort_unstable();
         served.dedup();
-        let mut message = format!(
-            "database '{name}' is not served by this endpoint (served: {}); \
-             add it to --mcp-dbs on the daemon to expose it",
-            served.join(", ")
-        );
-        if !self.provision_prefixes.is_empty() {
-            message.push_str(&format!(
-                ", or name it with one of the provisionable prefixes: {}",
-                self.provision_prefixes.join(", ")
-            ));
+        served.join(", ")
+    }
+
+    /// The end of a refusal on an endpoint with provisionable prefixes, which
+    /// also serves names that are in no list.
+    fn prefix_hint(&self) -> String {
+        if self.provision_prefixes.is_empty() {
+            return String::new();
         }
-        Err(message)
+        format!(
+            ", or name it with one of the provisionable prefixes: {}",
+            self.provision_prefixes.join(", ")
+        )
     }
 }
 
@@ -636,6 +659,8 @@ pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
     pub account: Option<Arc<Account>>,
+    /// The endpoint's own database is not a fallback for this call (g9 step 2).
+    pub no_endpoint_default: bool,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -848,10 +873,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1004,14 +1032,19 @@ macro_rules! db_field_doc {
     };
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
+/// Doc text for `db` on the two reading tools, whose default stops short of the
+/// endpoint's own database (g9 step 2).
+macro_rules! reading_db_field_doc {
+    () => {
+        "Database holding the readings (default: the database the operator set for this \
+         credential). A credential with none names one here: a reading call never falls back \
+         to the endpoint's own database."
+    };
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingReadArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: Option<String>,
     /// context gives bounded focus and decisions; state gives proposal details; export gives history.
@@ -1019,6 +1052,7 @@ struct ReadingReadArgs {
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingProposeArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: String,
     request_id: String,
@@ -1534,6 +1568,12 @@ impl HadesMcpServer {
             named: db,
             client_default: default_db,
             account,
+            // Set from the parsed command, so no request byte can clear it:
+            // a reading call names its database, or has a default (g9 step 2).
+            no_endpoint_default: matches!(
+                cmd,
+                DaemonCommand::ReadingRead(_) | DaemonCommand::ReadingPropose(_)
+            ),
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
@@ -1624,24 +1664,6 @@ const _: () = assert!(
 
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -2967,6 +2989,15 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: None,
+            no_endpoint_default: false,
+        }
+    }
+
+    /// The target of a reading call on the shared login (g9 step 2).
+    fn reading(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            no_endpoint_default: true,
+            ..t(named, own)
         }
     }
 
@@ -2983,6 +3014,7 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: account(user),
+            no_endpoint_default: false,
         }
     }
 
@@ -3095,6 +3127,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a reading call names its database (g9 step 2) ----------------------
+
+    #[tokio::test]
+    async fn a_reading_call_with_no_database_is_refused_and_lists_the_served_names() {
+        let cache = wide_cache();
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert_eq!(
+            err,
+            "this credential has no database of its own, and a reading call runs only \
+             against a named one: `db` was empty (served: bident_burn, weavertools_v2), \
+             or name it with one of the provisionable prefixes: mcp_"
+        );
+        assert!(cache.pools.read().await.is_empty());
+
+        // With no prefix there is nothing to add after the list.
+        let narrow = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = narrow.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(
+            err.ends_with("`db` was empty (served: bident_burn)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reading_call_database_name_is_refused_as_a_name() {
+        // `""` and blank text are names to this lookup, invalid ones, so
+        // neither can end up at the endpoint's own database.
+        let cache = wide_cache();
+        for named in ["", "  "] {
+            let err = cache
+                .entry_for(&reading(Some(named), None))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("invalid database name"), "{err}");
+        }
+        assert!(cache.pools.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_uses_the_clients_own_default() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(None, Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_may_name_the_endpoint_database() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(Some("bident_burn"), None))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_lists_no_owned_database() {
+        let cache = wide_cache().with_owned(["weavertools_v2".to_string()]);
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(err.contains("a reading call runs only"), "{err}");
+        assert!(!err.contains("weavertools_v2"), "{err}");
     }
 
     // --- a client's own account (s34) --------------------------------------
@@ -3742,7 +3840,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 28);
+        assert_eq!(listed.len(), 27);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3790,7 +3888,6 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
@@ -4124,7 +4221,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 27);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

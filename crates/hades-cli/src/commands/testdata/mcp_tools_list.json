@@ -784,6 +784,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"
@@ -806,28 +807,6 @@
       "type": "object"
     },
     "name": "reading_context"
-  },
-  {
-    "description": "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "db": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "exchange_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "exchange_id"
-      ],
-      "type": "object"
-    },
-    "name": "reading_exchange_context"
   },
   {
     "description": "Propose a sourced note/relationship from a human highlight or post a named pin set. Takes the current revision and highlight IDs that reading_context reports. Requires provisioning permission for the database. Cannot accept, edit human classifications, or advance stages: acceptance occurs in the human viewer. A repeated request ID with the same payload returns the original result.",
@@ -984,6 +963,7 @@
           "type": "string"
         },
         "db": {
+          "description": "Database holding the readings (default: the database the operator set for this credential). A credential with none names one here: a reading call never falls back to the endpoint's own database.",
           "type": [
             "string",
             "null"

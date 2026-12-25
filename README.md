@@ -38,10 +38,8 @@ for the workflows you use.
 
 The graph explorer offers Read, Split, and Graph views with Auto, Wide, and
 Compact layouts. The guided-reading desk has its own converted/original PDF
-controls and side-by-side layout. Its optional **Chat** tab connects a saved reading
-to a local Codex conversation, whose history Codex keeps (see
-[Reading with Codex](docs/codex-reading.md)). Other agent conversations remain in the
-agent's terminal or client.
+controls and side-by-side layout. Agent conversations remain in the agent's
+terminal or client.
 
 ## Requirements
 
@@ -142,16 +140,18 @@ hold, both print `"success": false` with a null receipt and exit 1. See
 ### Explore existing knowledge
 
 ```bash
-hades-viewer serve --db research --hades-bin hades --bind 127.0.0.1:8088
+hades-viewer serve --db research --hades-bin hades
 ```
 
-Open **http://127.0.0.1:8088/** and choose a graph. Repeat `--db` to enable more
-databases in the picker. Omitting `--db` exposes all databases accessible to the
-configured account. Use an explicit list when you want a narrower workspace.
+Open the address it prints and choose a graph. The port is new at each start; see
+[The address](docs/frontend-workspace.md#the-address) for that and for a fixed port.
+Repeat `--db` to enable more databases in the picker. Omitting `--db` exposes all
+databases accessible to the configured account. Use an explicit list when you want a
+narrower workspace.
 
 The context tray copies bounded node/edge references and excerpts for an agent.
-A shared link can reopen a selected object. The graph explorer is read-only and
-uses **Reload** for changes made elsewhere. See
+A copied view link reopens a selected object until the viewer restarts on another
+port. The graph explorer is read-only and uses **Reload** for changes made elsewhere. See
 [Knowledge workspace](docs/frontend-workspace.md) for controls and limits.
 
 ### Read and review a document
@@ -184,8 +184,7 @@ an agent turn.
 This slice accepts originals up to **8 MiB** and converted surfaces up to **4 MiB**.
 It does not automatically embed accepted notes or corrections. See
 [Guided document reading](docs/guided-reading.md) for recovery, attribution,
-stage requirements, and session limits, and [Reading with Codex](docs/codex-reading.md)
-to discuss a reading with a local Codex conversation.
+stage requirements, and session limits.
 
 ### Import an already graphable document
 

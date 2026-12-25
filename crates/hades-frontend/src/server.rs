@@ -77,6 +77,7 @@ pub async fn serve(
     password: Option<String>,
     reading: Option<(std::path::PathBuf, String)>,
     bind: &str,
+    announce: impl FnOnce(&str),
 ) -> Result<()> {
     // No explicit --db list => serve every database the hades user can access.
     let databases = if databases.is_empty() {
@@ -92,15 +93,15 @@ pub async fn serve(
         return Err(anyhow!("no databases to serve"));
     }
 
-    let addr = ensure_private(bind)?;
+    let requested = ensure_private(bind)?;
     // Loud refusal to expose an unauthenticated viewer beyond loopback: with no
     // password, anyone on the LAN could read every served database.
-    if password.is_none() && !addr.ip().is_loopback() {
+    if password.is_none() && !requested.ip().is_loopback() {
         return Err(anyhow!(
             "refusing to serve {} databases unauthenticated on {} — pass --password-file <PATH> \
              (browser prompts once), or bind loopback (127.0.0.1)",
             databases.len(),
-            addr.ip()
+            requested.ip()
         ));
     }
 
@@ -112,6 +113,16 @@ pub async fn serve(
         }
         r.verify().await.map_err(|e| anyhow!(e))?;
     }
+
+    // The port opens after every refusal above and before the state is built:
+    // with port 0 the system picks the port here, and the Host allowlist holds
+    // the address that a browser really uses (g9 step 2).
+    let listener = tokio::net::TcpListener::bind(requested)
+        .await
+        .with_context(|| format!("failed to bind {requested}"))?;
+    let addr = listener
+        .local_addr()
+        .context("failed to read the bound address")?;
     let state = AppState {
         reading,
         bin,
@@ -123,15 +134,20 @@ pub async fn serve(
     };
     let app = build_router(state);
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(%addr, "hades-viewer serving");
+    announce(&ready_line(addr));
     axum::serve(crate::transport_limits::AdmittedListener(listener), app)
         .with_graceful_shutdown(crate::backend_process::shutdown_requested())
         .await
         .context("server error")?;
     Ok(())
+}
+
+/// What a person reads to find the viewer. The address is the bound one, which
+/// nobody knows before the start when the system picks the port (g9 step 2).
+fn ready_line(addr: SocketAddr) -> String {
+    // `SocketAddr` prints an IPv6 address in the brackets that a URL needs.
+    format!("hades-viewer is ready. Open http://{addr}/")
 }
 
 fn build_router(state: AppState) -> Router {
@@ -141,10 +157,6 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/",
             get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
-        )
-        .route(
-            "/workspace-chat.js",
-            get(|| async { asset(include_str!("../web/workspace-chat.js"), JS) }),
         )
         .route("/viewer.js", get(|| async { asset(VIEWER_JS, JS) }))
         .route(
@@ -204,8 +216,9 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The Host header values this server answers to: the literal bind address, plus
-/// the loopback spellings when bound to loopback.
+/// The Host header values this server answers to: the literal bound address, plus
+/// the loopback spellings when bound to loopback. `addr` is the listener's own
+/// address, never the requested one, whose port can be 0.
 fn allowed_hosts_for(addr: &SocketAddr) -> Vec<String> {
     let port = addr.port();
     let mut hosts = vec![addr.to_string(), format!("{}:{}", addr.ip(), port)];
@@ -513,6 +526,44 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use std::os::unix::fs::PermissionsExt;
     use tower::ServiceExt;
+
+    /// The chat left the viewer in g9 step 2. A route that stays registered
+    /// would answer something other than 404, so each path is asked by name.
+    #[tokio::test]
+    async fn the_chat_routes_and_assets_are_gone() {
+        let router = build_router(AppState {
+            reading: None,
+            bin: "unused-backend".into(),
+            limit: Some(1),
+            request_timeout: std::time::Duration::from_secs(60),
+            databases: Arc::new(vec!["fixture".into()]),
+            password: None,
+            allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
+        });
+        for (method, uri, expected) in [
+            // Shows that this router serves its other assets.
+            ("GET", "/workspace.js", StatusCode::OK),
+            ("GET", "/reading.js", StatusCode::OK),
+            ("GET", "/workspace-chat.js", StatusCode::NOT_FOUND),
+            ("GET", "/reading-chat.js", StatusCode::NOT_FOUND),
+            ("POST", "/api/reading/chat", StatusCode::NOT_FOUND),
+        ] {
+            // The headers that `browser_write_gate` asks for, so that its 403
+            // cannot stand in for a missing route.
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "localhost:12345")
+                .header(header::ORIGIN, "http://localhost:12345")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-hades-workspace", "1")
+                .header("x-hades-database", "fixture")
+                .body(Body::from(r#"{"action":"config"}"#))
+                .unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{method} {uri}");
+        }
+    }
 
     #[tokio::test]
     async fn router_enforces_host_auth_database_and_bounded_backend_errors() {
@@ -847,6 +898,121 @@ else:
         })
         .await
         .expect("request deadline left an unreaped direct child");
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The status of `GET /` at `addr`, asked for under `host`.
+    async fn status_of_root(addr: SocketAddr, host: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        reply.split(' ').nth(1).unwrap_or_default().to_string()
+    }
+
+    /// The whole of `serve`, over real connections. The database is named, so
+    /// nothing starts the backend.
+    #[tokio::test]
+    async fn the_server_answers_on_the_port_it_prints_and_on_no_other_name() {
+        let _admission = crate::transport_limits::ADMISSION_FIXTURE.lock().await;
+        let (send, printed) = tokio::sync::oneshot::channel::<String>();
+        let server = serve(
+            "unused-backend".into(),
+            None,
+            vec!["fixture".into()],
+            None,
+            None,
+            "127.0.0.1:0",
+            |line| send.send(line.to_string()).unwrap(),
+        );
+        let client = async {
+            let line = printed.await.unwrap();
+            let addr: SocketAddr = line
+                .strip_prefix("hades-viewer is ready. Open http://")
+                .and_then(|rest| rest.strip_suffix('/'))
+                .unwrap_or_else(|| panic!("not the ready line: {line}"))
+                .parse()
+                .unwrap();
+            assert!(addr.ip().is_loopback());
+            assert_ne!(addr.port(), 0, "the printed port is the bound one");
+            let other = if addr.port() == 1 { 2 } else { addr.port() - 1 };
+            for (host, expected) in [
+                (addr.to_string(), "200"),
+                (format!("localhost:{}", addr.port()), "200"),
+                (format!("127.0.0.1:{other}"), "421"),
+                // The requested address, which is no address of this server.
+                ("127.0.0.1:0".to_string(), "421"),
+            ] {
+                assert_eq!(status_of_root(addr, &host).await, expected, "Host: {host}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            // The client's end drops the server, and its listener with it.
+            tokio::select! {
+                result = server => panic!("the server ended first: {result:?}"),
+                () = client => {}
+            }
+            // Its connections run as tasks of their own, so wait for those too.
+            crate::transport_limits::all_connections_closed().await;
+        })
+        .await
+        .expect("the server answers and ends in time");
+    }
+
+    /// The reading checks are the last refusals, and they come before the port
+    /// opens. The address is taken here, so a server that tried to bind first
+    /// would report that instead.
+    #[tokio::test]
+    async fn a_refused_start_opens_no_port_and_prints_no_address() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = taken.local_addr().unwrap().to_string();
+        let root = tempfile::tempdir().unwrap();
+        for (database, expected) in [
+            (
+                "outside",
+                "reading database must be in the viewer allowlist",
+            ),
+            // In the list, but no daemon is behind the socket.
+            ("fixture", "no-daemon.sock"),
+        ] {
+            let error = serve(
+                "unused-backend".into(),
+                None,
+                vec!["fixture".into()],
+                None,
+                Some((root.path().join("no-daemon.sock"), database.into())),
+                &bind,
+                |line| panic!("printed an address: {line}"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected), "{database}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_ready_line_holds_a_url_for_both_address_families() {
+        for (addr, expected) in [
+            (
+                "127.0.0.1:4321",
+                "hades-viewer is ready. Open http://127.0.0.1:4321/",
+            ),
+            (
+                "[::1]:4321",
+                "hades-viewer is ready. Open http://[::1]:4321/",
+            ),
+        ] {
+            assert_eq!(ready_line(addr.parse().unwrap()), expected);
+        }
     }
 }
 

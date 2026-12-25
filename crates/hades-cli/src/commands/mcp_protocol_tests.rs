@@ -428,7 +428,7 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 28, "found only {} texts", texts.len());
+    assert!(texts.len() > 27, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -472,6 +472,9 @@ fn the_new_refusals_read_as_a_catalog() {
     for text in [
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
+        "this credential has no database of its own, and a reading call runs only against a \
+         named one: `db` was empty (served: alpha_kg), or name it with one of the \
+         provisionable prefixes: mcp_",
         // The home map (g13 step 1). Who reaches one, from `service.rs`.
         "the home map is held only for a client with its own database account, and this \
          connection has none",
@@ -610,7 +613,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 27);
 }
 
 #[tokio::test]
@@ -625,7 +628,51 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 27);
+}
+
+/// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
+/// client that still calls it is told the tool is unknown before any dispatch.
+#[tokio::test]
+async fn the_exchange_tool_is_gone() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (status, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let tools = value["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "reading_context"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "reading_exchange_context"),
+        "the removed tool is still listed"
+    );
+
+    let body = modern_body(
+        44,
+        "tools/call",
+        json!({"name": "reading_exchange_context", "arguments": {"exchange_id": "x"}}),
+        meta("2026-07-28", "t"),
+    );
+    let (_, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some("reading_exchange_context")),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        json!("tool not found"),
+        "{value}"
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
 
 #[tokio::test]
@@ -773,6 +820,36 @@ async fn reading_session_id_is_not_authority() {
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
     assert_eq!(found, vec!["params.session".to_string()], "{frame}");
+}
+
+#[tokio::test]
+async fn only_the_reading_tools_carry_the_flag() {
+    // g9 step 2. The flag comes from the parsed command, so the argument a
+    // caller adds under its name changes nothing.
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let propose = json!({
+        "session": "s1",
+        "request_id": "r1",
+        "expected_revision": 0,
+        "actor": "test",
+        "action": {"action": "pins", "name": "context", "pins": []},
+        "no_endpoint_default": false,
+    });
+    for (id, name, arguments) in [
+        (96, "reading_context", json!({"no_endpoint_default": false})),
+        (97, "reading_propose", propose),
+        (98, "orient", json!({"no_endpoint_default": true})),
+        (99, "db_list", json!({})),
+    ] {
+        call_tool(&router, id, name, arguments).await;
+    }
+    let flags: Vec<bool> = fake
+        .calls()
+        .iter()
+        .map(|call| call.0.no_endpoint_default)
+        .collect();
+    assert_eq!(flags, [true, true, false, false]);
 }
 
 #[tokio::test]
@@ -1542,6 +1619,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1550,6 +1628,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("beta_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1558,6 +1637,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: Some("other_kg".into()),
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
 }
@@ -1943,4 +2023,50 @@ async fn the_bearer_scheme_is_case_insensitive() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|c| c.1.caller.as_deref() == Some("alpha")));
+}
+
+/// What the viewer sends, and the daemon frame each call must become. The
+/// viewer depends on no other HADES crate, so this file is all the two sides
+/// share (g9 step 2).
+const VIEWER_CALLS: &str = include_str!("../../../hades-core/testdata/viewer/calls.json");
+
+#[tokio::test]
+async fn every_viewer_call_reaches_dispatch_as_written() {
+    let entries: Vec<Value> = serde_json::from_str(VIEWER_CALLS).unwrap();
+    assert!(!entries.is_empty(), "calls.json holds no call");
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry["name"].as_str().unwrap();
+        // The client adds the database to every call, so the file holds none.
+        let mut arguments = entry["arguments"].clone();
+        assert!(arguments.get("db").is_none(), "{name} names a database");
+        arguments["db"] = json!("laptop_kb");
+
+        let reply = call_tool(
+            &router,
+            200 + i as u64,
+            entry["tool"].as_str().unwrap(),
+            arguments,
+        )
+        .await;
+        assert_eq!(
+            envelope(&reply["result"])["success"],
+            json!(true),
+            "{name}: {reply}"
+        );
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), i + 1, "{name} dispatched other than once");
+        let (target, _, frame) = &calls[i];
+        assert_eq!(
+            target,
+            &DbTarget {
+                named: Some("laptop_kb".into()),
+                ..DbTarget::default()
+            },
+            "{name}"
+        );
+        assert_eq!(frame, &entry["command"], "{name}");
+    }
 }
