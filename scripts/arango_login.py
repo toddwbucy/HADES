@@ -6,9 +6,11 @@ with `python3 -I`, so it uses the standard library only and imports no neighbour
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 from urllib.parse import quote
@@ -71,7 +73,7 @@ def curl_config(user, password):
 def _curl(arguments, config):
     """Run curl once with `config` on standard input."""
     # -q must come first. Without it curl reads .curlrc, and one line there, such as
-    # `parallel` or `skip-existing`, sends the DELETE past the revision check.
+    # `location` or `verbose`, changes what is asked or what is printed.
     try:
         return subprocess.run(['curl', '-q', *arguments], input=config.encode('utf-8'), capture_output=True)
     except OSError as error:
@@ -277,35 +279,64 @@ def record_check_db(socket_path, password, made_path, name, owner, do=request):
 
 
 def delete_if_mark_unchanged(socket_path, password, name, rev):
-    """One curl run on one connection: GET the mark with If-Match: "<rev>",
-    then DELETE the database. curl sends no DELETE when the GET answers 400 or
-    above, and a changed mark answers 412. Returns (mark_status,
-    delete_status, same_connection). delete_status is None when no DELETE was
-    sent.
+    """On one connection: GET the mark with If-Match: "<rev>", then DELETE the
+    database. The DELETE goes out only after a whole answer of exactly 200 that
+    holds that revision. Returns (mark_status, delete_status, same_connection).
+    delete_status is None when no DELETE was sent.
 
-    The limit: curl stops only at 400 and above. An answer from 201 to 399 to
-    the GET would not stop the DELETE. ArangoDB gives this GET 200, 404 or 412.
-    The caller reports any other answer as a failure. For 201 to 399 that report
-    comes after the DELETE was sent."""
-    # Checked here too, because both values go into a config that root sends.
+    This does not use curl. curl can stop between two requests only at 400 and
+    above, so 201 to 399 let the DELETE go (s36). Two curl runs would close that
+    hole, but the start of a process would then stand between check and DELETE.
+
+    What it guarantees: the server that answered the check gets the DELETE, on
+    the same connection, with nothing but the reading of that answer in between.
+    The DELETE is sent once and never again on a new connection.
+    What it does not: ArangoDB has no conditional drop. A change of the mark in
+    the time of one request, after the check and before the DELETE, is not seen.
+    When the DELETE gets no answer, it is not known whether it worked."""
+    # Checked here too, because both values go into requests that root sends.
     _check_name(name)
     if not REVISION.fullmatch(rev):
         raise ValueError('The revision of the mark is not valid. No request was sent.')
-    # `next` starts a new set of options, so each transfer needs the login and the socket.
-    common = ('silent\nshow-error\nunix-socket = %s\n%soutput = "/dev/null"\n'
-              'write-out = "%%{http_code} %%{num_connects}\\n"\n' % (_quoted(socket_path), curl_config('root', password)))
-    check = common + 'fail\nheader = %s\nurl = %s\n' % (
-        _quoted('If-Match: "%s"' % rev), _quoted('http://localhost' + MARK_PATH % _segment(name)))
-    drop = common + 'request = "DELETE"\nurl = %s\n' % _quoted('http://localhost/_api/database/' + _segment(name))
-    done = _curl(['--fail-early', '-K', '-'], check + 'next\n' + drop)
-    sent = re.findall(r'([0-9]{3}) ([0-9]+)\n', done.stdout.decode('ascii', 'replace'))
-    whole = ''.join('%s %s\n' % pair for pair in sent).encode('ascii') == done.stdout
-    if whole and done.returncode == 0 and len(sent) == 2:
-        return int(sent[0][0]), int(sent[1][0]), sent[1][1] == '0'
-    if whole and done.returncode == 22 and len(sent) == 1 and int(sent[0][0]) >= 400:
-        return int(sent[0][0]), None, False
-    raise RuntimeError('%s (HTTP answers: %s)' % (_curl_failure(done, 'root', password),
-                                                  ', '.join(status for status, _ in sent) or 'none'))
+    login = {'Authorization': 'Basic ' + base64.b64encode(('root:' + password).encode('utf-8')).decode('ascii')}
+    link = http.client.HTTPConnection('localhost')
+    # Without this a closed link would open itself again, over TCP.
+    link.auto_open = 0
+    link.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            link.sock.connect(socket_path)
+            link.request('GET', MARK_PATH % _segment(name), headers={'If-Match': '"%s"' % rev, **login})
+            answer = link.getresponse()
+            if answer.status != 200:
+                return answer.status, None, False
+            body = answer.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise RuntimeError('the second check of the mark got no whole HTTP answer (%s). Nothing was dropped.'
+                               % _reason(error)) from None
+        try:
+            mark = json.loads(body, object_pairs_hook=_single_keys)
+        except (ValueError, RecursionError):
+            mark = None
+        if not isinstance(mark, dict) or mark.get('_rev') != rev:
+            raise RuntimeError('the second check of the mark answered 200 without the revision that was read before. '
+                               'Nothing was dropped.')
+        if link.sock is None:
+            raise RuntimeError('ArangoDB answered 200 to the second check of the mark and closed the connection. '
+                               'Nothing was dropped.')
+        try:
+            link.request('DELETE', '/_api/database/' + _segment(name), headers=login)
+            return 200, link.getresponse().status, True
+        except (OSError, http.client.HTTPException) as error:
+            raise RuntimeError('the DELETE got no HTTP answer (%s). It is not known whether the database was dropped.'
+                               % _reason(error)) from None
+    finally:
+        link.close()
+
+
+def _reason(error):
+    # Not str(error): for a broken answer that repeats what the server sent.
+    return getattr(error, 'strerror', None) or type(error).__name__
 
 
 def drop_check_db(socket_path, password, name, made, dry_run=False, do=request, delete=delete_if_mark_unchanged):
@@ -341,8 +372,8 @@ def drop_check_db(socket_path, password, name, made, dry_run=False, do=request, 
     try:
         mark_status, delete_status, same_connection = delete(socket_path, password, name, rev)
     except RuntimeError as error:
-        raise RuntimeError('Step "%s" failed: %s. It is not known whether the database was dropped.'
-                           % (step, error)) from None
+        # The error itself says whether a DELETE was sent.
+        raise RuntimeError('Step "%s" failed: %s' % (step, error)) from None
     if delete_status is None:
         why = 'the mark changed after it was read.' if mark_status == 412 else 'the second check of the mark failed.'
         raise _failed(step, mark_status, why + ' Nothing was dropped.')

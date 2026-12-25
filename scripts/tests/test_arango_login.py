@@ -90,48 +90,6 @@ class OverCurl(unittest.TestCase):
         self.assertFalse((self.root / 'argv.json').exists())
         self.assertNotIn('Zq', done.stdout + done.stderr)
 
-    def guarded_delete(self, reply, exit_code=0):
-        (self.root / 'reply.txt').write_text(reply)
-        (self.root / 'exit.txt').write_text(str(exit_code))
-        with mock.patch.dict(os.environ, self.env):
-            return login.delete_if_mark_unchanged('/d.sock', SECRET, 'zz_s36_check_a', '_jK2abc---')
-
-    def test_the_guarded_delete_is_one_curl_run_with_the_revision_check_first(self):
-        self.assertEqual(self.guarded_delete('200 1\n200 0\n'), (200, 200, True))
-        argv = json.loads((self.root / 'argv.json').read_text())
-        self.assertEqual(argv, ['-q', '--fail-early', '-K', '-'])
-        sent = (self.root / 'stdin.txt').read_text()
-        first, _, second = sent.partition('\nnext\n')
-        self.assertIn('fail\n', first)
-        self.assertIn('header = "If-Match: \\"_jK2abc---\\""', first)
-        self.assertIn('url = "http://localhost/_db/zz_s36_check_a/_api/document/hades_user_mark/mark"', first)
-        self.assertNotIn('DELETE', first)
-        self.assertIn('request = "DELETE"', second)
-        self.assertIn('url = "http://localhost/_api/database/zz_s36_check_a"', second)
-        self.assertNotIn('If-Match', second)
-        for part in (first, second):
-            self.assertIn('user = "root:Zq\\"7\\\\kV"', part)
-            self.assertIn('unix-socket = "/d.sock"', part)
-
-    def test_the_guarded_delete_reports_a_changed_mark_and_a_second_connection(self):
-        self.assertEqual(self.guarded_delete('412 1\n', exit_code=22), (412, None, False))
-        self.assertEqual(self.guarded_delete('200 1\n200 1\n'), (200, 200, False))
-
-    def test_the_guarded_delete_raises_for_any_other_end_of_curl(self):
-        for reply, code in (('000 0\n', 7), ('200 1\n000 0\n', 52), ('200 1\n', 0), ('', 0), ('', 22),
-                            ('200 1\n', 22), ('200 1\n404 0\n', 22), ('200 1\n200 0\n200 0\n', 0), ('ok\nok\n', 0)):
-            with self.subTest(reply=reply, code=code), self.assertRaises(RuntimeError) as caught:
-                self.guarded_delete(reply, code)
-            self.assertNotIn('Zq', str(caught.exception))
-
-    def test_the_guarded_delete_refuses_a_bad_name_or_revision_before_curl_runs(self):
-        with mock.patch.dict(os.environ, self.env):
-            for name, rev in (('_system', '_abc'), ('zz_a/../_system', '_abc'), ('zz_a\n', '_abc'),
-                              ('zz_a', ''), ('zz_a', 'a"\nrequest = "PUT'), ('zz_a', '_abc\n')):
-                with self.subTest(name=name, rev=rev), self.assertRaises(ValueError):
-                    login.delete_if_mark_unchanged('/d.sock', SECRET, name, rev)
-        self.assertFalse((self.root / 'argv.json').exists())
-
     def ask(self, raw):
         (self.root / 'reply.txt').write_bytes(raw)
         with mock.patch.dict(os.environ, self.env):
@@ -187,12 +145,9 @@ class OverCurl(unittest.TestCase):
         fake = self.root / 'bin' / 'curl'
         fake.write_text('#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n'
                         'sys.stderr.write("> Authorization: Basic %s\\n")\nsys.exit(7)\n' % header)
-        with mock.patch.dict(os.environ, self.env):
-            for call in (lambda: login.request('/d.sock', 'root', SECRET, '/_api/version'),
-                         lambda: login.delete_if_mark_unchanged('/d.sock', SECRET, 'zz_a', '_abc')):
-                with self.assertRaisesRegex(RuntimeError, 'exit code 7') as caught:
-                    call()
-                self.assertNotIn(header, str(caught.exception))
+        with mock.patch.dict(os.environ, self.env), self.assertRaisesRegex(RuntimeError, 'exit code 7') as caught:
+            login.request('/d.sock', 'root', SECRET, '/_api/version')
+        self.assertNotIn(header, str(caught.exception))
 
     def test_the_drop_command_reads_the_list_from_the_made_file(self):
         self.reply(200)
@@ -252,6 +207,17 @@ class Peer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """A fake ArangoDB that holds one mark. It records what reached it."""
     daemon_threads = True
 
+    def __init__(self, path, handler, raw=None):
+        super().__init__(path, handler)
+        # raw: {method: the bytes to answer with}. The connection stays open after
+        # a whole answer, so that a DELETE that is sent does arrive.
+        self.raw, self.seen, self.sent_headers, self.connections = raw or {}, [], [], 0
+
+    def handle_error(self, request, client_address):
+        # A client that hangs up early is what some tests are about.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -263,15 +229,25 @@ class Peer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             pass
 
         def answer(self):
-            self.server.seen.append((self.command, self.path))
-            wanted = self.headers.get('If-Match')
-            stale = self.command == 'GET' and wanted != '"%s"' % self.server.rev
-            self.send_response(412 if stale else 200)
-            self.send_header('Content-Length', '2')
-            self.end_headers()
-            self.wfile.write(b'{}')
+            peer = self.server
+            peer.seen.append((self.command, self.path))
+            peer.sent_headers.append(self.headers)
+            raw = peer.raw.get(self.command)
+            if raw is None:
+                stale = self.command == 'GET' and self.headers.get('If-Match') != '"%s"' % peer.rev
+                raw = http_answer(412 if stale else 200, json.dumps({'_rev': peer.rev}).encode())
+            else:
+                self.close_connection = not raw.startswith(b'HTTP/1.1 ') or b'cut' in raw
+            self.wfile.write(raw)
 
         do_GET = do_DELETE = answer
+
+
+def http_answer(status, body=b'{}'):
+    """A whole HTTP answer. 204 and 304 have no body, by the HTTP rules."""
+    if status in (204, 304):
+        return b'HTTP/1.1 %d R\r\n\r\n' % status
+    return b'HTTP/1.1 %d R\r\nContent-Length: %d\r\n\r\n%s' % (status, len(body), body)
 
 
 class DropPeer(Peer):
@@ -279,6 +255,8 @@ class DropPeer(Peer):
     class Handler(Peer.Handler):
         def answer(self):
             peer = self.server
+            if self.command in peer.raw:
+                return super().answer()
             peer.seen.append((self.command, self.path))
             status, body = 404, {'error': True}
             if self.path == '/_api/database':
@@ -298,64 +276,142 @@ class DropPeer(Peer):
         do_GET = do_DELETE = answer
 
 
-@unittest.skipUnless(shutil.which('curl'), 'curl is not on PATH')
-class RealCurl(unittest.TestCase):
-    """The drop guard rests on what curl does with `next` and --fail-early."""
-    def run_against(self, rev_on_the_peer):
+class GuardedDelete(unittest.TestCase):
+    """Only an exact 200 with the mark's revision lets the DELETE go (s36)."""
+    REV = '_jK2abc---'
+    CHECK = ('GET', '/_db/zz_s36_check_a/_api/document/hades_user_mark/mark')
+
+    def run_against(self, rev_on_the_peer=REV, **raw):
+        """Return (result or RuntimeError, the peer) for one guarded delete."""
         with tempfile.TemporaryDirectory() as tmp:
-            peer = Peer(tmp + '/a.sock', Peer.Handler)
-            peer.rev, peer.seen, peer.connections = rev_on_the_peer, [], 0
-            thread = threading.Thread(target=peer.serve_forever, daemon=True)
-            thread.start()
+            peer = Peer(tmp + '/a.sock', Peer.Handler, raw)
+            peer.rev = rev_on_the_peer
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
             try:
-                got = login.delete_if_mark_unchanged(tmp + '/a.sock', SECRET, 'zz_s36_check_a', '_jK2abc---')
+                got = login.delete_if_mark_unchanged(tmp + '/a.sock', SECRET, 'zz_s36_check_a', self.REV)
+            except RuntimeError as error:
+                got = error
             finally:
                 peer.shutdown()
                 peer.server_close()
-            return got, peer.seen, peer.connections
+        # `assertNotIn` on both forms: the login travels as base64.
+        for form in ('Zq', base64.b64encode(('root:' + SECRET).encode()).decode()):
+            self.assertNotIn(form, str(got))
+        return got, peer
 
-    def test_real_curl_checks_the_revision_and_deletes_on_one_connection(self):
-        got, seen, connections = self.run_against('_jK2abc---')
+    def test_the_check_and_the_delete_go_over_one_connection(self):
+        got, peer = self.run_against()
         self.assertEqual(got, (200, 200, True))
-        self.assertEqual(seen, [('GET', '/_db/zz_s36_check_a/_api/document/hades_user_mark/mark'),
-                                ('DELETE', '/_api/database/zz_s36_check_a')])
-        self.assertEqual(connections, 1)
+        self.assertEqual(peer.seen, [self.CHECK, ('DELETE', '/_api/database/zz_s36_check_a')])
+        self.assertEqual(peer.connections, 1)
+        check, drop = peer.sent_headers
+        self.assertEqual((check['If-Match'], drop['If-Match']), ('"_jK2abc---"', None))
+        for sent in (check, drop):
+            self.assertEqual(base64.b64decode(sent['Authorization'].removeprefix('Basic ')).decode(), 'root:' + SECRET)
 
-    def test_real_curl_sends_no_delete_when_the_revision_changed(self):
-        got, seen, _ = self.run_against('_another')
+    def test_a_changed_revision_sends_no_delete(self):
+        got, peer = self.run_against('_another')
         self.assertEqual(got, (412, None, False))
-        self.assertEqual([method for method, _ in seen], ['GET'])
+        self.assertEqual(peer.seen, [self.CHECK])
 
-    def against_a_changed_mark_with_curlrc(self, line):
-        with tempfile.TemporaryDirectory() as home:
-            Path(home, '.curlrc').write_text(line + '\n')
-            with mock.patch.dict(os.environ, HOME=home, CURL_HOME=home):
-                got, seen, _ = self.run_against('_another')
-        self.assertEqual([method for method, _ in seen], ['GET'])
-        self.assertEqual(got, (412, None, False))
+    def test_every_answer_but_200_to_the_check_sends_no_delete(self):
+        for status in (201, 202, 204, 206, 301, 302, 304, 399, 401, 404, 407, 412, 500, 503):
+            with self.subTest(status=status):
+                # The body holds the right revision, so the status alone must stop it.
+                got, peer = self.run_against(GET=http_answer(status, b'{"_rev": "_jK2abc---"}'))
+                self.assertEqual(peer.seen, [self.CHECK])
+                self.assertEqual(got, (status, None, False))
 
-    def test_a_curlrc_with_parallel_does_not_send_the_delete(self):
-        self.against_a_changed_mark_with_curlrc('parallel')
+    def test_an_interim_answer_is_not_the_answer(self):
+        interim = b'HTTP/1.1 100 Continue\r\n\r\n'
+        got, peer = self.run_against(GET=interim + http_answer(412))
+        self.assertEqual((got, peer.seen), ((412, None, False), [self.CHECK]))
 
-    def test_a_curlrc_with_skip_existing_does_not_send_the_delete(self):
-        self.against_a_changed_mark_with_curlrc('skip-existing')
+    def test_no_answer_or_a_broken_one_to_the_check_sends_no_delete(self):
+        good = b'{"_rev": "_jK2abc---"}'
+        for raw in (b'', b'junk\r\n\r\n', b'HTTP/1.1 200 cut\r\nContent-Le',
+                    b'HTTP/1.1 200 cut\r\nContent-Length: 500\r\n\r\n' + good):
+            with self.subTest(raw=raw):
+                got, peer = self.run_against(GET=raw)
+                self.assertEqual(peer.seen, [self.CHECK])
+                self.assertRegex(str(got), 'check of the mark.*Nothing was dropped')
 
-    def test_the_whole_drop_command_works_over_real_curl(self):
+    def test_a_200_without_the_revision_in_its_body_sends_no_delete(self):
+        for body in (b'', b'{}', b'[]', b'null', b'no', b'\xff', b'{"_rev": null}', b'{"_rev": "_another"}',
+                     b'{"_rev": "_another", "_rev": "_jK2abc---"}', b'["_jK2abc---"]'):
+            with self.subTest(body=body):
+                got, peer = self.run_against(GET=http_answer(200, body))
+                self.assertEqual(peer.seen, [self.CHECK])
+                self.assertRegex(str(got), '200.*Nothing was dropped')
+
+    def test_a_connection_that_closes_after_the_check_gets_no_second_one(self):
+        raw = b'HTTP/1.1 200 R\r\nConnection: close\r\nContent-Length: 22\r\n\r\n{"_rev": "_jK2abc---"}'
+        got, peer = self.run_against(GET=raw)
+        self.assertEqual((peer.seen, peer.connections), ([self.CHECK], 1))
+        self.assertRegex(str(got), 'closed the connection.*Nothing was dropped')
+
+    def test_a_delete_with_another_answer_gives_its_status(self):
+        for status in (202, 401, 404, 500):
+            with self.subTest(status=status):
+                self.assertEqual(self.run_against(DELETE=http_answer(status))[0], (200, status, True))
+
+    def test_a_delete_with_no_answer_is_sent_once_and_its_outcome_is_unknown(self):
+        got, peer = self.run_against(DELETE=b'')
+        self.assertEqual([method for method, _ in peer.seen], ['GET', 'DELETE'])
+        self.assertRegex(str(got), 'DELETE.*not known')
+
+    def test_no_socket_is_an_error_that_says_nothing_was_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, 'Nothing was dropped'):
+            login.delete_if_mark_unchanged(tmp + '/none.sock', SECRET, 'zz_a', '_abc')
+
+    def test_a_bad_name_or_revision_is_refused_before_any_connection(self):
+        with mock.patch.object(login.socket, 'socket', side_effect=AssertionError('a socket was opened')):
+            for name, rev in (('_system', '_abc'), ('zz_a/../_system', '_abc'), ('zz_a\n', '_abc'),
+                              ('zz_a', ''), ('zz_a', 'a"\r\nX: "b'), ('zz_a', '_abc\n')):
+                with self.subTest(name=name, rev=rev), self.assertRaises(ValueError):
+                    login.delete_if_mark_unchanged('/d.sock', SECRET, name, rev)
+
+    def test_a_curlrc_has_no_part_in_the_drop(self):
+        for line in ('parallel', 'skip-existing'):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as home:
+                Path(home, '.curlrc').write_text(line + '\n')
+                with mock.patch.dict(os.environ, HOME=home, CURL_HOME=home):
+                    got, peer = self.run_against('_another')
+                self.assertEqual((got, peer.seen), ((412, None, False), [self.CHECK]))
+
+
+@unittest.skipUnless(shutil.which('curl'), 'curl is not on PATH')
+class RealCurl(unittest.TestCase):
+    """Every read goes through curl, so the whole command is tried with a real one."""
+    def test_the_whole_drop_command_fails_when_the_delete_does(self):
+        for raw, why in (({'DELETE': http_answer(500)}, 'DELETE answered 500'), ({'DELETE': b''}, 'not known')):
+            with self.subTest(why=why):
+                done, peer = self.drop_command(([],), raw)
+                self.assertEqual((done[0].returncode, done[0].stdout), (1, ''))
+                self.assertIn(why, done[0].stderr)
+                self.assertEqual([method for method, _ in peer.seen].count('DELETE'), 1)
+
+    def drop_command(self, runs, raw=None):
+        """Run the drop command once for each list of extra words, against one peer."""
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in (('made', 'zz_s36_check_a %s\n' % ID_A), ('password', SECRET + '\n')):
                 Path(tmp, name).write_text(text)
                 Path(tmp, name).chmod(0o600)
-            peer = DropPeer(tmp + '/a.sock', DropPeer.Handler)
-            peer.rev, peer.seen, peer.connections, peer.gone = '_jK2abc---', [], 0, False
+            peer = DropPeer(tmp + '/a.sock', DropPeer.Handler, raw)
+            peer.rev, peer.gone = '_jK2abc---', False
             threading.Thread(target=peer.serve_forever, daemon=True).start()
             try:
                 done = [subprocess.run(
                     [sys.executable, '-I', str(SCRIPT), 'drop-check-db', '--made', tmp + '/made',
                      '--name', 'zz_s36_check_a', '--password-file', tmp + '/password', '--socket', tmp + '/a.sock', *extra],
-                    capture_output=True, text=True) for extra in (['--dry-run'], [], [])]
+                    capture_output=True, text=True) for extra in runs]
             finally:
                 peer.shutdown()
                 peer.server_close()
+        return done, peer
+
+    def test_the_whole_drop_command_works_over_real_curl(self):
+        done, peer = self.drop_command((['--dry-run'], [], []))
         self.assertEqual([run.returncode for run in done], [0, 0, 0], [run.stderr for run in done])
         dry, dropped, absent = [json.loads(run.stdout) for run in done]
         self.assertEqual((dry['would_drop'], dry['dropped']), (True, False))
@@ -643,11 +699,13 @@ class Drop(unittest.TestCase):
             with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, '%d.*%s.*Nothing was dropped' % (status, why)):
                 Arango(delete_result=(status, None, False)).drop()
 
-    def test_a_curl_failure_in_the_delete_says_that_the_outcome_is_unknown(self):
+    def test_a_failure_in_the_guarded_delete_names_its_step_and_adds_no_outcome(self):
+        # Only the guarded delete knows whether the DELETE was sent, so its words stand.
         peer = Arango()
-        with self.assertRaisesRegex(RuntimeError, 'not known'):
+        with self.assertRaises(RuntimeError) as caught:
             login.drop_check_db('/d.sock', 'pw', peer.name, MADE, do=peer.do,
-                                delete=mock.Mock(side_effect=RuntimeError('curl failed')))
+                                delete=mock.Mock(side_effect=RuntimeError('Nothing was dropped.')))
+        self.assertEqual(str(caught.exception), 'Step "drop zz_s36_check_a" failed: Nothing was dropped.')
 
     def test_a_curl_failure_names_its_step(self):
         with self.assertRaisesRegex(RuntimeError, 'list the databases'):
@@ -690,14 +748,17 @@ class Encoding(unittest.TestCase):
         self.assertEqual(peer.calls, [('GET', '/_api/database'), ('GET', mark)])
 
     def test_the_guarded_delete_encodes_the_name_in_both_urls(self):
-        done = subprocess.CompletedProcess([], 0, b'200 1\n200 0\n', b'')
-        with mock.patch.object(login, '_curl', return_value=done) as curl:
-            login.delete_if_mark_unchanged('/d.sock', SECRET, self.ODD, '_abc')
-        config = curl.call_args.args[1]
-        urls = [line for line in config.splitlines() if line.startswith('url')]
-        self.assertEqual(urls, [
-            'url = "http://localhost/_db/%s/_api/document/hades_user_mark/mark"' % self.ENCODED,
-            'url = "http://localhost/_api/database/%s"' % self.ENCODED])
+        with tempfile.TemporaryDirectory() as tmp:
+            peer = Peer(tmp + '/a.sock', Peer.Handler)
+            peer.rev = '_abc'
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            try:
+                login.delete_if_mark_unchanged(tmp + '/a.sock', SECRET, self.ODD, '_abc')
+            finally:
+                peer.shutdown()
+                peer.server_close()
+        self.assertEqual(peer.seen, [('GET', '/_db/%s/_api/document/hades_user_mark/mark' % self.ENCODED),
+                                     ('DELETE', '/_api/database/%s' % self.ENCODED)])
 
 
 class Files(unittest.TestCase):
