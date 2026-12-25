@@ -48,7 +48,9 @@ over a restart. A fixed port is for a machine only you use. On a shared machine
 it leaves this open: another user's program can serve a page on that port while
 the viewer is down. That page can stay in the browser, in an open tab or as a
 service worker. Once the viewer starts, that page can use the viewer as if it were
-the viewer's own page.
+the viewer's own page. A viewer password does not close this: the browser sends the
+saved password to whatever program answers on that address, at the workstation's end
+of an ssh tunnel too, and that program can then read through the real viewer.
 
 ## Read, search, and share references
 
