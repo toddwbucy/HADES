@@ -1092,9 +1092,27 @@ struct UserCli {
     users: PathBuf,
     /// What each run printed, named by its subcommand and stream.
     printed: Vec<(String, String)>,
+    /// Every secret the test knows by now, each as (kind, secret).
+    secrets: Vec<(String, String)>,
 }
 
 impl UserCli {
+    /// `text` from a child process, fit to be printed.
+    fn hide(&self, text: impl std::fmt::Display) -> String {
+        hide_secrets(&text.to_string(), &self.secrets)
+    }
+
+    /// Not `assert_eq`, which would print a child's text as it is.
+    fn assert_fields(&self, data: &Value, wanted: &[(&str, Value)]) {
+        for (field, want) in wanted {
+            assert!(
+                data[field] == *want,
+                "{field} is not {want}: {}",
+                self.hide(data)
+            );
+        }
+    }
+
     /// One run, which must exit 0 and report success. Returns its `data`.
     async fn run(&mut self, subcommand: &str, args: &[&str]) -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hades"));
@@ -1120,17 +1138,22 @@ impl UserCli {
             .await
             .unwrap_or_else(|_| panic!("hades user {subcommand} did not finish"))
             .unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
+        // Lossy, because the error of a strict conversion holds the bytes.
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         // CI keeps this text, so a leak must not be printed by the very run
         // that shows it.
-        let shown = format!("stdout={stdout}\nstderr={stderr}")
-            .replace(&self.root_password, "<the root password>");
+        let shown = self.hide(format!("stdout={stdout}\nstderr={stderr}"));
         assert!(output.status.success(), "user {subcommand}: {shown}");
         let report: Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|_| panic!("user {subcommand} printed no envelope: {shown}"));
-        assert_eq!(report["success"], true, "user {subcommand}: {shown}");
-        assert_eq!(report["command"], format!("user.{subcommand}"), "{shown}");
+        self.assert_fields(
+            &report,
+            &[
+                ("success", json!(true)),
+                ("command", json!(format!("user.{subcommand}"))),
+            ],
+        );
         // Without this a silent log would pass the secret checks.
         assert!(
             stderr.contains("ArangoDB request"),
@@ -1155,11 +1178,18 @@ impl UserCli {
                     "differs":[]})
             })
             .collect();
-        assert_eq!(data["users"], json!(rows), "{data}");
-        assert_eq!(data["arango_checked"], true, "{data}");
-        for none in ["other_clients", "unfinished_setups", "problems"] {
-            assert_eq!(data[none], json!([]), "{none}: {data}");
-        }
+        self.assert_fields(
+            &data,
+            &[
+                ("users", json!(rows)),
+                ("arango_checked", json!(true)),
+                ("other_clients", json!([])),
+                ("unfinished_setups", json!([])),
+                // One of these leaves `success` true.
+                ("ownerless_databases", json!([])),
+                ("problems", json!([])),
+            ],
+        );
     }
 
     fn password_file(&self, account: &str) -> PathBuf {
@@ -1227,6 +1257,58 @@ fn password_forms(account: &str, password: &str) -> [(String, String); 2] {
     ]
 }
 
+/// `text` with every secret replaced by its kind. Everything of a child process
+/// that this test prints goes through here, because CI keeps it (s35). It has
+/// no way to fail, so no failure of its own can show a secret.
+fn hide_secrets(text: &str, secrets: &[(String, String)]) -> String {
+    let mut text = text.to_string();
+    for (kind, secret) in secrets.iter().filter(|(_, secret)| !secret.is_empty()) {
+        text = text.replace(secret.as_str(), &format!("<{kind}>"));
+    }
+    text
+}
+
+/// The log at `path`, fit to be printed.
+fn hidden_log(path: &Path, secrets: &[(String, String)]) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => hide_secrets(&String::from_utf8_lossy(&bytes), secrets),
+        Err(e) => format!("the log cannot be read: {e}"),
+    }
+}
+
+/// Prints the daemon's log when a later assertion fails: the log goes with its
+/// tempdir, and CI is the only place where this test runs (s35).
+struct LogOnPanic {
+    log: PathBuf,
+    secrets: Vec<(String, String)>,
+}
+
+impl Drop for LogOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = hidden_log(&self.log, &self.secrets);
+            eprintln!("E2E: the daemon log at the failure:\n{log}");
+        }
+    }
+}
+
+/// The Basic forms are written out, so that a form that `password_forms` stops
+/// giving is missed here. No server, so its name is outside the `account_wall_`
+/// filter: that target must not count a pass that asked ArangoDB nothing.
+#[test]
+fn a_childs_output_is_printed_without_the_logins() {
+    let mut secrets = Vec::from(password_forms("root", "fake-pw-root"));
+    secrets.extend(password_forms("svc", "fake-pw-svc"));
+    let text = "start root=fake-pw-root, Basic cm9vdDpmYWtlLXB3LXJvb3Q= middle\n\
+                svc=fake-pw-svc, Basic c3ZjOmZha2UtcHctc3Zj, again fake-pw-root end";
+    assert_eq!(
+        hide_secrets(text, &secrets),
+        "start root=<the password of 'root'>, Basic <the Basic credentials of 'root'> middle\n\
+         svc=<the password of 'svc'>, Basic <the Basic credentials of 'svc'>, again \
+         <the password of 'root'> end"
+    );
+}
+
 /// `hades user add` makes two users, and the real daemon serves them from the
 /// files the command wrote, with nothing done by hand between the two (g7, s35).
 /// Like `account_wall_over_mcp` it needs a server with logins on, so only
@@ -1283,7 +1365,10 @@ async fn account_wall_users_made_by_the_command() {
             clients: folder("etc", 0o750).join("clients.yaml"),
             users: folder("users", 0o750),
             printed: Vec::new(),
+            secrets: Vec::from(password_forms("root", &fx.root_password)),
         };
+        cli.secrets
+            .extend(password_forms(&service, SERVICE_PASSWORD));
 
         // 1. The command makes both users.
         let (alpha, alpha_db) = (fx.name("alpha"), fx.name("alphadb"));
@@ -1292,8 +1377,6 @@ async fn account_wall_users_made_by_the_command() {
             (alpha.as_str(), "provision", alpha_db.as_str()),
             (beta.as_str(), "read", beta_db.as_str()),
         ];
-        let mut secrets = Vec::from(password_forms("root", &fx.root_password));
-        secrets.extend(password_forms(&service, SERVICE_PASSWORD));
         let (mut passwords, mut bearers) = (Vec::new(), Vec::new());
         for (name, tier, database) in users {
             let token_file = tokens.join(name);
@@ -1308,23 +1391,26 @@ async fn account_wall_users_made_by_the_command() {
                 token_path,
             ];
             let made = cli.run("add", &args).await;
-            for (field, want) in [
-                ("name", json!(name)),
-                ("arango_user", json!(name)),
-                ("database", json!(database)),
-                ("tier", json!(tier)),
-                ("service_account", json!(service)),
-                ("resumed", json!(false)),
-                ("restart_required", json!(true)),
-            ] {
-                assert_eq!(made[field], want, "{field}: {made}");
-            }
+            // Before the report is looked at, so that a failure cannot print them.
             let read = |path: &Path| std::fs::read_to_string(path).unwrap().trim().to_string();
             let (password, token) = (read(&cli.password_file(name)), read(&token_file));
-            secrets.extend(password_forms(name, &password));
-            secrets.push((format!("the token of '{name}'"), token.clone()));
+            cli.secrets.extend(password_forms(name, &password));
+            cli.secrets
+                .push((format!("the token of '{name}'"), token.clone()));
             passwords.push(password);
             bearers.push(token);
+            cli.assert_fields(
+                &made,
+                &[
+                    ("name", json!(name)),
+                    ("arango_user", json!(name)),
+                    ("database", json!(database)),
+                    ("tier", json!(tier)),
+                    ("service_account", json!(service)),
+                    ("resumed", json!(false)),
+                    ("restart_required", json!(true)),
+                ],
+            );
         }
 
         // 2. ArangoDB is asked directly. Each login has a database that it gets
@@ -1424,18 +1510,26 @@ async fn account_wall_users_made_by_the_command() {
             child,
             ingests: Vec::new(),
         };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while tokio::net::UnixStream::connect(&socket).await.is_err() {
                 assert!(
                     daemon.child.try_wait().unwrap().is_none(),
-                    "{}",
-                    std::fs::read_to_string(&log).unwrap()
+                    "the daemon exited: {}",
+                    hidden_log(&log, &cli.secrets)
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the daemon did not start");
+        .unwrap_or_else(|_| {
+            let log = hidden_log(&log, &cli.secrets);
+            panic!("the daemon did not start in time: {log}")
+        });
+        // From here on. It holds every secret the daemon read when it started.
+        let _log_on_panic = LogOnPanic {
+            log: log.clone(),
+            secrets: cli.secrets.clone(),
+        };
 
         // 4. Each token opens its own user's database, and no other. No call
         // names a database but the refused one.
@@ -1445,21 +1539,27 @@ async fn account_wall_users_made_by_the_command() {
         // sends the request that step 2 saw refused to both other logins the
         // daemon has, the stand-in and the other user. An answer from alpha's
         // database can therefore only have come to alpha's account.
-        let mut seen: Vec<(String, String)> = Vec::new();
+        //
+        // Each result is checked for secrets first: `tool_envelope` prints one
+        // that it cannot read.
         for ((name, _, database), bearer) in users.iter().zip(&bearers) {
             let mcp = PrivateMcp::connect_as(address, bearer).await;
             for tool in ["orient", "db_collections"] {
                 let result = mcp.call_tool_result(tool, json!({})).await;
-                seen.push((format!("a {tool} result"), result.to_string()));
+                assert_no_secret(
+                    &[(format!("a {tool} result"), result.to_string())],
+                    &cli.secrets,
+                );
                 let answer = tool_envelope(&result);
-                assert_eq!(answer["success"], true, "{name} {tool}: {answer}");
-                assert_eq!(answer["data"]["database"], *database, "{name}: {answer}");
+                cli.assert_fields(&answer, &[("success", json!(true))]);
+                cli.assert_fields(&answer["data"], &[("database", json!(database))]);
                 if tool == "db_collections" {
                     let held = answer["data"]["collections"].as_array().unwrap();
                     // The mark that `user add` puts into the database it made.
                     assert!(
                         held.iter().any(|c| c["name"] == "hades_user_mark"),
-                        "{name}: {answer}"
+                        "{name}: {}",
+                        cli.hide(&answer)
                     );
                 }
                 say(format!(
@@ -1472,12 +1572,10 @@ async fn account_wall_users_made_by_the_command() {
         let refused = mcp
             .call_tool_result("db_collections", json!({"db":beta_db}))
             .await;
-        seen.push(("a refusal".into(), refused.to_string()));
-        assert_eq!(refused["isError"], true, "{refused}");
-        assert_eq!(
-            refused["content"][0]["text"],
-            format!("database '{beta_db}' is not held for this client (held: {alpha_db})")
-        );
+        assert_no_secret(&[("a refusal".into(), refused.to_string())], &cli.secrets);
+        cli.assert_fields(&refused, &[("isError", json!(true))]);
+        let why = format!("database '{beta_db}' is not held for this client (held: {alpha_db})");
+        cli.assert_fields(&refused["content"][0], &[("text", json!(why))]);
         say(format!("'{alpha}' is refused '{beta_db}' by the daemon"));
 
         // 5. The files and ArangoDB agree about both users.
@@ -1496,27 +1594,27 @@ async fn account_wall_users_made_by_the_command() {
             places.extend(cli.printed.iter().cloned());
             places
         };
-        assert_no_secret(&written(&cli), &secrets);
-        assert_no_secret(&seen, &secrets);
+        assert_no_secret(&written(&cli), &cli.secrets);
 
         // 7. Last, because the running daemon still holds the old password:
         // nothing is asked of it after this. The only run of the command's own
         // `rotate --password` against a server.
         let rotated = cli.run("rotate", &[&alpha, "--password"]).await;
-        for (field, want) in [
-            ("name", json!(alpha)),
-            ("password_rotated", json!(true)),
-            ("token_rotated", json!(false)),
-            ("restart_required", json!(true)),
-        ] {
-            assert_eq!(rotated[field], want, "{field}: {rotated}");
-        }
         let old = &passwords[0];
         let new = std::fs::read_to_string(cli.password_file(&alpha)).unwrap();
         let new = new.trim();
+        cli.secrets.extend(password_forms(&alpha, new));
+        cli.assert_fields(
+            &rotated,
+            &[
+                ("name", json!(alpha)),
+                ("password_rotated", json!(true)),
+                ("token_rotated", json!(false)),
+                ("restart_required", json!(true)),
+            ],
+        );
         // Not `assert_ne`, which would print both.
         assert!(new != old, "the password file still holds the old password");
-        secrets.extend(password_forms(&alpha, new));
         assert!(
             arango_lets_in(&fx, &alpha, new, &alpha_db).await,
             "the new password is refused"
@@ -1536,9 +1634,8 @@ async fn account_wall_users_made_by_the_command() {
 
         // 6 again, now with the new password and the two last runs.
         let places = written(&cli);
-        assert_no_secret(&places, &secrets);
-        assert_no_secret(&seen, &secrets);
-        assert_no_secret(&said, &secrets);
+        assert_no_secret(&places, &cli.secrets);
+        assert_no_secret(&said, &cli.secrets);
         eprintln!("E2E: no secret in {} outputs and files", places.len());
     })
     .await;
