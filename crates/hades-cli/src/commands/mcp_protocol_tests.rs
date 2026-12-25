@@ -428,9 +428,9 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    // 218 today. The workspace tool with the fewest texts has three, so this
-    // fails when the texts of any one of the eleven are not collected (g8).
-    assert!(texts.len() > 215, "found only {} texts", texts.len());
+    // 232 today. The workspace tool with the fewest texts has two, so this
+    // fails when the texts of any one of the fourteen are not collected (g8).
+    assert!(texts.len() > 230, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -665,7 +665,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 39);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 42);
 }
 
 #[tokio::test]
@@ -680,7 +680,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 39);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 42);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
@@ -1866,7 +1866,7 @@ fn workspace_calls() -> Vec<WorkspaceCall> {
             "workspace_create",
             "write",
             "create",
-            json!({"name": "n", "purpose": "p"}),
+            json!({"name": "n", "purpose": "p", "palette": "lab-notes", "palette_version": 2}),
         ),
         (
             "workspace_rename",
@@ -1902,6 +1902,14 @@ fn workspace_calls() -> Vec<WorkspaceCall> {
         ("workspace_discard", "write", "discard", on(json!({}))),
         ("workspace_restore", "write", "restore", on(json!({}))),
         ("workspace_delete", "decide", "delete", on(json!({}))),
+        ("workspace_palette", "read", "palette", on(json!({}))),
+        ("workspace_palette_list", "read", "palette_list", json!({})),
+        (
+            "workspace_palette_set",
+            "decide",
+            "palette_set",
+            on(json!({"palette": "lab-notes", "palette_version": 2})),
+        ),
     ]
     .into_iter()
     .map(|(tool, command, op, own)| {
@@ -2013,7 +2021,7 @@ async fn each_workspace_tool_builds_its_command() {
     table.sort();
     listed.sort();
     assert_eq!(listed, table);
-    assert_eq!(table.len(), 11);
+    assert_eq!(table.len(), 14);
 
     for (i, call) in calls.iter().enumerate() {
         let arguments = joined(&call.arguments, &json!({"db": "named_kb"}));
@@ -2092,6 +2100,147 @@ async fn a_workspace_argument_left_out_takes_its_stated_default() {
         assert_eq!(params["operation"], operation, "{tool}");
         assert_eq!(params.get("label").unwrap_or(&Value::Null), &Value::Null);
     }
+}
+
+/// The frames in full, as the daemon's document gives them. The table of every
+/// workspace tool above builds its frames from the arguments (s52).
+#[tokio::test]
+async fn each_palette_tool_builds_its_command() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let set = json!({"request_id": "r1", "workspace": WS, "palette": "lab-notes"});
+    let cases = [
+        (
+            "workspace_palette",
+            json!({"workspace": WS}),
+            json!({"command": "workspace.read", "params":
+                {"operation": {"op": "palette", "workspace": WS}}}),
+        ),
+        (
+            "workspace_palette_list",
+            json!({}),
+            json!({"command": "workspace.read", "params": {"operation": {"op": "palette_list"}}}),
+        ),
+        (
+            "workspace_palette_set",
+            joined(&set, &json!({"label": "a-model", "palette_version": 2})),
+            json!({"command": "workspace.decide", "params":
+                {"request_id": "r1", "label": "a-model", "operation":
+                    {"op": "palette_set", "workspace": WS, "palette": "lab-notes",
+                        "palette_version": 2}}}),
+        ),
+        // The newest version is the store's to find, so none is sent.
+        (
+            "workspace_palette_set",
+            set,
+            json!({"command": "workspace.decide", "params":
+                {"request_id": "r1", "label": null, "operation":
+                    {"op": "palette_set", "workspace": WS, "palette": "lab-notes"}}}),
+        ),
+    ];
+    for (i, (tool, arguments, wanted)) in cases.into_iter().enumerate() {
+        let id = 280 + i as u64;
+        let reply = call_tool_as(&router, "Bearer laptop-token", id, tool, arguments).await;
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{tool}: {reply}");
+        let frame = &recorded[i].2;
+        assert_eq!(frame, &wanted, "{tool}");
+        match serde_json::from_value::<DaemonCommand>(frame.clone()).unwrap() {
+            DaemonCommand::WorkspaceRead(request) => request.check(),
+            DaemonCommand::WorkspaceDecide(request) => request.check(),
+            other => panic!("{tool}: {other:?}"),
+        }
+        .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    }
+}
+
+/// A request is known by the hash of its JSON. A key that says "none" would give
+/// a create that is sent again across the upgrade another hash, and it would be
+/// refused as another payload (s52).
+#[tokio::test]
+async fn a_create_with_no_palette_sends_none() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let create = json!({"request_id": "r1", "name": "n"});
+    let null = joined(&create, &json!({"palette": null, "palette_version": null}));
+    for arguments in [create, null] {
+        call_tool_as(
+            &router,
+            "Bearer reader-token",
+            290,
+            "workspace_create",
+            arguments,
+        )
+        .await;
+    }
+    let recorded = fake.calls();
+    assert_eq!(recorded.len(), 2);
+    for (_, _, frame) in &recorded {
+        let operation = frame["params"]["operation"].as_object().unwrap();
+        assert_eq!(operation["op"], "create");
+        assert!(!operation.contains_key("palette"), "{frame}");
+        assert!(!operation.contains_key("palette_version"), "{frame}");
+    }
+}
+
+/// The path of every input under `schema`, at any depth: below a nested object,
+/// an array's items, a variant or a definition.
+fn input_paths(schema: &Value, at: &str, out: &mut Vec<String>) {
+    match schema {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                if key == "properties"
+                    && let Some(properties) = inner.as_object()
+                {
+                    out.extend(properties.keys().map(|name| format!("{at}/{name}")));
+                }
+                input_paths(inner, &format!("{at}/{key}"), out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                input_paths(item, at, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// No tool writes a palette: that takes the kinds and their meanings, and no
+/// input has either name (s52). The one `kinds` there is filters the entries of
+/// a workspace, and it takes only their three names.
+#[tokio::test]
+async fn no_tool_writes_a_palette() {
+    let router = router(ok_fake());
+    let body = modern_body(291, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let headers = modern_headers("2026-07-28", "tools/list", None);
+    let (status, _, value) = post(&router, &body, &headers).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+
+    let mut all = Vec::new();
+    for tool in value["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        input_paths(&tool["inputSchema"], name, &mut all);
+    }
+    // The walk goes below the top: an entry's fields are in a definition.
+    assert!(
+        all.iter()
+            .any(|path| path.starts_with("workspace_add/$defs/") && path.ends_with("/excerpt")),
+        "{all:?}"
+    );
+    let of_a_palette: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|path| path.ends_with("/kinds") || path.ends_with("/meaning"))
+        .collect();
+    assert_eq!(of_a_palette, ["workspace_state/kinds"]);
+
+    let filter = json!({"workspace": WS, "kinds": [{"label": "keepsake"}]});
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let person = "Bearer laptop-token";
+    let reply = call_tool_as(&router, person, 292, "workspace_state", filter).await;
+    assert!(fake.calls().is_empty(), "{reply}");
 }
 
 #[tokio::test]
@@ -2181,6 +2330,7 @@ async fn each_workspace_tool_is_held_to_the_callers_own_database() {
 #[test]
 fn the_workspace_texts_state_the_limits_of_the_code() {
     use hades_core::db::transaction::MAX_TRANSACTION_BYTES;
+    use hades_core::palette::MAX_PALETTES;
     use hades_core::workspace::{
         LIST_MAX, MAX_ADD, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_PURPOSE_BYTES,
         MAX_REPLY_BYTES, MAX_REQUEST_BYTES, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX,
@@ -2191,6 +2341,10 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
     let page = format!("(default {PAGE_DEFAULT}, most {PAGE_MAX})");
     for (tool, wanted) in [
         ("workspace_list", format!("At most {LIST_MAX},")),
+        (
+            "workspace_palette_list",
+            format!("holds at most {MAX_PALETTES}, and the list is always whole"),
+        ),
         ("workspace_list", reply.clone()),
         ("workspace_state", page.clone()),
         ("workspace_state", reply.clone()),
@@ -2277,17 +2431,16 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
     }
 }
 
-/// The error code and the text a caller over MCP is refused with: the tool, the
-/// real dispatcher and the real service, over a database that gives `answers`
-/// in order. `own` is the user's database in the clients file. The pool's is
-/// always `fixture`.
-async fn workspace_refusal(
+/// What a caller over MCP gets: the tool, the real dispatcher and the real
+/// service, over a database that gives `answers` in order. `own` is the user's
+/// database in the clients file. The pool's is always `fixture`.
+async fn workspace_reply(
     own: &str,
     client: &str,
     tool: &str,
     arguments: Value,
     answers: Vec<cursor_mock::Reply>,
-) -> (String, String) {
+) -> Value {
     let mock = cursor_mock::Mock::new(answers).await;
     let clients = workspace_clients(own);
     let cache = PoolCache::new(HadesConfig::with_database("endpoint_kb"), &[], Vec::new())
@@ -2307,7 +2460,18 @@ async fn workspace_refusal(
     };
     let router = workspace_router(Arc::new(dispatcher), clients);
     let token = format!("Bearer {client}-token");
-    let reply = call_tool_as(&router, &token, 270, tool, arguments).await;
+    call_tool_as(&router, &token, 270, tool, arguments).await
+}
+
+/// The error code and the text of a [`workspace_reply`] that is a refusal.
+async fn workspace_refusal(
+    own: &str,
+    client: &str,
+    tool: &str,
+    arguments: Value,
+    answers: Vec<cursor_mock::Reply>,
+) -> (String, String) {
+    let reply = workspace_reply(own, client, tool, arguments, answers).await;
     assert_eq!(reply["result"]["isError"], json!(true), "{tool}: {reply}");
     let refusal = envelope(&reply["result"]);
     let field = |name: &str| {
@@ -2317,6 +2481,76 @@ async fn workspace_refusal(
             .to_string()
     };
     (field("error_code"), field("error"))
+}
+
+/// A palette row as the database gives it.
+fn palette_row(name: &str, version: u32, default: bool) -> Value {
+    let kinds = json!([
+        {"label": "keepsake", "shown_as": "Keepsake", "color": "teal",
+            "meaning": "Kept for later.", "effect": "nothing"},
+        {"label": "cites", "shown_as": "Cites", "color": "blue",
+            "meaning": "The passage names another work.", "effect": "edge"},
+    ]);
+    json!({"palette": {"palette": name, "version": version, "kinds": kinds}, "default": default})
+}
+
+/// The list is always whole, so the largest one there can be has to pass the
+/// reply limit: 50 palettes of seven kinds, with every name at its longest and
+/// every text all quotation marks, which take four bytes each once the envelope
+/// is a string (s52). It is 551,102 bytes, about a quarter of the limit.
+#[tokio::test]
+async fn the_largest_palette_list_fits_the_reply() {
+    use hades_core::palette::{Color, Effect, Kind, MAX_KINDS, MAX_PALETTES, Palette, check};
+
+    let colors = [
+        Color::Yellow,
+        Color::Purple,
+        Color::Blue,
+        Color::Green,
+        Color::Red,
+        Color::Orange,
+        Color::Teal,
+    ];
+    assert_eq!(colors.len(), MAX_KINDS);
+    let kinds: Vec<Kind> = colors
+        .into_iter()
+        .enumerate()
+        .map(|(i, color)| Kind {
+            label: format!("{}{i}", "k".repeat(31)),
+            shown_as: "\"".repeat(40),
+            color,
+            meaning: "\"".repeat(300),
+            effect: if i == 0 {
+                Effect::Nothing
+            } else {
+                Effect::Edge
+            },
+            note_type: None,
+            relation: (i > 0).then(|| "r".repeat(64)),
+            field: None,
+        })
+        .collect();
+    let rows: Vec<Value> = (0..MAX_PALETTES as u32)
+        .map(|i| {
+            let palette = Palette {
+                palette: "n".repeat(64),
+                version: u32::MAX - i,
+                kinds: kinds.clone(),
+            };
+            check(&palette).unwrap();
+            json!({"palette": palette, "default": i == 0})
+        })
+        .collect();
+    let page = cursor_mock::Reply::page(json!({"result": rows, "hasMore": false}));
+    let tool = "workspace_palette_list";
+    let reply = workspace_reply("fixture", "reader", tool, json!({}), vec![page]).await;
+    assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+    let data = &envelope(&reply["result"])["data"];
+    let palettes = data["palettes"].as_array().unwrap();
+    assert_eq!(palettes.len(), MAX_PALETTES);
+    assert_eq!(palettes[49]["kinds"][6]["meaning"], "\"".repeat(300));
+    let bytes = serde_json::to_vec(&reply["result"]).unwrap().len();
+    assert!(bytes < MAX_RESPONSE, "{bytes} bytes");
 }
 
 /// Every refusal of the workspace operations, each from the code that makes it
@@ -2370,6 +2604,22 @@ async fn workspace_refusals() -> Vec<String> {
     let big = json!({"kind": "note", "text": "x".repeat(12_000)});
     let item = |target: &str| json!([{"kind": "item", "target": target}]);
     let size = "Maximal transaction size limit of 33554432 bytes is reached";
+    let pick = |rest: Value| joined(&write(json!({"palette": "lab-notes"})), &rest);
+    let palettes = || {
+        rows(json!([
+            palette_row("atlas", 1, false),
+            palette_row("lab-notes", 2, true),
+            palette_row("lab-notes", 1, false),
+        ]))
+    };
+    // A workspace that names a palette whose row is gone.
+    let names_a_gone_one = rows(json!([{
+        "_key": WS, "format": 1, "name": "n", "purpose": "", "discarded": false,
+        "created_by": {"name": "laptop", "role": "person", "user": "laptop"},
+        "created_at": "t0", "updated_at": "t0", "entry_seq": 0, "live_entries": 0,
+        "event_seq": 1, "last_event_hash": "h",
+        "palette": {"name": "lab-notes", "version": 7},
+    }]));
 
     // By the agent, which holds every write. (tool, arguments, answers, words)
     let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
@@ -2535,6 +2785,51 @@ async fn workspace_refusals() -> Vec<String> {
             transaction(vec![held(false, 1), rows(json!([]))]),
             "document not found: hades_ws_entries/0123456789abcdef-1",
         ),
+        // The palettes (s52).
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n", "palette": "Lab"}),
+            vec![],
+            "'palette': a palette name is 1 to 64 lowercase letters, digits and hyphens, and \
+             starts with a letter",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n", "palette_version": 2}),
+            vec![],
+            "'palette_version': a version belongs to a named palette, and this call names none",
+        ),
+        (
+            "workspace_palette",
+            json!({"workspace": "x"}),
+            vec![],
+            "a workspace id is 16 hexadecimal characters",
+        ),
+        (
+            "workspace_palette",
+            json!({"workspace": WS}),
+            vec![rows(json!([]))],
+            "document not found: hades_ws_workspaces/0123456789abcdef",
+        ),
+        (
+            "workspace_palette",
+            json!({"workspace": WS}),
+            vec![held(false, 0), rows(json!([]))],
+            "database 'fixture' holds no palette",
+        ),
+        (
+            "workspace_palette",
+            json!({"workspace": WS}),
+            vec![names_a_gone_one, palettes()],
+            "document not found: hades_schema/palette__lab-notes__7",
+        ),
+        (
+            "workspace_palette_set",
+            pick(json!({})),
+            vec![],
+            "workspace palette_set is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'.",
+        ),
         // What the credential holds.
         (
             "workspace_delete",
@@ -2571,6 +2866,36 @@ async fn workspace_refusals() -> Vec<String> {
             "one transaction holds at most 33554432 bytes of changes. \
              This delete passed that size, was refused, and erased nothing",
         ),
+        // The pick of a create is refused by the same code (s52).
+        (
+            "workspace_palette_set",
+            pick(json!({"palette": "other"})),
+            vec![palettes()],
+            "'palette': database 'fixture' holds no palette 'other'. It holds atlas version 1, \
+             lab-notes version 2, lab-notes version 1",
+        ),
+        (
+            "workspace_palette_set",
+            pick(json!({"palette_version": 3})),
+            vec![palettes()],
+            "'palette_version': database 'fixture' holds palette 'lab-notes' in version 2, 1, \
+             and not in version 3",
+        ),
+        (
+            "workspace_palette_set",
+            pick(json!({})),
+            vec![rows(json!([]))],
+            "'palette': database 'fixture' holds no palette",
+        ),
+        (
+            "workspace_palette_set",
+            pick(json!({})),
+            [palettes()]
+                .into_iter()
+                .chain(transaction(vec![held(true, 1)]))
+                .collect(),
+            "is discarded and takes no write until it is restored",
+        ),
     ];
     let mut texts = Vec::new();
     let mut conflicts = 0;
@@ -2591,8 +2916,13 @@ async fn workspace_refusals() -> Vec<String> {
         }
     }
     assert_eq!(conflicts, 2);
-    for tool in ["workspace_discard", "workspace_delete"] {
-        let (_, text) = workspace_refusal("fixture", "guest", tool, discard(), vec![]).await;
+    for tool in [
+        "workspace_discard",
+        "workspace_delete",
+        "workspace_palette_set",
+    ] {
+        // The first two take no palette and drop the name.
+        let (_, text) = workspace_refusal("fixture", "guest", tool, pick(json!({})), vec![]).await;
         assert_eq!(
             text,
             "workspace writes are held for a credential with its own database account. \
@@ -2600,7 +2930,8 @@ async fn workspace_refusals() -> Vec<String> {
         );
         texts.push(text);
         // The pool is on another database than the credential's own.
-        let (_, text) = workspace_refusal("laptop_kb", "laptop", tool, discard(), vec![]).await;
+        let (_, text) =
+            workspace_refusal("laptop_kb", "laptop", tool, pick(json!({})), vec![]).await;
         assert_eq!(
             text,
             "workspace writes land only in this credential's own database 'laptop_kb'. \

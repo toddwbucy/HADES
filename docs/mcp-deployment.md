@@ -25,6 +25,8 @@ context for the whole session, so the surface has to earn its size.
 | `task_list` / `task_show` / `task_create` / `task_update` | kanban board |
 | `kg_create` / `kg_add_node` / `kg_add_edge` | create an authored graph and add nodes or links to processed documents |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map) |
+| `workspace_palette` / `workspace_palette_list` | the kinds of mark one workspace takes, and every palette the database holds |
+| `workspace_palette_set` | give a workspace another palette, only for the credential that owns the database |
 
 Every call is serialized to the daemon frame format and routed through the
 same parse/authorize/dispatch path the Unix socket uses, under an Agent ceiling
@@ -37,7 +39,8 @@ may connect authored nodes to existing `documents` or `codebase_files` rows.
 `ingest_start` still rewrites the rows and edges its source files own; it does
 not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
-home map. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+home map. No tool writes a palette. `hades schema palette` adds one, on the
+backend host ([Palettes](declarative-schema.md#42-palettes)). The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 
 ### Create and extend a graph over MCP

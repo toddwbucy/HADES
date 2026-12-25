@@ -1468,7 +1468,7 @@
     "name": "workspace_change"
   },
   {
-    "description": "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT.",
+    "description": "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. palette names the set of kinds its marks take, as workspace_palette_list returns them, and the default of the database applies when it is absent. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1489,6 +1489,22 @@
         "name": {
           "description": "The workspace's name, 1 to 200 bytes. Spaces at its ends are dropped.",
           "type": "string"
+        },
+        "palette": {
+          "description": "A palette's name, as workspace_palette_list returns it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "palette_version": {
+          "description": "A version of that palette. The newest one held when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "purpose": {
           "description": "What the workspace is for, at most 2000 bytes. Omitted: empty.",
@@ -1647,6 +1663,97 @@
       "type": "object"
     },
     "name": "workspace_list"
+  },
+  {
+    "description": "The palette of one workspace: its name, its version and its kinds. A kind is one way to mark a passage. It has a label (the name a mark stores), shown_as (the words on the page), a color, a meaning, and an effect, which is what a commit of such a mark writes: nothing, a note (with a type when the kind names one), an edge from the document (with the kind's relation, or null when the relation is named as the passage is marked), or a field, which is one statement in the is or is_not list of a note. A workspace that names no palette has the default of its database. Refused: an id that is not a workspace of this database, and a database that holds no palette.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_palette"
+  },
+  {
+    "description": "The palettes a database holds, by name and then the newest version first, each with its kinds as workspace_palette returns them. default is true on the one a workspace gets when none is named. A database holds at most 50, and the list is always whole. A palette comes from a file applied on the backend host, and no tool writes one. The kinds of a version never change. A database with none returns an empty list.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "workspace_palette_list"
+  },
+  {
+    "description": "Changes the palette of one workspace to one the database holds. palette is its name, and palette_version its version, the newest held when absent. Entries keep what they hold. Held for the credential that owns the database, so an agent's credential is refused. Refused: a palette or a version the database does not hold, with the ones it does, and a discarded workspace. The palette the workspace already has returns changed false and leaves no event.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "palette": {
+          "description": "A palette's name, as workspace_palette_list returns it.",
+          "type": "string"
+        },
+        "palette_version": {
+          "description": "A version of that palette. The newest one held when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace",
+        "palette"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_palette_set"
   },
   {
     "description": "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT.",

@@ -38,7 +38,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   gets the database's default. `workspace.read` gains `palette` and
   `palette_list`, and `workspace.decide` gains `palette_set`, which an agent's
   credential is refused. `list`, `state` and the two receipts say the palette.
-  These are daemon operations, not MCP tools yet. See `docs/daemon-protocol.md`.
+  See `docs/daemon-protocol.md`.
+- The MCP tools `workspace_palette`, `workspace_palette_list` and
+  `workspace_palette_set` (s52), and the arguments `palette` and
+  `palette_version` of `workspace_create`. Every client that reads workspaces
+  reads the palettes. Only the credential that owns the database changes the one
+  a workspace has. No tool adds a palette or changes its kinds.
 - `db.text` (g10 step 1, s51): an Agent-tier daemon command that returns the
   stored text of a document in parts of 1,024 to 262,144 bytes. The database
   server cuts the part, so each call costs the daemon one bounded reply.

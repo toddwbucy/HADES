@@ -1551,6 +1551,16 @@ macro_rules! limit_field_doc {
         "The most rows of one page, 1 to 500 (default 100)."
     };
 }
+macro_rules! palette_field_doc {
+    () => {
+        "A palette's name, as workspace_palette_list returns it."
+    };
+}
+macro_rules! palette_version_field_doc {
+    () => {
+        "A version of that palette. The newest one held when absent."
+    };
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct WorkspaceListArgs {
@@ -1604,6 +1614,10 @@ struct WorkspaceCreateArgs {
     name: String,
     #[schemars(description = "What the workspace is for, at most 2000 bytes. Omitted: empty.")]
     purpose: Option<String>,
+    #[schemars(description = palette_field_doc!())]
+    palette: Option<String>,
+    #[schemars(description = palette_version_field_doc!())]
+    palette_version: Option<u32>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1695,6 +1709,36 @@ struct WorkspaceOnlyArgs {
     label: Option<String>,
     #[schemars(description = workspace_field_doc!())]
     workspace: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspacePaletteArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspacePaletteListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspacePaletteSetArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = palette_field_doc!())]
+    palette: String,
+    #[schemars(description = palette_version_field_doc!())]
+    palette_version: Option<u32>,
 }
 
 /// The command of a workspace write. The caller stays empty: the service layer
@@ -1916,6 +1960,15 @@ const _: () = assert!(
 const _: () = assert!(
     2 * hades_core::workspace::MAX_REPLY_BYTES <= MAX_RESPONSE,
     "a full workspace page can pass the response cap once it is escaped"
+);
+
+// A list of palettes is never cut, so its bound is that of the read behind it
+// (s52). The escaping doubles a byte at most here too. The largest list that
+// `schema palette` can build is well under the bound, and
+// `the_largest_palette_list_fits_the_reply` measures it.
+const _: () = assert!(
+    2 * hades_core::palette::MAX_READ_BYTES <= MAX_RESPONSE,
+    "a full palette list can pass the response cap once it is escaped"
 );
 
 #[tool_router]
@@ -2505,7 +2558,7 @@ impl HadesMcpServer {
     }
 
     // One tool for each workspace operation (g8). Which credential may call
-    // which is the service's to say, so every client is shown all eleven.
+    // which is the service's to say, so every client is shown all fourteen.
 
     #[tool(
         description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
@@ -2577,7 +2630,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT."
+        description = "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. palette names the set of kinds its marks take, as workspace_palette_list returns them, and the default of the database applies when it is absent. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT."
     )]
     async fn workspace_create(
         &self,
@@ -2587,8 +2640,8 @@ impl HadesMcpServer {
         let operation = WriteOp::Create {
             name: a.name,
             purpose: a.purpose.unwrap_or_default(),
-            palette: None,
-            palette_version: None,
+            palette: a.palette,
+            palette_version: a.palette_version,
         };
         self.run(
             "workspace_create",
@@ -2751,6 +2804,72 @@ impl HadesMcpServer {
         )
         .await
     }
+
+    #[tool(
+        description = "The palette of one workspace: its name, its version and its kinds. A kind is one way to mark a passage. It has a label (the name a mark stores), shown_as (the words on the page), a color, a meaning, and an effect, which is what a commit of such a mark writes: nothing, a note (with a type when the kind names one), an edge from the document (with the kind's relation, or null when the relation is named as the passage is marked), or a field, which is one statement in the is or is_not list of a note. A workspace that names no palette has the default of its database. Refused: an id that is not a workspace of this database, and a database that holds no palette."
+    )]
+    async fn workspace_palette(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspacePaletteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_palette",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::Palette {
+                    workspace: a.workspace,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The palettes a database holds, by name and then the newest version first, each with its kinds as workspace_palette returns them. default is true on the one a workspace gets when none is named. A database holds at most 50, and the list is always whole. A palette comes from a file applied on the backend host, and no tool writes one. The kinds of a version never change. A database with none returns an empty list."
+    )]
+    async fn workspace_palette_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspacePaletteListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_palette_list",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::PaletteList {},
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes the palette of one workspace to one the database holds. palette is its name, and palette_version its version, the newest held when absent. Entries keep what they hold. Held for the credential that owns the database, so an agent's credential is refused. Refused: a palette or a version the database does not hold, with the ones it does, and a discarded workspace. The palette the workspace already has returns changed false and leaves no event."
+    )]
+    async fn workspace_palette_set(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspacePaletteSetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_palette_set",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceDecide(DecideRequest {
+                request_id: a.request_id,
+                label: a.label,
+                operation: DecideOp::PaletteSet {
+                    workspace: a.workspace,
+                    palette: a.palette,
+                    palette_version: a.palette_version,
+                },
+                caller: None,
+            }),
+        )
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2807,8 +2926,10 @@ impl ServerHandler for HadesMcpServer {
              workspace_create, workspace_rename, workspace_add, workspace_change, \
              workspace_remove, workspace_discard and workspace_restore write it, for a \
              credential with its own database account and for an agent of one. \
-             workspace_delete is held for the credential that owns the database. Each write \
-             is recorded with the credential that made it and the user it acts for. An \
+             workspace_delete is held for the credential that owns the database. \
+             workspace_palette and workspace_palette_list read the kinds of mark a workspace \
+             takes. workspace_palette_set is held for the credential that owns the database. \
+             Each write is recorded with the credential that made it and the user it acts for. An \
              agent's credential writes workspaces only: task_create, task_update and every \
              provisioning tool are refused to it.\n\n\
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
@@ -4685,7 +4806,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 39);
+        assert_eq!(listed.len(), 42);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -4749,6 +4870,9 @@ mod tests {
                 "workspace_discard",
                 "workspace_history",
                 "workspace_list",
+                "workspace_palette",
+                "workspace_palette_list",
+                "workspace_palette_set",
                 "workspace_remove",
                 "workspace_rename",
                 "workspace_restore",
@@ -5080,7 +5204,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 42);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

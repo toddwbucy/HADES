@@ -23,7 +23,7 @@ pub(crate) const COLLECTION: &str = "hades_schema";
 const COLLECTION_NOT_FOUND: u32 = 1203;
 /// One answer that carries stored rows. The largest list there can be is under
 /// 400 KiB, so only a row that no apply wrote reaches this.
-const MAX_READ_BYTES: usize = 1024 * 1024;
+pub const MAX_READ_BYTES: usize = 1024 * 1024;
 const SERVER_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The palette rows, each in the shape of [`Held`]. The limit is one row over
