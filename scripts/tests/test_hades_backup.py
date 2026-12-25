@@ -1315,7 +1315,7 @@ class TrustTest(BackupTest):
         self.assertEqual(self.written(), [])
 
     def test_runs_and_export_must_be_private(self):
-        for name in ("runs", "export"):
+        for name in ("runs", "export", "unfinished-restores"):
             folder = self.fx.backup_dir / name
             folder.mkdir()
             folder.chmod(0o770)
@@ -2814,37 +2814,99 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(self.fx.grants()[("a b c%", "alpha_check")], "none")
         self.assertIn(("PUT", "/_api/user/a%20b%20c%25/database/alpha_check"), self.writes())
 
-    def test_an_account_that_no_request_can_name_stops_the_restore(self):
-        for name in ("", ".", "..", "a/b", "a\nb", "a\x00b", "a\x7fb", "a\ud800"):
+    BAD_NAMES = ("", ".", "..", "a/b", "a\nb", "a\x00b", "a\x7fb", "a\ud800")
+
+    def test_an_account_that_no_request_can_name_is_refused_before_any_write(self):
+        for name in self.BAD_NAMES:
             with self.subTest(name=name):
                 self.fx = self.fixture()
                 self.fx.users[name] = None
                 done = self.restore()
-                text = self.error(done)
-                self.assertTrue(text.startswith(f"'alpha_check' could not be closed to {name!r}: "), text)
-                self.assertIn(f"the account name {name!r} cannot be used in a request", text)
-                self.assertNotIn("\n", text)
-                # Nothing was sent for it, and the others still got their grant.
-                about = [(r["method"], r["path"]) for r in self.fx.requests() if r["path"].startswith("/_api/user/")]
-                self.assertEqual(about, [("PUT", "/_api/user/hades/database/alpha_check"),
-                                         ("PUT", "/_api/user/laptop/database/alpha_check")])
-                self.assertEqual(self.writes(), [self.CREATE, *about])
-                self.assertEqual(self.fx.grants(), {("hades", "alpha_check"): "none",
-                                                    ("laptop", "alpha_check"): "none"})
-                self.assert_copy_is_left(text, closed=False)
-                self.assertEqual(self.loads(), [])
-                self.assertEqual(self.fx.databases()["alpha_check"], {"collections": {}, "graphs": []})
-                self.assertNotIn("closed_to", self.fx.data(done))
-                for secret in (self.fx.root_password, self.fx.password):
-                    self.assertFalse(secret in done.stdout + done.stderr, "a password was printed")
+                self.assert_untouched(done, f"the account name {name!r} cannot be used in a request")
+                self.assertNotIn("\n", self.fx.data(done)["refused"])
+                # A refusal leaves no empty copy for a person to remove.
+                self.assertNotIn("alpha_check", self.fx.databases())
+                self.assertEqual(self.marks(), [])
 
     def test_every_account_that_no_request_can_name_is_told(self):
         self.fx.users.update({"..": None, "a/b": None})
-        text = self.error(self.restore())
-        self.assertIn("'alpha_check' could not be closed to '..', 'a/b': ", text)
-        self.assertEqual(self.fx.grants(), {("hades", "alpha_check"): "none", ("laptop", "alpha_check"): "none"})
-        self.assert_copy_is_left(text, closed=False)
-        self.assertEqual(self.loads(), [])
+        done = self.restore()
+        self.assert_untouched(done, "the account name '..' cannot be used in a request")
+        self.assertIn("the account name 'a/b' cannot be used in a request", self.fx.data(done)["refused"])
+
+    def after(self, tool, part, act):
+        """Do something as soon as one part of the script has done its work."""
+        real = getattr(tool, part)
+
+        def call(*args, **options):
+            result = real(*args, **options)
+            act()
+            return result
+        return mock.patch.object(tool, part, call)
+
+    def test_a_bad_account_made_after_the_check_stops_the_restore(self):
+        for name in self.BAD_NAMES:
+            with self.subTest(name=name):
+                self.fx = self.fixture()
+                tool = load_tool()
+                with self.after(tool, "create_copy", lambda: self.fx.users.update({name: None})):
+                    done = self.restore(tool=tool)
+                text = self.error(done)
+                self.assertTrue(text.startswith(f"'alpha_check' could not be closed to {name!r}: "), text)
+                self.assertNotIn("\n", text)
+                # Nothing was sent for it, and the others still got their grant.
+                self.assertEqual(self.writes(), [self.CREATE, ("PUT", "/_api/user/hades/database/alpha_check"),
+                                                 ("PUT", "/_api/user/laptop/database/alpha_check")])
+                self.assert_copy_is_left(text, closed=False)
+                self.assertEqual(self.loads(), [])
+
+    def test_an_account_made_during_the_load_is_closed_out_too(self):
+        tool = load_tool()
+        self.fx.grant_map[("guest", "*")] = "rw"
+        with self.after(tool, "load_dump", lambda: self.fx.users.update({"guest": None})):
+            done = self.restore(tool=tool)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.fx.grants()[("guest", "alpha_check")], "none")
+        self.assertEqual(self.fx.data(done)["closed_to"], ["guest", "hades", "laptop"])
+        # Only the new one is asked for again.
+        self.assertEqual(self.writes()[-1], ("PUT", "/_api/user/guest/database/alpha_check"))
+        self.assertEqual(self.writes().count(("PUT", "/_api/user/hades/database/alpha_check")), 1)
+
+    def test_a_late_account_that_cannot_be_closed_out_fails_the_restore(self):
+        tool = load_tool()
+        self.fx.grant_map[("guest", "*")] = "rw"
+        self.fx.ignored_grants.add(("guest", "alpha_check"))
+        with self.after(tool, "load_dump", lambda: self.fx.users.update({"guest": None})):
+            text = self.error(self.restore(tool=tool))
+        self.assertIn("ArangoDB did not confirm that 'alpha_check' is closed to 'guest'", text)
+        self.assertIn("It is loaded and is not confirmed as closed to 'guest'", text)
+        self.assertNotIn("is closed to every account but", text)
+        self.assertEqual(self.marks(), ["alpha_check"])
+
+    def test_a_list_of_accounts_that_fails_after_the_load_fails_the_restore(self):
+        tool = load_tool()
+        broken = {("GET", "/_api/user"): (500, {})}
+        with self.after(tool, "load_dump", lambda: self.fx.forced.update(broken)):
+            text = self.error(self.restore(tool=tool))
+        self.assertIn("is closed to every account but root and hades_backup", text)
+        self.assertIn("an account made after the load began was not looked for", text)
+
+    def test_only_an_account_that_init_account_made_keeps_its_access(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        for extra in ({}, {"made_by": "somebody"}, None, "hades-backup"):
+            with self.subTest(extra=extra):
+                self.fx.extras["hades_backup"] = extra
+                done = self.restore()
+                self.assert_untouched(done, "HADES_BACKUP_USER")
+                self.assertIn("was not made by init-account", self.fx.data(done)["refused"])
+        self.fx.extras["hades_backup"] = {"made_by": "hades-backup"}
+        self.fx.env["HADES_BACKUP_USER"] = "laptop"
+        self.assert_untouched(self.restore(), "the account laptop")
+        self.assertNotIn("alpha_check", self.fx.databases())
+
+    def marks(self):
+        folder = self.fx.backup_dir / "unfinished-restores"
+        return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
 
     def test_restore_onto_a_name_that_exists_changes_nothing(self):
         done = self.restore(as_name="beta_kb")
@@ -3123,10 +3185,16 @@ class RestoreTest(RootCommandTest):
                                          (200, {"result": [{"user": "root"}, {"name": "laptop"}]}),
                                          (200, {"result": [{"user": "hades"}, {"user": "laptop"}]}))):
             with self.subTest(answer=answer):
+                self.fx = self.fixture()
                 self.fx.forced[("GET", "/_api/user")] = answer
-                text = self.error(self.restore(as_name=f"alpha_check{number}"))
-                self.assertIn(f"'alpha_check{number}'", text)
-                self.assertIn("was not closed to every account", text)
+                self.assert_untouched(self.restore(), "ArangoDB")
+                # The same when it was good before the create.
+                del self.fx.forced[("GET", "/_api/user")]
+                tool = load_tool()
+                broken = {("GET", "/_api/user"): answer}
+                with self.after(tool, "create_copy", lambda: self.fx.forced.update(broken)):
+                    text = self.error(self.restore(tool=tool))
+                self.assert_copy_is_left(text, closed=False)
                 self.assertEqual(self.loads(), [])
 
     def test_a_count_that_differs_fails_and_leaves_the_copy_closed(self):
@@ -3290,20 +3358,66 @@ class RestoreTest(RootCommandTest):
         self.assert_copy_is_left(text)
         self.assertEqual(self.fx.running(), [])
 
-    def test_a_stopped_restore_names_the_copy(self):
+    def hanging(self):
+        """A restore whose load does not end, started as its own process."""
         self.fx.plan("alpha_check", "hang")
-        self.assertEqual(self.fx.run("run").returncode, 0)
+        if not (self.fx.backup_dir / "runs").exists():
+            self.assertEqual(self.fx.run("run").returncode, 0)
         process = self.fx.start("restore", "--database", "alpha_kb", "--as", "alpha_check",
                                 "--root-password-file", str(self.fx.root_password_file))
-        with process:
-            deadline = time.monotonic() + 30
-            while len(self.fx.running()) < 2 and time.monotonic() < deadline:
-                time.sleep(0.02)
-            process.send_signal(signal.SIGTERM)
-            stdout, stderr = process.communicate(timeout=30)
+        deadline = time.monotonic() + 30
+        while len(self.fx.running()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return process
+
+    def hangup(self, action):
+        """What a child inherits for SIGHUP: nohup leaves it ignored."""
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, action))
+
+    def assert_stopped(self, process):
+        stdout, stderr = process.communicate(timeout=30)
         text = self.error(subprocess.CompletedProcess([], process.returncode, stdout, stderr))
         self.assertIn("stopped before it finished", text)
         self.assert_copy_is_left(text)
+        self.assertEqual(self.fx.running(), [])
+        self.assertEqual(self.marks(), ["alpha_check"])
+
+    def test_a_stopped_restore_names_the_copy(self):
+        self.hangup(signal.SIG_DFL)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                self.fx = self.fixture()
+                with self.hanging() as process:
+                    process.send_signal(number)
+                    self.assert_stopped(process)
+
+    def test_a_second_hangup_does_not_cut_the_clearing_up_short(self):
+        # A closed terminal can send two: one from the shell, one from the kernel.
+        self.hangup(signal.SIG_DFL)
+        with self.hanging() as process:
+            for _ in range(20):
+                process.send_signal(signal.SIGHUP)
+            self.assert_stopped(process)
+
+    def test_a_restore_under_nohup_goes_on_after_a_hangup(self):
+        self.hangup(signal.SIG_IGN)
+        with self.hanging() as process:
+            process.send_signal(signal.SIGHUP)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=1)
+            self.assertEqual(len(self.fx.running()), 2)
+            process.send_signal(signal.SIGTERM)
+            self.assert_stopped(process)
+
+    def test_a_hangup_is_told_on_stdout_when_the_terminal_is_gone(self):
+        self.hangup(signal.SIG_DFL)
+        with self.hanging() as process:
+            process.stderr.close()
+            process.send_signal(signal.SIGHUP)
+            stdout = process.stdout.read()
+            process.wait(timeout=30)
+        self.assertEqual(process.returncode, 1)
+        self.assert_copy_is_left(json.loads(stdout)["data"]["error"])
         self.assertEqual(self.fx.running(), [])
 
     def test_restore_needs_the_root_password(self):
@@ -3348,6 +3462,208 @@ class RestoreTest(RootCommandTest):
         self.assertEqual(sorted(self.fx.databases()),
                          ["alpha_kb", "beta_kb", "copy0", "copy1", "copy2", "copy3", "copy9"])
         self.assertLessEqual({r["method"] for r in self.fx.requests()}, {"GET", "POST", "PUT", "PATCH"})
+
+
+class UnfinishedTest(RootCommandTest):
+    """A copy that no comparison has passed never takes the place of a good backup (s33)."""
+
+    def restore(self, *extra, as_name="alpha_kb"):
+        return self.fx.run("restore", "--database", "alpha_kb", "--as", as_name,
+                           "--root-password-file", str(self.fx.root_password_file), *extra)
+
+    def drop(self, name):
+        """As a person does by hand. The script never does."""
+        with self.fx.lock:
+            databases = self.fx.databases()
+            del databases[name]
+            self.fx.write_state("databases.json", databases)
+
+    def lost(self):
+        """alpha_kb was backed up, and then it was lost. Returns its one good backup."""
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.drop("alpha_kb")
+        return self.fx.latest("alpha_kb")
+
+    def mark(self, name="alpha_kb"):
+        return self.fx.backup_dir / "unfinished-restores" / name
+
+    def good(self, name="alpha_kb"):
+        return sorted(p for p in self.fx.backup_dir.glob(f"runs/*/{name}"))
+
+    def assert_run_leaves(self, backup):
+        """The next run fails, says why, and leaves the good backup and its export."""
+        export = (self.fx.backup_dir / "export" / "alpha_kb" / "manifest.json").read_text()
+        before, dumps = self.good("beta_kb"), len(self.dumps())
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        result = self.status()["databases"]["alpha_kb"]
+        self.assertIs(result["ok"], False)
+        self.assertIn("restore into 'alpha_kb' did not finish", result["error"])
+        self.assertIn(str(self.mark()), result["error"])
+        self.assertIs(self.status()["databases"]["beta_kb"]["ok"], True)
+        self.assertEqual(self.good(), [backup])
+        self.assertEqual((self.fx.backup_dir / "export" / "alpha_kb" / "manifest.json").read_text(), export)
+        self.assertNotIn("alpha_kb", [c["argv"][c["argv"].index("--server.database") + 1]
+                                      for c in self.dumps()[dumps:]])
+        # The same date: the older backup of beta_kb did go, so this one would have.
+        self.assertEqual([p.exists() for p in before], [False])
+
+    def assert_second_try_is_whole(self, backup):
+        self.drop("alpha_kb")
+        self.fx.plan("alpha_kb", "ok")
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.fx.data(done)["run"], backup.parent.name)
+        self.assertEqual(self.fx.data(done)["collections"]["notes"], {"expected": 2, "found": 2})
+        self.assertFalse(self.mark().exists())
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertIs(self.status()["databases"]["alpha_kb"]["ok"], True)
+
+    def test_a_failed_copy_under_the_old_name_replaces_no_backup(self):
+        for outcome in ("fail", "short"):
+            with self.subTest(outcome=outcome):
+                self.fx = self.fixture()
+                backup = self.lost()
+                self.fx.plan("alpha_kb", outcome)
+                done = self.restore()
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("each run counts it as failed", done.stderr)
+                info = self.mark().stat()
+                self.assertEqual((stat.S_IMODE(info.st_mode), stat.S_IMODE(self.mark().parent.stat().st_mode)),
+                                 (0o600, 0o700))
+                self.fx.plan("alpha_kb", "ok")      # the dump would work
+                self.assert_run_leaves(backup)
+                self.assert_second_try_is_whole(backup)
+
+    def test_a_restore_killed_before_the_load_replaces_no_backup(self):
+        backup = self.lost()
+        path = ("PUT", "/_api/user/hades/database/alpha_kb")
+        started = []
+
+        def kill():
+            started[0].kill()
+            started[0].wait()
+
+        self.fx.on_request[path] = kill
+        self.fx.unanswered.add(path)
+        with self.fx.lock:      # no request is worked on before the process is known here
+            started.append(self.fx.start("restore", "--database", "alpha_kb", "--as", "alpha_kb",
+                                         "--root-password-file", str(self.fx.root_password_file)))
+        with started[0] as process:
+            process.communicate(timeout=30)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertEqual((self.fx.databases()["alpha_kb"], self.loads()), ({"collections": {}, "graphs": []}, []))
+        self.fx.on_request.clear()
+        self.fx.unanswered.clear()
+        self.assert_run_leaves(backup)
+        self.assert_second_try_is_whole(backup)
+
+    def test_nothing_of_an_unfinished_name_is_pruned(self):
+        backup = self.lost()
+        today = datetime.now(timezone.utc)
+        kept = [self.add_backup("alpha_kb", today - timedelta(days=days)) for days in range(1, 40)]
+        failed = self.add_backup("alpha_kb", today - timedelta(days=50), ok=False)
+        self.fx.plan("alpha_kb", "short")
+        self.assertEqual(self.restore("--run", backup.parent.name).returncode, 1)
+        self.fx.plan("alpha_kb", "ok")
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertEqual([p for p in (backup, *kept, failed) if not p.exists()], [])
+
+    def test_a_clean_restore_leaves_no_mark(self):
+        backup = self.lost()
+        done = self.restore()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(list(self.mark().parent.iterdir()), [])
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.assertNotEqual(self.good(), [backup])      # a proven copy is backed up as any database
+
+    def test_a_mark_goes_when_its_database_is_gone(self):
+        self.lost()
+        self.fx.plan("alpha_check", "fail")
+        self.assertEqual(self.restore(as_name="alpha_check").returncode, 1)
+        self.assertTrue(self.mark("alpha_check").exists())
+        self.drop("alpha_check")
+        done = self.fx.run("run")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.mark("alpha_check").exists())
+        self.assertNotIn("alpha_check", self.status()["databases"])
+
+    def test_a_mark_that_cannot_be_removed_fails_the_run(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        self.mark("gone_kb").mkdir(parents=True, mode=0o700)
+        self.mark().parent.chmod(0o700)
+        self.assertEqual(self.fx.run("run").returncode, 1)
+        self.assertIn("unfinished-restores/gone_kb: ", self.status()["prune_errors"][0])
+
+    def test_a_person_who_keeps_the_copy_removes_the_mark(self):
+        self.lost()
+        self.fx.plan("alpha_kb", "short")
+        self.assertEqual(self.restore().returncode, 1)
+        self.fx.plan("alpha_kb", "ok")
+        self.mark().unlink()
+        self.assertEqual(self.fx.run("run").returncode, 0)
+
+    def test_a_restore_that_made_nothing_leaves_no_mark(self):
+        self.lost()
+        self.fx.forced[("POST", "/_api/database")] = (409, {})
+        self.assertEqual(self.restore().returncode, 2)
+        self.assertEqual(list(self.mark().parent.iterdir()), [])
+
+    def test_a_refused_second_restore_leaves_the_mark(self):
+        self.lost()
+        self.fx.plan("alpha_kb", "fail")
+        self.assertEqual(self.restore().returncode, 1)
+        self.assertEqual(self.restore().returncode, 2)      # the name exists
+        self.assertTrue(self.mark().exists())
+
+    def test_a_mark_that_cannot_be_written_stops_the_restore_before_the_create(self):
+        self.lost()
+        self.mark().mkdir(parents=True, mode=0o700)
+        self.mark().parent.chmod(0o700)
+        self.assert_untouched(self.restore(), "unfinished-restores")
+
+    def test_a_mark_that_stays_after_a_clean_restore_is_told(self):
+        self.lost()
+        tool = load_tool()
+        with mock.patch.object(tool, "clear_mark", side_effect=OSError(errno.EIO, "a fake fault")):
+            text = self.error(self.run_here(tool, "restore", "--database", "alpha_kb", "--as", "alpha_kb",
+                                            "--root-password-file", str(self.fx.root_password_file)))
+        self.assertIn("'alpha_kb' is restored and matches the backup", text)
+        self.assertIn(str(self.mark()), text)
+        self.assertNotIn("removes it by hand", text)
+
+    def test_a_run_that_meets_a_restore_says_so_and_the_check_goes_by_age(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        before = self.status()
+        self.fx.plan("alpha_check", "hang")
+        with self.fx.start("restore", "--database", "alpha_kb", "--as", "alpha_check",
+                           "--root-password-file", str(self.fx.root_password_file)) as process:
+            deadline = time.monotonic() + 30
+            while len(self.fx.running()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            skipped = self.fx.run("run")
+            second = self.restore(as_name="alpha_other")
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=30)
+        self.assertEqual(skipped.returncode, 2, skipped.stdout)
+        self.assertIn("a restore is going on", self.fx.data(skipped)["refused"])
+        self.assertEqual(second.returncode, 2)
+        self.assertIn("a restore is going on", self.fx.data(second)["refused"])
+        self.assertNotIn("alpha_other", self.fx.databases())
+        # The skipped run left no record, so only the age can speak, and it does.
+        self.assertEqual(self.status(), before)
+        self.assertEqual(self.fx.run("check").returncode, 0)
+        old = datetime.now(timezone.utc) - timedelta(hours=37)
+        for name in ("alpha_kb", "beta_kb"):
+            self.date(self.fx.latest(name), old)
+        late = self.fx.run("check")
+        self.assertEqual((late.returncode, self.fx.data(late)["stale"]), (1, ["alpha_kb", "beta_kb"]))
+
+    def test_a_restore_that_meets_a_run_is_refused(self):
+        self.assertEqual(self.fx.run("run").returncode, 0)
+        with open(self.fx.backup_dir / ".lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_untouched(self.restore(as_name="alpha_check"), "another run holds the lock")
 
 
 class InitAccountTest(RootCommandTest):

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Callable
 from unittest import mock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -264,6 +265,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             known = fx.users.get(user)
             if scheme != "Basic" or known is None or known != password:
                 return self.answer(401, {"errorMessage": "not authorized to execute this request"})
+            arrived = fx.on_request.get((self.command, self.path))
+            if arrived is not None:
+                arrived()
             forced = fx.forced.get((self.command, self.path))
             if forced is not None:
                 return self.answer(*forced)
@@ -374,11 +378,13 @@ class Fixture:
         self.grant_map: dict[tuple[str, str], str] = {}
         self.request_log: list[dict] = []
         # The `extra` of an account, for those that have one.
-        self.extras: dict[str, object] = {}
+        self.extras: dict[str, object] = {"hades_backup": {"made_by": "hades-backup"}}
         # What the server says to one method and path in place of its real answer,
         # as (status, body), and the calls it carries out but never answers.
         self.forced: dict[tuple[str, str], tuple[int, dict]] = {}
         self.unanswered: set[tuple[str, str]] = set()
+        # What a test does when a call arrives, before the server works on it.
+        self.on_request: dict[tuple[str, str], Callable[[], None]] = {}
         # Grants, as (account, database), that it says it set and does not.
         self.ignored_grants: set[tuple[str, str]] = set()
         self.lock = threading.RLock()

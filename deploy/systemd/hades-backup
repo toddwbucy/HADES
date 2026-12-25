@@ -17,6 +17,9 @@ All of it runs as root, so these rules hold everywhere below:
 - The folder that was checked is the folder that is changed. open_checked()
   looks at every folder from / down, and each create, rename and removal then
   goes through the open descriptor, never by a path and never through a link.
+- A copy that no comparison has passed is no database to back up. restore marks
+  its target in the backup folder before it makes it, and takes the mark away
+  after a clean comparison. run backs up no name with a mark, and says so.
 - Only init-account and restore change anything on the server. init-account sets
   one account's password and grants. restore writes into a database that it made
   in the same call, and into no other.
@@ -30,7 +33,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
 import gzip
@@ -66,6 +69,9 @@ INSERT_MARKER = 2300
 NOT_FINISHED = "the run did not finish"
 # The files of a run folder. Everything else in it is a backup or a stranger's.
 RUN_FILES = {"run.json", ".run.json.tmp"}
+# One file for each restore whose copy has not passed its comparison, under the
+# name of the copy (s33). A run does not back such a copy up.
+MARKS = "unfinished-restores"
 # A short password could be a piece of an ordinary word, and redact() would then
 # damage a manifest and show the password by what is missing (s33).
 SHORTEST_PASSWORD = 16
@@ -140,7 +146,15 @@ def mask(value):
 
 
 def log(text: str) -> None:
-    print(redact(text), file=sys.stderr, flush=True)
+    # A closed terminal takes no text. That must not stop the clearing up, or the
+    # envelope on stdout, which may go to a file (s33).
+    try:
+        print(redact(text), file=sys.stderr, flush=True)
+    except OSError:
+        # What is still in the buffer would fail again at the exit, and Python
+        # would then change the exit code.
+        with open(os.devnull, "wb") as nowhere:
+            os.dup2(nowhere.fileno(), sys.stderr.fileno())
 
 
 def describe(error: BaseException) -> str:
@@ -1291,6 +1305,56 @@ def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     return True, {"out": str(out), **manifest}
 
 
+# --- marks of unfinished restores -------------------------------------------
+
+# Without them a run would take a copy that is loaded in part for the database of
+# that name, count its dump as a good backup, and prune the real one (s33).
+
+def mark_path(cfg: Config, database: str) -> Path:
+    return cfg.dir / MARKS / safe_name(database)
+
+
+def set_mark(cfg: Config, database: str, backup: Backup) -> None:
+    """Mark a restore as begun. On disk before the copy is made, or Refused."""
+    path = mark_path(cfg, database)
+    try:
+        with open_checked(cfg.dir) as (_, folder):
+            make_folder(folder, MARKS)
+            # Or a power loss could take the new folder with the mark in it.
+            os.fsync(folder)
+        write_json(path, {"format": "hades-backup-mark/1", "restored_as": database, "from_database": backup.database,
+                          "from_run": backup.run, "started": stamp(now())})
+    except (OSError, Refused) as error:
+        raise Refused(f"the restore cannot be marked as begun in {path}, so nothing was made: "
+                      f"{describe(error)}") from None
+
+
+def clear_mark(cfg: Config, database: str) -> None:
+    path = mark_path(cfg, database)
+    with open_checked(path.parent) as (_, folder):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path.name, dir_fd=folder)
+        os.fsync(folder)
+
+
+def marked(cfg: Config) -> set[str]:
+    """The databases that a restore made, or was about to make, and did not prove."""
+    try:
+        with open_checked(cfg.dir / MARKS) as (_, folder):
+            # A dot starts only what a killed write left, and that restore had made nothing yet.
+            return {unquote(name) for name in os.listdir(folder) if not name.startswith(".")}
+    except FileNotFoundError:
+        return set()        # no restore was ever made
+
+
+def clear_gone_marks(cfg: Config, status: dict, unproven: set[str], existing: set[str]) -> None:
+    """A copy that a person removed needs its mark no more."""
+    for database in sorted(unproven - existing):
+        with recorded(status, f"{MARKS}/{safe_name(database)}"):
+            clear_mark(cfg, database)
+            log(f"{database!r}: the unfinished restore is gone, and so is its mark")
+
+
 # --- old backups ------------------------------------------------------------
 
 def failed_backups(items: list[Backup]) -> list[Backup]:
@@ -1398,18 +1462,22 @@ def delete_empty_runs(cfg: Config, status: dict, run: str) -> None:
                     remove_tree(runs, name)
 
 
-def prune_failed(cfg: Config, status: dict) -> None:
+def prune_failed(cfg: Config, status: dict, unproven: set[str]) -> None:
     """Before a run: delete what failed runs left, the last one's too (s33).
 
-    One dump that filled the disk would otherwise make every later run refuse for
+    Nothing is deleted under a name with an unfinished restore. One dump that filled the disk would otherwise make every later run refuse for
     want of space. The run folders stay until this run has one of its own.
     """
     with recorded(status, "runs"):
-        delete_backups(cfg, status, failed_backups(backups(cfg)))
+        delete_backups(cfg, status, [b for b in failed_backups(backups(cfg)) if b.database not in unproven])
 
 
-def prune_old(cfg: Config, status: dict, run: str, existing: set[str]) -> None:
-    """After the dumps: delete what the plan names, and what is empty then."""
+def prune_old(cfg: Config, status: dict, run: str, existing: set[str], unproven: set[str]) -> None:
+    """After the dumps: delete what the plan names, and what is empty then.
+
+    `unproven` holds the names with an unfinished restore. Their backups may be
+    all that is left of the real database, so every one of them stays (s33).
+    """
     with recorded(status, "runs"):
         found = backups(cfg)
         # A failed backup of this run stays for a look, also when a clock that ran
@@ -1421,6 +1489,7 @@ def prune_old(cfg: Config, status: dict, run: str, existing: set[str]) -> None:
                 with recorded(status, f"runs/{backup.run}/{backup.path.name}"):
                     raise FolderError("its manifest cannot be used, so it is left alone")
         doomed = plan_prune(items, existing, now(), cfg.keep_daily, cfg.keep_weekly, cfg.keep_gone_days)
+        doomed = [b for b in doomed if b.database not in unproven]
         for database in sorted({b.database for b in doomed if b.ok} - existing
                                - {b.database for b in items if b not in doomed}):
             # The export first. Its backups are what makes the next run try again,
@@ -1452,7 +1521,7 @@ def check_folder(cfg: Config) -> Config:
             info = os.fstat(folder)
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise Refused(f"{about} must be owned by the user running this script, with mode 0700")
-            for name in ("runs", "export"):
+            for name in ("runs", "export", MARKS):
                 try:
                     # Files would land, and old ones be deleted, wherever a link points.
                     with open_folder(folder, name):
@@ -1481,8 +1550,11 @@ def make_folder(parent: int, name: str) -> None:
 
 
 @contextlib.contextmanager
-def hold_lock(cfg: Config) -> Iterator[None]:
-    """One run at a time. The kernel frees the lock however the holder ends."""
+def hold_lock(cfg: Config, holder: str = "run") -> Iterator[None]:
+    """One run or restore at a time. The kernel frees the lock however the holder ends.
+
+    A run beside a restore could prune the backup that is being loaded (s33).
+    """
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     with open_checked(cfg.dir) as (_, folder):
         handle = os.open(".lock", flags, 0o600, dir_fd=folder)
@@ -1490,7 +1562,13 @@ def hold_lock(cfg: Config) -> Iterator[None]:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if os.pread(handle, 16, 0) == b"restore":
+                raise Refused(f"a restore is going on and holds the lock in {cfg.dir}") from None
             raise Refused(f"another run holds the lock in {cfg.dir}") from None
+        # Only for the text above, so a full disk must not stop anybody here.
+        with contextlib.suppress(OSError):
+            os.ftruncate(handle, 0)
+            os.pwrite(handle, holder.encode("ascii"), 0)
         yield
     finally:
         os.close(handle)
@@ -1584,11 +1662,21 @@ def try_export(cfg: Config, database: str, run: Path) -> dict:
     return {"export_ok": True}
 
 
+def skip_unproven(cfg: Config, database: str) -> dict:
+    """The line in the status of a database with the mark of an unfinished restore."""
+    error = (f"a restore into {database!r} did not finish or did not match its backup, so it is not backed up, "
+             "and its older backups stay. A person removes that database, or looks at it, keeps it "
+             f"and removes the file {mark_path(cfg, database)}")
+    log(f"{database!r}: failed: {error}")
+    return {"ok": False, "error": error, "bytes": 0, "documents": 0, "seconds": 0.0}
+
+
 def back_up_all(cfg: Config, status: dict) -> None:
     """Fill in the status as the work goes on, so a stop leaves what is known."""
+    unproven = marked(cfg)
     # What a failed night left goes first, or a disk it filled would refuse
     # every later run (s33).
-    prune_failed(cfg, status)
+    prune_failed(cfg, status, unproven)
     settle_exports(cfg)
     check_space(cfg)
     password = read_password(cfg.password_file, SHORTEST_PASSWORD)
@@ -1606,13 +1694,17 @@ def back_up_all(cfg: Config, status: dict) -> None:
     write_json(cfg.dir / "status.json", {**status, "error": NOT_FINISHED})
     if not databases:
         log("no user database was found, so nothing was backed up")
+    clear_gone_marks(cfg, status, unproven, set(databases))
     for database in databases:
+        if database in unproven:
+            status["databases"][database] = skip_unproven(cfg, database)
+            continue
         result = try_database(cfg, password, database, run, versions)
         # Recorded first: a stop during the export must not lose the backup's line.
         status["databases"][database] = result
         if result["ok"]:
             result.update(try_export(cfg, database, run))
-    prune_old(cfg, status, run.name, set(databases))
+    prune_old(cfg, status, run.name, set(databases), unproven)
     status["ok"] = (not status["prune_errors"] and
                     all(result["ok"] and result["export_ok"] for result in status["databases"].values()))
 
@@ -1765,6 +1857,12 @@ def check_password_place(cfg: Config, args: argparse.Namespace) -> None:
         raise Refused(f"the password file {path} cannot be written: {error.strerror}") from None
 
 
+def made_here(root: Arango, account: str) -> bool:
+    """Whether init-account made this account. It leaves its mark on each one."""
+    extra = ask(root, account_path(account)).get("extra")
+    return isinstance(extra, dict) and extra.get("made_by") == MADE_BY
+
+
 def set_password(root: Arango, account: str, password: str) -> bool:
     """Make the account, or give the one made here before this password. True if it was made.
 
@@ -1776,12 +1874,10 @@ def set_password(root: Arango, account: str, password: str) -> bool:
               {"user": account, "passwd": password, "active": True, "extra": {"made_by": MADE_BY}},
               (201, 409)) == 201:
         return True
-    path = account_path(account)
-    extra = ask(root, path).get("extra")
-    if not isinstance(extra, dict) or extra.get("made_by") != MADE_BY:
+    if not made_here(root, account):
         raise Refused(f"the account {account} exists and was not made by init-account, so it was not changed; "
                       "name another account with HADES_BACKUP_USER, or remove that one by hand")
-    change(root, "PATCH", path, {"passwd": password, "active": True}, (200,))
+    change(root, "PATCH", account_path(account), {"passwd": password, "active": True}, (200,))
     return False
 
 
@@ -2026,38 +2122,94 @@ def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
     return {"collections": collections, "differences": differences, "warnings": warnings}
 
 
-def what_is_left(new: str, made: bool, granted: list[str] | None, closed_to: list[str],
-                 allowed: list[str]) -> str:
-    """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118).
+def open_accounts(cfg: Config, root: Arango) -> list[str]:
+    """The accounts that keep their access to a copy: root, and the backup account if it is there.
 
-    `granted`: the accounts whose `none` the server took, or None before it took
-    them all. `closed_to`: those of them that it then confirmed. Nothing is
-    loaded before the two are the same.
+    Refused, before the copy is made, for what would only show after it (s33):
+    an account of the server that no request can name, and so none can close out,
+    and a HADES_BACKUP_USER that names an account of somebody else.
     """
-    if not made:
-        return (f"The copy {new!r} may be there, empty and closed to nobody. "
-                "If it is there, a person removes it by hand.")
-    if granted is None:
-        state = "is empty and was not closed to every account"
-    elif granted != closed_to:
-        state = "is empty and is not confirmed as closed to every account"
-        if closed_to:
-            state += f"; the server confirms only {', '.join(map(repr, closed_to))}"
-    else:
-        state = f"is closed to every account but {' and '.join(allowed)}"
-    return f"The copy {new!r} is left as it is. It {state}; a person removes it by hand."
+    accounts = list_accounts(root)
+    problems = []
+    for account in accounts:
+        try:
+            path_segment("account", account)
+        except Refused as error:
+            problems.append(str(error))
+    if problems:
+        raise Refused("the copy could not be closed to every account, so nothing was made: " + "; ".join(problems))
+    if cfg.user == "root" or cfg.user not in accounts:
+        return ["root"]
+    if not made_here(root, cfg.user):
+        raise Refused(f"HADES_BACKUP_USER names the account {cfg.user}, which was not made by init-account, "
+                      "and a restore would leave the copy open to it")
+    return ["root", cfg.user]
+
+
+@dataclass
+class Copy:
+    """What is known of the copy while a restore goes on, for the text of a failure."""
+    name: str
+    allowed: list[str]
+    made: bool = False
+    # The accounts whose `none` the server took, or None before it took them all.
+    granted: list[str] | None = None
+    loaded: bool = False
+    # Whether the accounts were listed again after the load.
+    looked_again: bool = False
+    # Those of `granted` that the server then confirmed. Nothing is loaded before
+    # the two are the same.
+    closed_to: list[str] = field(default_factory=list)
+
+    def what_is_left(self) -> str:
+        """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118)."""
+        later = "As long as it is there, each run counts it as failed."
+        if not self.made:
+            return (f"The copy {self.name!r} may be there, empty and closed to nobody. "
+                    f"If it is there, a person removes it by hand. {later}")
+        unsure = [account for account in self.granted or [] if account not in self.closed_to]
+        if self.granted is None:
+            state = "is empty and was not closed to every account"
+        elif unsure and self.loaded:
+            state = f"is loaded and is not confirmed as closed to {', '.join(map(repr, unsure))}"
+        elif unsure:
+            state = "is empty and is not confirmed as closed to every account"
+            if self.closed_to:
+                state += f"; the server confirms only {', '.join(map(repr, self.closed_to))}"
+        else:
+            state = f"is closed to every account but {' and '.join(self.allowed)}"
+            if not self.looked_again:
+                state += "; an account made after the load began was not looked for"
+        return f"The copy {self.name!r} is left as it is. It {state}; a person removes it by hand. {later}"
+
+
+def close_to_late_accounts(root: Arango, copy: Copy) -> None:
+    """After the load: shut out the accounts that were made since the first list (s33).
+
+    One with a wildcard grant or rw on _system could otherwise open the copy.
+    """
+    late = [name for name in list_accounts(root) if name not in copy.allowed and name not in copy.granted]
+    copy.looked_again = True
+    copy.granted = [*copy.granted, *late]
+    close_copy(root, copy.name, late)
+    confirm_closed(root, copy.name, late, copy.closed_to)
 
 
 def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     """Load a backup into a new database, closed to everyone, and compare it.
 
-    Every refusal comes before the first write. From create_copy() on, whatever
-    fails leaves the copy, and the text names it.
+    Every refusal comes before the first write on the server. From create_copy()
+    on, whatever fails leaves the copy and its mark, and the text names the copy.
     """
-    new = args.as_name
-    check_names(cfg, args.database, new)
+    check_names(cfg, args.database, args.as_name)
     password = root_password(args, os.environ)
     cfg = check_folder(cfg)
+    with hold_lock(cfg, "restore"):
+        return restore(cfg, args, password)
+
+
+def restore(cfg: Config, args: argparse.Namespace, password: str) -> tuple[bool, dict]:
+    new = args.as_name
     backup = find_backup(cfg, args.database, args.run)
     manifest = check_backup(backup)
     root = Arango(cfg.socket, "root", password)
@@ -2066,34 +2218,48 @@ def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
     # A tool that is missing or of another version, found out later, would cost
     # the person a copy to remove (s33).
     check_versions(server_version(root), "arangorestore", tool_version("arangorestore"))
-    made, granted, allowed = False, None, ["root"]
-    closed_to: list[str] = []
+    copy = Copy(new, open_accounts(cfg, root))
+    set_mark(cfg, new, backup)
+    stuck = None
     try:
         create_copy(root, new)
         # A stop that lands right here finds "may be there", which is true (s33).
-        made = True
-        accounts = list_accounts(root)
-        # The backup account keeps its access, and is named only when it exists.
-        allowed = [name for name in dict.fromkeys(("root", cfg.user)) if name in accounts]
-        others = [name for name in accounts if name not in allowed]
+        copy.made = True
+        # Asked again: an account may have been made since the look before the create.
+        others = [name for name in list_accounts(root) if name not in copy.allowed]
         close_copy(root, new, others)
-        granted = others
-        confirm_closed(root, new, others, closed_to)
+        copy.granted = others
+        confirm_closed(root, new, others, copy.closed_to)
+        copy.loaded = True      # in part, as soon as the tool starts
         load_dump(cfg, password, backup, new)
+        close_to_late_accounts(root, copy)
         found = compare_copy(root, new, manifest)
+        if not found["differences"]:
+            try:
+                clear_mark(cfg, new)
+            except (OSError, Refused) as error:
+                stuck = describe(error)
     except BaseException as error:
-        if isinstance(error, Refused) and not made:
+        if isinstance(error, Refused) and not copy.made:
+            # Nothing was made here, so a database of that name is somebody's own.
+            try:
+                clear_mark(cfg, new)
+            except (OSError, Refused) as second:
+                log(f"remove the file {mark_path(cfg, new)} by hand: {describe(second)}")
             raise
         # A stop too, and a refused question: by now this is a failure.
-        raise ChangeError(f"{describe(error)}. {what_is_left(new, made, granted, closed_to, allowed)}") from None
-    data = {"database": args.database, "restored_as": new, "run": backup.run, **found, "closed_to": closed_to}
+        raise ChangeError(f"{describe(error)}. {copy.what_is_left()}") from None
+    if stuck:
+        raise ChangeError(f"{new!r} is restored and matches the backup, but its mark could not be removed: {stuck}. "
+                          f"Remove the file {mark_path(cfg, new)}, or no run backs {new!r} up")
+    data = {"database": args.database, "restored_as": new, "run": backup.run, **found,
+            "closed_to": sorted(copy.closed_to)}
     if found["differences"]:
         # The tool ended well and the copy is still not the backup (s33).
-        log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. "
-            + what_is_left(new, made, granted, closed_to, allowed))
+        log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. {copy.what_is_left()}")
         return False, data
     log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
-    log("Only root can open it" + (f", and {cfg.user} can read it." if len(allowed) > 1 else "."))
+    log("Only root can open it" + (f", and {cfg.user} can read it." if len(copy.allowed) > 1 else "."))
     log('Give its owner access by hand, or with "hades user transfer" once that command is installed '
         "(it arrives with s35).")
     return True, data
@@ -2262,8 +2428,19 @@ def main(argv: list[str]) -> int:
     return 0 if success else 1
 
 
+def hung_up(number, frame):
+    # A closed terminal can send two, one from the shell and one from the kernel.
+    # The second must not cut the clearing up short (s33).
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
     # `systemctl stop` sends SIGTERM. As an interrupt it stops the tool and
     # records the run as failed; by default Python would just vanish.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # A dropped connection sends SIGHUP, and the tool, in a session of its own,
+    # would go on with nobody watching (s33). Under nohup it is ignored already.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, hung_up)
     sys.exit(main(sys.argv[1:]))
