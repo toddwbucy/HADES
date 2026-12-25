@@ -1,0 +1,128 @@
+# The home folder map and the universal code graph, as data (g13 step 1).
+#
+# For a user's own database. The map holds one row for each folder and file of
+# that user's home folder, and it links a file to what was read from it.
+#
+#   hades --db <database> schema apply config/schemas/home.yaml
+#
+# Add `--force` once the database holds map rows or documents: apply refuses such
+# a database without it. With it, collections and graphs that exist are skipped,
+# and no document outside `hades_schema` is touched.
+#
+# Who writes which collection:
+#   the mapper   home_folders, home_files, home_contains_edges
+#   the user     home_choices
+#   ingest       home_reading_edges, and the code and document collections
+#
+# The code layer is a copy of `codebase.yaml`, because a schema file has no
+# include. A test in `schema_apply.rs` fails when the two copies differ.
+#
+# `relation_order` is append-only. A position is a relation's stable id in the
+# trained model, so a new relation goes on the end and nothing is reordered.
+
+feature_dim: 2048
+# Inductive, because a code graph grows: a re-ingest adds files and symbols, and a
+# transductive RGCN would need retraining from scratch to place them.
+model_type: hetero_sage
+
+collections:
+  - name: codebase_files
+    type: document
+  - name: codebase_symbols
+    type: document
+    lookup_fields: [file_key]
+  - name: codebase_chunks
+    type: document
+    lookup_fields: [file_key]
+  - name: codebase_embeddings
+    type: document
+    lookup_fields: [file_key]
+  - name: codebase_defines_edges
+    type: edge
+    lookup_fields: [file_key]
+  - name: codebase_calls_edges
+    type: edge
+    lookup_fields: [file_key]
+  - name: codebase_imports_edges
+    type: edge
+    lookup_fields: [file_key]
+  - name: codebase_implements_edges
+    type: edge
+    lookup_fields: [file_key]
+  # The document profile. Present because one `hades ingest` over a mixed tree
+  # fills both, and a schema naming only half of what the ingest writes is a
+  # schema that goes stale on its first run.
+  - name: documents
+    type: document
+  - name: chunks
+    type: document
+    lookup_fields: [parent_key]
+  - name: embeddings
+    type: document
+    lookup_fields: [parent_key]
+  # The map of the home folder (g13 step 1).
+  - name: home_folders
+    type: document
+    lookup_fields: [entry, parent]
+  - name: home_files
+    type: document
+    lookup_fields: [entry, parent, content_hash, state]
+  - name: home_choices
+    type: document
+    lookup_fields: [node]
+  - name: home_contains_edges
+    type: edge
+  - name: home_reading_edges
+    type: edge
+
+edge_definitions:
+  - name: codebase_defines_edges
+    from_collections: [codebase_files]
+    to_collections: [codebase_symbols]
+    description: "A file defines a symbol."
+  - name: codebase_calls_edges
+    from_collections: [codebase_symbols]
+    to_collections: [codebase_symbols]
+    description: "A symbol calls a symbol."
+  - name: codebase_imports_edges
+    from_collections: [codebase_files]
+    to_collections: [codebase_files, codebase_symbols]
+    description: "A file imports a file or a symbol."
+  - name: codebase_implements_edges
+    from_collections: [codebase_symbols]
+    to_collections: [codebase_symbols]
+    description: "A symbol implements a trait or interface."
+  - name: home_contains_edges
+    from_collections: [home_folders]
+    to_collections: [home_folders, home_files]
+    description: "A folder holds a folder or a file."
+  - name: home_reading_edges
+    from_collections: [home_files]
+    to_collections: [documents, codebase_files]
+    description: "A mapped file was read into this document or code file."
+
+named_graphs:
+  - name: codebase_graph
+    edges:
+      - codebase_defines_edges
+      - codebase_calls_edges
+      - codebase_imports_edges
+      - codebase_implements_edges
+    description: "Files, symbols, and the relations between them."
+  - name: home_map
+    edges: [home_contains_edges, home_reading_edges]
+    description: "The home folder, its files, and what was read from them."
+
+relation_order:
+  - codebase_defines_edges
+  - codebase_calls_edges
+  - codebase_imports_edges
+  - codebase_implements_edges
+  # The map is a graph, and it is not trained (g13, the owner's choice
+  # g13-map-in-training). To train on the folder tree, take the "# " off the
+  # two lines below. Nothing else in this file changes. The price: 8 KiB of
+  # feature memory for each map node in a training load (2,048 floats of 4
+  # bytes). The list only grows once a model is trained on a database, so
+  # the two lines cannot be taken out of that database again.
+  # - home_contains_edges
+  # - home_reading_edges

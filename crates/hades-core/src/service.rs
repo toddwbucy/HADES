@@ -301,16 +301,20 @@ impl ConnectionPolicy {
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope, and the caller that a workspace
-/// write or decision is recorded as (g8). Their params skip the field on the
-/// wire, so a request cannot name one, and this overwrites whatever the
-/// command held, so a command built in-process cannot carry one past here
-/// either.
+/// Today that is `db.figure`'s attach scope, the caller that a workspace write
+/// or decision is recorded as (g8), and `home.apply`'s caller (g13 step 1).
+/// Their params skip the field on the wire, so a request cannot name one, and
+/// this overwrites whatever the command held, so a command built in-process
+/// cannot carry one past here either.
+///
+/// A skipped field is lost when a command is serialized, so this has to run
+/// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
         DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
         DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
+        DaemonCommand::HomeApply(params) => params.caller = policy.caller.clone(),
         _ => {}
     }
 }
@@ -585,6 +589,26 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
+    // The home map is one user's own, so only a client with its own database
+    // account reaches one, and only in that database (g13 step 1). The rule has
+    // three pieces. This one comes before the provisioning limits, because their
+    // refusal names prefixes: a prefix-scoped client would read there that a
+    // prefix-named database helps, and none does. The limits then hold
+    // `home.apply` to the own database, and the piece after them holds
+    // `home.list` to it.
+    let home_command = matches!(
+        cmd,
+        DaemonCommand::HomeList(_) | DaemonCommand::HomeApply(_)
+    );
+    if home_command && policy.database_scope == DatabaseScope::Transport {
+        return DaemonResponse::err(
+            "ACCESS_DENIED",
+            "the home map is held only for a client with its own database account, and this \
+             connection has none",
+        )
+        .with_request_id(request_id);
+    }
+
     // Provisioning limits. The tier check above says the connection may
     // provision; these say what it may name. Enforced here rather than in the
     // handler because it is authorization, and authorization belongs beside the
@@ -606,6 +630,7 @@ async fn handle_request_in_span(
             | DaemonCommand::KgAddNode(_)
             | DaemonCommand::KgAddEdge(_)
             | DaemonCommand::ReadingPropose(_)
+            | DaemonCommand::HomeApply(_)
     ) {
         let targets = [Some(pool.database()), config.database.name.as_deref()];
         if let Some(name) = targets
@@ -638,6 +663,23 @@ async fn handle_request_in_span(
             };
             return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
         }
+    }
+    // The last piece of the home map rule (g13 step 1). `home.list` is Agent
+    // tier, so the limits above never look at it. `home.apply` was judged there
+    // and is named here too, so that this piece alone keeps both commands in the
+    // own database. Both commands reach the database through the pool only.
+    if home_command
+        && let DatabaseScope::Own(own) = &policy.database_scope
+        && own.as_deref() != Some(pool.database())
+    {
+        let message = match own {
+            None => "this client holds no database, so it holds no home map".to_string(),
+            Some(own) => format!(
+                "the home map of this client is in its own database '{own}', and '{}' is not it",
+                pool.database(),
+            ),
+        };
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
     match &cmd {
         // Replacing a populated schema is an operator decision, taken at the
@@ -1363,6 +1405,112 @@ mod provisioning_target_tests {
                  'fixture' is not one"
             );
         }
+    }
+
+    // ── The home map (g13 step 1) ───────────────────────────────────────
+
+    const NO_ACCOUNT: &str = "the home map is held only for a client with its own database \
+                              account, and this connection has none";
+
+    fn home_list() -> Value {
+        json!({"command":"home.list","params":{}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command":"home.apply","params":{"revision":0,"ops":[]}})
+    }
+
+    #[tokio::test]
+    async fn home_commands_are_refused_without_an_own_database() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(bident_only(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_socket_cannot_reach_a_home_map() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(ConnectionPolicy::local_admin(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_list_is_refused_to_a_client_that_holds_no_database() {
+        let error = refused(own(None), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "this client holds no database, so it holds no home map"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_list_reads_only_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "the home map of this client is in its own database 'other', and 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_lands_only_in_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "provisioning writes land only in this client's own database 'other'; \
+             'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_needs_the_provisioning_tier() {
+        // The database is this client's own, so only the tier refuses.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+        let error = refused(policy, Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_caller_on_home_apply() {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        // A name already on a command built in-process is overwritten too.
+        let mut cmd = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+            revision: 0,
+            ops: Vec::new(),
+            caller: Some("reader".to_string()),
+        });
+        apply_transport_authority(&mut cmd, &policy);
+        let DaemonCommand::HomeApply(params) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(params.caller.as_deref(), Some("laptop"));
+
+        // The same policy and database, so only the extra field refuses.
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let mut request = home_apply();
+        request["params"]["caller"] = json!("reader");
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        assert!(resp.error.unwrap_or_default().contains("caller"));
+        assert!(
+            mock.events.try_recv().is_err(),
+            "a request naming its caller reached the database"
+        );
     }
 }
 

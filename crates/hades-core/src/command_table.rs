@@ -433,6 +433,14 @@ const TABLE: &[Row] = &[
         AccessTier::Agent,
         WriteScope::None,
     ),
+    // Home map
+    ("home.list", "{}", AccessTier::Agent, WriteScope::None),
+    (
+        "home.apply",
+        r#"{"revision":0,"ops":[]}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
