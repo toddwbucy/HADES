@@ -725,6 +725,35 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- A document file whose name is no legal ArangoDB key can be ingested (s38). A
+  name holding a space, `&`, `#`, `?`, a non-English letter or another character ArangoDB
+  does not allow in a key, a path too long for one, and a file named only like
+  a version (`v2.pdf`) were refused, or before s37 stopped the request task.
+  Such a file now gets a readable key ending in a short digest of its path:
+  `notes/My File.pdf` is `notes_My_File__c455e3f3833c0ab6`. A key that a
+  document could be stored under is unchanged, so ingesting an existing tree
+  again finds each document where it was, with one exception below.
+  - Legal keys of 245 to 254 bytes take the digest form too. Not even a picture
+    could be stored under one, because `<key>_fig_0_emb` passed 254 bytes. A
+    kept key of 240 to 244 bytes can still be too long for a document with
+    text or many passages, and fails as before.
+  - A name, or an `--id`, that ends in two touching version suffixes
+    (`ipv6v2.pdf`, `rev1v2.docx`) is stored under the key it is looked up by,
+    `ipv6`. The pipeline stripped the second suffix as well, stored it as `ip`,
+    and then failed to record its source; before 2026-09-20 that was only a
+    warning.
+    **A database that ingested such a file keeps the old copy:** search finds
+    it beside the new one, and it goes stale. To remove it, ingest the tree
+    again, then list the documents with no recorded source:
+    `FOR d IN documents FILTER d.source_path == null AND d.source_rel == null
+    RETURN { id: d._id, text: LEFT(d.full_text, 80) }`. Rows another tool
+    wrote can match too, so check each one, then run
+    `hades db purge documents/<key> --force`, which removes its chunks,
+    embeddings and figures as well.
+  - A file named on its own whose name is not UTF-8 no longer shares the key
+    `unknown` with every other one. Extraction still takes only UTF-8 paths.
+  - Without `--root` a document is still keyed by its name alone, so one name in
+    two directories is still refused as held by a different file.
 - `db_figure` opens pictures stored from documents other than PDFs:
   DOCX, PPTX, HTML and archives (s28). Before, it refused them as
   `unavailable`: they record no page, or, for a PPTX, a slide and box that
