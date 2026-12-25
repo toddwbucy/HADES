@@ -8,8 +8,8 @@
 //! hybrid ML-KEM groups (`hades-cli`'s `mcp_tls.rs`), so there is no weaker one
 //! to fall back to.
 //!
-//! No error here holds the token, and the module logs nothing. It knows the MCP
-//! tool contract and nothing about the tools.
+//! No error here holds the token or the key, and the module logs nothing. It knows
+//! the MCP tool contract and nothing about the tools.
 
 use std::fmt;
 use std::fs::{Metadata, OpenOptions};
@@ -25,8 +25,9 @@ use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,10 +42,14 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(70);
 /// Far above any token, and far below what would hurt to read.
 const MAX_TOKEN_BYTES: u64 = 8 * 1024;
 
-/// The file holds one certificate, or two while one is changed, of about 2 KiB
-/// each. This leaves room for many more, and a file that grows without end is
-/// not read into memory.
-const MAX_PINS_BYTES: u64 = 64 * 1024;
+/// For `endpoint.crt` and `client.crt`. A file holds one certificate, or a few,
+/// of about 2 KiB each. This leaves room for many more, and a file that grows
+/// without end is not read into memory.
+const MAX_CERTS_BYTES: u64 = 64 * 1024;
+
+/// For `client.key`. An RSA key of 8192 bits, far longer than any in use, is
+/// about 6.5 KiB of PEM (g9 step 1, s43).
+const MAX_KEY_BYTES: u64 = 16 * 1024;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -91,8 +96,10 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// The client's own certificate and key. g9's first build step fills this in.
+/// The client's own certificate and key (g9 step 1, s43). It has no `Debug`, as
+/// it holds the key.
 pub struct ClientIdentity {
+    /// The client's certificate first, then any others in `client.crt`.
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
 }
@@ -102,22 +109,60 @@ pub struct ClientIdentity {
 pub fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
     let user = effective_user();
     check_folder(dir, user)?;
+    let endpoint = dir.join("endpoint.crt");
     Ok(Identity {
         token: read_token(&dir.join("client.token"))?,
-        endpoint_certs: read_pins(&dir.join("endpoint.crt"), user)?,
-        client: client_identity(dir)?,
+        endpoint_certs: read_certs(&endpoint, user)?
+            .with_context(|| format!("{} is missing", endpoint.display()))?,
+        client: client_identity(dir, user)?,
     })
 }
 
-/// THE SEAM for client certificates (g9 step 1). It opens neither `client.crt`
-/// nor `client.key`, and the client presents no certificate.
+/// The client's own certificate and key, if the folder holds them (g9 step 1,
+/// s43). With neither file the client presents no certificate, and the endpoint
+/// decides whether the token is enough.
 ///
-/// Whoever fills it (s43, g9 step 1, its Task 8) reads both files through
-/// [`read_checked`], the key with [`check_private`] as the token is. That is
-/// the coordinator's ruling on the pin file (g13 step 1): a file that decides
-/// who is trusted, or who the client is, is never read by its path alone.
-fn client_identity(_dir: &Path) -> anyhow::Result<Option<ClientIdentity>> {
-    Ok(None)
+/// Only a name that does not exist counts as absent. Any other failure stops the
+/// start: a client that went on without its certificate would hide the mistake.
+///
+/// The pair is checked here, where the files can be named, and not at the first
+/// handshake. What rustls says about it is left out, as for the PEM reader.
+fn client_identity(dir: &Path, user: u32) -> anyhow::Result<Option<ClientIdentity>> {
+    let (cert_file, key_file) = (dir.join("client.crt"), dir.join("client.key"));
+    let one_alone = |held: &str, absent: &str| {
+        anyhow::anyhow!(
+            "{} holds {held} and not {absent}. A client certificate needs both files",
+            dir.display()
+        )
+    };
+    let (chain, key) = match (
+        read_certs(&cert_file, user)?,
+        read_client_key(&key_file, user)?,
+    ) {
+        (Some(chain), Some(key)) => (chain, key),
+        (None, None) => return Ok(None),
+        (Some(_), None) => return Err(one_alone("client.crt", "client.key")),
+        (None, Some(_)) => return Err(one_alone("client.key", "client.crt")),
+    };
+    let signing_key = provider()
+        .key_provider
+        .load_private_key(key.clone_key())
+        .ok()
+        .with_context(|| {
+            format!(
+                "{} holds no private key that this client can use",
+                key_file.display()
+            )
+        })?;
+    anyhow::ensure!(
+        CertifiedKey::new(chain.clone(), signing_key)
+            .keys_match()
+            .is_ok(),
+        "{} and {} do not belong together: the first certificate must be the one made for this key",
+        cert_file.display(),
+        key_file.display()
+    );
+    Ok(Some(ClientIdentity { chain, key }))
 }
 
 fn effective_user() -> u32 {
@@ -187,7 +232,8 @@ fn check_private(path: &Path, meta: &Metadata) -> anyhow::Result<()> {
 }
 
 /// The content of an identity file, if it is a regular file that passes `check`
-/// and holds no more than `cap` bytes.
+/// and holds no more than `cap` bytes. `None` is a name that does not exist, and
+/// nothing else: a link that leads nowhere is an error.
 ///
 /// The path is looked up once. The type, the owner, the mode and the content
 /// all come from that one handle, as for the backend's password files (s34): a
@@ -196,7 +242,7 @@ fn read_checked(
     path: &Path,
     cap: u64,
     check: impl FnOnce(&Metadata) -> anyhow::Result<()>,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<Option<Vec<u8>>> {
     let at = path.display();
     let opened = OpenOptions::new()
         .read(true)
@@ -211,7 +257,7 @@ fn read_checked(
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => {
             anyhow::bail!("{at} is not a regular file")
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!("{at} is missing"),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("{at} cannot be read")),
     };
     let meta = file
@@ -227,13 +273,14 @@ fn read_checked(
         bytes.len() as u64 <= cap,
         "{at} is longer than {cap} bytes, the most that is read"
     );
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// The token in `path`.
 fn read_token(path: &Path) -> anyhow::Result<Token> {
     let at = path.display();
-    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| check_private(path, meta))?;
+    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| check_private(path, meta))?
+        .with_context(|| format!("{at} is missing"))?;
     // One line break, the one an editor adds.
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -254,25 +301,48 @@ fn read_token(path: &Path) -> anyhow::Result<Token> {
     Ok(Token(token))
 }
 
-/// Every certificate in `path`. An old and a new endpoint certificate sit there
-/// together while one is changed.
+/// Every certificate in `path`, or `None` if there is no such file. In
+/// `endpoint.crt` an old and a new certificate sit together while one is changed.
 ///
 /// Anyone may read the file, because a certificate is public. Only its owner
-/// may write it, because it decides which server receives the token.
-fn read_pins(path: &Path, user: u32) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+/// may write it, because it decides which server receives the token, or who the
+/// client is.
+fn read_certs(path: &Path, user: u32) -> anyhow::Result<Option<Vec<CertificateDer<'static>>>> {
     let at = path.display();
-    let bytes = read_checked(path, MAX_PINS_BYTES, |meta| {
+    let Some(bytes) = read_checked(path, MAX_CERTS_BYTES, |meta| {
         check_owner(path, meta.uid(), user)?;
         check_not_writable(path, meta, 0o644)
-    })?;
+    })?
+    else {
+        return Ok(None);
+    };
     // The PEM reader's own error is left out: it prints the line it refused,
     // which could be a secret that was put in the wrong file.
-    let pins = CertificateDer::pem_slice_iter(&bytes)
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .ok()
         .with_context(|| format!("{at} is not valid PEM"))?;
-    anyhow::ensure!(!pins.is_empty(), "{at} holds no certificate");
-    Ok(pins)
+    anyhow::ensure!(!certs.is_empty(), "{at} holds no certificate");
+    Ok(Some(certs))
+}
+
+/// The first private key in `path`, or `None` if there is no such file (g9
+/// step 1, s43). The mode rule is the token's.
+fn read_client_key(path: &Path, user: u32) -> anyhow::Result<Option<PrivateKeyDer<'static>>> {
+    let at = path.display();
+    let Some(bytes) = read_checked(path, MAX_KEY_BYTES, |meta| {
+        check_owner(path, meta.uid(), user)?;
+        check_private(path, meta)
+    })?
+    else {
+        return Ok(None);
+    };
+    match PrivateKeyDer::from_pem_slice(&bytes) {
+        Ok(key) => Ok(Some(key)),
+        Err(pem::Error::NoItemsFound) => anyhow::bail!("{at} holds no private key"),
+        // Its text can hold a line of the key.
+        Err(_) => anyhow::bail!("{at} is not valid PEM"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -360,12 +430,13 @@ fn tls_config(identity: &Identity) -> anyhow::Result<ClientConfig> {
         .context("the TLS provider does not support TLS 1.3")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier));
-    // The only place that g9 step 1 touches for the client's certificate.
+    // rustls sends the certificate only to a server that asks for one, and by
+    // then this server has proved the pinned key.
     let mut config = match &identity.client {
         None => builder.with_no_client_auth(),
         Some(client) => builder
             .with_client_auth_cert(client.chain.clone(), client.key.clone_key())
-            .context("the client certificate and its key do not form a usable pair")?,
+            .context("client.crt and client.key do not form a usable pair")?,
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     // A resumed session skips the certificate and its signature. Without
@@ -657,8 +728,9 @@ mod tests {
     use hyper::body::{Bytes, Incoming};
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use rustls::sign::{CertifiedKey, SingleCertAndKey};
-    use rustls::{HandshakeKind, ServerConfig};
+    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+    use rustls::sign::SingleCertAndKey;
+    use rustls::{DistinguishedName, HandshakeKind, ServerConfig};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
@@ -705,9 +777,68 @@ mod tests {
         text
     }
 
+    /// The refusal of this folder, checked for its token and for its key.
     fn load_err(dir: &Path) -> String {
-        shown(&load_identity(dir).expect_err("this identity folder must be refused"))
+        let text = shown(&load_identity(dir).expect_err("this identity folder must be refused"));
+        let key = dir.join("client.key");
+        // A pipe has no content to look for, and reading it would hang.
+        if key.is_file() {
+            assert_shows_no_line_of(&text, &std::fs::read(&key).unwrap_or_default());
+        }
+        text
     }
+
+    /// No line of `secret` is in `text`, neither as text nor as the list of
+    /// numbers that `Debug` prints for bytes (g9 step 1, s43).
+    fn assert_shows_no_line_of(text: &str, secret: &[u8]) {
+        for line in secret.split(|byte| *byte == b'\n') {
+            if line.len() < 8 {
+                continue;
+            }
+            let numbers = format!("{line:?}");
+            let numbers = numbers.trim_matches(['[', ']']);
+            assert!(
+                !text.contains(&*String::from_utf8_lossy(line)) && !text.contains(numbers),
+                "an error shows a line of the key file"
+            );
+        }
+    }
+
+    /// The refusal of a folder that may hold a pipe. The load is on a thread of
+    /// its own: an open that waits for a writer would hang the whole test run
+    /// instead of failing.
+    fn load_err_at_once(dir: &Path) -> String {
+        let (done, result) = std::sync::mpsc::channel();
+        let path = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(load_identity(&path).err().map(|e| shown(&e)));
+        });
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read waits on the pipe")
+            .expect("a pipe must be refused")
+    }
+
+    /// Put `chain` and `key` into the identity folder `dir`, with the modes the
+    /// documentation asks for.
+    fn add_client(dir: &Path, chain: &[&rcgen::Certificate], key: &rcgen::KeyPair) {
+        let pems: String = chain.iter().map(|cert| cert.pem()).collect();
+        for (name, content) in [("client.crt", pems), ("client.key", key.serialize_pem())] {
+            let file = dir.join(name);
+            std::fs::write(&file, content).unwrap();
+            set_mode(&file, 0o600);
+        }
+    }
+
+    /// A good identity folder with a client certificate of its own.
+    fn client_dir() -> tempfile::TempDir {
+        let dir = identity_dir(&[&made().cert]);
+        let client = made();
+        add_client(dir.path(), &[&client.cert], &client.key);
+        dir
+    }
+
+    const CLIENT_FILES: [&str; 2] = ["client.crt", "client.key"];
 
     // --- the listener ---
 
@@ -752,6 +883,72 @@ mod tests {
             .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
+            .with_single_cert(vec![pair.cert.der().clone()], pair.key_der())
+            .unwrap()
+    }
+
+    /// Accepts any client certificate whose key the client proves. The real
+    /// endpoint's list of certificates is in another crate, and the listener
+    /// itself records which one came (g9 step 1, s43).
+    #[derive(Debug)]
+    struct AnyClient {
+        required: bool,
+        algorithms: WebPkiSupportedAlgorithms,
+    }
+
+    impl ClientCertVerifier for AnyClient {
+        fn client_auth_mandatory(&self) -> bool {
+            self.required
+        }
+
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<ClientCertVerified, rustls::Error> {
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.algorithms.supported_schemes()
+        }
+    }
+
+    /// A server that asks for a client certificate, and refuses a client that
+    /// has none if `required`.
+    fn asking_server(pair: &Made, required: bool) -> ServerConfig {
+        let provider = aws_lc_rs::default_provider();
+        let verifier = AnyClient {
+            required,
+            algorithms: provider.signature_verification_algorithms,
+        };
+        ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(TLS13)
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(verifier))
             .with_single_cert(vec![pair.cert.der().clone()], pair.key_der())
             .unwrap()
     }
@@ -840,6 +1037,9 @@ mod tests {
         seen: Arc<Mutex<Vec<Seen>>>,
         /// How each handshake ended, from the listener's side.
         handshakes: mpsc::UnboundedReceiver<Result<HandshakeKind, String>>,
+        /// The certificates each client presented, one entry for each finished
+        /// handshake. An empty entry is a client that presented none.
+        presented: Arc<Mutex<Vec<Vec<CertificateDer<'static>>>>>,
     }
 
     impl Listener {
@@ -869,10 +1069,13 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (ended, handshakes) = mpsc::unbounded_channel();
         let record = seen.clone();
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let clients = presented.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = tcp.accept().await.unwrap();
                 let (acceptor, record, ended) = (acceptor.clone(), record.clone(), ended.clone());
+                let clients = clients.clone();
                 tokio::spawn(async move {
                     let stream = match acceptor.accept(stream).await {
                         Ok(stream) => stream,
@@ -881,7 +1084,10 @@ mod tests {
                             return;
                         }
                     };
-                    let _ = ended.send(Ok(stream.get_ref().1.handshake_kind().unwrap()));
+                    let tls = stream.get_ref().1;
+                    let chain = tls.peer_certificates().unwrap_or_default().to_vec();
+                    clients.lock().unwrap().push(chain);
+                    let _ = ended.send(Ok(tls.handshake_kind().unwrap()));
                     let service = service_fn(|request| respond(request, record.clone(), answers));
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
@@ -893,6 +1099,7 @@ mod tests {
             url,
             seen,
             handshakes,
+            presented,
         }
     }
 
@@ -995,7 +1202,7 @@ mod tests {
         // A pipe with no writer: the open must not wait for one.
         std::fs::remove_file(&token).unwrap();
         make_pipe(&token);
-        assert!(load_err(dir.path()).contains("is not a regular file"));
+        assert!(load_err_at_once(dir.path()).contains("is not a regular file"));
 
         std::fs::remove_file(&token).unwrap();
         assert!(load_err(dir.path()).contains("is missing"));
@@ -1036,16 +1243,6 @@ mod tests {
     }
 
     #[test]
-    fn the_seam_reads_no_client_certificate_yet() {
-        let dir = identity_dir(&[&made().cert]);
-        for name in ["client.crt", "client.key"] {
-            std::fs::write(dir.path().join(name), "not read").unwrap();
-        }
-        assert!(client_identity(dir.path()).unwrap().is_none());
-        assert!(load_identity(dir.path()).unwrap().client.is_none());
-    }
-
-    #[test]
     fn an_endpoint_file_with_no_certificate_is_refused() {
         let dir = identity_dir(&[]);
         assert!(load_err(dir.path()).contains("holds no certificate"));
@@ -1072,17 +1269,7 @@ mod tests {
         let endpoint = dir.path().join("endpoint.crt");
         std::fs::remove_file(&endpoint).unwrap();
         make_pipe(&endpoint);
-        // On a thread of its own: an open that waits for a writer would hang
-        // the whole test run instead of failing.
-        let (done, result) = std::sync::mpsc::channel();
-        let path = dir.path().to_path_buf();
-        std::thread::spawn(move || {
-            let _ = done.send(load_identity(&path).err().map(|e| shown(&e)));
-        });
-        let error = result
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the read waits on the pipe")
-            .expect("a pipe must be refused");
+        let error = load_err_at_once(dir.path());
         assert!(error.contains("is not a regular file"), "{error}");
     }
 
@@ -1170,10 +1357,14 @@ mod tests {
         if user == 0 {
             return;
         }
-        let dir = identity_dir(&[&made().cert]);
+        let dir = client_dir();
         for refused in [
-            read_pins(&dir.path().join("endpoint.crt"), user + 1).err(),
+            read_certs(&dir.path().join("endpoint.crt"), user + 1).err(),
             check_folder(dir.path(), user + 1).err(),
+            // The client's own two (g9 step 1, s43). The certificate is read
+            // first, so the key has a line of its own.
+            client_identity(dir.path(), user + 1).err(),
+            read_client_key(&dir.path().join("client.key"), user + 1).err(),
         ] {
             assert!(shown(&refused.unwrap()).contains("belongs to another user"));
         }
@@ -1195,6 +1386,270 @@ mod tests {
             let identity = load_identity(folder).unwrap();
             McpClient::connect(&listener.url, identity).await.unwrap();
         }
+    }
+
+    // --- the client's own certificate: tests (g9 step 1, s43) ---
+
+    #[tokio::test]
+    async fn the_client_presents_the_certificate_in_its_folder() {
+        let (pair, client, second) = (made(), made(), made());
+        let dir = identity_dir(&[&pair.cert]);
+        // Every certificate in the file is sent, in the order of the file.
+        add_client(dir.path(), &[&client.cert, &second.cert], &client.key);
+        let listener = serve(asking_server(&pair, true), healthy).await;
+        let identity = load_identity(dir.path()).unwrap();
+        let mcp = McpClient::connect(&listener.url, identity).await.unwrap();
+        mcp.call("home_list", json!({})).await.unwrap();
+        let presented = listener.presented.lock().unwrap();
+        assert!(!presented.is_empty());
+        let chain = [client.cert.der().clone(), second.cert.der().clone()];
+        assert!(presented.iter().all(|seen| *seen == chain));
+    }
+
+    #[tokio::test]
+    async fn a_folder_with_no_certificate_presents_none() {
+        let pair = made();
+        let listener = serve(asking_server(&pair, false), healthy).await;
+        let mcp = McpClient::connect(&listener.url, identity(&[&pair.cert]))
+            .await
+            .unwrap();
+        mcp.call("home_list", json!({})).await.unwrap();
+        let presented = listener.presented.lock().unwrap();
+        assert!(!presented.is_empty());
+        assert!(presented.iter().all(|seen| seen.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_requires_a_certificate_refuses_a_folder_without_one() {
+        let pair = made();
+        let mut listener = serve(asking_server(&pair, true), healthy).await;
+        connect_err(&listener.url, identity(&[&pair.cert])).await;
+        // This also asserts that no request arrived.
+        let ended = listener.failed_handshake().await;
+        assert!(ended.contains("peer sent no certificates"), "{ended}");
+    }
+
+    #[test]
+    fn one_certificate_file_without_the_other_stops_the_start() {
+        for (held, absent) in [("client.crt", "client.key"), ("client.key", "client.crt")] {
+            let dir = client_dir();
+            std::fs::remove_file(dir.path().join(absent)).unwrap();
+            let expected = format!(
+                "{} holds {held} and not {absent}. A client certificate needs both files",
+                dir.path().display()
+            );
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    /// Only a name that does not exist counts as "no certificate". A client
+    /// that took a broken file for an absent one would connect without its
+    /// certificate and tell nobody.
+    #[test]
+    fn a_client_file_that_cannot_be_opened_is_never_taken_as_absent() {
+        // Dangling links: one of them, with the other name absent, and both.
+        for dangling in [&CLIENT_FILES[..1], &CLIENT_FILES[1..], &CLIENT_FILES[..]] {
+            let dir = identity_dir(&[&made().cert]);
+            for name in dangling {
+                symlink(dir.path().join("absent"), dir.path().join(name)).unwrap();
+            }
+            let error = load_err(dir.path());
+            let expected = format!("{} is not a regular file", dangling[0]);
+            assert!(error.contains(&expected), "{error}");
+        }
+
+        // A file with no read permission. Root reads it all the same.
+        if effective_user() == 0 {
+            return;
+        }
+        for name in CLIENT_FILES {
+            let dir = client_dir();
+            set_mode(&dir.path().join(name), 0o000);
+            let error = load_err(dir.path());
+            assert!(error.contains(&format!("{name} cannot be read")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_client_file_that_is_a_link_is_refused() {
+        for name in CLIENT_FILES {
+            let dir = client_dir();
+            let file = dir.path().join(name);
+            // The file behind the link is good, so only the link is wrong.
+            let real = dir.path().join("elsewhere");
+            std::fs::rename(&file, &real).unwrap();
+            symlink(&real, &file).unwrap();
+            let expected = format!("{} is not a regular file", file.display());
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_client_file_that_is_a_pipe_is_refused_at_once() {
+        for name in CLIENT_FILES {
+            let dir = client_dir();
+            let file = dir.path().join(name);
+            std::fs::remove_file(&file).unwrap();
+            make_pipe(&file);
+            let error = load_err_at_once(dir.path());
+            let expected = format!("{} is not a regular file", file.display());
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_key_file_others_can_read_is_refused() {
+        let dir = client_dir();
+        let key = dir.path().join("client.key");
+        for mode in [0o640, 0o604] {
+            set_mode(&key, mode);
+            let expected = format!(
+                "{} is readable by other users (mode {mode:04o}), and the mode it needs is 0600",
+                key.display()
+            );
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+        set_mode(&key, 0o600);
+        assert!(load_identity(dir.path()).unwrap().client.is_some());
+    }
+
+    #[test]
+    fn a_client_certificate_others_can_write_is_refused_and_others_may_read_it() {
+        let dir = client_dir();
+        let cert = dir.path().join("client.crt");
+        for mode in [0o664, 0o646] {
+            set_mode(&cert, mode);
+            let expected = format!(
+                "{} is writable by other users (mode {mode:04o}), and the mode it needs is 0644",
+                cert.display()
+            );
+            let error = load_err(dir.path());
+            assert!(error.contains(&expected), "{error}");
+        }
+        set_mode(&cert, 0o644);
+        assert!(load_identity(dir.path()).unwrap().client.is_some());
+    }
+
+    #[test]
+    fn a_client_file_over_its_cap_is_refused() {
+        for (name, cap) in [("client.crt", 64 * 1024), ("client.key", 16 * 1024)] {
+            let dir = client_dir();
+            let file = dir.path().join(name);
+            // Good content, and then line breaks that PEM ignores.
+            let mut content = std::fs::read(&file).unwrap();
+            content.resize(cap, b'\n');
+            std::fs::write(&file, &content).unwrap();
+            assert!(load_identity(dir.path()).unwrap().client.is_some());
+            content.push(b'\n');
+            std::fs::write(&file, &content).unwrap();
+            let error = load_err(dir.path());
+            let expected = format!("{} is longer than {cap} bytes", file.display());
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_client_file_with_no_usable_content_is_refused() {
+        let dir = client_dir();
+        let (cert, key) = (dir.path().join("client.crt"), dir.path().join("client.key"));
+        let good = [&cert, &key].map(|file| std::fs::read_to_string(file).unwrap());
+        let refused = |file: &Path, content: &str, reason: &str| {
+            let before = std::fs::read(file).unwrap();
+            std::fs::write(file, content).unwrap();
+            let error = load_err(dir.path());
+            let expected = format!("{} {reason}", file.display());
+            assert!(error.contains(&expected), "{error}");
+            // `load_err` looks for lines of the key file as it is now.
+            assert_shows_no_line_of(&error, good[1].as_bytes());
+            std::fs::write(file, before).unwrap();
+        };
+
+        // The last of each is the other file's content.
+        for content in ["", "not a certificate\n", &good[1]] {
+            refused(&cert, content, "holds no certificate");
+        }
+        for content in ["", "not a private key\n", &good[0]] {
+            refused(&key, content, "holds no private key");
+        }
+
+        // The PEM reader's own errors for these print what they refused.
+        let line = good[1].lines().nth(1).unwrap();
+        for broken in [
+            format!("-----BEGIN {line}\n"),
+            format!("-----BEGIN {line}-----\n"),
+            format!("-----BEGIN PRIVATE KEY-----\n{line}!\n-----END PRIVATE KEY-----\n"),
+        ] {
+            refused(&cert, &broken, "is not valid PEM");
+            refused(&key, &broken, "is not valid PEM");
+        }
+
+        // Good PEM around bytes that are no key: a key cut short.
+        let cut = format!("-----BEGIN PRIVATE KEY-----\n{line}\n-----END PRIVATE KEY-----\n");
+        refused(&key, &cut, "holds no private key that this client can use");
+        assert!(load_identity(dir.path()).unwrap().client.is_some());
+    }
+
+    #[test]
+    fn a_key_that_is_not_the_certificates_own_is_refused() {
+        let dir = identity_dir(&[&made().cert]);
+        let (client, other) = (made(), made());
+        let names = [
+            dir.path().join("client.crt").display().to_string(),
+            dir.path().join("client.key").display().to_string(),
+        ];
+        let refused = || {
+            let error = load_err(dir.path());
+            assert!(error.contains("do not belong together"), "{error}");
+            assert!(names.iter().all(|name| error.contains(name)), "{error}");
+        };
+        add_client(dir.path(), &[&client.cert], &other.key);
+        refused();
+        // The key of a later certificate is no better: the first is the client's.
+        add_client(dir.path(), &[&other.cert, &client.cert], &client.key);
+        refused();
+        // Good PEM around bytes that are no certificate.
+        add_client(dir.path(), &[], &client.key);
+        std::fs::write(
+            dir.path().join("client.crt"),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        refused();
+        add_client(dir.path(), &[&client.cert], &client.key);
+        assert!(load_identity(dir.path()).unwrap().client.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_key_is_in_no_debug_output_and_no_error() {
+        let pair = made();
+        let dir = identity_dir(&[&pair.cert]);
+        let client = made();
+        add_client(dir.path(), &[&client.cert], &client.key);
+        let key = std::fs::read(dir.path().join("client.key")).unwrap();
+
+        let identity = load_identity(dir.path()).unwrap();
+        assert!(identity.client.is_some());
+        assert_eq!(format!("{identity:?}"), "Identity { .. }");
+        // The TLS configuration holds the key too, and it can be printed.
+        let config = format!("{:?}", tls_config(&identity).unwrap());
+        assert_shows_no_line_of(&config, &key);
+        let der = format!("{:?}", client.key.serialize_der());
+        assert!(!config.contains(der.trim_matches(['[', ']'])));
+
+        // A key that does not fit, past the check that `load_identity` makes.
+        let mut unfit = identity;
+        unfit.client.as_mut().unwrap().key = made().key_der();
+        let error = shown(&tls_config(&unfit).unwrap_err());
+        assert!(error.contains("client.crt and client.key"), "{error}");
+
+        // The endpoint refuses the client that holds the key.
+        let listener = serve(asking_server(&pair, true), |_| reply(401, "no".into())).await;
+        let error = connect_err(&listener.url, load_identity(dir.path()).unwrap()).await;
+        assert!(error.contains("401"), "{error}");
+        assert_shows_no_line_of(&error, &key);
     }
 
     // --- which server gets the token: tests ---
