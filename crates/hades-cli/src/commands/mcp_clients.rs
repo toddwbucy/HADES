@@ -36,7 +36,7 @@ use hades_core::workspace::CallerRole;
 use sha2::{Digest, Sha256};
 
 use super::mcp_client_certs::CertFingerprint;
-use super::user_store::write_atomic_checked;
+use super::user_store::{check_writers, effective_uid, folder_of, write_atomic_checked};
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
 /// the agent ceiling (CLAUDE.md), so the most a credential grants is the
@@ -776,9 +776,49 @@ impl ClientsDoc {
 /// A link or anything else that is not a regular file is refused (s35): the
 /// save renames a new file over `path`, which would replace a link with a file
 /// without a word, and a command run as root must not write through one.
+///
+/// So is one that anyone but this command's user could have written, or whose
+/// folder they could write (s35). `hades user` takes the entries at their word:
+/// `remove` deletes the account an entry names, and `transfer` opens a database
+/// to it. The daemon's loader does not come through here: it runs as another
+/// user than the owner of the file.
 fn regular_file(path: &Path) -> Result<Option<Metadata>> {
+    let me = effective_uid()?;
+    check_folder(path, me)?;
+    regular_file_as(path, me)
+}
+
+/// Whoever can write the folder can put another file under the name `path`. A
+/// folder that is a link is followed: the one it leads to holds the file.
+fn check_folder(path: &Path, me: u32) -> Result<()> {
+    let folder = folder_of(path);
+    let what = || format!("the folder {} of the MCP clients file", folder.display());
+    match std::fs::metadata(folder) {
+        Ok(meta) => check_writers(
+            &what(),
+            meta.uid(),
+            meta.mode(),
+            me,
+            "make it root-owned, and writable by root alone",
+        ),
+        // Then the file is missing too, and the caller says so.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("{} cannot be read", what())),
+    }
+}
+
+fn regular_file_as(path: &Path, me: u32) -> Result<Option<Metadata>> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(meta) if meta.is_file() => {
+            check_writers(
+                &format!("MCP clients file {}", path.display()),
+                meta.uid(),
+                meta.mode(),
+                me,
+                "check every entry in it, then make it root-owned, group hades, mode 0640",
+            )?;
+            Ok(Some(meta))
+        }
         Ok(_) => anyhow::bail!("MCP clients file {} is not a regular file", path.display()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => {
@@ -968,10 +1008,19 @@ mod tests {
     const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const BETA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn write(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    fn private_folder() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        // Set explicitly: with some umasks its group could write in it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn write(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = private_folder();
         let path = dir.path().join("mcp-clients.yaml");
         std::fs::write(&path, body).unwrap();
+        // Set explicitly: with some umasks a new file is writable by its group.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         (dir, path)
     }
 
@@ -1409,7 +1458,7 @@ mod tests {
     #[test]
     fn names_that_yaml_reads_as_numbers_or_words_survive() {
         // Review Focus 2.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_folder();
         let path = dir.path().join("mcp-clients.yaml");
         let names = ["123", "true", "null", "off", "1e3", "0"];
         let mut doc = ClientsDoc::load_or_new(&path).unwrap();
@@ -1436,7 +1485,7 @@ mod tests {
     fn a_new_file_takes_the_group_it_is_given() {
         // A group the test process is not in. With its own, a file that was
         // never given a group would pass too.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_folder();
         let path = dir.path().join("mcp-clients.yaml");
         let is_root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
         let mut doc = ClientsDoc::load_or_new(&path).unwrap();
@@ -1469,7 +1518,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_is_an_empty_document_only_for_load_or_new() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_folder();
         let path = dir.path().join("mcp-clients.yaml");
         let m = format!("{:#}", ClientsDoc::load(&path).unwrap_err());
         assert!(m.contains(path.to_str().unwrap()), "{m}");
@@ -2250,6 +2299,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_clients_file_that_another_user_owns_is_refused() {
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        check_folder(&path, owner).unwrap();
+        assert!(regular_file_as(&path, owner).unwrap().is_some());
+
+        // The same two, for a command that runs as someone else. Each alone: a
+        // folder of root's may hold a file of another user.
+        let m = format!("{:#}", check_folder(&path, owner + 1).unwrap_err());
+        assert!(
+            m.contains(&format!("the folder {} of", dir.path().display())),
+            "{m}"
+        );
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+        let m = format!("{:#}", regular_file_as(&path, owner + 1).unwrap_err());
+        assert!(m.contains(path.to_str().unwrap()), "{m}");
+        assert!(m.contains(&format!("owned by user id {owner},")), "{m}");
+    }
+
+    /// Through the public functions, so that the user they compare with is the
+    /// one the command runs as. The folder `/etc` passes the check of the mode.
+    #[test]
+    fn a_clients_file_of_root_is_refused_when_root_does_not_run_the_command() {
+        if effective_uid().unwrap() == 0 {
+            // Root owns `/etc`, so there is nothing to refuse.
+            return;
+        }
+        let path = Path::new("/etc/passwd");
+        for result in [ClientsDoc::load(path), ClientsDoc::load_or_new(path)] {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(
+                m.starts_with("the folder /etc of the MCP clients file is owned by user id 0,"),
+                "{m}"
+            );
+            assert!(m.ends_with(": run this command as root"), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_clients_file_that_its_group_or_others_could_write_is_refused() {
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (dir, path) = write(&ACCOUNT.replace("{A}", ALPHA));
+        let bytes = std::fs::read(&path).unwrap();
+        let absent = dir.path().join("absent.yaml");
+        let doc = ClientsDoc::load(&path).unwrap();
+        let new = ClientsDoc::load_or_new(&absent).unwrap();
+        let gid = std::fs::metadata(dir.path()).unwrap().gid();
+        let refused = |result: Result<()>, named: &Path| {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(
+                m.contains(named.to_str().unwrap()) && m.contains("written by more than its owner"),
+                "{m}"
+            );
+        };
+
+        for bad in [0o660, 0o642] {
+            mode(&path, bad);
+            refused(ClientsDoc::load(&path).map(drop), &path);
+            refused(ClientsDoc::load_or_new(&path).map(drop), &path);
+            // The save looks again, and does not only trust the load's answer.
+            refused(doc.save(gid), &path);
+        }
+        mode(&path, 0o640);
+
+        // Whoever can write the folder can put another file under the name.
+        for bad in [0o770, 0o702, 0o1777] {
+            mode(dir.path(), bad);
+            refused(ClientsDoc::load(&path).map(drop), dir.path());
+            // Before the file is there too: the folder is where it is made.
+            refused(ClientsDoc::load_or_new(&absent).map(drop), dir.path());
+            refused(new.save(gid), dir.path());
+        }
+        mode(dir.path(), 0o755);
+        doc.save(gid).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!absent.exists());
+
+        // The daemon runs as another user than the file's owner, and its loader
+        // checks neither owner nor mode.
+        mode(&path, 0o664);
+        ClientSet::load(&path).unwrap();
+    }
+
     const CERT_A: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const CERT_B: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
@@ -2291,6 +2426,68 @@ mod tests {
             ));
             for needle in ["'alpha'", "cert_sha256", "64 lowercase hex"] {
                 assert!(m.contains(needle), "{bad:?}: {needle}: {m}");
+            }
+        }
+    }
+
+    /// s35 meets g9: every change rewrites the whole file. A lost fingerprint
+    /// would leave the entry open to its token alone, without a word.
+    #[test]
+    fn every_change_of_the_clients_file_keeps_a_certificate() {
+        type Change = fn(&mut ClientsDoc) -> Result<()>;
+        let changes: [(&str, Change); 7] = [
+            ("no change", |_| Ok(())),
+            ("add another", |doc| {
+                doc.add(file_entry("desk", &"e".repeat(64), true, Some("desk_kb")))
+            }),
+            ("remove another", |doc| doc.remove("beta").map(drop)),
+            ("default_db of another", |doc| {
+                doc.set_default_db("beta", Some("beta_kb"))
+            }),
+            ("token of another", |doc| {
+                doc.set_token_hash("beta", &"e".repeat(64))
+            }),
+            ("its own default_db", |doc| {
+                doc.set_default_db("alpha", Some("alpha_kb"))
+            }),
+            ("its own token", |doc| {
+                doc.set_token_hash("alpha", &"f".repeat(64))
+            }),
+        ];
+        // The last two are numbers to YAML, so the writer must quote them.
+        for cert in [
+            CERT_A.to_string(),
+            "7".repeat(64),
+            format!("1e{}", "7".repeat(62)),
+        ] {
+            for (what, change) in changes {
+                let (dir, path) = write(&format!(
+                    "clients:\n{}    cert_sha256: '{cert}'\n    cert_not_after: 2029-03-28\n{}",
+                    entry("alpha", "read", ALPHA),
+                    entry("beta", "read", BETA)
+                ));
+                let mut doc = ClientsDoc::load(&path).unwrap();
+                change(&mut doc).unwrap();
+                doc.save(std::fs::metadata(dir.path()).unwrap().gid())
+                    .unwrap();
+
+                let after = ClientsDoc::load(&path).unwrap();
+                assert_eq!(after.entries(), doc.entries(), "{what}");
+                let alpha = after.entry("alpha").unwrap();
+                assert_eq!(alpha.cert_sha256.as_deref(), Some(&cert[..]), "{what}");
+                assert_eq!(alpha.cert_not_after.as_deref(), Some("2029-03-28"));
+
+                // The daemon reads the same, and no other entry gained one.
+                let set = ClientSet::load(&path).unwrap();
+                let fingerprint = CertFingerprint::parse(&cert).unwrap();
+                assert_eq!(set.by_cert(&fingerprint).unwrap().name, "alpha", "{what}");
+                assert_eq!(
+                    set.clients()[0].cert_not_after,
+                    chrono::NaiveDate::from_ymd_opt(2029, 3, 28)
+                );
+                assert_eq!(set.clients().iter().filter(|c| c.cert.is_some()).count(), 1);
+                let body = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(body.matches("cert_").count(), 2, "{what}: {body}");
             }
         }
     }

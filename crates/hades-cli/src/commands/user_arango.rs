@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use hades_core::config::{HadesConfig, Password};
+use hades_core::db::segment::name_segment;
 use hades_core::db::{ArangoClient, ArangoError, ArangoErrorKind, ArangoPool, crud};
 use hades_core::dispatch::{DaemonCommand, DbSchemaInitParams, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -137,7 +138,7 @@ impl RootArango {
             config: config.clone(),
         };
         let shown = socket.display();
-        match arango.system.get("user/root").await {
+        match arango.system.get(&user_path("root")?).await {
             Err(e) if e.kind() == ArangoErrorKind::Unauthorized => Err(anyhow::Error::new(e)
                 .context(format!("ArangoDB refused the root login on {shown}"))),
             result => arango
@@ -166,20 +167,35 @@ impl RootArango {
     }
 
     /// `root` on `database`, for the calls that take a pool.
-    fn pool(&self, database: &str) -> ArangoPool {
-        let client = ArangoClient::with_socket(
-            self.socket.clone(),
-            &segment(database),
-            "root",
-            self.password.expose(),
-        );
-        ArangoPool::new(client.clone(), client)
+    fn pool(&self, database: &str) -> Result<ArangoPool, ArangoError> {
+        let client = self.client(database, "root", &self.password)?;
+        Ok(ArangoPool::new(client.clone(), client))
+    }
+
+    /// `account` on `database`.
+    ///
+    /// The client encodes the name itself, so it gets the name as it is. It
+    /// would also refuse a bad one, but as a mistake in the configuration,
+    /// which this name does not come from (s35).
+    fn client(
+        &self,
+        database: &str,
+        account: &str,
+        password: &Password,
+    ) -> Result<ArangoClient, ArangoError> {
+        name_segment("database name", database)?;
+        let socket = self.socket.clone();
+        Ok(ArangoClient::with_socket(
+            socket,
+            database,
+            account,
+            password.expose(),
+        ))
     }
 }
 
-/// `name` as one segment of a URL path. Without this a `/` in a name changes
-/// which request is sent, and a space makes the Unix transport panic. `list`
-/// also asks about databases that this command did not name.
+/// `name` as one segment of a URL path, for the collection grants alone (g8).
+/// It refuses nothing, so those move to [`name_segment`] next.
 fn segment(name: &str) -> String {
     name.bytes()
         .map(|b| match b {
@@ -189,11 +205,26 @@ fn segment(name: &str) -> String {
         .collect()
 }
 
+/// The path of an account. `root` sends these requests, so a name that would
+/// change which one is sent is refused, and nothing is sent (s35, s37).
+fn user_path(account: &str) -> Result<String, ArangoError> {
+    Ok(format!("user/{}", name_segment("account name", account)?))
+}
+
+/// The path of the grant of `account` on `database`, checked as [`user_path`] is.
+fn grant_path(account: &str, database: &str) -> Result<String, ArangoError> {
+    Ok(format!(
+        "{}/database/{}",
+        user_path(account)?,
+        name_segment("database name", database)?
+    ))
+}
+
 impl UserBackend for RootArango {
     async fn account_exists(&self, account: &str) -> Result<bool> {
         need_name("account", account)?;
         // 404 for an account that does not exist.
-        match self.system.get(&format!("user/{}", segment(account))).await {
+        match self.system.get(&user_path(account)?).await {
             Err(e) if e.is_not_found() => Ok(false),
             result => self
                 .user_api(result)
@@ -216,7 +247,7 @@ impl UserBackend for RootArango {
         need_name("account", account)?;
         // PATCH changes what is named and keeps the grants. PUT replaces the
         // account and would reset them.
-        let path = format!("user/{}", segment(account));
+        let path = user_path(account)?;
         let body = json!({ "passwd": password.expose() });
         self.user_api(self.system.patch(&path, &body).await)
             .with_context(|| {
@@ -228,7 +259,7 @@ impl UserBackend for RootArango {
     async fn delete_account(&self, account: &str) -> Result<bool> {
         need_name("account", account)?;
         // 404 for an account that does not exist. Its grants go with it.
-        let path = format!("user/{}", segment(account));
+        let path = user_path(account)?;
         match self.system.delete(&path).await {
             Err(e) if e.is_not_found() => Ok(false),
             result => self
@@ -277,7 +308,7 @@ impl UserBackend for RootArango {
     async fn apply_schema(&self, database: &str, schema: &SchemaFile) -> Result<()> {
         need_name("database", database)?;
         let failed = || format!("the schema of database '{database}' could not be applied");
-        let pool = self.pool(database);
+        let pool = self.pool(database)?;
         // `db schema init` refuses a schema that holds documents, and a second
         // run finds the first one's.
         let seeded = match crud::count_collection(&pool, "hades_schema").await {
@@ -310,7 +341,7 @@ impl UserBackend for RootArango {
         need_name("database", database)?;
         // Any 404 is "no mark": the document (1202), the collection (1203) or
         // the database is missing.
-        match crud::get_document(&self.pool(database), MARK_COLLECTION, MARK_KEY).await {
+        match crud::get_document(&self.pool(database)?, MARK_COLLECTION, MARK_KEY).await {
             Ok(document) => read_mark_document(database, &document).map(Some),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => {
@@ -322,7 +353,7 @@ impl UserBackend for RootArango {
     async fn write_mark(&self, database: &str, mark: &Mark) -> Result<()> {
         need_name("database", database)?;
         let failed = || format!("the mark in database '{database}' could not be written");
-        let pool = self.pool(database);
+        let pool = self.pool(database)?;
         match crud::create_collection(&pool, MARK_COLLECTION, None).await {
             // 409: a transfer, or a run that stopped before the document.
             Err(e) if e.kind() != ArangoErrorKind::Conflict => {
@@ -334,11 +365,9 @@ impl UserBackend for RootArango {
             .await
             .with_context(failed)?;
         // The import answers with success also when it refused the document.
-        ensure!(
-            stored.errors == 0 && stored.created + stored.updated == 1,
-            "{}: ArangoDB did not store the document",
-            failed()
-        );
+        if stored.errors > 0 || stored.created + stored.updated != 1 {
+            return Err(MarkNotStored).with_context(failed);
+        }
         Ok(())
     }
 
@@ -346,7 +375,7 @@ impl UserBackend for RootArango {
         need_name("account", account)?;
         need_name("database", database)?;
         refuse_unset(account, database, grant)?;
-        let path = format!("user/{}/database/{}", segment(account), segment(database));
+        let path = grant_path(account, database)?;
         let body = json!({ "grant": grant.to_string() });
         self.user_api(self.system.put(&path, &body).await)
             .with_context(|| {
@@ -358,7 +387,7 @@ impl UserBackend for RootArango {
     async fn clear_grant(&self, account: &str, database: &str) -> Result<()> {
         need_name("account", account)?;
         need_name("database", database)?;
-        let path = format!("user/{}/database/{}", segment(account), segment(database));
+        let path = grant_path(account, database)?;
         self.user_api(self.system.delete(&path).await)
             .with_context(|| {
                 format!("the grant of '{account}' on database '{database}' could not be cleared")
@@ -370,7 +399,7 @@ impl UserBackend for RootArango {
         need_name("account", account)?;
         // Without `full=true` the listing holds the effective access, where an
         // explicit `none` and no entry look the same.
-        let path = format!("user/{}/database?full=true", segment(account));
+        let path = format!("{}/database?full=true", user_path(account)?);
         self.user_api(self.system.get(&path).await)
             .and_then(|listing| parse_explicit_grants(&listing))
             .with_context(|| {
@@ -386,12 +415,7 @@ impl UserBackend for RootArango {
     ) -> Result<bool> {
         need_name("account", account)?;
         need_name("database", database)?;
-        let client = ArangoClient::with_socket(
-            self.socket.clone(),
-            &segment(database),
-            account,
-            password.expose(),
-        );
+        let client = self.client(database, account, password)?;
         match client.get("collection").await {
             Ok(_) => Ok(true),
             // ArangoDB answers a missing grant with either one.
@@ -411,7 +435,7 @@ impl UserBackend for RootArango {
 
     async fn make_workspace_store(&self, database: &str) -> Result<()> {
         need_name("database", database)?;
-        workspace::ensure_collections(&self.pool(database))
+        workspace::ensure_collections(&self.pool(database)?)
             .await
             .with_context(|| {
                 format!("the workspace collections of database '{database}' could not be made")
@@ -536,6 +560,37 @@ impl fmt::Display for InvalidMark {
 /// not valid.
 pub(crate) fn mark_is_invalid(error: &anyhow::Error) -> bool {
     error.downcast_ref::<InvalidMark>().is_some()
+}
+
+/// ArangoDB answered the import of the mark, and did not store it. A strict
+/// schema rule on the collection does that, which an account with `rw` on the
+/// database can set (s35).
+#[derive(Debug)]
+struct MarkNotStored;
+
+impl fmt::Display for MarkNotStored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ArangoDB did not store the document")
+    }
+}
+
+impl std::error::Error for MarkNotStored {}
+
+/// Whether `error` is ArangoDB's own answer to [`UserBackend::write_mark`], so
+/// that the next run may well get the same one.
+///
+/// A request without an answer is not: it may have been stored, and the next
+/// run can tell. 503 is not either: a server that is starting or stopping sends
+/// it, whatever the request (s35).
+pub(crate) fn mark_write_was_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<MarkNotStored>()
+            || matches!(
+                cause.downcast_ref::<ArangoError>(),
+                Some(ArangoError::Api { status, .. } | ArangoError::Http { status, .. })
+                    if *status != 503
+            )
+    })
 }
 
 fn read_mark_document(database: &str, document: &Value) -> Result<Mark> {
@@ -1254,6 +1309,8 @@ pub(crate) mod testing {
         /// The arguments of the `set_grant` calls that do nothing.
         ignored: RefCell<Option<String>>,
         lose: RefCell<Option<String>>,
+        /// The call that ArangoDB refuses every time.
+        refused: RefCell<Option<String>>,
     }
 
     impl<B> Counted<B> {
@@ -1264,6 +1321,7 @@ pub(crate) mod testing {
                 fail_in: RefCell::default(),
                 ignored: RefCell::default(),
                 lose: RefCell::default(),
+                refused: RefCell::default(),
             }
         }
 
@@ -1282,6 +1340,16 @@ pub(crate) mod testing {
         /// Every `set_grant` with these arguments succeeds and has no effect.
         pub fn ignore_grant(&self, arguments: &str) {
             *self.ignored.borrow_mut() = Some(arguments.to_owned());
+        }
+
+        /// Every call that is logged as `call` gets an error as ArangoDB's
+        /// answer and has no effect, until [`Self::allow_all`].
+        pub fn refuse(&self, call: &str) {
+            *self.refused.borrow_mut() = Some(call.to_owned());
+        }
+
+        pub fn allow_all(&self) {
+            *self.refused.borrow_mut() = None;
         }
 
         /// The next call of `method` takes effect and then fails, as when the
@@ -1321,6 +1389,13 @@ pub(crate) mod testing {
                 Some((1, false)) => bail!("stopped by the test before: {line}"),
                 Some((1, true)) => lost = true,
                 left => *self.fail_in.borrow_mut() = left.map(|(n, lose)| (n - 1, lose)),
+            }
+            if self.refused.borrow().as_ref() == Some(&line) {
+                return Err(ArangoError::Http {
+                    status: 400,
+                    message: "refused by the test".into(),
+                })
+                .context(line);
             }
             let result = call.await;
             if lost && result.is_ok() {
@@ -1439,6 +1514,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use hades_core::db::segment::collection_segment;
     use hades_core::schema_apply;
     use hades_core::test_support::{AuthServer, with_auth_server};
     use serde_json::json;
@@ -2004,6 +2080,53 @@ mod tests {
         assert!(!arango.calls().concat().contains("fake-pw"));
         arango.clear();
         assert!(arango.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn counted_refuses_one_call_every_time() {
+        let arango = Counted::new(FakeArango::new());
+        arango.refuse("create_database kb");
+        for _ in 0..2 {
+            let e = arango.create_database("kb").await.unwrap_err();
+            assert!(mark_write_was_refused(&e), "{e:#}");
+        }
+        assert!(!arango.has_database("kb"));
+        arango.create_database("other_kb").await.unwrap();
+        arango.allow_all();
+        arango.create_database("kb").await.unwrap();
+    }
+
+    /// Only ArangoDB's own answer counts. After any other failure the write may
+    /// have been stored, or a later one may be.
+    #[test]
+    fn a_refused_mark_write_is_told_from_one_without_an_answer() {
+        let refused = |e: anyhow::Error| mark_write_was_refused(&e.context("the mark"));
+        let http = |status| ArangoError::Http {
+            status,
+            message: "from the test".into(),
+        };
+        let api = ArangoError::Api {
+            status: 400,
+            error_num: 1620,
+            message: "schema violation".into(),
+            body: Value::Null,
+        };
+        assert!(refused(api.into()));
+        assert!(refused(http(403).into()) && refused(http(500).into()));
+        assert!(!refused(http(503).into()));
+        assert!(!refused(ArangoError::Request("timeout".into()).into()));
+        assert!(!refused(anyhow!("anything else")));
+        // Refused here, before anything was sent (s37): the run must stop.
+        for unsent in [
+            || name_segment("collection name", "a/b").unwrap_err(),
+            || ArangoError::Request("invalid URI: from the test".into()),
+            || ArangoError::Config("the configured database name".into()),
+        ] {
+            assert!(!refused(unsent().into()), "{:?}", unsent());
+            assert!(!name_is_taken(&unsent().into()), "{:?}", unsent());
+            assert!(!mark_is_invalid(&unsent().into()), "{:?}", unsent());
+            assert!(!unsent().is_not_found(), "{:?}", unsent());
+        }
     }
 
     // ── one contract, two backends ─────────────────────────────────
@@ -2582,8 +2705,9 @@ mod tests {
                 !meta["relation_order"].as_array().unwrap().is_empty(),
                 "{meta}"
             );
+            let marks = collection_segment(MARK_COLLECTION).unwrap();
             let count = root
-                .get(&format!("collection/{MARK_COLLECTION}/count"))
+                .get(&format!("collection/{marks}/count"))
                 .await
                 .unwrap();
             assert_eq!(count["count"], 1, "one mark after three writes");
@@ -2809,7 +2933,7 @@ mod tests {
         let unset = arango.set_grant("laptop", "laptop_kb", Grant::Unset).await;
         assert!(unset.is_err());
         // A name is one path segment, whatever is in it.
-        assert!(arango.account_exists("a/database b").await.unwrap());
+        assert!(arango.account_exists("a?database b").await.unwrap());
         assert!(arango.delete_account("laptop").await.unwrap());
         assert!(
             arango
@@ -2859,7 +2983,7 @@ mod tests {
                     json!({"grant": "rw"})
                 ),
                 (api("DELETE user/laptop/database/laptop_kb"), Value::Null),
-                (api("GET user/a%2Fdatabase%20b"), Value::Null),
+                (api("GET user/a%3Fdatabase%20b"), Value::Null),
                 (api("DELETE user/laptop"), Value::Null),
                 (
                     "GET /_db/laptop_kb/_api/collection".to_string(),
@@ -2945,6 +3069,89 @@ mod tests {
         assert_refused(&answers);
     }
 
+    /// s37: each call that puts a name into a path refuses one that would leave
+    /// its place there, before a request is sent. The replies are there as in
+    /// the test above. A call that is wrong does not hide the ones after it.
+    #[tokio::test]
+    async fn a_name_that_would_change_the_path_sends_no_request() {
+        let server = Scripted::new(vec![ok(); 80]);
+        let arango = server.connect().await.unwrap();
+        let password = Password::new("fake-pw-laptop");
+        let schema = schema_apply::parse(SCHEMA).unwrap();
+        let mark = mark("laptop");
+        let mut wrong = Vec::new();
+        for bad in ["../../_api/version", "a/b", "..", ".", "a\nb"] {
+            let answers = [
+                ("account_exists", arango.account_exists(bad).await.err()),
+                (
+                    "set_password",
+                    arango.set_password(bad, &password).await.err(),
+                ),
+                ("delete_account", arango.delete_account(bad).await.err()),
+                (
+                    "set_grant, account",
+                    arango.set_grant(bad, "kb", Grant::None).await.err(),
+                ),
+                (
+                    "set_grant, database",
+                    arango.set_grant("laptop", bad, Grant::None).await.err(),
+                ),
+                (
+                    "clear_grant, account",
+                    arango.clear_grant(bad, "kb").await.err(),
+                ),
+                (
+                    "clear_grant, database",
+                    arango.clear_grant("laptop", bad).await.err(),
+                ),
+                ("explicit_grants", arango.explicit_grants(bad).await.err()),
+                (
+                    "login_works, database",
+                    arango.login_works("laptop", &password, bad).await.err(),
+                ),
+                (
+                    "apply_schema",
+                    arango.apply_schema(bad, &schema).await.err(),
+                ),
+                ("read_mark", arango.read_mark(bad).await.err()),
+                ("write_mark", arango.write_mark(bad, &mark).await.err()),
+            ];
+            for (call, error) in answers {
+                let refused = error.as_ref().is_some_and(|e| {
+                    matches!(e.downcast_ref(), Some(ArangoError::InvalidSegment { .. }))
+                        && !format!("{e:#}").contains('\n')
+                });
+                if !refused {
+                    wrong.push(format!("{call} {bad:?}: {error:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+        let sent: Vec<String> = server.seen().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(sent, ["GET /_db/_system/_api/user/root"], "only the login");
+    }
+
+    /// s37: the client encodes the name of its database, so nothing here does.
+    #[tokio::test]
+    async fn a_name_is_encoded_once() {
+        let server = Scripted::new(vec![ok(); 5]);
+        let arango = server.connect().await.unwrap();
+        let password = Password::new("fake-pw-laptop");
+        let odd = "a b%";
+        arango.clear_grant(odd, odd).await.unwrap();
+        assert!(arango.login_works("laptop", &password, odd).await.unwrap());
+        assert!(mark_is_invalid(&arango.read_mark(odd).await.unwrap_err()));
+        let sent: Vec<String> = server.seen().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(
+            sent[1..],
+            [
+                "DELETE /_db/_system/_api/user/a%20b%25/database/a%20b%25",
+                "GET /_db/a%20b%25/_api/collection",
+                "GET /_db/a%20b%25/_api/document/hades_user_mark/mark",
+            ]
+        );
+    }
+
     /// `e` in every format holds no password, as it is or in the header that
     /// carries it.
     fn assert_no_secret(e: &anyhow::Error) {
@@ -3023,11 +3230,11 @@ mod tests {
         ]);
         let arango = server.connect().await.unwrap();
         let mark = mark("laptop");
-        let m = format!(
-            "{:#}",
-            arango.write_mark("laptop_kb", &mark).await.unwrap_err()
-        );
+        let e = arango.write_mark("laptop_kb", &mark).await.unwrap_err();
+        let m = format!("{e:#}");
         assert!(m.contains("laptop_kb"), "{m}");
+        assert!(m.contains("ArangoDB did not store the document"), "{m}");
+        assert!(mark_write_was_refused(&e));
         arango.write_mark("laptop_kb", &mark).await.unwrap();
         let (request, body) = server.seen().pop().unwrap();
         assert!(
