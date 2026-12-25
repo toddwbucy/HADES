@@ -2547,7 +2547,8 @@ class LookTest(BackupTest):
                          (["dump/dump.json"], ["dump/folder", "dump/stray.data.json"], ["dump/" + path.name]))
 
     def test_verify_does_not_pass_a_manifest_that_lists_no_files(self):
-        self.add_backup("alpha_kb", datetime(2026, 1, 1, tzinfo=timezone.utc))
+        folder = self.add_backup("alpha_kb", datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.change(folder / "manifest.json", files={})
         done = self.fx.run("verify", "--database", "alpha_kb", "--run", "20260101T000000Z")
         self.assertEqual(done.returncode, 1)
         self.assertIn("lists no files", self.fx.data(done)["error"])
@@ -2558,8 +2559,7 @@ class LookTest(BackupTest):
         ahead = self.add_backup("alpha_kb", when)
         # From a clock that ran ahead: not the newest, but it can be named.
         self.assertEqual(self.verify()["run"], self.status()["run"])
-        done = self.fx.run("verify", "--database", "alpha_kb", "--run", ahead.parent.name)
-        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.verify("--run", ahead.parent.name)["run"], ahead.parent.name)
         for args in (("absent_kb",), ("alpha_kb", "--run", "20200101T000000Z")):
             done = self.fx.run("verify", "--database", *args)
             self.assertEqual(done.returncode, 2)

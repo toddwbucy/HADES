@@ -345,7 +345,9 @@ itself: `verify` finds a damaged or added file, and cannot see an edited manifes
 - Before those older backups go, the run reads the newest one in full. If it does not
   match its manifest, all of them stay, and each run exits 1 and names it under
   `prune_errors`. Try the older ones with `verify --run <run id>`. When one of them is
-  whole, move the damaged folder out of the backup folder.
+  whole, move the damaged folder out of the backup folder. If none is whole, copy out
+  what you want to keep, look at the export, which may still be good, and then
+  [remove them all](#remove-the-last-copy-of-a-deleted-database).
 - Nothing is deleted under a name with a mark in `unfinished-restores`
   ([4.3](#43-if-it-stopped)).
 
@@ -439,9 +441,9 @@ hades-backup check | python3 -c 'import json, sys; print(*[n for n in json.load(
 ```
 
 Delete the export first. Once the backups are gone, nothing names an export that is
-left. Then delete the backup folder of each run that step 2 showed with `"ok": true`:
-repeat the `RUN` line and the last one for each. A failed backup goes by itself at the
-next run.
+left. Then delete the backup folder of each run that step 2 showed with `"ok": true`
+or with `"finished": null`: repeat the `RUN` line and the last one for each. The others
+are failed backups, and the next run deletes them.
 
 ```sh
 RUN='<run id>'
@@ -899,13 +901,16 @@ rootcurl http://localhost/_api/database | python3 -c 'import json, sys; print(*[
   again.
 - **The damaged database after "Keep the copy".** You made no such restore, so in
   place of check 4: the live database, under its other name, opens for its owner and
-  holds the data, and the clients file or the settings name that one.
+  holds the data, and the clients file or the settings name that one. Other accounts may show `undefined`:
+  close the database to each of them in the same way.
 - **The damaged database in "Keep the name".** The settings still name it, because
   the new one gets the same name. In place of checks 1 and 2, the daemon is stopped:
   `systemctl is-active hades-daemon` prints `inactive`. In place of check 4, the copy
   of step 1 was restored with no difference, and `diff` printed `same` for the backup
   that you kept in step 2. For check 3, first close it to its owner with a `PUT` of
-  `{"grant":"none"}`. **If step 5 was already done, stop.** That is so when a restore
+  `{"grant":"none"}`. Other accounts may show `undefined`:
+  close the database to each of them in the same way.
+  **If step 5 was already done, stop.** That is so when a restore
   printed `alpha_kb` under `restored_as`, or a file with that name is in
   `unfinished-restores`. Then this is the new database and not the damaged one. After
   a restore that ended well, go on with step 6. After one that failed, see the next

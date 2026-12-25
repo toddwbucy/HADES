@@ -1529,9 +1529,10 @@ def keep_beside_damaged(status: dict, items: list[Backup], doomed: list[Backup],
             with recorded(status, f"runs/{last.run}/{last.path.name}"):
                 found = check_files(last.path)
                 if found["changed"] or found["missing"] or found["extra"]:
-                    raise DumpError("it does not match its manifest, so the older backups of this database stay")
+                    raise DumpError("it does not match its manifest")
                 whole = True
         if not whole:
+            log(f"{database!r}: its older backups stay, because no newer one is whole")
             doomed = [b for b in doomed if b not in good]
     return doomed
 
