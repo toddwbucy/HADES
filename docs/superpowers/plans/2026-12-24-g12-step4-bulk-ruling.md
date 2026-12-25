@@ -17,8 +17,8 @@
 | The design says | This plan does | Why |
 |---|---|---|
 | A drop chooses, uploads, starts the read, then adds the item (part 6) | It adds the item before the read starts | The placement pass then always sees which workspace the file was dropped into |
-| Each file's drop starts its own read | One read starts after the last file of a drop | `home_ingest` reads every waiting chosen file, and a second read is refused as `busy` |
-| "This one file" is read | Other chosen files that wait are read too | `home_ingest` takes no file name. The page says so |
+| Each file's drop starts its own read | One read starts after the last file of a drop, and names the files of that drop | A user has one read at a time, and a second one is refused as `busy` |
+| "Nothing here is a new backend operation" (part 6) | `home_ingest` gains one optional argument, `files`: 1 to 20 row keys. s49 builds it | As s49 was planned, a read took every chosen file that waited. **The owner picked "Only the dropped files" on 2026-12-24.** A drop reads the files that were dropped and nothing else |
 | The page sends the file | The page sends name, size and time. The viewer process opens the file itself | A browser gives a page no path. The bytes are on the same machine already |
 
 ## Before the first task
@@ -54,6 +54,7 @@ Check each row against the merged code before the task that uses it. Keep the be
 | `router(calls, access, home)` and `--root` on `serve` | s51, Task 9 |
 | `home_root`, `load_settings`, `walk`, `run`, `read_map`, `entries_by_key`, `open_entry`, `upload`, `MapBackend` | s47, s48 |
 | `home_choose`, `home_put`, `home_ingest`, `ingest_status`, and their refusals `UPLOAD_REFUSED` and `READ_REFUSED` | s48, s49 |
+| `files` of `home_ingest`, the reply `nothing_to_read` with a null `job_id`, `not_read` with its seven reasons, and `failed` in the result of the job | s49, Tasks 1, 5 and 8 |
 
 ## The bounds
 
@@ -70,7 +71,8 @@ Check each row against the merged code before the task that uses it. Keep the be
 | Rows read in one query of a ruling | 100 | Next query |
 | Workspaces kept in a row's `accepted` list | 20 | The oldest leaves the list. The entry stays |
 | One body from the page to `/api/place` | 192 KiB | 413 |
-| Files in one drop | 20 | The page refuses the drop |
+| Files in one drop | 20 | The page refuses the whole drop. Nothing is looked for, sent or added |
+| Files in one read from the page | 20, the limit of `home_ingest` | The oldest 20 go first. The others keep waiting |
 | A file name in a drop | 255 bytes | Refused, nothing is walked |
 | Largest dropped file | The backend's limit, 256 MiB by default (s48). The viewer stops at 512 MiB, the most that setting accepts | Refused before a byte is sent |
 | Drops at work in one viewer | 1, in a slot of its own beside the four of `Calls` | `VIEWER_BUSY` |
@@ -124,7 +126,8 @@ A decline works for a workspace that is discarded or gone. Only the row changes 
 7. **`workspace_add` takes `origin: "drop"` and refuses every other value.** `placement` is written by `place` alone.
 8. **The drop routes do not each make one kind of tool call.** `POST /api/drop` runs a fixed list of calls, in a fixed order, with arguments the viewer makes. No tool name and no argument of a call comes from the page.
 9. **A drop that adds a choice and is then refused takes that choice back.**
-10. **The count of open suggestions is asked for every 60 seconds** while the page is visible. The list is read only when a person opens the filter.
+10. **A press starts a waiting read, and nothing else does.** After `busy` the page does not try again by itself.
+11. **The count of open suggestions is asked for every 60 seconds** while the page is visible. The list is read only when a person opens the filter.
 
 ## Global Constraints
 
@@ -147,6 +150,7 @@ A decline works for a workspace that is discarded or gone. Only the row changes 
 3. **A pass and a ruling at the same time.** A lost decline would offer the pair again. Pinned by `a_pass_after_a_ruling_keeps_it` and `a_ruling_declares_the_suggestion_rows_exclusively`.
 4. **A page that names a path.** Pinned by `a_drop_takes_no_path_from_the_page` and `a_file_in_a_private_folder_is_not_found`.
 5. **An accept of more than the person saw.** Pinned by `a_group_accept_sends_only_the_rows_that_were_read`.
+6. **A drop that reads another file.** Pinned by `a_read_always_names_its_files` and `a_read_names_the_dropped_files_alone`.
 
 ## File Structure
 
@@ -401,7 +405,7 @@ pub enum PlaceTarget { Pairs(Vec<Pair>), Job(String) }
 pub struct Proposed { pub proposal: String, pub revision: u64, pub entry_count: u64 }
 ```
 
-`Ruling` and `Pair` are the viewer's own types. The crate takes nothing from `hades-core`. `Head` gains `event_seq` if s52 has not kept it, `saved` and `changed_since_save`. The reply of `/api/commit` gains `member_count`, `not_linked`, `not_linked_count`, `vector_state` and `vector_reason`. They are null for another kind of draft.
+`Ruling` and `Pair` are the viewer's own types. The crate takes nothing from `hades-core`. `Head` gains `event_seq` if s52 has not kept it, `saved` and `changed_since_save`. `Entry` gains `origin`. The reply of `/api/commit` gains `member_count`, `not_linked`, `not_linked_count`, `vector_state` and `vector_reason`. They are null for another kind of draft.
 
 | Route | Tool | Body or query |
 |---|---|---|
@@ -525,7 +529,14 @@ pub(crate) async fn send_one<B: MapBackend>(backend: &B, file: std::fs::File, ro
 pub struct DropRequest { pub workspace: String, pub name: String, pub size: u64, pub modified: u64 } // ms
 #[derive(Serialize, Clone)]
 pub struct DropState { pub drop: String, pub name: String, pub step: Step, pub sent: u64, pub size: u64,
-    pub places: Vec<String>, pub more_places: bool, pub code: Option<String>, pub entry: Option<String> }
+    pub places: Vec<String>, pub more_places: bool, pub code: Option<String>, pub entry: Option<String>,
+    pub file: Option<String> }   // the row key of the file in `home_files`, set with `Added`
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+pub struct ReadRequest { pub files: Vec<String> }   // 1 to 20 row keys
+// calls.rs
+pub async fn read_files(&self, files: &[String]) -> Result<ReadStart, CallError>;
+pub struct ReadStart { pub job: Option<String>, pub not_read: Vec<NotRead> }   // no job: nothing to read
+pub struct NotRead { pub file: String, pub reason: String }
 #[serde(rename_all = "snake_case")]
 pub enum Step { Looking, Choose, Sending, Added, Refused }
 /// Files of the walk with this name, this size and this time, cut to milliseconds.
@@ -539,8 +550,10 @@ pub(crate) fn matches(walk: &Walk, name: &str, size: u64, modified: u64) -> Vec<
 | `POST /api/drop` | Takes a `DropRequest`, starts the work, answers `{"drop": id}` at once |
 | `GET /api/drop?drop=` | The `DropState` from the viewer's memory. No tool call |
 | `POST /api/drop/place` | `{drop, place}`. `place` is a number in the list of places |
-| `POST /api/drop/read` | One `home_ingest`. Answers with the job |
+| `POST /api/drop/read` | `{files}`, the row keys of dropped files. One `home_ingest` with exactly these `files`. Answers with the job and `not_read` |
 | `GET /api/drop/read?job=` | One `ingest_status` |
+
+**No route starts a read without `files`,** because that would read every chosen file that waits. The viewer refuses an empty list, more than 20, a key twice, and a key that is not 32 lowercase hexadecimal characters. It sends nothing then. A key is no path, and the backend looks it up in the person's own map only.
 
 The upload can outlast the 75 seconds of a route. So it runs as a task of the viewer, and the page asks for its state each second. The last state stays until the next drop. A stopped viewer ends the drop, and the next drop of the same file starts over.
 
@@ -564,6 +577,9 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
   - `a_file_over_the_backends_limit_sends_no_byte`: the first call without `data` answers `too_large`, and the choice is taken back.
   - `a_covered_file_uses_no_choice`.
   - `the_item_is_added_before_any_read`: `home_ingest` is not in the recorded calls of a drop.
+  - `an_added_drop_names_its_row_key`.
+  - `a_read_always_names_its_files`: `{}`, `{"files": []}`, 21 keys, a key twice, a path and an extra field `older_than` are each 400, and nothing was sent. With two keys, one `home_ingest` holds these two and no other argument but `db`.
+  - `a_reply_with_no_job_is_no_error`: `not_read` reaches the page with its reasons.
   - `a_second_drop_is_busy_and_the_other_routes_still_answer`.
   - `at_most_8_mib_of_a_file_is_held`: the largest part that was sent.
 
@@ -582,7 +598,10 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
 - The panel is the drop target. While a file is over it, it shows `Drop to add to Attention papers`. With no workspace open it shows `Open a workspace first`.
 - **Dropping the file is the person's choice.** Nothing is looked at while the file is only held over the page. After the drop, the page reads the name, the size and the time. It never reads the bytes. The viewer opens the file after that.
 - A drop anywhere else on the page does nothing. The browser must not leave the page for the file.
-- Files of one drop go one after another. When the last is done and at least one was added, the page starts one read.
+- Files of one drop go one after another. When the last is done and at least one was added, the page starts one read. **The read names the files of this drop that were added, and no other file is read.**
+- **A drop of more than 20 files is refused whole.** The page does not take the first 20, because a person cannot see which those are.
+- **When another read is running,** the dropped files keep waiting. Their items stay in the list with their mark, and the copies stay on the backend. `Start the read` sends the row keys of the same files again. When more than 20 wait after several drops, one press sends the oldest 20, and the button stays for the others.
+- The list of waiting files is in the page's memory. After a reload, each item with `origin` `drop` has `Read this file` in its row. It sends the key in the item's target. A file that was read by then answers `current`, and nothing runs.
 - The panel polls `ingest_status` through the viewer every 5 seconds while a read runs and the page is visible.
 
 | Moment | Text |
@@ -592,8 +611,12 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
 | More than 10 | `There are more places. Rename the file and drop it again.` |
 | Sending | `Sending paper.pdf, 40 of 120 MB` with a bar |
 | Added | The item row, with `waiting to be read` |
-| Reading | `Reading. Other chosen files that wait are read too.` |
+| Reading | `Reading paper.pdf`, or `Reading 3 files` |
 | Read | The row loses its mark. `paper.pdf was read.` |
+| Read, and this file is under `failed` of the job | `paper.pdf could not be read.` with `Start the read` |
+| `not_read`, `current` | The row loses its mark. `paper.pdf was read already.` |
+| `not_read`, `not_taken` or `unrouted` | `HADES does not read this kind of file.` |
+| `not_read`, any other reason | `paper.pdf is not ready to be read. Drop it again.` |
 | Read failed | `The read did not finish.` with `Start the read` |
 
 | Refusal | Text |
@@ -601,7 +624,7 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
 | `not_in_home` | `paper.pdf is not in your mapped home folder. Move it there and drop it again.` |
 | No home folder | `This viewer has no home folder, so it cannot take files.` |
 | A folder | `Drop files, not folders.` |
-| Over 20 files | `Drop at most 20 files at a time.` |
+| Over 20 files | `Drop at most 20 files at a time. None of these was added.` |
 | `too_large`, and over 512 MiB | `paper.pdf is too large. The most is 256 MB.` The number comes from the backend. Without one: `paper.pdf is too large.` |
 | `not_taken` | `HADES does not read this kind of file.` |
 | `changed`, `hash_mismatch`, `gone` | `paper.pdf changed while it was sent. Drop it again.` |
@@ -609,11 +632,11 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
 | `no_space`, `unavailable`, `busy` | `The backend cannot take the file now. Drop it again later.` |
 | `off` | `File upload is off on this backend.` |
 | Too many choices | `Your list of chosen files is full. It holds at most 500.` |
-| `READ_REFUSED` `busy` | `Another read is running. This file waits.` with `Start the read` |
+| `READ_REFUSED` `busy` | `Another read is running. Your dropped files wait.` with `Start the read` |
 | `READ_REFUSED`, any other | `The read did not start.` with `Start the read` |
 | `VIEWER_BUSY` | `Another file is being sent. Drop this one after it.` |
 
-- [ ] **Step 1: Write the failing tests:** `each_moment_and_refusal_has_its_sentence`. `a_drop_sends_no_bytes`: the body of `/api/drop` holds the four fields only, and the file object's `arrayBuffer`, `text` and `stream` were not called. `a_drop_outside_the_panel_does_not_leave_the_page`: `preventDefault` was called and nothing was sent. `three_files_start_one_read`. `a_refused_file_does_not_stop_the_next`. `no_read_starts_when_nothing_was_added`. `a_folder_is_refused`. `the_item_shows_before_the_read_ends`.
+- [ ] **Step 1: Write the failing tests:** `each_moment_and_refusal_has_its_sentence`. `a_drop_sends_no_bytes`: the body of `/api/drop` holds the four fields only, and the file object's `arrayBuffer`, `text` and `stream` were not called. `a_drop_outside_the_panel_does_not_leave_the_page`: `preventDefault` was called and nothing was sent. `three_files_start_one_read`. `a_read_names_the_dropped_files_alone`: three are dropped and one is refused. The read holds the two keys. `a_busy_read_leaves_the_files_waiting_and_a_press_names_the_same_ones`: nothing is sent between the answer and the press. `twenty_five_waiting_files_go_in_two_presses`. `twenty_one_files_are_refused_whole`: no request was sent. `a_dropped_item_can_be_read_after_a_reload`. `a_refused_file_does_not_stop_the_next`. `no_read_starts_when_nothing_was_added`. `a_folder_is_refused`. `the_item_shows_before_the_read_ends`.
 - [ ] **Step 2: Run** `node --test crates/hades-frontend/web/tests/panel.test.cjs`. Expected: FAIL.
 - [ ] **Step 3: Write it.**
 - [ ] **Step 4: Run every Node test and the gates.** Expected: PASS.
@@ -626,7 +649,7 @@ A refusal in step 5 takes back what step 4 changed. A refusal in step 6 leaves t
 - [ ] **Step 1: Write the browser test,** run where s52 runs its own, with its fixtures:
   - Save is pressed, and the head reads `Saved on`.
   - Placements lists two jobs. One press accepts a group. Its rows leave, and one `/api/place` was sent.
-  - A file is dropped. Its item is there while the read in the fixtures still runs.
+  - A file is dropped. Its item is there while the read in the fixtures still runs. The read that was asked for named that file alone.
   - No request left the page's own origin.
 - [ ] **Step 2: Read the documents once through.** `docs/frontend-workspace.md` has the three controls, what a drop reads and does not read, and the largest file. `deploy/systemd/README.md` says that `hades-viewer serve` needs `--root` for a drop.
 - [ ] **Step 3: Run the gates, every Node test and the script tests.** Expected: PASS.
@@ -655,7 +678,8 @@ Hand checks for a person at a browser. No test covers them.
 
 - `CLAUDE.md` says nothing about the `Commit` tier, the workspace collections or placement. Its list of tiers has four names. The owner edits that file.
 - A dropped file that no choice covers uses one of the 500 choices of the map.
-- A drop runs a map pass, so other changes in the home folder reach the map too. It reads all other chosen files that wait.
+- A drop runs a map pass, so other changes in the home folder reach the map too. It reads no file but the dropped ones, by the owner's pick.
+- The design says a drop needs nothing new on the backend. It needs `files` on `home_ingest`, which s49 builds.
 - An agent can add items to a workspace, as g8 decided. The ruling and the save are the person's.
 
 ## Not verified
