@@ -1079,6 +1079,520 @@ async fn account_wall_over_mcp() {
     .await;
 }
 
+/// Whether ArangoDB says this client's database has no such collection. Asked
+/// for by name, as in the test above: 1203 is given only for true absence, so a
+/// refused login does not pass for a missing collection.
+async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str) -> bool {
+    match client.get(&format!("collection/{name}")).await {
+        Ok(_) => false,
+        Err(hades_core::db::ArangoError::Api {
+            status: 404,
+            error_num: 1203,
+            ..
+        }) => true,
+        Err(error) => panic!("asking for collection {name}: {error}"),
+    }
+}
+
+/// Two users, an agent of each, and one workspace (g8). An agent's calls log in
+/// to ArangoDB as its user's account, so the database would let `a-agent` do
+/// everything `a` can. The tier check and the agent's gate in `handle_request`
+/// are the only wall between an agent and its user's graph, and this test is
+/// the end-to-end proof of that wall. It needs a server with logins on, so only
+/// `test_isolated_database.py --accounts` runs it for real.
+#[tokio::test]
+async fn account_wall_workspace_over_mcp() {
+    use hades_core::db::crud;
+    use hades_core::workspace::COLLECTIONS;
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    const A_TOKEN: &str = "fake-token-of-user-a-for-tests";
+    const A_AGENT_TOKEN: &str = "fake-token-of-agent-a-for-tests";
+    const B_TOKEN: &str = "fake-token-of-user-b-for-tests";
+    const B_AGENT_TOKEN: &str = "fake-token-of-agent-b-for-tests";
+
+    /// Call a tool and keep its result for the secret check at the end.
+    async fn call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+        let result = mcp.call_tool_result(tool, args).await;
+        seen.push(result.to_string());
+        result
+    }
+
+    /// The `data` of a call that must succeed.
+    async fn done(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+        let envelope = tool_envelope(&call(mcp, seen, tool, args).await);
+        assert_eq!(envelope["success"], true, "{tool}: {envelope}");
+        envelope["data"].clone()
+    }
+
+    /// A call that must be refused with exactly this code and text.
+    async fn refused(
+        mcp: &PrivateMcp,
+        seen: &mut Vec<String>,
+        tool: &str,
+        args: Value,
+        code: &str,
+        text: &str,
+    ) {
+        let result = call(mcp, seen, tool, args).await;
+        assert_eq!(result["isError"], true, "{tool}: {result}");
+        let envelope = tool_envelope(&result);
+        assert_eq!(envelope["error_code"], code, "{tool}: {envelope}");
+        assert_eq!(envelope["error"], text, "{tool}: {envelope}");
+    }
+
+    with_temp_accounts("mcpws", |fx| async move {
+        let a_db = fx.client(&fx.a, &fx.a.database);
+        let b_db = fx.client(&fx.b, &fx.b.database);
+        let a_pool = ArangoPool::new(a_db.clone(), a_db.clone());
+        crud::create_collection(&a_pool, "documents", Some(2))
+            .await
+            .unwrap();
+        crud::insert_document(
+            &a_pool,
+            "documents",
+            &json!({"_key": "paper-1", "title": "paper-1"}),
+        )
+        .await
+        .unwrap();
+
+        let private = tempfile::tempdir().unwrap();
+        let token = private.path().join("token");
+        std::fs::write(&token, "private-fixture-token\n").unwrap();
+        let clients = private.path().join("wall-clients.yaml");
+        let mut entries = String::from("clients:\n");
+        // An agent's entry holds `agent_of` and nothing else of its own: its
+        // database and its login come from its user's entry (g8).
+        let user = |account: &hades_core::test_support::TestAccount| {
+            format!(
+                "default_db: {}\n    arango_user: {}",
+                account.database, account.user
+            )
+        };
+        for (name, secret, whose) in [
+            ("a", A_TOKEN, user(&fx.a)),
+            ("a-agent", A_AGENT_TOKEN, "agent_of: a".to_string()),
+            ("b", B_TOKEN, user(&fx.b)),
+            ("b-agent", B_AGENT_TOKEN, "agent_of: b".to_string()),
+        ] {
+            let hash: String = sha2::Sha256::digest(secret.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            entries.push_str(&format!(
+                "  - name: {name}\n    tier: read\n    token_sha256: {hash}\n    {whose}\n"
+            ));
+        }
+        std::fs::write(&clients, entries).unwrap();
+        let users = private.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for account in [&fx.a, &fx.b] {
+            let path = users.join(format!("{}.password", account.user));
+            std::fs::write(&path, format!("{}\n", account.password)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let socket = private.path().join("daemon.sock");
+        let log = private.path().join("daemon.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        // Provisioning stays off, and no step embeds or extracts anything, so
+        // both of those services are named at sockets that do not exist.
+        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+            .args(["--db", &fx.shared.database, "daemon", "--socket"])
+            .arg(&socket)
+            .args(["--mcp-bind", &address.to_string()])
+            .arg("--mcp-clients-file")
+            .arg(&clients)
+            .args([
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&token, McpFile::Key).as_str(),
+                "--mcp-require-accounts",
+            ])
+            .arg("--mcp-users-dir")
+            .arg(&users)
+            .env("ARANGO_SOCKET", &fx.socket)
+            .env("ARANGO_RO_SOCKET", &fx.socket)
+            .env("ARANGO_RW_SOCKET", &fx.socket)
+            .env("ARANGO_USERNAME", &fx.shared.user)
+            .env("ARANGO_PASSWORD", &fx.shared.password)
+            // The root login must not be what makes a call work.
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            .env(
+                "HADES_EMBEDDER_SOCKET",
+                private.path().join("absent-embedder.sock"),
+            )
+            .env(
+                "HADES_EXTRACTOR_SOCKET",
+                private.path().join("absent-extractor.sock"),
+            )
+            .env("HADES_USE_GPU", "false")
+            .env("TOKIO_WORKER_THREADS", "2")
+            // The secret check below reads this log, so its level is fixed.
+            .env("RUST_LOG", "info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut daemon = PrivateDaemon {
+            child,
+            ingests: Vec::new(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none(),
+                    "{}",
+                    std::fs::read_to_string(&log).unwrap()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let a = PrivateMcp::connect_as(address, A_TOKEN).await;
+        let a_agent = PrivateMcp::connect_as(address, A_AGENT_TOKEN).await;
+        let b = PrivateMcp::connect_as(address, B_TOKEN).await;
+        let b_agent = PrivateMcp::connect_as(address, B_AGENT_TOKEN).await;
+        let mut seen = Vec::new();
+        let person = json!({"name": "a", "role": "person", "user": "a"});
+        let agent = json!({"name": "a-agent", "role": "agent", "user": "a"});
+
+        // 1. The agent makes a workspace, and with it the four collections, in
+        // its user's database and in no other.
+        for name in COLLECTIONS {
+            assert!(collection_is_absent(&a_db, name).await, "{name} came early");
+        }
+        let created = done(
+            &a_agent,
+            &mut seen,
+            "workspace_create",
+            json!({"request_id": "create", "name": "reading list"}),
+        )
+        .await;
+        let id = created["workspace"].as_str().unwrap().to_string();
+        for name in COLLECTIONS {
+            assert!(!collection_is_absent(&a_db, name).await, "A has no {name}");
+            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
+        }
+
+        // 2. The user and the agent write in one workspace.
+        for (mcp, entry) in [
+            (&a, json!({"kind": "item", "target": "documents/paper-1"})),
+            (
+                &a_agent,
+                json!({"kind": "pin", "target": "documents/paper-1", "note": "see part 4"}),
+            ),
+        ] {
+            // Both send one request id, which is remembered per credential.
+            let added = done(
+                mcp,
+                &mut seen,
+                "workspace_add",
+                json!({"request_id": "add", "workspace": id, "entries": [entry]}),
+            )
+            .await;
+            assert_eq!(added["changed"], true, "{added}");
+            assert_eq!(added["entries"][0]["added"], true, "{added}");
+        }
+
+        // 3. Each event names the credential that made it, not the account
+        // that all three calls logged in as.
+        let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
+        let events: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| json!([event["sequence"], event["operation"], event["caller"]]))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!([1, "create", agent]),
+                json!([2, "add", person]),
+                json!([3, "add", agent]),
+            ],
+            "{history}"
+        );
+
+        // 4. A `caller` argument is dropped, as any unknown argument is, and
+        // the event still names the agent.
+        let claimed = done(
+            &a_agent,
+            &mut seen,
+            "workspace_add",
+            json!({
+                "request_id": "claim", "workspace": id, "caller": person,
+                "entries": [{"kind": "note", "text": "who wrote this"}],
+            }),
+        )
+        .await;
+        assert_eq!(claimed["sequence"], 4, "{claimed}");
+        let history = done(
+            &a,
+            &mut seen,
+            "workspace_history",
+            json!({"workspace": id, "after": 3}),
+        )
+        .await;
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{history}");
+        assert_eq!(events[0]["sequence"], 4, "{history}");
+        assert_eq!(events[0]["caller"], agent, "{history}");
+
+        // 5. Inside an entry the same claim is refused, and nothing is added.
+        let before = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        let kinds: Vec<_> = before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| json!([entry["kind"], entry["added_by"]]))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                json!(["item", person]),
+                json!(["pin", agent]),
+                json!(["note", agent]),
+            ],
+            "{before}"
+        );
+        let smuggled = call(
+            &a_agent,
+            &mut seen,
+            "workspace_add",
+            json!({
+                "request_id": "smuggle", "workspace": id,
+                "entries": [{"kind": "note", "text": "and this", "caller": person}],
+            }),
+        )
+        .await;
+        assert_eq!(smuggled["isError"], true, "{smuggled}");
+        // Refused before dispatch, so it is plain text and not an envelope.
+        assert!(
+            smuggled["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field `caller`"),
+            "{smuggled}"
+        );
+        let after = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(after, before);
+
+        // 6. A change that names a stale revision is a conflict. The pin is
+        // the second entry, at its first revision.
+        let pin = &before["entries"][1];
+        assert_eq!(pin["revision"], 1, "{pin}");
+        let pin = pin["id"].as_str().unwrap();
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_change",
+            json!({
+                "request_id": "stale", "workspace": id, "entry": pin, "revision": 0,
+                "note": "see part 5",
+            }),
+            "CONFLICT",
+            &format!("entry '{pin}' is at revision 1, not 0"),
+        )
+        .await;
+
+        // 7. One request id serves one call of a credential, whichever tool it
+        // comes through: the agent's create has used this one.
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_rename",
+            json!({"request_id": "create", "workspace": id, "name": "another name"}),
+            "CONFLICT",
+            "request_id 'create' was used by this credential with a different payload",
+        )
+        .await;
+        let after = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(after, before);
+
+        // 8. A's own list shows the workspace, so B's empty one is not a list
+        // that shows nothing to anyone. The reply names the database it read.
+        let listed = done(&a, &mut seen, "workspace_list", json!({})).await;
+        assert_eq!(listed["workspaces"][0]["id"], id.as_str(), "{listed}");
+        for mcp in [&b, &b_agent] {
+            let listed = done(mcp, &mut seen, "workspace_list", json!({})).await;
+            assert_eq!(
+                listed,
+                json!({"workspaces": [], "partial": false, "database": fx.b.database})
+            );
+        }
+
+        // 9. The id alone opens nothing from B's side.
+        refused(
+            &b_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+            "NOT_FOUND",
+            &format!("document not found: hades_ws_workspaces/{id}"),
+        )
+        .await;
+
+        // 10. Nor does A's database by name, which the pool lookup refuses in
+        // plain text before any login is used.
+        let foreign = call(
+            &b_agent,
+            &mut seen,
+            "workspace_list",
+            json!({"db": fx.a.database}),
+        )
+        .await;
+        assert_eq!(foreign["isError"], true, "{foreign}");
+        assert_eq!(
+            foreign["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.a.database, fx.b.database
+            )
+        );
+        // B's reads made nothing there either.
+        for name in COLLECTIONS {
+            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
+        }
+
+        // 11. The agent discards the workspace, which is all that a delete asks
+        // for first. So only the tier check stands in the way of its delete.
+        let discarded = done(
+            &a_agent,
+            &mut seen,
+            "workspace_discard",
+            json!({"request_id": "discard", "workspace": id}),
+        )
+        .await;
+        assert_eq!(discarded["changed"], true, "{discarded}");
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_delete",
+            json!({"request_id": "delete", "workspace": id}),
+            "ACCESS_DENIED",
+            &format!(
+                "workspace delete is held for the credential that owns database '{}'. \
+                 This credential is an agent of 'a'.",
+                fx.a.database
+            ),
+        )
+        .await;
+        let kept = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(kept["workspace"]["discarded"], true, "{kept}");
+        assert_eq!(kept["entries"], before["entries"], "{kept}");
+        // The five accepted writes and nothing else: no refused call left one.
+        let history = done(
+            &a_agent,
+            &mut seen,
+            "workspace_history",
+            json!({"workspace": id}),
+        )
+        .await;
+        let operations: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["operation"].clone())
+            .collect();
+        assert_eq!(
+            operations,
+            ["create", "add", "add", "add", "discard"],
+            "{history}"
+        );
+
+        // 12. The task board is agent tier, so only the agent's gate refuses
+        // this one.
+        refused(
+            &a_agent,
+            &mut seen,
+            "task_create",
+            json!({"title": "outside the workspace"}),
+            "ACCESS_DENIED",
+            &format!(
+                "an agent credential writes only the workspace collections of database '{}'. \
+                 'task.create' writes outside them.",
+                fx.a.database
+            ),
+        )
+        .await;
+        assert!(collection_is_absent(&a_db, "persephone_tasks").await);
+
+        // 13. The user deletes it, on the same login: three entries, and the
+        // five events above. One event is left, and it records the delete.
+        let deleted = done(
+            &a,
+            &mut seen,
+            "workspace_delete",
+            json!({"request_id": "delete", "workspace": id}),
+        )
+        .await;
+        assert_eq!(deleted["entries_erased"], 3, "{deleted}");
+        assert_eq!(deleted["events_erased"], 5, "{deleted}");
+        let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{history}");
+        assert_eq!(events[0]["operation"], "delete", "{history}");
+        assert_eq!(events[0]["caller"], person, "{history}");
+
+        // 14. No secret reached the log or a client. A failure names the kind
+        // of secret and never prints it.
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains("mcp tool call"),
+            "the daemon log was not captured"
+        );
+        for (kind, secret) in [
+            ("the shared account's password", fx.shared.password.as_str()),
+            ("a's password", fx.a.password.as_str()),
+            ("b's password", fx.b.password.as_str()),
+            ("a's token", A_TOKEN),
+            ("the token of a's agent", A_AGENT_TOKEN),
+            ("b's token", B_TOKEN),
+            ("the token of b's agent", B_AGENT_TOKEN),
+        ] {
+            assert!(!log.contains(secret), "the daemon log holds {kind}");
+            assert!(
+                !seen.iter().any(|result| result.contains(secret)),
+                "a tool result holds {kind}"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn daemon_shutdown_reaps_running_ingestion_and_persists_failure() {
     with_temp_db(

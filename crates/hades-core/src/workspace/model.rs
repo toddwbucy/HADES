@@ -95,7 +95,7 @@ pub enum NewEntry {
     /// A pointer to a library row, with an optional excerpt.
     Item {
         /// A pointer to an existing row of this database, as collection/key.
-        /// Collections whose names start with `_` or `hades_` are refused.
+        /// Collections whose names start with _ or hades_ are refused.
         target: String,
         /// Text held beside the pointer, at most 12000 bytes.
         #[serde(default)]
@@ -105,7 +105,7 @@ pub enum NewEntry {
     /// flag.
     Pin {
         /// A pointer to an existing row of this database, as collection/key.
-        /// Collections whose names start with `_` or `hades_` are refused.
+        /// Collections whose names start with _ or hades_ are refused.
         target: String,
         /// Text held with the pin, at most 12000 bytes. It can be empty.
         #[serde(default)]

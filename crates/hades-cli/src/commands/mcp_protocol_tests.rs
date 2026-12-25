@@ -428,7 +428,9 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 26, "found only {} texts", texts.len());
+    // 193 today. The workspace tool with the fewest texts has three, so this
+    // fails when the texts of any one of the eleven are not collected (g8).
+    assert!(texts.len() > 190, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -467,13 +469,17 @@ async fn the_instructions_name_the_refusals_that_pass() {
     }
 }
 
-#[test]
-fn the_new_refusals_read_as_a_catalog() {
+#[tokio::test]
+async fn the_new_refusals_read_as_a_catalog() {
     for text in [
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
+    }
+    // Not copies: each of these comes back from the code that refuses (g8).
+    for text in workspace_refusals().await {
+        assert!(directive_phrases(&text).is_empty(), "{text}");
     }
 }
 
@@ -503,7 +509,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 37);
 }
 
 #[tokio::test]
@@ -518,7 +524,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 37);
 }
 
 #[tokio::test]
@@ -1535,6 +1541,846 @@ async fn an_unknown_credential_is_401_and_never_dispatched() {
         .to_bytes();
     assert_eq!(&bytes[..], b"missing or invalid bearer token\n");
     assert!(fake.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The workspace tools (g8)
+// ---------------------------------------------------------------------------
+
+/// A workspace id of the shape the store hands out.
+const WS: &str = "0123456789abcdef";
+
+/// `laptop` is a person who owns `database`, `reader` is its agent and `guest`
+/// has no account. They are read from a clients file and a password folder, as
+/// the daemon reads them, so no test runs on a client that no file can give.
+fn workspace_clients(database: &str) -> Arc<ClientPolicies> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = dir.path().join("laptop-login.password");
+    std::fs::write(&password, "pw-laptop-login\n").unwrap();
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let entry = |name: &str, rest: &str| {
+        let hash: String = Sha256::digest(format!("{name}-token"))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+    };
+    let account = format!("    arango_user: laptop-login\n    default_db: {database}\n");
+    let body = [
+        entry("laptop", &account),
+        entry("reader", "    agent_of: laptop\n"),
+        entry("guest", ""),
+    ]
+    .concat();
+    let file = dir.path().join("mcp-clients.yaml");
+    std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+    let set = ClientSet::load(&file).unwrap();
+    let accounts = AccountSet::load(&set, Some(dir.path()), false).unwrap();
+    Arc::new(ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap())
+}
+
+fn workspace_router(dispatcher: Arc<dyn Dispatcher>, clients: Arc<ClientPolicies>) -> Router {
+    build_router_with(
+        dispatcher,
+        DispatchGate::new(DISPATCH_PERMITS),
+        clients,
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        CancellationToken::new(),
+    )
+}
+
+/// `a` with the fields of `b` added.
+fn joined(a: &Value, b: &Value) -> Value {
+    let mut all = a.clone();
+    let fields = b.as_object().unwrap().clone();
+    all.as_object_mut().unwrap().extend(fields);
+    all
+}
+
+/// One call of a workspace tool, and the command it builds.
+struct WorkspaceCall {
+    tool: &'static str,
+    arguments: Value,
+    frame: Value,
+}
+
+/// A call of each workspace tool with every argument it takes but `db`. An
+/// argument has the name of its operation's field, so the operation is the
+/// arguments and the `op` tag.
+fn workspace_calls() -> Vec<WorkspaceCall> {
+    let entry = format!("{WS}-1");
+    let envelope = json!({"request_id": "r1", "label": "a-model"});
+    let on = |rest: Value| joined(&json!({"workspace": WS}), &rest);
+    [
+        ("workspace_list", "read", "list", json!({"discarded": true})),
+        (
+            "workspace_state",
+            "read",
+            "state",
+            on(json!({"kinds": ["pin", "note"], "removed": true, "after": 7, "limit": 20})),
+        ),
+        (
+            "workspace_history",
+            "read",
+            "history",
+            on(json!({"after": 8, "limit": 30})),
+        ),
+        (
+            "workspace_create",
+            "write",
+            "create",
+            json!({"name": "n", "purpose": "p"}),
+        ),
+        (
+            "workspace_rename",
+            "write",
+            "rename",
+            on(json!({"name": "m", "purpose": "q"})),
+        ),
+        (
+            "workspace_add",
+            "write",
+            "add",
+            on(json!({"entries": [
+                {"kind": "item", "target": "documents/a", "excerpt": "e"},
+                {"kind": "pin", "target": "documents/b", "note": "look"},
+                {"kind": "note", "text": "t", "on": entry},
+            ]})),
+        ),
+        (
+            "workspace_change",
+            "write",
+            "change",
+            on(
+                json!({"entry": entry, "revision": 3, "excerpt": "e", "note": "n",
+                "seen": false, "text": "t"}),
+            ),
+        ),
+        (
+            "workspace_remove",
+            "write",
+            "remove",
+            on(json!({"entry": entry, "revision": 4})),
+        ),
+        ("workspace_discard", "write", "discard", on(json!({}))),
+        ("workspace_restore", "write", "restore", on(json!({}))),
+        ("workspace_delete", "decide", "delete", on(json!({}))),
+    ]
+    .into_iter()
+    .map(|(tool, command, op, own)| {
+        let operation = joined(&json!({"op": op}), &own);
+        let (arguments, params) = if command == "read" {
+            (own, json!({"operation": operation}))
+        } else {
+            (
+                joined(&envelope, &own),
+                joined(&envelope, &json!({"operation": operation})),
+            )
+        };
+        WorkspaceCall {
+            tool,
+            arguments,
+            frame: json!({"command": format!("workspace.{command}"), "params": params}),
+        }
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_person_and_its_agent_dispatch_as_two_callers_on_one_database() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    for (id, token) in [(200, "Bearer laptop-token"), (201, "Bearer reader-token")] {
+        call_tool_as(&router, token, id, "workspace_list", json!({})).await;
+    }
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for (target, policy, _) in &calls {
+        assert_eq!(target.named, None);
+        assert_eq!(target.client_default.as_deref(), Some("laptop_kb"));
+        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
+        assert_eq!(policy.acts_for.as_deref(), Some("laptop"));
+    }
+    let who = |call: &Call| (call.1.caller.clone(), call.1.role, call.1.workspace);
+    assert_eq!(
+        who(&calls[0]),
+        (
+            Some("laptop".into()),
+            CallerRole::Person,
+            WorkspaceGrant::Decide
+        )
+    );
+    assert_eq!(
+        who(&calls[1]),
+        (
+            Some("reader".into()),
+            CallerRole::Agent,
+            WorkspaceGrant::Write
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_guest_reads_with_the_shared_grant() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    call_tool_as(
+        &router,
+        "Bearer guest-token",
+        202,
+        "workspace_list",
+        json!({}),
+    )
+    .await;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (target, policy, frame) = &calls[0];
+    assert_eq!(target, &DbTarget::default());
+    assert_eq!(policy.caller.as_deref(), Some("guest"));
+    assert_eq!(policy.acts_for, None);
+    assert_eq!(
+        (policy.role, policy.workspace),
+        (CallerRole::Shared, WorkspaceGrant::Read)
+    );
+    assert_eq!(frame["command"], "workspace.read");
+}
+
+#[tokio::test]
+async fn each_workspace_tool_builds_its_command() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let calls = workspace_calls();
+
+    // The table names every workspace tool there is, with every argument.
+    let mut listed: Vec<(String, Vec<String>)> = HadesMcpServer::tool_router()
+        .list_all()
+        .into_iter()
+        .filter(|tool| tool.name.starts_with("workspace_"))
+        .map(|tool| {
+            let schema = serde_json::to_value(&tool.input_schema).unwrap();
+            let properties = schema["properties"].as_object().unwrap();
+            let mut names: Vec<String> = properties.keys().cloned().collect();
+            names.sort();
+            (tool.name.to_string(), names)
+        })
+        .collect();
+    let mut table: Vec<(String, Vec<String>)> = calls
+        .iter()
+        .map(|call| {
+            let with_db = joined(&call.arguments, &json!({"db": "x"}));
+            let mut names: Vec<String> = with_db.as_object().unwrap().keys().cloned().collect();
+            names.sort();
+            (call.tool.to_string(), names)
+        })
+        .collect();
+    table.sort();
+    listed.sort();
+    assert_eq!(listed, table);
+    assert_eq!(table.len(), 11);
+
+    for (i, call) in calls.iter().enumerate() {
+        let arguments = joined(&call.arguments, &json!({"db": "named_kb"}));
+        let id = 210 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, call.tool, arguments).await;
+        assert_ne!(
+            reply["result"]["isError"],
+            json!(true),
+            "{}: {reply}",
+            call.tool
+        );
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{}: {reply}", call.tool);
+        let (target, _, frame) = &recorded[i];
+        assert_eq!(frame, &call.frame, "{}", call.tool);
+        // The lookup holds the name to the caller's own database, so each tool
+        // has to hand it over.
+        assert_eq!(target.named.as_deref(), Some("named_kb"), "{}", call.tool);
+        // The service parses the same frame and the store checks the same shape.
+        match serde_json::from_value::<DaemonCommand>(frame.clone()).unwrap() {
+            DaemonCommand::WorkspaceRead(request) => request.check(),
+            DaemonCommand::WorkspaceWrite(request) => request.check(),
+            DaemonCommand::WorkspaceDecide(request) => request.check(),
+            other => panic!("{}: {other:?}", call.tool),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", call.tool));
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_argument_left_out_takes_its_stated_default() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let entry = format!("{WS}-1");
+    let cases = [
+        (
+            "workspace_list",
+            json!({}),
+            json!({"op": "list", "discarded": false}),
+        ),
+        (
+            "workspace_state",
+            json!({"workspace": WS}),
+            json!({"op": "state", "workspace": WS, "kinds": [], "removed": false,
+                "after": null, "limit": null}),
+        ),
+        (
+            "workspace_history",
+            json!({"workspace": WS}),
+            json!({"op": "history", "workspace": WS, "after": null, "limit": null}),
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n"}),
+            json!({"op": "create", "name": "n", "purpose": ""}),
+        ),
+        (
+            "workspace_rename",
+            json!({"request_id": "r1", "workspace": WS, "purpose": "p"}),
+            json!({"op": "rename", "workspace": WS, "name": null, "purpose": "p"}),
+        ),
+        (
+            "workspace_change",
+            json!({"request_id": "r1", "workspace": WS, "entry": entry, "revision": 1,
+                "seen": true}),
+            json!({"op": "change", "workspace": WS, "entry": entry, "revision": 1,
+                "excerpt": null, "note": null, "seen": true, "text": null}),
+        ),
+    ];
+    for (i, (tool, arguments, operation)) in cases.into_iter().enumerate() {
+        let id = 230 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, tool, arguments).await;
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{tool}: {reply}");
+        let params = &recorded[i].2["params"];
+        assert_eq!(params["operation"], operation, "{tool}");
+        assert_eq!(params.get("label").unwrap_or(&Value::Null), &Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn no_tool_argument_can_name_the_caller() {
+    // Review Focus 3. The argument types do not refuse an unknown name, as on
+    // every other tool: it is dropped, and the frame is the one without it.
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let person = json!({"name": "laptop", "role": "person", "user": "laptop"});
+    let claims = json!({
+        "caller": person, "role": "person", "user": "laptop", "acts_for": "laptop",
+        "agent_of": "laptop", "arango_user": "root", "account": "root", "session": "admin",
+    });
+    for (i, call) in workspace_calls().iter().enumerate() {
+        let arguments = joined(&call.arguments, &claims);
+        let id = 240 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, call.tool, arguments).await;
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{}: {reply}", call.tool);
+        let (target, policy, frame) = &recorded[i];
+        assert_eq!(frame, &call.frame, "{}", call.tool);
+        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
+        let stamp = serde_json::to_value(policy.caller_stamp()).unwrap();
+        assert_eq!(
+            stamp,
+            json!({"name": "reader", "role": "agent", "user": "laptop"}),
+            "{}",
+            call.tool
+        );
+        assert_eq!(policy.workspace, WorkspaceGrant::Write);
+    }
+
+    // An entry's type does refuse one, so nothing is sent at all.
+    let before = fake.calls().len();
+    let entry = json!({"kind": "note", "text": "t", "caller": person});
+    let arguments = json!({"request_id": "r1", "workspace": WS, "entries": [entry]});
+    let reply = call_tool_as(
+        &router,
+        "Bearer reader-token",
+        260,
+        "workspace_add",
+        arguments,
+    )
+    .await;
+    assert!(
+        reply.to_string().contains("unknown field `caller`"),
+        "{reply}"
+    );
+    assert_eq!(fake.calls().len(), before);
+}
+
+#[tokio::test]
+async fn each_workspace_tool_is_held_to_the_callers_own_database() {
+    // The production router: the lookup refuses the name before it opens
+    // anything. Were it to let one through, the sockets named here do not
+    // exist and nothing falls back from them, so no database is reached.
+    let nowhere = tempfile::tempdir().unwrap();
+    let socket = |name: &str| Some(nowhere.path().join(name).display().to_string());
+    let mut config = HadesConfig::with_database("endpoint_kb");
+    config.database.sockets.readonly = socket("ro.sock");
+    config.database.sockets.readwrite = socket("rw.sock");
+    config.database.sockets.fallback = false;
+    let router = build_router(
+        config,
+        DispatchGate::new(DISPATCH_PERMITS),
+        workspace_clients("laptop_kb"),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        &[],
+        CancellationToken::new(),
+    )
+    .unwrap();
+    for call in workspace_calls() {
+        let arguments = joined(&call.arguments, &json!({"db": "other_kb"}));
+        for token in ["Bearer laptop-token", "Bearer reader-token"] {
+            let reply = call_tool_as(&router, token, 261, call.tool, arguments.clone()).await;
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                json!("database 'other_kb' is not held for this client (held: laptop_kb)"),
+                "{}: {reply}",
+                call.tool
+            );
+        }
+    }
+}
+
+#[test]
+fn the_workspace_texts_state_the_limits_of_the_code() {
+    use hades_core::db::transaction::MAX_TRANSACTION_BYTES;
+    use hades_core::workspace::{
+        LIST_MAX, MAX_ADD, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_PURPOSE_BYTES,
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX,
+    };
+    let tools = HadesMcpServer::tool_router().list_all();
+    let find = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
+    let reply = format!("ends early at {} MiB", MAX_REPLY_BYTES / (1024 * 1024));
+    let page = format!("(default {PAGE_DEFAULT}, most {PAGE_MAX})");
+    for (tool, wanted) in [
+        ("workspace_list", format!("At most {LIST_MAX},")),
+        ("workspace_list", reply.clone()),
+        ("workspace_state", page.clone()),
+        ("workspace_state", reply.clone()),
+        ("workspace_history", page),
+        ("workspace_history", reply),
+        ("workspace_add", format!("Adds 1 to {MAX_ADD} entries")),
+        ("workspace_add", format!("more than {MAX_ADD} entries")),
+        (
+            "workspace_add",
+            format!("over {} KiB", MAX_REQUEST_BYTES / 1024),
+        ),
+        (
+            "workspace_add",
+            format!("pass {MAX_LIVE_ENTRIES} live entries"),
+        ),
+        (
+            "workspace_delete",
+            format!("holds, {MAX_TRANSACTION_BYTES} bytes of changes"),
+        ),
+    ] {
+        let text = find(tool).description.as_deref().unwrap_or_default();
+        assert!(text.contains(&wanted), "{tool}: no '{wanted}' in: {text}");
+    }
+    for (tool, argument, wanted) in [
+        (
+            "workspace_state",
+            "limit",
+            format!("1 to {PAGE_MAX} (default {PAGE_DEFAULT})"),
+        ),
+        (
+            "workspace_history",
+            "limit",
+            format!("1 to {PAGE_MAX} (default {PAGE_DEFAULT})"),
+        ),
+        (
+            "workspace_create",
+            "label",
+            format!("at most {MAX_LABEL_BYTES} bytes"),
+        ),
+        (
+            "workspace_create",
+            "name",
+            format!("1 to {MAX_NAME_BYTES} bytes"),
+        ),
+        (
+            "workspace_rename",
+            "name",
+            format!("1 to {MAX_NAME_BYTES} bytes"),
+        ),
+        (
+            "workspace_create",
+            "purpose",
+            format!("at most {MAX_PURPOSE_BYTES} bytes"),
+        ),
+        (
+            "workspace_rename",
+            "purpose",
+            format!("at most {MAX_PURPOSE_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "excerpt",
+            format!("at most {MAX_TEXT_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "note",
+            format!("at most {MAX_TEXT_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "text",
+            format!("1 to {MAX_TEXT_BYTES} bytes"),
+        ),
+    ] {
+        let schema = serde_json::to_value(&find(tool).input_schema).unwrap();
+        let text = schema["properties"][argument]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains(&wanted),
+            "{tool}.{argument}: no '{wanted}' in: {text}"
+        );
+    }
+}
+
+/// The refusal a caller over MCP reads: the tool, the real dispatcher and the
+/// real service, over a database that gives `answers` in order. `own` is the
+/// user's database in the clients file. The pool's is always `fixture`.
+async fn workspace_refusal(
+    own: &str,
+    client: &str,
+    tool: &str,
+    arguments: Value,
+    answers: Vec<cursor_mock::Reply>,
+) -> String {
+    let mock = cursor_mock::Mock::new(answers).await;
+    let clients = workspace_clients(own);
+    let cache = PoolCache::new(HadesConfig::with_database("endpoint_kb"), &[], Vec::new())
+        .unwrap()
+        .with_owned(clients.owned_databases());
+    let entry: DbEntry = (
+        Arc::new(HadesConfig::with_database("fixture")),
+        Arc::new(mock.pool.clone()),
+    );
+    // Both logins find their pool here, so no call ever opens another.
+    cache.pools.write().await.extend([
+        ((Some("laptop-login".into()), own.into()), entry.clone()),
+        ((None, "endpoint_kb".into()), entry),
+    ]);
+    let dispatcher = ArangoDispatcher {
+        pools: Arc::new(cache),
+    };
+    let router = workspace_router(Arc::new(dispatcher), clients);
+    let token = format!("Bearer {client}-token");
+    let reply = call_tool_as(&router, &token, 270, tool, arguments).await;
+    assert_eq!(reply["result"]["isError"], json!(true), "{tool}: {reply}");
+    envelope(&reply["result"])["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{tool}: no refusal in {reply}"))
+        .to_string()
+}
+
+/// Every refusal of the workspace operations, each from the code that makes it
+/// and each held to the words that tell it from any other failure.
+async fn workspace_refusals() -> Vec<String> {
+    use cursor_mock::Reply;
+
+    fn error(status: u16, number: u32, message: &str) -> Reply {
+        Reply {
+            status,
+            body: json!({"error": true, "code": status, "errorNum": number,
+                "errorMessage": message}),
+            gate: None,
+        }
+    }
+    fn rows(rows: Value) -> Reply {
+        Reply::page(json!({"result": rows, "hasMore": false}))
+    }
+    /// The answers of a transaction: it begins, the request has no event yet,
+    /// and `then` follows.
+    fn transaction(then: Vec<Reply>) -> Vec<Reply> {
+        let begun = Reply::page(json!({"result": {"id": "123", "status": "running"}}));
+        [begun, rows(json!([]))].into_iter().chain(then).collect()
+    }
+    /// An `add` asks for its event once before the transaction.
+    fn add_transaction(then: Vec<Reply>) -> Vec<Reply> {
+        let mut answers = vec![error(404, 1202, "document not found")];
+        answers.extend(transaction(then));
+        answers
+    }
+    let held = |discarded: bool, live: u64| {
+        rows(json!([{
+            "_key": WS, "format": 1, "name": "n", "purpose": "", "discarded": discarded,
+            "created_by": {"name": "laptop", "role": "person", "user": "laptop"},
+            "created_at": "t0", "updated_at": "t0", "entry_seq": 7, "live_entries": live,
+            "event_seq": 9, "last_event_hash": "h",
+        }]))
+    };
+    let pin = |removed: bool| rows(json!([{"kind": "pin", "revision": 2, "removed": removed}]));
+
+    let entry = format!("{WS}-1");
+    let write = |rest: Value| joined(&json!({"request_id": "r1", "workspace": WS}), &rest);
+    let add = |entries: Value| write(json!({"entries": entries}));
+    let change = |rest: Value| joined(&write(json!({"entry": entry, "revision": 2})), &rest);
+    let discard = || write(json!({}));
+    let note = json!({"kind": "note", "text": "t"});
+    let big = json!({"kind": "note", "text": "x".repeat(12_000)});
+    let item = |target: &str| json!([{"kind": "item", "target": target}]);
+    let size = "Maximal transaction size limit of 33554432 bytes is reached";
+
+    // By the agent, which holds every write. (tool, arguments, answers, words)
+    let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
+        // What a call's own bytes show: no answer, because none is asked for.
+        (
+            "workspace_rename",
+            discard(),
+            vec![],
+            "and this call names neither",
+        ),
+        (
+            "workspace_add",
+            add(json!([])),
+            vec![],
+            "1 to 100 entries in one call, got 0",
+        ),
+        (
+            "workspace_add",
+            add(json!(vec![big.clone(); 30])),
+            vec![],
+            "one call holds at most 262144 bytes, got ",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": "x".repeat(12_001)}])),
+            vec![],
+            "'entries[0].text': at most 12000 bytes",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": ""}])),
+            vec![],
+            "a note holds some text",
+        ),
+        (
+            "workspace_add",
+            add(item("documents")),
+            vec![],
+            "'documents' is not collection/key",
+        ),
+        (
+            "workspace_add",
+            add(item("hades_schema/x")),
+            vec![],
+            "holds HADES's own records and no entry points into it",
+        ),
+        (
+            "workspace_change",
+            change(json!({})),
+            vec![],
+            "change names no field",
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": "x-1", "revision": 1})),
+            vec![],
+            "is that id, a hyphen and a number",
+        ),
+        (
+            "workspace_discard",
+            json!({"request_id": "r 1", "workspace": WS}),
+            vec![],
+            "1 to 96 ASCII letters, digits, underscores or hyphens",
+        ),
+        (
+            "workspace_discard",
+            write(json!({"label": "l".repeat(201)})),
+            vec![],
+            "'label': at most 200 bytes",
+        ),
+        (
+            "workspace_restore",
+            json!({"request_id": "r1", "workspace": "x"}),
+            vec![],
+            "a workspace id is 16 hexadecimal characters",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": " "}),
+            vec![],
+            "'name': 1 to 200 bytes",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n", "purpose": "p".repeat(2_001)}),
+            vec![],
+            "'purpose': at most 2000 bytes",
+        ),
+        (
+            "workspace_state",
+            json!({"workspace": WS, "limit": 501}),
+            vec![],
+            "limit must be 1..=500, got 501",
+        ),
+        // What the database holds.
+        (
+            "workspace_state",
+            json!({"workspace": WS}),
+            vec![rows(json!([]))],
+            "document not found: hades_ws_workspaces/0123456789abcdef",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n"}),
+            vec![Reply::page(json!({"type": 3}))],
+            "collection 'hades_ws_workspaces' is not a document collection",
+        ),
+        (
+            "workspace_add",
+            add(item("documents/gone")),
+            vec![error(404, 1202, "document not found"), rows(json!([]))],
+            "'entries[0].target': no row 'documents/gone' in database 'fixture'",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": "t", "on": entry}])),
+            add_transaction(vec![held(false, 1), rows(json!([]))]),
+            "'entries[0].on': no live entry '0123456789abcdef-1' in workspace",
+        ),
+        (
+            "workspace_add",
+            add(json!([note])),
+            add_transaction(vec![held(false, 5_000)]),
+            "one workspace holds at most 5000. This call adds 1",
+        ),
+        (
+            "workspace_discard",
+            discard(),
+            vec![
+                Reply::page(json!({"result": {"id": "123", "status": "running"}})),
+                rows(json!([{"request_hash": "of another payload"}])),
+            ],
+            "request_id 'r1' was used by this credential with a different payload",
+        ),
+        (
+            "workspace_rename",
+            write(json!({"name": "m"})),
+            transaction(vec![held(true, 1)]),
+            "is discarded and takes no write until it is restored",
+        ),
+        (
+            "workspace_change",
+            change(json!({"text": "t"})),
+            transaction(vec![held(false, 1), pin(false)]),
+            "'text': a pin holds no text",
+        ),
+        (
+            "workspace_change",
+            change(json!({"seen": true, "revision": 1})),
+            transaction(vec![held(false, 1), pin(false)]),
+            "is at revision 2, not 1",
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": entry, "revision": 2})),
+            transaction(vec![held(false, 1), pin(true)]),
+            "entry '0123456789abcdef-1' was removed",
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": entry, "revision": 2})),
+            transaction(vec![held(false, 1), rows(json!([]))]),
+            "document not found: hades_ws_entries/0123456789abcdef-1",
+        ),
+        // What the credential holds.
+        (
+            "workspace_delete",
+            discard(),
+            vec![],
+            "workspace delete is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'.",
+        ),
+        (
+            "task_create",
+            json!({"title": "t"}),
+            vec![],
+            "an agent credential writes only the workspace collections of database 'fixture'. \
+             'task.create' writes outside them.",
+        ),
+        (
+            "kg_create",
+            json!({"name": "g"}),
+            vec![],
+            "Agent session cannot invoke Provisioning-tier command on this endpoint",
+        ),
+    ];
+    let by_person = vec![
+        (
+            "workspace_delete",
+            discard(),
+            transaction(vec![held(false, 1)]),
+            "is not discarded, and delete erases only a discarded workspace",
+        ),
+        (
+            "workspace_delete",
+            discard(),
+            transaction(vec![held(true, 1), error(500, 32, size)]),
+            "one transaction holds at most 33554432 bytes of changes. \
+             This delete passed that size, was refused, and erased nothing",
+        ),
+    ];
+    let mut texts = Vec::new();
+    for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {
+        for (tool, arguments, answers, words) in cases {
+            let text = workspace_refusal("fixture", client, tool, arguments, answers).await;
+            assert!(text.contains(words), "{tool}: no '{words}' in: {text}");
+            texts.push(text);
+        }
+    }
+    for tool in ["workspace_discard", "workspace_delete"] {
+        let text = workspace_refusal("fixture", "guest", tool, discard(), vec![]).await;
+        assert_eq!(
+            text,
+            "workspace writes are held for a credential with its own database account. \
+             This credential has none."
+        );
+        texts.push(text);
+        // The pool is on another database than the credential's own.
+        let text = workspace_refusal("laptop_kb", "laptop", tool, discard(), vec![]).await;
+        assert_eq!(
+            text,
+            "workspace writes land only in this credential's own database 'laptop_kb'. \
+             'fixture' is not it."
+        );
+        texts.push(text);
+    }
+
+    // The endpoint refuses a user with no database before this gate is reached,
+    // so the service is asked directly.
+    let mock = cursor_mock::Mock::new(vec![]).await;
+    let mut policy = workspace_clients("fixture")
+        .authorize("laptop-token", None)
+        .unwrap()
+        .policy;
+    policy.database_scope = DatabaseScope::Own(None);
+    let frame = json!({"command": "workspace.write",
+        "params": {"request_id": "r1", "operation": {"op": "discard", "workspace": WS}}});
+    let reply = service::handle_request(
+        &mock.pool,
+        &HadesConfig::with_database("fixture"),
+        policy,
+        &serde_json::to_vec(&frame).unwrap(),
+        REQUEST_TIMEOUT,
+    )
+    .await;
+    let text = reply.error.unwrap();
+    assert_eq!(
+        text,
+        "this credential holds no database, so no workspace write can land. \
+         'fixture' was refused."
+    );
+    texts.push(text);
+    texts
 }
 
 // ---------------------------------------------------------------------------
