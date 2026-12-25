@@ -19,6 +19,25 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Nightly backups and a plain export of every database on the backend host (s33):
+  `deploy/systemd/hades-backup`, with the subcommands `run`, `list`, `verify`,
+  `check`, `export`, `restore`, `init-account` and `alert`. It drives ArangoDB's
+  own dump tools on ArangoDB's own socket, as an account that can read every
+  database and write to none (`init-account` makes it). The plain export is one
+  JSON Lines file per collection. It leaves out vectors, which are lists of 64 or
+  more numbers with at least one that is not whole, and names each field left
+  out. `hades-backup.timer` runs the backup each night,
+  `hades-backup-check.timer` looks each morning for a fresh good one, and
+  `hades-backup-alert@.service` reports a failure of either, through the command
+  in `HADES_BACKUP_NOTIFY` when one is set. `restore` loads a backup only under a
+  new name and compares it. The copy is closed to every account but root and the
+  backup account until the operator grants access. `restore` reads those grants
+  back from the server, and loads nothing when one is not confirmed. An account or
+  database name that cannot be a segment of a request path, such as `..` or one
+  with a `/`, is refused before a request with it is sent.
+  `scripts/test_isolated_database.py --backup` proves the script in CI on a real
+  ArangoDB with logins on. Install, restore and the restore drill are in
+  `docs/operations/backend-backup-restore.md`.
 - Client certificates on the MCP endpoint (g9): a clients file entry may list
   the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
   last day of its stated lifetime with `cert_not_after`. That client then needs

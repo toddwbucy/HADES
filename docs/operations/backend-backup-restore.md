@@ -1,0 +1,777 @@
+# Backups and restore on the backend host
+
+`hades-backup` copies every database on the backend host each night, writes a
+plain export of each one, and restores one database under a new name. This page
+is for the operator, who is root on that host.
+
+In a hurry? To bring a database back, go to
+[4. Restore one database](#4-restore-one-database).
+
+**What is proven.** CI runs the script against a real ArangoDB with logins on
+(`python3 scripts/test_isolated_database.py --docker --backup`). It has not been
+run on the backend host, and no real systemd has loaded the units. The
+[drill](#6-the-drill) is what shows both.
+
+## 1. What is backed up, and what is not
+
+Each run asks ArangoDB which databases exist and copies all of them. There is no
+list to keep. Everything lands under one folder:
+
+| Path under `/var/backups/hades` | What it is |
+|---|---|
+| `runs/<run id>/<database>/` | one backup: ArangoDB's own dump, and `manifest.json` with counts and SHA-256 sums |
+| `runs/<run id>/run.json` | how that run ended |
+| `export/<database>/` | the newest plain export of that database |
+| `status.json` | the last run |
+
+A run id is the start of the run in UTC, such as `20261225T091500Z`. A folder
+that ends in `.partial` is not a backup: its dump did not finish.
+
+- **A backup** holds every document, edge, index and named graph, and the
+  vectors. It is the way back into HADES.
+- **The plain export** is one JSON Lines file for each collection, plus
+  `graphs.json`, `manifest.json` and `README.txt`. It needs no database to read.
+  It leaves vectors out, and its manifest names each field that was left out and
+  how often. A vector is any list of 64 or more numbers of which at least one is
+  not a whole number. There is no command that loads an export into HADES.
+
+Every folder is mode 0700 and every file 0600, owned by root. A backup of a
+private database is as private as the database.
+
+**Not in a backup:**
+
+- `_system`, and so every ArangoDB account and grant. They are made again by hand.
+- Files on the host: everything in `/etc/hades` (the clients file, password
+  files, certificates, settings) and the units with their drop-ins. Copy these
+  yourself to a private place.
+- The setup ledger and the model registration of a managed database. See
+  [model-bound recovery](model-bound-recovery.md).
+- Anything written after the last good run.
+
+**Who can do what in ArangoDB.** The nightly job logs in as its own account,
+`hades_backup`, on ArangoDB's own socket and not through the proxies. That
+account has `ro` on every database, also on ones made later, and nothing else.
+The contract in CI shows ArangoDB refusing a write from it. Its password is in
+`/etc/hades/backup-password`, which only root can read, and is never on a
+command line. A restore logs in as ArangoDB's root user, and only a person runs
+it.
+
+## 2. Install
+
+Run this section as root on the backend host, from a checkout of the repository.
+Do the steps in order, one block at a time.
+
+### 2.1 Check the tools
+
+The script needs ArangoDB's `arangodump` and `arangorestore`, and Python 3.9 or
+newer. It was run on Python 3.12 (in CI) and 3.14, and not on 3.9.
+
+```sh
+arangodump --version
+arangorestore --version
+python3 --version
+```
+
+The first two numbers of both tool versions must be those of the server. The
+script refuses to start otherwise.
+
+### 2.2 Install the script
+
+```sh
+install -m 0755 deploy/systemd/hades-backup /usr/local/bin/hades-backup
+```
+
+### 2.3 Make the backup folder
+
+The backups go on a second disk, mounted at `/var/backups/hades`. It covers the
+loss of the database's disk only if it is other physical storage. The folder has
+to exist, owned by root with mode 0700, before the first run.
+
+Make the mount point:
+
+```sh
+install -d -m 0700 /var/backups/hades
+```
+
+Add the disk to `/etc/fstab` with that mount point. Then mount it, and set the
+owner and mode again, because they are now those of the disk:
+
+```sh
+mount /var/backups/hades
+chown root:root /var/backups/hades
+chmod 0700 /var/backups/hades
+```
+
+Look at the result:
+
+```sh
+findmnt /var/backups/hades
+stat -c '%U %a %n' / /var /var/backups /var/backups/hades
+```
+
+`findmnt` must print a line. Every folder must be owned by `root`. The last one
+must be `700`, and none may be writable for group or others. No part of the path
+may be a link. The script checks all of this at each start, and a refusal names
+the folder that is wrong. If your path crosses a link, name the real path in the
+settings.
+
+*No second disk?* Set `HADES_BACKUP_REQUIRE_MOUNT=0` in step 2.4. A lost disk
+then takes the backups with it, and only the free-space limit
+(`HADES_BACKUP_MIN_FREE_GIB`) protects the disk of the database.
+
+*Another folder?* See [Move the backup folder](#move-the-backup-folder).
+
+### 2.4 Write the settings
+
+This replaces an existing `/etc/hades/backup.conf`. Skip it if you have one.
+
+```sh
+install -m 0644 -o root -g root deploy/systemd/backup.conf.example /etc/hades/backup.conf
+```
+
+Edit the file if a default does not suit you. Each setting is explained in it.
+It holds no secret. It must stay owned by root and writable by nobody else,
+because `HADES_BACKUP_NOTIFY` in it is a command that runs as root. The script
+reads the file itself and refuses it otherwise. No unit loads it.
+
+`HADES_BACKUP_USER` must be a plain account name. `root`, `hades`, and a name
+that holds a `/`, `@`, `:` or a control character are refused.
+
+### 2.5 Make the backup account
+
+This needs the password of ArangoDB's root user, in a file that is owned by root
+with mode 0600. You choose the file. If you have none, make one with an editor
+and remove it afterwards. The password may not hold a space or an `@`, because
+ArangoDB's tools read `@` as a placeholder.
+
+```sh
+ROOT_PW=/path/to/your/root-only-file
+hades-backup init-account --root-password-file "$ROOT_PW"
+```
+
+Look for `"success": true` and `"created": true`. The command makes the account,
+gives it `ro` on `_system` and on `*`, and writes its password file. Nobody types
+or sees that password.
+
+If `ARANGO_ROOT_PASSWORD` is set in your shell, it is used instead of the file.
+
+Run again, the command gives the account a new password and writes the file
+again. It refuses an account that exists and that it did not make, and changes
+nothing then. If it fails with `Run init-account again, or backups cannot log
+in`, do that: the account and the file no longer agree.
+
+### 2.6 Install the units and make the first backup
+
+The last line runs a whole backup and returns when it has ended.
+
+```sh
+install -m 0644 deploy/systemd/hades-backup*.service deploy/systemd/hades-backup*.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now hades-backup.timer
+systemctl start hades-backup.service
+```
+
+### 2.7 Look at how that run ended
+
+Do not go on before you have read this.
+
+```sh
+systemctl status hades-backup.service
+```
+
+```sh
+hades-backup list
+```
+
+The unit must have ended with status 0. The list must show each of your
+databases with `"ok": true`. The first run also tells you how large a backup is
+(`bytes`). About ten of each database are kept.
+
+If the unit failed, read `journalctl -u hades-backup.service`, repair the cause,
+and start it again.
+
+### 2.8 Enable the morning check
+
+Only when a backup is there. The check timer comes last because, enabled on a
+host that has been up more than 20 minutes, it fires at once and would find no
+backup.
+
+```sh
+systemctl enable --now hades-backup-check.timer
+```
+
+```sh
+systemctl list-timers 'hades-backup*'
+```
+
+The list must show both timers. Now set up the
+[alarm](#the-alarm), or a failure shows only on this host.
+
+### Move the backup folder
+
+Set `HADES_BACKUP_DIR` in `/etc/hades/backup.conf`. The backup unit cannot read
+that file, so it also needs a drop-in. Open one with
+`systemctl edit hades-backup.service` and write this, with your path:
+
+```ini
+[Unit]
+RequiresMountsFor=/srv/hades-backups
+
+[Service]
+ReadWritePaths=
+ReadWritePaths=/srv/hades-backups
+```
+
+The empty `ReadWritePaths=` takes the old path away. Without it, an old path that
+does not exist fails the unit at start.
+
+A drop-in can only add to `RequiresMountsFor=`. If a mount entry for the old path
+is still there, the unit still waits for that mount. Remove the entry, or
+override the whole unit.
+
+A folder under `/home` or `/root` cannot be used, because the unit hides both.
+The new folder follows the rules of step 2.3.
+
+## 3. Each day
+
+Two timers do the work. The backup runs at 03:15, or after the next boot if the
+host was off. The check runs at 09:00 and 20 minutes after a boot. If a backup is
+still running, the check waits for it.
+
+### Look
+
+```sh
+hades-backup check
+hades-backup list --database alpha_kb | python3 -m json.tool
+systemctl status hades-backup
+```
+
+Every command prints one line of JSON on stdout and its log on stderr. It exits
+0 when it is done, 1 when the work failed, and 2 when it refused to start.
+
+- `check` exits 1 when a database has no good backup younger than 36 hours, and
+  names it under `stale`. It also exits 1 when no run was ever recorded. A
+  database made since the last run is not stale. `last_run_ok` tells how the last
+  run ended, and does not change the exit code.
+- `list` shows every backup, good or not, with its counts. `ok` false with a time
+  under `finished` is a failed backup. `ok` false with `"finished": null` is one
+  whose manifest cannot be read.
+- `status.json` in the backup folder names each database that failed, with its
+  error. A database can have a good backup and a failed export (`export_ok`).
+  The run counts as failed then too.
+
+To read a whole backup back and compare it with its manifest:
+
+```sh
+hades-backup verify --database alpha_kb
+```
+
+`changed`, `missing` and `extra` must be empty. A manifest cannot vouch for
+itself: `verify` finds a damaged or added file, and cannot see an edited manifest.
+
+### What is kept
+
+- For each database, the newest good backup of each of the last 7 days that have
+  one, and of each of the last 4 weeks that have one. Days are UTC dates.
+- The newest good backup of a database that exists is never deleted. A failed
+  night uses up no slot.
+- The backups and the export of a database that is gone are deleted when its
+  newest good backup is more than 30 days old.
+
+**A second good run on the same UTC date removes the first of that date.** So a
+backup made by hand before a risky change is gone after the next good run of that
+date.
+Copy it out of the backup folder to keep it:
+
+```sh
+install -d -m 0700 /srv/hades-kept
+cp -a /var/backups/hades/runs/20261225T091500Z/alpha_kb /srv/hades-kept/
+```
+
+To use it later, copy it back to `runs/<run id>/<database>` under its old run id.
+Make the run folder again with mode 0700 if it is gone. Restore from it before the
+next run, which may delete it again.
+
+**A backup whose manifest cannot be read** is kept, because it may be the last
+one. `status.json` names it under `prune_errors`. Each night's run exits 1 until
+you repair it or move it out of the backup folder. For a database that is gone,
+it also holds back the removal of that database's other backups and its export.
+
+### Make an export of an older backup
+
+This needs no login and no server. The folder must be new or empty. It and every
+folder above it must be owned by root and writable by nobody else, with no link
+on the path. So a folder inside a person's home is refused under `sudo`: that
+person owns the folder above.
+
+```sh
+install -d -m 0700 /srv/hades-exports
+hades-backup export --database alpha_kb --run 20261225T091500Z --out /srv/hades-exports/alpha_kb
+```
+
+Leave out `--run` for the newest good backup.
+
+### The alarm
+
+When the backup or the check fails, systemd starts `hades-backup-alert@`. It
+writes one line to its journal, with counts and no database names:
+
+```text
+HADES backup: hades-backup.service failed. Last run 20261225T091500Z: 1 of 3 databases failed. Run "hades-backup check" on the backend host.
+```
+
+Set `HADES_BACKUP_NOTIFY` in `/etc/hades/backup.conf` to the command that must
+get this line. It gets the line on its stdin. The script splits the setting into
+words as a shell would, and runs no shell. The command has 60 seconds.
+
+It runs as root inside the alert unit's sandbox. It sees nothing under `/home`,
+`/root` or `/run/user`. It can write only to its private `/tmp`. It cannot use a
+setuid or setgid helper, so a local mail queue does not work. Keep a token it
+needs in a root-only file of its own, not in the settings.
+
+Test it in that sandbox. This sends a real message that says the backup failed,
+so tell the receiver first:
+
+```sh
+systemctl start hades-backup-alert@hades-backup.service.service
+journalctl -n 20 -u hades-backup-alert@hades-backup.service.service
+```
+
+What the middle sentence means:
+
+| Sentence | Meaning |
+|---|---|
+| `Last run <run>: 1 of 3 databases failed.` | that run ended, and one database has no good backup or no export from it |
+| `..., and old backups could not be removed.` | see `prune_errors` in `status.json` |
+| `Last run <run> did not finish cleanly.` | it was stopped, or it could not write its record |
+| `The last run was refused before it started.` | too little space, a password file it refused, no usable answer from ArangoDB, or an `arangodump` that is missing or of another version |
+| `No run is recorded.` | there is no `status.json`. You also get this when the backup disk is not mounted |
+| `The status file cannot be read.` | the file is damaged, or the settings were refused |
+
+Three things the line cannot tell:
+
+- **After a kill or a power loss, `check` is the signal.** `status.json` may
+  still show the last clean run. `check` then gives the run that was cut off as
+  `newest_run`, with `"last_run_ok": false`. It exits 1 only once a backup is
+  stale.
+- **After a refusal of the settings, of the backup folder, or because another run
+  holds the lock,** the line gives the facts of the last recorded run and not the
+  reason. The journal of the failed unit has the reason.
+- **With a settings file that the script refuses,** no command runs at all. The
+  line is in the alert unit's journal only.
+
+It is not known whether an absent backup disk starts the alert that night: that
+needs a real systemd. The morning check is the alarm either way, because it does
+not wait for the disk and fails without it.
+
+## 4. Restore one database
+
+A restore never writes into a database that exists. It makes a new one, the
+copy. You look at the copy, and then you swap by hand.
+
+Before you start:
+
+- **Do not start when the nightly run is due.** A restore takes no lock. A run
+  that overlaps it can back up the half-loaded copy, and can delete an old backup
+  while it is being loaded. The restore then fails and says so.
+- **Make no ArangoDB accounts while it runs.** One made after the restore has
+  read the list of accounts gets no `none` grant on the copy.
+- **Know which run you want.** The default is the newest good backup. If the
+  damage is older than last night, that backup holds the damage too.
+- Have room on the database's disk for a second copy.
+
+Run this section in one shell, as root. Set it up first. `rootcurl` sends one
+request to ArangoDB's own socket as ArangoDB's root user. It reads the password
+from your root-only file and puts it on no command line. It does not work with a
+password that holds a `"` or a `\`.
+
+```sh
+ROOT_PW=/path/to/your/root-only-file
+rootcurl() {
+  sudo sh -c 'printf "user = \"root:%s\"\n" "$(cat "$0")" | curl -sS -K - --unix-socket /run/arangodb3/arangodb.sock "$@"' "$ROOT_PW" "$@"
+}
+```
+
+### 4.1 Pick the backup
+
+```sh
+hades-backup list --database alpha_kb | python3 -m json.tool
+```
+
+Take the `run` of the last one with `"ok": true` from before the damage.
+
+### 4.2 Load it into a copy
+
+```sh
+hades-backup restore --database alpha_kb --run 20261225T091500Z --as alpha_kb_check --root-password-file "$ROOT_PW"
+```
+
+The name after `--as` takes 1 to 64 letters, digits, `_` and `-`. The command
+does this, in this order:
+
+1. It checks every file of the backup against its manifest.
+2. It refuses a target that exists, and `_system`. It refuses tools of another
+   version than the server. Up to here nothing has changed.
+3. It makes the copy, empty.
+4. It closes the copy. Every account except `root` and the backup account gets an
+   explicit `none` on it. Then it reads each grant back from the server, and
+   stops before any data is loaded when one is not confirmed.
+5. It loads the dump.
+6. It compares the copy with the manifest: the count and type of each collection,
+   the named graphs, and the indexes.
+
+Look for:
+
+- Exit 0 and `"success": true`.
+- `"differences": []`. Under `collections`, `expected` and `found` are the same.
+- `closed_to`: the accounts for which the server confirmed `none`. `hades` and
+  every client account must be there.
+- `warnings`: a vector index that did not come back is named here and is no
+  failure. The vectors are there, and the index can be built from them.
+
+**Who can open the copy, at each point:**
+
+| Point | Who |
+|---|---|
+| made, before the grants | also an account that reaches new databases, such as `hades` with `rw` on `_system`. The copy is empty |
+| closed, during the load, and after it | `root`. The backup account can read it |
+| after a grant of yours | also the account you named |
+
+**What the closing is worth.** An explicit `none` keeps an account from reading
+the copy. It does not keep an account with `rw` on `_system` from dropping it
+through `_system`. In a [proxy-only deployment](../../deploy/systemd/README.md#proxy-only-arangodb)
+the proxy's refusal is what stops that. The read-back has a limit too: for an
+account that had no access of its own, the server's `none` does not show that the
+grant took. That `none` shuts out an account with `rw` on `_system` is proven in
+CI (check 10 of the contract), not by the read-back.
+
+### 4.3 If it stopped
+
+The script never drops a database, also not a failed copy. The end of the error
+says what is there:
+
+| Text | What is there |
+|---|---|
+| exit 2, `refused: ...` | this restore made nothing |
+| `may be there, empty and closed to nobody` | perhaps an empty database |
+| `is empty and was not closed to every account` | an empty copy. A grant failed |
+| `is empty and is not confirmed as closed to every account` | an empty copy. The server did not confirm a grant |
+| `is closed to every account but 'root' and 'hades_backup'` | a copy, perhaps loaded in part or in full. If the command printed `differences`, they say what is wrong |
+
+To try again, use another name after `--as`, or
+[remove the copy](#remove-a-copy) first.
+
+**An account whose name holds a `/`** stops every restore after the copy is made
+and before the load. The error says that the copy
+`could not be closed to 'a/b': the account name 'a/b' cannot be used in a request: it holds '/'`.
+The same goes for a name with a control character, and for `.` and `..`. No
+restore works until you remove that account, or replace it by one with a plain
+name, for example in `arangosh`.
+
+### 4.4 Look at the copy
+
+As ArangoDB's root user, without opening the copy to anybody. Replace `notes` with
+a collection of yours:
+
+```sh
+rootcurl 'http://localhost/_db/alpha_kb_check/_api/collection?excludeSystem=true'
+rootcurl http://localhost/_db/alpha_kb_check/_api/collection/notes/count
+```
+
+If the database is not private to one user, you can let `hades` read the copy, and
+use the `hades` commands on it:
+
+```sh
+rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"ro"}'
+```
+
+Close it again when you have looked:
+
+```sh
+rootcurl -X PUT http://localhost/_api/user/hades/database/alpha_kb_check -d '{"grant":"none"}'
+```
+
+### 4.5 Swap
+
+There are two ways. Prefer the first: the data is there at every moment.
+
+`hades user transfer` will hand a copy to its user. That command does not exist
+yet: it arrives with s35. Until then, set the grants by hand as below.
+
+**Keep the copy.** The client moves to the new name.
+
+1. Give the owner `rw` on the copy. For the client account `laptop`:
+
+   ```sh
+   rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb_check -d '{"grant":"rw"}'
+   ```
+
+   For a database that is used on the shared login, name `hades` instead of
+   `laptop`.
+2. In the clients file, set the client's `default_db` to `alpha_kb_check`. If the
+   database is named in the daemon's settings, change it there.
+3. Restart the daemon, which reads the clients file at startup:
+
+   ```sh
+   systemctl restart hades-daemon
+   ```
+
+Now the owner, `root` and the backup account can open the copy. The damaged
+database stays, with its old grants, until you remove it. HADES no longer counts
+it as owned by the client, so only its `none` grant for `hades` keeps the others
+out ([why](../mcp-deployment.md#a-database-a-client-owns-is-closed-to-the-others)).
+
+**Keep the name.** The damaged database goes, and the backup is loaded under the
+old name. Between the two there is no such database.
+
+1. Do 4.2 first and look at the copy, so that you know the backup loads. Keep the
+   copy until the end.
+2. Copy that backup out of the backup folder, as in [What is kept](#what-is-kept).
+3. Stop the daemon, so that nobody makes a database under the old name:
+
+   ```sh
+   systemctl stop hades-daemon
+   ```
+
+4. Remove the damaged database by hand. It is the same root request as in
+   [Remove a copy](#remove-a-copy), with the name of the damaged database. There
+   is no way back but the backup. Read the name twice.
+5. Restore under the old name, and name the run. Without `--run` you may get a
+   backup of the damaged database:
+
+   ```sh
+   hades-backup restore --database alpha_kb --run 20261225T091500Z --as alpha_kb --root-password-file "$ROOT_PW"
+   ```
+
+6. The new database is closed to its owner too. Open it, and start the daemon:
+
+   ```sh
+   rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb -d '{"grant":"rw"}'
+   systemctl start hades-daemon
+   ```
+
+After either way, [check the grants](../mcp-deployment.md#check-the-grants).
+
+### Remove a copy
+
+This is a root action on ArangoDB's own socket. HADES has no command for it, on
+purpose, and there is no way back.
+
+First ask: **who made this database, and is it the copy?** After a restore that
+stopped, somebody else may have taken the name in between. ArangoDB does not tell
+who made a database. So look at what is in it, ask the people who can make one,
+and make sure that no entry in the clients file names it:
+
+```sh
+rootcurl 'http://localhost/_db/alpha_kb_check/_api/collection?excludeSystem=true'
+```
+
+An empty copy has an empty `result`. A loaded one has the collections that
+`hades-backup list` shows for its backup. If it has anything else, leave it alone.
+
+Then remove it:
+
+```sh
+rootcurl -X DELETE http://localhost/_api/database/alpha_kb_check
+```
+
+It answers `{"error":false,"code":200,"result":true}`. Do this soon after you are
+done: a copy takes space, and each night backs it up as a database of its own.
+
+## 5. A new host
+
+For a host that is lost. These steps were not tried as a whole.
+
+1. **Install ArangoDB,** with the same first two version numbers as before
+   (`server_version` in a backup's `manifest.json`). Turn logins on.
+2. **Install HADES** ([installation](../installation.md)). Bring back your own
+   copies of the files in `/etc/hades` and of the drop-ins. Leave
+   `/etc/hades/backup-password` out: step 4 makes a new one.
+3. **Make the accounts,** before you restore, so that each restore closes its
+   database to them. `hades user` will do this. It does not exist yet: it arrives
+   with s35. By hand, as ArangoDB's root user on ArangoDB's own socket: make
+   `hades` as in [installation, step 2](../installation.md#2-create-the-arangodb-user),
+   and make each client account the same way, with
+   [the grants it needs](../mcp-deployment.md#what-the-account-needs-in-arangodb).
+   Each password must be the one in the client's password file.
+4. **Install the backup script** by steps 2.1 to 2.5, and stop there.
+   **Do not start the backup and do not enable a timer yet.** To a run on the new
+   host your databases are gone, and it deletes the backups of a gone database
+   whose newest one is more than 30 days old.
+5. **Copy the backup folder over,** `runs` at least, with a tool that keeps modes,
+   and over an encrypted connection. The files are not encrypted. Then make
+   sure that root owns everything, and check each backup:
+
+   ```sh
+   chown -R root:root /var/backups/hades
+   hades-backup list | python3 -m json.tool
+   hades-backup verify --database alpha_kb
+   ```
+
+6. **Restore each database under its own name,** which does not exist yet on a new
+   host:
+
+   ```sh
+   hades-backup restore --database alpha_kb --as alpha_kb --root-password-file "$ROOT_PW"
+   ```
+
+   Read the result as in 4.2. The database `beta_kb` gets the same command with
+   its own name, and so does every other one in the list.
+7. **Give each owner `rw`** on their own database, with `rootcurl` from section 4:
+
+   ```sh
+   rootcurl -X PUT http://localhost/_api/user/laptop/database/alpha_kb -d '{"grant":"rw"}'
+   ```
+
+   Then [check the grants](../mcp-deployment.md#check-the-grants), and start the
+   daemon.
+8. **Finish the install** with steps 2.6 to 2.8.
+
+## 6. The drill
+
+The drill shows on the real host that a backup comes back. It makes its own
+database, `s33_drill`, backs it up, removes it and restores it. It has not been
+run yet. Run it only with the owner's go-ahead.
+
+**This block is not one paste.** Run it step by step, and read each result
+against the table below before you go on. If a step does not pass, stop there.
+
+`$ROOT_PW` is a file that holds the ArangoDB root password, owned by root with
+mode 0600. You name it before you start. The `hades` commands need a shell set up
+as in [installation, step 8](../installation.md#8-verify). Step 2 backs up every
+database on the host, and step 5 removes the database made in step 1. Do not run
+the drill when the nightly run is due.
+
+```sh
+D=s33_drill
+rootcurl() {
+  sudo sh -c 'printf "user = \"root:%s\"\n" "$(cat "$0")" | curl -sS -K - --unix-socket /run/arangodb3/arangodb.sock "$@"' "$ROOT_PW" "$@"
+}
+
+# 1. Make the check database, as the shared hades account.
+hades --db _system db create-database $D
+hades --db $D db schema init --seed empty
+hades --db $D db create drill_notes
+hades --db $D db create drill_links -t edge
+hades --db $D db create embeddings
+hades --db $D db insert drill_notes --data '[{"_key":"n1","text":"the first note"},{"_key":"n2","text":"the second note"}]'
+hades --db $D db insert drill_links --data '[{"_key":"e1","_from":"drill_notes/n1","_to":"drill_notes/n2"}]'
+hades --db $D db graph create drill_graph --edge-definitions '[{"collection":"drill_links","from":["drill_notes"],"to":["drill_notes"]}]'
+V=$(mktemp)
+python3 -c 'import json, random
+random.seed(33)
+print(json.dumps([{"_key": "v%d" % i, "embedding": [random.random() for _ in range(64)]} for i in range(64)]))' > "$V"
+hades --db $D db insert embeddings -i "$V"
+hades --db $D db create-index -c embeddings --dimension 64 --metric cosine
+
+# 2. Back up every database with the real unit.
+sudo systemctl start hades-backup.service
+sudo hades-backup list --database $D
+
+# 3. The plain export.
+sudo ls /var/backups/hades/export/$D
+sudo cat /var/backups/hades/export/$D/drill_notes.jsonl
+sudo grep -c embedding /var/backups/hades/export/$D/embeddings.jsonl
+
+# 4. The files are private.
+sudo find /var/backups/hades -perm /077 | wc -l
+sudo -u hades ls /var/backups/hades
+
+# 5. Lose the database. The one destructive step, on the database made in step 1.
+rootcurl -X DELETE http://localhost/_api/database/$D
+
+# 6. Bring it back under a check name.
+sudo hades-backup restore --database $D --as ${D}_restored --root-password-file "$ROOT_PW"
+
+# 7. The copy is closed.
+hades --db ${D}_restored db collections
+
+# 8. Open it to the shared account for reading, and read it.
+rootcurl -X PUT http://localhost/_api/user/hades/database/${D}_restored -d '{"grant":"ro"}'
+hades --db ${D}_restored db get drill_notes n1
+hades --db ${D}_restored db graph list
+hades --db ${D}_restored db count embeddings
+hades --db ${D}_restored db index-status -c embeddings
+
+# 9. A second restore onto the same name.
+sudo hades-backup restore --database $D --as ${D}_restored --root-password-file "$ROOT_PW"
+
+# 10. The check and the alarm.
+sudo hades-backup check
+sudo hades-backup check --max-age-hours 0
+sudo hades-backup alert hades-backup.service
+
+# 11. Clean up.
+rootcurl -X DELETE http://localhost/_api/database/${D}_restored
+rm -f "$V"
+```
+
+What output means pass:
+
+| Step | Pass |
+|---|---|
+| 1 | every `hades` command prints `"success": true` |
+| 2 | `systemctl start` returns 0, which means that every database on the host was backed up. `list` shows one backup with `"ok": true`. Under `collections` it has `drill_notes` 2, `drill_links` 1 and `embeddings` 64, beside `hades_schema` and system collections, and under `graphs` it has `drill_graph` |
+| 3 | `ls` shows at least `drill_notes.jsonl`, `drill_links.jsonl`, `embeddings.jsonl`, `graphs.json`, `manifest.json` and `README.txt`. `cat` shows both notes as text. `grep -c` prints `64`, because each `_id` starts with `embeddings/`. It says nothing about vectors: run step 3a below |
+| 4 | `0`, then `Permission denied` |
+| 5 | `{"error":false,"code":200,"result":true}` |
+| 6 | exit 0, `"success": true`, `"differences": []`, `hades` in `closed_to`. Under `collections`, `expected` and `found` are 2 and 2 for `drill_notes`, 1 and 1 for `drill_links`, 64 and 64 for `embeddings`. A vector index named under `warnings` is recorded and is not a failure |
+| 7 | the command fails, and the error is ArangoDB's refusal (401 or 403), not one that says a proxy refused |
+| 8 | `the first note`, `drill_graph`, `64`. Record what `index-status` says |
+| 9 | exit 2, and the text says `the database 's33_drill_restored' exists, and a restore goes only into a new one` |
+| 10 | exit 0 and `"stale": []`. Then exit 1, with every database that exists now under `stale`, `s33_drill_restored` too. Then exit 0 and the line `HADES backup: hades-backup.service failed. Last run <run>: 0 of <n> databases failed. Run "hades-backup check" on the backend host.` With `HADES_BACKUP_NOTIFY` set, the receiver gets that line too, and `sent` is true |
+| 11 | `{"error":false,"code":200,"result":true}` |
+
+Step 3a, right after step 3: no line of the export holds the field `embedding`,
+and the manifest says how many were left out.
+
+```sh
+sudo grep -c '"embedding":' /var/backups/hades/export/$D/embeddings.jsonl
+sudo grep -A 1 '"left_out"' /var/backups/hades/export/$D/manifest.json
+```
+
+The first prints `0`. The second shows the line `"embedding": 64` once, after the
+`"left_out"` of `embeddings`.
+
+The controller writes the results, scrubbed, to
+`docs/evidence/backup-restore-drill-s33-2026-12.json` and commits it as
+`Record the s33 restore drill on the backend host (s33)`. The backups of
+`s33_drill` age out after 30 days.
+
+**Also try by hand.** Nothing but the real host can show these. Record what
+happens.
+
+- **The backup disk is absent.** Does the backup unit fail, and does that start
+  the alert? To unmount the disk is not enough: the unit asks for the mount, and
+  systemd may mount it again from `/etc/fstab`. Then start
+  `hades-backup-check.service`. It must fail and start the alert, and the line
+  must say `No run is recorded.`
+- **The check waits for a running backup.** Start `hades-backup.service` in one
+  shell, and `hades-backup-check.service` in another while it runs. The check must
+  start only after the backup has ended.
+- **The units under a real systemd.** Do they load with no warning in the journal?
+  Does each timer fire at its time? Does the notify command work inside the
+  sandbox ([The alarm](#the-alarm))? In step 10 it runs outside it.
+
+## 7. Limits
+
+- **Each run is a full copy.** About ten copies of each database are kept,
+  vectors included.
+- **A restore goes back to the last good night.** What was written after it is
+  lost.
+- **The files are not encrypted.** Encrypt them when they leave the host. A lost
+  host takes the second disk with it, unless you copy the folder elsewhere.
+- **A restored check copy counts toward the 100 GiB dataset limit** of ArangoDB's
+  Community Edition. Near the limit, remove the copy soon.
+- **One database's dump, or its load in a restore, may take 120 minutes**
+  (`HADES_BACKUP_DUMP_TIMEOUT_MIN`). A whole run may take 6 hours, which the unit
+  sets.
+- **A long collection name fails the export.** The file name may have 255 bytes.
+  A letter, a digit, `_` and `-` take one byte each, other characters at least
+  three, and `.jsonl` takes six. Over that, the database's export fails every
+  night, and the run with it. The backup itself is good.
+- **A database whose name holds an `@` is not backed up.** ArangoDB's tools read
+  `@` as a placeholder. Each run records it as failed.
+- **Not tested on a real host.** This build never ran the script on the backend
+  host, and no real systemd loaded the units. The sizes and the times there are
+  not known. Python 3.9 was not tried.

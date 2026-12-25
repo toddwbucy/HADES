@@ -16,6 +16,13 @@ environment at execution time.
 | `hades-extractor.service` | `~/.config/systemd/user/` | document extraction (Rust `hades-extractor`, docling.rs), CPU only |
 | `extractor.env.example` | `~/.config/hades/extractor.env` | extractor socket, model directory, OCR and worker settings |
 | `arangod.conf.example` | your ArangoDB instance directory | storage, endpoints, vector index |
+| `hades-backup` | `/usr/local/bin/`, on the backend host | back up, export, check and restore databases |
+| `hades-backup.service` | `/etc/systemd/system/` | one backup of every database, as root |
+| `hades-backup.timer` | `/etc/systemd/system/` | starts the backup each night |
+| `hades-backup-check.service` | `/etc/systemd/system/` | fails when a database has no fresh good backup |
+| `hades-backup-check.timer` | `/etc/systemd/system/` | starts the check each morning and after a boot; enable it last |
+| `hades-backup-alert@.service` | `/etc/systemd/system/` | reports a failed backup or check |
+| `backup.conf.example` | `/etc/hades/backup.conf` | backup folder, retention, notify command; no secret |
 
 ```bash
 systemctl --user daemon-reload
@@ -500,6 +507,19 @@ configuration`, and setup stops when the 30-second wait runs out.
 
 Do not also run a user-level viewer on the workstation: it has no backend to
 read, and both would want port 8088 on the tunnel's local end.
+
+## Backups and the plain export
+
+- **When.** Two system timers on the backend host: `hades-backup` copies every
+  database at 03:15, and `hades-backup-check` looks at 09:00 and after a boot for a
+  fresh good backup of each. When either fails, `hades-backup-alert@` reports it.
+- **How.** The job uses ArangoDB's own socket and not the proxies. It logs in as
+  `hades_backup`, an account that can read every database and write to none.
+- **Where.** `/var/backups/hades`, on a disk of its own by default: the dumps
+  under `runs/`, and the newest plain export of each database under `export/`.
+- **Who can read them.** Only root. Folders are `0700` and files `0600`.
+- **Runbook.** Install, daily use, restore and the drill are in
+  [Backups and restore on the backend host](../../docs/operations/backend-backup-restore.md).
 
 ## Not covered here
 

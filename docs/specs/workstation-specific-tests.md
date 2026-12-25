@@ -154,7 +154,11 @@ credential-dependent database tests with unit tests that mutate process-wide
 environment variables. Add the target to the isolated runner, ensure strict mode
 fails when prerequisites are missing, and assert meaningful stored state after
 failure/retry. CI green is evidence only for the gates listed above, not live
-inference, production reboot behavior, backup restoration, or retrieval quality.
+inference, production reboot behavior, or retrieval quality. For backups, CI
+proves what the backup contract (`scripts/test_isolated_database.py --backup`)
+checks on databases made for the test. It is no evidence that the real data on
+the real host can be restored: only a restore there shows that
+([the drill](../operations/backend-backup-restore.md#6-the-drill)).
 
 ## Embedding profile persistence
 

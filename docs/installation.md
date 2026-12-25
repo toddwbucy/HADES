@@ -114,6 +114,9 @@ arangosh --server.endpoint unix:///run/arangodb3/arangodb.sock \
 
 Note the password you set for `hades` — you'll use it in step 5.
 
+Nightly backups use a read-only ArangoDB account of their own, which their
+[install section](operations/backend-backup-restore.md#2-install) makes.
+
 ## 3. Install the systemd users + tmpfiles
 
 These create the Unix `hades` user and group, plus the `/run/hades`
