@@ -5,6 +5,7 @@
 //! file is opened for its content but the ignore files, the settings file and
 //! git's configuration files, because those decide what leaves the machine.
 
+mod rules;
 mod settings;
 mod walk;
 
@@ -118,6 +119,12 @@ mod testing {
     pub fn is_superuser() -> bool {
         // SAFETY: geteuid takes no argument and cannot fail.
         unsafe { libc::geteuid() == 0 }
+    }
+
+    pub fn put(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     pub fn make_pipe(path: &Path) {
