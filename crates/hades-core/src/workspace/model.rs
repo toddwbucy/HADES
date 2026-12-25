@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::draft::Draft;
+use super::draft::{Draft, check_line};
 use crate::dispatch::HandlerError;
 
 pub const WORKSPACES: &str = "hades_ws_workspaces";
@@ -272,6 +272,18 @@ pub enum DecideOp {
         proposal: String,
         revision: u64,
     },
+    /// Close a pending proposal and write nothing to the graph.
+    Decline {
+        proposal: String,
+        revision: u64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Remove the rows a commit wrote. The revision is the committed one.
+    Retract {
+        proposal: String,
+        revision: u64,
+    },
 }
 
 impl ReadRequest {
@@ -396,7 +408,21 @@ impl DecideRequest {
             DecideOp::Commit {
                 proposal,
                 revision: _,
+            }
+            | DecideOp::Retract {
+                proposal,
+                revision: _,
             } => proposal_workspace(proposal).map(drop),
+            DecideOp::Decline {
+                proposal,
+                revision: _,
+                reason,
+            } => {
+                proposal_workspace(proposal)?;
+                reason
+                    .as_deref()
+                    .map_or(Ok(()), |reason| check_line("reason", reason))
+            }
         }
     }
 }
@@ -424,6 +450,8 @@ impl DecideOp {
         match self {
             Self::Delete { .. } => "delete",
             Self::Commit { .. } => "commit",
+            Self::Decline { .. } => "decline",
+            Self::Retract { .. } => "retract",
         }
     }
 }
@@ -820,12 +848,28 @@ mod tests {
             assert_eq!(request.operation.name(), name);
             request.check().unwrap();
         }
-        let request: DecideRequest = serde_json::from_value(write(
-            json!({"op": "commit", "proposal": id, "revision": 1}),
-        ))
-        .unwrap();
-        assert_eq!(request.operation.name(), "commit");
-        request.check().unwrap();
+        for (name, operation) in [
+            (
+                "commit",
+                json!({"op": "commit", "proposal": id, "revision": 1}),
+            ),
+            (
+                "decline",
+                json!({"op": "decline", "proposal": id, "revision": 1}),
+            ),
+            (
+                "decline",
+                json!({"op": "decline", "proposal": id, "revision": 1, "reason": "no"}),
+            ),
+            (
+                "retract",
+                json!({"op": "retract", "proposal": id, "revision": 1}),
+            ),
+        ] {
+            let request: DecideRequest = serde_json::from_value(write(operation)).unwrap();
+            assert_eq!(request.operation.name(), name);
+            request.check().unwrap();
+        }
         check_read(json!({"op": "proposals"})).unwrap();
         for status in ["pending", "committed", "declined", "retracted"] {
             check_read(json!({
@@ -893,19 +937,31 @@ mod tests {
                 "proposal",
                 reason,
             );
-            refused(
-                check_decide(write(
-                    json!({"op": "commit", "proposal": bad, "revision": 1}),
-                )),
-                "proposal",
-                reason,
-            );
+            for op in ["commit", "decline", "retract"] {
+                refused(
+                    check_decide(write(json!({"op": op, "proposal": bad, "revision": 1}))),
+                    "proposal",
+                    reason,
+                );
+            }
             refused(
                 check_read(json!({"op": "proposals", "after": bad})),
                 "after",
                 reason,
             );
         }
+    }
+
+    #[test]
+    fn a_decline_reason_is_at_most_2000_bytes() {
+        let decline = |reason: String| {
+            let id = format!("{WS}-p1");
+            check_decide(write(
+                json!({"op": "decline", "proposal": id, "revision": 1, "reason": reason}),
+            ))
+        };
+        decline("é".repeat(1_000)).unwrap();
+        refused(decline("é".repeat(1_001)), "reason", "at most 2000 bytes");
     }
 
     #[test]

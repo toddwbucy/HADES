@@ -134,7 +134,7 @@ pub(super) async fn look_for_pending(
 }
 
 /// Refuse a proposal that is decided, or that moved past the revision the call
-/// names. Status comes first: it says why no newer revision would pass either.
+/// names.
 pub(super) fn check_pending(
     id: &str,
     status: ProposalStatus,
@@ -142,10 +142,25 @@ pub(super) fn check_pending(
     named: u64,
     operation: &str,
 ) -> Result<(), HandlerError> {
-    if status != ProposalStatus::Pending {
+    check_standing(id, ProposalStatus::Pending, status, held, named, operation)
+}
+
+/// Refuse a proposal that does not stand at `wanted`, or that is at another
+/// revision than the call names. Status comes first: it says why no other
+/// revision would pass either.
+pub(super) fn check_standing(
+    id: &str,
+    wanted: ProposalStatus,
+    status: ProposalStatus,
+    held: u64,
+    named: u64,
+    operation: &str,
+) -> Result<(), HandlerError> {
+    if status != wanted {
         return Err(HandlerError::Conflict(format!(
-            "proposal '{id}' is {}, and {operation} takes a pending proposal",
-            status.name()
+            "proposal '{id}' is {}, and {operation} takes a {} proposal",
+            status.name(),
+            wanted.name()
         )));
     }
     if held != named {
@@ -249,9 +264,14 @@ impl Tx {
         proposal.revision += 1;
         proposal.revised_by = Some(self.call.caller.clone());
         proposal.revised_at = Some(self.at.clone());
-        let row = serde_json::to_value(&proposal).map_err(json_error)?;
-        self.replace(PROPOSALS, id, &row).await?;
+        self.store_proposal(&proposal).await?;
         self.finish(workspace, proposal.receipt()).await
+    }
+
+    /// Replace the stored row of a proposal that moved.
+    pub(super) async fn store_proposal(&self, proposal: &Proposal) -> Result<(), HandlerError> {
+        let row = serde_json::to_value(proposal).map_err(json_error)?;
+        self.replace(PROPOSALS, &proposal.key, &row).await
     }
 
     pub(super) async fn proposal(&self, id: &str) -> Result<Proposal, HandlerError> {
@@ -408,9 +428,13 @@ pub(super) async fn list(
             // An empty page for a mistyped id would read as "nothing pending".
             held_workspace(pool, id).await?;
             bind["workspace"] = json!(id);
-            "FILTER p.workspace == @workspace "
+            bind["@workspaces"] = json!(WORKSPACES);
+            // A delete erases them in batches, so a page would show some.
+            "FILTER p.workspace == @workspace \
+             FOR w IN @@workspaces FILTER w._key == @workspace AND w.deleting == null "
         }
-        // None of a discarded workspace's proposals can be decided.
+        // None of a discarded workspace's proposals can be decided. One that is
+        // being deleted is discarded too.
         None => {
             bind["@workspaces"] = json!(WORKSPACES);
             "FOR w IN @@workspaces FILTER w._key == p.workspace AND w.discarded == false "
@@ -942,12 +966,14 @@ mod tests {
         assert_eq!(
             scan["query"],
             "FOR p IN @@proposals FILTER p.status == @status FILTER p.workspace == @workspace \
+             FOR w IN @@workspaces FILTER w._key == @workspace AND w.deleting == null \
              SORT p.proposed_at ASC, p._key ASC LIMIT @limit RETURN p._key"
         );
         assert_eq!(
             scan["bindVars"],
             json!({
-                "@proposals": PROPOSALS, "status": "declined", "workspace": WS, "limit": 101,
+                "@proposals": PROPOSALS, "@workspaces": WORKSPACES, "status": "declined",
+                "workspace": WS, "limit": 101,
             })
         );
     }

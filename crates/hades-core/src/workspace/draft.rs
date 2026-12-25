@@ -269,7 +269,7 @@ fn check_relation(name: &str, relation: &str) -> Result<(), HandlerError> {
     Ok(())
 }
 
-fn check_line(name: &str, line: &str) -> Result<(), HandlerError> {
+pub(super) fn check_line(name: &str, line: &str) -> Result<(), HandlerError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(invalid(name, format!("at most {MAX_LINE_BYTES} bytes")));
     }

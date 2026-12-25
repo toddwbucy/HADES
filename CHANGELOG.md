@@ -19,6 +19,22 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `delete` of a discarded workspace runs in stages (g8), so no size of workspace
+  stops it. Each stage is one bounded transaction, and a delete that broke off or
+  ran for 30 seconds goes on with the next `delete` of that workspace, under any
+  request id. The receipt counts the entries, proposals and events erased and
+  says whether the delete is `finished`. A workspace being deleted takes no other
+  write, `restore` included, and no read shows a part of it. A workspace that
+  holds a committed proposal is refused by that proposal's id until the proposal
+  is retracted.
+- `decline` and `retract` of a workspace proposal (g8), held for the credential
+  that owns the database. `decline` closes a pending proposal with an optional
+  reason of up to 2,000 bytes and writes nothing to the graph. `retract` removes
+  the rows a commit wrote and no other. It is refused, and nothing is removed,
+  when a row no longer carries the proposal's stamp or when another edge of any
+  edge collection ends at one. A row that is gone already is passed over and
+  named, and a dropped graph does not hold a retract back. No MCP tool serves
+  these yet.
 - `commit` of a workspace proposal (g8), held for the credential that owns the
   database: it writes the note and its links, or the one link, to the authored
   graph the draft names, everything or nothing in one transaction. Each row holds
