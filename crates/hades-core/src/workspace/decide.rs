@@ -689,6 +689,8 @@ mod tests {
             ),
             (&json!(0), &json!(1), &json!(6))
         );
+        // A decision is nothing that a save holds (g12).
+        assert_eq!(workspace["content_seq"], 5);
         assert_eq!(body(15)[0]["operation"], "commit");
         assert_eq!(body(15)[0]["receipt"], receipt);
     }

@@ -19,6 +19,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- A workspace shows `saved` and `changed_since_save` (g12), in `list` and in
+  `state`: what its last save left, and whether a rename or a change of an item
+  or a note came after what that save holds. Pins, proposals, a discard and a
+  restore do not count. Both are null until a workspace is saved, and no
+  operation saves one yet.
 - `commit` of a workspace proposal (g8), held for the credential that owns the
   database: it writes the note and its links, or the one link, to the authored
   graph the draft names, everything or nothing in one transaction. Each row holds

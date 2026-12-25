@@ -837,6 +837,8 @@ mod tests {
             (&workspace["proposal_seq"], &workspace["pending_proposals"]),
             (&json!(2), &json!(2))
         );
+        // A proposal is nothing that a save holds (g12).
+        assert_eq!(workspace["content_seq"], 5);
         let events = mock.event(&format!("POST document/{EVENTS}")).await;
         assert_eq!(
             events[0]["receipt"],
