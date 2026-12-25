@@ -17,6 +17,7 @@ use super::error::ArangoError;
 use super::index::{self, IndexInfo, VectorIndexSpec, VectorMetric};
 use super::pool::ArangoPool;
 use super::query::{self, ExecutionTarget};
+use super::segment::shown;
 use crate::config::VectorIndexConfig;
 use crate::embedding_profile::admission;
 
@@ -386,7 +387,8 @@ pub fn source_of(collection: &str) -> Result<VectorSource, String> {
     }
     let held: Vec<_> = sources.iter().map(|s| s.collection).collect();
     Err(format!(
-        "'{collection}' is not a vector collection. The vector collections are: {}",
+        "'{}' is not a vector collection. The vector collections are: {}",
+        shown(collection),
         held.join(", ")
     ))
 }
@@ -492,6 +494,11 @@ async fn apply_rule(
     tag: u32,
     report: &mut IndexReport,
 ) -> Result<Outcome, ArangoError> {
+    // Before the first request, which does not carry the name and so would be
+    // sent for any (s32).
+    if let Err(refusal) = check_collection(collection) {
+        return Ok(Outcome::Failed(refusal));
+    }
     if admission::is_managed(pool).await? {
         return Ok(Outcome::Managed);
     }
@@ -1867,6 +1874,32 @@ mod tests {
             assert_eq!(report.outcome, "failed", "{state}");
             assert_eq!(deletes(&seen), gone, "{state}");
         }
+    }
+
+    /// Nothing is sent for a name no profile holds, not even the question
+    /// whether the database is managed (s32).
+    #[tokio::test]
+    async fn ensure_refuses_a_collection_no_profile_names_before_any_io() {
+        for collection in ["documents", "../../_api/version", "..", "a\nb", ""] {
+            let mut mock = Mock::with_policy_responses(Vec::new()).await;
+            let report = ensure(&mock.pool, &cfg(64), collection, true).await;
+            assert_eq!(report.outcome, "failed");
+            let reason = report.reason.unwrap();
+            assert!(reason.contains("is not a vector collection"), "{reason}");
+            assert!(mock.events.try_recv().is_err(), "{collection}");
+        }
+    }
+
+    #[test]
+    fn a_refused_collection_is_shown_escaped_and_cut() {
+        let refusal = check_collection("a\n\u{1b}[31mb").unwrap_err();
+        assert!(
+            refusal.starts_with(r"'a\n\u{1b}[31mb' is not a vector collection."),
+            "{refusal}"
+        );
+        let refusal = check_collection(&"k".repeat(500)).unwrap_err();
+        let shown = format!("'{}\u{2026}' is not a vector collection.", "k".repeat(64));
+        assert!(refusal.starts_with(&shown), "{refusal}");
     }
 
     /// The server answers a create of a definition it already has with the index
