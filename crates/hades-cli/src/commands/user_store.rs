@@ -598,17 +598,54 @@ pub(crate) fn write_atomic(
 /// A file that did not exist, mode exactly 0600. `create_new` refuses a link
 /// too, so nothing is written through one.
 pub(crate) fn new_private_file(path: &Path) -> std::io::Result<File> {
+    private_file_with(path, mode_of_open)
+}
+
+/// [`new_private_file`], with the way its mode is read back.
+fn private_file_with(
+    path: &Path,
+    read_mode: impl FnOnce(&File) -> std::io::Result<u32>,
+) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    if let Err(e) = file.set_permissions(Permissions::from_mode(0o600)) {
+    let kept = file
+        .set_permissions(Permissions::from_mode(0o600))
+        .and_then(|()| read_mode(&file))
+        .and_then(|kept| check_mode(kept, 0o600, path));
+    if let Err(e) = kept {
         // Empty, and never handed out.
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
     Ok(file)
+}
+
+/// Give the open `file` at `path` exactly `mode`, or fail.
+pub(crate) fn set_mode(file: &File, path: &Path, mode: u32) -> std::io::Result<()> {
+    file.set_permissions(Permissions::from_mode(mode))?;
+    check_mode(mode_of_open(file)?, mode, path)
+}
+
+fn mode_of_open(file: &File) -> std::io::Result<u32> {
+    Ok(file.metadata()?.mode())
+}
+
+/// Whether the mode that was set is there. Some filesystems, vfat among them,
+/// answer the change with success and keep the mode of the mount, which can let
+/// every local user read the file (g9).
+fn check_mode(kept: u32, want: u32, path: &Path) -> std::io::Result<()> {
+    let kept = kept & 0o7777;
+    if kept == want {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "the filesystem does not keep file modes: {} has mode {kept:04o} and not {want:04o}. \
+         Name a path on another filesystem",
+        path.display()
+    )))
 }
 
 /// Remove the unfinished file `path` after `error`. When that fails too, the
@@ -828,6 +865,29 @@ mod tests {
         // A refused folder is left as it was, with no lock file in it.
         assert!(names_in(open.path()).is_empty());
         assert!(names_in(good.path()).is_empty());
+    }
+
+    /// Some filesystems answer a change of the mode with success and keep their
+    /// own, which lets every local user read the file (g9). None is mounted for
+    /// a test, so the mode that is read back is made up here.
+    #[test]
+    fn a_file_whose_mode_is_not_kept_is_removed_before_it_holds_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laptop.token");
+        for kept in [0o755, 0o644, 0o700, 0o4600] {
+            let file = private_file_with(&path, |_| Ok(0o100_000 | kept));
+            let m = file.unwrap_err().to_string();
+            assert!(m.contains("the filesystem does not keep file modes"), "{m}");
+            assert!(m.contains(path.to_str().unwrap()), "{m}");
+            assert!(names_in(dir.path()).is_empty());
+        }
+        new_private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+
+        let folder = std::fs::File::open(dir.path()).unwrap();
+        set_mode(&folder, dir.path(), 0o700).unwrap();
+        assert_eq!(mode_of(dir.path()), 0o700);
+        assert!(check_mode(0o40_755, 0o700, dir.path()).is_err());
     }
 
     #[test]

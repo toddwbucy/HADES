@@ -7,9 +7,9 @@
 //! No message shows a key, a token or a certificate.
 
 use std::fmt;
-use std::fs::{DirBuilder, File, Permissions};
+use std::fs::{DirBuilder, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,8 +20,8 @@ use rustls_pki_types::pem::PemObject;
 
 use super::mcp_client_certs::CertFingerprint;
 use super::user_store::{
-    check_writers, effective_uid, folder_of, new_private_file, read_regular, sync_folder_of,
-    temporary_name, token_file_hash,
+    check_writers, effective_uid, folder_of, new_private_file, read_regular, set_mode,
+    sync_folder_of, temporary_name, token_file_hash, write_atomic,
 };
 
 /// The stated lifetime of a client certificate (g9 design, 5.3).
@@ -52,7 +52,7 @@ impl IssuedCert {
         self.fingerprint
     }
 
-    /// The last day of the stated lifetime, for `cert_not_after`.
+    /// The day the stated lifetime ends, at 00:00 UTC, for `cert_not_after`.
     pub fn not_after(&self) -> NaiveDate {
         self.not_after
     }
@@ -162,6 +162,9 @@ impl EndpointCert {
 /// Name, content and mode of a file in the folder.
 type NewFile<'a> = (&'a str, &'a [u8], u32);
 
+/// Public: every server shows its certificate.
+const ENDPOINT_MODE: u32 = 0o644;
+
 /// Make `dir`, mode 0700, with its four files. Nothing may be at `dir`, and its
 /// parent must be a folder that only this command's user can write.
 ///
@@ -183,36 +186,64 @@ pub(crate) fn write_identity_dir(
             (CERT_FILE, issued.cert_pem.as_bytes(), 0o600),
             (KEY_FILE, issued.key_pem.expose().as_bytes(), 0o600),
             (TOKEN_FILE, line.expose().as_bytes(), 0o600),
-            // Public: every server shows its certificate.
-            (ENDPOINT_FILE, &endpoint_cert.0, 0o644),
+            (ENDPOINT_FILE, &endpoint_cert.0, ENDPOINT_MODE),
         ],
     )
 }
 
 /// Make the folder `dir` with `files`, all of it or nothing.
 fn write_whole(dir: &Path, files: &[NewFile<'_>]) -> Result<()> {
-    let at = || format!("identity folder {}", dir.display());
-    let cannot = || format!("{} cannot be made", at());
     ensure_free(dir)?;
-    let name = dir.file_name().with_context(cannot)?;
-    let new = dir.with_file_name(temporary_name(&name.to_string_lossy())?);
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&new)
-        .with_context(cannot)?;
-    fill(&new, files)
-        // Linux renames a folder onto an EMPTY folder without an error, so the
-        // rename alone does not keep an operator's folder. This look does. What
-        // appears after it can only come from this user, who alone can write the
-        // parent, and a folder with something in it stops the rename.
-        .and_then(|()| ensure_free(dir))
-        .and_then(|()| std::fs::rename(&new, dir).with_context(cannot))
-        .map_err(|e| discard_folder(&new, e))?;
+    let new = make_beside(dir, files)?;
+    put_in_place(&new, dir)?;
     // Not kept when this fails: the caller reports a failure, and a folder that
     // is there would stop the next run of a command that has no record of it.
     sync_folder_of(dir)
-        .with_context(cannot)
-        .map_err(|e| discard_folder(dir, e))
+        .with_context(|| format!("identity folder {} cannot be synced", dir.display()))
+        .map_err(|e| take_back(&new, dir, e))
+}
+
+/// Make the whole folder under a temporary name beside `dir`, and return it.
+fn make_beside(dir: &Path, files: &[NewFile<'_>]) -> Result<PathBuf> {
+    let cannot = || format!("identity folder {} cannot be made", dir.display());
+    let name = dir.file_name().with_context(cannot)?;
+    let new = dir.with_file_name(temporary_name(&name.to_string_lossy())?);
+    make_folder(&new).with_context(cannot)?;
+    fill(&new, files).map_err(|e| discard_folder(&new, e))?;
+    Ok(new)
+}
+
+/// A new folder that is never open to others, not even before its mode is set.
+fn make_folder(path: &Path) -> std::io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Rename the finished folder `new` to `dir`, or remove it.
+fn put_in_place(new: &Path, dir: &Path) -> Result<()> {
+    // Linux renames a folder onto an EMPTY folder without an error, so the
+    // rename alone does not keep an operator's folder. This look does. What
+    // appears after it can only come from this user, who alone can write the
+    // parent, and a folder with something in it stops the rename.
+    ensure_free(dir)
+        .and_then(|()| {
+            std::fs::rename(new, dir)
+                .with_context(|| format!("identity folder {} cannot be made", dir.display()))
+        })
+        .map_err(|e| discard_folder(new, e))
+}
+
+/// Remove the finished folder from `dir` after `error`. It goes back to its
+/// temporary name `new` first and is taken apart there, so a command that is
+/// killed meanwhile leaves no part of a folder at `dir`.
+fn take_back(new: &Path, dir: &Path, error: anyhow::Error) -> anyhow::Error {
+    match std::fs::rename(dir, new) {
+        Ok(()) => discard_folder(new, error),
+        Err(e) => error.context(format!(
+            "identity folder {} is whole, but it is not in use and could not be removed ({e}): \
+             remove it by hand",
+            dir.display()
+        )),
+    }
 }
 
 /// Write `files` into the new folder `folder` and sync them and it.
@@ -221,18 +252,33 @@ fn fill(folder: &Path, files: &[NewFile<'_>]) -> Result<()> {
     let handle = File::open(folder).with_context(|| cannot(folder))?;
     // It was made with this mode. A umask can only have taken bits away, and
     // this gives them back.
-    handle
-        .set_permissions(Permissions::from_mode(0o700))
-        .with_context(|| cannot(folder))?;
+    set_mode(&handle, folder, 0o700).with_context(|| cannot(folder))?;
     for (name, content, mode) in files {
         let path = folder.join(name);
         let mut file = new_private_file(&path).with_context(|| cannot(&path))?;
         file.write_all(content)
-            .and_then(|()| file.set_permissions(Permissions::from_mode(*mode)))
+            .and_then(|()| set_mode(&file, &path, *mode))
             .and_then(|()| file.sync_all())
             .with_context(|| cannot(&path))?;
     }
     handle.sync_all().with_context(|| cannot(folder))
+}
+
+/// Make `endpoint.crt` in `dir` a copy of `endpoint_cert`, when it is not one.
+///
+/// Only for a folder whose two hashes are the recorded ones: they prove that
+/// this setup made it. This is the one file that may be replaced there. It is
+/// public, and it is no part of what was issued. With an old or a wrong copy the
+/// user could not connect, and the run that corrects it would report success
+/// (g9).
+pub(crate) fn update_endpoint_cert(dir: &Path, endpoint_cert: &EndpointCert) -> Result<()> {
+    let path = dir.join(ENDPOINT_FILE);
+    let held =
+        std::fs::read(&path).with_context(|| format!("{} cannot be read", path.display()))?;
+    if held == endpoint_cert.0 {
+        return Ok(());
+    }
+    write_atomic(&path, &endpoint_cert.0, ENDPOINT_MODE, None, None)
 }
 
 /// Remove the folder `made` after `error`: the four files by their names, and
@@ -342,10 +388,22 @@ pub(crate) fn identity_dir_hashes(dir: &Path) -> Result<Option<(CertFingerprint,
 pub(crate) mod testing {
     use super::*;
 
-    /// The checked certificate of an endpoint that exists only here.
+    /// The checked certificate of an endpoint that exists only here. The same
+    /// one each time, as two runs of a command find it.
     pub(crate) fn endpoint_cert() -> EndpointCert {
+        static PEM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        EndpointCert(PEM.get_or_init(|| another_endpoint_cert().0).clone())
+    }
+
+    /// A new one each time.
+    pub(crate) fn another_endpoint_cert() -> EndpointCert {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         EndpointCert(made.cert.pem().into_bytes())
+    }
+
+    /// Whether `endpoint.crt` in `dir` is a copy of `cert`.
+    pub(crate) fn holds_endpoint_cert(dir: &Path, cert: &EndpointCert) -> bool {
+        std::fs::read(dir.join(ENDPOINT_FILE)).unwrap() == cert.0
     }
 
     /// Whether `client.key` in `dir` is the key of its `client.crt`.
@@ -367,7 +425,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use rustls::server::danger::ClientCertVerifier;
     use rustls_pki_types::UnixTime;
@@ -517,8 +575,13 @@ mod tests {
             let umask = u32::from_str_radix(&umask, 8).unwrap();
             // SAFETY: `umask` takes a number, and cannot fail.
             unsafe { libc::umask(umask) };
-            let parent = std::env::var_os(UMASK_PARENT).unwrap();
-            write(&Path::new(&parent).join("laptop")).unwrap();
+            let parent = PathBuf::from(std::env::var_os(UMASK_PARENT).unwrap());
+            // The mode it is made with, before anything sets one: never wider.
+            let bare = parent.join("bare");
+            make_folder(&bare).unwrap();
+            assert_eq!(mode_of(&bare), 0o700 & !umask);
+            std::fs::remove_dir(&bare).unwrap();
+            write(&parent.join("laptop")).unwrap();
             return;
         }
         for umask in ["000", "077", "0277"] {
@@ -661,6 +724,45 @@ mod tests {
         assert!(m.contains(CERT_FILE), "{m}");
         assert!(!m.contains("remove it by hand"), "{m}");
         assert!(names_in(parent.path()).is_empty());
+    }
+
+    /// The moment after the first look at the path. Linux would rename the new
+    /// folder onto the empty one.
+    #[test]
+    fn an_empty_folder_that_appears_during_the_write_is_not_replaced() {
+        let parent = private_folder();
+        let dir = parent.path().join("laptop");
+        let new = make_beside(&dir, &[(KEY_FILE, b"fake-key", 0o600)]).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let inode = std::fs::metadata(&dir).unwrap().ino();
+        let m = format!("{:#}", put_in_place(&new, &dir).unwrap_err());
+        assert!(m.contains("already exists"), "{m}");
+        assert_eq!(std::fs::metadata(&dir).unwrap().ino(), inode);
+        assert_eq!(names_in(parent.path()), ["laptop"]);
+        assert!(names_in(&dir).is_empty());
+    }
+
+    /// After a sync that failed. The folder leaves its path in one rename, so a
+    /// kill never leaves a part of it there.
+    #[test]
+    fn a_folder_that_is_taken_back_leaves_its_path_whole() {
+        let parent = private_folder();
+        let (dir, new) = (parent.path().join("laptop"), parent.path().join("new"));
+        write(&dir).unwrap();
+        let m = format!("{:#}", take_back(&new, &dir, anyhow::anyhow!("no sync")));
+        assert_eq!(m, "no sync");
+        assert!(names_in(parent.path()).is_empty());
+
+        // When it cannot leave, it stays whole and is named.
+        write(&dir).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("in-the-way"), "").unwrap();
+        let m = format!("{:#}", take_back(&new, &dir, anyhow::anyhow!("no sync")));
+        for part in [dir.to_str().unwrap(), "remove it by hand", "no sync"] {
+            assert!(m.contains(part), "{part}: {m}");
+        }
+        assert!(identity_dir_hashes(&dir).unwrap().is_some());
+        assert_eq!(names_in(&new), ["in-the-way"]);
     }
 
     #[test]

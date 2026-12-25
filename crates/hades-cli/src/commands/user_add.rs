@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::NaiveDate;
 use hades_core::config::Password;
 use hades_core::schema_apply::{self, SchemaFile};
@@ -20,7 +20,8 @@ use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
 use super::user::Admin;
 use super::user_arango::{Grant, Mark, UserBackend, grant_differences, name_is_taken};
 use super::user_certs::{
-    EndpointCert, check_parent, identity_dir_hashes, issue, write_identity_dir,
+    EndpointCert, check_parent, identity_dir_hashes, issue, update_endpoint_cert,
+    write_identity_dir,
 };
 use super::user_secrets::{random_hex, random_secret, sha256_hex};
 use super::user_store::{
@@ -118,6 +119,12 @@ fn same_place(a: &Path, b: &Path) -> bool {
         Some(folder.join(path.file_name()?))
     };
     place(a).is_some_and(|a| place(b) == Some(a))
+}
+
+/// Whether two paths lead to one folder that exists.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a.canonicalize()
+        .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
 /// The schema in `path`, or the built-in one, and the SHA-256 of its text.
@@ -381,6 +388,19 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// wrote it.
     fn check_credentials(&self) -> Result<()> {
         let clients_file = &self.admin.clients_file;
+        let (flag, path) = match &self.request.credentials {
+            Credentials::TokenFile(path) => ("--token-file", path),
+            Credentials::IdentityDir { dir, .. } => ("--identity-dir", dir),
+        };
+        // The setup writes files of its own there. `laptop.password` is free now
+        // and would not be when the user's secrets are written.
+        if same_folder(folder_of(path), self.admin.users.path()) {
+            return Err(refusal(format!(
+                "{flag} {} is in the users folder, which is for the files of this command: name \
+                 a path in another folder",
+                path.display()
+            )));
+        }
         let checked = match &self.request.credentials {
             // The token would be written there, and then the clients file over it.
             Credentials::TokenFile(path) if same_place(path, clients_file) => Err(anyhow!(
@@ -411,15 +431,21 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         let Some(hash) = token_file_hash(path)? else {
             return Ok(false);
         };
-        // A token that was made with a certificate is in an identity folder, and
-        // is no use without the key beside it (g9).
-        ensure!(
-            self.record.token_sha256 == Some(hash) && self.record.cert_sha256.is_none(),
-            "token file {} exists and does not hold a token of this setup. It is never \
-             overwritten: remove it, or name another file",
+        // "Newest", because after a change of flag the token of an earlier run is
+        // of this setup too, and the record no longer has its hash (g9).
+        let why = if self.record.token_sha256 != Some(hash) {
+            "it does not hold the newest token of this setup"
+        } else if self.record.cert_sha256.is_some() {
+            // No use without the key beside it.
+            "its token belongs to an identity folder"
+        } else {
+            return Ok(true);
+        };
+        bail!(
+            "token file {} exists, and {why}. It is never overwritten: remove it, or name another \
+             file",
             path.display()
-        );
-        Ok(true)
+        )
     }
 
     /// As [`Self::holds_own_token`], for the identity folder. It is this setup's
@@ -433,7 +459,8 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         ensure!(
             self.record.cert_sha256 == Some(cert.to_string())
                 && self.record.token_sha256 == Some(token),
-            "identity folder {} exists and is not of this setup. {what_to_do}",
+            "identity folder {} exists, and it does not hold the newest certificate and token of \
+             this setup. {what_to_do}",
             dir.display()
         );
         Ok(true)
@@ -692,7 +719,15 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         let mut doc = ClientsDoc::load_or_new(&admin.clients_file)?;
         let written = match &self.request.credentials {
             Credentials::TokenFile(path) => self.holds_own_token(path)?,
-            Credentials::IdentityDir { dir, .. } => self.holds_own_identity(dir)?,
+            Credentials::IdentityDir {
+                dir, endpoint_cert, ..
+            } => {
+                let own = self.holds_own_identity(dir)?;
+                if own {
+                    update_endpoint_cert(dir, endpoint_cert)?;
+                }
+                own
+            }
         };
         if !written {
             // The entry of a token that is lost goes first. With the new hash
@@ -744,7 +779,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use hades_core::test_support::with_auth_server;
 
@@ -752,7 +787,9 @@ mod tests {
     use crate::commands::user::testing::{Fx, ServerFx};
     use crate::commands::user_arango::testing::FakeArango;
     use crate::commands::user_arango::{MARK_COLLECTION, UserBackend};
-    use crate::commands::user_certs::testing::key_fits;
+    use crate::commands::user_certs::testing::{
+        another_endpoint_cert, endpoint_cert, holds_endpoint_cert, key_fits,
+    };
     use crate::commands::user_certs::{CERT_FILE, ENDPOINT_FILE, KEY_FILE, TOKEN_FILE};
     use crate::commands::user_store::effective_uid;
 
@@ -1778,6 +1815,100 @@ mod tests {
         fx.assert_finished("laptop", "laptop_kb");
     }
 
+    /// The first run was given a certificate that is not the endpoint's. A user
+    /// with that copy could not connect, and a second run that corrects the flag
+    /// must not report success over it.
+    #[tokio::test]
+    async fn a_kept_folder_gets_the_endpoint_certificate_of_this_run() {
+        for after_the_entry in [false, true] {
+            let fx = Fx::new();
+            let dir = fx.identity_dir("laptop");
+            let right = || fx.identity_request("laptop", "laptop_kb", day(24));
+            let mut wrong = right();
+            wrong.credentials = Credentials::IdentityDir {
+                dir: dir.clone(),
+                endpoint_cert: another_endpoint_cert(),
+                today: day(24),
+            };
+            if after_the_entry {
+                add_request(&fx, wrong).await.unwrap();
+                bring_the_record_back(&fx);
+            } else {
+                stop_before_the_entry(&fx, wrong).await;
+            }
+            let before = folder(&fx);
+            assert!(!holds_endpoint_cert(&dir, &endpoint_cert()));
+
+            add_request(&fx, right()).await.unwrap();
+            fx.assert_finished("laptop", "laptop_kb");
+            assert!(holds_endpoint_cert(&dir, &endpoint_cert()));
+            assert!(folder(&fx)[..3] == before[..3], "the secrets are kept");
+            let meta = || std::fs::metadata(dir.join(ENDPOINT_FILE)).unwrap();
+            assert_eq!(meta().mode() & 0o7777, 0o644);
+            assert_eq!(names_in(&dir).len(), 4);
+
+            // One that is right already is left alone.
+            let inode = meta().ino();
+            bring_the_record_back(&fx);
+            add_request(&fx, right()).await.unwrap();
+            assert_eq!(meta().ino(), inode);
+        }
+    }
+
+    /// After a change of flag, the file or folder of the first run is of this
+    /// setup, and the message must not deny it.
+    #[tokio::test]
+    async fn what_an_earlier_run_wrote_is_called_old_and_not_foreign() {
+        for folder_first in [true, false] {
+            let fx = Fx::new();
+            let request = |with_folder: bool| {
+                if with_folder {
+                    fx.identity_request("laptop", "laptop_kb", day(24))
+                } else {
+                    fx.request("laptop", Some("laptop_kb"))
+                }
+            };
+            stop_before_the_entry(&fx, request(folder_first)).await;
+            stop_before_the_entry(&fx, request(!folder_first)).await;
+            let m = refused(&fx, request(folder_first)).await;
+            let want = if folder_first {
+                "exists, and it does not hold the newest certificate and token of this setup"
+            } else {
+                "exists, and it does not hold the newest token of this setup"
+            };
+            assert!(m.contains(want), "{m}");
+        }
+    }
+
+    /// The setup writes its own files there: `laptop.password` would be taken
+    /// by the time the user's secrets are written.
+    #[tokio::test]
+    async fn nothing_for_the_user_goes_into_the_users_folder() {
+        let fx = Fx::new();
+        let users = fx.admin().users.path().to_path_buf();
+        let link = fx.token_dir().join("link");
+        symlink(&users, &link).unwrap();
+        for path in [users.join("laptop.password"), link.join("laptop")] {
+            let mut token = fx.request("laptop", Some("laptop_kb"));
+            token.credentials = to(&path);
+            for (flag, request) in [
+                ("--token-file", token),
+                (
+                    "--identity-dir",
+                    fx.identity_request_at(&path, "laptop", "laptop_kb", day(24)),
+                ),
+            ] {
+                let m = refused(&fx, request).await;
+                assert!(
+                    m.contains(flag) && m.contains("is in the users folder"),
+                    "{m}"
+                );
+            }
+        }
+        assert!(fx.arango.writes().is_empty());
+        assert_eq!(names_in(&users), [".lock"]);
+    }
+
     /// The record has the hashes of a pair that no folder holds. The folder
     /// cannot be made here: the new one beside it has a name that is too long.
     #[tokio::test]
@@ -1898,7 +2029,7 @@ mod tests {
         let mut request = fx.request("laptop", Some("laptop_kb"));
         request.credentials = to(&fx.identity_dir("laptop").join(TOKEN_FILE));
         let m = refused(&fx, request).await;
-        assert!(m.contains("does not hold a token of this setup"), "{m}");
+        assert!(m.contains("its token belongs to an identity folder"), "{m}");
     }
 
     #[tokio::test]
