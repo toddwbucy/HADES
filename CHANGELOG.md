@@ -19,6 +19,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The record of the s36 deploy: the MCP endpoint of the backend host now asks for an
+  account per client, and two check users proved the wall between databases
+  (`docs/evidence/mcp-accounts-s36-2026-12.json`).
+- The record of the s33 install and restore drill on the backend host
+  (`docs/evidence/backup-restore-drill-s33-2026-12.json`).
 - Tools and a runbook section for moving an MCP endpoint from the shared login to
   accounts (s36). `scripts/arango_login.py` asks ArangoDB with a password from a
   file, tries each login against the others' databases, and drops a check database
