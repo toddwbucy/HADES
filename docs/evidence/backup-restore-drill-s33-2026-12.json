@@ -19,7 +19,8 @@
     { "step": 5, "what": "the database is deleted", "got": "code 200", "result": "pass" },
     { "step": 6, "what": "restore under another name", "got": { "exit": 0, "differences": [], "warnings": [], "closed_to": ["hades", "laptop"] }, "result": "pass" },
     { "step": 7, "what": "the copy is closed to the shared account", "got": "401, ArangoDB's refusal", "result": "pass" },
-    { "step": 8, "what": "the content of the copy", "got": { "note": "the first note", "link": "n1 to n2", "embeddings": 64, "a_vector_compared_with_its_source": "first two of 64 numbers equal", "graph": "drill_graph", "index": "ready" }, "result": "pass. The note, the link and the vector were read from a second restore of the same backup, as ArangoDB's root user, because the script of the first one did not print the note." },
+    { "step": 8, "what": "the shared account reads the copy after a ro grant", "got": { "get_of_note_n1": "success, its text was not recorded", "graph": "drill_graph", "embeddings": 64, "index": "ready" }, "result": "pass for the graph, the count and the index. The text of the note as the shared account sees it is not verified: the script recorded only that the command succeeded." },
+    { "step": "8, content", "what": "the content, read as ArangoDB's root user from a second restore of the same backup", "got": { "note": "the first note", "link": "n1 to n2", "a_vector_compared_with_its_source": "first two of 64 numbers equal" }, "result": "pass for the content. It says nothing about the shared account." },
     { "step": 9, "what": "a second restore onto the same name", "got": { "exit": 2 }, "result": "pass" },
     { "step": 10, "what": "the check, the check made to fail, and the alert", "got": { "check": 0, "stale": [], "max_age_0": 1, "alert": 0 }, "result": "pass" },
     { "step": 11, "what": "clean up", "got": "both drill databases, their backups and their export are removed, and the databases are those from before", "result": "pass" }
