@@ -1,0 +1,33 @@
+{
+  "step": "s33",
+  "goal": "g14",
+  "date": "2026-12-26",
+  "what": "The backup job installed on the backend host, and the restore drill of docs/operations/backend-backup-restore.md, section 6, on a database made for it.",
+  "commit": "e39f71d20ee14a5d461ed2a82064282212285bf7",
+  "install": {
+    "first_backup": "the unit ended with status 0, and every database on the host has a good backup",
+    "timers": "both enabled: the backup at 03:15 and the check at 09:00, in the host's time, which is UTC",
+    "require_mount": 0,
+    "note": "The host has no second disk yet, so the backups lie on the disk of the database. They do not cover the loss of that disk. The owner chose a second disk, and HADES_BACKUP_REQUIRE_MOUNT goes back to 1 when it is mounted.",
+    "notify": "not set, so a failure shows only on the host"
+  },
+  "drill": [
+    { "step": 1, "what": "a database with 2 notes, 1 link, 64 vectors, a graph and a vector index", "got": "made, index ready", "result": "pass" },
+    { "step": 2, "what": "backup by the real unit", "got": { "ok": true, "drill_notes": 2, "drill_links": 1, "embeddings": 64, "graphs": ["drill_graph"] }, "result": "pass" },
+    { "step": 3, "what": "the plain export", "got": { "notes": 2, "lines_with_a_vector": 0 }, "result": "pass" },
+    { "step": 4, "what": "the files are private", "got": { "open_to_others": 0, "read_as_the_service_user": "Permission denied" }, "result": "pass" },
+    { "step": 5, "what": "the database is deleted", "got": "code 200", "result": "pass" },
+    { "step": 6, "what": "restore under another name", "got": { "exit": 0, "differences": [], "warnings": [], "closed_to": ["hades", "laptop"] }, "result": "pass" },
+    { "step": 7, "what": "the copy is closed to the shared account", "got": "401, ArangoDB's refusal", "result": "pass" },
+    { "step": 8, "what": "the content of the copy", "got": { "note": "the first note", "link": "n1 to n2", "embeddings": 64, "a_vector_compared_with_its_source": "first two of 64 numbers equal", "graph": "drill_graph", "index": "ready" }, "result": "pass. The note, the link and the vector were read from a second restore of the same backup, as ArangoDB's root user, because the script of the first one did not print the note." },
+    { "step": 9, "what": "a second restore onto the same name", "got": { "exit": 2 }, "result": "pass" },
+    { "step": 10, "what": "the check, the check made to fail, and the alert", "got": { "check": 0, "stale": [], "max_age_0": 1, "alert": 0 }, "result": "pass" },
+    { "step": 11, "what": "clean up", "got": "both drill databases, their backups and their export are removed, and the databases are those from before", "result": "pass" }
+  ],
+  "not_tried": [
+    "the backup disk is absent",
+    "a check that waits for a running backup",
+    "a disk that hangs",
+    "a timer that fires at its time by itself"
+  ]
+}
