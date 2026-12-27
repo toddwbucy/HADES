@@ -306,6 +306,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- `scripts/verify_workspace_backup.py` gives the HADES CLI a random password on each
+  run in place of a fixed one. The private server it starts checks no password, so
+  the old value opened nothing.
+
 - The messages for a bad MCP clients file no longer repeat what the file holds,
   such as an unknown key, a wrong value or a `default_db` (s35). They name the file,
   the client or the entry's position, and the rule. The daemon writes them to its
