@@ -41,6 +41,15 @@ pub mod system;
 pub mod task;
 pub mod task_mgmt;
 pub mod tools;
+pub mod user;
+pub mod user_add;
+pub mod user_arango;
+pub mod user_list;
+pub mod user_remove;
+pub mod user_rotate;
+pub mod user_secrets;
+pub mod user_store;
+pub mod user_transfer;
 
 mod transport_limits;
 

@@ -1,5 +1,7 @@
 # ThinkPad workspace backup and recovery
 
+The nightly backups of the backend host are in [backend-backup-restore.md](backend-backup-restore.md).
+
 This procedure was validated on 2026-10-18 with ArangoDB 3.12.12-1 and HADES
 commit `15e2c9565a9c051ca8a2b17c625cc6005b3aa0fa`. It covers the local
 `Conveyance_KG` workspace. Adapt paths from the

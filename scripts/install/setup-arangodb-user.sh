@@ -7,7 +7,8 @@
 # databases, etc.) are managed by the operator in arangosh — this script
 # only creates the user and gives it admin-tool-shaped default grants
 # (rw on _system, rw default on new databases). The operator then tightens
-# specific databases via arangosh as needed.
+# specific databases via arangosh as needed. `hades user add` sets `none`
+# for this user on each database it makes for an MCP client.
 #
 # Idempotent: re-running is safe. If the user already exists, grants are
 # left untouched so operator-managed ACLs survive re-runs.
