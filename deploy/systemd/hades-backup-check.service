@@ -1,0 +1,43 @@
+# hades-backup-check: fails when a database has no fresh good backup (s33).
+# hades-backup-check.timer starts it each morning and after boot. It catches the
+# job that never ran: a disabled timer, a broken unit, a host that was off.
+#
+# It only reads the backup folder and ArangoDB's list of databases, so it has no
+# ReadWritePaths=. It has no RequiresMountsFor= either: with the backup disk
+# gone it must still run, fail and start the alert. Install: see
+# hades-backup.service.
+
+[Unit]
+Description=HADES backup freshness check
+Documentation=https://github.com/toddwbucy/HADES
+# Order only (s33), as in hades-backup.service. After a boot that follows a
+# missed night the catch-up backup starts at once and this check 20 minutes
+# after boot. Without the ordering it could run while the dump is still going
+# and call every database stale.
+After=arangodb3.service hades-backup.service
+OnFailure=hades-backup-alert@%n.service
+
+# No PrivateUsers= (s33): root would still be root inside, but the process would
+# hold no capabilities on the host, so root could no longer pass file modes, for
+# example on ArangoDB's socket, which root does not own.
+[Service]
+Type=oneshot
+# No EnvironmentFile= (s33): it would pass by the script's owner and mode check
+# of /etc/hades/backup.conf; see hades-backup.service.
+ExecStart=/usr/local/bin/hades-backup check
+UMask=0077
+# A oneshot has no time limit by default, and a hung check raises no alarm (s33).
+TimeoutStartSec=5min
+
+# As closed as the backup unit, and nothing here is writable (s33).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# The list of databases comes over ArangoDB's Unix socket (s33).
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-backup

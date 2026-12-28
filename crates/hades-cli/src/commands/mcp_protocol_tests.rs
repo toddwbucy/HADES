@@ -543,6 +543,65 @@ async fn modern_orient_reaches_dispatcher_once_with_startup_policy() {
 }
 
 #[tokio::test]
+async fn db_query_forwards_auto_or_exact_and_refuses_another_ranking() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (arguments, ranking) in [
+        (json!({"text": "t"}), "auto"),
+        (json!({"text": "t", "ranking": "auto"}), "auto"),
+        (json!({"text": "t", "ranking": "exact"}), "exact"),
+    ] {
+        call_tool(&router, 4, "db_query", arguments).await;
+        let calls = fake.calls();
+        assert_eq!(calls.last().unwrap().2["params"]["ranking"], ranking);
+    }
+    let value = call_tool(
+        &router,
+        5,
+        "db_query",
+        json!({"text": "t", "ranking": "index"}),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    let message = value["error"]["message"].as_str().unwrap();
+    for held in ["`auto`", "`exact`"] {
+        assert!(message.contains(held), "{message}");
+    }
+    assert!(directive_phrases(message).is_empty(), "{message}");
+    assert_eq!(fake.calls().len(), 3, "a refused value is never dispatched");
+}
+
+/// What the catalog says of `ranking` is fixed by the s32 plan, word for word.
+#[tokio::test]
+async fn db_query_describes_its_ranking() {
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (_, _, value) = post(
+        &router(ok_fake()),
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    let tools = value["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "db_query").unwrap();
+    assert!(
+        tool["description"].as_str().unwrap().ends_with(
+            " Vectors are ranked through a vector index where the database has one, \
+             and by exact scan otherwise."
+        ),
+        "{tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["ranking"]["description"],
+        "How the stored vectors are ranked. `auto` (the default) goes through the \
+         collection's vector index where one is ready, and reads every stored vector \
+         where none is. `exact` reads every stored vector: slower, and refused above \
+         100,000 vectors. An index answer can miss a row that `exact` returns. \
+         `ranking` in the response names which ran (`index` or `exact`) and \
+         `ranking_reason` says why."
+    );
+}
+
+#[tokio::test]
 async fn dispatcher_refusal_is_a_tool_error_with_envelope() {
     // A refusal from the service layer keeps its envelope intact.
     let fake = FakeDispatcher::replying(DaemonResponse::err(

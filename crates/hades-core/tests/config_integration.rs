@@ -72,9 +72,8 @@ fn load_fixture_hades_yaml() {
     assert!(config.gpu.enabled);
 
     // Vector index
-    assert_eq!(config.vector_index.default_n_probe, 10);
-    assert_eq!(config.vector_index.metric, "cosine");
-    assert!(config.vector_index.auto_n_lists);
+    assert_eq!(config.vector_index.min_vectors, 2_000);
+    assert_eq!(config.vector_index.probe_percent, 25);
 
     // Search
     assert_eq!(config.search.limit, 10);

@@ -49,6 +49,7 @@ Named code files and degraded code-enrichment overrides are refused at admission
 A documents-only profile skips the code portion of a mixed directory before any
 analyzer starts. The final result lists those paths in `disabled_by_profile.code`,
 preserves `unrouted` files and carries the same `profile_pin` as the parent job.
+Its `vector_index` reports each say `skipped`, `managed_database` (s32).
 Trees containing code enabled by the profile are refused until verified code
 ingestion is implemented. Parent admission uses the worker's shared discovery
 rules, including ignore files and shebangs, to reject such trees before contacting

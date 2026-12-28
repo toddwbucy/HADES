@@ -13,7 +13,7 @@ use super::user::{Admin, may_be_a_users_account};
 use super::user_add::{AddRequest, add, refusal};
 use super::user_arango::{
     Grant, Mark, SYSTEM, UserBackend, gives_access, grant_differences, mark_is_invalid,
-    mark_write_was_refused,
+    mark_is_known_unwritten,
 };
 use super::user_store::check_database_name;
 
@@ -278,8 +278,8 @@ fn disagreement(database: &str, owner: Option<&str>, from: Option<&str>, service
         None => "the files give it to no other user".into(),
     };
     format!(
-        "the mark of database '{database}' {says}, and {files}. Run hades user list to compare \
-         them. {way_out}"
+        "the mark of database '{database}' {says}, and {files}. Run hades user list to see \
+         what the files say. {way_out}"
     )
 }
 
@@ -287,18 +287,19 @@ fn disagreement(database: &str, owner: Option<&str>, from: Option<&str>, service
 ///
 /// The write can be refused every time, so "run it again" is not enough. The
 /// way back is open as long as the mark names the old owner, because it then
-/// writes no mark (s35).
-fn stopped_at_the_mark(request: &TransferRequest, plan: &Plan, refused: bool) -> String {
+/// writes no mark (s35). `unwritten` is whether the mark is known to be as it
+/// was.
+fn stopped_at_the_mark(request: &TransferRequest, plan: &Plan, unwritten: bool) -> String {
     let (database, to) = (&request.database, &request.to);
     let holds = format!("user '{to}' holds `rw` on database '{database}' now");
     let Some(from) = &plan.from else {
-        let mark = if refused { "does" } else { "may" };
+        let mark = if unwritten { "does" } else { "may" };
         return format!(
             "{holds}, and its mark {mark} not name '{to}' yet. No other user holds the database, \
              so there is no move to take back"
         );
     };
-    let mark = if refused {
+    let mark = if unwritten {
         format!("the mark and the clients file still name '{from}'")
     } else {
         format!("the clients file still names '{from}', and the mark names one of the two")
@@ -306,7 +307,7 @@ fn stopped_at_the_mark(request: &TransferRequest, plan: &Plan, refused: bool) ->
     let back = if plan.old_account.is_none() {
         format!("The ArangoDB account of '{from}' is gone, so the move cannot be taken back")
     } else {
-        let limit = if refused {
+        let limit = if unwritten {
             ""
         } else {
             ", unless the mark names the new owner already"
@@ -340,8 +341,8 @@ async fn steps<B: UserBackend>(
             ..plan.mark.clone()
         };
         if let Err(e) = arango.write_mark(database, &mark).await {
-            let refused = mark_write_was_refused(&e);
-            return Err(e.context(stopped_at_the_mark(request, plan, refused)));
+            let unwritten = mark_is_known_unwritten(&e);
+            return Err(e.context(stopped_at_the_mark(request, plan, unwritten)));
         }
     }
 
@@ -403,9 +404,18 @@ mod tests {
     /// A transfer to `desk` that must be refused: nothing was written, on the
     /// server or in the clients file, and the message says so.
     async fn refusal(fx: &Fx, database: &str) -> String {
+        refusal_of(fx, database, "desk").await
+    }
+
+    /// As [`refusal`], of `laptop_kb` to `to`.
+    async fn refusal_to(fx: &Fx, to: &str) -> String {
+        refusal_of(fx, "laptop_kb", to).await
+    }
+
+    async fn refusal_of(fx: &Fx, database: &str, to: &str) -> String {
         let clients = std::fs::read(fx.clients_file()).ok();
         let before = fx.arango.writes();
-        let e = fx.transfer(database, "desk").await.unwrap_err();
+        let e = fx.transfer(database, to).await.unwrap_err();
         let m = format!("{e:#}");
         assert_eq!(fx.arango.writes(), before, "{m}");
         assert_eq!(std::fs::read(fx.clients_file()).ok(), clients, "{m}");
@@ -698,6 +708,82 @@ mod tests {
         }
     }
 
+    /// A third user that gets in through `*` or `_system` gets an explicit
+    /// `none` on this one database, also when all the rest is done already.
+    #[tokio::test]
+    async fn a_transfer_shuts_out_a_user_whose_access_is_inherited() {
+        // `reader` holds `none` on `_system` and nothing on `*` until then.
+        let cases: [&[(&str, Grant)]; 5] = [
+            &[("*", Grant::Rw)],
+            &[("*", Grant::Ro)],
+            &[("_system", Grant::Rw)],
+            &[("_system", Grant::Ro)],
+            &[("_system", Grant::Ro), ("*", Grant::None)],
+        ];
+        for grants in cases {
+            for moved_before in [false, true] {
+                let fx = two_users().await;
+                fx.add_without_database("reader").await.unwrap();
+                if moved_before {
+                    fx.transfer("laptop_kb", "desk").await.unwrap();
+                }
+                for (on, grant) in grants {
+                    let stray = (*fx.arango).set_grant("reader", on, *grant);
+                    stray.await.unwrap();
+                }
+                let login = fx.password("reader");
+                let reaches = || (*fx.arango).login_works("reader", &login, "laptop_kb");
+                assert!(reaches().await.unwrap(), "{grants:?}");
+                fx.arango.clear();
+                let moved = fx.transfer("laptop_kb", "desk").await.unwrap();
+                assert!(moved.changed, "{grants:?}");
+                let writes = fx.arango.writes();
+                let closed = writes.iter().filter(|w| w.contains(" reader "));
+                let closed: Vec<_> = closed.collect();
+                assert_eq!(closed, ["set_grant reader laptop_kb none"], "{grants:?}");
+                assert!(!reaches().await.unwrap(), "{grants:?}");
+                for (on, grant) in grants {
+                    assert_eq!(fx.arango.grant("reader", on), *grant);
+                }
+                fx.assert_finished("desk", "laptop_kb");
+                // Nothing is left to do, though that grant is still there.
+                assert!(!fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+            }
+        }
+    }
+
+    /// Wherever the first run stops, the second one shuts `reader` out.
+    #[tokio::test]
+    async fn a_stopped_transfer_shuts_out_an_inherited_reader_on_the_second_run() {
+        let start = async || {
+            let fx = two_users().await;
+            fx.add_without_database("reader").await.unwrap();
+            let stray = (*fx.arango).set_grant("reader", "_system", Grant::Ro);
+            stray.await.unwrap();
+            fx.arango.clear();
+            fx
+        };
+        let clean = start().await;
+        clean.transfer("laptop_kb", "desk").await.unwrap();
+        for lost in [false, true] {
+            for stop in 1..=clean.arango.calls().len() {
+                let fx = start().await;
+                if lost {
+                    fx.arango.lose_answer_on(stop);
+                } else {
+                    fx.arango.fail_on(stop);
+                }
+                let first = fx.transfer("laptop_kb", "desk").await;
+                first.expect_err("the first run stops");
+                fx.transfer("laptop_kb", "desk")
+                    .await
+                    .unwrap_or_else(|e| panic!("second run after stop {stop}: {e:#}"));
+                assert_eq!(fx.arango.grant("reader", "laptop_kb"), Grant::None);
+                assert_eq!(fx.state("laptop_kb"), clean.state("laptop_kb"), "{stop}");
+            }
+        }
+    }
+
     /// The same command to the present owner takes a stopped transfer back.
     #[tokio::test]
     async fn a_stopped_transfer_can_be_taken_back() {
@@ -741,6 +827,50 @@ mod tests {
         assert!(!fx.arango.calls().contains(&"write_mark laptop_kb".into()));
         assert_eq!(fx.arango.grant("desk", "laptop_kb"), Grant::None);
         fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    /// Ruling 38: after a 5xx the mark may be written or not, and nobody is
+    /// stuck in either state.
+    #[tokio::test]
+    async fn a_server_error_at_the_mark_leaves_open_whom_it_names() {
+        for (status, stored) in [(500, false), (500, true), (502, true), (504, false)] {
+            let fx = two_users().await;
+            fx.arango
+                .answer_with("write_mark laptop_kb", status, stored);
+            let m = format!("{:#}", fx.transfer("laptop_kb", "desk").await.unwrap_err());
+            assert_eq!(fx.arango.writes(), CLEAN_WRITES);
+            let want = "user 'desk' holds `rw` on database 'laptop_kb' now, and the clients file \
+                        still names 'laptop', and the mark names one of the two. To take the move \
+                        back, run `hades user transfer --db laptop_kb --to laptop`: it writes no \
+                        mark, unless the mark names the new owner already: ";
+            assert!(m.contains(want), "{status} {stored}: {m}");
+
+            fx.arango.allow_all();
+            if stored {
+                // The way back is not open, and the refusal names the way on.
+                let m = refusal_to(&fx, "laptop").await;
+                assert!(m.contains("If a transfer to 'desk' stopped, run that one"));
+                assert!(fx.transfer("laptop_kb", "desk").await.unwrap().changed);
+                fx.assert_finished("desk", "laptop_kb");
+            } else {
+                assert!(fx.transfer("laptop_kb", "laptop").await.unwrap().changed);
+                fx.assert_finished("laptop", "laptop_kb");
+                fx.transfer("laptop_kb", "desk").await.unwrap();
+                fx.assert_finished("desk", "laptop_kb");
+            }
+        }
+
+        // Nobody held the database.
+        for stored in [false, true] {
+            let fx = ownerless().await;
+            fx.add_without_database("desk").await.unwrap();
+            fx.arango.answer_with("write_mark laptop_kb", 500, stored);
+            let m = format!("{:#}", fx.transfer("laptop_kb", "desk").await.unwrap_err());
+            assert!(m.contains("its mark may not name 'desk' yet"), "{m}");
+            fx.arango.allow_all();
+            fx.transfer("laptop_kb", "desk").await.unwrap();
+            fx.assert_finished("desk", "laptop_kb");
+        }
     }
 
     /// The message names no way that is not there.

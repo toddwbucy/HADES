@@ -213,6 +213,29 @@ hades --db research ingest /path/to/paper.pdf
 hades --db research db query "context and memory" -c default -n 5
 ```
 
+A document's key comes from its path within the ingested directory (or `--root`),
+or from its file name when a file is named on its own. The extension and a
+one trailing version such as `v2` are dropped, and `.` and `/` become `_`, so
+`docs/plan.md` is `docs_plan`. When that is not a legal ArangoDB key, because the
+name holds a space, `&` or a non-English letter or is too long, those characters
+become `_` too and a short digest of the path is added: `notes/My File.pdf` is
+`notes_My_File__c455e3f3833c0ab6`. Ingesting the same tree again finds each
+document by this key and skips it when its content is unchanged. `--id` sets the
+key yourself: a trailing version is dropped and `.` and `/` become `_` there too,
+and the result must be legal.
+
+A name or `--id` ending in two touching versions, such as `ipv6v2.md`, was once
+stored with both dropped (`ip`) and is now stored as `ipv6`. A database that
+ingested such a file earlier keeps the old copy, which search still finds and
+which goes stale. Ingest the tree again, then list the documents with no recorded
+source. Rows another tool wrote can match too, so check each one before purging
+it. The purge removes its chunks, embeddings and figures as well:
+
+```bash
+hades --db research db aql 'FOR d IN documents FILTER d.source_path == null AND d.source_rel == null RETURN { id: d._id, text: LEFT(d.full_text, 80) }'
+hades --db research db purge documents/ip --force
+```
+
 For a code repository, use the repository root consistently:
 
 ```bash

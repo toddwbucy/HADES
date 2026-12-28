@@ -40,7 +40,8 @@ fn never_a_key(value: &str) -> Option<&'static str> {
     })
 }
 
-fn refuse(what: &'static str, value: &str, reason: &'static str) -> ArangoError {
+/// A refused value as it is shown back: escaped, and cut to [`SHOWN_CHARS`].
+pub(crate) fn shown(value: &str) -> String {
     let mut shown: String = value
         .chars()
         .take(SHOWN_CHARS)
@@ -49,9 +50,13 @@ fn refuse(what: &'static str, value: &str, reason: &'static str) -> ArangoError 
     if value.chars().nth(SHOWN_CHARS).is_some() {
         shown.push('\u{2026}');
     }
+    shown
+}
+
+fn refuse(what: &'static str, value: &str, reason: &'static str) -> ArangoError {
     ArangoError::InvalidSegment {
         what,
-        shown: shown.into(),
+        shown: shown(value).into(),
         reason,
     }
 }

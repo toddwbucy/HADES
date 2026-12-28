@@ -942,6 +942,49 @@ mod tests {
         );
     }
 
+    /// Building, forcing and dropping a vector index are writes (s32). A drop
+    /// has no command of its own: it happens only inside this one.
+    #[tokio::test]
+    async fn an_agent_session_cannot_build_force_or_drop_a_vector_index() {
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"force": true}),
+            serde_json::json!({"collection": "embeddings", "force": true}),
+        ] {
+            let request = serde_json::json!({"command": "db.create_index", "params": params});
+            let command: DaemonCommand = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(command.access_tier(), AccessTier::Admin);
+
+            let payload = serde_json::to_vec(&request).unwrap();
+            // The provisioning policy permits this very database, so it is the
+            // tier that refuses and not the database bound.
+            let provisioning = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+                database_prefixes: vec!["fixture".to_string()],
+                ingest_roots: vec![std::env::temp_dir()],
+            });
+            for policy in [ConnectionPolicy::agent_only(), provisioning] {
+                let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+                let resp = handle_request(
+                    &mock.pool,
+                    &config,
+                    policy,
+                    &payload,
+                    Duration::from_secs(5),
+                )
+                .await;
+                assert!(!resp.success, "{request}");
+                assert_eq!(resp.error_code.as_deref(), Some("ACCESS_DENIED"));
+                assert!(
+                    mock.events.try_recv().is_err(),
+                    "rejected command reached database mock"
+                );
+            }
+        }
+    }
+
     // ── Provisioning limits ─────────────────────────────────────────────
 
     #[test]
