@@ -16,7 +16,7 @@ context for the whole session, so the surface has to earn its size.
 | tool | what it does |
 |---|---|
 | `orient` | collections, counts, shape of a database |
-| `db_query` | semantic search — **embeds the query, needs the embedder** |
+| `db_query` | semantic search — **embeds the query, needs the embedder**. Ranks through a vector index where one is ready, by exact scan otherwise |
 | `db_get` / `db_list` / `db_count` | document access |
 | `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
@@ -186,6 +186,10 @@ Each client has its own entry in the clients file: a name, a tier and the
 SHA-256 of its bearer token. The file never holds a token, so a copy of it
 grants nothing.
 
+[`hades user`](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+writes the entry of a client that has its own ArangoDB account. An entry
+without one is written by hand, as here.
+
 ```yaml
 clients:
   - name: laptop
@@ -219,6 +223,14 @@ given `--mcp-db-prefix` and `--mcp-ingest-root` (see
   agents.
 - A name is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, starting with a
   letter or digit. Names and hashes are unique. An unknown field is an error.
+- An error about the file does not repeat what the file holds, other than names
+  that follow the rule above. It names the file and the client, or `entry N`
+  (counted from 1) when the entry has no valid name. For a file that is no client
+  list it gives the line and the column where it can.
+- A token has its place in no field of this file: `token_sha256` takes its hash.
+  A token typed on another line is not always caught. As a `default_db` it can be a
+  valid database name. It then loads, `hades user list` shows it as one, and the
+  daemon's log can show it too.
 - Each tool call logs one `mcp tool call` line with `caller=<name>`, and every
   log line of the request carries the name in its `request` span.
 
@@ -256,7 +268,17 @@ printf '%s\n' "$t" > ~/.config/hades/<client>-token && chmod 600 ~/.config/hades
 
 Give the client its token and keep only the hash on the server. The file is
 read at startup: restart the daemon to add a client, and delete an entry to
-revoke one. To revoke a user that has agents, delete the entries of its agents too,
+revoke one. For a client with an account, `hades user add` and
+`hades user remove` do both, and the restart is still yours.
+
+`hades user` rewrites the file whole. It keeps the other entries and no comment.
+It refuses the file when another user than the one who runs it owns the file or the
+folder that holds it, or when the group or others can write either. So
+`sudo hades user` refuses the file in an operator's own `~/.config/hades` that the
+example above names, and leaves it as it is. The layout it takes is in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+
+To revoke a user that has agents by hand, delete the entries of its agents too,
 or the daemon does not start ([Agent entries](#agent-entries)).
 
 #### Agent entries
@@ -339,6 +361,11 @@ account instead of the daemon's shared login, and it holds one database, its
 `default_db`. ArangoDB's grants are then what keeps it inside that database, and
 HADES checks the same thing before any login is used.
 
+`hades user add` makes all of it: the account, the database, the password file and
+the entry. `hades user` also lists, transfers, rotates and removes. The steps are in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+This section says what the daemon does with the result.
+
 **A user's [agents](#agent-entries) log in as that same account.** ArangoDB cannot
 tell an agent's call from its user's, and the account has `rw` on the whole
 database. So in this build HADES's own checks are the only wall between an agent and
@@ -379,11 +406,13 @@ These rules are checked at startup, and an error names the client:
 The clients file never holds a password. Each account has its own file,
 `<dir>/<arango_user>.password`, and the daemon takes the folder from
 `--mcp-users-dir` or `HADES_MCP_USERS_DIR`. A relative path stops startup,
-because it would name a different folder from each working directory. Make each
-file root-owned, group `hades`, mode 0640, in a folder that is also root-owned,
-group `hades`, and of mode 0750. The content is the password. One
-trailing newline is removed, and everything else is part of the password. An agent
-entry has no file: it gets its user's login.
+because it would name a different folder from each working directory. The operator
+makes the folder once: root-owned, group `hades`, mode 0750 (the layout is in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+`hades user`, run as root, writes each file into it: root-owned, with the folder's
+group, mode 0640. The content is the password. One trailing newline is removed, and
+everything else is part of the password. An agent entry has no file: it gets its
+user's login.
 
 The daemon reads every file once, before the listener opens. It refuses to start
 when:
@@ -395,15 +424,16 @@ when:
 - the file holds no password
 
 Each refusal names the client, and each one about a file names its path. None of
-them shows the content. The daemon checks nothing else about the file: its owner
-and group, its group permissions, and the folder's owner, group and mode are
-yours to get right.
+them shows the content. The daemon checks nothing else about the file: not its owner
+and group, not its group permissions, and not the folder's owner, group and mode.
+`hades user` checks the folder's owner and mode each time it runs.
 
 Startup does not log in to ArangoDB. A wrong password, or a missing `rw` on the
 account's own database, shows on the client's first call, not at startup.
-Nothing in HADES checks the `none` grants or looks for extra grants
+The daemon does not check the `none` grants or look for extra grants
 ([below](#what-the-account-needs-in-arangodb)), so a call that succeeds does not
-show that they are right. [Check them yourself](#check-the-grants). Restart the daemon after changing a password.
+show that they are right. `hades user list` does [check them](#check-the-grants).
+Restart the daemon after changing a password.
 
 With `--mcp-require-accounts`, an entry with neither an `arango_user` nor an
 `agent_of` stops startup.
@@ -479,7 +509,8 @@ of its agents (the daemon does not start while one is left), and restart, and
 HADES serves the database again to clients on the shared login if it is listed in
 `--mcp-dbs`, matches a prefix, is `HADES_DATABASE` or is another entry's
 `default_db`. Only the ArangoDB grant then stands. Give a client's database a name
-that is in none of those places.
+that is in none of those places. `hades user remove` removes the entry and leaves
+the database and that grant.
 
 #### What this does not cover
 
@@ -491,28 +522,47 @@ opening a database that an account client owns. The explicit `none` grant for
 
 #### What the account needs in ArangoDB
 
+`hades user add` sets these grants:
+
 - `rw` on its own database.
 - `none` on `_system`.
 - No other grant.
 - On that database, an explicit `none` for the shared `hades` account. `rw` on
   `_system` reaches every database that has no explicit grant.
 
-An operator sets these on ArangoDB's own socket, because both proxies refuse
-`/_api/user`.
+It runs as root against ArangoDB's own socket, because both proxies refuse
+`/_api/user` ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+It refuses a socket that the config names as a route, before it reads the root
+password, unless that is `/run/arangodb3/arangodb.sock`.
+It sets the shared account's `none` before it makes the database, so there is no
+moment at which that account can open it. A grant that is wrong later is put right
+by setting it (`PUT /_api/user/<account>/database/<database>`). Removing the shared
+account's grant instead would give that account full access through `_system`.
 
-Create the database as ArangoDB's `root`, not as `hades`. ArangoDB gives the
-login that creates a database `rw` on it, so after `hades db create-database` the
-`hades` login holds `rw` there until you replace that grant with `none`.
+The command makes the database as ArangoDB's `root` and never takes over one that
+exists. ArangoDB gives the login that creates a database `rw` on it, so a database
+made with `hades db create-database` is open to the `hades` login.
 
 The grants bind only while ArangoDB's `server.authentication` and
 `server.authentication-unix-sockets` are both on
 ([Proxy-only ArangoDB](../deploy/systemd/README.md#proxy-only-arangodb)). With
 either off, a login on the socket is not held to them.
 
+#### The mark
+
+Each database that `hades user add` makes holds one document, `hades_user_mark/mark`.
+It has the `setup_id` of the setup that made the database, the `owner` (the user's
+name, or null when no user owns it) and `made_at`. `hades user transfer` moves a
+database only when a file of the command names it and the mark agrees with that
+file. The mark alone proves nothing, because the user holds `rw` on the database
+and can rewrite it. It gives no access either: the grants decide that.
+
 #### Check the grants
 
-Run this on ArangoDB's own socket after you set the grants, and again after you
-change one. `curl` asks for each password, so none is on the command line.
+`hades user list` compares the grants of every client that has an account with the
+list above, tries each login on its own database, and exits non-zero when something
+differs. To ask ArangoDB yourself, run this on its own socket. `curl` asks for each
+password, so none is on the command line.
 
 First read what is configured, as ArangoDB's `root`:
 
@@ -545,6 +595,78 @@ endpoint serves on the shared login. A wrong password also answers 401, so a
 refusal counts only when the same login and password got the 200. If a refusal
 line answers 200, the grant is wrong or authentication is off.
 
+**Without a password prompt.** `scripts/arango_login.py` reads each password from
+a file that others cannot read. Run it as root. The root password file and the
+users folder are closed to an ordinary login. Its `get` mode reads the configured
+grants. The root password file is one that you make, with mode 0600:
+
+```bash
+python3 -I scripts/arango_login.py get --user root --password-file <root-password-file> \
+  --path '/_api/user/hades/database?full=true'
+```
+
+Its `wall` mode tries the wall, as root too. Each account has its password file in
+the users folder. This example needs `reader` to have an account and a database
+`reader_kb` too:
+
+```bash
+python3 -I scripts/arango_login.py wall \
+  --socket direct=/run/arangodb3/arangodb.sock \
+  --login laptop=/etc/hades/users/laptop.password=laptop_kb \
+  --login reader=/etc/hades/users/reader.password=reader_kb
+```
+
+Each login must get 200 on its own database, and 401 or 403 on each other listed
+one. A refusal by a proxy does not count, and a login that fails on its own
+database fails all its rows on that socket. Give `--socket` once more for each
+proxy socket. It exits 0 only when every row passes.
+
+`wall` does not try `_system`, or any database that no `--login` names. Try those
+with `get --status-only` and the account's own password file.
+
+#### Check the wall over MCP
+
+`scripts/check_mcp_account_wall.py` asks the endpoint itself, with each client's
+token:
+
+```bash
+python3 scripts/check_mcp_account_wall.py --url https://<lan-ip>:10443/mcp \
+  --ca-file <endpoint-certificate> \
+  --client laptop=laptop_kb=<laptop-token-file> \
+  --client reader=reader_kb=<reader-token-file>
+```
+
+Here `reader` has an account and a database too. A token file must give group and
+others no read permission. After it connects, the script calls two tools only,
+`orient` and `db_collections`. It writes nothing and runs no embedding.
+
+For each client, a call with no database and a call that names its own database
+must be served from that database. Both tools must refuse each other client's
+database. Only this text counts as a refusal:
+
+```text
+database '<another-db>' is not held for this client (held: <own-db>)
+```
+
+HADES says it only to a client that has an account. Any other error fails the
+check, and so does an answer.
+
+- `--also-refused <db> ...` adds databases that every client must be refused. With
+  it, one client is enough.
+- `--expect-empty <name> ...` also requires that the client's database holds no
+  documents, apart from HADES's own collections. The list must show at least one
+  collection whose name starts with `hades_`. A list without one fails, because it
+  does not show that the database was read.
+- `--retired-token-file <file> ...` requires a 401 for each token that must no
+  longer work.
+
+The report holds no URL, path or token. The exit code is 0 for a pass, 1 for a
+failed check and 2 for a bad argument or file.
+
+The script presents no [client certificate](#client-certificates). The entry of
+each token it uses must list no `cert_sha256`, and
+`--mcp-require-client-certs` must be off.
+
 #### Check an account client
 
 This check creates no database and writes nothing. It uses the example entries of
@@ -558,7 +680,7 @@ With the token of `laptop`:
 1. `db_collections {}` succeeds, and its `data.database` is `laptop_kb`. This
    call logs in to ArangoDB, so it also shows that the password works and that
    the account can read `laptop_kb`. It does not show `rw`. A new database lists
-   no collections, which is a pass.
+   its collections with no documents, apart from HADES's own.
 2. `db_collections {"db":"<another-db>"}` is refused with
    `database '<another-db>' is not held for this client (held: laptop_kb)`.
 
@@ -625,9 +747,15 @@ read as "lists none". To list no certificate, leave the key out.
 
 #### Make a client certificate
 
-Each certificate signs itself. There is no certificate authority. These commands
-make one for the entry `laptop` and print its fingerprint (they were run with
-OpenSSL 4.1.1):
+Each certificate signs itself. There is no certificate authority.
+
+For a client with its own ArangoDB account, `hades user add --identity-dir` and
+`hades user rotate --identity-dir` make the certificate, its key, a token and the
+identity folder below, and write the entry. The steps are in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+
+For an entry that is written by hand, these commands make one for the entry
+`laptop` and print its fingerprint (they were run with OpenSSL 4.1.1):
 
 ```bash
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -694,9 +822,10 @@ and the endpoint does not compare it with the date inside the certificate. From
 with the client's name, the fingerprint and the days left. The endpoint keeps
 accepting a certificate past its date until you rotate it. An entry with no
 `cert_not_after` gets no warning. A daemon that keeps running logs nothing when
-the date passes. To revoke a certificate, remove its entry from the clients file
-(with the entries of its agents, if it is a user that has any), or list a new
-certificate in its place, and restart the daemon.
+the date passes. For a client with an account, `hades user list` shows the days left,
+and exits non-zero once the date is past. To revoke a certificate, remove its entry
+from the clients file (with the entries of its agents, if it is a user that has any),
+or list a new certificate in its place, and restart the daemon.
 
 #### The three modes
 
@@ -717,16 +846,19 @@ have been made for HADES: a Claude Code that already carries one can offer it he
 too. List that certificate on the client's entry, or stop the client presenting it.
 
 With `--mcp-require-client-certs`, an entry without a `cert_sha256` stops startup,
-an agent entry included, and the error names the client.
+an agent entry included, and the error names the client. `hades user add --token-file` and
+`hades user transfer --new` write an entry without one. Before the restart, give that
+user a certificate with `hades user rotate --identity-dir`.
 `HADES_MCP_REQUIRE_CLIENT_CERTS` sets the flag from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
 `y`, `yes`, `t`, `true`, `on` and `1` turn it on, `n`, `no`, `f`, `false`, `off`
 and `0` turn it off, case does not matter, and any other value stops startup. It
 also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
 (even to `false`) stops the daemon at startup.
 
-`scripts/check_mcp_workflow.py` and `scripts/check_retrieval_eval.py` present no
-certificate. The entry whose token they use must list no `cert_sha256`, and the
-flag must stay off, until the scripts can present one.
+`scripts/check_mcp_workflow.py`, `scripts/check_retrieval_eval.py` and
+`scripts/check_mcp_account_wall.py` present no certificate. Each entry whose token
+they use must list no `cert_sha256`, and the flag must stay off, until the scripts
+can present one.
 
 #### What a refused client sees
 
@@ -808,7 +940,10 @@ because its token and certificate work until that restart.
 passed on the spare entry. For the entry `laptop`:
 
 1. Make its certificate and carry the identity folder to the client. Do not set
-   the client up to present it yet.
+   the client up to present it yet. For a client with an account, one command makes
+   the folder and does the listing of step 2:
+   `hades user rotate laptop --identity-dir <folder>`. It also makes a new token, so
+   from the restart the client needs the token in that folder too.
 2. List its `cert_sha256` on its entry and restart the daemon. The startup line
    reads `optional, N listed`, and N is one higher than before. From this restart
    the client is refused until it presents the certificate.
@@ -852,7 +987,10 @@ opens the databases that login serves.
 
 #### Rotate or revoke
 
-To rotate by hand:
+For a client with an account, `hades user rotate --identity-dir` does steps 1 and 2
+in one save ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+It refuses a new token alone for an entry that lists a certificate. To rotate by
+hand:
 
 1. Make a new certificate and a new token, in a new identity folder.
 2. Replace `token_sha256`, `cert_sha256` and `cert_not_after` in the entry.
@@ -1010,13 +1148,27 @@ Verify from the machine that will actually connect, never from the host.
 launches Claude Code (for example your shell profile):
 `export NODE_EXTRA_CA_CERTS=~/.config/hades/<host>-mcp.crt`.
 
+Keep the client's token in a file of mode 0600, and copy
+`deploy/client/hades-mcp-headers` to the client with mode 0700. Claude Code can
+run that helper as its `headersHelper`, to get the `Authorization` header when it
+connects. Give both paths in full:
+
 ```bash
-claude mcp add --transport http hades https://<lan-ip>:10443/mcp \
-  --header "Authorization: Bearer <this-client-token>"
+claude mcp add-json hades '{"type":"http","url":"https://<lan-ip>:10443/mcp","headersHelper":"<full-path>/hades-mcp-headers <full-path>/mcp.token"}' --scope user
 ```
 
-Caution: the token on this command line ends up in your shell history and in
-Claude Code's own config file.
+If an entry named `hades` is there already, remove it first. This replaces the
+`--header` form, because `--header` puts the token on a command line and in Claude
+Code's settings file.
+
+The helper needs `sh`, `find` and `cat`. It refuses a token file that group or
+others have any permission on, or that holds more than one line. It then prints a
+reason on standard error and exits 1.
+
+The command above follows Claude Code's documentation. This repository has no
+record of a run of it against this endpoint, and some versions of Claude Code are
+reported not to send the helper's header. So make one tool call after you register
+it, and look for the `mcp tool call` line with the client's name.
 
 ## Protocol, Origin and shutdown behavior
 
@@ -1467,3 +1619,19 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### The vector index step of a tree ingest (s32)
+
+An `ingest_start` job over a directory ends by applying the vector index rule to each
+vector collection. The step runs in the ingest's own process, with the database login
+the ingest itself uses. `ingest_status` returns its reports at
+`result.data.vector_index`. A failed build does not fail the job. A job that is
+stopped during this step, by the six-hour job time limit or a daemon shutdown, is
+recorded as `failed` with no result, although its rows are stored. On a database
+that is not managed, running the ingest again skips the unchanged files and applies the
+rule. On a managed one a file that is already stored fails with `source already exists`
+unless the call sets `force`, which ingests it again, and the step answers `skipped`
+(`managed_database`). This step is the only way an MCP
+client changes an index: `db.create_index` is Admin tier and has no tool. The fields and outcomes are in
+[the daemon protocol](daemon-protocol.md#the-vector-index-step-of-a-tree-ingest-s32),
+and the rule is in [the deployment notes](../deploy/systemd/README.md#vector-index).

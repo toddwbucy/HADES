@@ -164,7 +164,7 @@ const TABLE: &[Row] = &[
     ),
     (
         "db.create_index",
-        r#"{"collection":"c","dimension":1}"#,
+        r#"{"collection":"c","force":true}"#,
         AccessTier::Admin,
         WriteScope::Other,
     ),

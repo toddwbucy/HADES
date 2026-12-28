@@ -217,7 +217,7 @@
     "name": "db_lookup"
   },
   {
-    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection.",
+    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -257,6 +257,13 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "ranking": {
+          "description": "How the stored vectors are ranked. `auto` (the default) goes through the collection's vector index where one is ready, and reads every stored vector where none is. `exact` reads every stored vector: slower, and refused above 100,000 vectors. An index answer can miss a row that `exact` returns. `ranking` in the response names which ran (`index` or `exact`) and `ranking_reason` says why.",
+          "type": [
+            "string",
             "null"
           ]
         },

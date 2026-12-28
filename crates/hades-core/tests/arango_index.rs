@@ -2,7 +2,7 @@
 //! makes missing prerequisites fail. Each test creates and drops its own database.
 
 mod common;
-use hades_core::db::index::{self, VectorMetric};
+use hades_core::db::index::{self, VectorIndexSpec, VectorMetric};
 use tracing::warn;
 
 #[tokio::test]
@@ -65,11 +65,16 @@ async fn test_create_and_drop_vector_index() {
     let idx = match index::create_vector_index(
         &pool,
         &col_name,
-        "embedding",
-        128,
-        Some(1), // explicit nLists for small collection
-        10,
-        VectorMetric::Cosine,
+        &VectorIndexSpec {
+            name: None,
+            field: "embedding",
+            dimension: 128,
+            n_lists: 1, // one list for a small collection
+            default_n_probe: 10,
+            metric: VectorMetric::Cosine,
+            in_background: false,
+            request_timeout: None,
+        },
     )
     .await
     {

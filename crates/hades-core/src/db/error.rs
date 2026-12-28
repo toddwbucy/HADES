@@ -103,6 +103,15 @@ impl ArangoError {
     pub fn is_not_found(&self) -> bool {
         self.kind() == ArangoErrorKind::NotFound
     }
+
+    /// True when the server did not answer within the client's own deadline.
+    /// The request may still be running there, which is why it is told apart
+    /// from a refusal (s32).
+    pub fn is_request_timeout(&self) -> bool {
+        // The transport's own text, from `ArangoClient::request_raw`. A response
+        // body that stalls has another text: the server had answered by then.
+        matches!(self, Self::Request(message) if message.starts_with("request timed out"))
+    }
 }
 
 /// Which of the two proxy routes a client serves (spec s12b 2.5).
