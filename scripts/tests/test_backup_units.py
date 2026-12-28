@@ -10,7 +10,8 @@ from backup_fakes import load_tool  # noqa: E402
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "systemd"
 SERVICES = ("hades-backup.service", "hades-backup-check.service", "hades-backup-alert@.service")
-UNITS = SERVICES + ("hades-backup.timer", "hades-backup-check.timer")
+UNITS = SERVICES + ("hades-backup.timer", "hades-backup-check.timer",
+                    "hades-backup-metrics.service", "hades-backup-metrics.timer")
 # Design section 8. HADES_BACKUP_NOTIFY is the thirteenth, and has no default.
 SETTINGS = ("DIR", "SOCKET", "USER", "PASSWORD_FILE", "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_GONE_DAYS",
             "MAX_AGE_HOURS", "MIN_FREE_GIB", "REQUIRE_MOUNT", "EXPORT_VECTORS", "DUMP_TIMEOUT_MIN")
@@ -153,11 +154,12 @@ class BackupUnitsTest(unittest.TestCase):
                 # A fixed message: a failure must not print the line.
                 self.assertFalse(re.search(r"PASSWORD=\s*\S", line), f"{name} line {number}")
 
-    def test_the_units_run_these_three_commands_and_nothing_else(self):
+    def test_the_units_run_these_four_commands_and_nothing_else(self):
         commands = [line for name in UNITS for line in lines(name) if line.startswith("Exec")]
         self.assertEqual(commands, ["ExecStart=/usr/local/bin/hades-backup run",
                                     "ExecStart=/usr/local/bin/hades-backup check",
-                                    "ExecStart=/usr/local/bin/hades-backup alert %i"])
+                                    "ExecStart=/usr/local/bin/hades-backup alert %i",
+                                    "ExecStart=/usr/local/bin/hades-backup-metrics"])
 
 
 if __name__ == "__main__":

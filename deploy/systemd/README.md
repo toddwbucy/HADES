@@ -22,6 +22,9 @@ environment at execution time.
 | `hades-backup-check.service` | `/etc/systemd/system/` | fails when a database has no fresh good backup |
 | `hades-backup-check.timer` | `/etc/systemd/system/` | starts the check each morning and after a boot; enable it last |
 | `hades-backup-alert@.service` | `/etc/systemd/system/` | reports a failed backup or check |
+| `hades-backup-metrics` | `/usr/local/bin/`, on the backend host | writes the state of the backups for a Prometheus node exporter |
+| `hades-backup-metrics.service`, `.timer` | `/etc/systemd/system/` | start it every 15 minutes |
+| `hades-backup-metrics.conf` | `metrics.conf` in `hades-backup.service.d/` and `hades-backup-check.service.d/` | starts it after each backup and check |
 | `backup.conf.example` | `/etc/hades/backup.conf` | backup folder, retention, notify command; no secret |
 
 ```bash
