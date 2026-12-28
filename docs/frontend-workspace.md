@@ -143,8 +143,11 @@ as one closed row with its own name and the reason.
 
 The file belongs to you or to root, and nobody else can write it (mode 0644 or
 stricter). Others may read it. The same holds for the folder that it is in, also when
-the file is absent: whoever can write the folder can take the file away. If the folder
-does not exist, that is a first run without settings. An empty file and a list without a
+the file is absent: whoever can write the folder can take the file away. The file, or a
+folder on the way to it, can be a link. Then the folder that holds the link must be as
+safe, because whoever can write it chooses the file, and a link that leads nowhere stops
+the run. Other folders on the way are not checked. If the folder of the file does not
+exist, that is a first run without settings. An empty file and a list without a
 value stop the run. If no folder is private, write `private: []`.
 
 How an entry is written:
@@ -280,6 +283,10 @@ the map all the same, and so does what is inside a folder that is closed now. Th
 decides that by the names in the map, because it cannot look into the folder. If you
 renamed a private folder inside a folder that you have no right to enter, the run cannot
 know, and the old name stays in the map until a run can read that folder.
+
+The same holds when you moved a folder into a private one, and a new folder at its old
+place cannot be read. The run does not look inside private folders, so the old names stay
+on the map until the new folder can be read.
 
 ### Files that the command opens
 
