@@ -1218,6 +1218,7 @@ impl UserCli {
             .iter()
             .map(|(name, tier, database)| {
                 json!({"name":name, "tier":tier, "arango_user":name, "database":database,
+                    "cert_sha256":null, "cert_not_after":null, "cert_days_left":null,
                     "differs":[]})
             })
             .collect();
