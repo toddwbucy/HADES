@@ -1893,12 +1893,18 @@ mod tests {
                 ("real/inner/file/deeper", "is not a folder"),
             ] {
                 let error = refusal(root, &on(list, entry));
-                let place = format!("entry 2 of {list} ('{entry}')");
+                let place = match list {
+                    "private" => "entry 2 of private: ".to_owned(),
+                    _ => format!("entry 2 of closed ('{entry}'): "),
+                };
                 assert!(error.contains(&place) && error.contains(why), "{error}");
+                // A private name goes into no message.
+                let named = error.contains('\'');
+                assert_eq!(named, list == "closed", "{error}");
             }
         }
         // The message shows the entry as the file must write it.
-        let error = refusal(root, &on("private", "[old]"));
+        let error = refusal(root, &on("closed", "[old]"));
         assert!(error.contains(r"'\[old\]'"), "{error}");
         // An open entry that names nothing opens nothing.
         let settings = Settings {
@@ -2297,7 +2303,7 @@ mod tests {
             ..Settings::default()
         };
         let error = refusal(dir.path(), &settings);
-        assert!(error.contains("'secret' is not there"), "{error}");
+        assert!(error.contains("part 1 of its path is not there"), "{error}");
     }
 
     #[test]
