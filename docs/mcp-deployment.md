@@ -23,6 +23,7 @@ context for the whole session, so the surface has to earn its size.
 | `smell_report` | recorded code smells for a file |
 | `task_list` / `task_show` / `task_create` / `task_update` | kanban board |
 | `kg_create` / `kg_add_node` / `kg_add_edge` | create an authored graph and add nodes or links to processed documents |
+| `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map) |
 
 Every call is serialized to the daemon frame format and routed through the
 same parse/authorize/dispatch path the Unix socket uses, under an Agent ceiling
@@ -34,7 +35,8 @@ write authored graph rows in collections dedicated to the named graph. An edge
 may connect authored nodes to existing `documents` or `codebase_files` rows.
 `ingest_start` still rewrites the rows and edges its source files own; it does
 not replace authored rows. An authored edge can become dangling if an ingested
-endpoint is later deleted. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+endpoint is later deleted. `home_apply` writes only the three collections of the
+home map. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 
 ### Create and extend a graph over MCP
@@ -353,15 +355,59 @@ holds no database gets `this client holds no database` for every call.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The six provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
-`kg_add_node`, `kg_add_edge` and `reading_propose`) need `tier: provision` and
-land only in the client's own database. A call that names another database gets
+The seven provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
+`kg_add_node`, `kg_add_edge`, `reading_propose` and `home_apply`) need
+`tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `provisioning writes land only in this client's own database '{own}'; '{name}' is not it`.
 A `tier: provision` client still needs the endpoint started with provisioning
 on, as above, even though the prefix does not apply to this client.
 `ingest_start` still reads only from the ingest roots. A `tier: read` client
 with an account can still write tasks into its own database.
+
+#### The home map
+
+`home_list` and `home_apply` read and write the map of a client's home folder:
+one row for each folder and file, with names, sizes and times and no file
+content. The map is in the client's own database.
+
+- `home_list` works for either tier.
+- `home_apply` needs `tier: provision` on the client's entry, and an endpoint
+  started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
+  `tier: read` client is stopped by its tier, with an account or without one.
+- A client without an account that gets past its tier is refused with
+  `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
+
+A new database has no collections for the map. Both calls then fail with
+`NOT_FOUND` and a message that starts with
+`this database holds no home map collections`. No MCP operation makes them. For a
+new user, `hades user add` takes the file with `--schema`, in place of its built-in
+schema for code. For a database that exists, an operator applies the schema file on
+the backend host, from a checkout of this repository, logged in as that user's own
+account:
+
+```bash
+read -rs ARANGO_PASSWORD && export ARANGO_PASSWORD   # the password of laptop
+ARANGO_USERNAME=laptop hades --db laptop_kb schema apply config/schemas/home.yaml
+unset ARANGO_PASSWORD
+```
+
+The shared `hades` login cannot do this: it must hold `none` on that database
+([below](#what-the-account-needs-in-arangodb)).
+
+The command refuses a database that is in use. That means one of these
+collections already holds a row: `documents`, `chunks`, `embeddings`,
+`home_folders`, `home_files`, `home_choices`, `home_contains_edges` or
+`home_reading_edges`. The refusal names the collection. Rows in the `codebase_*`
+collections do not count, so a database that holds only ingested code needs
+nothing more. For a database that is in use, add `--force`. Collections and
+graphs that exist are then kept, a missing lookup index is added, and no document
+outside `hades_schema` is written. In `hades_schema`, the rows of this file replace
+those with the same key, with or without `--force`. The `relation_order` of a
+schema applied before is one of them.
+
+The two map relations are not in the file's `relation_order`, so a graph load
+and training do not see the map.
 
 #### A database a client owns is closed to the others
 
@@ -655,10 +701,48 @@ Keep one folder for each client, its identity folder:
 | `client.token` | its bearer token |
 | `endpoint.crt` | a copy of the endpoint's certificate |
 
-These are the names the front end is designed to read. It does not read them
-yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
+These are the names the front end is designed to read. `hades-viewer map` reads
+`client.token` and `endpoint.crt`, and it does not read `client.crt` and
+`client.key` yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
 `endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
 it cannot check these modes.
+
+#### A user for `hades-viewer map`
+
+`hades-viewer map` presents no client certificate yet. A user made with
+`--identity-dir` has one in its entry, so its token alone gets a 401. Until the mapper
+can present it, make the mapper's user with `--token-file` and put its folder together
+by hand:
+
+1. On the backend host, in a folder that only root can write, and with the variables of
+   [the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+   set, add the user with the schema file of the map. The path is from a checkout of this
+   repository:
+
+   ```sh
+   hades user add laptop --db laptop_kb --tier provision \
+     --schema <checkout>/config/schemas/home.yaml --token-file ./laptop.token
+   ```
+
+2. Restart the daemon. It needs provisioning on, and `--mcp-require-client-certs` off,
+   because that flag refuses to start with an entry without a certificate.
+3. On the client, make the folder and put two files in it: the token as `client.token`,
+   and a copy of the endpoint's certificate, the file that `--mcp-tls-cert` names, as
+   `endpoint.crt`. Never copy its key. Carry both over a connection that nobody else can
+   read. They must belong to the user who runs the mapper, or to root:
+
+   ```sh
+   install -d -m 0700 <identity-folder>
+   install -m 0600 <carried-token> <identity-folder>/client.token
+   install -m 0644 <carried-certificate> <identity-folder>/endpoint.crt
+   ```
+
+4. Delete the carried copies and the token file on the backend host.
+5. Run `hades-viewer map` with `--identity-dir <identity-folder>` and `--dry-run`
+   ([Map the home folder](frontend-workspace.md#map-the-home-folder)).
+
+A user that already has a certificate cannot run the mapper until then: no command takes
+the certificate away, and `hades user rotate --token-file` is refused for it.
 
 #### What the endpoint checks
 
@@ -1180,19 +1264,21 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Seven tools are Provisioning tier: `create_database`, `db_schema_init`,
-`ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, and `reading_propose`
-(`DaemonCommand::access_tier`, `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All seven are
+Eight tools are Provisioning tier: `create_database`, `db_schema_init`,
+`ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
+and `home_apply` (`DaemonCommand::access_tier`,
+`crates/hades-core/src/dispatch.rs`).
+`ingest_status` is Agent tier, so any client may poll a job. All eight are
 advertised on every endpoint and authorized on none by default, so a client
-without provisioning gets `ACCESS_DENIED` naming what would have been permitted
+without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist.
 
 **Both flags are load-bearing, and both fail closed.**
 
 The rest of this section describes clients on the shared login. A client with
 its own database account is held to that database instead
-([Client accounts](#client-accounts-one-database-for-each-client)).
+([Client accounts](#client-accounts-one-database-for-each-client)). `home_apply`
+is only for such a client: on the shared login it is refused whatever the prefix.
 
 `--mcp-db-prefix` bounds every database a provisioning command may write:
 the one `create_database` creates, the one `db_schema_init` seeds or
@@ -1207,8 +1293,8 @@ server is reachable too, so choose a prefix nothing else uses.
 
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
-check) for all seven commands, against the database each one would actually
-write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
+check) for the seven commands other than `home.apply`, against the database each
+one would actually write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
 (#193). It is not read-only, though: `task_create` and `task_update` are Agent
 tier and still write Persephone tasks into any served database. So agents cannot resync such a database over MCP; they
@@ -1266,7 +1352,8 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants seven commands, not a promotion.
+Provisioning grants eight commands, `home.apply` among them only for a client with
+its own database account, and not a promotion.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the
 instance runs with `authentication = false`, the daemon can reach every database
@@ -1277,7 +1364,7 @@ provisioning on for anything you would mind a LAN client reaching.
 ## The embedder dependency
 
 `db_query` embeds the query before searching, so **semantic search fails
-without the embedder** while the other eleven tools keep working. The daemon
+without the embedder**. The tools that embed nothing keep working. The daemon
 starts fine without it and reports the failure per call, so a broken embedder
 looks like "search is broken" rather than "the endpoint is down".
 

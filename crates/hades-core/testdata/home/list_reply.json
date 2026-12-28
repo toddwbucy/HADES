@@ -1,0 +1,71 @@
+{
+  "revision": 4,
+  "rows": [
+    {
+      "_key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "kind": "folder",
+      "parent": "root",
+      "name": "café projects",
+      "path": "café projects",
+      "dev": "66306",
+      "ino": "1835021",
+      "btime": "2026-12-23T08:02:11.482915300Z",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "repo": true
+    },
+    {
+      "_key": "9d4c2b1a0f8e47d6b5a3928170f6e5d4",
+      "kind": "folder",
+      "parent": "root",
+      "name": ".cache",
+      "path": ".cache",
+      "dev": "66306",
+      "ino": "1835007",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "closed": "hidden",
+      "repo": false
+    },
+    {
+      "_key": "0a6f3b8c2e1d49f5a7c4b9e8d2f10563",
+      "kind": "file",
+      "parent": "root",
+      "name": "résumé link.pdf",
+      "path": "résumé link.pdf",
+      "dev": "66306",
+      "ino": "1835102",
+      "btime": "2026-12-22T17:40:00.000000000Z",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 31,
+      "mtime": "2026-12-22T17:40:00.000000000Z",
+      "ext": "pdf",
+      "route": "unrouted",
+      "state": "mapped",
+      "link": true
+    },
+    {
+      "_key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+      "kind": "file",
+      "parent": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "name": "my notes.md",
+      "path": "café projects/my notes.md",
+      "dev": "66306",
+      "ino": "1835044",
+      "first_seen": "2026-12-23T08:05:40.104233871Z",
+      "present": true,
+      "size": 2318,
+      "mtime": "2026-12-24T10:11:12.123456789Z",
+      "ext": "md",
+      "route": "document",
+      "state": "mapped",
+      "link": false
+    }
+  ],
+  "next": "files:5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+  "limits": {
+    "batch_ops": 2000,
+    "list_limit": 2000
+  }
+}
