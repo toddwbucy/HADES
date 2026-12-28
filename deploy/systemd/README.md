@@ -450,6 +450,10 @@ If the first run had made the token file or the identity folder, the second one 
 An `endpoint.crt` in the folder that is not a copy of the certificate given now is
 replaced. No other file there ever is.
 
+If the token file or the folder is gone, the second run makes a new pair, and the first
+one stops working at the next restart of the daemon. So do not carry the folder to the
+user's machine before the command has ended well.
+
 If the certificate fields of the new entry were changed by hand before the second run,
 that run leaves the entry as it is, finishes the setup and makes no token and no
 certificate. The report then shows the fields of the entry, with `token_file` and
@@ -714,6 +718,11 @@ too, and `identity_dir`, `cert_sha256` and `cert_not_after` say what was made. `
 means that the old secret may no longer work and that the new one may be lost. Run the
 same command again, then restart the daemon. If the message names a token file to delete,
 delete it first. A user whose setup is unfinished is refused.
+
+The password is changed before the identity folder is written. So a disk that is full or
+read-only, or a filesystem that keeps no modes, can stop the run with a new password and
+the old certificate. Repair the cause, run the same command again without `--password`,
+then restart the daemon.
 
 **Remove a user.**
 

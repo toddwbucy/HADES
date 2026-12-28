@@ -270,8 +270,15 @@ impl UsersDir {
     pub fn rotation_record(&self, name: &str) -> Result<Option<RotationRecord>> {
         check_name(name)?;
         let path = self.rotation_path(name);
+        // Every rotation of the user reads it, so a damaged one blocks them all.
         let record: Option<RotationRecord> =
-            read_record("rotation record", &path, ROTATION_FORMAT, self.me)?;
+            read_record("rotation record", &path, ROTATION_FORMAT, self.me).with_context(|| {
+                format!(
+                    "the rotation record {} cannot be used. If it is damaged, remove it by hand. \
+                     The folder of a rotation that stopped is then not used",
+                    path.display()
+                )
+            })?;
         if let Some(record) = &record {
             anyhow::ensure!(
                 record.name == name,
@@ -1169,6 +1176,8 @@ mod tests {
             std::fs::write(&path, raw.replace(from, to)).unwrap();
             let m = format!("{:#}", users.rotation_record("laptop").unwrap_err());
             assert!(m.contains("laptop.rotate.json") && m.contains(want), "{m}");
+            // The record blocks every rotation of the user, so the way out is said.
+            assert!(m.contains("remove it by hand"), "{m}");
         }
         std::fs::write(&path, &raw).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o660)).unwrap();
