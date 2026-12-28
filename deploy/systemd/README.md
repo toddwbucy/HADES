@@ -240,7 +240,7 @@ one database at most. What the daemon does with them is in
 | `hades user add` | makes a user: the account, the database, the files |
 | `hades user list` | shows every user, and what differs from what ArangoDB holds |
 | `hades user transfer` | gives a user's database to another user |
-| `hades user rotate` | gives a user a new token, a new password, or both |
+| `hades user rotate` | gives a user a new token, or a new certificate with its token. Also a new password |
 | `hades user remove` | deletes a user. Its database stays |
 
 These are manual steps. They are CLI commands only: the daemon and the MCP endpoint
@@ -353,6 +353,9 @@ export HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
 export HADES_MCP_USERS_DIR=/etc/hades/users
 ```
 
+This makes a token alone. To give the client a certificate too, see
+**A user with a client certificate** below.
+
 - The name is the client's name and the account's name. It is 1 to 32 characters of
   `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. `root`, `hades` and the
   shared account are refused.
@@ -378,7 +381,7 @@ It makes these, in this order:
    ([The mark](../../docs/mcp-deployment.md#the-mark)).
 6. The grants: `none` for the shared account again, `rw` for the user on its database
    and `none` on `_system`. It then reads them back, and stops if one is not right.
-7. The token file, then the user's entry in the clients file.
+7. The token file or the identity folder, then the user's entry in the clients file.
 
 It never takes over an account or a database that it did not make. One that is there
 already is refused, and nothing is changed. So is a name that the clients file holds
@@ -395,14 +398,62 @@ files only when it starts (`systemctl --user` for a user unit):
 systemctl restart hades-daemon
 ```
 
-With `HADES_MCP_REQUIRE_CLIENT_CERTS` on, first add the client's `cert_sha256` to the
-new entry by hand. The command writes none, and the daemon would refuse to start and
-name the client.
+An entry made with `--token-file` lists no certificate. A daemon with
+`HADES_MCP_REQUIRE_CLIENT_CERTS` on refuses to start with such an entry, and `add` says
+so on stderr. `transfer --new` makes such an entry too. Give the user a certificate
+before the restart: `hades user rotate <name> --identity-dir <folder>`.
+
+**A user with a client certificate.** Read
+[Client certificates](../../docs/mcp-deployment.md#client-certificates) first: from the
+restart on, the client is refused until it presents the certificate. `--identity-dir`
+stands in place of `--token-file`, and one of the two must be given:
+
+```sh
+install -d -o root -g root -m 0700 /var/lib/hades-identities
+export HADES_MCP_TLS_CERT=/etc/hades/mcp-tls.crt    # the same file as in the daemon's settings
+hades user add reader --db reader_kb --identity-dir /var/lib/hades-identities/reader
+```
+
+It makes the folder with everything the client needs, and writes both hashes and the end
+date into the entry:
+
+| File | Mode | What it is |
+|---|---|---|
+| `client.crt` | `0600` | the client's certificate. It names the client and nothing else, and states a lifetime of 825 days |
+| `client.key` | `0600` | its private key. The backend host keeps no other copy |
+| `client.token` | `0600` | the bearer token that belongs to the certificate |
+| `endpoint.crt` | `0644` | a copy of the endpoint's certificate |
+
+- `--endpoint-cert <file>` or `HADES_MCP_TLS_CERT` names the endpoint's certificate. A
+  file that also holds a private key is refused, because the copy leaves this host.
+- The folder itself is mode `0700` and must not exist. The one it goes in must exist,
+  and it is not made. Only the user who runs the command may be able to write there.
+  Use a place that root owns all the way up, as above: the command checks only the
+  folder directly above, not the ones above that.
+- A filesystem that keeps no file modes, such as vfat, is refused. So a USB stick with
+  one is no place for the folder.
+- Everything in the folder belongs to the user who ran the command, normally root.
+  Carry it to the client as root, over a connection that nobody else can read, and give
+  the copy there to the user who runs the client, with the same modes. Then delete the
+  folder on this host. The clients file holds hashes only, so a lost folder cannot be
+  made again: rotate.
+- A command that is killed while it writes the folder can leave
+  `.<name>.<16 hex digits>.new` beside it. That may hold a key and a token that no entry
+  lists, so they open nothing. No command removes it. Delete it by hand.
 
 **An `add` that stopped.** Run the same command again. The setup record in the users
 folder says what is done, and the second run finishes the rest. Give it the same
 database, tier, schema and shared account: another one is refused, and the message
 gives the database, tier and shared account it was started with.
+
+If the first run had made the token file or the identity folder, the second one uses it.
+An `endpoint.crt` in the folder that is not a copy of the certificate given now is
+replaced. No other file there ever is.
+
+If the certificate fields of the new entry were changed by hand before the second run,
+that run leaves the entry as it is, finishes the setup and makes no token and no
+certificate. The report then shows the fields of the entry, with `token_file` and
+`identity_dir` null, and stderr says it too.
 
 The record also holds the id that ArangoDB gave the database. A database that was dropped
 and made again under the same name has another id. The second run refuses it, writes
@@ -510,7 +561,7 @@ it needs the same user as the other commands. The report holds:
 
 | Field | What it holds |
 |---|---|
-| `users` | each user's name, tier, account and database, and `differs` |
+| `users` | each user's name, tier, account and database, its `cert_sha256`, `cert_not_after` and `cert_days_left` (null when the entry lists none), and `differs` |
 | `other_clients` | the entries without an account, which this command does not manage |
 | `unfinished_setups` | setups that stopped, or that are running now |
 | `ownerless_databases` | databases whose user was removed |
@@ -528,6 +579,7 @@ again and list again, before you set a grant or a password by hand. The usual li
 | `password file ... is missing`, or cannot be used | the daemon will not start with it. The same `rotate` writes a new file |
 | `account ... does not exist` | a `remove` stopped, or the account was deleted outside this command. `remove` clears the rest of the user, and a `transfer` can then give its database to a new one |
 | `the mark of ...`, or `carries no user mark` | the mark names somebody else or nobody, is missing or cannot be read. If no command stopped, see below |
+| `certificate past its stated end date ...` | the endpoint still accepts the certificate, and nothing stops it. `hades user rotate <name> --identity-dir <folder>` makes a new one. `cert_days_left` is below zero from the day after that date |
 
 A line about the mark that no stopped command explains usually has one of two causes. The
 database was dropped by hand: then `hades user remove <name> --force` clears the user. Or
@@ -612,7 +664,38 @@ hades user rotate laptop --token-file ./laptop-2.token
 
 Carry the new token over, delete the file and restart the daemon, as after `add`. Until
 the restart the old token works and the new one does not, so after a theft restart at
-once.
+once. This is refused for a user whose entry lists a certificate: its token and its
+certificate change together.
+
+**A new certificate, or the first one.** This makes a new token and a new certificate,
+in a new folder with the four files above. It needs no root password. It also needs
+`HADES_MCP_TLS_CERT` or `--endpoint-cert`:
+
+```sh
+hades user rotate laptop --identity-dir /var/lib/hades-identities/laptop-2
+```
+
+1. Rotate. Both hashes change in the clients file at once.
+2. Carry the new folder to the client. Do not point the client at it yet.
+3. Restart the daemon. Before the restart only the old pair works, and after it only the
+   new one. An old half with a new half never works.
+4. Point the client at the new folder. It is refused between steps 3 and 4.
+5. Delete the folder on this host, and the old one on the client.
+
+**One limit.** A daemon that restarts by itself after step 1 makes the new pair live at
+that moment, before the folder is carried. So do the steps in one go. After a theft,
+restart right after step 1.
+
+A user whose entry lists no certificate gets its first one in the same way. The old token
+works until the restart, without a certificate.
+
+A rotation that stopped is finished by the same command. The entry holds the old pair
+until the clients file is saved. The second run uses the folder of the first and says so:
+`resumed` is `true` in the report, and stderr says that the certificate and token are not
+new. Only the folder of a stopped rotation is used. A folder that a client uses is
+refused, and so is the folder of a pair that was rotated out, which never comes back into
+force. A new token, or another folder, gives up the folder of a stopped rotation: delete
+it then.
 
 **A new password.** The client gets nothing new, because only the daemon uses the
 password:
@@ -624,8 +707,10 @@ hades user rotate laptop --password
 Restart the daemon right after it. ArangoDB takes only the new password, and the daemon
 logs in with the old one until it restarts, so the user's calls fail until then.
 
-Both flags work in one run, and the password goes first. In the report,
-`password_rotated` and `token_rotated` are `true`, `false` or `"unknown"`. `"unknown"`
+`--password` works in one run with `--token-file` or with `--identity-dir`, and the
+password goes first. In the report, `password_rotated` and `token_rotated` are `true`,
+`false` or `"unknown"`. With an identity folder, `token_rotated` is about the certificate
+too, and `identity_dir`, `cert_sha256` and `cert_not_after` say what was made. `"unknown"`
 means that the old secret may no longer work and that the new one may be lost. Run the
 same command again, then restart the daemon. If the message names a token file to delete,
 delete it first. A user whose setup is unfinished is refused.
@@ -673,10 +758,12 @@ Each one also has a line on stderr:
 |---|---|---|
 | `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
 | `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared. It holds the id of the database that the setup made, and no secret |
+| `<users folder>/<name>.rotate.json` | `0600` | while a rotation with `--identity-dir` runs, or after it stopped, until one is finished or the user is removed. It holds hashes and a date, and no secret |
 | `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
 | `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs. Anything else with that name, such as a link or a folder, is refused too: if no `hades user` command is running, remove it by hand |
 | the clients file | `0640` and the users folder's group when it is new, else as it was | always |
 | the token file | `0600` | until you delete it |
+| the identity folder | `0700` | until you delete it. Its files are listed under **A user with a client certificate** |
 
 A record that another user owns, or that group or others can write, is refused by name.
 Do not trust it. Find out who wrote it, then remove it by hand. After that no command
@@ -684,7 +771,8 @@ knows what it named. For a setup record without a client entry, `add` refuses th
 that exist and `remove` finds no user: look at the account and the database with the
 reads under **An `add` that stopped**. The signs there do not settle it here, because
 this setup may have stopped at a later step, with its grants and its mark in place. When
-in doubt, keep both. For a left-database record, `transfer` does not open the
+in doubt, keep both. Without a rotation record, `rotate` does not use the folder of a
+rotation that stopped: delete the folder and rotate again. For a left-database record, `transfer` does not open the
 database any more.
 
 The clients file is written whole each time. Entries made by hand are kept, with their

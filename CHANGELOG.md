@@ -19,6 +19,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades user` hands out client certificates (g9). `hades user add --identity-dir`
+  makes a folder with a new token, a new certificate, its private key and a copy of the
+  endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the
+  certificate in the clients file. `hades user rotate --identity-dir` replaces the
+  certificate and the token together, or gives a user its first certificate. The old
+  pair works until the daemon restarts, and the same command finishes a run that
+  stopped. `rotate --token-file` is now refused for an entry that lists a certificate.
+  `hades user list` shows `cert_sha256`, `cert_not_after` and `cert_days_left`, and
+  exits non-zero for a certificate past its stated end date. An entry without a
+  certificate stays valid. A stopped `add` whose entry was given a certificate by hand
+  can be finished again, and it leaves that entry as it is. `rcgen` is now part of the
+  `hades` binary. The runbook is in `deploy/systemd/README.md`.
 - The record of the s36 deploy: the MCP endpoint of the backend host now asks for an
   account per client, and two check users proved the wall between databases
   (`docs/evidence/mcp-accounts-s36-2026-12.json`).
