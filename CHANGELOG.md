@@ -19,6 +19,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades-backup-metrics` writes the state of the backups as a text file for a
+  Prometheus node exporter, so that a failed or missing backup shows on a dashboard
+  (s33). It is optional: "The dashboard file" in
+  `docs/operations/backend-backup-restore.md`. The guide also gives the `/etc/fstab`
+  form for a network share, and drill step 8 now asks for the note's text.
+
 - The record of the s36 deploy: the MCP endpoint of the backend host now asks for an
   account per client, and two check users proved the wall between databases
   (`docs/evidence/mcp-accounts-s36-2026-12.json`).
@@ -305,6 +311,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   and the fallback fonts' Fedora package names.
 
 ### Security
+
+- `scripts/verify_workspace_backup.py` gives the HADES CLI a random password on each
+  run in place of a fixed one. The private server it starts checks no password, so
+  the old value opened nothing.
 
 - The messages for a bad MCP clients file no longer repeat what the file holds,
   such as an unknown key, a wrong value or a `default_db` (s35). They name the file,

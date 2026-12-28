@@ -9,6 +9,7 @@
     "timers": "both enabled: the backup at 03:15 and the check at 09:00, in the host's time, which is UTC",
     "require_mount": 0,
     "note": "The host has no second disk yet, so the backups lie on the disk of the database. They do not cover the loss of that disk. The owner chose a second disk, and HADES_BACKUP_REQUIRE_MOUNT goes back to 1 when it is mounted.",
+    "later": "On 2026-12-26 the backup folder moved to a network share on another machine, HADES_BACKUP_REQUIRE_MOUNT is 1 again, and the drill passed a second time from the share. With the share unmounted the job refused to run and wrote no file. A restart of the host was not tested.",
     "notify": "not set, so a failure shows only on the host"
   },
   "drill": [
