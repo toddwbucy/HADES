@@ -284,6 +284,10 @@ decides that by the names in the map, because it cannot look into the folder. If
 renamed a private folder inside a folder that you have no right to enter, the run cannot
 know, and the old name stays in the map until a run can read that folder.
 
+The same holds when you moved a folder into a private one, and a new folder at its old
+place cannot be read. The run does not look inside private folders, so the old names stay
+on the map until the new folder can be read.
+
 ### Files that the command opens
 
 The map needs names and metadata only. The command opens these files for their
