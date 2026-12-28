@@ -396,6 +396,9 @@ fn can_match(line: &str, roots: &[String]) -> bool {
     if body.starts_with(char::is_whitespace) || body.starts_with("~/") || body.starts_with('$') {
         return false;
     }
+    if is_quoted(body) || !alternatives_are_names(body) {
+        return false;
+    }
     // The path as it stands without its backslashes, a class as one character.
     let mut path = String::new();
     let mut after_space = false;
@@ -421,6 +424,47 @@ fn can_match(line: &str, roots: &[String]) -> bool {
     let path = path.strip_prefix('/').unwrap_or(&path);
     let path = path.strip_suffix('/').unwrap_or(path);
     path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Whether a rule is a name in quotes, as the settings file has them. Here the
+/// quotes would be a part of the name.
+fn is_quoted(body: &str) -> bool {
+    let name = body.strip_prefix('/').unwrap_or(body);
+    let name = name.strip_suffix('/').unwrap_or(name);
+    name.len() > 1
+        && ['"', '\'']
+            .iter()
+            .any(|mark| name.starts_with(*mark) && name.ends_with(*mark))
+}
+
+/// Whether each alternative in the braces of a rule is a name, as it looks.
+///
+/// Three forms hide less than they say. A `/` inside the braces ties every
+/// alternative to the rule file's own folder, or matches nothing. The crate
+/// drops an empty alternative. White space beside a brace or a comma belongs
+/// to the name.
+fn alternatives_are_names(body: &str) -> bool {
+    let mut depth = 0_usize;
+    // Of the piece before: it opened an alternative, and it was white space.
+    let (mut opened, mut spaced) = (false, false);
+    for (piece, text) in pieces(body) {
+        let plain = piece == Piece::Plain;
+        let space = plain && text.starts_with(char::is_whitespace);
+        let mark = plain && depth > 0 && matches!(text, "{" | "," | "}");
+        let empty = opened && mark && text != "{";
+        let slash = depth > 0 && piece != Piece::Class && text.ends_with('/');
+        if slash || empty || (mark && spaced) || (opened && space) {
+            return false;
+        }
+        opened = plain && (text == "{" || (mark && text == ","));
+        spaced = space;
+        match text {
+            "{" if plain => depth += 1,
+            "}" if plain => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A line of git's files for the crate. Git has no alternatives: a brace there
@@ -802,6 +846,78 @@ mod tests {
                 let rules = parse_rules(line.as_bytes(), dialect, &[]).unwrap();
                 assert!(rules.left_out.is_empty(), "{line:?} for {dialect:?}");
             }
+        }
+    }
+
+    #[test]
+    fn alternatives_that_hide_less_than_they_say_are_not_parsed() {
+        let left_out = |line: &str, dialect| {
+            let rules = parse_rules(line.as_bytes(), dialect, &[]).unwrap();
+            !rules.left_out.is_empty()
+        };
+        for line in [
+            "{Secret/,Diary/}",
+            "{/Secret,/Diary}",
+            "{Secret,docs/Diary}",
+            "{Secret,docs\\/Diary}",
+            "{./Secret,x}",
+            "{~/Secret,x}",
+            "Secret{,s}/",
+            "Secret{s,}/",
+            "{a,,b}",
+            "a{}",
+            "{a,{b,}}",
+            "{Secret, Diary}/",
+            "{Secret ,Diary}/",
+            "{ Secret,Diary}/",
+            "{Secret,Diary }/",
+            "{Secret,\tDiary}/",
+            "!{Secret, Diary}/",
+        ] {
+            assert!(left_out(line, Dialect::Hadesignore), "accepted {line:?}");
+            assert!(!left_out(line, Dialect::Git), "{line:?} for git");
+        }
+        for (line, path) in [
+            ("Docs/{a,b}/", "Docs/b"),
+            ("*.{doc,pdf}", "x.pdf"),
+            ("{My Folder,b}", "My Folder"),
+            ("My {a,b} x", "My b x"),
+            ("{a,{b,c}d}", "cd"),
+            ("{a,\\ b}", " b"),
+            ("a, b", "a, b"),
+        ] {
+            assert!(!left_out(line, Dialect::Hadesignore), "refused {line:?}");
+            assert!(hides(line, Dialect::Hadesignore, path, true), "{line:?}");
+        }
+    }
+
+    /// The settings file asks for quotes, so they are a likely mistake here.
+    #[test]
+    fn a_quoted_name_in_a_hadesignore_is_not_parsed() {
+        let left_out = |line: &str| {
+            let rules = parse_rules(line.as_bytes(), Dialect::Hadesignore, &[]).unwrap();
+            !rules.left_out.is_empty()
+        };
+        for line in [
+            "\"My Folder\"/",
+            "'Secret'/",
+            "'Secret'",
+            "/'Secret'",
+            "!'Secret'",
+            "\"Secret/\"",
+            "'Secret'  ",
+            "''",
+        ] {
+            assert!(left_out(line), "accepted {line:?}");
+        }
+        for (line, path) in [
+            ("\\'Secret'", "'Secret'"),
+            ("'Secret", "'Secret"),
+            ("Todd's", "Todd's"),
+            ("'a\"", "'a\""),
+        ] {
+            assert!(!left_out(line), "refused {line:?}");
+            assert!(hides(line, Dialect::Hadesignore, path, true), "{line:?}");
         }
     }
 
