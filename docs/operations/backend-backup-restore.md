@@ -147,6 +147,17 @@ may be a link. The script checks all of this at each start, and a refusal names
 the folder that is wrong. If your path crosses a link, name the real path in the
 settings.
 
+*A folder on another machine?* An NFS share works too, and it also covers the loss
+of the host. Export it to this host only, with `no_root_squash`, because the folder
+has to stay owned by root. This is the form in `/etc/fstab`:
+
+```text
+<server>:<folder>  /var/backups/hades  nfs  vers=4.2,hard,nosuid,nodev,noexec,_netdev,nofail,x-systemd.mount-timeout=30s  0  0
+```
+
+With `hard`, a server that goes silent during a run makes the run wait, and not
+fail. The check and [the dashboard file](#the-dashboard-file) are what show it.
+
 *No second disk?* Set `HADES_BACKUP_REQUIRE_MOUNT=0` in step 2.4. A lost disk
 then takes the backups with it, and only the free-space limit
 (`HADES_BACKUP_MIN_FREE_GIB`) protects the disk of the database. The limit is
@@ -532,6 +543,47 @@ It is not known whether an absent backup disk starts the alert that night: that
 needs a real systemd. The morning check is the alarm either way, because it does
 not wait for the disk and fails without it. That needs a host that boots without
 the disk, which is what `nofail` in [step 2.3](#23-make-the-backup-folder) is for.
+
+### The dashboard file
+
+This part is for a host with a Prometheus node exporter that reads text files from
+`/var/lib/prometheus/node-exporter`. It is not needed for the backups. It shows a
+backup that failed or is missing where you already look, such as in Grafana.
+
+```sh
+install -m 0755 deploy/systemd/hades-backup-metrics /usr/local/bin/hades-backup-metrics
+install -m 0644 deploy/systemd/hades-backup-metrics.service deploy/systemd/hades-backup-metrics.timer /etc/systemd/system/
+for unit in hades-backup hades-backup-check; do
+  install -d -m 0755 /etc/systemd/system/$unit.service.d
+  install -m 0644 deploy/systemd/hades-backup-metrics.conf /etc/systemd/system/$unit.service.d/metrics.conf
+done
+systemctl daemon-reload
+systemctl enable --now hades-backup-metrics.timer
+```
+
+It writes `hades_backup.prom` every 15 minutes, and after each backup and each check.
+
+| Metric | Meaning |
+|---|---|
+| `hades_backup_last_success_timestamp_seconds{database="..."}` | end of the newest good backup, `0` if the check misses one and there is none |
+| `hades_backup_last_size_bytes{database="..."}` | its size |
+| `hades_backup_last_run_success`, `hades_backup_last_run_timestamp_seconds` | how and when the last run ended |
+| `hades_backup_check_success`, `hades_backup_check_timestamp_seconds` | the same for the morning check |
+| `hades_backup_share_mounted` | `1` when `/var/backups/hades` is a mount point |
+| `hades_backup_metrics_timestamp_seconds` | when the file was written |
+
+Three rules for the dashboard:
+
+- Work out the age of a backup from its time. There is no "stale" flag, so a script
+  that stopped shows old numbers and not good ones.
+- Show a missing metric as a fault. What the script cannot read, it leaves out.
+- Show a file older than 45 minutes as a fault. If the backup folder hangs, the
+  script hangs with it.
+
+The file holds the names of the databases, and every user of the host can read it.
+The folder `/var/backups/hades` is fixed in the script, so
+`hades_backup_share_mounted` is of no use after
+[a move of the backup folder](#move-the-backup-folder).
 
 ## 4. Restore one database
 
@@ -1140,7 +1192,7 @@ hades --db ${D}_restored db collections
 
 # 8. Open it to the shared account for reading, and read it.
 rootcurl -X PUT http://localhost/_api/user/hades/database/${D}_restored -d '{"grant":"ro"}'
-hades --db ${D}_restored db get drill_notes n1
+hades --db ${D}_restored db get --fields text drill_notes n1
 hades --db ${D}_restored db graph list
 hades --db ${D}_restored db count embeddings
 hades --db ${D}_restored db index-status -c embeddings

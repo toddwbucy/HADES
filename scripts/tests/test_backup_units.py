@@ -10,7 +10,8 @@ from backup_fakes import load_tool  # noqa: E402
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "systemd"
 SERVICES = ("hades-backup.service", "hades-backup-check.service", "hades-backup-alert@.service")
-UNITS = SERVICES + ("hades-backup.timer", "hades-backup-check.timer")
+UNITS = SERVICES + ("hades-backup.timer", "hades-backup-check.timer",
+                    "hades-backup-metrics.service", "hades-backup-metrics.timer")
 # Design section 8. HADES_BACKUP_NOTIFY is the thirteenth, and has no default.
 SETTINGS = ("DIR", "SOCKET", "USER", "PASSWORD_FILE", "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_GONE_DAYS",
             "MAX_AGE_HOURS", "MIN_FREE_GIB", "REQUIRE_MOUNT", "EXPORT_VECTORS", "DUMP_TIMEOUT_MIN")
