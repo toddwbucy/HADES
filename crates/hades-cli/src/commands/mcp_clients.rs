@@ -468,8 +468,6 @@ impl ClientsDoc {
     /// List `cert` with its stated end date, or clear both with `None` (g9). A
     /// caller that gives a certificate sets the hash of the token made with it
     /// before the same `save`: the endpoint accepts only the two together.
-    // Not called yet: it waits for `hades user rotate` (g9).
-    #[allow(dead_code)]
     pub fn set_cert(
         &mut self,
         name: &str,

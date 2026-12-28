@@ -1,6 +1,6 @@
 //! The files `hades user` keeps (s35): the users folder, with its lock, its
-//! password files, its setup records and its records of databases that have no
-//! owner, and the token file the operator names.
+//! password files, its setup and rotation records and its records of databases
+//! that have no owner, and the token file the operator names.
 //!
 //! A file that is replaced is written whole beside its path and renamed into
 //! place, so a reader sees the old file or the new one and never a part. Every
@@ -93,6 +93,31 @@ pub struct LeftDatabase {
 pub const LEFT_FORMAT: &str = "hades-user-left-v1";
 
 const LEFT_SUFFIX: &str = ".left.json";
+
+/// The certificate and token that `user rotate --identity-dir` made, saved
+/// before their folder is written and removed after the clients file is (g9).
+///
+/// Without it, the folder of a rotation that stopped looks like the folder of a
+/// pair that was rotated out, and that one must never come back into force. It
+/// holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationRecord {
+    /// [`ROTATION_FORMAT`]. Any other value is refused on read.
+    pub format: String,
+    pub name: String,
+    /// The `token_sha256` of the entry when the pair was made. Once the entry
+    /// holds another token, the pair is out of date for good: it was in force
+    /// and replaced, or something newer took its place.
+    pub replaces_token_sha256: String,
+    pub token_sha256: String,
+    pub cert_sha256: String,
+    pub cert_not_after: String,
+}
+
+pub const ROTATION_FORMAT: &str = "hades-user-rotation-v1";
+
+const ROTATION_SUFFIX: &str = ".rotate.json";
 const LOCK_FILE: &str = ".lock";
 /// The ending of the new file a write makes beside its target.
 const NEW_SUFFIX: &str = ".new";
@@ -240,6 +265,37 @@ impl UsersDir {
         remove_file(&self.record_path(name))
     }
 
+    /// The rotation record of `name`, or `None` when there is none. As with a
+    /// setup record, one that names another user is refused.
+    pub fn rotation_record(&self, name: &str) -> Result<Option<RotationRecord>> {
+        check_name(name)?;
+        let path = self.rotation_path(name);
+        let record: Option<RotationRecord> =
+            read_record("rotation record", &path, ROTATION_FORMAT, self.me)?;
+        if let Some(record) = &record {
+            anyhow::ensure!(
+                record.name == name,
+                "rotation record {} names another user, not '{name}'",
+                path.display()
+            );
+        }
+        Ok(record)
+    }
+
+    pub fn save_rotation_record(&self, record: &RotationRecord) -> Result<()> {
+        check_name(&record.name)?;
+        let mut content = serde_json::to_vec_pretty(record)?;
+        content.push(b'\n');
+        let path = self.rotation_path(&record.name);
+        write_atomic(&path, &content, 0o600, None, None)
+    }
+
+    /// True when there was a record to remove.
+    pub fn remove_rotation_record(&self, name: &str) -> Result<bool> {
+        check_name(name)?;
+        remove_file(&self.rotation_path(name))
+    }
+
     /// Every setup record in the folder, in the order of their names.
     ///
     /// One that cannot be used is an error in its place, not skipped: skipping
@@ -324,6 +380,10 @@ impl UsersDir {
 
     fn record_path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}{RECORD_SUFFIX}"))
+    }
+
+    fn rotation_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}{ROTATION_SUFFIX}"))
     }
 
     fn left_path(&self, database: &str) -> PathBuf {
@@ -1052,6 +1112,78 @@ mod tests {
                 answer.unwrap_err(),
                 format!("token file {shown} is not a regular file")
             );
+        }
+    }
+
+    #[test]
+    fn a_rotation_record_round_trips_and_is_held_to_the_rules_of_the_others() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        let record = RotationRecord {
+            format: ROTATION_FORMAT.into(),
+            name: "laptop".into(),
+            replaces_token_sha256: "a".repeat(64),
+            token_sha256: "b".repeat(64),
+            cert_sha256: "c".repeat(64),
+            cert_not_after: "2029-03-28".into(),
+        };
+        assert_eq!(users.rotation_record("laptop").unwrap(), None);
+        assert!(!users.remove_rotation_record("laptop").unwrap());
+        users.save_rotation_record(&record).unwrap();
+        assert_eq!(
+            users.rotation_record("laptop").unwrap(),
+            Some(record.clone())
+        );
+        let path = dir.path().join("laptop.rotate.json");
+        assert_eq!(mode_of(&path), 0o600);
+        // It is neither of the other two kinds.
+        assert!(users.records().unwrap().is_empty());
+        assert!(users.left_databases().unwrap().is_empty());
+
+        // Every field there is, so a new one that holds a secret is noticed.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "cert_not_after",
+                "cert_sha256",
+                "format",
+                "name",
+                "replaces_token_sha256",
+                "token_sha256"
+            ]
+        );
+
+        // Copies, for the mode.
+        let reader = dir.path().join("reader.rotate.json");
+        std::fs::copy(&path, &reader).unwrap();
+        let m = format!("{:#}", users.rotation_record("reader").unwrap_err());
+        assert!(m.contains("names another user, not 'reader'"), "{m}");
+        for (from, to, want) in [
+            (ROTATION_FORMAT, "x", ROTATION_FORMAT),
+            ("\"name\"", "\"x\": 1, \"name\"", "is not valid"),
+        ] {
+            std::fs::write(&path, raw.replace(from, to)).unwrap();
+            let m = format!("{:#}", users.rotation_record("laptop").unwrap_err());
+            assert!(m.contains("laptop.rotate.json") && m.contains(want), "{m}");
+        }
+        std::fs::write(&path, &raw).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o660)).unwrap();
+        let m = format!("{:#}", users.rotation_record("laptop").unwrap_err());
+        assert!(m.contains("can be written by more than its owner"), "{m}");
+        assert!(users.remove_rotation_record("laptop").unwrap());
+
+        for name in ["../laptop", "Laptop", ""] {
+            let bad = RotationRecord {
+                name: name.into(),
+                ..record.clone()
+            };
+            users.save_rotation_record(&bad).unwrap_err();
+            users.rotation_record(name).unwrap_err();
+            users.remove_rotation_record(name).unwrap_err();
         }
     }
 

@@ -2001,10 +2001,18 @@ mod user_parse_tests {
             clap::error::ErrorKind::MissingRequiredArgument,
             "{e}"
         );
-        for (flags, password, token) in [
-            (&["--password"][..], true, false),
-            (&["--token-file", "/t"], false, true),
-            (&["--password", "--token-file", "/t"], true, true),
+        // A new token of its own beside a new pair would be two answers to one
+        // question (g9).
+        let both = ["--identity-dir", "/d", "--token-file", "/t"];
+        let e = parse_user(&[&["rotate", "laptop"][..], &both].concat());
+        let e = e.err().expect("a usage error");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+        for (flags, password, token, identity) in [
+            (&["--password"][..], true, false, false),
+            (&["--token-file", "/t"], false, true, false),
+            (&["--password", "--token-file", "/t"], true, true, false),
+            (&["--identity-dir", "/d"], false, false, true),
+            (&["--password", "--identity-dir", "/d"], true, false, true),
         ] {
             let cli = parse_user(&[&["rotate", "laptop"][..], flags].concat()).unwrap();
             let Commands::User(UserCmd::Rotate(args)) = cli.command else {
@@ -2012,8 +2020,12 @@ mod user_parse_tests {
             };
             assert_eq!(args.name, "laptop");
             assert_eq!(
-                (args.password, args.token_file.is_some()),
-                (password, token)
+                (
+                    args.password,
+                    args.token_file.is_some(),
+                    args.identity_dir.is_some()
+                ),
+                (password, token, identity)
             );
         }
     }

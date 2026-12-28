@@ -46,7 +46,7 @@ pub(crate) struct AddRequest {
     pub credentials: Credentials,
 }
 
-/// How the operator gets the new user's secrets (g9).
+/// How the operator gets a user's new secrets, from `add` and from `rotate` (g9).
 pub(crate) enum Credentials {
     /// A bearer token alone, in this file.
     TokenFile(PathBuf),
@@ -126,6 +126,46 @@ fn same_place(a: &Path, b: &Path) -> bool {
 fn same_folder(a: &Path, b: &Path) -> bool {
     a.canonicalize()
         .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Refuse a path for new secrets that is the wrong place for them, whatever is
+/// there. `user add` and `user rotate` both ask before they change anything.
+pub(crate) fn check_place(
+    credentials: &Credentials,
+    users_dir: &Path,
+    clients_file: &Path,
+) -> Result<()> {
+    let (flag, path) = match credentials {
+        Credentials::TokenFile(path) => ("--token-file", path),
+        Credentials::IdentityDir { dir, .. } => ("--identity-dir", dir),
+    };
+    let at = path.display();
+    // The command writes files of its own there. `laptop.password` may be free
+    // now and not when the user's secrets are written.
+    ensure!(
+        !same_folder(folder_of(path), users_dir),
+        "{flag} {at} is in the users folder, which is for the files of this command: name a path \
+         in another folder"
+    );
+    match credentials {
+        // The token would be written there, and then the clients file over it.
+        Credentials::TokenFile(_) => {
+            ensure!(
+                !same_place(path, clients_file),
+                "{flag} {at} is the clients file"
+            );
+            Ok(())
+        }
+        // In the folder it would be carried away with the user's secrets, and
+        // the daemon could not read it.
+        Credentials::IdentityDir { dir, .. } => {
+            ensure!(
+                !same_place(dir, clients_file) && !same_place(dir, folder_of(clients_file)),
+                "{flag} {at} is the clients file or its folder"
+            );
+            check_parent(dir)
+        }
+    }
 }
 
 /// The schema in `path`, or the built-in one, and the SHA-256 of its text.
@@ -408,42 +448,17 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     /// Something at the path for the secrets is there only when this setup
     /// wrote it.
     fn check_credentials(&self) -> Result<()> {
-        let clients_file = &self.admin.clients_file;
-        let (flag, path) = match &self.request.credentials {
-            Credentials::TokenFile(path) => ("--token-file", path),
-            Credentials::IdentityDir { dir, .. } => ("--identity-dir", dir),
-        };
-        // The setup writes files of its own there. `laptop.password` is free now
-        // and would not be when the user's secrets are written.
-        if same_folder(folder_of(path), self.admin.users.path()) {
-            return Err(refusal(format!(
-                "{flag} {} is in the users folder, which is for the files of this command: name \
-                 a path in another folder",
-                path.display()
-            )));
-        }
-        let checked = match &self.request.credentials {
-            // The token would be written there, and then the clients file over it.
-            Credentials::TokenFile(path) if same_place(path, clients_file) => Err(anyhow!(
-                "--token-file {} is the clients file",
-                path.display()
-            )),
+        let credentials = &self.request.credentials;
+        check_place(
+            credentials,
+            self.admin.users.path(),
+            &self.admin.clients_file,
+        )
+        .and_then(|()| match credentials {
             Credentials::TokenFile(path) => self.holds_own_token(path).map(drop),
-            // In the folder it would be carried away with the user's secrets,
-            // and the daemon could not read it.
-            Credentials::IdentityDir { dir, .. }
-                if same_place(dir, clients_file) || same_place(dir, folder_of(clients_file)) =>
-            {
-                Err(anyhow!(
-                    "--identity-dir {} is the clients file or its folder",
-                    dir.display()
-                ))
-            }
-            Credentials::IdentityDir { dir, .. } => {
-                check_parent(dir).and_then(|()| self.holds_own_identity(dir).map(drop))
-            }
-        };
-        checked.map_err(|e| refusal(format!("{e:#}")))
+            Credentials::IdentityDir { dir, .. } => self.holds_own_identity(dir).map(drop),
+        })
+        .map_err(|e| refusal(format!("{e:#}")))
     }
 
     /// Whether the token file is there. One that this setup did not write is an
@@ -622,6 +637,10 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 AddStep::Grants => self.set_grants().await?,
                 AddStep::Client => self.write_client()?,
                 AddStep::Done => {
+                    // An entry that was taken out by hand can have left one. It
+                    // is out of date by its own words, and goes so that nobody
+                    // wonders about it (g9).
+                    self.admin.users.remove_rotation_record(name)?;
                     self.admin.users.remove_record(name)?;
                     return Ok(());
                 }
