@@ -143,8 +143,11 @@ as one closed row with its own name and the reason.
 
 The file belongs to you or to root, and nobody else can write it (mode 0644 or
 stricter). Others may read it. The same holds for the folder that it is in, also when
-the file is absent: whoever can write the folder can take the file away. If the folder
-does not exist, that is a first run without settings. An empty file and a list without a
+the file is absent: whoever can write the folder can take the file away. The file, or a
+folder on the way to it, can be a link. Then the folder that holds the link must be as
+safe, because whoever can write it chooses the file, and a link that leads nowhere stops
+the run. Other folders on the way are not checked. If the folder of the file does not
+exist, that is a first run without settings. An empty file and a list without a
 value stop the run. If no folder is private, write `private: []`.
 
 How an entry is written:

@@ -409,6 +409,9 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         // as well has the reason "ignored".
         let identity = (start_entry.dev, start_entry.ino);
         let mut by_settings = closed == Some("settings") || walk.marked.closed.contains(&identity);
+        if above.is_some_and(|folder| was_in_hidden(walk, rows, &entry_of, folder)) {
+            (stays, by_settings) = (false, true);
+        }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
             place = join(&place, &row.name);
@@ -448,6 +451,38 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         });
     }
     judged
+}
+
+/// Whether what the map holds in the matched row `folder` is now in a private or
+/// closed folder. A new folder that took the place of a renamed one has its row,
+/// and what the row holds went with the renamed one.
+fn was_in_hidden(
+    walk: &Walk,
+    rows: &Rows<'_>,
+    entry_of: &HashMap<usize, usize>,
+    folder: usize,
+) -> bool {
+    let mut at = Some(folder);
+    // A map with a ring in it is not walked for ever.
+    for _ in 0..=rows.rows.len() {
+        let Some(folder) = at else {
+            return false;
+        };
+        let row = &rows.rows[folder];
+        if let Some((dev, ino, _)) = stored_identity(row) {
+            let marked = &walk.marked;
+            if marked.private.contains(&(dev, ino)) || marked.closed.contains(&(dev, ino)) {
+                return true;
+            }
+            // The walk met this very folder, so it is in nothing that is hidden.
+            let entry = entry_of.get(&folder).map(|entry| &walk.entries[*entry]);
+            if entry.is_some_and(|entry| (entry.dev, entry.ino) == (dev, ino)) {
+                return false;
+            }
+        }
+        at = rows.by_key.get(row.parent.as_str()).copied();
+    }
+    false
 }
 
 /// Whether the folder at `place` is open only as the way down to an opened one.
@@ -1084,6 +1119,52 @@ pub(super) mod tests {
         let shut = Tree::new().folder("a", 2).put("a/.config", 3, UNREADABLE);
         run_kept(&mut model, &shut.file("a/y", 9), &open("a/.config/app"));
         assert_eq!(model.paths(), left);
+    }
+
+    /// `mv a b`, with `b` private or closed, and a new `a` that cannot be read. The
+    /// place matches, and what the map holds below it is in `b`.
+    #[test]
+    fn a_replacement_that_cannot_be_read_keeps_no_name_of_a_folder_hidden_since() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/sub", 3)
+            .file("a/sub/x", 4)
+            .file("a/y", 5);
+        // Itself unreadable, a new folder in it that is, and one that can be read.
+        let shut = Tree::new().put("a", 9, UNREADABLE);
+        let deeper = Tree::new().folder("a", 9).put("a/sub", 8, UNREADABLE);
+        let open = Tree::new().folder("a", 9);
+        let run = |tree: &Tree, private: Vec<(u64, u64)>, closed: Vec<(u64, u64)>| {
+            let mut model = mapped(&before);
+            let key = model.key("a");
+            let mut walk = tree.walk();
+            walk.marked = Marked { private, closed };
+            let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap();
+            for op in &plan.ops {
+                model.apply(op).unwrap();
+            }
+            assert_eq!(model.key("a"), key);
+            (model.paths(), plan.by_settings)
+        };
+        for (tree, left, gone) in [
+            (&shut, vec!["a"], 3),
+            (&deeper, vec!["a", "a/sub"], 2),
+            (&open, vec!["a"], 3),
+        ] {
+            let left: Vec<String> = left.into_iter().map(str::to_owned).collect();
+            assert_eq!(run(tree, vec![(1, 2)], vec![]), (left.clone(), gone));
+            assert_eq!(run(tree, vec![], vec![(1, 2)]), (left, gone));
+        }
+        // Hidden is something else: the names stay, as for any unreadable folder.
+        assert_eq!(run(&shut, vec![(1, 77)], vec![]).0.len(), 4);
+
+        // `sub` left `a` before that, and the walk met it, so it is not in `b`.
+        let out = shut.put("c", 3, UNREADABLE);
+        let (paths, gone) = run(&out, vec![(1, 2)], vec![]);
+        assert_eq!(
+            (paths, gone),
+            (["a", "c", "c/x"].map(str::to_owned).to_vec(), 1)
+        );
     }
 
     #[test]

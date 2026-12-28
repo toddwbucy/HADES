@@ -127,8 +127,9 @@ fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
 /// run, a link that leads nowhere among it.
 fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(Source, Settings)> {
     if let Some(path) = flag {
+        // Before its links are resolved.
+        check_way(path)?;
         let path = absolute(path)?;
-        check_settings_folder(&path)?;
         let settings = load_settings(Some(&path))?;
         return Ok((Source::Read(path), settings));
     }
@@ -136,7 +137,7 @@ fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(S
         "HOME is not set, so the settings file cannot be found. Name it with --settings",
     )?;
     let path = Path::new(home).join(".config/hades/map.yaml");
-    check_settings_folder(&path)?;
+    check_way(&path)?;
     match path.symlink_metadata() {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok((Source::Absent(path), Settings::default()))
@@ -148,17 +149,48 @@ fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(S
     }
 }
 
-/// Refuses the folder of the settings file when others can write it. They could
-/// take the file away, which looks like a first run, or put an older one there.
-/// A folder that is not there holds no file either.
-fn check_settings_folder(file: &Path) -> anyhow::Result<()> {
-    let Some(folder) = file.parent() else {
-        return Ok(());
+/// Refuses the way to the settings file when others can write the folder that the
+/// file is in, or one that holds a link on the way. They could take the file away,
+/// which looks like a first run, or put an older one there.
+///
+/// Links are followed one by one, as the system does. A folder that is not there
+/// holds no file, but a link that leads nowhere is refused: what it stands for may
+/// only be missing now.
+///
+/// The limit of this check: other folders on the way are not looked at, and who
+/// can write one of them can rename what is in it.
+fn check_way(file: &Path) -> anyhow::Result<()> {
+    let file = std::path::absolute(file).context("the current folder cannot be read")?;
+    let parts = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|part| PathBuf::from(part.as_os_str())).collect()
     };
-    match folder.symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        _ => check_folder(folder, effective_user()).context("the folder of the settings file"),
+    let mut left = parts(&file);
+    let mut at = PathBuf::new();
+    while let Some(part) = left.pop() {
+        if part.as_os_str() == ".." {
+            at.pop();
+            continue;
+        }
+        // The root replaces what is before it.
+        let next = at.join(part);
+        let meta = next.symlink_metadata();
+        let is_link = meta.as_ref().is_ok_and(Metadata::is_symlink);
+        if is_link || left.is_empty() {
+            check_folder(&at, effective_user()).context("a folder on the way to the settings")?;
+        }
+        let unread = || format!("the settings: {} cannot be read", next.display());
+        match meta {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(unread),
+            Ok(_) if is_link => {
+                next.metadata().with_context(unread)?;
+                left.extend(parts(&next.read_link().with_context(unread)?));
+            }
+            Ok(_) => at = next,
+        }
     }
+    Ok(())
 }
 
 /// Folder names that are closed wherever they are: the ingest walker's list,
@@ -374,6 +406,62 @@ mod tests {
         assert!(find_settings(None, home).is_ok());
         testing::put(dir.path(), ".config/hades", "");
         assert!(find_settings(None, home).is_err());
+    }
+
+    /// Whoever can write a folder that holds a link chooses the file.
+    #[test]
+    fn a_link_to_the_settings_in_a_folder_that_others_can_write_stops_the_run() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        let mode = |path: &str, mode| {
+            std::fs::set_permissions(at(path), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        testing::put(dir.path(), "good/map.yaml", "private: []\n");
+        for folder in ["links", "home/.config", "file/.config/hades"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        symlink("../good/map.yaml", at("links/map.yaml")).unwrap();
+        symlink("../good", at("links/folder")).unwrap();
+        symlink("links/map.yaml", at("twice")).unwrap();
+        symlink("../../good", at("home/.config/hades")).unwrap();
+        symlink("../../../good/map.yaml", at("file/.config/hades/map.yaml")).unwrap();
+        let find = |flag: Option<&str>, home: &str| {
+            find_settings(flag.map(at).as_deref(), Some(at(home).as_os_str()))
+        };
+        let cases = [
+            (Some("links/map.yaml"), "", "links"),
+            (Some("links/folder/map.yaml"), "", "links"),
+            (Some("twice"), "", "links"),
+            (Some("links/map.yaml"), "", "good"),
+            (None, "home", "home/.config"),
+            (None, "home", "good"),
+            (None, "file", "file/.config/hades"),
+            (None, "file", "good"),
+        ];
+        for (flag, home, open) in cases {
+            mode(open, 0o755);
+            let (source, _) = find(flag, home).unwrap();
+            assert!(matches!(source, Source::Read(_)), "{flag:?} {home}");
+            mode(open, 0o777);
+            // Before anything is loaded: the file could not be.
+            std::fs::write(at("good/map.yaml"), "nonsense").unwrap();
+            let error = format!("{:#}", find(flag, home).unwrap_err());
+            let folder = at(open).display().to_string();
+            assert!(error.contains(&folder), "{flag:?} {home}: {error}");
+            assert!(error.contains("writable by other users"), "{error}");
+            std::fs::write(at("good/map.yaml"), "private: []\n").unwrap();
+            mode(open, 0o755);
+        }
+
+        // A linked folder without the file is a first run. A link that leads
+        // nowhere, at any place on the way, is not.
+        std::fs::remove_file(at("good/map.yaml")).unwrap();
+        assert!(matches!(find(None, "home").unwrap().0, Source::Absent(_)));
+        assert!(find(None, "file").is_err());
+        std::fs::create_dir(at("lost")).unwrap();
+        symlink("nowhere", at("lost/.config")).unwrap();
+        assert!(find(None, "lost").is_err());
     }
 
     /// `--identity-dir Diary/id` with a private Diary: the path in an error is
