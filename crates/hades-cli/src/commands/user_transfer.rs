@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::mcp_clients::ClientsDoc;
 use super::user::{Admin, may_be_a_users_account};
-use super::user_add::{AddRequest, add, refusal};
+use super::user_add::{AddRequest, Delivered, add, refusal};
 use super::user_arango::{
     Grant, Mark, SYSTEM, UserBackend, gives_access, grant_differences, mark_is_invalid,
     mark_is_known_unwritten,
@@ -30,6 +30,9 @@ pub(crate) struct TransferOutcome {
     pub from: Option<String>,
     /// This run made the new owner, or finished making it.
     pub made_user: bool,
+    /// The new owner's entry was there with a certificate that was changed by
+    /// hand, so no token was made for it (g9).
+    pub entry_kept: bool,
     /// False when everything already said `to`.
     pub changed: bool,
 }
@@ -57,10 +60,12 @@ pub(crate) async fn transfer<B: UserBackend>(
     let plan = check(admin, request)
         .await
         .map_err(|e| refusal(format!("{e:#}")))?;
+    let mut entry_kept = false;
     if !plan.done {
         if let Some(new_user) = request.new_user.as_ref().filter(|_| plan.make) {
             let made = add(admin, new_user).await;
-            made.with_context(|| format!("database '{database}' was not moved"))?;
+            let made = made.with_context(|| format!("database '{database}' was not moved"))?;
+            entry_kept = matches!(made.delivered, Delivered::EntryKept { .. });
         }
         steps(admin, request, &plan).await.with_context(|| {
             format!(
@@ -82,6 +87,7 @@ pub(crate) async fn transfer<B: UserBackend>(
     Ok(TransferOutcome {
         from: plan.from,
         made_user: plan.make,
+        entry_kept,
         changed: !plan.done,
     })
 }
@@ -373,7 +379,7 @@ mod tests {
     use crate::commands::user::testing::{Fx, ServerFx};
     use crate::commands::user_arango::testing::FakeArango;
     use crate::commands::user_arango::{Grant, Mark, UserBackend};
-    use crate::commands::user_store::SetupRecord;
+    use crate::commands::user_store::{AddStep, RECORD_FORMAT, SetupRecord};
 
     const CLEAN_WRITES: [&str; 5] = [
         "set_grant laptop laptop_kb none",
@@ -481,6 +487,43 @@ mod tests {
     }
 
     // ── a run that nothing stops ───────────────────────────────────
+
+    /// The setup of `desk` stopped after its entry, and the operator then listed
+    /// a certificate there. The transfer goes on and leaves it (g9).
+    #[tokio::test]
+    async fn a_certificate_added_by_hand_does_not_stop_a_transfer_to_a_new_user() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.add_without_database("desk").await.unwrap();
+        let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        let mut entry = doc.remove("desk").unwrap();
+        let record = SetupRecord {
+            format: RECORD_FORMAT.into(),
+            name: "desk".into(),
+            database: None,
+            database_id: None,
+            tier: ClientTier::Read,
+            schema_sha256: None,
+            service_account: "hades".into(),
+            setup_id: "00ff".into(),
+            next: AddStep::Done,
+            in_flight: false,
+            token_sha256: Some(entry.token_sha256.clone()),
+            cert_sha256: None,
+            cert_not_after: None,
+        };
+        fx.admin().users.save_record(&record).unwrap();
+        entry.cert_sha256 = Some("d".repeat(64));
+        doc.add(entry.clone()).unwrap();
+        doc.save(fx.admin().users.gid()).unwrap();
+
+        let outcome = fx.transfer_new("laptop_kb", "desk").await.unwrap();
+        assert!(outcome.made_user && outcome.entry_kept);
+        entry.default_db = Some("laptop_kb".into());
+        let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        assert_eq!(doc.entry("desk"), Some(&entry));
+        assert_eq!(fx.admin().users.record("desk").unwrap(), None);
+    }
 
     #[tokio::test]
     async fn transfer_moves_access_old_owner_first() {

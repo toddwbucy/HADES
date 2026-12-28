@@ -307,8 +307,11 @@ pub async fn run(
             let result = add(&admin, &request).await;
             let (success, report) = add_envelope(&admin, &request, &result);
             output::print_output_with_success("user.add", report, &format, success);
-            result?;
+            let outcome = result?;
             eprintln!("Restart the daemon to load client '{}'.", request.name);
+            if matches!(outcome.delivered, Delivered::EntryKept { .. }) {
+                eprintln!("{}", entry_kept_notice(&request.name));
+            }
             if let Some(notice) = token_only_notice(&common.clients_file, &request.name) {
                 eprintln!("{notice}");
             }
@@ -344,8 +347,11 @@ pub async fn run(
             let result = transfer(&admin(&arango, users, common), &request).await;
             let (success, report) = transfer_envelope(&request, &result);
             output::print_output_with_success("user.transfer", report, &format, success);
-            result?;
+            let outcome = result?;
             eprintln!("Restart the daemon to load the new owner of '{database}'.");
+            if outcome.entry_kept {
+                eprintln!("{}", entry_kept_notice(&args.to));
+            }
             // Not only when this run made the user: one that stopped after it
             // made the user did not say it.
             if args.new
@@ -552,6 +558,11 @@ fn add_envelope<B: UserBackend>(
                     Some(cert_sha256),
                     Some(cert_not_after),
                 ),
+                // The entry's own, so that the report agrees with the file.
+                Delivered::EntryKept {
+                    cert_sha256,
+                    cert_not_after,
+                } => (None, None, cert_sha256.as_ref(), cert_not_after.as_ref()),
             };
             json!({
                 "name": request.name,
@@ -595,6 +606,17 @@ fn token_only_notice(clients_file: &Path, name: &str) -> Option<String> {
              given by: hades user rotate {name} --identity-dir <folder>"
         )
     })
+}
+
+/// What is said when a setup was finished around an entry whose certificate was
+/// changed by hand. The path that the operator gave holds nothing new (g9).
+fn entry_kept_notice(name: &str) -> String {
+    format!(
+        "The certificate of client '{name}' in the clients file was changed by hand after an \
+         earlier run saved the entry. The entry was left as it is, and no token and no \
+         certificate was made. A new pair is made by: hades user rotate {name} --identity-dir \
+         <folder>"
+    )
 }
 
 /// As [`add_envelope`], for `user.transfer`.

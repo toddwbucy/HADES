@@ -161,6 +161,12 @@ pub(crate) enum Delivered {
         cert_sha256: String,
         cert_not_after: String,
     },
+    /// Nothing new. The entry that an earlier run saved had its certificate
+    /// changed by hand since, and it was left as it is. These are its fields.
+    EntryKept {
+        cert_sha256: Option<String>,
+        cert_not_after: Option<String>,
+    },
 }
 
 /// Make the user, or finish making it.
@@ -170,9 +176,13 @@ pub(crate) async fn add<B: UserBackend>(
 ) -> Result<AddOutcome> {
     let mut setup = Setup::open(admin, request)?;
     setup.run().await?;
-    let delivered = match &request.credentials {
-        Credentials::TokenFile(path) => Delivered::TokenFile(path.clone()),
-        Credentials::IdentityDir { dir, .. } => {
+    let delivered = match (setup.kept, &request.credentials) {
+        (Some(entry), _) => Delivered::EntryKept {
+            cert_sha256: entry.cert_sha256,
+            cert_not_after: entry.cert_not_after,
+        },
+        (None, Credentials::TokenFile(path)) => Delivered::TokenFile(path.clone()),
+        (None, Credentials::IdentityDir { dir, .. }) => {
             // From the record: a folder that was kept has its own end date.
             let (cert, not_after) = (setup.record.cert_sha256, setup.record.cert_not_after);
             Delivered::IdentityDir {
@@ -211,6 +221,8 @@ struct Setup<'a, B: UserBackend> {
     /// ArangoDB answered that it made the database, and its id is not read yet.
     /// When a run stops here, the next one is refused.
     id_missing: bool,
+    /// The entry that was there, when its certificate is not the recorded one.
+    kept: Option<FileEntry>,
 }
 
 impl<'a, B: UserBackend> Setup<'a, B> {
@@ -244,6 +256,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             password: None,
             create_sent: false,
             id_missing: false,
+            kept: None,
         })
     }
 
@@ -350,12 +363,13 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     }
 
     /// No entry stands in the way. An entry that this setup wrote itself does
-    /// not: the run stopped after the save, or the save failed after its rename.
+    /// not, whatever certificate it lists now: the run stopped after the save, or
+    /// the save failed after its rename.
     fn check_clients_file(&self) -> Result<()> {
         let (name, path) = (&self.request.name, self.admin.clients_file.display());
         let doc = ClientsDoc::load_or_new(&self.admin.clients_file)?;
         if let Some(entry) = doc.entry(name)
-            && Some(entry) != self.own_entry().as_ref()
+            && !self.wrote(entry)
         {
             return Err(refusal(format!("user '{name}' is already in {path}")));
         }
@@ -763,12 +777,37 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         })
     }
 
+    /// Whether this setup wrote `entry`. The certificate is not compared: an
+    /// operator may list one by hand, or take one out, before the setup is
+    /// finished. That must not leave `user remove` as the only way out of a user
+    /// that works (g9). The token shows whose entry it is, since no other setup
+    /// has it.
+    fn wrote(&self, entry: &FileEntry) -> bool {
+        self.own_entry().is_some_and(|own| {
+            *entry
+                == FileEntry {
+                    cert_sha256: entry.cert_sha256.clone(),
+                    cert_not_after: entry.cert_not_after.clone(),
+                    ..own
+                }
+        })
+    }
+
     /// The user's secrets and the entry. The hashes are in the record before
     /// the secrets are on disk, so a second run knows them as its own.
     fn write_client(&mut self) -> Result<()> {
         let admin = self.admin;
         let name = &self.request.name;
         let mut doc = ClientsDoc::load_or_new(&admin.clients_file)?;
+        // What the operator listed stays, and no secret is made for it: a new
+        // token would have to replace the entry, and the certificate with it.
+        if let Some(entry) = doc.entry(name)
+            && self.wrote(entry)
+            && Some(entry) != self.own_entry().as_ref()
+        {
+            self.kept = Some(entry.clone());
+            return self.done(AddStep::Done);
+        }
         let written = match &self.request.credentials {
             Credentials::TokenFile(path) => self.holds_own_token(path)?,
             Credentials::IdentityDir {
@@ -2221,27 +2260,107 @@ mod tests {
         assert!(m.contains("its token belongs to an identity folder"), "{m}");
     }
 
+    /// The entry of a stopped setup, with the certificate fields changed by hand.
+    /// Its token is still the recorded one.
+    async fn stopped_with_an_edited_certificate(
+        identity: bool,
+        cert: Option<&str>,
+        not_after: Option<&str>,
+    ) -> Fx {
+        let fx = Fx::new();
+        let request = if identity {
+            fx.identity_request("laptop", "laptop_kb", day(24))
+        } else {
+            fx.request("laptop", Some("laptop_kb"))
+        };
+        add_request(&fx, request).await.unwrap();
+        bring_the_record_back(&fx).await;
+        let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        let mut entry = doc.remove("laptop").unwrap();
+        entry.cert_sha256 = cert.map(str::to_string);
+        entry.cert_not_after = not_after.map(str::to_string);
+        doc.add(entry).unwrap();
+        doc.save(fx.admin().users.gid()).unwrap();
+        fx
+    }
+
+    /// The operator listed a certificate, or took one out, after the entry was
+    /// saved and before the setup was finished. The second run finishes, and
+    /// leaves the entry and every secret as they are (g9).
     #[tokio::test]
-    async fn an_entry_with_a_certificate_the_record_does_not_know_is_refused() {
-        type Change = fn(&mut SetupRecord);
-        let changes: [Change; 3] = [
-            |r| (r.cert_sha256, r.cert_not_after) = (None, None),
-            |r| r.cert_sha256 = Some("d".repeat(64)),
-            |r| r.cert_not_after = Some("2029-03-29".into()),
+    async fn a_certificate_changed_by_hand_does_not_strand_a_stopped_setup() {
+        let by_hand = "d".repeat(64);
+        for (identity, cert, not_after) in [
+            (false, Some(&*by_hand), None),
+            (false, Some(&*by_hand), Some("2029-03-28")),
+            (true, Some(&*by_hand), Some("2029-03-28")),
+            (true, None, None),
+        ] {
+            for other_flag in [false, true] {
+                // The operator may have carried the secrets away already.
+                for carried in [false, true] {
+                    let fx = stopped_with_an_edited_certificate(identity, cert, not_after).await;
+                    if carried && identity {
+                        std::fs::remove_dir_all(fx.identity_dir("laptop")).unwrap();
+                    } else if carried {
+                        std::fs::remove_file(token_path(&fx)).unwrap();
+                    }
+                    let before = (std::fs::read(fx.clients_file()).unwrap(), folder(&fx));
+                    let secrets = names_in(&fx.token_dir());
+                    let request = if identity != other_flag {
+                        fx.identity_request("laptop", "laptop_kb", day(26))
+                    } else {
+                        fx.request("laptop", Some("laptop_kb"))
+                    };
+                    let outcome = add_request(&fx, request).await.unwrap();
+                    assert!(outcome.resumed);
+                    assert_eq!(
+                        outcome.delivered,
+                        Delivered::EntryKept {
+                            cert_sha256: cert.map(str::to_string),
+                            cert_not_after: not_after.map(str::to_string),
+                        }
+                    );
+                    // No operands: they hold a key.
+                    assert!((std::fs::read(fx.clients_file()).unwrap(), folder(&fx)) == before);
+                    assert_eq!(names_in(&fx.token_dir()), secrets);
+                    assert_eq!(fx.admin().users.record("laptop").unwrap(), None);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_setup_with_a_certificate_added_by_hand_can_be_removed() {
+        let cert = "d".repeat(64);
+        let fx = stopped_with_an_edited_certificate(false, Some(&cert), None).await;
+        let outcome = fx.remove("laptop").await.unwrap();
+        assert!(outcome.account_deleted);
+        assert_eq!(outcome.clients_left, 0);
+        assert_eq!(fx.admin().users.record("laptop").unwrap(), None);
+    }
+
+    /// Only the certificate may differ. Another token, account, tier or database
+    /// is another client's entry.
+    #[tokio::test]
+    async fn an_entry_that_differs_in_more_than_the_certificate_is_refused() {
+        type Change = fn(&mut FileEntry);
+        let changes: [Change; 4] = [
+            |e| e.token_sha256 = "e".repeat(64),
+            |e| e.arango_user = Some("other".into()),
+            |e| e.tier = ClientTier::Provision,
+            |e| e.default_db = None,
         ];
         for change in changes {
-            let fx = Fx::new();
-            let request = || fx.identity_request("laptop", "laptop_kb", day(24));
-            add_request(&fx, request()).await.unwrap();
-            bring_the_record_back(&fx).await;
-            let mut record = record(&fx);
-            change(&mut record);
-            save_record(&fx, &record);
-            for request in [request(), fx.request("laptop", Some("laptop_kb"))] {
-                let m = refused(&fx, request).await;
-                assert!(m.contains("user 'laptop' is already in"), "{m}");
-            }
-            assert!(!token_path(&fx).exists());
+            let cert = "d".repeat(64);
+            let fx = stopped_with_an_edited_certificate(false, Some(&cert), None).await;
+            let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            let mut entry = doc.remove("laptop").unwrap();
+            change(&mut entry);
+            doc.add(entry).unwrap();
+            doc.save(fx.admin().users.gid()).unwrap();
+            let m = refused(&fx, fx.request("laptop", Some("laptop_kb"))).await;
+            assert!(m.contains("user 'laptop' is already in"), "{m}");
         }
     }
 
