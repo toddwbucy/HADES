@@ -1,6 +1,6 @@
 //! The files `hades user` keeps (s35): the users folder, with its lock, its
-//! password files, its setup records and its records of databases that have no
-//! owner, and the token file the operator names.
+//! password files, its setup and rotation records and its records of databases
+//! that have no owner, and the token file the operator names.
 //!
 //! A file that is replaced is written whole beside its path and renamed into
 //! place, so a reader sees the old file or the new one and never a part. Every
@@ -63,6 +63,13 @@ pub struct SetupRecord {
     /// The request of `next` was sent, or is about to be.
     pub in_flight: bool,
     pub token_sha256: Option<String>,
+    /// The certificate that was made with that token, and its stated end date
+    /// (g9). They change with the token, in one save, or the entry could get two
+    /// halves that do not work together. Absent in a record from before g9.
+    #[serde(default)]
+    pub cert_sha256: Option<String>,
+    #[serde(default)]
+    pub cert_not_after: Option<String>,
 }
 
 pub const RECORD_FORMAT: &str = "hades-user-setup-v1";
@@ -86,6 +93,31 @@ pub struct LeftDatabase {
 pub const LEFT_FORMAT: &str = "hades-user-left-v1";
 
 const LEFT_SUFFIX: &str = ".left.json";
+
+/// The certificate and token that `user rotate --identity-dir` made, saved
+/// before their folder is written and removed after the clients file is (g9).
+///
+/// Without it, the folder of a rotation that stopped looks like the folder of a
+/// pair that was rotated out, and that one must never come back into force. It
+/// holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationRecord {
+    /// [`ROTATION_FORMAT`]. Any other value is refused on read.
+    pub format: String,
+    pub name: String,
+    /// The `token_sha256` of the entry when the pair was made. Once the entry
+    /// holds another token, the pair is out of date for good: it was in force
+    /// and replaced, or something newer took its place.
+    pub replaces_token_sha256: String,
+    pub token_sha256: String,
+    pub cert_sha256: String,
+    pub cert_not_after: String,
+}
+
+pub const ROTATION_FORMAT: &str = "hades-user-rotation-v1";
+
+const ROTATION_SUFFIX: &str = ".rotate.json";
 const LOCK_FILE: &str = ".lock";
 /// The ending of the new file a write makes beside its target.
 const NEW_SUFFIX: &str = ".new";
@@ -233,6 +265,44 @@ impl UsersDir {
         remove_file(&self.record_path(name))
     }
 
+    /// The rotation record of `name`, or `None` when there is none. As with a
+    /// setup record, one that names another user is refused.
+    pub fn rotation_record(&self, name: &str) -> Result<Option<RotationRecord>> {
+        check_name(name)?;
+        let path = self.rotation_path(name);
+        // Every rotation of the user reads it, so a damaged one blocks them all.
+        let record: Option<RotationRecord> =
+            read_record("rotation record", &path, ROTATION_FORMAT, self.me).with_context(|| {
+                format!(
+                    "the rotation record {} cannot be used. If it is damaged, remove it by hand. \
+                     The folder of a rotation that stopped is then not used",
+                    path.display()
+                )
+            })?;
+        if let Some(record) = &record {
+            anyhow::ensure!(
+                record.name == name,
+                "rotation record {} names another user, not '{name}'",
+                path.display()
+            );
+        }
+        Ok(record)
+    }
+
+    pub fn save_rotation_record(&self, record: &RotationRecord) -> Result<()> {
+        check_name(&record.name)?;
+        let mut content = serde_json::to_vec_pretty(record)?;
+        content.push(b'\n');
+        let path = self.rotation_path(&record.name);
+        write_atomic(&path, &content, 0o600, None, None)
+    }
+
+    /// True when there was a record to remove.
+    pub fn remove_rotation_record(&self, name: &str) -> Result<bool> {
+        check_name(name)?;
+        remove_file(&self.rotation_path(name))
+    }
+
     /// Every setup record in the folder, in the order of their names.
     ///
     /// One that cannot be used is an error in its place, not skipped: skipping
@@ -317,6 +387,10 @@ impl UsersDir {
 
     fn record_path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}{RECORD_SUFFIX}"))
+    }
+
+    fn rotation_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}{ROTATION_SUFFIX}"))
     }
 
     fn left_path(&self, database: &str) -> PathBuf {
@@ -425,7 +499,7 @@ fn remove_leftovers(dir: &Path) -> Result<()> {
 
 /// The name of the new file that a write to `target` makes: hidden, and with an
 /// ending no reader of the folder looks for.
-fn temporary_name(target: &str) -> Result<String> {
+pub(crate) fn temporary_name(target: &str) -> Result<String> {
     Ok(format!(
         ".{target}.{}{NEW_SUFFIX}",
         random_hex(NEW_ID_BYTES)?
@@ -546,7 +620,7 @@ pub fn write_token_file(path: &Path, token: &Password) -> Result<()> {
 ///
 /// Checked and read through one handle that follows no link and waits on no
 /// FIFO, like a password file: root reads the path that an operator typed (s35).
-fn read_regular(what: &str, path: &Path) -> Result<Option<(String, Metadata)>> {
+pub(crate) fn read_regular(what: &str, path: &Path) -> Result<Option<(String, Metadata)>> {
     let at = || format!("{what} {}", path.display());
     let cannot = || format!("{} cannot be read", at());
     let opened = match open_password_file(path) {
@@ -627,18 +701,55 @@ pub(crate) fn write_atomic(
 
 /// A file that did not exist, mode exactly 0600. `create_new` refuses a link
 /// too, so nothing is written through one.
-fn new_private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn new_private_file(path: &Path) -> std::io::Result<File> {
+    private_file_with(path, mode_of_open)
+}
+
+/// [`new_private_file`], with the way its mode is read back.
+fn private_file_with(
+    path: &Path,
+    read_mode: impl FnOnce(&File) -> std::io::Result<u32>,
+) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    if let Err(e) = file.set_permissions(Permissions::from_mode(0o600)) {
+    let kept = file
+        .set_permissions(Permissions::from_mode(0o600))
+        .and_then(|()| read_mode(&file))
+        .and_then(|kept| check_mode(kept, 0o600, path));
+    if let Err(e) = kept {
         // Empty, and never handed out.
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
     Ok(file)
+}
+
+/// Give the open `file` at `path` exactly `mode`, or fail.
+pub(crate) fn set_mode(file: &File, path: &Path, mode: u32) -> std::io::Result<()> {
+    file.set_permissions(Permissions::from_mode(mode))?;
+    check_mode(mode_of_open(file)?, mode, path)
+}
+
+fn mode_of_open(file: &File) -> std::io::Result<u32> {
+    Ok(file.metadata()?.mode())
+}
+
+/// Whether the mode that was set is there. Some filesystems, vfat among them,
+/// answer the change with success and keep the mode of the mount, which can let
+/// every local user read the file (g9).
+fn check_mode(kept: u32, want: u32, path: &Path) -> std::io::Result<()> {
+    let kept = kept & 0o7777;
+    if kept == want {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "the filesystem does not keep file modes: {} has mode {kept:04o} and not {want:04o}. \
+         Name a path on another filesystem",
+        path.display()
+    )))
 }
 
 /// Remove the unfinished file `path` after `error`. When that fails too, the
@@ -671,7 +782,7 @@ fn remove_file(path: &Path) -> Result<bool> {
 }
 
 /// A rename, a new name or a removal lasts only once the folder is synced.
-fn sync_folder_of(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_folder_of(path: &Path) -> std::io::Result<()> {
     File::open(folder_of(path))?.sync_all()
 }
 
@@ -725,7 +836,41 @@ mod tests {
             next: AddStep::PasswordFile,
             in_flight: true,
             token_sha256: Some(sha256_hex(&Password::new("fake-t0ken"))),
+            cert_sha256: Some("c".repeat(64)),
+            cert_not_after: Some("2029-03-28".into()),
         }
+    }
+
+    /// A setup that stopped before the update that added the certificate must
+    /// still be finished after it (g9). The text is what that version wrote.
+    #[test]
+    fn a_record_from_before_the_certificates_still_reads() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        let path = dir.path().join("laptop.setup.json");
+        let old = r#"{
+  "format": "hades-user-setup-v1",
+  "name": "laptop",
+  "database": "laptop_kb",
+  "database_id": "4711",
+  "tier": "read",
+  "schema_sha256": null,
+  "service_account": "hades",
+  "setup_id": "00ff",
+  "next": "password_file",
+  "in_flight": true,
+  "token_sha256": null
+}
+"#;
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let want = SetupRecord {
+            token_sha256: None,
+            cert_sha256: None,
+            cert_not_after: None,
+            ..record_of("laptop")
+        };
+        assert_eq!(users.record("laptop").unwrap(), Some(want));
     }
 
     /// The setup records, or the first error among them.
@@ -892,6 +1037,29 @@ mod tests {
         assert!(names_in(good.path()).is_empty());
     }
 
+    /// Some filesystems answer a change of the mode with success and keep their
+    /// own, which lets every local user read the file (g9). None is mounted for
+    /// a test, so the mode that is read back is made up here.
+    #[test]
+    fn a_file_whose_mode_is_not_kept_is_removed_before_it_holds_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laptop.token");
+        for kept in [0o755, 0o644, 0o700, 0o4600] {
+            let file = private_file_with(&path, |_| Ok(0o100_000 | kept));
+            let m = file.unwrap_err().to_string();
+            assert!(m.contains("the filesystem does not keep file modes"), "{m}");
+            assert!(m.contains(path.to_str().unwrap()), "{m}");
+            assert!(names_in(dir.path()).is_empty());
+        }
+        new_private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+
+        let folder = std::fs::File::open(dir.path()).unwrap();
+        set_mode(&folder, dir.path(), 0o700).unwrap();
+        assert_eq!(mode_of(dir.path()), 0o700);
+        assert!(check_mode(0o40_755, 0o700, dir.path()).is_err());
+    }
+
     #[test]
     fn a_token_file_is_new_private_and_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
@@ -955,6 +1123,80 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_record_round_trips_and_is_held_to_the_rules_of_the_others() {
+        let dir = users_folder(0o750);
+        let users = UsersDir::open(dir.path()).unwrap();
+        let record = RotationRecord {
+            format: ROTATION_FORMAT.into(),
+            name: "laptop".into(),
+            replaces_token_sha256: "a".repeat(64),
+            token_sha256: "b".repeat(64),
+            cert_sha256: "c".repeat(64),
+            cert_not_after: "2029-03-28".into(),
+        };
+        assert_eq!(users.rotation_record("laptop").unwrap(), None);
+        assert!(!users.remove_rotation_record("laptop").unwrap());
+        users.save_rotation_record(&record).unwrap();
+        assert_eq!(
+            users.rotation_record("laptop").unwrap(),
+            Some(record.clone())
+        );
+        let path = dir.path().join("laptop.rotate.json");
+        assert_eq!(mode_of(&path), 0o600);
+        // It is neither of the other two kinds.
+        assert!(users.records().unwrap().is_empty());
+        assert!(users.left_databases().unwrap().is_empty());
+
+        // Every field there is, so a new one that holds a secret is noticed.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "cert_not_after",
+                "cert_sha256",
+                "format",
+                "name",
+                "replaces_token_sha256",
+                "token_sha256"
+            ]
+        );
+
+        // Copies, for the mode.
+        let reader = dir.path().join("reader.rotate.json");
+        std::fs::copy(&path, &reader).unwrap();
+        let m = format!("{:#}", users.rotation_record("reader").unwrap_err());
+        assert!(m.contains("names another user, not 'reader'"), "{m}");
+        for (from, to, want) in [
+            (ROTATION_FORMAT, "x", ROTATION_FORMAT),
+            ("\"name\"", "\"x\": 1, \"name\"", "is not valid"),
+        ] {
+            std::fs::write(&path, raw.replace(from, to)).unwrap();
+            let m = format!("{:#}", users.rotation_record("laptop").unwrap_err());
+            assert!(m.contains("laptop.rotate.json") && m.contains(want), "{m}");
+            // The record blocks every rotation of the user, so the way out is said.
+            assert!(m.contains("remove it by hand"), "{m}");
+        }
+        std::fs::write(&path, &raw).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o660)).unwrap();
+        let m = format!("{:#}", users.rotation_record("laptop").unwrap_err());
+        assert!(m.contains("can be written by more than its owner"), "{m}");
+        assert!(users.remove_rotation_record("laptop").unwrap());
+
+        for name in ["../laptop", "Laptop", ""] {
+            let bad = RotationRecord {
+                name: name.into(),
+                ..record.clone()
+            };
+            users.save_rotation_record(&bad).unwrap_err();
+            users.rotation_record(name).unwrap_err();
+            users.remove_rotation_record(name).unwrap_err();
+        }
+    }
+
+    #[test]
     fn a_setup_record_round_trips_and_holds_no_secret() {
         let dir = users_folder(0o750);
         let users = UsersDir::open(dir.path()).unwrap();
@@ -974,6 +1216,8 @@ mod tests {
         assert_eq!(
             fields,
             [
+                "cert_not_after",
+                "cert_sha256",
                 "database",
                 "database_id",
                 "format",

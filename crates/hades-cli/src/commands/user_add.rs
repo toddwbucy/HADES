@@ -13,12 +13,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::NaiveDate;
 use hades_core::config::Password;
 use hades_core::schema_apply::{self, SchemaFile};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
 use super::user::Admin;
 use super::user_arango::{Grant, Mark, UserBackend, grant_differences, name_is_taken};
+use super::user_certs::{
+    EndpointCert, check_parent, identity_dir_hashes, issue, update_endpoint_cert,
+    write_identity_dir,
+};
 use super::user_secrets::{random_hex, random_secret, sha256_hex};
 use super::user_store::{
     AddStep, RECORD_FORMAT, SetupRecord, check_database_name, folder_of, token_file_hash,
@@ -38,7 +43,21 @@ pub(crate) struct AddRequest {
     /// There exactly when `database` is.
     pub schema: Option<SchemaFile>,
     pub schema_sha256: Option<String>,
-    pub token_file: PathBuf,
+    pub credentials: Credentials,
+}
+
+/// How the operator gets a user's new secrets, from `add` and from `rotate` (g9).
+pub(crate) enum Credentials {
+    /// A bearer token alone, in this file.
+    TokenFile(PathBuf),
+    /// A token and a client certificate with its key, in this folder.
+    IdentityDir {
+        dir: PathBuf,
+        /// Copied into the folder.
+        endpoint_cert: EndpointCert,
+        /// The first day of the certificate, a UTC date.
+        today: NaiveDate,
+    },
 }
 
 impl AddRequest {
@@ -48,7 +67,7 @@ impl AddRequest {
         database: Option<&str>,
         tier: ClientTier,
         schema: Option<&Path>,
-        token_file: &Path,
+        credentials: Credentials,
         service_account: &str,
     ) -> Result<Self> {
         // A name that breaks a rule is not repeated: a secret may have been
@@ -73,19 +92,22 @@ impl AddRequest {
                 (None, None)
             }
         };
-        let folder = folder_of(token_file);
-        ensure!(
-            folder.is_dir(),
-            "the folder {} of the token file does not exist",
-            folder.display()
-        );
+        // The folder of an identity folder has stricter rules, which `add` checks.
+        if let Credentials::TokenFile(token_file) = &credentials {
+            let folder = folder_of(token_file);
+            ensure!(
+                folder.is_dir(),
+                "the folder {} of the token file does not exist",
+                folder.display()
+            );
+        }
         Ok(Self {
             name: name.into(),
             database: database.map(str::to_string),
             tier,
             schema,
             schema_sha256,
-            token_file: token_file.into(),
+            credentials,
         })
     }
 }
@@ -98,6 +120,52 @@ fn same_place(a: &Path, b: &Path) -> bool {
         Some(folder.join(path.file_name()?))
     };
     place(a).is_some_and(|a| place(b) == Some(a))
+}
+
+/// Whether two paths lead to one folder that exists.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a.canonicalize()
+        .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Refuse a path for new secrets that is the wrong place for them, whatever is
+/// there. `user add` and `user rotate` both ask before they change anything.
+pub(crate) fn check_place(
+    credentials: &Credentials,
+    users_dir: &Path,
+    clients_file: &Path,
+) -> Result<()> {
+    let (flag, path) = match credentials {
+        Credentials::TokenFile(path) => ("--token-file", path),
+        Credentials::IdentityDir { dir, .. } => ("--identity-dir", dir),
+    };
+    let at = path.display();
+    // The command writes files of its own there. `laptop.password` may be free
+    // now and not when the user's secrets are written.
+    ensure!(
+        !same_folder(folder_of(path), users_dir),
+        "{flag} {at} is in the users folder, which is for the files of this command: name a path \
+         in another folder"
+    );
+    match credentials {
+        // The token would be written there, and then the clients file over it.
+        Credentials::TokenFile(_) => {
+            ensure!(
+                !same_place(path, clients_file),
+                "{flag} {at} is the clients file"
+            );
+            Ok(())
+        }
+        // In the folder it would be carried away with the user's secrets, and
+        // the daemon could not read it.
+        Credentials::IdentityDir { dir, .. } => {
+            ensure!(
+                !same_place(dir, clients_file) && !same_place(dir, folder_of(clients_file)),
+                "{flag} {at} is the clients file or its folder"
+            );
+            check_parent(dir)
+        }
+    }
 }
 
 /// The schema in `path`, or the built-in one, and the SHA-256 of its text.
@@ -120,7 +188,25 @@ pub(crate) struct AddOutcome {
     /// This run finished a setup that an earlier one began.
     pub resumed: bool,
     pub password_file: PathBuf,
-    pub token_file: PathBuf,
+    pub delivered: Delivered,
+}
+
+/// What a finished run left for the operator to carry to the user. It names
+/// files and holds no secret.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Delivered {
+    TokenFile(PathBuf),
+    IdentityDir {
+        dir: PathBuf,
+        cert_sha256: String,
+        cert_not_after: String,
+    },
+    /// Nothing new. The entry that an earlier run saved had its certificate
+    /// changed by hand since, and it was left as it is. These are its fields.
+    EntryKept {
+        cert_sha256: Option<String>,
+        cert_not_after: Option<String>,
+    },
 }
 
 /// Make the user, or finish making it.
@@ -130,10 +216,26 @@ pub(crate) async fn add<B: UserBackend>(
 ) -> Result<AddOutcome> {
     let mut setup = Setup::open(admin, request)?;
     setup.run().await?;
+    let delivered = match (setup.kept, &request.credentials) {
+        (Some(entry), _) => Delivered::EntryKept {
+            cert_sha256: entry.cert_sha256,
+            cert_not_after: entry.cert_not_after,
+        },
+        (None, Credentials::TokenFile(path)) => Delivered::TokenFile(path.clone()),
+        (None, Credentials::IdentityDir { dir, .. }) => {
+            // From the record: a folder that was kept has its own end date.
+            let (cert, not_after) = (setup.record.cert_sha256, setup.record.cert_not_after);
+            Delivered::IdentityDir {
+                dir: dir.clone(),
+                cert_sha256: cert.context("this setup has no certificate")?,
+                cert_not_after: not_after.context("this setup has no certificate")?,
+            }
+        }
+    };
     Ok(AddOutcome {
         resumed: setup.resumed,
         password_file: admin.users.password_path(&request.name),
-        token_file: request.token_file.clone(),
+        delivered,
     })
 }
 
@@ -159,6 +261,8 @@ struct Setup<'a, B: UserBackend> {
     /// ArangoDB answered that it made the database, and its id is not read yet.
     /// When a run stops here, the next one is refused.
     id_missing: bool,
+    /// The entry that was there, when its certificate is not the recorded one.
+    kept: Option<FileEntry>,
 }
 
 impl<'a, B: UserBackend> Setup<'a, B> {
@@ -180,6 +284,8 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 next: AddStep::Account,
                 in_flight: false,
                 token_sha256: None,
+                cert_sha256: None,
+                cert_not_after: None,
             },
         };
         Ok(Self {
@@ -190,6 +296,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             password: None,
             create_sent: false,
             id_missing: false,
+            kept: None,
         })
     }
 
@@ -243,7 +350,7 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     async fn check(&self) -> Result<()> {
         self.check_same_setup()?;
         self.check_clients_file()?;
-        self.check_token_file()?;
+        self.check_credentials()?;
 
         let (arango, name) = (self.admin.arango, &self.request.name);
         let service = &self.admin.service_account;
@@ -296,12 +403,13 @@ impl<'a, B: UserBackend> Setup<'a, B> {
     }
 
     /// No entry stands in the way. An entry that this setup wrote itself does
-    /// not: the run stopped after the save, or the save failed after its rename.
+    /// not, whatever certificate it lists now: the run stopped after the save, or
+    /// the save failed after its rename.
     fn check_clients_file(&self) -> Result<()> {
         let (name, path) = (&self.request.name, self.admin.clients_file.display());
         let doc = ClientsDoc::load_or_new(&self.admin.clients_file)?;
         if let Some(entry) = doc.entry(name)
-            && Some(entry) != self.own_entry().as_ref()
+            && !self.wrote(entry)
         {
             return Err(refusal(format!("user '{name}' is already in {path}")));
         }
@@ -337,26 +445,61 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         Ok(())
     }
 
-    /// A file at the token path is there only when this setup wrote it.
-    fn check_token_file(&self) -> Result<()> {
-        let path = &self.request.token_file;
-        if same_place(path, &self.admin.clients_file) {
-            // The token would be written there, and then the clients file over it.
-            return Err(refusal(format!(
-                "--token-file {} is the clients file",
-                path.display()
-            )));
-        }
-        match token_file_hash(path).map_err(|e| refusal(format!("{e:#}")))? {
-            Some(hash) if self.record.token_sha256.as_ref() != Some(&hash) => {
-                Err(refusal(format!(
-                    "token file {} exists and does not hold a token of this setup. It is never \
-                     overwritten: remove it, or name another file",
-                    path.display()
-                )))
-            }
-            _ => Ok(()),
-        }
+    /// Something at the path for the secrets is there only when this setup
+    /// wrote it.
+    fn check_credentials(&self) -> Result<()> {
+        let credentials = &self.request.credentials;
+        check_place(
+            credentials,
+            self.admin.users.path(),
+            &self.admin.clients_file,
+        )
+        .and_then(|()| match credentials {
+            Credentials::TokenFile(path) => self.holds_own_token(path).map(drop),
+            Credentials::IdentityDir { dir, .. } => self.holds_own_identity(dir).map(drop),
+        })
+        .map_err(|e| refusal(format!("{e:#}")))
+    }
+
+    /// Whether the token file is there. One that this setup did not write is an
+    /// error.
+    fn holds_own_token(&self, path: &Path) -> Result<bool> {
+        let Some(hash) = token_file_hash(path)? else {
+            return Ok(false);
+        };
+        // "Newest", because after a change of flag the token of an earlier run is
+        // of this setup too, and the record no longer has its hash (g9).
+        let why = if self.record.token_sha256 != Some(hash) {
+            "it does not hold the newest token of this setup"
+        } else if self.record.cert_sha256.is_some() {
+            // No use without the key beside it.
+            "its token belongs to an identity folder"
+        } else {
+            return Ok(true);
+        };
+        bail!(
+            "token file {} exists, and {why}. It is never overwritten: remove it, or name another \
+             file",
+            path.display()
+        )
+    }
+
+    /// As [`Self::holds_own_token`], for the identity folder. It is this setup's
+    /// when both its hashes are the recorded ones, and it must be whole.
+    fn holds_own_identity(&self, dir: &Path) -> Result<bool> {
+        let what_to_do = "It is never written into: remove it, or name another folder";
+        let found = identity_dir_hashes(dir).map_err(|e| anyhow!("{e:#}. {what_to_do}"))?;
+        let Some((cert, token)) = found else {
+            return Ok(false);
+        };
+        ensure!(
+            self.record.cert_sha256 == Some(cert.to_string())
+                && self.record.token_sha256 == Some(token),
+            "identity folder {} exists, and it does not hold the newest certificate and token of \
+             this setup. {what_to_do}",
+            dir.display()
+        );
+        Ok(true)
     }
 
     /// Whether `made`, an account or a database that `step` makes, may be used.
@@ -494,6 +637,10 @@ impl<'a, B: UserBackend> Setup<'a, B> {
                 AddStep::Grants => self.set_grants().await?,
                 AddStep::Client => self.write_client()?,
                 AddStep::Done => {
+                    // An entry that was taken out by hand can have left one. It
+                    // is out of date by its own words, and goes so that nobody
+                    // wonders about it (g9).
+                    self.admin.users.remove_rotation_record(name)?;
                     self.admin.users.remove_record(name)?;
                     return Ok(());
                 }
@@ -644,33 +791,63 @@ impl<'a, B: UserBackend> Setup<'a, B> {
             token_sha256: self.record.token_sha256.clone()?,
             default_db: self.request.database.clone(),
             arango_user: Some(self.request.name.clone()),
-            cert_sha256: None,
-            cert_not_after: None,
+            cert_sha256: self.record.cert_sha256.clone(),
+            cert_not_after: self.record.cert_not_after.clone(),
         })
     }
 
-    /// The token file and the entry. The hash is in the record before the token
-    /// is on disk, so a second run knows the file as its own.
+    /// Whether this setup wrote `entry`. The certificate is not compared: an
+    /// operator may list one by hand, or take one out, before the setup is
+    /// finished. That must not leave `user remove` as the only way out of a user
+    /// that works (g9). The token shows whose entry it is, since no other setup
+    /// has it.
+    fn wrote(&self, entry: &FileEntry) -> bool {
+        self.own_entry().is_some_and(|own| {
+            *entry
+                == FileEntry {
+                    cert_sha256: entry.cert_sha256.clone(),
+                    cert_not_after: entry.cert_not_after.clone(),
+                    ..own
+                }
+        })
+    }
+
+    /// The user's secrets and the entry. The hashes are in the record before
+    /// the secrets are on disk, so a second run knows them as its own.
     fn write_client(&mut self) -> Result<()> {
         let admin = self.admin;
-        let (name, path) = (&self.request.name, &self.request.token_file);
+        let name = &self.request.name;
         let mut doc = ClientsDoc::load_or_new(&admin.clients_file)?;
-        match token_file_hash(path)? {
-            Some(hash) if self.record.token_sha256.as_ref() == Some(&hash) => {}
-            Some(_) => bail!("token file {} exists", path.display()),
-            None => {
-                // The entry of a token that is lost goes first. With the new
-                // hash recorded and the old entry still there, the next run
-                // would not know that entry as its own.
-                if doc.entry(name).is_some() && doc.entry(name) == self.own_entry().as_ref() {
-                    doc.remove(name)?;
-                    doc.save(admin.users.gid())?;
+        // What the operator listed stays, and no secret is made for it: a new
+        // token would have to replace the entry, and the certificate with it.
+        if let Some(entry) = doc.entry(name)
+            && self.wrote(entry)
+            && Some(entry) != self.own_entry().as_ref()
+        {
+            self.kept = Some(entry.clone());
+            return self.done(AddStep::Done);
+        }
+        let written = match &self.request.credentials {
+            Credentials::TokenFile(path) => self.holds_own_token(path)?,
+            Credentials::IdentityDir {
+                dir, endpoint_cert, ..
+            } => {
+                let own = self.holds_own_identity(dir)?;
+                if own {
+                    update_endpoint_cert(dir, endpoint_cert)?;
                 }
-                let token = random_secret()?;
-                self.record.token_sha256 = Some(sha256_hex(&token));
-                admin.users.save_record(&self.record)?;
-                write_token_file(path, &token)?;
+                own
             }
+        };
+        if !written {
+            // The entry of a token that is lost goes first. With the new hash
+            // recorded and the old entry still there, the next run would not
+            // know that entry as its own.
+            if doc.entry(name).is_some() && doc.entry(name) == self.own_entry().as_ref() {
+                doc.remove(name)?;
+                doc.save(admin.users.gid())?;
+            }
+            self.write_credentials()?;
         }
         let own = self.own_entry().context("this setup has no token")?;
         if doc.entry(name) != Some(&own) {
@@ -679,11 +856,40 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         }
         self.done(AddStep::Done)
     }
+
+    /// Make the secrets, record their hashes, then write them. An earlier run
+    /// may have been given the other flag, so all three fields of the record are
+    /// set in one save: a certificate never stays beside a token that was not
+    /// made with it (g9).
+    fn write_credentials(&mut self) -> Result<()> {
+        let users = &self.admin.users;
+        let token = random_secret()?;
+        self.record.token_sha256 = Some(sha256_hex(&token));
+        match &self.request.credentials {
+            Credentials::TokenFile(path) => {
+                self.record.cert_sha256 = None;
+                self.record.cert_not_after = None;
+                users.save_record(&self.record)?;
+                write_token_file(path, &token)
+            }
+            Credentials::IdentityDir {
+                dir,
+                endpoint_cert,
+                today,
+            } => {
+                let issued = issue(&self.request.name, *today)?;
+                self.record.cert_sha256 = Some(issued.fingerprint().to_string());
+                self.record.cert_not_after = Some(issued.not_after().to_string());
+                users.save_record(&self.record)?;
+                write_identity_dir(dir, &issued, &token, endpoint_cert)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use hades_core::test_support::with_auth_server;
 
@@ -691,6 +897,11 @@ mod tests {
     use crate::commands::user::testing::{Fx, ServerFx};
     use crate::commands::user_arango::testing::FakeArango;
     use crate::commands::user_arango::{MARK_COLLECTION, UserBackend};
+    use crate::commands::user_certs::testing::{
+        another_endpoint_cert, endpoint_cert, holds_endpoint_cert, key_fits,
+    };
+    use crate::commands::user_certs::{CERT_FILE, ENDPOINT_FILE, KEY_FILE, TOKEN_FILE};
+    use crate::commands::user_store::effective_uid;
 
     const CLEAN_WRITES: [&str; 8] = [
         "create_account laptop",
@@ -702,6 +913,10 @@ mod tests {
         "set_grant laptop laptop_kb rw",
         "set_grant laptop _system none",
     ];
+
+    fn to(token_file: &Path) -> Credentials {
+        Credentials::TokenFile(token_file.into())
+    }
 
     /// The calls of a run that nothing stops.
     async fn clean_calls() -> Vec<String> {
@@ -782,6 +997,8 @@ mod tests {
                 next: AddStep::Client,
                 in_flight: false,
                 token_sha256: token_file_hash(&token_path(&fx)).unwrap(),
+                cert_sha256: None,
+                cert_not_after: None,
             },
         );
         fx
@@ -1016,13 +1233,13 @@ mod tests {
         std::fs::remove_dir(fx.token_dir()).unwrap();
         let admin = fx.admin();
         let request = AddRequest {
-            token_file: token_path(&fx),
+            credentials: to(&token_path(&fx)),
             ..AddRequest::new(
                 "laptop",
                 Some("laptop_kb"),
                 ClientTier::Read,
                 None,
-                &fx.clients_file(),
+                to(&fx.clients_file()),
                 "hades",
             )
             .unwrap()
@@ -1581,7 +1798,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("t");
         let new = |name: &str, database: &str| {
-            AddRequest::new(name, Some(database), ClientTier::Read, None, &token, "svc")
+            AddRequest::new(
+                name,
+                Some(database),
+                ClientTier::Read,
+                None,
+                to(&token),
+                "svc",
+            )
         };
         let ok = new("laptop", "laptop_kb").unwrap();
         assert!(ok.schema.is_some() && ok.schema_sha256.is_some());
@@ -1612,7 +1836,7 @@ mod tests {
                 Some("laptop_kb"),
                 ClientTier::Read,
                 schema,
-                token,
+                to(token),
                 "hades",
             )
             .map(|r| r.schema_sha256)
@@ -1662,7 +1886,7 @@ mod tests {
             link.join("mcp-clients.yaml"),
         ] {
             let mut request = fx.request("laptop", Some("laptop_kb"));
-            request.token_file = path;
+            request.credentials = Credentials::TokenFile(path);
             let m = format!("{:#}", add(&fx.admin(), &request).await.unwrap_err());
             assert!(m.contains("is the clients file"), "{m}");
             assert!(fx.arango.writes().is_empty() && !fx.clients_file().exists());
@@ -1710,6 +1934,613 @@ mod tests {
         let m = refusal(&fx, "laptop_kb").await;
         assert!(m.contains("is not a regular file"), "{m}");
         assert!(!fx.clients_file().exists());
+    }
+
+    // ── the identity folder (g9) ───────────────────────────────────
+
+    const FOLDER_FILES: [&str; 4] = [CERT_FILE, KEY_FILE, TOKEN_FILE, ENDPOINT_FILE];
+
+    fn day(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    async fn add_request(fx: &Fx, request: AddRequest) -> Result<AddOutcome> {
+        add(&fx.admin(), &request).await
+    }
+
+    /// As [`refusal`], for `request`: ArangoDB, the clients file and what is at
+    /// the path of the identity folder are as they were.
+    async fn refused(fx: &Fx, request: AddRequest) -> String {
+        let state = || {
+            let clients = std::fs::read(fx.clients_file()).ok();
+            (fx.arango.writes(), clients, folder(fx))
+        };
+        let before = state();
+        let m = format!("{:#}", add_request(fx, request).await.err().unwrap());
+        // No operands: they hold a key.
+        assert!(state() == before, "{m}");
+        assert!(m.ends_with("Nothing was changed."), "{m}");
+        m
+    }
+
+    /// The bytes of the files in the identity folder of `laptop`.
+    fn folder(fx: &Fx) -> [Option<Vec<u8>>; 4] {
+        FOLDER_FILES.map(|file| std::fs::read(fx.identity_dir("laptop").join(file)).ok())
+    }
+
+    fn entry(fx: &Fx) -> FileEntry {
+        let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        doc.entry("laptop").unwrap().clone()
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A run of `request` that stopped in the `Client` step, after the folder or
+    /// the token file and before the entry.
+    async fn stop_before_the_entry(fx: &Fx, request: AddRequest) {
+        let place = fx.clients_file().parent().unwrap().to_path_buf();
+        std::fs::remove_dir(&place).unwrap();
+        add_request(fx, request).await.err().unwrap();
+        std::fs::create_dir(&place).unwrap();
+        // Set explicitly: with some umasks its group could write in it.
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&place, mode).unwrap();
+        assert_eq!(record(fx).next, AddStep::Client);
+    }
+
+    /// The setup record as it was before a finished run removed it.
+    async fn bring_the_record_back(fx: &Fx) {
+        let entry = entry(fx);
+        save_record(
+            fx,
+            &SetupRecord {
+                format: RECORD_FORMAT.into(),
+                name: "laptop".into(),
+                database: Some("laptop_kb".into()),
+                database_id: Some((*fx.arango).database_id("laptop_kb").await.unwrap()),
+                tier: ClientTier::Read,
+                schema_sha256: fx.request("laptop", Some("laptop_kb")).schema_sha256,
+                service_account: "hades".into(),
+                setup_id: fx.arango.mark("laptop_kb").unwrap().setup_id,
+                next: AddStep::Done,
+                in_flight: false,
+                token_sha256: Some(entry.token_sha256),
+                cert_sha256: entry.cert_sha256,
+                cert_not_after: entry.cert_not_after,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn add_with_an_identity_folder_lists_the_certificate() {
+        let fx = Fx::new();
+        let outcome = add_request(&fx, fx.identity_request("laptop", "laptop_kb", day(24)))
+            .await
+            .unwrap();
+        // That the entry has the two hashes of the folder is one of these checks.
+        fx.assert_finished("laptop", "laptop_kb");
+        let entry = entry(&fx);
+        assert_eq!(entry.cert_not_after.as_deref(), Some("2029-03-28"));
+        assert_eq!(
+            outcome.delivered,
+            Delivered::IdentityDir {
+                dir: fx.identity_dir("laptop"),
+                cert_sha256: entry.cert_sha256.unwrap(),
+                cert_not_after: "2029-03-28".into(),
+            }
+        );
+        assert!(!token_path(&fx).exists());
+        assert_eq!(names_in(&fx.token_dir()), ["laptop.identity"]);
+        // A second user, for the rule that no two entries list one certificate.
+        add_request(&fx, fx.identity_request("reader", "reader_kb", day(24)))
+            .await
+            .unwrap();
+        fx.assert_finished("reader", "reader_kb");
+    }
+
+    /// The end date is the one in the kept certificate, also on a later day.
+    #[tokio::test]
+    async fn a_stop_after_the_identity_folder_keeps_it() {
+        let fx = Fx::new();
+        stop_before_the_entry(&fx, fx.identity_request("laptop", "laptop_kb", day(24))).await;
+        let first = folder(&fx);
+        assert!(first.iter().all(Option::is_some));
+        assert!(!fx.clients_file().exists());
+        let outcome = add_request(&fx, fx.identity_request("laptop", "laptop_kb", day(26)))
+            .await
+            .unwrap();
+        assert!(outcome.resumed);
+        assert!(folder(&fx) == first, "the folder is kept byte for byte");
+        assert_eq!(entry(&fx).cert_not_after.as_deref(), Some("2029-03-28"));
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    /// The first run was given a certificate that is not the endpoint's. A user
+    /// with that copy could not connect, and a second run that corrects the flag
+    /// must not report success over it.
+    #[tokio::test]
+    async fn a_kept_folder_gets_the_endpoint_certificate_of_this_run() {
+        for after_the_entry in [false, true] {
+            let fx = Fx::new();
+            let dir = fx.identity_dir("laptop");
+            let right = || fx.identity_request("laptop", "laptop_kb", day(24));
+            let mut wrong = right();
+            wrong.credentials = Credentials::IdentityDir {
+                dir: dir.clone(),
+                endpoint_cert: another_endpoint_cert(),
+                today: day(24),
+            };
+            if after_the_entry {
+                add_request(&fx, wrong).await.unwrap();
+                bring_the_record_back(&fx).await;
+            } else {
+                stop_before_the_entry(&fx, wrong).await;
+            }
+            let before = folder(&fx);
+            assert!(!holds_endpoint_cert(&dir, &endpoint_cert()));
+
+            add_request(&fx, right()).await.unwrap();
+            fx.assert_finished("laptop", "laptop_kb");
+            assert!(holds_endpoint_cert(&dir, &endpoint_cert()));
+            assert!(folder(&fx)[..3] == before[..3], "the secrets are kept");
+            let meta = || std::fs::metadata(dir.join(ENDPOINT_FILE)).unwrap();
+            assert_eq!(meta().mode() & 0o7777, 0o644);
+            assert_eq!(names_in(&dir).len(), 4);
+
+            // One that is right already is left alone.
+            let inode = meta().ino();
+            bring_the_record_back(&fx).await;
+            add_request(&fx, right()).await.unwrap();
+            assert_eq!(meta().ino(), inode);
+        }
+    }
+
+    /// After a change of flag, the file or folder of the first run is of this
+    /// setup, and the message must not deny it.
+    #[tokio::test]
+    async fn what_an_earlier_run_wrote_is_called_old_and_not_foreign() {
+        for folder_first in [true, false] {
+            let fx = Fx::new();
+            let request = |with_folder: bool| {
+                if with_folder {
+                    fx.identity_request("laptop", "laptop_kb", day(24))
+                } else {
+                    fx.request("laptop", Some("laptop_kb"))
+                }
+            };
+            stop_before_the_entry(&fx, request(folder_first)).await;
+            stop_before_the_entry(&fx, request(!folder_first)).await;
+            let m = refused(&fx, request(folder_first)).await;
+            let want = if folder_first {
+                "exists, and it does not hold the newest certificate and token of this setup"
+            } else {
+                "exists, and it does not hold the newest token of this setup"
+            };
+            assert!(m.contains(want), "{m}");
+        }
+    }
+
+    /// The setup writes its own files there: `laptop.password` would be taken
+    /// by the time the user's secrets are written.
+    #[tokio::test]
+    async fn nothing_for_the_user_goes_into_the_users_folder() {
+        let fx = Fx::new();
+        let users = fx.admin().users.path().to_path_buf();
+        let link = fx.token_dir().join("link");
+        symlink(&users, &link).unwrap();
+        for path in [users.join("laptop.password"), link.join("laptop")] {
+            let mut token = fx.request("laptop", Some("laptop_kb"));
+            token.credentials = to(&path);
+            for (flag, request) in [
+                ("--token-file", token),
+                (
+                    "--identity-dir",
+                    fx.identity_request_at(&path, "laptop", "laptop_kb", day(24)),
+                ),
+            ] {
+                let m = refused(&fx, request).await;
+                assert!(
+                    m.contains(flag) && m.contains("is in the users folder"),
+                    "{m}"
+                );
+            }
+        }
+        assert!(fx.arango.writes().is_empty());
+        assert_eq!(names_in(&users), [".lock"]);
+    }
+
+    /// The record has the hashes of a pair that no folder holds. The folder
+    /// cannot be made here: the new one beside it has a name that is too long.
+    #[tokio::test]
+    async fn a_stop_between_the_record_and_the_folder_gets_a_new_pair() {
+        let fx = Fx::new();
+        let request = fx.identity_request_at(
+            &fx.token_dir().join("i".repeat(250)),
+            "laptop",
+            "laptop_kb",
+            day(24),
+        );
+        add_request(&fx, request).await.err().unwrap();
+        let lost = record(&fx);
+        assert!(lost.token_sha256.is_some() && lost.cert_sha256.is_some());
+        assert_eq!(lost.cert_not_after.as_deref(), Some("2029-03-28"));
+        assert!(names_in(&fx.token_dir()).is_empty() && !fx.clients_file().exists());
+
+        add_request(&fx, fx.identity_request("laptop", "laptop_kb", day(26)))
+            .await
+            .unwrap();
+        let entry = entry(&fx);
+        assert_ne!(Some(entry.token_sha256), lost.token_sha256);
+        assert_ne!(entry.cert_sha256, lost.cert_sha256);
+        assert_eq!(entry.cert_not_after.as_deref(), Some("2029-03-30"));
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_the_entry_changes_nothing_more() {
+        let fx = Fx::new();
+        let request = |on| fx.identity_request("laptop", "laptop_kb", day(on));
+        add_request(&fx, request(24)).await.unwrap();
+        bring_the_record_back(&fx).await;
+        let before = (folder(&fx), std::fs::read(fx.clients_file()).unwrap());
+        assert!(add_request(&fx, request(26)).await.unwrap().resumed);
+        assert!((folder(&fx), std::fs::read(fx.clients_file()).unwrap()) == before);
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    /// The entry is this setup's own and its folder is gone. The old entry goes
+    /// before the new hashes are recorded, so a stop in between is known.
+    #[tokio::test]
+    async fn an_own_entry_whose_folder_is_gone_gets_a_new_pair() {
+        let fx = Fx::new();
+        let request = |on| fx.identity_request("laptop", "laptop_kb", day(on));
+        add_request(&fx, request(24)).await.unwrap();
+        bring_the_record_back(&fx).await;
+        let first = entry(&fx);
+        std::fs::remove_dir_all(fx.identity_dir("laptop")).unwrap();
+        let stopped = fx.identity_request_at(
+            &fx.token_dir().join("i".repeat(250)),
+            "laptop",
+            "laptop_kb",
+            day(24),
+        );
+        add_request(&fx, stopped).await.err().unwrap();
+        let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        assert!(doc.entries().is_empty());
+
+        add_request(&fx, request(26)).await.unwrap();
+        let second = entry(&fx);
+        assert_ne!(second.token_sha256, first.token_sha256);
+        assert_ne!(second.cert_sha256, first.cert_sha256);
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    /// Both ways round, stopped before the entry and after it. An entry never
+    /// has the certificate of one issue and the token of another.
+    #[tokio::test]
+    async fn a_second_run_may_give_the_other_flag() {
+        for folder_first in [true, false] {
+            for after_the_entry in [true, false] {
+                let fx = Fx::new();
+                let request = |with_folder: bool| {
+                    if with_folder {
+                        fx.identity_request("laptop", "laptop_kb", day(24))
+                    } else {
+                        fx.request("laptop", Some("laptop_kb"))
+                    }
+                };
+                if after_the_entry {
+                    add_request(&fx, request(folder_first)).await.unwrap();
+                    bring_the_record_back(&fx).await;
+                } else {
+                    stop_before_the_entry(&fx, request(folder_first)).await;
+                }
+                let first = record(&fx);
+                assert_eq!(first.cert_sha256.is_some(), folder_first);
+                add_request(&fx, request(!folder_first)).await.unwrap();
+                let entry = entry(&fx);
+                assert_ne!(Some(&entry.token_sha256), first.token_sha256.as_ref());
+                assert_eq!(entry.cert_sha256.is_some(), !folder_first);
+                assert_eq!(entry.cert_not_after.is_some(), !folder_first);
+                fx.assert_finished("laptop", "laptop_kb");
+            }
+        }
+    }
+
+    /// The save of the record that has the new token is the one that clears the
+    /// certificate, so a stop right after it cannot leave a mixed pair.
+    #[tokio::test]
+    async fn a_new_token_alone_clears_the_certificate_in_the_record() {
+        let fx = Fx::new();
+        stop_before_the_entry(&fx, fx.identity_request("laptop", "laptop_kb", day(24))).await;
+        let first = record(&fx);
+        stop_before_the_entry(&fx, fx.request("laptop", Some("laptop_kb"))).await;
+        let second = record(&fx);
+        assert_ne!(second.token_sha256, first.token_sha256);
+        assert_eq!((second.cert_sha256, second.cert_not_after), (None, None));
+    }
+
+    /// The token of an identity folder has a certificate beside it, so it is
+    /// not a token file of this setup.
+    #[tokio::test]
+    async fn the_token_of_an_identity_folder_is_not_taken_as_a_token_file() {
+        let fx = Fx::new();
+        stop_before_the_entry(&fx, fx.identity_request("laptop", "laptop_kb", day(24))).await;
+        let mut request = fx.request("laptop", Some("laptop_kb"));
+        request.credentials = to(&fx.identity_dir("laptop").join(TOKEN_FILE));
+        let m = refused(&fx, request).await;
+        assert!(m.contains("its token belongs to an identity folder"), "{m}");
+    }
+
+    /// The entry of a stopped setup, with the certificate fields changed by hand.
+    /// Its token is still the recorded one.
+    async fn stopped_with_an_edited_certificate(
+        identity: bool,
+        cert: Option<&str>,
+        not_after: Option<&str>,
+    ) -> Fx {
+        let fx = Fx::new();
+        let request = if identity {
+            fx.identity_request("laptop", "laptop_kb", day(24))
+        } else {
+            fx.request("laptop", Some("laptop_kb"))
+        };
+        add_request(&fx, request).await.unwrap();
+        bring_the_record_back(&fx).await;
+        let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        let mut entry = doc.remove("laptop").unwrap();
+        entry.cert_sha256 = cert.map(str::to_string);
+        entry.cert_not_after = not_after.map(str::to_string);
+        doc.add(entry).unwrap();
+        doc.save(fx.admin().users.gid()).unwrap();
+        fx
+    }
+
+    /// The operator listed a certificate, or took one out, after the entry was
+    /// saved and before the setup was finished. The second run finishes, and
+    /// leaves the entry and every secret as they are (g9).
+    #[tokio::test]
+    async fn a_certificate_changed_by_hand_does_not_strand_a_stopped_setup() {
+        let by_hand = "d".repeat(64);
+        for (identity, cert, not_after) in [
+            (false, Some(&*by_hand), None),
+            (false, Some(&*by_hand), Some("2029-03-28")),
+            (true, Some(&*by_hand), Some("2029-03-28")),
+            (true, None, None),
+        ] {
+            for other_flag in [false, true] {
+                // The operator may have carried the secrets away already.
+                for carried in [false, true] {
+                    let fx = stopped_with_an_edited_certificate(identity, cert, not_after).await;
+                    if carried && identity {
+                        std::fs::remove_dir_all(fx.identity_dir("laptop")).unwrap();
+                    } else if carried {
+                        std::fs::remove_file(token_path(&fx)).unwrap();
+                    }
+                    let before = (std::fs::read(fx.clients_file()).unwrap(), folder(&fx));
+                    let secrets = names_in(&fx.token_dir());
+                    let request = if identity != other_flag {
+                        fx.identity_request("laptop", "laptop_kb", day(26))
+                    } else {
+                        fx.request("laptop", Some("laptop_kb"))
+                    };
+                    let outcome = add_request(&fx, request).await.unwrap();
+                    assert!(outcome.resumed);
+                    assert_eq!(
+                        outcome.delivered,
+                        Delivered::EntryKept {
+                            cert_sha256: cert.map(str::to_string),
+                            cert_not_after: not_after.map(str::to_string),
+                        }
+                    );
+                    // No operands: they hold a key.
+                    assert!((std::fs::read(fx.clients_file()).unwrap(), folder(&fx)) == before);
+                    assert_eq!(names_in(&fx.token_dir()), secrets);
+                    assert_eq!(fx.admin().users.record("laptop").unwrap(), None);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_setup_with_a_certificate_added_by_hand_can_be_removed() {
+        let cert = "d".repeat(64);
+        let fx = stopped_with_an_edited_certificate(false, Some(&cert), None).await;
+        let outcome = fx.remove("laptop").await.unwrap();
+        assert!(outcome.account_deleted);
+        assert_eq!(outcome.clients_left, 0);
+        assert_eq!(fx.admin().users.record("laptop").unwrap(), None);
+    }
+
+    /// Only the certificate may differ. Another token, account, tier or database
+    /// is another client's entry.
+    #[tokio::test]
+    async fn an_entry_that_differs_in_more_than_the_certificate_is_refused() {
+        type Change = fn(&mut FileEntry);
+        let changes: [Change; 4] = [
+            |e| e.token_sha256 = "e".repeat(64),
+            |e| e.arango_user = Some("other".into()),
+            |e| e.tier = ClientTier::Provision,
+            |e| e.default_db = None,
+        ];
+        for change in changes {
+            let cert = "d".repeat(64);
+            let fx = stopped_with_an_edited_certificate(false, Some(&cert), None).await;
+            let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            let mut entry = doc.remove("laptop").unwrap();
+            change(&mut entry);
+            doc.add(entry).unwrap();
+            doc.save(fx.admin().users.gid()).unwrap();
+            let m = refused(&fx, fx.request("laptop", Some("laptop_kb"))).await;
+            assert!(m.contains("user 'laptop' is already in"), "{m}");
+        }
+    }
+
+    /// On a first run nothing is made, and on a second one nothing is changed.
+    #[tokio::test]
+    async fn a_folder_that_is_not_this_setups_own_is_refused() {
+        let fx = Fx::new();
+        let request = || fx.identity_request("laptop", "laptop_kb", day(24));
+        let dir = fx.identity_dir("laptop");
+        let want = format!("identity folder {} exists", dir.display());
+        let aside = fx.token_dir().join("aside");
+        // A whole folder of another setup, an empty one, a file, and links.
+        let other = Fx::new();
+        add_request(
+            &other,
+            other.identity_request("laptop", "laptop_kb", day(24)),
+        )
+        .await
+        .unwrap();
+        for stopped in [false, true] {
+            if stopped {
+                stop_before_the_entry(&fx, request()).await;
+                std::fs::rename(&dir, &aside).unwrap();
+            }
+            std::fs::create_dir(&dir).unwrap();
+            let m = refused(&fx, request()).await;
+            assert!(
+                m.contains(&want) && m.contains("remove it, or name another"),
+                "{m}"
+            );
+            for file in FOLDER_FILES {
+                std::fs::copy(other.identity_dir("laptop").join(file), dir.join(file)).unwrap();
+            }
+            let m = refused(&fx, request()).await;
+            assert!(
+                m.contains(&want) && m.contains("remove it, or name another"),
+                "{m}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            std::fs::write(&dir, "something else").unwrap();
+            assert!(refused(&fx, request()).await.contains(&want));
+            std::fs::remove_file(&dir).unwrap();
+            // The second time a link to the right folder.
+            symlink(&aside, &dir).unwrap();
+            assert!(refused(&fx, request()).await.contains(&want));
+            std::fs::remove_file(&dir).unwrap();
+            assert_eq!(fx.arango.writes().is_empty(), !stopped);
+        }
+        std::fs::rename(&aside, &dir).unwrap();
+        add_request(&fx, request()).await.unwrap();
+        fx.assert_finished("laptop", "laptop_kb");
+    }
+
+    #[tokio::test]
+    async fn an_own_folder_that_lacks_a_file_is_refused_by_its_name() {
+        let fx = Fx::new();
+        let request = || fx.identity_request("laptop", "laptop_kb", day(24));
+        stop_before_the_entry(&fx, request()).await;
+        for file in FOLDER_FILES {
+            let path = fx.identity_dir("laptop").join(file);
+            let content = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let m = refused(&fx, request()).await;
+            assert!(m.contains(file) && m.contains("identity folder"), "{m}");
+            std::fs::write(&path, content).unwrap();
+        }
+        add_request(&fx, request()).await.unwrap();
+    }
+
+    /// After the checks and before the folder is made.
+    #[tokio::test]
+    async fn an_identity_folder_that_appears_during_the_run_is_not_used() {
+        let fx = Fx::new();
+        let admin = fx.admin();
+        let request = fx.identity_request("laptop", "laptop_kb", day(24));
+        let mut setup = Setup::open(&admin, &request).unwrap();
+        setup.check().await.unwrap();
+        std::fs::create_dir(fx.identity_dir("laptop")).unwrap();
+        let m = format!("{:#}", setup.steps().await.unwrap_err());
+        let want = format!(
+            "identity folder {} exists",
+            fx.identity_dir("laptop").display()
+        );
+        assert!(m.contains(&want), "{m}");
+        assert!(names_in(&fx.identity_dir("laptop")).is_empty());
+        assert!(!fx.clients_file().exists());
+    }
+
+    #[tokio::test]
+    async fn a_parent_that_cannot_hold_an_identity_folder_stops_add_before_arangodb() {
+        let fx = Fx::new();
+        let at = |dir: PathBuf| fx.identity_request_at(&dir, "laptop", "laptop_kb", day(24));
+        let m = refused(&fx, at(fx.token_dir().join("absent/laptop"))).await;
+        assert!(m.contains("absent") && m.contains("does not exist"), "{m}");
+        assert!(!fx.token_dir().join("absent").exists());
+
+        let open = fx.token_dir().join("open");
+        std::fs::create_dir(&open).unwrap();
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+            let m = refused(&fx, at(open.join("laptop"))).await;
+            assert!(m.contains("can be written by more than its owner"), "{m}");
+        }
+        assert!(names_in(&open).is_empty());
+        // `/` is root's. The name is not there, and no root run gets here.
+        if effective_uid().unwrap() != 0 {
+            let m = refused(&fx, at("/hades-test-identity".into())).await;
+            assert!(m.contains("is owned by user id 0"), "{m}");
+        }
+        assert!(fx.arango.writes().is_empty());
+        assert!(fx.admin().users.record("laptop").unwrap().is_none());
+    }
+
+    /// The folder of the clients file too: the save would put that file among
+    /// the user's secrets.
+    #[tokio::test]
+    async fn the_identity_folder_is_not_the_clients_file_or_its_folder() {
+        let fx = Fx::new();
+        let etc = fx.clients_file().parent().unwrap().to_path_buf();
+        for (path, missing) in [(fx.clients_file(), false), (etc.clone(), true)] {
+            if missing {
+                std::fs::remove_dir(&etc).unwrap();
+            }
+            let request = fx.identity_request_at(&path, "laptop", "laptop_kb", day(24));
+            let m = refused(&fx, request).await;
+            assert!(
+                m.contains("--identity-dir") && m.contains("clients file"),
+                "{m}"
+            );
+            assert!(fx.arango.writes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_key_or_token_of_the_folder_reaches_another_place() {
+        let fx = Fx::new();
+        let request = || fx.identity_request("laptop", "laptop_kb", day(24));
+        stop_before_the_entry(&fx, request()).await;
+        let users = fx.admin().users.path().to_path_buf();
+        let record = std::fs::read_to_string(users.join("laptop.setup.json")).unwrap();
+        // A refusal that reads the folder.
+        let (key, aside) = (
+            fx.identity_dir("laptop").join(KEY_FILE),
+            fx.token_dir().join("aside"),
+        );
+        std::fs::rename(&key, &aside).unwrap();
+        let refusal = refused(&fx, request()).await;
+        std::fs::rename(&aside, &key).unwrap();
+        let outcome = format!("{:?}", add_request(&fx, request()).await.unwrap());
+        let clients = std::fs::read_to_string(fx.clients_file()).unwrap();
+        let said = [record, refusal, outcome, clients];
+        assert!(key_fits(&fx.identity_dir("laptop")));
+        for file in [CERT_FILE, KEY_FILE, TOKEN_FILE] {
+            let text = std::fs::read_to_string(fx.identity_dir("laptop").join(file)).unwrap();
+            // The last line of a PEM text can be too short to tell anything.
+            for line in text.lines().filter(|line| line.len() > 8) {
+                // The line itself is not in the message.
+                assert!(said.iter().all(|s| !s.contains(line)), "a line of {file}");
+            }
+        }
     }
 
     // ── secrets ────────────────────────────────────────────────────

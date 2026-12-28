@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use chrono::NaiveDate;
 use serde_json::{Value, json};
 
 use super::mcp_accounts::read_secret_file;
@@ -21,12 +22,13 @@ use super::user_arango::{UserBackend, grant_differences};
 use super::user_store::{UsersDir, check_database_name};
 
 /// The data of the report, and whether nothing in it is wrong. `arango` is
-/// `None` with `--files-only`.
+/// `None` with `--files-only`. `today` is a UTC date, as the daemon counts.
 pub(crate) async fn list<B: UserBackend>(
     arango: Option<&B>,
     users: &UsersDir,
     clients_file: &Path,
     service: &str,
+    today: NaiveDate,
 ) -> Result<(Value, bool)> {
     let mut problems = Vec::new();
     // Not an error: a first `user add` that stopped has left a record and no
@@ -48,13 +50,27 @@ pub(crate) async fn list<B: UserBackend>(
             }));
             continue;
         };
-        let differs = differences(arango, users, entry, account, service).await;
+        let mut differs = differences(arango, users, entry, account, service).await;
+        // The clients file has passed the daemon's loader, so a date that is
+        // there is valid.
+        let not_after = entry.cert_not_after.as_deref();
+        let end = not_after.and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+        let days_left = end.map(|end| (end - today).num_days());
+        // The endpoint goes on accepting it, so nothing else would stop a script
+        // that goes by the exit code (g9). Below zero, as in the daemon's
+        // warning: the stated date itself is still a good day.
+        if let Some(end) = end.filter(|end| *end < today) {
+            differs.push(format!("certificate past its stated end date {end}"));
+        }
         all_agree &= differs.is_empty();
         rows.push(json!({
             "name": entry.name,
             "tier": entry.tier,
             "arango_user": account,
             "database": entry.default_db,
+            "cert_sha256": entry.cert_sha256,
+            "cert_not_after": entry.cert_not_after,
+            "cert_days_left": days_left,
             "differs": differs,
         }));
     }
@@ -242,12 +258,14 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
+    use chrono::TimeDelta;
     use hades_core::config::Password;
     use hades_core::test_support::with_auth_server;
 
     use super::*;
     use crate::commands::output::find_primary_array;
     use crate::commands::user::testing::{Fx, ServerFx};
+    use crate::commands::user_add::add;
     use crate::commands::user_arango::testing::{Counted, FakeArango};
     use crate::commands::user_arango::{Grant, Mark};
 
@@ -264,7 +282,8 @@ mod tests {
     async fn files_only(fx: &Fx) -> (Value, bool) {
         let users = UsersDir::read_only(&fx.users_dir()).unwrap();
         let none: Option<&Counted<FakeArango>> = None;
-        list(none, &users, &fx.clients_file(), "hades")
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        list(none, &users, &fx.clients_file(), "hades", today)
             .await
             .unwrap()
     }
@@ -287,6 +306,9 @@ mod tests {
                     "tier": "read",
                     "arango_user": "laptop",
                     "database": "laptop_kb",
+                    "cert_sha256": null,
+                    "cert_not_after": null,
+                    "cert_days_left": null,
                     "differs": [],
                 }],
                 "other_clients": [],
@@ -319,6 +341,68 @@ mod tests {
                 "the mark of 'laptop_kb' names 'desk' as owner".to_string(),
             ]
         );
+    }
+
+    /// The certificate of an entry and the days until its stated end (g9).
+    #[tokio::test]
+    async fn list_shows_the_days_left() {
+        let fx = Fx::new();
+        let issued = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let request = fx.identity_request("laptop", "laptop_kb", issued);
+        add(&fx.admin(), &request).await.unwrap();
+        fx.add("reader", "reader_kb").await.unwrap();
+        let doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+        let cert = doc.entry("laptop").unwrap().cert_sha256.clone().unwrap();
+
+        // The last day is a good one: the daemon counts the same way.
+        for (after, left) in [(0, 825), (795, 30), (825, 0)] {
+            let today = issued + TimeDelta::days(after);
+            let (data, ok) = fx.list_on(today).await.unwrap();
+            assert!(ok, "{data}");
+            let laptop = &data["users"][0];
+            assert_eq!(laptop["cert_sha256"], *cert);
+            assert_eq!(laptop["cert_not_after"], "2029-03-28");
+            assert_eq!(laptop["cert_days_left"], left);
+            for key in ["cert_sha256", "cert_not_after", "cert_days_left"] {
+                assert_eq!(data["users"][1][key], Value::Null, "{key}");
+            }
+        }
+        let (data, ok) = fx.list_on(issued + TimeDelta::days(826)).await.unwrap();
+        assert!(!ok);
+        assert_eq!(data["users"][0]["cert_days_left"], -1);
+        let line = "certificate past its stated end date 2029-03-28";
+        assert_eq!(differs(&data, 0), [line]);
+        assert!(differs(&data, 1).is_empty());
+        assert_eq!(list_notices(&data), [format!("User 'laptop': {line}")]);
+    }
+
+    /// An entry may state no end date, and the files alone show a past one, also
+    /// for a user with another fault.
+    #[tokio::test]
+    async fn a_certificate_without_a_date_has_no_days_left() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        let list_with = async |not_after: Option<&str>| {
+            let mut doc = ClientsDoc::load(&fx.clients_file()).unwrap();
+            let mut entry = doc.remove("laptop").unwrap();
+            entry.cert_sha256 = Some("d".repeat(64));
+            entry.cert_not_after = not_after.map(str::to_string);
+            doc.add(entry).unwrap();
+            doc.save(fx.admin().users.gid()).unwrap();
+            files_only(&fx).await
+        };
+        let (data, ok) = list_with(None).await;
+        assert!(ok, "{data}");
+        assert_eq!(data["users"][0]["cert_sha256"], "d".repeat(64));
+        assert_eq!(data["users"][0]["cert_not_after"], Value::Null);
+        assert_eq!(data["users"][0]["cert_days_left"], Value::Null);
+
+        std::fs::remove_file(fx.users_dir().join("laptop.password")).unwrap();
+        let (data, ok) = list_with(Some("2026-12-23")).await;
+        assert!(!ok);
+        let lines = differs(&data, 0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1], "certificate past its stated end date 2026-12-23");
     }
 
     /// Give the mark of `laptop_kb` another owner.
