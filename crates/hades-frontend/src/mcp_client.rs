@@ -114,7 +114,7 @@ fn client_identity(_dir: &Path) -> anyhow::Result<Option<ClientIdentity>> {
     Ok(None)
 }
 
-fn effective_user() -> u32 {
+pub(crate) fn effective_user() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -150,7 +150,7 @@ fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
 }
 
 /// `owner` is who `path` belongs to, and `user` whom this process runs as.
-fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
+pub(crate) fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
         owner == user || owner == 0,
         "{} belongs to another user (uid {owner}), and the owner it needs is uid {user} or root",
@@ -160,7 +160,7 @@ fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
 }
 
 /// Only the owner may write. `needed` is the mode the refusal names.
-fn check_not_writable(path: &Path, meta: &Metadata, needed: u32) -> anyhow::Result<()> {
+pub(crate) fn check_not_writable(path: &Path, meta: &Metadata, needed: u32) -> anyhow::Result<()> {
     let mode = meta.permissions().mode() & 0o777;
     anyhow::ensure!(
         mode & 0o022 == 0,

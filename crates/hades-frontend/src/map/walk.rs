@@ -97,6 +97,12 @@ pub struct Walk {
     pub notices: Vec<Notice>,
     /// How many notices there were beyond those. For the same screen only.
     pub notices_left_out: u64,
+    /// The folder and the name of each entry that its folder listed and that was
+    /// gone, or another one, when the walk came to it. Whether that matters is
+    /// for the comparison to say: most are temporary and on no map.
+    pub(super) went_away: Vec<(usize, String)>,
+    /// The identities of the private folders.
+    pub(super) private: Vec<Identity>,
 }
 
 /// The most notices that are kept, so that a large tree cannot make the list
@@ -276,6 +282,7 @@ fn walk_through(
     };
     let mut entries: Vec<Entry> = Vec::new();
     let mut skipped = Skipped::default();
+    let mut went_away = Vec::new();
     // A stack of its own, so a deep tree cannot overflow the call stack.
     let mut stack = vec![Pending {
         entry: new_entry(None, "", &meta, OPEN_FOLDER),
@@ -297,6 +304,8 @@ fn walk_through(
                     repo: listing.repo,
                 };
                 skipped.add(&listing.skipped);
+                let index = entries.len();
+                went_away.extend(listing.went_away.into_iter().map(|name| (index, name)));
                 for (place, lines) in &listing.left_out {
                     told.add_lines(place, lines);
                 }
@@ -332,6 +341,7 @@ fn walk_through(
             }
             Err(Stop::Vanished) => {
                 skipped.vanished += 1;
+                went_away.extend(entry.parent.map(|parent| (parent, entry.name)));
                 continue;
             }
             Err(Stop::Unreadable { because, .. }) => {
@@ -362,6 +372,8 @@ fn walk_through(
         rules_left_out: told.rules_left_out,
         notices: told.notices,
         notices_left_out: told.notices_left_out,
+        went_away,
+        private: marked.private,
     })
 }
 
@@ -407,6 +419,8 @@ struct Listing {
     children: Vec<Pending>,
     /// Counted here first, so a folder that fails halfway adds nothing.
     skipped: Skipped,
+    /// The names that were gone when they were looked at.
+    went_away: Vec<String>,
     left_out: LeftOut,
     /// The path of a `.gitignore` that no repository holds.
     stray: Option<String>,
@@ -493,6 +507,7 @@ impl Walker<'_> {
         names.sort_unstable();
 
         let mut skipped = Skipped::default();
+        let mut went_away = Vec::new();
         let mut children = Vec::new();
         for name in &names {
             let rel = name.to_str().map(|name| join(&folder.rel, name));
@@ -508,7 +523,10 @@ impl Walker<'_> {
             }
             let meta = match read_metadata((self.look)(&path.join(name)), &mut skipped) {
                 Ok(Some(meta)) => meta,
-                Ok(None) => continue,
+                Ok(None) => {
+                    went_away.extend(name.to_str().map(str::to_owned));
+                    continue;
+                }
                 Err(Stop::Failed(error)) => {
                     let name = name.display();
                     return Err(Stop::Failed(
@@ -609,6 +627,7 @@ impl Walker<'_> {
             repo: repo && !folder.way,
             children,
             skipped,
+            went_away,
             left_out,
             stray: stray.then(|| join(&folder.rel, ".gitignore")),
         })
@@ -855,7 +874,7 @@ fn new_entry(parent: Option<usize>, name: &str, meta: &Metadata, kind: Kind) -> 
     }
 }
 
-fn join(rel: &str, name: &str) -> String {
+pub(super) fn join(rel: &str, name: &str) -> String {
     if rel.is_empty() {
         name.to_owned()
     } else {
@@ -1901,19 +1920,12 @@ mod tests {
                 ("real/inner/file/deeper", "is not a folder"),
             ] {
                 let error = refusal(root, &on(list, entry));
-                let place = match list {
-                    "private" => "entry 2 of private: ".to_owned(),
-                    _ => format!("entry 2 of closed ('{entry}'): "),
-                };
+                let place = format!("entry 2 of {list}: ");
                 assert!(error.contains(&place) && error.contains(why), "{error}");
-                // A private name goes into no message.
-                let named = error.contains('\'');
-                assert_eq!(named, list == "closed", "{error}");
+                // A closed folder can lie in a private one, so neither is named.
+                assert!(!error.contains('\''), "{error}");
             }
         }
-        // The message shows the entry as the file must write it.
-        let error = refusal(root, &on("closed", "[old]"));
-        assert!(error.contains(r"'\[old\]'"), "{error}");
         // An open entry that names nothing opens nothing.
         let settings = Settings {
             open: list(&[".config/missing"]),
@@ -2222,6 +2234,32 @@ mod tests {
             ..Skipped::default()
         };
         assert_eq!(walk.skipped, expected);
+    }
+
+    /// `a` is listed, and is gone when the walk comes to it. `b` is gone before
+    /// it is looked at.
+    #[test]
+    fn what_went_away_during_the_walk_is_told_to_the_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for file in ["a/x", "b/x", "c/x"] {
+            put(&root, file, "");
+        }
+        let look = &mut |path: &Path| {
+            if path.ends_with("b") {
+                fs::remove_dir_all(root.join("a")).unwrap();
+                fs::remove_dir_all(root.join("b")).unwrap();
+            }
+            path.symlink_metadata()
+        };
+        let (settings, open) = (Settings::default(), &mut open_ignore_file);
+        let mark = &mut |_: &Path| Ok(Marked::default());
+        let walk = walk_through(&root, &settings, Global::none(), open, mark, look).unwrap();
+        assert_eq!(paths(&walk), ["c", "c/x"]);
+        assert_eq!(walk.skipped.vanished, 2);
+        let mut went_away = walk.went_away;
+        went_away.sort();
+        assert_eq!(went_away, [(0, "a".to_owned()), (0, "b".to_owned())]);
     }
 
     #[test]

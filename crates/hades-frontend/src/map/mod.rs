@@ -16,7 +16,7 @@ mod walk;
 mod wire;
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,9 @@ pub struct MapArgs {
     /// stored map.
     #[arg(long)]
     dry_run: bool,
+    /// Go on when the run takes more than half of the stored map off it.
+    #[arg(long)]
+    allow_large_removal: bool,
 }
 
 /// Maps the home folder: one pass, and then it ends.
@@ -73,7 +76,7 @@ async fn mapped(
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
     // Before the walk, so a missing token is told at once.
-    let identity = load_identity(&args.identity_dir)?;
+    let identity = load_identity(&absolute(&args.identity_dir)?)?;
     let walk = walk::walk(root, settings)?;
     for line in report::before_sending(source, settings, &walk) {
         eprintln!("{}", safe(&line));
@@ -86,12 +89,36 @@ async fn mapped(
     }
     let client = McpClient::connect(&args.mcp_endpoint, identity).await?;
     eprintln!("Database: {}.", report::plain(client.database()));
-    let summary = run::run(&client, walk, args.dry_run).await?;
-    if let Some(line) = report::compared(&summary) {
+    let asked = run::Asked {
+        dry_run: args.dry_run,
+        allow_large_removal: args.allow_large_removal,
+    };
+    let summary = run::run(&client, &walk, settings, asked).await?;
+    for line in report::kept(&summary) {
+        eprintln!("{}", safe(&line));
+    }
+    for line in report::compared(&summary) {
         eprintln!("{line}");
     }
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
+}
+
+/// The path from `/` that a person's path stands for, with its links followed as
+/// far as it exists. A message shows it, and only a whole path can be seen to lie
+/// in a private folder ([`report::without_private`]).
+fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path).context("the current folder cannot be read")?;
+    for above in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (above.canonicalize(), path.strip_prefix(above)) {
+            // Joined with nothing, a path would end in a slash.
+            return Ok(match rest.as_os_str().is_empty() {
+                true => real,
+                false => real.join(rest),
+            });
+        }
+    }
+    Ok(path)
 }
 
 /// The settings that are in force, and where they came from.
@@ -100,7 +127,9 @@ async fn mapped(
 /// run, a link that leads nowhere among it.
 fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(Source, Settings)> {
     if let Some(path) = flag {
-        return Ok((Source::Read(path.into()), load_settings(Some(path))?));
+        let path = absolute(path)?;
+        let settings = load_settings(Some(&path))?;
+        return Ok((Source::Read(path), settings));
     }
     let home = home.filter(|home| !home.is_empty()).context(
         "HOME is not set, so the settings file cannot be found. Name it with --settings",
@@ -140,14 +169,22 @@ const MAX_READ: u64 = 1024 * 1024;
 ///
 /// A link is followed, because the user chose the path. O_NONBLOCK: a pipe
 /// opens at once instead of waiting for a writer, and [`read_capped`] then
-/// refuses it.
-fn read_configured(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+/// refuses it. `check` sees the open file's owner and mode.
+fn read_configured(
+    path: &Path,
+    check: impl FnOnce(&Metadata) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path);
     let bytes = match opened {
-        Ok(file) => read_capped(file).map_err(anyhow::Error::from),
+        // On the open file, so the one that is read is the one that was checked.
+        Ok(file) => file
+            .metadata()
+            .map_err(anyhow::Error::from)
+            .and_then(|meta| check(&meta))
+            .and_then(|()| Ok(read_capped(file)?)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
@@ -278,10 +315,10 @@ mod tests {
         assert_eq!(settings.private, ["diary"]);
 
         // The flag wins, and the file that it names must be there.
-        testing::put(dir.path(), "other.yaml", "");
+        testing::put(dir.path(), "other.yaml", "private: []\n");
         let other = dir.path().join("other.yaml");
         let (source, settings) = find_settings(Some(&other), home).unwrap();
-        assert_eq!(source, Source::Read(other));
+        assert_eq!(source, Source::Read(other.canonicalize().unwrap()));
         assert!(settings.private.is_empty());
         assert!(find_settings(Some(&dir.path().join("missing")), home).is_err());
 
@@ -291,6 +328,28 @@ mod tests {
         assert!(find_settings(None, home).is_err());
         assert!(find_settings(None, None).is_err());
         assert!(find_settings(None, Some(OsStr::new(""))).is_err());
+    }
+
+    /// `--identity-dir Diary/id` with a private Diary: the path in an error is
+    /// one that the filter knows.
+    #[test]
+    fn a_path_is_made_whole_before_a_message_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        testing::put(&root, "Diary/x", "");
+        testing::put(&root, "b/x", "");
+        std::os::unix::fs::symlink("Diary", root.join("link")).unwrap();
+        for (path, whole) in [
+            ("Diary", "Diary"),
+            ("Diary/missing/id", "Diary/missing/id"),
+            ("b/../Diary/id", "Diary/id"),
+            ("link/id", "Diary/id"),
+        ] {
+            assert_eq!(absolute(&root.join(path)).unwrap(), root.join(whole));
+        }
+        // No test changes the folder that all of them run in.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(absolute(Path::new("no/id")).unwrap(), here.join("no/id"));
     }
 
     #[test]

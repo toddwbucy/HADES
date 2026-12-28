@@ -8,7 +8,8 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::walk::{Entry, Kind, Walk};
+use super::settings::Settings;
+use super::walk::{Entry, Kind, Verdict, Walk, join, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
 };
@@ -20,19 +21,43 @@ pub struct Plan {
     pub ops: Vec<Value>,
     /// How many rows are present once all of it is applied.
     pub present_after: u64,
+    /// The folders that could not be read this time and keep their rows.
+    pub kept: Vec<Kept>,
 }
 
-/// Two walked folders are one folder on disk.
+/// A folder whose rows stay as they are, because this run could not read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// Its path below the mapped folder. For the person's own screen only.
+    pub place: String,
+    /// How many rows below it stay.
+    pub rows: u64,
+}
+
+/// The tree on disk changed while it was walked.
 #[derive(Debug, PartialEq, Eq)]
-pub struct WalkChanged;
+pub enum WalkChanged {
+    /// Two walked folders are one folder on disk.
+    TwoPlaces,
+    /// A folder of the map was there when its own folder was listed, and was
+    /// gone when the walk came to it.
+    WentAway(String),
+}
 
 impl fmt::Display for WalkChanged {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "one folder was met at two places, so nothing was sent. Either the tree changed \
-             during the walk, and another run is right, or the folder is mounted at both \
-             places, and one of them has to be unmounted",
-        )
+        match self {
+            Self::TwoPlaces => f.write_str(
+                "one folder was met at two places, so nothing was sent. Either the tree changed \
+                 during the walk, and another run is right, or the folder is mounted at both \
+                 places, and one of them has to be unmounted",
+            ),
+            Self::WentAway(place) => write!(
+                f,
+                "the folder '{place}' was moved, replaced or deleted while the map was made, so \
+                 nothing was sent. Start it again"
+            ),
+        }
     }
 }
 
@@ -150,7 +175,10 @@ impl<'a> Rows<'a> {
             || !alone
             || row.kind != RowKind::of(entry)
             || self.matched[at]
-            || self.below_replaced(at)
+            // A folder moves before anything of a replaced one goes, so it can
+            // leave its own place to a file, or come out from below one. A file
+            // moves after that, when its row would be gone.
+            || (row.kind == RowKind::File && self.below_replaced(at))
         {
             return None;
         }
@@ -212,6 +240,7 @@ impl<'a> Rows<'a> {
 /// ops, but for the keys that `new_key` draws.
 pub fn diff(
     walk: &Walk,
+    settings: &Settings,
     stored: &Stored,
     new_key: &mut dyn FnMut() -> String,
 ) -> Result<Plan, WalkChanged> {
@@ -222,7 +251,7 @@ pub fn diff(
         *identities.entry(walked(entry)).or_default() += 1;
         let folder = matches!(entry.kind, Kind::Folder { .. });
         if folder && !folders.insert((entry.dev, entry.ino)) {
-            return Err(WalkChanged);
+            return Err(WalkChanged::TwoPlaces);
         }
     }
 
@@ -276,7 +305,112 @@ pub fn diff(
             keys[at] = stored.rows[row].key.clone();
         }
     }
-    Ok(order(entries, stored, &rows, &matches, &keys, &depths))
+    for (parent, name) in &walk.went_away {
+        let place = (keys[*parent].as_str(), name.as_str(), RowKind::Folder);
+        if rows
+            .present
+            .get(&place)
+            .is_some_and(|at| !rows.matched[*at])
+        {
+            let place = join(&place_of(entries, *parent), name);
+            return Err(WalkChanged::WentAway(place));
+        }
+    }
+    let (kept, kept_in) = keep(walk, settings, &rows, &matches);
+    let mut plan = order(entries, stored, &rows, &matches, &keys, &depths, &kept);
+    plan.kept = kept_in;
+    Ok(plan)
+}
+
+/// The path of an entry below the mapped folder.
+fn place_of(entries: &[Entry], at: usize) -> String {
+    let mut names = Vec::new();
+    let mut at = &entries[at];
+    while let Some(parent) = at.parent {
+        names.push(at.name.as_str());
+        at = &entries[parent];
+    }
+    names.reverse();
+    names.join("/")
+}
+
+/// Which rows stay as they are although no entry has them: those below a folder
+/// that is open in the map and that this walk could not read. What is in it is
+/// not known, and to take it off the map would give all of it new keys.
+///
+/// Privacy wins over that. The folder cannot be looked into, so the names of the
+/// rows decide, and the device and inode of a private folder. What is private
+/// goes with all below it, and of a folder that is closed what is inside.
+fn keep(
+    walk: &Walk,
+    settings: &Settings,
+    rows: &Rows<'_>,
+    matches: &[Match],
+) -> (HashSet<usize>, Vec<Kept>) {
+    let mut unread = HashMap::new();
+    for (at, entry) in walk.entries.iter().enumerate() {
+        if let Kind::Folder {
+            closed: Some("unreadable"),
+            ..
+        } = entry.kind
+            && let Match::Same(row) | Match::Moved(row) = matches[at]
+        {
+            unread.insert(row, (at, 0));
+        }
+    }
+    let mut kept = HashSet::new();
+    if unread.is_empty() {
+        return (kept, Vec::new());
+    }
+    for (at, row) in rows.rows.iter().enumerate() {
+        if !row.present || rows.matched[at] {
+            continue;
+        }
+        // Up to the first folder that the walk met.
+        let mut way = vec![at];
+        let mut above = rows.by_key.get(row.parent.as_str()).copied();
+        while let Some(folder) = above.filter(|folder| !rows.matched[*folder]) {
+            // A map with a ring in it is not walked for ever.
+            if way.len() > rows.rows.len() {
+                break;
+            }
+            way.push(folder);
+            above = rows.by_key.get(rows.rows[folder].parent.as_str()).copied();
+        }
+        let Some((entry, count)) = above.and_then(|folder| unread.get_mut(&folder)) else {
+            continue;
+        };
+        let mut place = place_of(&walk.entries, *entry);
+        let stays = way.iter().rev().all(|&step| {
+            let row = &rows.rows[step];
+            place = join(&place, &row.name);
+            let private = stored_identity(row)
+                .is_some_and(|(dev, ino, _)| walk.private.contains(&(dev, ino)));
+            // Not on another file system, as far as anyone knows.
+            match verdict(&row.name, &place, 0, 0, settings) {
+                _ if private => false,
+                Verdict::Private => false,
+                Verdict::Closed(_) => step == at,
+                Verdict::Open => true,
+            }
+        });
+        if stays {
+            kept.insert(at);
+            *count += 1;
+        }
+    }
+    let mut unread: Vec<_> = unread.into_iter().filter(|(_, (_, n))| *n > 0).collect();
+    unread.sort_unstable_by_key(|(_, (at, _))| *at);
+    let kept_in = unread.into_iter().map(|(row, (at, count))| {
+        // The folder's own row stays open in the map with them.
+        kept.insert(row);
+        Kept {
+            place: place_of(&walk.entries, at),
+            rows: count,
+        }
+    });
+    let kept_in = kept_in.collect();
+    (kept, kept_in)
 }
 
 /// The entries at each depth, in the byte order of their names.
@@ -308,12 +442,13 @@ fn order(
     matches: &[Match],
     keys: &[String],
     depths: &[Vec<usize>],
+    kept: &HashSet<usize>,
 ) -> Plan {
     let mut ops = Vec::new();
     let mut added = 0;
 
     let mut left: Vec<usize> = (0..stored.rows.len())
-        .filter(|row| stored.rows[*row].present && !rows.matched[*row])
+        .filter(|row| stored.rows[*row].present && !rows.matched[*row] && !kept.contains(row))
         .collect();
     let below = rows.depths(&left);
     left.sort_by_key(|row| (std::cmp::Reverse(below[row]), *row));
@@ -356,7 +491,7 @@ fn order(
                 }
                 Match::Same(row) => row,
             };
-            if !stored.rows[row].is_as(entry) {
+            if !kept.contains(&row) && !stored.rows[row].is_as(entry) {
                 let change = change_op(key, entry);
                 match entry.kind {
                     Kind::Folder {
@@ -383,6 +518,7 @@ fn order(
     Plan {
         ops,
         present_after: (before - left.len() + added) as u64,
+        kept: Vec::new(),
     }
 }
 
@@ -399,7 +535,13 @@ pub(super) mod tests {
             rules_left_out: 0,
             notices: Vec::new(),
             notices_left_out: 0,
+            went_away: Vec::new(),
+            private: Vec::new(),
         }
+    }
+
+    fn none() -> Settings {
+        Settings::default()
     }
 
     /// Keys in the order they are drawn, starting from `from`.
@@ -503,7 +645,7 @@ pub(super) mod tests {
     /// leave a map that the rules accept. Checks what the whole plan promises.
     fn run(model: &mut Model, tree: &Tree, from: u128) -> Vec<Value> {
         let walk = tree.walk();
-        let plan = diff(&walk, &model.stored(), &mut keys_from(from)).unwrap();
+        let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(from)).unwrap();
         for op in &plan.ops {
             let changed = model.apply(op).unwrap_or_else(|why| {
                 panic!("{op} was refused: {why}\nin {:#?}", plan.ops);
@@ -513,7 +655,7 @@ pub(super) mod tests {
         assert_eq!(model.present() as u64, plan.present_after);
         assert_eq!(plan.present_after, walk.entries.len() as u64 - 1);
         assert_eq!(model.paths(), paths(tree));
-        let again = diff(&walk, &model.stored(), &mut keys_from(1 << 100)).unwrap();
+        let again = diff(&walk, &none(), &model.stored(), &mut keys_from(1 << 100)).unwrap();
         assert!(again.ops.is_empty(), "a second run sends {:#?}", again.ops);
         plan.ops
     }
@@ -617,11 +759,17 @@ pub(super) mod tests {
             walk_of(entries)
         };
         let mut model = Model::default();
-        let first = diff(&tree("old"), &model.stored(), &mut keys_from(0)).unwrap();
+        let first = diff(&tree("old"), &none(), &model.stored(), &mut keys_from(0)).unwrap();
         for op in &first.ops {
             model.apply(op).unwrap();
         }
-        let plan = diff(&tree("new"), &model.stored(), &mut keys_from(1 << 100)).unwrap();
+        let plan = diff(
+            &tree("new"),
+            &none(),
+            &model.stored(),
+            &mut keys_from(1 << 100),
+        )
+        .unwrap();
         assert_eq!(told(&plan.ops), ["move"]);
         assert_eq!(plan.present_after, 20_001);
     }
@@ -697,6 +845,174 @@ pub(super) mod tests {
         assert_eq!(told(&ops), ["move", "gone", "gone", "add"]);
     }
 
+    /// `mv proj Media/proj && ln -s Media/proj proj`: the folder and all below it
+    /// keep their keys, and only the link is new.
+    #[test]
+    fn a_folder_that_left_a_link_at_its_place_is_a_move() {
+        let before = Tree::new()
+            .folder("Media", 2)
+            .folder("proj", 3)
+            .folder("proj/src", 4)
+            .file("proj/src/a", 5)
+            .file("proj/b", 6);
+        let after = Tree::new()
+            .folder("Media", 2)
+            .folder("Media/proj", 3)
+            .folder("Media/proj/src", 4)
+            .file("Media/proj/src/a", 5)
+            .file("Media/proj/b", 6)
+            .file("proj", 7);
+        let ops = run(&mut mapped(&before), &after, 100);
+        assert_eq!(told(&ops), ["move", "add"]);
+        // And back again.
+        let mut model = mapped(&after);
+        assert_eq!(told(&run(&mut model, &before, 200)), ["gone", "move"]);
+    }
+
+    /// The inner folder comes out of a folder that a file took the place of, and
+    /// takes that one in.
+    #[test]
+    fn a_replaced_folder_can_move_into_the_one_that_it_held() {
+        let before = Tree::new().folder("a", 2).folder("a/b", 3).file("a/x", 4);
+        let after = Tree::new()
+            .file("a", 9)
+            .folder("b", 3)
+            .folder("b/a", 2)
+            .file("b/a/x", 4);
+        let ops = run(&mut mapped(&before), &after, 100);
+        assert_eq!(told(&ops), ["move", "move", "add"]);
+    }
+
+    const UNREADABLE: Kind = Kind::Folder {
+        closed: Some("unreadable"),
+        repo: false,
+    };
+
+    fn run_kept(model: &mut Model, tree: &Tree, settings: &Settings) -> Plan {
+        apply_kept(model, tree, settings, 900)
+    }
+
+    fn run_kept_from(model: &mut Model, tree: &Tree, from: u128) {
+        apply_kept(model, tree, &none(), from);
+    }
+
+    /// Applies the plan of a walk that could not read every folder.
+    fn apply_kept(model: &mut Model, tree: &Tree, settings: &Settings, from: u128) -> Plan {
+        let plan = diff(
+            &tree.walk(),
+            settings,
+            &model.stored(),
+            &mut keys_from(from),
+        )
+        .unwrap();
+        for op in &plan.ops {
+            let changed = model.apply(op).unwrap_or_else(|why| {
+                panic!("{op} was refused: {why}\nin {:#?}", plan.ops);
+            });
+            assert!(changed, "{op} had nothing to do");
+        }
+        assert_eq!(model.present() as u64, plan.present_after);
+        plan
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_this_time_keeps_its_rows() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/b", 3)
+            .file("a/b/x", 4)
+            .file("a/y", 5);
+        let mut model = mapped(&before);
+        let stored = model.stored().rows;
+        let plan = run_kept(&mut model, &Tree::new().put("a", 2, UNREADABLE), &none());
+        assert!(plan.ops.is_empty(), "{:#?}", plan.ops);
+        let kept = |place: &str, rows| Kept {
+            place: place.into(),
+            rows,
+        };
+        assert_eq!(plan.kept, [kept("a", 3)]);
+        assert_eq!(model.stored().rows, stored);
+        assert!(run(&mut model, &before, 100).is_empty());
+
+        // Renamed as well: the new name is sent, and what is below it stays.
+        let plan = run_kept(&mut model, &Tree::new().put("z", 2, UNREADABLE), &none());
+        assert_eq!(told(&plan.ops), ["move"]);
+        assert_eq!(plan.kept, [kept("z", 3)]);
+        assert_eq!(model.paths(), ["z", "z/b", "z/b/x", "z/y"]);
+
+        // What left it is followed, and an empty one is closed as any other.
+        let after = Tree::new()
+            .put("z", 2, UNREADABLE)
+            .folder("b", 3)
+            .file("y", 5);
+        let after = after.file("b/x", 4);
+        let plan = run_kept(&mut model, &after, &none());
+        assert_eq!(told(&plan.ops), ["move", "move", "change"]);
+        assert!(plan.kept.is_empty());
+    }
+
+    /// Privacy wins over keeping. The names in the map decide, because the
+    /// folder cannot be looked into.
+    #[test]
+    fn a_private_folder_in_one_that_cannot_be_read_leaves_the_map() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/diary", 3)
+            .folder("a/diary/2026", 4)
+            .file("a/diary/2026/may", 5)
+            .folder("a/big", 6)
+            .file("a/big/data", 7)
+            .folder("a/.app", 8)
+            .file("a/.app/conf", 9)
+            .file("a/y", 10);
+        let shut = Tree::new().put("a", 2, UNREADABLE);
+        let list = |entry: &str| vec![entry.to_owned()];
+        let settings = Settings {
+            private: list("a/diary"),
+            closed: list("a/big"),
+            open: list("a/.app"),
+        };
+        let mut model = mapped(&before);
+        let plan = run_kept(&mut model, &shut, &settings);
+        assert_eq!(told(&plan.ops), ["gone"; 4]);
+        assert_eq!(
+            model.paths(),
+            ["a", "a/.app", "a/.app/conf", "a/big", "a/y"]
+        );
+        assert_eq!(plan.kept[0].rows, 4);
+        // A hidden folder that no entry opens any more is as a closed one.
+        run_kept(&mut model, &shut, &none());
+        assert_eq!(model.paths(), ["a", "a/.app", "a/big", "a/y"]);
+
+        // Private under another name, which its device and inode tell.
+        let mut model = mapped(&before);
+        let mut walk = shut.walk();
+        walk.private = vec![(1, 3)];
+        let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap();
+        for op in &plan.ops {
+            model.apply(op).unwrap();
+        }
+        assert!(!model.paths().iter().any(|path| path.contains("diary")));
+    }
+
+    #[test]
+    fn a_folder_of_the_map_that_went_away_during_the_walk_stops_the_run() {
+        let model = mapped(&Tree::new().folder("a", 2).folder("a/b", 3).file("a/b/x", 4));
+        let check = |tree: &Tree, name: &str| {
+            let mut walk = tree.walk();
+            walk.went_away = vec![(1, name.to_owned())];
+            diff(&walk, &none(), &model.stored(), &mut keys_from(900))
+        };
+        let without = Tree::new().folder("a", 2);
+        let changed = WalkChanged::WentAway("a/b".into());
+        assert_eq!(check(&without, "b").unwrap_err(), changed);
+        // A temporary folder that no map holds is no reason to stop.
+        assert!(check(&without, "tmp").is_ok());
+        // The walk met it again at its new place, so nothing is lost.
+        let moved = without.folder("c", 3).file("c/x", 4);
+        assert_eq!(told(&check(&moved, "b").unwrap().ops), ["move"]);
+    }
+
     /// A file of the replaced folder is never matched. Here it took the
     /// folder's own place, and neither could go first.
     #[test]
@@ -770,8 +1086,8 @@ pub(super) mod tests {
     #[test]
     fn two_folders_with_one_identity_stop_the_run() {
         let walk = Tree::new().folder("a", 2).folder("b", 2).walk();
-        let result = diff(&walk, &Stored::default(), &mut keys_from(0));
-        assert_eq!(result.unwrap_err(), WalkChanged);
+        let result = diff(&walk, &none(), &Stored::default(), &mut keys_from(0));
+        assert_eq!(result.unwrap_err(), WalkChanged::TwoPlaces);
     }
 
     /// S21: the row of a folder that became private is taken off the map by the
@@ -839,7 +1155,31 @@ pub(super) mod tests {
                     mutate(&mut nodes, &mut next_ino, &mut random);
                 }
                 let tree = tree_of(&nodes);
-                run(&mut model, &tree, (round + 1) * 1_000 * (step + 1));
+                let from = (round + 1) * 1_000 * (step + 1);
+                // First a run that cannot read some of the folders.
+                let mut seen = tree.clone();
+                let folders = tree.0.iter().skip(1);
+                let shut: Vec<String> = folders
+                    .filter(|(_, entry)| entry.kind == FOLDER && random(4) == 0)
+                    .map(|(path, _)| format!("{path}/"))
+                    .collect();
+                seen.0
+                    .retain(|(path, _)| !shut.iter().any(|shut| path.starts_with(shut)));
+                let seen = seen
+                    .0
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                let seen = seen.iter().skip(1).fold(Tree::new(), |seen, path| {
+                    let entry = &tree.0.iter().find(|(at, _)| at == path).unwrap().1;
+                    let kind = match shut.contains(&format!("{path}/")) {
+                        true => UNREADABLE,
+                        false => entry.kind.clone(),
+                    };
+                    seen.put(path, entry.ino, kind)
+                });
+                run_kept_from(&mut model, &seen, from + 500);
+                run(&mut model, &tree, from);
                 if random(3) == 0 {
                     model.set_read_at(random(8));
                 }
@@ -935,8 +1275,25 @@ pub(super) mod tests {
                     return;
                 }
                 clear(nodes, moved);
-                if let Some(node) = nodes.iter_mut().find(|n| n.ino == moved) {
+                let old = nodes.iter_mut().find(|n| n.ino == moved).map(|node| {
+                    let old = (node.parent, node.name);
                     (node.parent, node.name) = (parent, name);
+                    old
+                });
+                // A link at the place that it left.
+                if let Some(old) = old.filter(|old| *old != (parent, name))
+                    && random(2) == 0
+                    && (old.0 == 1 || nodes.iter().any(|n| n.ino == old.0))
+                {
+                    *ino += 1;
+                    nodes.push(Node {
+                        ino: *ino,
+                        parent: old.0,
+                        name: old.1,
+                        folder: false,
+                        closed: false,
+                        size: 1,
+                    });
                 }
             }
         }

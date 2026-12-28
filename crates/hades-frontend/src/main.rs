@@ -252,21 +252,26 @@ mod log_tests {
         }
     }
 
-    /// Whatever `RUST_LOG` asks for, no text of an ignore rule is logged.
+    /// Whatever `RUST_LOG` asks for, no text of an ignore rule is logged. The
+    /// rules are built by the crates themselves, which write records of the `log`
+    /// crate, and those come in through its bridge.
     #[test]
     fn the_rule_crates_are_quiet_at_every_filter() {
+        use tracing_subscriber::util::SubscriberInitExt;
         for filter in ["trace", "globset=trace,ignore=debug", "globset::glob=trace"] {
             let kept = Kept::default();
             let writer = kept.clone();
             let log = super::log_to(filter.into(), move || writer.clone());
-            tracing::subscriber::with_default(log, || {
-                tracing::debug!(target: "globset", "marker");
-                tracing::trace!(target: "globset::glob", "marker");
-                tracing::debug!(target: "ignore::gitignore", "marker");
-                tracing::warn!(target: "globset", "a warning");
-            });
+            // Sets the bridge up too, as `init` does.
+            let guard = log.set_default();
+            let mut rules = ignore::gitignore::GitignoreBuilder::new("/");
+            rules.add_line(None, "mark*er/x?[ab]").unwrap();
+            rules.build().unwrap();
+            tracing::warn!(target: "globset", "a warning");
+            drop(guard);
             let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
-            assert!(!text.contains("marker"), "{filter}: {text}");
+            assert!(!text.contains("mark"), "{filter}: {text}");
+            assert!(!text.contains("glob set"), "{filter}: {text}");
             assert_eq!(text.contains("a warning"), !filter.contains("::glob"));
         }
     }

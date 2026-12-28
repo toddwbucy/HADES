@@ -8,7 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::run::{Ops, Summary, Walked};
+use super::diff::Kept;
+use super::run::{Summary, Walked, large_removal};
 use super::settings::Settings;
 use super::walk::{Kind, Notice, NoticeKind, Walk, Why};
 
@@ -107,8 +108,8 @@ fn notice(notice: &Notice) -> String {
     format!("  {place}{line}: {text}.")
 }
 
-/// The list of a dry run: each folder directly in the mapped one, and what a
-/// run sends of it. The private folders follow, by name only when `terminal`
+/// The list of a dry run: each folder directly in the mapped one, and what the
+/// map holds of it once a run is through. The private folders follow, by name only when `terminal`
 /// says that a person reads it and no file does.
 pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> {
     let entries = &walk.entries;
@@ -150,6 +151,10 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
                     count(files, "file")
                 ),
             ),
+            Some("unreadable") => (
+                "closed",
+                "its name, and what the map held of it before: it cannot be read now".to_owned(),
+            ),
             Some(reason) => ("closed", format!("its name only: {}", in_words(reason))),
         };
         rows.push((word, plain(&entries[at].name), what));
@@ -175,37 +180,67 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
         .unwrap_or(0)
         // One long name must not push every other line off the screen.
         .min(40);
-    let mut lines = vec!["What a run sends of each folder directly in the mapped one:".to_owned()];
+    let mut lines = vec!["What the map holds of each top folder once a run is through:".to_owned()];
     for (word, name, what) in rows {
         lines.push(format!("  {word:<8} {name:<width$}  {what}"));
     }
     lines.push(format!(
-        "  And the names of {} directly in it.",
+        "  And the names of {} beside these folders.",
         count(files, "file")
     ));
     lines.push(
-        "With a name go its size, its times and its device and inode numbers. No file content \
-         is sent."
+        "With each name the map holds size, times and the two numbers by which the disk knows \
+         the file. What is in a file is never sent."
             .into(),
     );
     lines
 }
 
+/// The folders that keep their rows, because this run could not read them.
+pub fn kept(summary: &Summary) -> Vec<String> {
+    let line = |kept: &Kept| {
+        format!(
+            "Not read this time: {}. The map keeps what it holds of it ({}), and a later run \
+             that can read it brings it up to date.",
+            plain(&kept.place),
+            count(kept.rows, "entry")
+        )
+    };
+    summary.kept_in.iter().map(line).collect()
+}
+
 /// What a dry run found when it compared the walk with the stored map.
-pub fn compared(summary: &Summary) -> Option<String> {
-    let Ops {
-        add,
-        moves,
-        change,
-        gone,
-        back,
-    } = summary.would_send.as_ref()?;
-    Some(format!(
-        "Against the stored map ({} present, revision {}), a run would send {add} new, {moves} \
-         moved, {change} changed, {gone} gone and {back} returned. This was a dry run, and \
-         nothing was sent.",
-        summary.stored, summary.revision
-    ))
+pub fn compared(summary: &Summary) -> Vec<String> {
+    let Some(ops) = &summary.would_send else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "The stored map holds {} now. A run would make these changes to it:",
+        count(summary.stored, "entry")
+    )];
+    for (number, word, what) in [
+        (ops.add, "new", "not on the map yet"),
+        (ops.moves, "moved", "renamed, or in another folder now"),
+        (ops.change, "changed", "edited, or closed or opened since"),
+        (
+            ops.gone,
+            "gone",
+            "taken off the map: no longer found, or no longer allowed on it",
+        ),
+        (ops.back, "returned", "was gone, and is there again"),
+    ] {
+        lines.push(format!("  {number:>7} {word:<8}  {what}"));
+    }
+    if summary.would_stop == Some(true) {
+        lines.push(format!(
+            "A real run would stop here and send nothing, because it would {}.",
+            large_removal(ops.gone, summary.stored)
+        ));
+    }
+    lines.push(
+        "This was a dry run. Nothing was sent, and no run changes a file on this computer.".into(),
+    );
+    lines
 }
 
 fn in_words(reason: &str) -> &str {
@@ -214,15 +249,15 @@ fn in_words(reason: &str) -> &str {
         "skip_dir" => "a folder of build output or caches",
         "ignored" => "an ignore rule matches it",
         "other_filesystem" => "another file system is mounted there",
-        "unreadable" => "it, or a rule file in it, cannot be read",
         "settings" => "closed in your settings",
         other => other,
     }
 }
 
 fn count(number: u64, what: &str) -> String {
-    match number {
-        1 => format!("1 {what}"),
+    match (number, what.strip_suffix('y')) {
+        (1, _) => format!("1 {what}"),
+        (_, Some(stem)) => format!("{number} {stem}ies"),
         _ => format!("{number} {what}s"),
     }
 }
@@ -255,15 +290,12 @@ pub fn without_private(message: &str, roots: &[&Path], settings: &Settings) -> S
             }
         }
     }
-    // A closed entry can lie in a private folder, and an error names it.
-    for entry in &settings.private {
-        message = message.replace(&format!("('{entry}/"), "('(a private folder)/");
-    }
     message
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::run::Ops;
     use super::super::testing::put;
     use super::super::walk::walk_for_tests;
     use super::*;
@@ -299,16 +331,16 @@ mod tests {
         assert_eq!(
             folders(&settings, &walk, true),
             [
-                "What a run sends of each folder directly in the mapped one:",
+                "What the map holds of each top folder once a run is through:",
                 "  closed   .cache             its name only: a hidden folder",
                 "  open     Documents          its name, and 1 folder and 2 files below it",
                 "  closed   Photos             its name only: closed in your settings",
                 "  closed   build              its name only: a folder of build output or caches",
                 "  private  Diary              nothing, not even its name",
                 "  private  Documents/letters  nothing, not even its name",
-                "  And the names of 1 file directly in it.",
-                "With a name go its size, its times and its device and inode numbers. No file \
-                 content is sent.",
+                "  And the names of 1 file beside these folders.",
+                "With each name the map holds size, times and the two numbers by which the disk \
+                 knows the file. What is in a file is never sent.",
             ]
         );
         // A file or a log gets no private name.
@@ -369,6 +401,56 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_explains_its_numbers_and_says_when_a_real_run_would_stop() {
+        let ops = Ops {
+            change: 1,
+            gone: 8,
+            ..Ops::default()
+        };
+        let mut summary = Summary {
+            stored: 9,
+            would_send: Some(ops),
+            would_stop: Some(true),
+            ..Summary::default()
+        };
+        let lines = compared(&summary);
+        assert_eq!(
+            lines[..6],
+            [
+                "The stored map holds 9 entries now. A run would make these changes to it:",
+                "        0 new       not on the map yet",
+                "        0 moved     renamed, or in another folder now",
+                "        1 changed   edited, or closed or opened since",
+                "        8 gone      taken off the map: no longer found, or no longer allowed on it",
+                "        0 returned  was gone, and is there again",
+            ]
+        );
+        assert!(lines[6].contains("would stop here"), "{}", lines[6]);
+        assert!(lines[6].contains("--allow-large-removal"), "{}", lines[6]);
+        summary.would_stop = Some(false);
+        assert_eq!(compared(&summary).len(), 7);
+        // A real run has its summary and no such list.
+        assert!(compared(&Summary::default()).is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_kept_its_rows_is_named() {
+        let kept_in = vec![Kept {
+            place: "Docs/a".into(),
+            rows: 1,
+        }];
+        let summary = Summary {
+            kept_in,
+            ..Summary::default()
+        };
+        let lines = kept(&summary);
+        assert!(lines[0].starts_with("Not read this time: Docs/a. "));
+        assert!(lines[0].contains("(1 entry)"), "{}", lines[0]);
+        // Its name is for the screen, and the summary is not.
+        assert!(!serde_json::to_string(&summary).unwrap().contains("Docs"));
+    }
+
+    #[test]
     fn a_name_cannot_write_to_the_terminal() {
         assert_eq!(plain("caf\u{e9} Todd's \"x\""), "caf\u{e9} Todd's \"x\"");
         assert_eq!(plain(r"('\[old\]')"), r"('\[old\]')");
@@ -383,11 +465,6 @@ mod tests {
         assert_eq!(
             without_private(message, &roots, &settings),
             "(a private folder)/ignore and (a private folder) cannot be read"
-        );
-        let message = "the settings: entry 1 of closed ('Diary/x'): 'x' is a link";
-        assert_eq!(
-            without_private(message, &roots, &settings),
-            "the settings: entry 1 of closed ('(a private folder)/x'): 'x' is a link"
         );
     }
 }

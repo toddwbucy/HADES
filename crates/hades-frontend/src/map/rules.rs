@@ -99,7 +99,7 @@ pub(super) fn global_rules(
     let mut global = Global::none();
     let mut named = None;
     for path in configs {
-        let Some(text) = read_configured(&path).context("git's configuration")? else {
+        let Some(text) = read_configured(&path, |_| Ok(())).context("git's configuration")? else {
             continue;
         };
         let at = || format!("git's configuration {}", path.display());
@@ -128,7 +128,7 @@ pub(super) fn global_rules(
         (None, Some(xdg)) => (xdg.join("git/ignore"), None),
         (None, None) => return Ok(global),
     };
-    let text = read_configured(&place).context("git's global ignore file")?;
+    let text = read_configured(&place, |_| Ok(())).context("git's global ignore file")?;
     let Some(text) = text else {
         if let Some(config) = named_by {
             anyhow::bail!(

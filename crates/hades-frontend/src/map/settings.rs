@@ -1,6 +1,7 @@
 //! The user's settings for the map (g13 step 1). They stay on the machine,
 //! because they decide what leaves it.
 
+use std::collections::BTreeMap;
 use std::fs::Metadata;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -10,6 +11,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use super::read_configured;
+use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 
 /// Folders by their path below the home folder, with `/` between the parts.
 ///
@@ -51,14 +53,24 @@ pub struct Settings {
 /// Every doubt is an error, so the run stops before anything is sent: a file
 /// read wrongly could send the name of a folder that the user marked private.
 ///
-/// An error names the entry it is about, and an entry of `private` by its
-/// number alone: a timer's screen is a log, and a private name goes in none.
+/// An error names an entry by its number alone: a timer's screen is a log, and a
+/// private name goes in none. An entry of another list can lie in a private
+/// folder.
+///
+/// A file that lists nothing is refused, and so is a list without a value. It can
+/// have been cut short, and the run would send every name.
 pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
     let Some(path) = path else {
         return Ok(Settings::default());
     };
     let at = path.display();
-    let bytes = read_configured(path)
+    // Whoever can write the file decides what is private.
+    let user = effective_user();
+    let check = |meta: &Metadata| {
+        check_owner(path, meta.uid(), user)?;
+        check_not_writable(path, meta, 0o644)
+    };
+    let bytes = read_configured(path, check)
         .context("the settings file")?
         .with_context(|| format!("the settings file {at} is missing"))?;
     let text = String::from_utf8(bytes)
@@ -86,9 +98,25 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
         ),
         None => {}
     }
-    // An `Option`, so that a file with only comments gives the empty settings.
-    let mut settings = match serde_yaml::from_str::<Option<Settings>>(&text) {
-        Ok(settings) => settings.unwrap_or_default(),
+    // First what the three lists below would not tell. A text of another shape is
+    // refused by them. An `Option`, because a file with only comments is a `null`.
+    if let Ok(lists) = serde_yaml::from_str::<Option<BTreeMap<String, serde_yaml::Value>>>(&text) {
+        let lists = lists.unwrap_or_default();
+        anyhow::ensure!(
+            !lists.is_empty(),
+            "the settings file {at} lists nothing. If no folder is private, write private: [] \
+             in it"
+        );
+        if let Some((list, _)) = lists.iter().find(|(_, value)| value.is_null()) {
+            anyhow::bail!(
+                "the settings file {at}: the list {} has no value. Write its folders below it, \
+                 or [] behind it for none",
+                list.escape_debug()
+            );
+        }
+    }
+    let mut settings = match serde_yaml::from_str::<Settings>(&text) {
+        Ok(settings) => settings,
         Err(error) => {
             let line = error.location().map_or(String::new(), |place| {
                 format!(" near line {}", place.line())
@@ -106,8 +134,8 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
     ] {
         for (index, entry) in entries.iter_mut().enumerate() {
             *entry = literal_path(entry).with_context(|| {
-                let place = place_of(list, index, entry);
-                format!("the settings file {at}: {place}")
+                let number = index + 1;
+                format!("the settings file {at}: entry {number} of {list}")
             })?;
         }
     }
@@ -155,30 +183,6 @@ fn literal_path(entry: &str) -> anyhow::Result<String> {
 /// Characters that patterns use.
 const PATTERN: &[char] = &['*', '?', '[', ']', '{', '}'];
 
-/// How a message names an entry of a list. See [`load_settings`].
-fn place_of(list: &str, index: usize, entry: &str) -> String {
-    let number = index + 1;
-    match list {
-        "private" => format!("entry {number} of private"),
-        _ => format!("entry {number} of {list} ('{entry}')"),
-    }
-}
-
-/// A path as an entry must write it, for a message.
-fn written(path: &str) -> String {
-    let mut entry = String::new();
-    if path == "~" || path.starts_with("~/") || path.starts_with('$') {
-        entry.push('\\');
-    }
-    for character in path.chars() {
-        if character == '\\' || PATTERN.contains(&character) {
-            entry.push('\\');
-        }
-        entry.push(character);
-    }
-    entry
-}
-
 impl Settings {
     /// Makes sure that each private and closed entry names a real folder below
     /// `root`, which is one a walk can meet, and gives their identities.
@@ -196,27 +200,23 @@ impl Settings {
         let identities = |list: &str, entries: &[String]| {
             let mut found = Vec::new();
             for (index, entry) in entries.iter().enumerate() {
-                let private = list == "private";
-                let place = || place_of(list, index, &written(entry));
-                let folder = real_folder(root, entry, private)
-                    .with_context(|| format!("the settings: {}", place()))?;
+                let place = || format!("the settings: entry {} of {list}", index + 1);
+                let folder = real_folder(root, entry).with_context(place)?;
                 match folder {
                     Folder::Seen(identity) => found.push(identity),
-                    Folder::Refused(_) if private => {}
+                    Folder::Refused(_) if list == "private" => {}
                     Folder::Refused(error) => {
-                        return Err(error).with_context(|| {
-                            format!("the settings: {} may not be looked at", place())
-                        });
+                        return Err(error)
+                            .with_context(|| format!("{} may not be looked at", place()));
                     }
                 }
             }
             anyhow::Ok(found)
         };
-        // Private first: when a closed folder lies in a private one that is
-        // missing, the error is then the one without a name.
-        let private = identities("private", &self.private)?;
-        let closed = identities("closed", &self.closed)?;
-        Ok(Marked { closed, private })
+        Ok(Marked {
+            closed: identities("closed", &self.closed)?,
+            private: identities("private", &self.private)?,
+        })
     }
 }
 
@@ -253,8 +253,8 @@ enum Folder {
 /// Follows `path` from `root`, part by part. No link is taken, because the
 /// walk takes none and would meet the folder under its real path.
 ///
-/// An error about a private path gives the number of the part and not its name.
-fn real_folder(root: &Path, path: &str, private: bool) -> anyhow::Result<Folder> {
+/// An error gives the number of the part and not its name.
+fn real_folder(root: &Path, path: &str) -> anyhow::Result<Folder> {
     let above = path.strip_suffix("/info").unwrap_or(path);
     anyhow::ensure!(above.rsplit('/').next() != Some(".git"), GIT_FOLDER);
     let mut at = root.to_path_buf();
@@ -262,10 +262,7 @@ fn real_folder(root: &Path, path: &str, private: bool) -> anyhow::Result<Folder>
     let mut parts = path.split('/').zip(1..).peekable();
     while let Some((part, number)) = parts.next() {
         at.push(part);
-        let part = match private {
-            true => format!("part {number} of its path"),
-            false => format!("'{part}'"),
-        };
+        let part = format!("part {number} of its path");
         let meta = match at.symlink_metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => anyhow::bail!(
@@ -410,8 +407,52 @@ mod tests {
         assert!(settings.open.is_empty());
         assert!(settings.closed.is_empty());
         assert!(settings.private.is_empty());
-        // A template with every line commented out asks for nothing either.
-        assert!(load("# open: [.config]\n").unwrap().open.is_empty());
+        // A person who has nothing to hide says so.
+        assert!(load("private: []\n").unwrap().private.is_empty());
+    }
+
+    /// A file that is there was written for a reason. One that was cut short, or
+    /// a list whose entries were lost, must not map everything.
+    #[test]
+    fn an_empty_file_or_a_list_without_a_value_stops_the_run() {
+        for text in ["", "\n", "# private: [diary]\n", "{}\n", "---\n", "null\n"] {
+            let error = load(text).expect_err(&format!("accepted {text:?}"));
+            assert!(error.to_string().contains("lists nothing"), "{error:#}");
+        }
+        for text in [
+            "private:\n",
+            "closed: [a]\nprivate: ~\n",
+            "private: # mine\n",
+        ] {
+            let error = load(text).expect_err(&format!("accepted {text:?}"));
+            assert!(
+                error.to_string().contains("private has no value"),
+                "{error:#}"
+            );
+        }
+    }
+
+    /// Whoever can write it decides what is private.
+    #[test]
+    fn a_settings_file_that_others_can_write_stops_the_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.yaml");
+        std::fs::write(&path, "private: [diary]\n").unwrap();
+        for (mode, taken) in [
+            (0o600, true),
+            (0o644, true),
+            (0o444, true),
+            (0o664, false),
+            (0o602, false),
+        ] {
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+            let loaded = load_settings(Some(&path));
+            assert_eq!(loaded.is_ok(), taken, "{mode:o}");
+            if let Err(error) = loaded {
+                assert!(format!("{error:#}").contains("writable by other users"));
+            }
+        }
     }
 
     #[test]
@@ -463,11 +504,9 @@ mod tests {
                 let error = load(&format!("{list}: [fine, '{entry}']\n"))
                     .expect_err(&format!("accepted {entry} under {list}"));
                 let error = format!("{error:#}");
-                let place = place_of(list, 1, entry);
-                assert!(error.contains(&place), "{error}");
-                // A private name goes into no message: see `load_settings`.
-                let named = error.contains(&format!("('{entry}')"));
-                assert_eq!(named, list != "private", "{error}");
+                assert!(error.contains(&format!("entry 2 of {list}: ")), "{error}");
+                // No entry goes into a message: see `load_settings`.
+                assert!(!error.contains(&format!("'{entry}'")), "{error}");
             }
         }
     }
@@ -625,10 +664,10 @@ mod tests {
             [private, closed].map(|settings| settings.check_folders(dir.path()))
         };
         for entry in ["proj/.git", ".git", "proj/.git/info"] {
-            for (result, named) in check(entry).into_iter().zip([false, true]) {
+            for result in check(entry) {
                 let error = format!("{:#}", result.expect_err(entry));
                 assert!(error.contains("the folder that holds it"), "{error}");
-                assert_eq!(error.contains(&format!("('{entry}')")), named, "{error}");
+                assert!(!error.contains(&format!("'{entry}'")), "{error}");
             }
         }
         for entry in ["proj", "x.git", "proj/.git/hooks"] {
@@ -688,8 +727,10 @@ mod tests {
     #[test]
     fn a_settings_file_over_the_limit_stops_the_run() {
         let limit = usize::try_from(MAX_READ).unwrap();
-        assert!(load(&"#".repeat(limit)).is_ok());
-        assert!(load(&"#".repeat(limit + 1)).is_err());
+        let start = "private: []\n#";
+        let text = |length: usize| format!("{start}{}", "#".repeat(length - start.len()));
+        assert!(load(&text(limit)).is_ok());
+        assert!(load(&text(limit + 1)).is_err());
     }
 
     #[test]
