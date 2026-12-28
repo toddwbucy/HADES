@@ -667,13 +667,24 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `hades-viewer serve` is a client of the MCP endpoint (g9 step 2). It
+  runs on the user's own machine, with no `hades` binary, no ArangoDB access and no
+  ssh tunnel, and reads that user's one database. It takes `--mcp-endpoint` and
+  `--identity-dir`, or `HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR`, the same two
+  settings as `hades-viewer map`. It connects before it opens its port, so a wrong
+  address or folder is an error in the terminal. Each run prints one link on stdout,
+  which opens the page once. After it, every file needs a cookie and every `/api/`
+  route a page key as well, and both end with the process. The page sees neither the
+  token nor the key of the certificate. A new viewer does not start from the
+  `hades-viewer.service` unit of the backend host: see `deploy/systemd/README.md`.
+
 - **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
-  each start, where it took `127.0.0.1:8088` (g9 step 2). It prints the address on
-  stdout, with or without `--bind`. Another user's program can no longer know the
+  each start, where it took `127.0.0.1:8088`, and `--bind` takes loopback addresses
+  only (g9 step 2). Another user's program can no longer know the
   port ahead and leave a page there that acts as the viewer's own. After a restart,
-  old view links stop working and what the pages keep in the browser starts empty.
+  old view links stop working and what the page keeps in the browser starts empty.
   `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
-  `docs/frontend-workspace.md`. The systemd unit passes `--bind` and keeps its port.
+  `docs/frontend-workspace.md`.
 
 - **Breaking:** `reading_context` and `reading_propose` no longer fall back to
   the endpoint's own database (g9 step 2). A client on the shared login with no
@@ -893,6 +904,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** what tied `hades-viewer` to the backend host (g9 step 2): the `dump`
+  command, `--db`, `--hades-bin`, `--limit`, `--password`, `--password-file`,
+  `--reading-socket` and `--reading-db`, the bind to a private network address, the
+  database picker and the load of a whole graph. The guided reading page is not
+  served until g10 brings it back. The daemon's reading commands and the two MCP
+  reading tools stay, and so does every stored reading. With them go
+  `scripts/test_guided_reading.py` and `.cjs`, `scripts/benchmark_viewer.py`, and the
+  `--reading-*` flags of `scripts/test_isolated_database.py`, which all drove the old
+  viewer.
 - The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
   workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
   `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every

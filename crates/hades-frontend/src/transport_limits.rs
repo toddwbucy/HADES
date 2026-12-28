@@ -1,5 +1,5 @@
 //! Viewer connection admission retained through response writes.
-//! Kept local to preserve the frontend CLI-contract-only crate boundary.
+//! Kept local, because this crate depends on no other HADES crate.
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 

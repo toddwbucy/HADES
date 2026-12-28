@@ -5,18 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Local HADES graph and guided-reading workspace"
+description = "The local HADES front end, a client of the MCP endpoint"
 
 [[bin]]
 name = "hades-viewer"
 path = "src/main.rs"
 
+# No other HADES crate, on purpose: the MCP tool contract is all that this crate
+# and the backend share (g9 step 2).
 [dependencies]
-hades-core = { path = "../hades-core" }
 libc.workspace = true
 tokio.workspace = true
 axum.workspace = true
-base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
@@ -36,6 +36,8 @@ chrono.workspace = true
 serde_yaml.workspace = true
 
 [dev-dependencies]
+# A paused clock, for the deadline of a route.
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 tempfile.workspace = true
 # The loopback TLS listener of the MCP client's tests.

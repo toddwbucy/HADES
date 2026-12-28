@@ -1,6 +1,6 @@
 //! Who may talk to the viewer (g9 step 2).
 //!
-//! The viewer is about to hold a person's credential for a remote endpoint, so
+//! The viewer holds a person's credential for a remote endpoint, so
 //! whatever talks to it on loopback has to prove itself. There are two
 //! attackers: another local user, who can open a loopback port, and any web
 //! site the person visits, which can make the browser send requests to it.
@@ -54,8 +54,6 @@
 //!
 //! Nothing here keeps out a program that can read the person's browser profile
 //! or this process.
-
-#![allow(dead_code)] // used from the next task on (g9 step 2)
 
 use crate::payload::BoundedJson;
 use anyhow::{Result, anyhow};

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::EndpointArgs;
 use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
 use report::Source;
 use settings::{Settings, load_settings};
@@ -30,14 +31,8 @@ use settings::{Settings, load_settings};
 /// The options of `hades-viewer map`. None of them takes a token or a key.
 #[derive(clap::Args)]
 pub struct MapArgs {
-    /// Address of the MCP endpoint, its path included.
-    // Its value is not shown in the help: a credential can be pasted into it.
-    #[arg(long, env = "HADES_MCP_ENDPOINT", hide_env_values = true)]
-    mcp_endpoint: String,
-    /// Folder that holds client.token and endpoint.crt, and client.crt with
-    /// client.key when the backend's entry lists a certificate.
-    #[arg(long, env = "HADES_IDENTITY_DIR", hide_env_values = true)]
-    identity_dir: PathBuf,
+    #[command(flatten)]
+    pub(crate) endpoint: EndpointArgs,
     /// Folder to map (defaults to the home folder).
     #[arg(long)]
     root: Option<PathBuf>,
@@ -77,7 +72,7 @@ async fn mapped(
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
     // Before the walk, so a missing token is told at once.
-    let identity = load_identity(&absolute(&args.identity_dir)?)?;
+    let identity = load_identity(&absolute(&args.endpoint.identity_dir)?)?;
     let walk = walk::walk(root, settings)?;
     for line in report::before_sending(source, settings, &walk) {
         eprintln!("{}", safe(&line));
@@ -88,7 +83,7 @@ async fn mapped(
             eprintln!("{line}");
         }
     }
-    let client = McpClient::connect(&args.mcp_endpoint, identity).await?;
+    let client = McpClient::connect(&args.endpoint.mcp_endpoint, identity).await?;
     eprintln!("Database: {}.", report::plain(client.database()));
     let asked = run::Asked {
         dry_run: args.dry_run,
@@ -197,8 +192,8 @@ fn check_way(file: &Path) -> anyhow::Result<()> {
 /// Folder names that are closed wherever they are: the ingest walker's list,
 /// so the map and an ingest of one tree skip the same folders.
 ///
-/// A copy, because this crate is to lose its dependency on `hades-core` (g9).
-/// A test compares the two.
+/// A copy, because this crate depends on no other HADES crate (g9). Both crates
+/// test their list against `hades-core/testdata/ingest/skip_dirs.json`.
 pub const SKIP_DIRS: &[&str] = &[
     "__pycache__",
     "node_modules",
@@ -340,11 +335,12 @@ mod testing {
 mod tests {
     use super::*;
 
-    // When the g9 work takes `hades-core` out of this crate, this test moves
-    // to a place that sees both lists.
+    /// `hades-core` compares its own list with the same file.
     #[test]
     fn the_skip_list_is_the_ingest_walkers() {
-        assert_eq!(SKIP_DIRS, hades_core::ingest_routing::discovery::SKIP_DIRS);
+        let file = include_str!("../../../hades-core/testdata/ingest/skip_dirs.json");
+        let walker: Vec<&str> = serde_json::from_str(file).unwrap();
+        assert_eq!(SKIP_DIRS, walker);
     }
 
     /// Rows S6 and S7 of the review: what is in force is known to the person.

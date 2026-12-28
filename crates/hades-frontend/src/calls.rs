@@ -15,9 +15,6 @@
 //! A reply that lacks what the page needs is an error with the code
 //! `BAD_REPLY`. It is never a shorter list.
 
-// used from the next task on (g9 step 2)
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Instant;
@@ -231,17 +228,23 @@ impl CallError {
         Self {
             status: status_of(code),
             code: code.into(),
-            message: message
-                .chars()
-                .filter(|c| !is_unseen(*c))
-                .take(MAX_MESSAGE_CHARS)
-                .collect(),
+            message: seen_text(message),
         }
     }
 
-    fn invalid(message: String) -> Self {
+    pub(crate) fn invalid(message: String) -> Self {
         Self::new(INVALID_PARAMS, &message)
     }
+}
+
+/// A text from the endpoint as a person may be shown it: short, and with none of
+/// the characters of [`is_unseen`].
+pub(crate) fn seen_text(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !is_unseen(*c))
+        .take(MAX_MESSAGE_CHARS)
+        .collect()
 }
 
 /// Control characters, line separators and the marks that set the direction of
@@ -264,7 +267,12 @@ fn status_of(code: &str) -> StatusCode {
         "REFUSED" => StatusCode::FORBIDDEN,
         "NOT_FOUND" => StatusCode::NOT_FOUND,
         "MCP_RESPONSE_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
-        VIEWER_BUSY | "MCP_BUSY" | "DATABASE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        // Each says something about this moment, so the page says "try again".
+        VIEWER_BUSY
+        | "MCP_BUSY"
+        | "MCP_SHUTTING_DOWN"
+        | "SEARCH_OVERLOADED"
+        | "DATABASE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
@@ -718,7 +726,7 @@ impl<E: Endpoint> Calls<E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -746,7 +754,7 @@ mod tests {
     type Answer = dyn Fn(&str, &Value) -> Result<Value, ToolError> + Send + Sync;
 
     /// An endpoint that records each call and answers it from a function.
-    struct Fake {
+    pub(crate) struct Fake {
         seen: Arc<Mutex<Vec<(&'static str, Value)>>>,
         /// Each call takes one permit for good before it is answered.
         gate: Arc<Semaphore>,
@@ -767,7 +775,7 @@ mod tests {
     }
 
     impl Calls<Fake> {
-        fn seen(&self) -> Vec<(&'static str, Value)> {
+        pub(crate) fn seen(&self) -> Vec<(&'static str, Value)> {
             self.endpoint.seen.lock().unwrap().clone()
         }
 
@@ -785,7 +793,7 @@ mod tests {
         }
     }
 
-    fn fake(
+    pub(crate) fn fake(
         permits: usize,
         answer: impl Fn(&str, &Value) -> Result<Value, ToolError> + Send + Sync + 'static,
     ) -> Arc<Calls<Fake>> {
@@ -797,7 +805,7 @@ mod tests {
     }
 
     /// Answers each tool with the content of its reply file.
-    fn from_files(tool: &str, _: &Value) -> Result<Value, ToolError> {
+    pub(crate) fn from_files(tool: &str, _: &Value) -> Result<Value, ToolError> {
         Ok(match tool {
             "graph_list" => reply_file!("graph_list.json"),
             "db_collections" => reply_file!("db_collections.json"),
@@ -810,7 +818,7 @@ mod tests {
         })
     }
 
-    fn healthy() -> Arc<Calls<Fake>> {
+    pub(crate) fn healthy() -> Arc<Calls<Fake>> {
         fake(Semaphore::MAX_PERMITS, from_files)
     }
 
@@ -819,7 +827,7 @@ mod tests {
         fake(Semaphore::MAX_PERMITS, move |_, _| Ok(data.clone()))
     }
 
-    fn fails(code: &str, message: &str) -> Arc<Calls<Fake>> {
+    pub(crate) fn fails(code: &str, message: &str) -> Arc<Calls<Fake>> {
         let (code, message) = (code.to_string(), message.to_string());
         fake(Semaphore::MAX_PERMITS, move |_, _| {
             Err(ToolError {
@@ -1467,6 +1475,8 @@ mod tests {
             ("MCP_RESPONSE_TOO_LARGE", 413),
             ("VIEWER_BUSY", 503),
             ("MCP_BUSY", 503),
+            ("MCP_SHUTTING_DOWN", 503),
+            ("SEARCH_OVERLOADED", 503),
             ("DATABASE_UNAVAILABLE", 503),
             ("TRANSPORT", 502),
             ("RPC_ERROR", 502),
