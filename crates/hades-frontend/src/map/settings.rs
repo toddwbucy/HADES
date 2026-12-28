@@ -212,10 +212,11 @@ impl Settings {
             }
             anyhow::Ok(found)
         };
-        Ok(Marked {
-            closed: identities("closed", &self.closed)?,
-            private: identities("private", &self.private)?,
-        })
+        // Private first: when a closed folder lies in a private one that is
+        // missing, the error is then the one without a name.
+        let private = identities("private", &self.private)?;
+        let closed = identities("closed", &self.closed)?;
+        Ok(Marked { closed, private })
     }
 }
 

@@ -232,12 +232,14 @@ fn plain_path(path: &Path) -> String {
 }
 
 /// A name as it can be put on a terminal. A downloaded folder can hold one that
-/// moves the cursor or writes over the line above.
+/// moves the cursor or writes over the line above. A quote mark and a backslash
+/// stay as they are, because a message says how an entry has to be written.
 pub fn plain(name: &str) -> String {
     name.escape_debug()
         .to_string()
         .replace("\\'", "'")
         .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
 }
 
 /// Takes the path of every private folder out of a message. Git's
@@ -252,6 +254,10 @@ pub fn without_private(message: &str, roots: &[&Path], settings: &Settings) -> S
                 message = message.replace(path, "(a private folder)");
             }
         }
+    }
+    // A closed entry can lie in a private folder, and an error names it.
+    for entry in &settings.private {
+        message = message.replace(&format!("('{entry}/"), "('(a private folder)/");
     }
     message
 }
@@ -365,6 +371,7 @@ mod tests {
     #[test]
     fn a_name_cannot_write_to_the_terminal() {
         assert_eq!(plain("caf\u{e9} Todd's \"x\""), "caf\u{e9} Todd's \"x\"");
+        assert_eq!(plain(r"('\[old\]')"), r"('\[old\]')");
         assert_eq!(plain("a\u{1b}[2Kb\nc\u{202e}"), "a\\u{1b}[2Kb\\nc\\u{202e}");
     }
 
@@ -376,6 +383,11 @@ mod tests {
         assert_eq!(
             without_private(message, &roots, &settings),
             "(a private folder)/ignore and (a private folder) cannot be read"
+        );
+        let message = "the settings: entry 1 of closed ('Diary/x'): 'x' is a link";
+        assert_eq!(
+            without_private(message, &roots, &settings),
+            "the settings: entry 1 of closed ('(a private folder)/x'): 'x' is a link"
         );
     }
 }
