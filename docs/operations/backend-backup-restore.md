@@ -576,9 +576,11 @@ Three rules for the dashboard:
 
 - Work out the age of a backup from its time. There is no "stale" flag, so a script
   that stopped shows old numbers and not good ones.
-- Show a missing metric as a fault. What the script cannot read, it leaves out.
-- Show a file older than 45 minutes as a fault. If the backup folder hangs, the
-  script hangs with it.
+- Show a missing metric as a fault. What the script cannot read, it leaves out. When
+  the backup folder hangs, it gives up on each command after 60 seconds, so the
+  metrics of the databases are missing from a file that is new.
+- Show a file older than 45 minutes as a fault. Then the script itself no longer runs
+  to its end.
 
 The file holds the names of the databases, and every user of the host can read it.
 The folder `/var/backups/hades` is fixed in the script, so
