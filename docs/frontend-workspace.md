@@ -77,6 +77,258 @@ The library and connected-object lists describe the loaded graph slice. Partial
 snapshots remain labeled. Expand nodes or increase the load limit to see more.
 Late search and expansion responses are discarded after database or graph changes.
 
+## Map the home folder
+
+`hades-viewer map` brings a map of your home folder in step with the disk. The map
+is in your own database on the backend: one row for each folder and file, with its
+name, size and times. No file content is sent. One run makes one pass and ends. The
+next run sends only what changed.
+
+```bash
+hades-viewer map --mcp-endpoint https://<endpoint>/mcp \
+  --identity-dir <identity-folder> --dry-run
+```
+
+`--dry-run` shows what a run would send and changes nothing. Take it away to send.
+A dry run connects to the endpoint too, because it reads the stored map.
+
+| Option | What it is |
+|---|---|
+| `--mcp-endpoint` | the endpoint's address, its path included. `HADES_MCP_ENDPOINT` gives it too |
+| `--identity-dir` | the folder with your token and the endpoint's certificate. `HADES_IDENTITY_DIR` gives it too |
+| `--root` | the folder to map. The default is the home folder |
+| `--settings` | the settings file. The default is `~/.config/hades/map.yaml`, which may be absent |
+| `--dry-run` | show, and change nothing |
+
+No option and no variable takes a token or a key. The backend needs an entry with
+the tier `provision` and its own database account, and a database that holds the
+collections of `config/schemas/home.yaml`. See
+[MCP deployment](mcp-deployment.md#the-home-map).
+
+To map once a day, a timer of your system can start the same command. For cron, with
+the two variables set in the crontab: `0 7 * * * hades-viewer map`.
+
+### What is private: the settings file
+
+**Only the settings file promises privacy.** What it lists as private or closed is
+never sent as described below, and an unclear line in it stops the run. Ignore files
+hide things too, but only as a help to keep noise out of the map.
+
+```yaml
+# Nothing is sent, not even the name.
+private:
+- Diary
+- Documents/letters
+# The name is sent, and nothing from inside.
+closed:
+- Photos
+# A hidden folder that is mapped all the same.
+open:
+- .config/app
+```
+
+`private` wins over `closed`, and `closed` wins over `open`.
+
+**Only `private` hides a name.** A closed, hidden, ignored or skipped folder is sent
+as one closed row with its own name and the reason.
+
+How an entry is written:
+
+- It is the path of one folder below the mapped folder, with `/` between the parts.
+  It is the exact name on disk and not a pattern. `~/Diary`, `$HOME/Diary` and
+  `Diar*` stop the run.
+- A name that holds one of `* ? [ ] { }` or a backslash has a backslash before that
+  character, as in `\[old\]`. So has a `$` at the start, and a first part that is
+  only `~`.
+- Each entry stands on one line. A comment stands on a line of its own, or after a
+  value in quotes.
+- A name goes in quotes when it begins with `!` or `&`, holds a space and `#`, or
+  ends in a space. YAML drops a space at the end of a name without quotes. The
+  run then stops, unless a folder with the shorter name is there too.
+- Each entry of `private` and `closed` must name a real folder, in the letters it
+  has on disk. A link, a file or a missing folder stops the run. Take the entry of a
+  deleted folder off the list. An entry of `open` that names nothing opens nothing.
+- `private` and `closed` take no `.git` folder and no `.git/info`, because the rules
+  in them hide other names. List the folder that holds the `.git`.
+- When a name exists in two Unicode forms on disk, an entry hides the one it spells.
+
+A message about an entry of `private` gives its number and not its name. A private
+name is shown in one place: the list of a dry run on a terminal. When that output
+goes to a file, it gives the number of private folders only.
+
+What the promise does not cover:
+
+- A private or closed folder is also known by its device and inode, so another name
+  for the same folder is hidden too. A copy, a snapshot, or a folder inside it that
+  is mounted elsewhere is another folder. A private folder that you may not look at,
+  such as another user's mount, is known by its name alone.
+- A link elsewhere that points at a private folder is sent as a link, by the link's
+  own name and without its target.
+- **A folder that you make private after it was mapped** is in the database until the
+  next run. That run takes its rows off the map, with everything below it. A backup
+  of the database that was made before still holds the names. A later step of this
+  work lets you read files into the database. The row of a file that was read is
+  kept and marked as gone, with its name. Today no file is read that way, so no row
+  is kept.
+
+### What leaves the machine
+
+| | What |
+|---|---|
+| On every run that finds a change | For a new or changed file: its name, size and times, its device and inode numbers, and whether it is a link. For a folder: its name, birth time and numbers, and whether it is a repository. For a closed folder: the reason too. For a file or folder that is gone: the key of its row |
+| Never | File content. A link's target. Anything inside a closed folder. Any trace of a private folder. The path of the mapped folder and its name, which can be your login name. Owners and permissions. The settings file, and the notices below |
+
+Every client that holds your credential can read every name in the map, an agent's
+entry included. So can an operator with root on the backend host.
+
+### What is skipped without a setting
+
+- Hidden folders are closed, and hidden files are left out. Only `open` in the
+  settings opens a hidden folder. No ignore file does. With `.config/app` opened,
+  `.config` is mapped too and shows nothing but `app`.
+- `__pycache__`, `node_modules`, `target`, `venv`, `dist` and `build` are closed.
+- A folder on another file system is closed. A btrfs subvolume counts as one.
+- A folder that cannot be read is closed.
+- A link is one row and is not followed.
+- A name that is not UTF-8 or is longer than 255 bytes, a pipe, a socket and a
+  device are counted and not mapped.
+
+### Ignore files: a help and no promise
+
+Three kinds of file hide names: `.hadesignore`, `.ignore`, and git's files. An
+ignored file is left out. An ignored folder is one closed row with its name. A name
+is ignored when one kind says so, and a `!` takes back only what its own kind hides.
+Git's files count only in a repository that is found from the mapped folder down:
+`.gitignore`, `.git/info/exclude`, and git's global ignore file.
+
+Do not rely on them for a secret. A rule file in a downloaded folder can take back
+what an outer file of its kind hides. What must not be sent goes under `private`.
+
+What the rules do and do not do:
+
+- A line of `.hadesignore` that is in doubt closes the folder that holds the file. At
+  the top it stops the run. Such lines are `./x`, `../x`, `a//b`, `~/x`, `$HOME/x`,
+  the full path of the mapped folder, white space at the start, `x # comment`, a name
+  in quotes, and braces with a `/`, an empty part, or white space beside a brace or
+  a comma. A real name of that kind is written with a backslash.
+- In `.ignore` and in git's files, `./x`, `~/x`, white space at the start and
+  `x # comment` are taken as they stand and hide nothing, as in git.
+- `{a,b}` means "a or b" in `.hadesignore` and `.ignore`, at most eight deep. In git's
+  files a brace is a plain character.
+- A rule matches one Unicode form of a name, the one it spells. Letter case always
+  counts.
+- A rule file that is a link, a folder, a pipe, a socket or a device, that is over
+  1 MiB, or that cannot be read closes the folder that holds it. At the top it stops
+  the run. A `.git/info` that is a link or a file does the same.
+
+Where the map differs from git:
+
+- A `.gitignore` in no repository does nothing, and a notice says so. A `.git` or a
+  rule file above the mapped folder decides nothing.
+- Any entry named `.git` makes git's rules count and marks the folder as a
+  repository. Only a `.git` file, or a `.git` folder with a `HEAD`, ends the rules
+  from above.
+- `info/exclude` is not read when `.git` is a file, as in a worktree or a submodule,
+  or a link.
+- Git's global ignore file is the one that `excludesFile` names in `~/.gitconfig` or
+  `~/.config/git/config`, or else `~/.config/git/ignore`. `XDG_CONFIG_HOME` and
+  `GIT_CONFIG_GLOBAL` are followed. Without `HOME` and both of these there are no
+  global rules.
+- `excludesFile` stands on a line of its own under `[core]`, with a path from `/` or
+  `~/` and no comment after it. Any other line with that word stops the run. So does
+  a file that it names and that is absent, and a file of these that cannot be read.
+- `include` and `includeIf` are not followed, and a notice says so. `excludesFile` in a
+  repository's own configuration or in the system's is not read.
+- A file that git tracks and a rule matches is left out of the map.
+- These lines are left out and counted, where git reads them: one that is not UTF-8,
+  one with a class such as `[[:space:]]` or a backslash inside `[...]`, one that ends
+  in a tab, one with a NUL or a carriage return inside, and one that ends in an
+  escaped space and one more space.
+- A `[` that nothing closes is a plain character in the map. In git such a rule
+  matches nothing.
+
+As in git, `Secret/*` leaves `Secret` open and sends the names of the folders in it.
+`Secret/` closes it.
+
+### Files that the command opens
+
+The map needs names and metadata only. The command opens these files for their
+content, and no other file of the tree:
+
+- the settings file, `client.token` and `endpoint.crt`,
+- `.hadesignore`, `.ignore` and, in a repository, `.gitignore`, in each open folder,
+- `.git/info/exclude`, which is one file inside a hidden folder,
+- git's configuration and git's global ignore file, also when their folder is private,
+  closed or hidden in the map.
+
+### What you are told
+
+Before the first connection the command writes to stderr which settings file was
+read or that there was none, how many entries are in force, what was walked, and a
+notice for each rule file that may not do what it is meant to do. A notice gives a
+place and a line number and never the text of the line. It stays on the machine. At
+most 100 are shown. The summary goes to stdout as one JSON object that holds numbers
+and no names. `content_bytes_sent` is always 0.
+
+A dry run adds the folders directly in the mapped folder:
+
+```text
+Settings: read from /home/reader/.config/hades/map.yaml.
+  Entries: 2 private, 1 closed, 0 open.
+Walked: 8 folders (4 closed), 4 files (0 links).
+What a run sends of each folder directly in the mapped one:
+  closed   .config            its name only: a hidden folder
+  open     Documents          its name, and 1 folder and 2 files below it
+  closed   Photos             its name only: closed in your settings
+  open     notes              its name, and 1 folder and 1 file below it
+  open     old                its name, and 1 folder and 0 files below it
+  private  Diary              nothing, not even its name
+  private  Documents/letters  nothing, not even its name
+  And the names of 1 file directly in it.
+With a name go its size, its times and its device and inode numbers. No file content is sent.
+Database: laptop.
+Against the stored map (18 present, revision 1), a run would send 0 new, 0 moved, 1 changed, 6 gone and 0 returned. This was a dry run, and nothing was sent.
+```
+
+### When a run stops
+
+The exit code is 0 only when the run finished. A run that is cut short leaves a valid
+map, and the next run sends the rest.
+
+- **The system refuses to show an entry**, for example another user's mount. In the
+  mapped folder itself this stops the run, and the message names the entry. Deeper, it
+  closes the folder that holds the entry, and a notice says so. List the mount under
+  `private` to map the rest.
+- **A folder gives another error**, for example a dead mount or a path that is too
+  long. The run stops, because a map without that folder would report as gone what is
+  still there. A network folder that does not answer can block the walk without end.
+- **One folder is met at two places.** The tree changed during the walk, or the folder
+  is mounted twice.
+- **A private or closed folder was replaced during the walk.** Start the run again.
+- **The backend refused three batches in turn**, or the stored map changed each time it
+  was read. Another run may be under way.
+
+After a restart some file systems have another device number. The next run then sends
+one change for each entry, and no key changes.
+
+### The identity folder
+
+It is the folder that
+[MCP deployment](mcp-deployment.md#client-certificates) describes. The `map` command
+reads `client.token` and `endpoint.crt` from it. It does not read `client.crt` and
+`client.key` yet, so an entry that lists a client certificate refuses it. Before it
+connects, it checks:
+
+| What | It must be | If not |
+|---|---|---|
+| the folder | a folder that belongs to you or to root, and that nobody else can write | someone else could put another `endpoint.crt` there and receive your token. Set mode 0700 |
+| `client.token` | a regular file of yours or root's, no link, with no permission for group or others, at most 8 KiB, one line of printable ASCII without spaces | the token could be read or replaced. Set mode 0600 |
+| `endpoint.crt` | a regular file of yours or root's, no link, that nobody else can write, with at least one certificate in PEM form | another server could be trusted. Set mode 0644 |
+
+The folders above the identity folder are not checked. The connection is TLS 1.3 to a
+server that proves it holds the key of a certificate in `endpoint.crt`. No error shows
+the token.
+
 ## Focused validation
 
 ```bash

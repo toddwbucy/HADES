@@ -32,6 +32,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   and only in its own database. The map relations are not in the file's
   `relation_order`, so a graph load and training do not see the map. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades-viewer map` (g13 step 1) walks the home folder, compares it with the stored
+  map and sends the difference over MCP: names, sizes and times, and no file content.
+  A second run sends only what changed, and a renamed folder is one change. The
+  settings file, `~/.config/hades/map.yaml` by default, lists folders as `private`
+  (not even the name is sent), `closed` or `open`. It is the one place that promises
+  privacy, and an unclear line in it stops the run. `.hadesignore`, `.ignore` and
+  git's ignore files hide things as well, as a help to keep noise out. A folder made
+  private later is taken off the map by the next run. `--dry-run` lists what would be
+  sent. The command reads its token and the endpoint's certificate from the identity
+  folder. See "Map the home folder" in `docs/frontend-workspace.md`.
 - The record of the s36 deploy: the MCP endpoint of the backend host now asks for an
   account per client, and two check users proved the wall between databases
   (`docs/evidence/mcp-accounts-s36-2026-12.json`).

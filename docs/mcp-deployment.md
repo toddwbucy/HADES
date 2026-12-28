@@ -380,10 +380,11 @@ content. The map is in the client's own database.
 
 A new database has no collections for the map. Both calls then fail with
 `NOT_FOUND` and a message that starts with
-`this database holds no home map collections`. No MCP operation makes them, and
-no `hades user` command exists yet to do it. Until one does, an operator applies
-the schema file on the backend host, from a checkout of this repository, logged
-in as that user's own account:
+`this database holds no home map collections`. No MCP operation makes them. For a
+new user, `hades user add` takes the file with `--schema`, in place of its built-in
+schema for code. For a database that exists, an operator applies the schema file on
+the backend host, from a checkout of this repository, logged in as that user's own
+account:
 
 ```bash
 read -rs ARANGO_PASSWORD && export ARANGO_PASSWORD   # the password of laptop
@@ -694,8 +695,9 @@ Keep one folder for each client, its identity folder:
 | `client.token` | its bearer token |
 | `endpoint.crt` | a copy of the endpoint's certificate |
 
-These are the names the front end is designed to read. It does not read them
-yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
+These are the names the front end is designed to read. `hades-viewer map` reads
+`client.token` and `endpoint.crt`, and it does not read `client.crt` and
+`client.key` yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
 `endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
 it cannot check these modes.
 
