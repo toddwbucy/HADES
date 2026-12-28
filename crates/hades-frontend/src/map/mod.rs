@@ -1,0 +1,186 @@
+//! The home folder mapper (g13 step 1): a mode of the front end that turns the
+//! user's home folder into map entries.
+//!
+//! Only names, sizes, times, device and inode numbers leave this module. No
+//! file is opened for its content but the ignore files, the settings file and
+//! git's configuration files, because those decide what leaves the machine.
+
+mod rules;
+mod settings;
+mod walk;
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+
+/// Folder names that are closed wherever they are: the ingest walker's list,
+/// so the map and an ingest of one tree skip the same folders.
+///
+/// A copy, because this crate is to lose its dependency on `hades-core` (g9).
+/// A test compares the two.
+pub const SKIP_DIRS: &[&str] = &[
+    "__pycache__",
+    "node_modules",
+    "target",
+    "venv",
+    "dist",
+    "build",
+];
+
+/// The most that is read of one file: the settings, git's configuration, or an
+/// ignore file.
+const MAX_READ: u64 = 1024 * 1024;
+
+/// Reads a file that the user's own configuration names. `None` when there is
+/// none.
+///
+/// A link is followed, because the user chose the path. O_NONBLOCK: a pipe
+/// opens at once instead of waiting for a writer, and [`read_capped`] then
+/// refuses it.
+fn read_configured(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    let bytes = match opened {
+        Ok(file) => read_capped(file).map_err(anyhow::Error::from),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => Err(error.into()),
+    };
+    bytes
+        .map(Some)
+        .with_context(|| format!("{} cannot be read", path.display()))
+}
+
+/// Type and size are taken from the open file, so nothing can be put in its
+/// place in between.
+///
+/// Its own two refusals are `InvalidInput` for what is no regular file and
+/// `FileTooLarge`. They carry no error number, where one of the system does.
+fn read_capped(file: File) -> io::Result<Vec<u8>> {
+    if !file.metadata()?.is_file() {
+        let error = "it is not a regular file";
+        return Err(io::Error::new(ErrorKind::InvalidInput, error));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_READ + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_READ {
+        let error = format!("it is longer than {MAX_READ} bytes, the most that is read");
+        return Err(io::Error::new(ErrorKind::FileTooLarge, error));
+    }
+    Ok(bytes)
+}
+
+/// The folder the map stands for: the one the flag names, or else the value of
+/// `HOME` that the caller passes in. g10's viewer calls this to find a file on
+/// disk.
+pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
+    if let Some(flag) = flag {
+        anyhow::ensure!(flag.is_dir(), "{} is not a folder", flag.display());
+        return Ok(flag.to_path_buf());
+    }
+    let home = home_env
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("HOME is not set, and no folder was named to map"))?;
+    // Its value is not repeated: the user did not type it.
+    anyhow::ensure!(home.is_dir(), "HOME does not name a folder");
+    Ok(home)
+}
+
+/// What the tests of this module's files share.
+#[cfg(test)]
+mod testing {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Takes every right off a path, and puts the mode back on drop, so a
+    /// failed assertion leaves nothing that cannot be deleted.
+    pub struct Locked(PathBuf, u32);
+
+    impl Locked {
+        pub fn new(path: PathBuf) -> Self {
+            let mode = std::fs::metadata(&path).unwrap().mode();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+            Self(path, mode)
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(self.1));
+        }
+    }
+
+    /// Root reads a file of mode 000, so those tests prove nothing as root.
+    pub fn is_superuser() -> bool {
+        // SAFETY: geteuid takes no argument and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    pub fn put(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    pub fn make_pipe(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `work` on a thread with a time limit: an open that waits for a
+    /// writer never comes back, and must fail its test without holding up the
+    /// others.
+    pub fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(work()));
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("it waits on the pipe")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // When the g9 work takes `hades-core` out of this crate, this test moves
+    // to a place that sees both lists.
+    #[test]
+    fn the_skip_list_is_the_ingest_walkers() {
+        assert_eq!(SKIP_DIRS, hades_core::ingest_routing::discovery::SKIP_DIRS);
+    }
+
+    #[test]
+    fn home_root_takes_the_flag_or_the_passed_home_and_refuses_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("flag");
+        let home = dir.path().join("home");
+        let file = dir.path().join("file");
+        std::fs::create_dir(&flag).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&file, "x").unwrap();
+
+        let env = Some(home.as_os_str());
+        assert_eq!(home_root(Some(&flag), env).unwrap(), flag);
+        assert_eq!(home_root(None, env).unwrap(), home);
+
+        assert!(home_root(Some(&file), env).is_err());
+        assert!(home_root(None, None).is_err());
+        assert!(home_root(None, Some(OsStr::new(""))).is_err());
+        // The user did not type the value of HOME, so the error leaves it out.
+        let error = format!("{:#}", home_root(None, Some(file.as_os_str())).unwrap_err());
+        assert!(!error.contains(file.to_str().unwrap()), "{error}");
+    }
+}

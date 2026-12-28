@@ -28,6 +28,11 @@ tracing-subscriber.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
+# The home folder mapper (g13 step 1): the rules of ignore files, the shape of
+# a time, and the settings file.
+ignore.workspace = true
+chrono.workspace = true
+serde_yaml.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
