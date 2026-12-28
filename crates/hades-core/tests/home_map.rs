@@ -846,6 +846,38 @@ async fn two_spellings_of_one_accented_name_are_two_rows() {
     .await;
 }
 
+/// More spellings of one name than any limit in the query lets through. If the
+/// server's index takes them for equal, each is still found by its own path.
+#[tokio::test]
+async fn each_of_32_spellings_of_one_name_is_found_by_its_path() {
+    with_home("home_32_spellings", |pool| async move {
+        // Five letters, each as one character or as two.
+        let name = |n: u32| -> String {
+            let letter = |bit: u32| {
+                if (n >> bit) & 1 == 0 {
+                    "\u{e9}"
+                } else {
+                    "e\u{301}"
+                }
+            };
+            (0..5).map(letter).collect()
+        };
+        let mut ops = Vec::new();
+        for n in 0..32 {
+            ops.push(add(100 + n, "root", &name(n), folder(100 + n)));
+            ops.push(add(200 + n, &key(100 + n), &name(n), file(200 + n, 1)));
+        }
+        applied(&pool, 0, ops).await;
+        for n in 0..32 {
+            let path = format!("{}/{}", name(n), name(n));
+            let reply = listed(&pool, json!({"path": path})).await;
+            assert_eq!(column(&reply, "_key"), [key(200 + n)]);
+            assert_eq!(column(&reply, "path"), [path]);
+        }
+    })
+    .await;
+}
+
 /// How many files the big folder below holds.
 ///
 /// One transaction holds 32 MiB (`db/transaction.rs`). One of these rows is 784

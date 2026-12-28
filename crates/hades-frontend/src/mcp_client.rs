@@ -128,7 +128,7 @@ pub(crate) fn effective_user() -> u32 {
 /// So which folder the path leads to can be changed, by a link or a rename, by
 /// anyone who can write any folder on the way to it, the parent of a link's
 /// target included.
-fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
+pub(crate) fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
     let at = dir.display();
     let folder = match OpenOptions::new()
         .read(true)

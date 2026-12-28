@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::mcp_client::{McpClient, load_identity};
+use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
 use report::Source;
 use settings::{Settings, load_settings};
 
@@ -128,6 +128,7 @@ fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
 fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(Source, Settings)> {
     if let Some(path) = flag {
         let path = absolute(path)?;
+        check_settings_folder(&path)?;
         let settings = load_settings(Some(&path))?;
         return Ok((Source::Read(path), settings));
     }
@@ -135,6 +136,7 @@ fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(S
         "HOME is not set, so the settings file cannot be found. Name it with --settings",
     )?;
     let path = Path::new(home).join(".config/hades/map.yaml");
+    check_settings_folder(&path)?;
     match path.symlink_metadata() {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok((Source::Absent(path), Settings::default()))
@@ -143,6 +145,19 @@ fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(S
             let settings = load_settings(Some(&path))?;
             Ok((Source::Read(path), settings))
         }
+    }
+}
+
+/// Refuses the folder of the settings file when others can write it. They could
+/// take the file away, which looks like a first run, or put an older one there.
+/// A folder that is not there holds no file either.
+fn check_settings_folder(file: &Path) -> anyhow::Result<()> {
+    let Some(folder) = file.parent() else {
+        return Ok(());
+    };
+    match folder.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        _ => check_folder(folder, effective_user()).context("the folder of the settings file"),
     }
 }
 
@@ -328,6 +343,37 @@ mod tests {
         assert!(find_settings(None, home).is_err());
         assert!(find_settings(None, None).is_err());
         assert!(find_settings(None, Some(OsStr::new(""))).is_err());
+    }
+
+    /// Whoever can write the folder can take the settings file away, and "no file"
+    /// would then map with nothing private.
+    #[test]
+    fn a_settings_folder_that_others_can_write_stops_the_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Some(dir.path().as_os_str());
+        let folder = dir.path().join(".config/hades");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mode = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+        let file = folder.join("map.yaml");
+        for present in [false, true] {
+            if present {
+                testing::put(&folder, "map.yaml", "private: []\n");
+            }
+            for flag in [None, present.then_some(file.as_path())] {
+                mode(0o755).unwrap();
+                assert!(find_settings(flag, home).is_ok());
+                mode(0o775).unwrap();
+                let error = format!("{:#}", find_settings(flag, home).unwrap_err());
+                assert!(error.contains("writable by other users"), "{error}");
+            }
+        }
+        // Not there yet is a normal first run, and a file in its place is not.
+        mode(0o755).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(find_settings(None, home).is_ok());
+        testing::put(dir.path(), ".config/hades", "");
+        assert!(find_settings(None, home).is_err());
     }
 
     /// `--identity-dir Diary/id` with a private Diary: the path in an error is

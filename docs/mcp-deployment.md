@@ -707,6 +707,43 @@ These are the names the front end is designed to read. `hades-viewer map` reads
 `endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
 it cannot check these modes.
 
+#### A user for `hades-viewer map`
+
+`hades-viewer map` presents no client certificate yet. A user made with
+`--identity-dir` has one in its entry, so its token alone gets a 401. Until the mapper
+can present it, make the mapper's user with `--token-file` and put its folder together
+by hand:
+
+1. On the backend host, in a folder that only root can write, and with the variables of
+   [the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
+   set, add the user with the schema file of the map. The path is from a checkout of this
+   repository:
+
+   ```sh
+   hades user add laptop --db laptop_kb --tier provision \
+     --schema <checkout>/config/schemas/home.yaml --token-file ./laptop.token
+   ```
+
+2. Restart the daemon. It needs provisioning on, and `--mcp-require-client-certs` off,
+   because that flag refuses to start with an entry without a certificate.
+3. On the client, make the folder and put two files in it: the token as `client.token`,
+   and a copy of the endpoint's certificate, the file that `--mcp-tls-cert` names, as
+   `endpoint.crt`. Never copy its key. Carry both over a connection that nobody else can
+   read. They must belong to the user who runs the mapper, or to root:
+
+   ```sh
+   install -d -m 0700 <identity-folder>
+   install -m 0600 <carried-token> <identity-folder>/client.token
+   install -m 0644 <carried-certificate> <identity-folder>/endpoint.crt
+   ```
+
+4. Delete the carried copies and the token file on the backend host.
+5. Run `hades-viewer map` with `--identity-dir <identity-folder>` and `--dry-run`
+   ([Map the home folder](frontend-workspace.md#map-the-home-folder)).
+
+A user that already has a certificate cannot run the mapper until then: no command takes
+the certificate away, and `hades user rotate --token-file` is refused for it.
+
 #### What the endpoint checks
 
 In the handshake it checks two things: that an entry lists the fingerprint of the

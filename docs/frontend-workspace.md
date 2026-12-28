@@ -142,8 +142,10 @@ open:
 as one closed row with its own name and the reason.
 
 The file belongs to you or to root, and nobody else can write it (mode 0644 or
-stricter). Others may read it. An empty file and a list without a value stop the run.
-If no folder is private, write `private: []`.
+stricter). Others may read it. The same holds for the folder that it is in, also when
+the file is absent: whoever can write the folder can take the file away. If the folder
+does not exist, that is a first run without settings. An empty file and a list without a
+value stop the run. If no folder is private, write `private: []`.
 
 How an entry is written:
 
@@ -161,8 +163,8 @@ How an entry is written:
 - Each entry of `private` and `closed` must name a real folder, in the letters it
   has on disk. A link, a file or a missing folder stops the run. Take the entry of a
   deleted folder off the list. An entry of `open` that names nothing opens nothing.
-- `private` and `closed` take no `.git` folder and no `.git/info`, because the rules
-  in them hide other names. List the folder that holds the `.git`.
+- `private` and `closed` take no `.git` folder and no `.git/info`, also not under another
+  name, because the rules in them hide other names. List the folder that holds the `.git`.
 - When a name exists in two Unicode forms on disk, an entry hides the one it spells.
 
 A message about an entry gives its list and its number, and not its name. A private
@@ -362,8 +364,9 @@ one change for each entry, and no key changes.
 It is the folder that
 [MCP deployment](mcp-deployment.md#client-certificates) describes. The `map` command
 reads `client.token` and `endpoint.crt` from it. It does not read `client.crt` and
-`client.key` yet, so an entry that lists a client certificate refuses it. Before it
-connects, it checks:
+`client.key` yet, so an entry that lists a client certificate refuses it.
+[A user for the mapper](mcp-deployment.md#a-user-for-hades-viewer-map) has the steps that
+work until then. Before it connects, it checks:
 
 | What | It must be | If not |
 |---|---|---|

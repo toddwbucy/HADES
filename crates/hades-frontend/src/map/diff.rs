@@ -397,22 +397,29 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         }
         let entry = above.and_then(|folder| entry_of.get(&folder).copied());
         let start = entry.unwrap_or(0);
-        let closed = match walk.entries[start].kind {
+        let start_entry = &walk.entries[start];
+        let closed = match start_entry.kind {
             Kind::Folder { closed, .. } => closed,
             Kind::File { .. } => None,
         };
         let mut place = place_of(&walk.entries, start);
         let mut only_way = is_only_way(&place, settings);
         let mut stays = closed == Some("unreadable");
-        let mut by_settings = closed == Some("settings");
+        // By its identity too: a folder of the settings that an ignore rule matches
+        // as well has the reason "ignored".
+        let identity = (start_entry.dev, start_entry.ino);
+        let mut by_settings = closed == Some("settings") || walk.marked.closed.contains(&identity);
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
             place = join(&place, &row.name);
-            let private = stored_identity(row)
-                .is_some_and(|(dev, ino, _)| walk.private.contains(&(dev, ino)));
+            let is_in = |marked: &[(u64, u64)]| {
+                stored_identity(row).is_some_and(|(dev, ino, _)| marked.contains(&(dev, ino)))
+            };
+            let private = is_in(&walk.marked.private);
+            let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
             match verdict(&row.name, &place, 0, 0, settings) {
-                _ if private => (stays, by_settings) = (false, true),
+                _ if private || closed => (stays, by_settings) = (false, true),
                 Verdict::Private => (stays, by_settings) = (false, true),
                 Verdict::Closed(reason) if step != at => {
                     stays = false;
@@ -567,6 +574,7 @@ fn order(
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::model::Model;
+    use super::super::settings::Marked;
     use super::super::walk::Skipped;
     use super::*;
 
@@ -578,7 +586,7 @@ pub(super) mod tests {
             notices: Vec::new(),
             notices_left_out: 0,
             went_away: Vec::new(),
-            private: Vec::new(),
+            marked: Marked::default(),
         }
     }
 
@@ -1029,7 +1037,7 @@ pub(super) mod tests {
         // Private under another name, which its device and inode tell.
         let mut model = mapped(&before);
         let mut walk = shut.walk();
-        walk.private = vec![(1, 3)];
+        walk.marked.private = vec![(1, 3)];
         let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap();
         for op in &plan.ops {
             model.apply(op).unwrap();
@@ -1096,7 +1104,7 @@ pub(super) mod tests {
         };
         let by_settings = |tree: &Tree, private: Vec<(u64, u64)>, settings: &Settings| {
             let mut walk = tree.walk();
-            walk.private = private;
+            walk.marked.private = private;
             let stored = mapped(&before).stored();
             diff(&walk, settings, &stored, &mut keys_from(900))
                 .unwrap()
@@ -1146,6 +1154,30 @@ pub(super) mod tests {
         // The walk met it again at its new place, so nothing is lost.
         let moved = without.folder("c", 3).file("c/x", 4);
         assert_eq!(told(&check(&moved, "b").unwrap().ops), ["move"]);
+    }
+
+    /// `mv proj old && mkdir proj`. The place decides first (rule 1 of the design),
+    /// so the new folder takes over the key of `proj`. What was in it is found by
+    /// its identity.
+    #[test]
+    fn a_new_folder_at_the_place_of_a_renamed_one_leaves_the_files_their_keys() {
+        let before = Tree::new()
+            .folder("proj", 2)
+            .folder("proj/src", 3)
+            .file("proj/src/a", 4)
+            .file("proj/b", 5);
+        let mut model = mapped(&before);
+        let keys = ["proj", "proj/src", "proj/src/a", "proj/b"].map(|path| model.key(path));
+        let after = Tree::new()
+            .folder("proj", 9)
+            .folder("old", 2)
+            .folder("old/src", 3)
+            .file("old/src/a", 4)
+            .file("old/b", 5);
+        let ops = run(&mut model, &after, 100);
+        assert_eq!(told(&ops), ["add", "change", "move", "move"]);
+        let found = ["proj", "old/src", "old/src/a", "old/b"].map(|path| model.key(path));
+        assert_eq!(found, keys);
     }
 
     /// A file of the replaced folder is never matched. Here it took the

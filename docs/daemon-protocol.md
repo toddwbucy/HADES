@@ -840,8 +840,10 @@ that names a file gives that one row, whatever the filters say.
 ```
 
 - `revision` and the rows of a page are read in one query, so they belong
-  together. `path` is made by later queries and is not stored: a folder moved
-  in between shows its new path beside the older revision. A row whose path
+  together. `path` is made by later queries and is not stored. All queries of
+  one call read the same revision: when a batch comes in between, the page is
+  read again, and after three tries the call gets `CONFLICT`, "the map changed
+  each time this page was read". The same call can succeed later. A row whose path
   would pass 4,096 bytes, or whose chain of folders does not end at the home
   folder, has no `path`: one is stated only when it was followed all the way to
   the home folder.

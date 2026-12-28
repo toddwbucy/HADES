@@ -101,8 +101,8 @@ pub struct Walk {
     /// gone, or another one, when the walk came to it. Whether that matters is
     /// for the comparison to say: most are temporary and on no map.
     pub(super) went_away: Vec<(usize, String)>,
-    /// The identities of the private folders.
-    pub(super) private: Vec<Identity>,
+    /// The identities of the private and closed folders of the settings.
+    pub(super) marked: Marked,
 }
 
 /// The most notices that are kept, so that a large tree cannot make the list
@@ -373,7 +373,7 @@ fn walk_through(
         notices: told.notices,
         notices_left_out: told.notices_left_out,
         went_away,
-        private: marked.private,
+        marked,
     })
 }
 
@@ -658,10 +658,10 @@ impl Walker<'_> {
             Err(error) => return Err(error.into()),
         };
         // The settings refuse an entry for a `.git` by its text. One that is a
-        // private folder all the same, by a bind mount or in other letters, is
+        // private or closed folder all the same, by a bind mount or in other letters, is
         // refused here for the same reason.
-        let check = |private: &[Identity], meta: &Metadata| {
-            if !is_marked(private, meta) {
+        let check = |marked: &Marked, meta: &Metadata| {
+            if !is_marked(&marked.private, meta) && !is_marked(&marked.closed, meta) {
                 return Ok(());
             }
             let folder = match rel {
@@ -669,11 +669,12 @@ impl Walker<'_> {
                 rel => format!("the folder '{rel}'"),
             };
             Err(Stop::Settings(anyhow::anyhow!(
-                "the settings make the .git of {folder} private under another name: {GIT_FOLDER}"
+                "the settings make the .git of {folder} private or closed under another name: \
+                 {GIT_FOLDER}"
             )))
         };
         if let Some(git) = &git {
-            check(&self.marked.private, git)?;
+            check(&self.marked, git)?;
         }
 
         let mut gitignore = Gitignore::empty();
@@ -686,7 +687,7 @@ impl Walker<'_> {
         if git.as_ref().is_some_and(Metadata::is_dir) {
             match path.join(".git/info").symlink_metadata() {
                 Ok(info) if info.is_dir() => {
-                    check(&self.marked.private, &info)?;
+                    check(&self.marked, &info)?;
                     let name = ".git/info/exclude";
                     exclude = self.read_rules(path, rel, name, Dialect::Git, left_out)?;
                 }
@@ -1686,22 +1687,29 @@ mod tests {
     /// The settings refuse `repo/.git` by its text. A file system that ignores
     /// letter case, or a bind mount, brings one in under another name.
     #[test]
-    fn a_git_folder_that_is_private_under_another_name_stops_the_run() {
-        for private in ["repo/.git", "repo/.git/info"] {
+    fn a_git_folder_that_is_private_or_closed_under_another_name_stops_the_run() {
+        for hidden in ["repo/.git", "repo/.git/info"] {
             let dir = tempfile::tempdir().unwrap();
             put(dir.path(), "repo/.git/info/exclude", "*.x\n");
             put(dir.path(), "repo/a.x", "");
-            let marked = Marked {
-                private: vec![identity_of(&dir.path().join(private))],
+            let folder = vec![identity_of(&dir.path().join(hidden))];
+            let private = Marked {
+                private: folder.clone(),
                 closed: Vec::new(),
             };
-            let mark = &mut |_: &Path| Ok(marked.clone());
-            let settings = Settings::default();
-            let global = Global::none();
-            let walk = walk_with(dir.path(), &settings, global, &mut open_ignore_file, mark);
-            let error = format!("{:#}", walk.expect_err(private));
-            assert!(error.contains("the folder that holds it"), "{error}");
-            assert!(error.contains("'repo'"), "{error}");
+            let closed = Marked {
+                private: Vec::new(),
+                closed: folder,
+            };
+            for marked in [private, closed] {
+                let mark = &mut |_: &Path| Ok(marked.clone());
+                let settings = Settings::default();
+                let global = Global::none();
+                let walk = walk_with(dir.path(), &settings, global, &mut open_ignore_file, mark);
+                let error = format!("{:#}", walk.expect_err(hidden));
+                assert!(error.contains("the folder that holds it"), "{error}");
+                assert!(error.contains("'repo' private or closed"), "{error}");
+            }
         }
     }
 

@@ -874,6 +874,45 @@ mod tests {
         assert_eq!(map_with(&backend, root, &private).await.stored, 0);
     }
 
+    /// The label of the row says "ignored", because that check comes first. The
+    /// settings close the folder all the same.
+    #[tokio::test]
+    async fn a_closed_folder_that_a_rule_ignores_too_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..8 {
+            put(root, &format!("Big/{n}"), "");
+        }
+        put(root, "x", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        put(root, ".hadesignore", "Big\n");
+        let closed = Settings {
+            closed: vec!["Big".into()],
+            ..Settings::default()
+        };
+        let seen = walk(root, &closed);
+        let error = run(&backend, &seen, &Settings::default(), REAL).await;
+        assert_eq!(error.unwrap().stored, 2, "the walk knows the closed folder");
+        let rows = backend.model.borrow().stored().rows;
+        assert!(
+            rows.iter()
+                .any(|row| row.closed.as_deref() == Some("ignored"))
+        );
+
+        // The rule alone still stops the run.
+        let backend = InMemory::new();
+        std::fs::remove_file(root.join(".hadesignore")).unwrap();
+        map(&backend, root).await;
+        put(root, ".hadesignore", "Big\n");
+        let none = Settings::default();
+        assert!(
+            run(&backend, &walk(root, &none), &none, REAL)
+                .await
+                .is_err()
+        );
+    }
+
     /// A missing disk is not hidden by a private entry.
     #[tokio::test]
     async fn the_rest_of_the_map_still_counts_beside_a_private_folder() {
