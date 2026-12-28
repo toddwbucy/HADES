@@ -36,7 +36,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   map and sends the difference over MCP: names, sizes and times, and no file content.
   A second run sends only what changed, and a renamed folder is one change, also when a
   link stays at its old place. A run that would take more than half of the map off it
-  stops before it sends anything, unless `--allow-large-removal` is given. A folder that
+  stops before it sends anything, unless `--allow-large-removal` is given. What the
+  settings now make private or closed does not count for that. A folder that
   cannot be read this time keeps what the map holds of it. The
   settings file, `~/.config/hades/map.yaml` by default, lists folders as `private`
   (not even the name is sent), `closed` or `open`. It is the one place that promises

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use super::diff::Kept;
-use super::run::{Summary, Walked, large_removal};
+use super::run::{Summary, Walked};
 use super::settings::Settings;
 use super::walk::{Kind, Notice, NoticeKind, Walk, Why};
 
@@ -116,6 +116,9 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
     // What is below each folder of the first level. A parent comes first.
     let mut top = vec![0; entries.len()];
     let mut below = vec![(0_u64, 0_u64); entries.len()];
+    // Of those folders, the ones that could not be read. What the map keeps of
+    // them is known only after the comparison, and is in no count here.
+    let mut unread = vec![0_u64; entries.len()];
     let mut names = Vec::new();
     let mut files = 0;
     for (at, entry) in entries.iter().enumerate() {
@@ -134,6 +137,10 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
         top[at] = top[parent];
         let (folders, files) = &mut below[top[at]];
         *(if folder { folders } else { files }) += 1;
+        let closed = Some("unreadable");
+        if matches!(entry.kind, Kind::Folder { closed: why, .. } if why == closed) {
+            unread[top[at]] += 1;
+        }
     }
 
     let mut rows = Vec::new();
@@ -146,9 +153,16 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
             None => (
                 "open",
                 format!(
-                    "its name, and {} and {} below it",
+                    "its name, and {} and {} below it{}",
                     count(folders, "folder"),
-                    count(files, "file")
+                    count(files, "file"),
+                    match unread[at] {
+                        0 => String::new(),
+                        number => format!(
+                            ", and what the map held before of {} that cannot be read now",
+                            count(number, "folder")
+                        ),
+                    }
                 ),
             ),
             Some("unreadable") => (
@@ -234,7 +248,7 @@ pub fn compared(summary: &Summary) -> Vec<String> {
     if summary.would_stop == Some(true) {
         lines.push(format!(
             "A real run would stop here and send nothing, because it would {}.",
-            large_removal(ops.gone, summary.stored)
+            summary.stop_text
         ));
     }
     lines.push(
@@ -349,6 +363,19 @@ mod tests {
         assert!(lines.contains("private  (2 listed)"), "{lines}");
     }
 
+    /// The rows that stay there are known only after the comparison.
+    #[test]
+    fn a_folder_that_cannot_be_read_deeper_down_is_told_in_the_list() {
+        let dir = tree();
+        put(dir.path(), "Documents/papers/.hadesignore", "./x\n");
+        let none = Settings::default();
+        let walk = walk_for_tests(dir.path(), &none).unwrap();
+        let lines = folders(&none, &walk, true).join("\n");
+        let told = "2 folders and 2 files below it, and what the map held before of 1 folder \
+                    that cannot be read now";
+        assert!(lines.contains(told), "{lines}");
+    }
+
     /// Rows S6 and S7: an empty settings file and a wrong default path are told.
     #[test]
     fn the_person_is_told_which_settings_were_read() {
@@ -411,6 +438,7 @@ mod tests {
             stored: 9,
             would_send: Some(ops),
             would_stop: Some(true),
+            stop_text: "take 8 of 9. Add --allow-large-removal".into(),
             ..Summary::default()
         };
         let lines = compared(&summary);

@@ -511,7 +511,11 @@ impl Walker<'_> {
         let mut children = Vec::new();
         for name in &names {
             let rel = name.to_str().map(|name| join(&folder.rel, name));
-            if folder.way && !rel.as_ref().is_some_and(|rel| self.on_the_way(rel)) {
+            if folder.way
+                && !rel
+                    .as_ref()
+                    .is_some_and(|rel| on_the_way(rel, self.settings))
+            {
                 continue;
             }
             // Before anything else, so a private folder is not even counted.
@@ -605,8 +609,7 @@ impl Walker<'_> {
                     )
                 }
                 Verdict::Open => {
-                    let way =
-                        (folder.way || name.starts_with('.')) && !self.settings.open.contains(&rel);
+                    let way = goes_only_on(folder.way, name, &rel, self.settings);
                     let rules = rules.clone();
                     (OPEN_FOLDER, Some(Folder { rel, rules, way }))
                 }
@@ -631,11 +634,6 @@ impl Walker<'_> {
             left_out,
             stray: stray.then(|| join(&folder.rel, ".gitignore")),
         })
-    }
-
-    /// Whether the settings open this folder or one below it.
-    fn on_the_way(&self, rel: &str) -> bool {
-        self.settings.open.iter().any(|open| open == rel) || leads_to_open(rel, self.settings)
     }
 
     /// The rules that hold inside an open folder, and whether it is a
@@ -912,6 +910,17 @@ pub(crate) fn verdict(
     } else {
         Verdict::Open
     }
+}
+
+/// Whether the settings open this folder or one below it.
+pub(super) fn on_the_way(rel: &str, settings: &Settings) -> bool {
+    settings.open.iter().any(|open| open == rel) || leads_to_open(rel, settings)
+}
+
+/// Whether an open folder is only the way down to an opened one ([`Folder::way`]).
+/// `above` says it of the folder that holds it.
+pub(super) fn goes_only_on(above: bool, name: &str, rel: &str, settings: &Settings) -> bool {
+    (above || name.starts_with('.')) && !settings.open.iter().any(|open| open == rel)
 }
 
 /// Whether a folder below this one is opened in the settings.

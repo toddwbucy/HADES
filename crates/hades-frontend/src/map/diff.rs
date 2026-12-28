@@ -9,7 +9,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::settings::Settings;
-use super::walk::{Entry, Kind, Verdict, Walk, join, verdict};
+use super::walk::{Entry, Kind, Verdict, Walk, goes_only_on, join, on_the_way, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
 };
@@ -23,6 +23,9 @@ pub struct Plan {
     pub present_after: u64,
     /// The folders that could not be read this time and keep their rows.
     pub kept: Vec<Kept>,
+    /// How many of the rows that go are listed as private in the settings now,
+    /// or are inside a folder that is private or closed there.
+    pub by_settings: u64,
 }
 
 /// A folder whose rows stay as they are, because this run could not read it.
@@ -316,9 +319,18 @@ pub fn diff(
             return Err(WalkChanged::WentAway(place));
         }
     }
-    let (kept, kept_in) = keep(walk, settings, &rows, &matches);
-    let mut plan = order(entries, stored, &rows, &matches, &keys, &depths, &kept);
-    plan.kept = kept_in;
+    let judged = judge(walk, settings, &rows, &matches);
+    let mut plan = order(
+        entries,
+        stored,
+        &rows,
+        &matches,
+        &keys,
+        &depths,
+        &judged.kept,
+    );
+    plan.kept = judged.kept_in;
+    plan.by_settings = judged.by_settings;
     Ok(plan)
 }
 
@@ -334,39 +346,45 @@ fn place_of(entries: &[Entry], at: usize) -> String {
     names.join("/")
 }
 
-/// Which rows stay as they are although no entry has them: those below a folder
-/// that is open in the map and that this walk could not read. What is in it is
-/// not known, and to take it off the map would give all of it new keys.
+/// What becomes of the present rows that no entry has.
+#[derive(Default)]
+struct Judged {
+    /// They stay as they are, and so do the folders they are in.
+    kept: HashSet<usize>,
+    kept_in: Vec<Kept>,
+    /// How many go because of the settings: see [`Plan::by_settings`].
+    by_settings: u64,
+}
+
+/// Judges each present row that no entry has.
 ///
-/// Privacy wins over that. The folder cannot be looked into, so the names of the
-/// rows decide, and the device and inode of a private folder. What is private
-/// goes with all below it, and of a folder that is closed what is inside.
-fn keep(
-    walk: &Walk,
-    settings: &Settings,
-    rows: &Rows<'_>,
-    matches: &[Match],
-) -> (HashSet<usize>, Vec<Kept>) {
-    let mut unread = HashMap::new();
-    for (at, entry) in walk.entries.iter().enumerate() {
-        if let Kind::Folder {
-            closed: Some("unreadable"),
-            ..
-        } = entry.kind
-            && let Match::Same(row) | Match::Moved(row) = matches[at]
-        {
-            unread.insert(row, (at, 0));
-        }
+/// Those below a folder that is open in the map and that this walk could not
+/// read stay. What is in it is not known, and to take it off the map would give
+/// all of it new keys. Every other one goes.
+///
+/// Privacy wins over keeping. The folder cannot be looked into, so the rules of
+/// the walk are asked with the names of the rows, and with the device and inode
+/// of a private folder. What is private goes with all below it, and of a folder
+/// that is closed what is inside.
+fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -> Judged {
+    let mut judged = Judged::default();
+    if (0..rows.rows.len()).all(|at| rows.matched[at] || !rows.rows[at].present) {
+        return judged;
     }
-    let mut kept = HashSet::new();
-    if unread.is_empty() {
-        return (kept, Vec::new());
-    }
+    let entry_of: HashMap<usize, usize> = matches
+        .iter()
+        .enumerate()
+        .filter_map(|(at, found)| match found {
+            Match::Same(row) | Match::Back(row) | Match::Moved(row) => Some((*row, at)),
+            Match::New => None,
+        })
+        .collect();
+    let mut unread: HashMap<usize, (usize, u64)> = HashMap::new();
     for (at, row) in rows.rows.iter().enumerate() {
         if !row.present || rows.matched[at] {
             continue;
         }
-        // Up to the first folder that the walk met.
+        // Up to the first folder that the walk met, or to the mapped one.
         let mut way = vec![at];
         let mut above = rows.by_key.get(row.parent.as_str()).copied();
         while let Some(folder) = above.filter(|folder| !rows.matched[*folder]) {
@@ -377,40 +395,63 @@ fn keep(
             way.push(folder);
             above = rows.by_key.get(rows.rows[folder].parent.as_str()).copied();
         }
-        let Some((entry, count)) = above.and_then(|folder| unread.get_mut(&folder)) else {
-            continue;
+        let entry = above.and_then(|folder| entry_of.get(&folder).copied());
+        let start = entry.unwrap_or(0);
+        let closed = match walk.entries[start].kind {
+            Kind::Folder { closed, .. } => closed,
+            Kind::File { .. } => None,
         };
-        let mut place = place_of(&walk.entries, *entry);
-        let stays = way.iter().rev().all(|&step| {
+        let mut place = place_of(&walk.entries, start);
+        let mut only_way = is_only_way(&place, settings);
+        let mut stays = closed == Some("unreadable");
+        let mut by_settings = closed == Some("settings");
+        for &step in way.iter().rev() {
             let row = &rows.rows[step];
             place = join(&place, &row.name);
             let private = stored_identity(row)
                 .is_some_and(|(dev, ino, _)| walk.private.contains(&(dev, ino)));
             // Not on another file system, as far as anyone knows.
             match verdict(&row.name, &place, 0, 0, settings) {
-                _ if private => false,
-                Verdict::Private => false,
-                Verdict::Closed(_) => step == at,
-                Verdict::Open => true,
+                _ if private => (stays, by_settings) = (false, true),
+                Verdict::Private => (stays, by_settings) = (false, true),
+                Verdict::Closed(reason) if step != at => {
+                    stays = false;
+                    by_settings |= reason == "settings";
+                }
+                Verdict::Closed(_) | Verdict::Open => {}
             }
-        });
-        if stays {
-            kept.insert(at);
-            *count += 1;
+            // The rule of the walk: see `Folder::way`.
+            stays &= !only_way || on_the_way(&place, settings);
+            only_way = goes_only_on(only_way, &row.name, &place, settings);
+        }
+        judged.by_settings += u64::from(by_settings);
+        if let Some(folder) = above.filter(|_| stays) {
+            judged.kept.insert(at);
+            unread.entry(folder).or_insert((start, 0)).1 += 1;
         }
     }
-    let mut unread: Vec<_> = unread.into_iter().filter(|(_, (_, n))| *n > 0).collect();
+    let mut unread: Vec<_> = unread.into_iter().collect();
     unread.sort_unstable_by_key(|(_, (at, _))| *at);
-    let kept_in = unread.into_iter().map(|(row, (at, count))| {
+    for (row, (at, count)) in unread {
         // The folder's own row stays open in the map with them.
-        kept.insert(row);
-        Kept {
+        judged.kept.insert(row);
+        judged.kept_in.push(Kept {
             place: place_of(&walk.entries, at),
             rows: count,
-        }
-    });
-    let kept_in = kept_in.collect();
-    (kept, kept_in)
+        });
+    }
+    judged
+}
+
+/// Whether the folder at `place` is open only as the way down to an opened one.
+fn is_only_way(place: &str, settings: &Settings) -> bool {
+    let mut only_way = false;
+    let mut at = String::new();
+    for name in place.split('/').filter(|name| !name.is_empty()) {
+        at = join(&at, name);
+        only_way = goes_only_on(only_way, name, &at, settings);
+    }
+    only_way
 }
 
 /// The entries at each depth, in the byte order of their names.
@@ -519,6 +560,7 @@ fn order(
         ops,
         present_after: (before - left.len() + added) as u64,
         kept: Vec::new(),
+        by_settings: 0,
     }
 }
 
@@ -993,6 +1035,99 @@ pub(super) mod tests {
             model.apply(op).unwrap();
         }
         assert!(!model.paths().iter().any(|path| path.contains("diary")));
+    }
+
+    /// The rule of the walk for a folder that is only the way down to an opened
+    /// one: nothing else in it is on the map.
+    #[test]
+    fn a_narrowed_open_entry_holds_in_a_folder_that_cannot_be_read() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/.config", 3)
+            .folder("a/.config/app", 4)
+            .file("a/.config/app/conf", 5)
+            .folder("a/.config/other", 6)
+            .file("a/.config/other/x", 7)
+            .file("a/.config/file", 8)
+            .file("a/y", 9);
+        let open = |entry: &str| Settings {
+            open: vec![entry.to_owned()],
+            ..none()
+        };
+        let mut model = mapped(&before);
+        let shut = Tree::new().put("a", 2, UNREADABLE);
+        assert!(
+            run_kept(&mut model, &shut, &open("a/.config"))
+                .ops
+                .is_empty()
+        );
+        run_kept(&mut model, &shut, &open("a/.config/app"));
+        let left = [
+            "a",
+            "a/.config",
+            "a/.config/app",
+            "a/.config/app/conf",
+            "a/y",
+        ];
+        assert_eq!(model.paths(), left);
+
+        // The folder that cannot be read is itself on the way.
+        let mut model = mapped(&before);
+        let shut = Tree::new().folder("a", 2).put("a/.config", 3, UNREADABLE);
+        run_kept(&mut model, &shut.file("a/y", 9), &open("a/.config/app"));
+        assert_eq!(model.paths(), left);
+    }
+
+    #[test]
+    fn what_goes_because_of_the_settings_is_counted_apart() {
+        let before = Tree::new()
+            .folder("diary", 2)
+            .folder("diary/2026", 3)
+            .file("diary/2026/may", 4)
+            .folder("big", 5)
+            .file("big/data", 6)
+            .folder("old", 7)
+            .file("old/x", 8)
+            .file("y", 9);
+        let settings = Settings {
+            private: vec!["diary".into()],
+            closed: vec!["big".into()],
+            ..none()
+        };
+        let by_settings = |tree: &Tree, private: Vec<(u64, u64)>, settings: &Settings| {
+            let mut walk = tree.walk();
+            walk.private = private;
+            let stored = mapped(&before).stored();
+            diff(&walk, settings, &stored, &mut keys_from(900))
+                .unwrap()
+                .by_settings
+        };
+        // Three of diary and one in big. Those of old went for another reason.
+        let after = Tree::new().closed("big", 5).file("y", 9);
+        assert_eq!(by_settings(&after, vec![], &settings), 4);
+        // A closed folder that is not there is no folder that was closed.
+        assert_eq!(by_settings(&Tree::new(), vec![], &settings), 4);
+        // Renamed and private since, which its device and inode tell.
+        assert_eq!(by_settings(&after, vec![(1, 2)], &none()), 4);
+        // What is private inside a folder that moved.
+        let moved = Tree::new().folder("new", 2).closed("big", 5).file("y", 9);
+        let settings = Settings {
+            private: vec!["new/2026".into()],
+            ..none()
+        };
+        assert_eq!(by_settings(&moved, vec![], &settings), 3);
+        // A folder that is closed for another reason is not in the settings.
+        let hidden = Kind::Folder {
+            closed: Some("ignored"),
+            repo: false,
+        };
+        let after = Tree::new().put("diary", 2, hidden);
+        assert_eq!(by_settings(&after, vec![], &none()), 0);
+        // Neither is a hidden one that no entry opens any more.
+        let stored = mapped(&Tree::new().folder(".app", 2).file(".app/x", 3)).stored();
+        let walk = Tree::new().walk();
+        let plan = diff(&walk, &none(), &stored, &mut keys_from(900)).unwrap();
+        assert_eq!((plan.ops.len(), plan.by_settings), (2, 0));
     }
 
     #[test]

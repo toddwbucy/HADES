@@ -23,17 +23,28 @@ const SMALL_REMOVAL: u64 = 4;
 
 /// Whether a run takes so much off the map that it is more likely a mistake: more
 /// than half of it, or anything at all when the mapped folder is empty.
+///
+/// Both numbers are without the rows that the settings take off the map.
+/// Privacy wins over this stop: a name that is private now must not stay because
+/// nobody reads the log of a timer.
 fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
     (gone > SMALL_REMOVAL && gone > present / 2) || (empty && gone > 0)
 }
 
-/// What the person is told then, after "This run would" or the like.
-pub fn large_removal(gone: u64, present: u64) -> String {
+/// What the person is told then, after "it would".
+fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
+    let others = match by_settings {
+        0 => String::new(),
+        _ => format!(
+            " (and {by_settings} more that your settings make private or closed, which alone \
+             would stop nothing)"
+        ),
+    };
     format!(
-        "take {gone} of the {present} folders and files off the stored map. That is right only \
-         if they are meant to go. Likely causes: a disk or a network folder that is not \
-         mounted now, a --root that is not the folder mapped before, or a large folder that is \
-         now private, closed or ignored. If it is meant, add --allow-large-removal"
+        "take {gone} of the {present} folders and files off the stored map{others}. That is \
+         right only if they are meant to go. Likely causes: a disk or a network folder that is \
+         not mounted now, a --root that is not the folder mapped before, or a large folder that \
+         was deleted or is ignored now. If it is meant, add --allow-large-removal"
     )
 }
 
@@ -72,6 +83,9 @@ pub struct Summary {
     /// too much off the map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub would_stop: Option<bool>,
+    /// Why it would, for the person's screen.
+    #[serde(skip)]
+    pub stop_text: String,
     /// The rows that stay as they are, because their folder could not be read.
     pub kept: u64,
     /// The folders that hold them. They have names, so they go to the person's
@@ -220,11 +234,15 @@ pub async fn run<B: MapBackend>(
         ops.count(&plan.ops);
         // One entry is the mapped folder itself.
         let empty = walk.entries.len() <= 1;
-        let stops = !asked.allow_large_removal && is_large_removal(ops.gone, present, empty);
+        let by_settings = plan.by_settings;
+        let (gone, others) = (ops.gone - by_settings, present - by_settings);
+        let stops = !asked.allow_large_removal && is_large_removal(gone, others, empty);
+        let stop_text = large_removal(gone, others, by_settings);
         summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
         summary.kept_in = plan.kept;
         if asked.dry_run {
             summary.would_stop = Some(stops);
+            summary.stop_text = stop_text;
             summary.would_send = Some(ops);
             summary.stored = present;
             summary.revision = stored.revision;
@@ -232,9 +250,8 @@ pub async fn run<B: MapBackend>(
         }
         anyhow::ensure!(
             !stops,
-            "this run stopped before it sent these changes, because it would {}. Add --dry-run \
-             to look first",
-            large_removal(ops.gone, present)
+            "this run stopped before it sent these changes, because it would {stop_text}. Add \
+             --dry-run to look first"
         );
         match send(backend, &stored, &plan.ops, present, &mut summary.sent).await? {
             Outcome::Applied { revision, present } => {
@@ -824,6 +841,73 @@ mod tests {
         assert!(run(&backend, &walk, &none, REAL).await.is_err());
         // With nothing on the map there is nothing to lose.
         assert!(run(&InMemory::new(), &walk, &none, REAL).await.is_ok());
+    }
+
+    /// Privacy wins over the stop: the first run after an entry is written takes
+    /// the names off the map, and nobody has to look at a timer's log for it.
+    #[tokio::test]
+    async fn what_the_settings_take_off_the_map_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..8 {
+            put(root, &format!("Diary/{n}"), "");
+        }
+        put(root, "x", "");
+        let private = Settings {
+            private: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        let closed = Settings {
+            closed: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        for (settings, stored) in [(&closed, 2), (&private, 1)] {
+            let backend = InMemory::new();
+            assert_eq!(map(&backend, root).await.stored, 10);
+            assert_eq!(map_with(&backend, root, settings).await.stored, stored);
+        }
+
+        // The folder holds nothing but what is private, and so did the map.
+        let backend = InMemory::new();
+        std::fs::remove_file(root.join("x")).unwrap();
+        map(&backend, root).await;
+        assert_eq!(map_with(&backend, root, &private).await.stored, 0);
+    }
+
+    /// A missing disk is not hidden by a private entry.
+    #[tokio::test]
+    async fn the_rest_of_the_map_still_counts_beside_a_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..20 {
+            put(root, &format!("Diary/{n}"), "");
+        }
+        for n in 0..5 {
+            put(root, &format!("Work/{n}"), "");
+        }
+        put(root, "x", "");
+        let backend = InMemory::new();
+        assert_eq!(map(&backend, root).await.stored, 28);
+        backend.applies.borrow_mut().clear();
+        let private = Settings {
+            private: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        // Six of the seven others, which are few beside the 28.
+        std::fs::remove_dir_all(root.join("Work")).unwrap();
+        let seen = walk(root, &private);
+        let error = run(&backend, &seen, &private, REAL).await.unwrap_err();
+        assert!(error.to_string().contains("6 of the 7 "), "{error}");
+        // And with nothing but the private folder there.
+        std::fs::remove_file(root.join("x")).unwrap();
+        let seen = walk(root, &private);
+        let error = run(&backend, &seen, &private, REAL).await.unwrap_err();
+        assert!(error.to_string().contains("7 of the 7 "), "{error}");
+        assert!(error.to_string().contains("21 more"), "{error}");
+        assert!(backend.applies.borrow().is_empty());
+        let dry = run(&backend, &seen, &private, DRY).await.unwrap();
+        assert_eq!(dry.would_stop, Some(true));
+        assert!(dry.stop_text.contains("7 of the 7 "), "{}", dry.stop_text);
     }
 
     #[tokio::test]

@@ -107,11 +107,14 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
             "the settings file {at} lists nothing. If no folder is private, write private: [] \
              in it"
         );
-        if let Some((list, _)) = lists.iter().find(|(_, value)| value.is_null()) {
+        // Another word is not repeated. It can be a private name in the wrong place.
+        if let Some(list) = ["open", "closed", "private"]
+            .into_iter()
+            .find(|list| lists.get(*list).is_some_and(serde_yaml::Value::is_null))
+        {
             anyhow::bail!(
-                "the settings file {at}: the list {} has no value. Write its folders below it, \
-                 or [] behind it for none",
-                list.escape_debug()
+                "the settings file {at}: the list {list} has no value. Write its folders below it, \
+                 or [] behind it for none"
             );
         }
     }
@@ -429,6 +432,19 @@ mod tests {
                 error.to_string().contains("private has no value"),
                 "{error:#}"
             );
+        }
+    }
+
+    /// `Diary` stands where a list belongs. It can be a private name.
+    #[test]
+    fn a_name_in_the_place_of_a_list_is_not_repeated() {
+        for (text, told) in [
+            ("private:\nDiary:\n", "the list private has no value"),
+            ("closed: [a]\nDiary:\n", "does not parse"),
+            ("Diary: [a]\n", "does not parse"),
+        ] {
+            let error = format!("{:#}", load(text).unwrap_err());
+            assert!(error.contains(told) && !error.contains("Diary"), "{error}");
         }
     }
 

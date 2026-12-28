@@ -178,7 +178,9 @@ What the promise does not cover:
 - A link elsewhere that points at a private folder is sent as a link, by the link's
   own name and without its target.
 - **A folder that you make private after it was mapped** is in the database until the
-  next run. That run takes its rows off the map, with everything below it. A backup
+  next run. That run takes its rows off the map, with everything below it. However many
+  they are, they need no `--allow-large-removal`. But a run that stops for another reason
+  sends nothing, so look at its message. A backup
   of the database that was made before still holds the names. A later step of this
   work lets you read files into the database. The row of a file that was read is
   kept and marked as gone, with its name. Today no file is read that way, so no row
@@ -273,7 +275,9 @@ to date. If the folder itself was renamed, its new name is sent.
 
 Privacy goes first. What the settings now list as private inside such a folder leaves
 the map all the same, and so does what is inside a folder that is closed now. The run
-decides that by the names in the map, because it cannot look into the folder.
+decides that by the names in the map, because it cannot look into the folder. If you
+renamed a private folder inside a folder that you have no right to enter, the run cannot
+know, and the old name stays in the map until a run can read that folder.
 
 ### Files that the command opens
 
@@ -329,8 +333,10 @@ map, and the next run sends the rest.
 - **The run would take more than half of the entries off the map**, and at least five,
   or the mapped folder is empty and the map is not. Likely causes are a disk or network
   folder that is not mounted, a `--root` that is not the folder mapped before, or a large
-  folder that is now private, closed or ignored. Nothing is sent. Look with `--dry-run`,
-  which says that a real run would stop. If it is meant, add `--allow-large-removal`. A
+  folder that was deleted or is ignored now. Nothing is sent. Look with `--dry-run`,
+  which says that a real run would stop. If it is meant, add `--allow-large-removal`.
+  Entries that leave because the settings now make them, or a folder above them, private
+  or closed are not counted. The half is half of the others. A
   wrong folder that holds half of the old map or more is not noticed.
 - **A folder of the map went away during the walk**, because it was moved, replaced or
   deleted. Start the run again. A temporary folder that is not on the map stops nothing.
