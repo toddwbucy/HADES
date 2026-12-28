@@ -50,6 +50,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
@@ -1227,6 +1228,30 @@ struct DbQueryArgs {
                        the list carries no image."
     )]
     figure_limit: Option<u32>,
+    #[schemars(
+        description = "How the stored vectors are ranked. `auto` (the default) goes through \
+                       the collection's vector index where one is ready, and reads every \
+                       stored vector where none is. `exact` reads every stored vector: \
+                       slower, and refused above 100,000 vectors. An index answer can miss \
+                       a row that `exact` returns. `ranking` in the response names which ran \
+                       (`index` or `exact`) and `ranking_reason` says why."
+    )]
+    ranking: Option<String>,
+}
+
+/// `db_query`'s `ranking` argument.
+///
+/// Read here and not by serde, so that a refused value is answered with the
+/// two that are held (s32).
+fn parse_ranking(value: Option<&str>) -> Result<Ranking, McpError> {
+    match value {
+        None | Some("auto") => Ok(Ranking::Auto),
+        Some("exact") => Ok(Ranking::Exact),
+        Some(other) => Err(McpError::invalid_params(
+            format!("ranking '{other}' is not held; the values are `auto` and `exact`"),
+            None,
+        )),
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1898,13 +1923,14 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise."
     )]
     async fn db_query(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let ranking = parse_ranking(a.ranking.as_deref())?;
         self.run(
             "db_query",
             &parts,
@@ -1921,6 +1947,7 @@ impl HadesMcpServer {
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
+                ranking,
             },
         )
         .await
@@ -2175,7 +2202,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
     )]
     async fn home_list(
         &self,
@@ -2206,7 +2233,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. At most two batches are applied at once, for all clients together. A third, for another database, waits up to 5 seconds for a turn and is refused with CONFLICT when none comes free. A second batch for one database waits up to 5 seconds for the first, and fails with QUERY_FAILED when that has not ended. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
     )]
     async fn home_apply(
         &self,

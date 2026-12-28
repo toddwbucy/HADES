@@ -43,8 +43,8 @@ const CLIMB_STEP: usize = 16;
 /// Climbs in one response: 32 climbs of 16 names, each at most 1,530 bytes as
 /// JSON, are 0.75 MiB.
 const CLIMBS_IN_RESPONSE: u32 = 32;
-/// How often a climb starts again when the map changes under it.
-const CLIMB_TRIES: usize = 3;
+/// How often a climb, or a page, starts again when the map changes under it.
+const TRIES: usize = 3;
 /// What the server may hold for a query, the walk below a folder aside.
 const SERVER_BYTES: u64 = 64 * MIB as u64;
 /// What the server may hold for the walk below a folder: the `memory-limit` that
@@ -146,17 +146,38 @@ async fn list_within(
     below_bytes: u64,
 ) -> Result<Value, HandlerError> {
     let limit = check(&params)?;
+    // A page takes several queries: the way to `path`, the rows, and their paths.
+    // A batch between two of them would mix two states of the map in one reply.
+    for _ in 0..TRIES {
+        if let Some(reply) = try_list(pool, &params, limit, below_bytes).await? {
+            return Ok(reply);
+        }
+    }
+    Err(HandlerError::Conflict(
+        "the map changed each time this page was read".into(),
+    ))
+}
+
+/// [`list()`] once. `None` when two of its queries read two revisions.
+async fn try_list(
+    pool: &ArangoPool,
+    params: &ListParams,
+    limit: usize,
+    below_bytes: u64,
+) -> Result<Option<Value>, HandlerError> {
     let mut folder = params.folder.clone();
+    let mut found_at = None;
     if let Some(path) = &params.path {
-        match find_path(pool, path).await? {
+        let Some(found) = find_path(pool, path).await? else {
+            return Ok(None);
+        };
+        found_at = found.revision;
+        match found.place {
             Place::Folder(key) => folder = Some(key),
-            Place::File {
-                revision,
-                row: file,
-            } => {
+            Place::File(file) => {
                 let mut page = Page::new(limit, LIST_PAGE_BYTES);
                 page.push(row(FILE, file, None));
-                return reply(pool, &params, limit, revision, page).await;
+                return reply(pool, params, limit, found_at.unwrap_or(0), page).await;
             }
         }
     }
@@ -167,7 +188,7 @@ async fn list_within(
         return Err(unknown(key));
     }
 
-    let (aql, bind) = page_query(&params, folder.as_deref(), limit);
+    let (aql, bind) = page_query(params, folder.as_deref(), limit);
     // The query holds the permit until its cursor is gone, also when the caller
     // has left before that.
     let (permit, server_memory_bytes) = if aql.contains("OUTBOUND") {
@@ -187,12 +208,16 @@ async fn list_within(
     let fetched = query::query_fold(pool, &aql, bind, limits, fetched, Fetched::take, permit)
         .await
         .map_err(read_error)?;
+    // Before the next check: a folder that went in between is no unknown one.
+    if found_at.is_some_and(|revision| revision != fetched.revision) {
+        return Ok(None);
+    }
     if let Some(key) = &folder
         && !fetched.known
     {
         return Err(unknown(key));
     }
-    reply(pool, &params, limit, fetched.revision, fetched.page).await
+    reply(pool, params, limit, fetched.revision, fetched.page).await
 }
 
 /// The path below the home folder of each folder key given, made on read.
@@ -209,7 +234,12 @@ pub async fn paths(
     let mut paths = HashMap::new();
     for keys in keys.chunks(CLIMBS_AT_ONCE) {
         let wanted = keys.iter().map(|key| key.to_string()).collect();
-        for (key, path) in climb(pool, &wanted).await? {
+        let Some(climbed) = climb(pool, &wanted, None).await? else {
+            return Err(HandlerError::Conflict(
+                "the map changed each time these paths were read".into(),
+            ));
+        };
+        for (key, path) in climbed {
             match path {
                 Some(path) => {
                     paths.insert(key, path);
@@ -223,12 +253,16 @@ pub async fn paths(
 
 /// Follow the folders above each of `wanted` up to the home folder. Every one of
 /// them is in the result, `None` for one that has no path.
+///
+/// With `at`, the paths are those of that revision. There is no result at all when
+/// the map is at another one, or when it changes during each of [`TRIES`] climbs.
 async fn climb(
     pool: &ArangoPool,
     wanted: &BTreeSet<String>,
-) -> Result<HashMap<String, Option<String>>, HandlerError> {
+    at: Option<u64>,
+) -> Result<Option<Climbed>, HandlerError> {
     let aql = &climb_query();
-    climb_with(wanted, |heads, climbs| async move {
+    climb_with(wanted, at, |heads, climbs| async move {
         let limits = FoldLimits {
             batch_size: CLIMBS_IN_RESPONSE,
             response_bytes: RESPONSE_BYTES,
@@ -243,24 +277,31 @@ async fn climb(
     .await
 }
 
+/// The path of each folder that was asked for.
+type Climbed = HashMap<String, Option<String>>;
+
 /// [`climb`] without the database: `fetch` takes the folders to climb from and
 /// gives the climbs back with an answer for each.
 async fn climb_with<F, Fut>(
     wanted: &BTreeSet<String>,
+    at: Option<u64>,
     mut fetch: F,
-) -> Result<HashMap<String, Option<String>>, HandlerError>
+) -> Result<Option<Climbed>, HandlerError>
 where
     F: FnMut(BTreeSet<String>, Climbs) -> Fut,
     Fut: Future<Output = Result<Climbs, HandlerError>>,
 {
     // A path made from two moments may be one that never was, so a climb that
-    // needs more than one query starts again when the map changed in between.
-    for _ in 0..CLIMB_TRIES {
+    // needs more than one query starts again when the map changed in between. A
+    // revision that is over does not come back, so with `at` one try is enough.
+    let tries = if at.is_some() { 1 } else { TRIES };
+    for _ in 0..tries {
         let mut climbs = Climbs::new(wanted.clone());
+        climbs.revision = at;
         while !climbs.moved {
             let heads = climbs.heads();
             if heads.is_empty() {
-                return Ok(climbs.finish());
+                return Ok(Some(climbs.finish()));
             }
             let asked = heads.len();
             climbs.answered = 0;
@@ -272,9 +313,7 @@ where
             }
         }
     }
-    Err(HandlerError::Conflict(
-        "the map changed each time the paths of this page were read".into(),
-    ))
+    Ok(None)
 }
 
 /// The names of [`CLIMB_STEP`] folders up from each of `@keys`.
@@ -321,9 +360,10 @@ struct Climb {
 /// The climbs of one group, which share the folders above them.
 struct Climbs {
     climbs: Vec<Climb>,
-    /// The revision that the first query read.
-    revision: Option<Value>,
-    /// Whether a later query read another one.
+    /// The revision that every query must read: the given one, or else that of the
+    /// first query.
+    revision: Option<u64>,
+    /// Whether a query read another one.
     moved: bool,
     answered: usize,
 }
@@ -356,12 +396,8 @@ impl Climbs {
     /// Take the answer for one head: go on with every climb that waits there.
     fn step(&mut self, answer: Value) -> Result<(), ArangoError> {
         self.answered += 1;
-        let revision = self
-            .revision
-            .get_or_insert_with(|| answer["revision"].clone());
-        if *revision != answer["revision"] {
-            self.moved = true;
-        }
+        let revision = revision_in(&answer);
+        self.moved |= *self.revision.get_or_insert(revision) != revision;
         let malformed = || ArangoError::Request("a home map climb returned no names".into());
         let head = answer["key"].as_str().ok_or_else(malformed)?;
         let mut upward = Vec::new();
@@ -407,6 +443,11 @@ impl Climbs {
             .map(|climb| (climb.wanted, climb.path))
             .collect()
     }
+}
+
+/// The revision that an answer was read at, 0 before the first batch.
+fn revision_in(answer: &Value) -> u64 {
+    answer["revision"].as_u64().unwrap_or(0)
 }
 
 /// The map revision, 0 before the first batch.
@@ -508,7 +549,7 @@ impl Fetched {
     fn take(&mut self, answer: Value) -> Result<(), ArangoError> {
         let kind = match &mut self.folders {
             None => {
-                self.revision = answer["revision"].as_u64().unwrap_or(0);
+                self.revision = revision_in(&answer);
                 self.known = answer["known"] == json!(true);
                 self.folders = Some(answer["folders"].as_u64().ok_or_else(|| {
                     ArangoError::Request("a home map page has no first row".into())
@@ -846,39 +887,55 @@ fn page_query(params: &ListParams, folder: Option<&str>, limit: usize) -> (Strin
 /// What a path names.
 enum Place {
     Folder(String),
-    File { revision: u64, row: Value },
+    File(Value),
+}
+
+struct Found {
+    place: Place,
+    /// The revision that every part of the path was read at. `None` for the home
+    /// folder, which no query has to look for.
+    revision: Option<u64>,
 }
 
 /// Follow a path from the home folder down, one indexed read for each part.
 ///
 /// The walk ends at the first part that names no row, so a long path that leads
-/// nowhere costs no more than the part of it that exists.
-async fn find_path(pool: &ArangoPool, path: &str) -> Result<Place, HandlerError> {
+/// nowhere costs no more than the part of it that exists. `None` when the map
+/// changed on the way: then the parts may never have been one path.
+async fn find_path(pool: &ArangoPool, path: &str) -> Result<Option<Found>, HandlerError> {
     let mut folder = ROOT_KEY.to_owned();
+    let mut revision = None;
     if path.is_empty() {
-        return Ok(Place::Folder(folder));
+        let place = Place::Folder(folder);
+        return Ok(Some(Found { place, revision }));
     }
+    // An index may order text by language rules, and two spellings of one accented
+    // letter are two names on Linux. So the bytes are compared before the limit,
+    // as in `apply::read_holders`: one row holds an entry.
+    let held = "FILTER d.entry == @entry FILTER TO_HEX(d.entry) == TO_HEX(@entry) LIMIT 1";
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         // Only a present row has an `entry`. The file comes with the revision of
         // the same moment, for the reason given at `page_query`.
         let files = if parts.peek().is_none() {
-            format!("(FOR d IN {FILES} FILTER d.entry == @entry LIMIT 16 RETURN d)")
+            format!("(FOR d IN {FILES} {held} RETURN d)")
         } else {
             "[]".into()
         };
-        let revision = revision_aql();
-        // One row holds an entry. The limits are for a map that was damaged.
+        let revision_now = revision_aql();
         let aql = format!(
-            "LET folders = (FOR d IN {FOLDERS} FILTER d.entry == @entry LIMIT 16 \
+            "LET folders = (FOR d IN {FOLDERS} {held} \
                RETURN KEEP(d, \"_key\", \"name\")) \
-             LET files = {files} LET revision = {revision} \
+             LET files = {files} LET revision = {revision_now} \
              RETURN {{revision, folders, files}}"
         );
         let bind = json!({"entry": entry_of(&folder, part)});
         let mut found = one(pool, &aql, bind).await?;
-        // Compared here once more: an index may order text by language rules,
-        // and two spellings of one accented letter are two names on Linux.
+        let now = revision_in(&found);
+        if *revision.get_or_insert(now) != now {
+            return Ok(None);
+        }
+        // Compared here once more, for a row whose `entry` and `name` disagree.
         let mut named = |field: &str| -> Result<Option<Value>, HandlerError> {
             let rows = array(found[field].take())?;
             Ok(rows.into_iter().find(|row| row["name"] == part))
@@ -886,32 +943,36 @@ async fn find_path(pool: &ArangoPool, path: &str) -> Result<Place, HandlerError>
         if let Some(row) = named("folders")? {
             folder = row["_key"].as_str().unwrap_or_default().to_owned();
         } else if let Some(row) = named("files")? {
-            let revision = found["revision"].as_u64().unwrap_or(0);
-            return Ok(Place::File { revision, row });
+            let place = Place::File(row);
+            return Ok(Some(Found { place, revision }));
         } else {
             return Err(HandlerError::NodeNotFound(format!(
                 "home map row at path '{path}'"
             )));
         }
     }
-    Ok(Place::Folder(folder))
+    let place = Place::Folder(folder);
+    Ok(Some(Found { place, revision }))
 }
 
 /// Make the reply from stored rows that were read together with `revision`.
 ///
-/// The paths come from a second query, so a folder moved in between shows its
-/// new path beside the older revision. The mapper asks for no paths.
+/// The paths come from later queries. `None` when one of them read another
+/// revision: a folder moved in between would show its new path beside the older
+/// revision. The mapper asks for no paths.
 async fn reply(
     pool: &ArangoPool,
     params: &ListParams,
     limit: usize,
     revision: u64,
     mut page: Page,
-) -> Result<Value, HandlerError> {
+) -> Result<Option<Value>, HandlerError> {
     if params.paths != Some(false) {
         let mut paging = Paging::new(page.rows, limit, LIST_PAGE_BYTES);
         while let Some(wanted) = paging.wants() {
-            let paths = climb(pool, &wanted).await?;
+            let Some(paths) = climb(pool, &wanted, Some(revision)).await? else {
+                return Ok(None);
+            };
             paging.fill(&paths);
         }
         paging.page.more |= page.more;
@@ -929,7 +990,7 @@ async fn reply(
     });
     // Moved in. `json!` would copy the rows, and hold the page twice.
     reply["rows"] = Value::Array(page.rows);
-    Ok(reply)
+    Ok(Some(reply))
 }
 
 #[cfg(test)]
@@ -1094,10 +1155,10 @@ mod tests {
 
     /// Climb from folder 40 while each query, up to the `moves`-th, meets a map
     /// that has changed. Gives the result and the number of queries.
-    async fn climb_while_moving(moves: usize) -> (Result<Option<String>, HandlerError>, usize) {
+    async fn climb_while_moving(moves: usize, at: Option<u64>) -> (Option<Option<String>>, usize) {
         let store = deep_store(40);
         let mut queries = 0;
-        let result = climb_with(&[key(40)].into(), |heads, mut climbs| {
+        let result = climb_with(&[key(40)].into(), at, |heads, mut climbs| {
             queries += 1;
             let revision = queries.min(moves);
             for head in heads {
@@ -1108,26 +1169,106 @@ mod tests {
             std::future::ready(Ok(climbs))
         })
         .await;
-        let path = result.map(|mut paths| paths.remove(&key(40)).unwrap());
+        let path = result
+            .unwrap()
+            .map(|mut paths| paths.remove(&key(40)).unwrap());
         (path, queries)
     }
 
     #[tokio::test]
-    async fn a_climb_is_refused_after_three_tries_on_a_moving_map() {
+    async fn a_climb_ends_after_three_tries_on_a_moving_map() {
         // 40 folders are three queries, and each try meets a change in its
         // second.
-        let (result, queries) = climb_while_moving(usize::MAX).await;
-        assert_eq!(queries, 6);
-        let error = result.unwrap_err();
-        assert!(matches!(error, HandlerError::Conflict(_)), "{error:?}");
+        let (result, queries) = climb_while_moving(usize::MAX, None).await;
+        assert_eq!((result, queries), (None, 6));
+        // Two tries met a change, and the third did not.
+        let (result, queries) = climb_while_moving(4, None).await;
+        assert_eq!(queries, 2 + 2 + 3);
+        let path = Some(["d"; 40].join("/"));
+        assert_eq!(result, Some(path.clone()));
+        // At a given revision there is one try, and the first query can end it.
+        assert_eq!(climb_while_moving(1, Some(1)).await, (Some(path), 3));
+        assert_eq!(climb_while_moving(1, Some(9)).await, (None, 1));
+    }
+
+    /// One answer of each kind of query, at a revision. The page holds one file in
+    /// folder 1, and folder 1 is `name` in the home folder.
+    fn page_at(revision: u64) -> Reply {
+        Reply::page(json!({"hasMore": false, "result": [
+            {"revision": revision, "known": true, "folders": 0},
+            {"_key": key(2), "name": "f", "parent": key(1)},
+        ]}))
+    }
+
+    fn climb_at(revision: u64, name: &str) -> Reply {
+        Reply::page(json!({"hasMore": false, "result": [
+            {"key": key(1), "names": [name, ""], "next": null, "revision": revision},
+        ]}))
+    }
+
+    fn found_at(revision: u64) -> Reply {
+        Reply::page(json!({"hasMore": false, "result": [
+            {"folders": [{"_key": key(1), "name": "docs"}], "files": [], "revision": revision},
+        ]}))
+    }
+
+    /// A batch renamed the folder after the page was read.
+    #[tokio::test]
+    async fn a_page_whose_paths_are_from_another_revision_is_read_again() {
+        let replies = vec![
+            page_at(7),
+            climb_at(8, "new"),
+            page_at(8),
+            climb_at(8, "new"),
+        ];
+        let mock = Mock::new(replies).await;
+        let reply = list(&mock.pool, ListParams::default()).await.unwrap();
+        assert_eq!(reply["revision"], 8);
+        assert_eq!(reply["rows"][0]["path"], "new/f");
+
+        // The folder that a path led to, and the page of it.
+        let replies = vec![found_at(7), page_at(8), found_at(8), page_at(8)];
+        let mock = Mock::new(replies).await;
+        let params = ListParams {
+            path: Some("docs".into()),
+            paths: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(list(&mock.pool, params).await.unwrap()["revision"], 8);
+    }
+
+    #[tokio::test]
+    async fn a_page_on_a_map_that_never_rests_is_a_conflict() {
+        let replies = (0..3).flat_map(|n| [page_at(2 * n), climb_at(2 * n + 1, "d")]);
+        let mut mock = Mock::new(replies.collect()).await;
+        let error = list(&mock.pool, ListParams::default()).await.unwrap_err();
+        assert_eq!(handler_error_code(&error), "CONFLICT");
         assert_eq!(
             error.to_string(),
-            "the map changed each time the paths of this page were read"
+            "the map changed each time this page was read"
         );
-        // Two tries met a change, and the third did not.
-        let (result, queries) = climb_while_moving(4).await;
-        assert_eq!(queries, 2 + 2 + 3);
-        assert_eq!(result.unwrap(), Some(["d"; 40].join("/")));
+        for _ in 0..6 {
+            mock.event("POST cursor").await;
+        }
+        assert!(mock.events.try_recv().is_err(), "it asked again");
+    }
+
+    /// An index can take many spellings of one name for equal, and the limit must
+    /// not cut off the one that was asked for.
+    #[tokio::test]
+    async fn a_path_is_compared_by_its_bytes_before_the_limit() {
+        let mut mock = Mock::new(vec![found_at(7), page_at(7)]).await;
+        let params = ListParams {
+            path: Some("docs".into()),
+            paths: Some(false),
+            ..Default::default()
+        };
+        list(&mock.pool, params).await.unwrap();
+        let sent = mock.event("POST cursor").await;
+        let aql = sent["query"].as_str().unwrap();
+        let exact = "FILTER TO_HEX(d.entry) == TO_HEX(@entry) LIMIT ";
+        assert_eq!(aql.matches(exact).count(), 2, "{aql}");
+        assert_eq!(aql.matches("LIMIT").count(), 2, "{aql}");
     }
 
     fn page_below(folder: usize) -> ListParams {

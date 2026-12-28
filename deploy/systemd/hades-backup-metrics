@@ -1,0 +1,133 @@
+#!/usr/bin/python3 -I
+"""Write the state of the HADES backups as a Prometheus text file (s33).
+
+The node exporter of this host reads the file. It gives times and never an age
+or a verdict, so a script that stops working shows as old numbers and not as
+good ones. What cannot be read now is left out and said on stderr.
+"""
+import calendar
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = os.environ.get("HADES_BACKUP_BIN", "/usr/local/bin/hades-backup")
+OUT = os.environ.get("HADES_BACKUP_METRICS_DIR", "/var/lib/prometheus/node-exporter")
+STATE = os.environ.get("HADES_BACKUP_METRICS_STATE", "/var/lib/hades-backup-metrics/state.json")
+SHARE = "/var/backups/hades"
+HELP = {
+    "hades_backup_last_success_timestamp_seconds": "End of the newest good backup of a database, 0 if there is none.",
+    "hades_backup_last_size_bytes": "Size of the newest good backup of a database.",
+    "hades_backup_last_run_success": "1 if the last backup run ended well, else 0.",
+    "hades_backup_last_run_timestamp_seconds": "End of the last backup run.",
+    "hades_backup_check_success": "1 if the last morning check ended well, else 0.",
+    "hades_backup_check_timestamp_seconds": "End of the last morning check.",
+    "hades_backup_share_mounted": "1 if the backup folder is a mount point, else 0.",
+    "hades_backup_metrics_timestamp_seconds": "When this file was written.",
+}
+
+
+def say(text):
+    print(text, file=sys.stderr)
+
+
+def output(*command):
+    """The stdout of a command, or None. One that hangs on a dead share is left behind."""
+    try:
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return child.communicate(timeout=60)[0]
+    except subprocess.TimeoutExpired:
+        child.kill()
+        say(f"{command[0]} {command[1]} gave no answer in 60 seconds")
+    except OSError as error:
+        say(f"{command[0]}: {error.strerror}")
+    return None
+
+
+def backup(command):
+    """The data of `hades-backup <command>`. The check ends with 1 for a stale backup and still reports."""
+    try:
+        return json.loads(output(BIN, command) or "")["data"]
+    except (ValueError, KeyError, TypeError):
+        say(f"hades-backup {command} gave no report")
+        return {}
+
+
+def seconds(text):
+    return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def databases():
+    """Newest good backup of each database that should have one."""
+    listed, checked = backup("list"), backup("check")
+    if "backups" not in listed:
+        return {}
+    newest = {}
+    for row in listed["backups"]:
+        if row.get("ok") and row.get("finished"):
+            entry = (seconds(row["finished"]), row.get("bytes"))
+            newest[row["database"]] = max(newest.get(row["database"], entry), entry, key=lambda e: e[0])
+    for item in checked.get("stale", []):
+        newest.setdefault(item["database"] if isinstance(item, dict) else item, (0, None))
+    # A database that was deleted on purpose keeps its last backup and needs no new one.
+    return {name: entry for name, entry in newest.items() if name not in checked.get("gone", {})}
+
+
+def ended(unit, state):
+    """How and when a unit last ended. systemd forgets it at a restart of the host, so it is kept."""
+    show = output("/usr/bin/systemctl", "show", "--timestamp=unix", "-p", "Result", "-p", "ExecMainStatus",
+                  "-p", "ExecMainExitTimestamp", "-p", "ActiveState", unit) or ""
+    now = dict(line.split("=", 1) for line in show.splitlines() if "=" in line)
+    at = now.get("ExecMainExitTimestamp", "").lstrip("@")
+    if at.isdigit() and int(at) and now.get("ActiveState") in ("inactive", "failed"):
+        good = now.get("Result") == "success" and now.get("ExecMainStatus") == "0"
+        state[unit] = {"success": int(good), "at": int(at)}
+    return state.get(unit)
+
+
+def mounted():
+    with open("/proc/self/mountinfo") as handle:
+        return int(any(line.split()[4] == SHARE for line in handle))
+
+
+def replace(path, text, mode):
+    fd, temp = tempfile.mkstemp(prefix=".hades_backup.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+
+
+def main():
+    try:
+        with open(STATE) as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        state = {}
+    rows = {name: [] for name in HELP}
+    for name, (at, size) in sorted(databases().items()):
+        label = '{database="%s"}' % name.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        rows["hades_backup_last_success_timestamp_seconds"].append((label, at))
+        if size is not None:
+            rows["hades_backup_last_size_bytes"].append((label, size))
+    for unit, metric in (("hades-backup.service", "hades_backup_last_run"), ("hades-backup-check.service", "hades_backup_check")):
+        last = ended(unit, state)
+        if last:
+            rows[metric + "_success"].append(("", last["success"]))
+            rows[metric + "_timestamp_seconds"].append(("", last["at"]))
+    rows["hades_backup_share_mounted"].append(("", mounted()))
+    rows["hades_backup_metrics_timestamp_seconds"].append(("", int(time.time())))
+    text = "".join(f"# HELP {name} {HELP[name]}\n# TYPE {name} gauge\n" + "".join(f"{name}{label} {value}\n" for label, value in found)
+                   for name, found in rows.items() if found)
+    replace(os.path.join(OUT, "hades_backup.prom"), text, 0o644)
+    replace(STATE, json.dumps(state) + "\n", 0o600)
+
+
+if __name__ == "__main__":
+    main()

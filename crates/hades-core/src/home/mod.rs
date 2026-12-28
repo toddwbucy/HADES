@@ -19,6 +19,8 @@ pub use apply::apply;
 pub use list::list_with_below_limit_for_test;
 pub use list::{list, paths, revision};
 
+use std::time::Duration;
+
 use crate::db::ArangoError;
 use crate::dispatch::HandlerError;
 
@@ -96,6 +98,16 @@ pub const MAX_WALK_FOLDERS: usize = 524_288;
 /// password of the database account, can store one. The sum stands beside the
 /// limits that make it up, in `apply.rs`.
 pub const APPLY_HELD_BYTES: usize = 128 * 1024 * 1024;
+/// How many [`apply()`] calls hold [`APPLY_HELD_BYTES`] at once in one daemon,
+/// whatever databases they are for (g13 step 1). Calls on one database queue on
+/// its locks and use one turn between them. Calls on different databases would
+/// add up: the network endpoint lets 64 calls in, which would be 8 GiB.
+pub const APPLIES_AT_ONCE: usize = 2;
+/// How long an [`apply()`] call waits for its turn before it is refused. It has
+/// the locks of its database by then, so the wait is part of the 60 seconds that
+/// `db::transaction` gives a batch, and another [`apply()`] call on that database
+/// waits for the locks meanwhile. [`list()`] takes none and is not held up.
+pub const APPLY_TURN_WAIT: Duration = Duration::from_secs(5);
 /// The longest path a row is shown with, in bytes: the Linux path limit.
 ///
 /// `home::apply` bounds the number of folders above a row and not the bytes of

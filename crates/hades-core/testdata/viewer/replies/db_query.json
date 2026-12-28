@@ -4,6 +4,8 @@
   "model": "jinaai/jina-embeddings-v4",
   "dimension": 2048,
   "embedding_profile_state": "legacy_unverified",
+  "ranking": "exact",
+  "ranking_reason": "no_index",
   "result_count": 3,
   "results": [
     {

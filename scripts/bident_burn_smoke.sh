@@ -219,7 +219,7 @@ check "prune left no orphan chunks" "$(count codebase_chunks)" "0"
 step "codebase validate" h codebase validate
 
 # ── 7. Semantic search over the doc pipeline ────────────────────────────
-h db create-index -c embeddings --dimension 2048 >/dev/null 2>>"$WORK/stderr.log" || true
+h db create-index -c embeddings >/dev/null 2>>"$WORK/stderr.log" || true
 HITS=$(h db query "friendly greeting subsystem" | jq -r '.data.results // .data.matches // [] | length')
 check_min "semantic search returns results" "$HITS" 1
 

@@ -3,19 +3,19 @@
 //! Graph reads consume the CLI JSON contract. Guided reading uses the shared
 //! core contracts over the daemon Unix socket; the daemon owns all mutations.
 //!
-//! Two modes:
+//! Three modes:
 //!   * `hades-viewer dump  --db <db> --graph <g>`  -> print the graph-JSON to stdout
 //!     (proves the coupling contract with no frontend involved).
 //!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
+//!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
+//!     home folder in the user's own database in step with the disk (g13 step 1).
 
 mod access;
 mod assemble;
 mod backend_process;
 mod calls;
 mod contract;
-// Nothing outside its tests calls the client yet. Task 9 of g13 step 1, the
-// mapper's `map` command, is its first caller and removes this allow.
-#[allow(dead_code)]
+mod map;
 mod mcp_client;
 mod payload;
 mod reading;
@@ -53,6 +53,9 @@ enum Command {
     Dump(DumpArgs),
     /// Serve the interactive viewer over loopback.
     Serve(ServeArgs),
+    /// Map the home folder into the user's own database over MCP. It sends
+    /// names, sizes and times, and no file content.
+    Map(map::MapArgs),
 }
 
 /// Shared backend-invocation options.
@@ -130,20 +133,48 @@ struct ServeArgs {
     bind: String,
 }
 
+/// The targets of the crates that read ignore rules. At debug level they write
+/// the text of a rule, which can hold a private name, and `RUST_LOG` can ask for
+/// that level (g13 step 1).
+fn may_be_logged(target: &str, level: &tracing::Level) -> bool {
+    let of = |name: &str| target.split("::").next() == Some(name);
+    *level <= tracing::Level::WARN || !(of("ignore") || of("globset"))
+}
+
+/// The log, which goes to `writer`: stderr, because stdout holds a command's
+/// output.
+fn log_to<W>(filter: tracing_subscriber::EnvFilter, writer: W) -> impl tracing::Subscriber
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            may_be_logged(meta.target(), meta.level())
+        }))
+        .with(tracing_subscriber::fmt::layer().with_writer(writer))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "hades_viewer=info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "hades_viewer=info".into());
+    log_to(filter, std::io::stderr).init();
 
     let cli = Cli::parse();
+    let command = match cli.command {
+        // Before the signal handlers, which only end the child processes of the
+        // other modes. A map run is ended by the signal itself, and the next run
+        // sends what is left.
+        Command::Map(args) => return map::command(args, std::env::var_os("HOME").as_deref()).await,
+        command => command,
+    };
     backend_process::install_shutdown_signals()?;
     let result = async {
-        match cli.command {
+        match command {
+            Command::Map(_) => unreachable!("it has returned above"),
             Command::Dump(args) => {
                 let snapshot = args.backend.backend().assemble(&args.graph).await?;
                 let json = if args.pretty {
@@ -216,7 +247,7 @@ mod bind_tests {
     fn bind_of(args: &[&str]) -> SocketAddr {
         match Cli::try_parse_from(args).unwrap().command {
             Command::Serve(serve) => serve.bind.parse().unwrap(),
-            Command::Dump(_) => panic!("not a serve command"),
+            Command::Dump(_) | Command::Map(_) => panic!("not a serve command"),
         }
     }
 
@@ -279,5 +310,47 @@ mod password_tests {
                 .as_deref(),
             Some("nonempty")
         );
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Whatever `RUST_LOG` asks for, no text of an ignore rule is logged. The
+    /// rules are built by the crates themselves, which write records of the `log`
+    /// crate, and those come in through its bridge.
+    #[test]
+    fn the_rule_crates_are_quiet_at_every_filter() {
+        use tracing_subscriber::util::SubscriberInitExt;
+        for filter in ["trace", "globset=trace,ignore=debug", "globset::glob=trace"] {
+            let kept = Kept::default();
+            let writer = kept.clone();
+            let log = super::log_to(filter.into(), move || writer.clone());
+            // Sets the bridge up too, as `init` does.
+            let guard = log.set_default();
+            let mut rules = ignore::gitignore::GitignoreBuilder::new("/");
+            rules.add_line(None, "mark*er/x?[ab]").unwrap();
+            rules.build().unwrap();
+            tracing::warn!(target: "globset", "a warning");
+            drop(guard);
+            let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("mark"), "{filter}: {text}");
+            assert!(!text.contains("glob set"), "{filter}: {text}");
+            assert_eq!(text.contains("a warning"), !filter.contains("::glob"));
+        }
     }
 }
