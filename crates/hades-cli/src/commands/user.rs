@@ -60,9 +60,8 @@ pub enum UserCmd {
     /// The old password stops working at once, the old credentials when the
     /// daemon restarts. A run that stopped is finished by the same command.
     ///
-    /// An agent gets new credentials the same way, and has no password. A user
-    /// that has agents gets none before they are removed, because their own
-    /// would stay in force.
+    /// An agent gets new credentials the same way, and has no password. Those of
+    /// a user's agents are not changed with the user's: rotate each agent too.
     Rotate(RotateArgs),
 
     /// Show every user with its account and its database, and what differs from
@@ -860,7 +859,7 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
 
 /// As [`add_envelope`], for `user.rotate`. A run that stopped may have changed
 /// one of the two. Its report says so, or that it is not known.
-fn rotate_envelope(
+pub(crate) fn rotate_envelope(
     name: &str,
     token_file: Option<&Path>,
     rotated: &Rotated,
@@ -873,6 +872,12 @@ fn rotate_envelope(
         "name": name,
         "password_rotated": rotated.password.shown(),
         "token_rotated": rotated.token.shown(),
+        // Only beside new credentials of the user: these did not change with them.
+        "agents_unchanged": if rotated.token == Change::No {
+            &[][..]
+        } else {
+            &rotated.agents[..]
+        },
         "token_file": token_file.map(|path| path.display().to_string()),
         "identity_dir": identity.map(|made| made.dir.display().to_string()),
         "cert_sha256": identity.map(|made| &made.cert_sha256),
@@ -889,7 +894,7 @@ fn rotate_envelope(
 
 /// What `user rotate` says on stderr about the daemon, which still holds what it
 /// read when it started.
-fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
+pub(crate) fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
     let mut notices = Vec::new();
     match rotated.password {
         Change::No => {}
@@ -936,6 +941,14 @@ fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
         )),
         (Change::Unknown, None) => notices.push(may_be_locked_out(name, "token") + "."),
         (Change::Unknown, Some(_)) => notices.push(may_be_locked_out(name, PAIR) + "."),
+    }
+    if rotated.token != Change::No && !rotated.agents.is_empty() {
+        notices.push(format!(
+            "The logins of the agents of '{name}' are their own. They were not changed and stay \
+             valid: '{}'. `hades user rotate <agent>` renews one, and `hades user agent \
+             remove <agent>` ends it.",
+            rotated.agents.join("', '")
+        ));
     }
     notices
 }
@@ -2147,6 +2160,7 @@ mod tests {
                 "name": "laptop",
                 "password_rotated": true,
                 "token_rotated": true,
+                "agents_unchanged": [],
                 "token_file": next.display().to_string(),
                 "identity_dir": null,
                 "cert_sha256": null,
@@ -2238,6 +2252,7 @@ mod tests {
                     "name": "laptop",
                     "password_rotated": false,
                     "token_rotated": true,
+                    "agents_unchanged": [],
                     "token_file": null,
                     "identity_dir": dir.display().to_string(),
                     "cert_sha256": doc.entry("laptop").unwrap().cert_sha256,

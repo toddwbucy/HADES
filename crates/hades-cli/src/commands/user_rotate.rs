@@ -62,7 +62,8 @@ pub(crate) struct Rotated {
     /// There once the identity folder is, whether or not its pair got into the
     /// clients file.
     pub identity: Option<Identity>,
-    /// The user's agents, whose calls log in with its password (g8).
+    /// The user's agents. Their calls log in with its password, and their
+    /// tokens and certificates are their own (g8).
     pub agents: Vec<String>,
 }
 
@@ -182,16 +183,6 @@ impl<'a> Rotation<'a> {
         let record = users.rotation_record(name)?;
         let mut made = None;
         if let Some(credentials) = credentials {
-            // An operator who takes a user's old token out of force would leave
-            // these in force, and may have lost them with it (g8).
-            let agents = doc.agent_names(name);
-            ensure!(
-                agents.is_empty(),
-                "user '{name}' has agents, and their tokens would stay in force beside its new \
-                 one: '{}'. Remove each with `hades user agent remove`, rotate, and add them \
-                 again",
-                agents.join("', '")
-            );
             if matches!(credentials, Credentials::TokenFile(_)) {
                 // The new token would be beside the certificate of another issue,
                 // and with the old one the token in the old folder would be dead.
@@ -228,8 +219,8 @@ impl<'a> Rotation<'a> {
         arango: Option<&B>,
         rotated: &mut Rotated,
     ) -> Result<()> {
+        rotated.agents = self.doc.agent_names(self.name);
         if let Some(arango) = arango {
-            rotated.agents = self.doc.agent_names(self.name);
             self.password(arango, &mut rotated.password).await?;
         }
         // The pair of a rotation that stopped is still wanted after a new

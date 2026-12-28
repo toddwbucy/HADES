@@ -678,12 +678,15 @@ an entry with an `arango_user`: they delete that account, or change its password
 refuse `root`, `hades` and the account that `--service-account` names. A shared account
 under any other name is not protected.
 
-**New credentials for a user that has agents** are refused, and the message names the
-agents. Their tokens are their own and would stay in force, which after a theft is what
-you do not want. Remove each agent, rotate, and add the agents again. This holds for
-`--token-file` and `--identity-dir`, also for a user's first certificate. `--password`
-alone is not refused: the agents log in with that password too, and get the new one at
-the same restart.
+**A user that has agents.** An agent's token and certificate are its own. New ones for the
+user do not change them, and they stay valid. stderr says so and names the agents, and
+the report has the names in `agents_unchanged`. A new password reaches the agents too:
+their calls log in with it from the restart on.
+
+**After a theft**, rotate the user, and each agent that ran on the stolen machine:
+`hades user rotate <agent> --identity-dir <folder>`, or `--token-file` for an agent
+without a certificate. `hades user agent remove <agent>` ends one that is not needed any
+more. Then restart the daemon at once: until then the old tokens still work.
 
 **A lost token, or a reinstalled client.** This makes a new token. It needs no root
 password:

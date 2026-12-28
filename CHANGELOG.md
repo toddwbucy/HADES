@@ -38,8 +38,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `hades user agent add <name> --of <user>` and `hades user agent remove <name>` (g8)
   make and remove the entry of a user's agent, with a token file or an identity folder
   of its own. They need no root password. `hades user rotate` gives an agent new
-  credentials. It refuses new credentials for a user that has agents, and names them,
-  because their tokens would stay in force. `--password` alone is not refused.
+  credentials. New credentials for a user leave those of its agents valid, and stderr
+  and the report (`agents_unchanged`) name these agents.
   `hades user remove` takes a user's agents out with it (`agents_removed`).
   `hades user transfer` leaves each agent with its user, and reports which agents hold
   no database now and which reach the moved one (`agents_without_database`,

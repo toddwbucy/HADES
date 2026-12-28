@@ -1003,9 +1003,9 @@ opens the databases that login serves.
 
 For a client with an account, `hades user rotate --identity-dir` does steps 1 and 2
 in one save ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)),
-and for an agent too. It refuses a new token alone for an entry that lists a certificate,
-and new credentials for a user that has agents, whose tokens would stay in force. To rotate by
-hand:
+and for an agent too. It refuses a new token alone for an entry that lists a certificate.
+New credentials for a user leave those of its agents valid, and the command names them:
+after a theft, rotate each agent that ran on the stolen machine too. To rotate by hand:
 
 1. Make a new certificate and a new token, in a new identity folder.
 2. Replace `token_sha256`, `cert_sha256` and `cert_not_after` in the entry.

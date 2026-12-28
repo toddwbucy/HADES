@@ -6,8 +6,8 @@
 //! and no root password is needed.
 //!
 //! An agent entry lives only beside its user's: `user remove` takes both out in
-//! one save, and new credentials for a user are refused while it has agents
-//! (`user_rotate.rs`).
+//! one save. Its credentials are its own, so new ones for its user leave them
+//! valid, and `user rotate` says so.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -291,8 +291,8 @@ mod tests {
     use crate::commands::mcp_accounts::AccountSet;
     use crate::commands::mcp_clients::{ClientSet, policy_for};
     use crate::commands::mcp_server::ClientPolicies;
-    use crate::commands::user::UserCmd;
     use crate::commands::user::testing::Fx;
+    use crate::commands::user::{UserCmd, rotate_envelope, rotate_notices};
     use crate::commands::user_certs::testing::{endpoint_cert, key_fits};
     use crate::commands::user_certs::{KEY_FILE, TOKEN_FILE, identity_dir_hashes};
     use crate::commands::user_list::list_notices;
@@ -660,31 +660,55 @@ mod tests {
         assert!(fx.arango.calls().is_empty());
     }
 
-    /// The agent's token would stay in force, and nothing would say so.
+    /// An agent's credentials are its own. The report and stderr say that they
+    /// stay valid, which matters after a theft.
     #[tokio::test]
-    async fn new_credentials_for_a_user_with_agents_are_refused_by_name() {
+    async fn new_credentials_for_a_user_leave_its_agents_as_they_are_and_name_them() {
         let fx = with_agent().await;
         fx.add_agent("second", "laptop").unwrap();
-        let next = token_file(&fx, "laptop-2");
-        let before = files(&fx);
-        for password in [false, true] {
-            for (rotated, result) in [
-                fx.rotate("laptop", password, Some(&next)).await,
-                fx.rotate_identity("laptop", password, &next, day(26)).await,
+        let agents = |fx: &Fx| {
+            let doc = doc(fx);
+            ["reader", "second"].map(|name| doc.entry(name).unwrap().clone())
+        };
+        let before = agents(&fx);
+        let (old, next) = (token_file(&fx, "laptop"), token_file(&fx, "laptop-2"));
+        let dir = fx.identity_dir("laptop");
+        for (at, (rotated, result)) in [
+            (&next, fx.rotate("laptop", false, Some(&next)).await),
+            (
+                &dir.join(TOKEN_FILE),
+                fx.rotate_identity("laptop", true, &dir, day(26)).await,
+            ),
+        ] {
+            let (success, report) = rotate_envelope("laptop", None, &rotated, &result);
+            assert!(success, "{report}");
+            assert_eq!(report["agents_unchanged"], json!(["reader", "second"]));
+            let notices = rotate_notices("laptop", &rotated).join("\n");
+            for want in [
+                "The logins of the agents of 'laptop' are their own. They were not changed and \
+                 stay valid: 'reader', 'second'.",
+                "hades user rotate <agent>",
+                "hades user agent remove <agent>",
             ] {
-                let m = format!("{:#}", result.unwrap_err());
-                assert!(m.contains("'reader', 'second'"), "{m}");
-                assert!(m.contains("hades user agent remove"), "{m}");
-                assert!(m.ends_with("Nothing was changed."), "{m}");
-                assert_eq!((rotated.password, rotated.token), (Change::No, Change::No));
+                assert!(notices.contains(want), "{want}: {notices}");
             }
+            assert!(at.exists());
         }
-        assert!(files(&fx) == before);
-        assert!(fx.arango.calls().is_empty());
+        assert_eq!(client_of(&fx, &old), None);
+        let user = client_of(&fx, &dir.join(TOKEN_FILE));
+        assert_eq!(user.as_deref(), Some("laptop"));
+        assert_eq!(agents(&fx), before);
         for agent in ["reader", "second"] {
-            agent_remove(&fx.admin().users, &fx.clients_file(), agent).unwrap();
+            let taken_for = client_of(&fx, &token_file(&fx, agent));
+            assert_eq!(taken_for.as_deref(), Some(agent));
         }
-        fx.rotate("laptop", false, Some(&next)).await.1.unwrap();
+
+        // A run that is refused changed nothing, and names nobody.
+        let (rotated, result) = fx.rotate("laptop", false, Some(&next)).await;
+        let (success, report) = rotate_envelope("laptop", None, &rotated, &result);
+        assert!(!success);
+        assert_eq!(report["agents_unchanged"], json!([]));
+        assert!(rotate_notices("laptop", &rotated).is_empty());
     }
 
     /// Its agents log in with it too, so the new one is theirs as well.
@@ -695,6 +719,10 @@ mod tests {
         result.unwrap();
         assert_eq!(rotated.password, Change::Yes);
         assert_eq!(rotated.agents, ["reader"]);
+        // Their token is not what this run is about, and the line on the
+        // password names them.
+        let (_, report) = rotate_envelope("laptop", None, &rotated, &Ok(()));
+        assert_eq!(report["agents_unchanged"], json!([]));
         let clients = ClientSet::load(&fx.clients_file()).unwrap();
         let accounts = AccountSet::load(&clients, Some(&fx.users_dir()), true).unwrap();
         let login = &accounts.for_client("reader").unwrap().password;
