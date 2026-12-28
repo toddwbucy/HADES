@@ -678,6 +678,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   token nor the key of the certificate. A new viewer does not start from the
   `hades-viewer.service` unit of the backend host: see `deploy/systemd/README.md`.
 
+- The viewer's page starts empty (g9 step 2). A person opens a document, a code file
+  or a search hit, and the map grows from there by the chosen graph. The page can show
+  the whole text of a document or a file, says when a list or a text is cut, and says
+  what to do on a refusal. The briefing that it copies holds facts and no command. A
+  link for another database is not followed.
+
 - **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
   each start, where it took `127.0.0.1:8088`, and `--bind` takes loopback addresses
   only (g9 step 2). Another user's program can no longer know the

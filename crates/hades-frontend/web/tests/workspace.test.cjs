@@ -36,9 +36,8 @@ test('an old conversation link opens and the parameter is dropped', () => {
   const source = fs.readFileSync(path.join(__dirname, '../viewer.js'), 'utf8');
   const code = source.slice(source.indexOf('const deepLink ='), source.indexOf('/// Keep the address bar'));
   const location = {origin:'http://fixture', pathname:'/', search:'?db=a&graph=g&conversation=x'};
-  const state = {db:'a', snapshot:{meta:{named_graph:'g'}}};
-  const {deepLink, currentLink} = vm.runInNewContext(code + ';({deepLink,currentLink})', {URL, URLSearchParams, location, state,
-    window:{}, document:{getElementById:() => ({value:'0'})}});
+  const state = {db:'a', graphName:'g'};
+  const {deepLink, currentLink} = vm.runInNewContext(code + ';({deepLink,currentLink})', {URL, URLSearchParams, location, state, grown:new Set()});
   assert.equal(deepLink.db, 'a'); assert.equal(deepLink.graph, 'g');
   const link = new URL(currentLink()).searchParams;
   assert.equal(link.get('db'), 'a'); assert.equal(link.get('graph'), 'g');
@@ -59,4 +58,10 @@ test('generated edge summaries and source evidence are not submitted as source e
   edge.attrs.text = 'Actual stored source passage.';
   assert.equal(M.reference(scope, edge, 'edge', 'stored source').excerpt, 'stored source');
   assert.throws(() => M.reference(scope, edge, 'edge', 'Actual stored source passage.\nSource evidence'), /Select only stored source text/);
+});
+test('the text of a document that the page asked for on its own can be quoted', () => {
+  const node = {...n('documents/a','document','A',0), attrs:{}, sourceText:'First passage.\n\nSecond passage.'};
+  assert.equal(M.text(node), node.sourceText);
+  assert.equal(M.reference({db:'test',graph:'g'}, node, 'node', 'Second').excerpt, 'Second');
+  assert.throws(() => M.reference({db:'test',graph:'g'}, node, 'node', 'Third'), /Select only stored source text/);
 });

@@ -1,8 +1,11 @@
 /* Pure workspace projections. Stored source text is never interpreted as HTML. */
 (function (root) {
   const relation = edge => edge.attrs?.relation || edge.attrs?.type || edge.collection;
+  // `sourceText` is the stored text of a document or a file, which the page asks
+  // for on its own: it is no field of the document.
   const text = node => {
     const a = node?.attrs || {};
+    if (node?.sourceText) return node.sourceText;
     return [a.content, a.body, a.definition, a.text, a.statement].find(v => typeof v === "string" && v.length) || "";
   };
   const kind = node => node?.attrs?.type || node?.collection || "object";
