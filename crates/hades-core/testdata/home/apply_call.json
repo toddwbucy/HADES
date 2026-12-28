@@ -1,0 +1,53 @@
+{
+  "revision": 3,
+  "ops": [
+    {
+      "op": "add",
+      "key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "parent": "root",
+      "name": "café projects",
+      "node": {
+        "kind": "folder",
+        "dev": "66306",
+        "ino": "1835021",
+        "btime": "2026-12-23T08:02:11.482915300Z",
+        "repo": true
+      }
+    },
+    {
+      "op": "move",
+      "key": "b7d20e94c1a84f3e8d5602a9f4c7b138",
+      "parent": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "name": "old notes.md"
+    },
+    {
+      "op": "change",
+      "key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75",
+      "node": {
+        "kind": "file",
+        "dev": "66306",
+        "ino": "1835044",
+        "size": 2318,
+        "mtime": "2026-12-24T10:11:12.123456789Z",
+        "link": false
+      }
+    },
+    {
+      "op": "gone",
+      "key": "e91b4d7a06c352f8b4a9d1c70e8f2a36"
+    },
+    {
+      "op": "back",
+      "key": "0a6f3b8c2e1d49f5a7c4b9e8d2f10563",
+      "node": {
+        "kind": "file",
+        "dev": "66306",
+        "ino": "1835102",
+        "btime": "2026-12-22T17:40:00.000000000Z",
+        "size": 31,
+        "mtime": "2026-12-22T17:40:00.000000000Z",
+        "link": true
+      }
+    }
+  ]
+}

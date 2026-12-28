@@ -48,6 +48,36 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the old owner's agents in its error. `hades user list` has the names in each user's
   `agents` and one row for each agent in its own `agents`, and exits non-zero for an
   agent's certificate past its stated end date. The runbook is in `deploy/systemd/README.md`.
+- The home folder map (g13 step 1): one row for each folder and file of a user's
+  home folder, in that user's own database, with names, sizes and times and no
+  file content. `config/schemas/home.yaml` is the schema file that makes its
+  collections and the graph `home_map`. The daemon command `home.list` (Agent
+  tier) pages the map with filters and makes each row's path on read.
+  `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
+  all, against the map revision it names, and puts nothing below a folder that
+  does not reach the home folder within 4,096 folders. At most two batches are
+  applied at once in one daemon. The MCP tools are
+  `home_list` and `home_apply`. Both are held only for a client with its own database account,
+  and only in its own database. An agent of that client reads the map and does not
+  write it. The map relations are not in the file's
+  `relation_order`, so a graph load and training do not see the map. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades-viewer map` (g13 step 1) walks the home folder, compares it with the stored
+  map and sends the difference over MCP: names, sizes and times, and no file content.
+  A second run sends only what changed, and a renamed folder is one change, also when a
+  link stays at its old place. A run that would take more than half of the map off it,
+  and at least five entries, stops before it sends anything, unless
+  `--allow-large-removal` is given. One that finds an empty folder stops for any number.
+  What the settings now make private or closed does not count for that. A folder that
+  cannot be read this time keeps what the map holds of it. The
+  settings file, `~/.config/hades/map.yaml` by default, lists folders as `private`
+  (not even the name is sent), `closed` or `open`. It is the one place that promises
+  privacy, and an unclear line in it, an empty file, or one that
+  others can write, itself or its folder, stops the run. `.hadesignore`, `.ignore` and
+  git's ignore files hide things as well, as a help to keep noise out. A folder made
+  private later is taken off the map by the next run. `--dry-run` lists what would be
+  sent. The command reads its token and the endpoint's certificate from the identity
+  folder. See "Map the home folder" in `docs/frontend-workspace.md`.
 - `hades user` hands out client certificates (g9). `hades user add --identity-dir`
   makes a folder with a new token, a new certificate, its private key and a copy of the
   endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the

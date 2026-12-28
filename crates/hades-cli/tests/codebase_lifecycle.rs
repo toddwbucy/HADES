@@ -1058,7 +1058,105 @@ async fn account_wall_over_mcp() {
         assert_eq!(oriented["success"], true, "{oriented}");
         assert_eq!(oriented["data"]["database"], fx.b.database, "{oriented}");
 
-        // 7. No secret reached the log or a client. A failure names the kind of
+        // 7. The home map (g13 step 1). The schema file is proven elsewhere: the
+        // two calls need only the three bare collections.
+        use hades_core::db::crud;
+        use hades_core::home::{CONTAINS, FILES, FOLDERS, ROOT_KEY};
+        const DOCUMENT: u32 = 2;
+        const EDGE: u32 = 3;
+        let alpha_db = ArangoPool::new(
+            fx.client(&fx.a, &fx.a.database),
+            fx.client(&fx.a, &fx.a.database),
+        );
+        for (name, kind) in [(FOLDERS, DOCUMENT), (FILES, DOCUMENT), (CONTAINS, EDGE)] {
+            crud::create_collection(&alpha_db, name, Some(kind))
+                .await
+                .unwrap();
+        }
+        let empty = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let empty = tool_envelope(&empty);
+        assert_eq!(empty["success"], true, "{empty}");
+        assert_eq!(empty["data"]["revision"], 0, "{empty}");
+        assert_eq!(empty["data"]["rows"], json!([]), "{empty}");
+
+        let folder = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+        let file = "5c0e7a21d9f64b8a93c1e4d6a8b02f75";
+        let batch = json!({"revision": 0, "ops": [
+            {"op": "add", "key": folder, "parent": ROOT_KEY, "name": "café projects",
+             "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": true}},
+            {"op": "add", "key": file, "parent": folder, "name": "my notes.md",
+             "node": {"kind": "file", "dev": "66306", "ino": "1835044", "size": 2318,
+                      "mtime": "2026-12-24T10:11:12.123456789Z", "link": false}},
+        ]});
+        let applied = call(&alpha, &mut seen, "home_apply", batch.clone()).await;
+        let applied = tool_envelope(&applied);
+        assert_eq!(applied["success"], true, "{applied}");
+        assert_eq!(applied["data"]["revision"], 1, "{applied}");
+        assert_eq!(applied["data"]["applied"]["add"], 2, "{applied}");
+
+        let listed = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let listed = tool_envelope(&listed);
+        assert_eq!(listed["data"]["revision"], 1, "{listed}");
+        let rows: Vec<_> = listed["data"]["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no rows: {listed}"))
+            .iter()
+            .map(|row| json!([row["kind"], row["_key"], row["path"]]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!(["folder", folder, "café projects"]),
+                json!(["file", file, "café projects/my notes.md"]),
+            ],
+            "{listed}"
+        );
+
+        // Read past HADES with alpha's own login. The daemon's login holds
+        // `none` on this database, so the write ran as alpha's account, and
+        // the root row names the client that the credential named.
+        let row = crud::get_document(&alpha_db, FILES, file).await.unwrap();
+        assert_eq!(row["name"], "my notes.md", "{row}");
+        assert_eq!(row["parent"], folder, "{row}");
+        let root = crud::get_document(&alpha_db, FOLDERS, ROOT_KEY)
+            .await
+            .unwrap();
+        assert_eq!(root["revision"], 1, "{root}");
+        assert_eq!(root["applied_by"], "alpha", "{root}");
+
+        // Beta's tier stops the write, the pool lookup keeps it out of alpha's
+        // database, and its own database has no map.
+        let denied = call(&beta, &mut seen, "home_apply", batch).await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        let denied = tool_envelope(&denied);
+        assert_eq!(denied["error_code"], "ACCESS_DENIED", "{denied}");
+        assert_eq!(
+            denied["error"],
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+        let refused = call(&beta, &mut seen, "home_list", json!({"db": fx.a.database})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.a.database, fx.b.database
+            )
+        );
+        let absent = call(&beta, &mut seen, "home_list", json!({})).await;
+        assert_eq!(absent["isError"], true, "{absent}");
+        let absent = tool_envelope(&absent);
+        assert_eq!(absent["error_code"], "NOT_FOUND", "{absent}");
+        // The database's own error follows this text.
+        assert!(
+            absent["error"].as_str().unwrap().starts_with(
+                "this database holds no home map collections. The schema file \
+                 config/schemas/home.yaml creates them, applied on the backend host"
+            ),
+            "{absent}"
+        );
+
+        // 8. No secret reached the log or a client. A failure names the kind of
         // secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -1563,7 +1661,47 @@ async fn account_wall_workspace_over_mcp() {
         let tasks = crud::count_collection(&a_pool, "persephone_tasks").await;
         assert_eq!(tasks.unwrap(), 0, "the refused call stored a task");
 
-        // 13. The user deletes it, on the same login: three entries, and the
+        // 13. The agent reads its user's home map, row for row, and writes
+        // nothing into it (g13). B's agent finds no map in its own database.
+        use hades_core::home::{CONTAINS, FILES, FOLDERS, ROOT_KEY, model::ApplyParams};
+        for (name, kind) in [(FOLDERS, 2), (FILES, 2), (CONTAINS, 3)] {
+            crud::create_collection(&a_pool, name, Some(kind))
+                .await
+                .unwrap();
+        }
+        let add = |key: &str, name: &str| {
+            json!({"op": "add", "key": key, "parent": ROOT_KEY, "name": name,
+                   "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": false}})
+        };
+        let folder = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+        hades_core::home::apply(
+            &a_pool,
+            ApplyParams {
+                revision: 0,
+                ops: vec![add(folder, "projects")],
+                caller: Some("a".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let map = done(&a, &mut seen, "home_list", json!({})).await;
+        assert_eq!(map["revision"], 1, "{map}");
+        assert_eq!(map["rows"][0]["path"], "projects", "{map}");
+        assert_eq!(done(&a_agent, &mut seen, "home_list", json!({})).await, map);
+        refused(
+            &a_agent,
+            &mut seen,
+            "home_apply",
+            json!({"revision": 1, "ops": [add("5c0e7a21d9f64b8a93c1e4d6a8b02f75", "more")]}),
+            "ACCESS_DENIED",
+            "Agent session cannot invoke Provisioning-tier command on this endpoint",
+        )
+        .await;
+        assert_eq!(done(&a, &mut seen, "home_list", json!({})).await, map);
+        let absent = tool_envelope(&call(&b_agent, &mut seen, "home_list", json!({})).await);
+        assert_eq!(absent["error_code"], "NOT_FOUND", "{absent}");
+
+        // 14. The user deletes it, on the same login: three entries, and the
         // five events above. One event is left, and it records the delete.
         let deleted = done(
             &a,
@@ -1580,7 +1718,7 @@ async fn account_wall_workspace_over_mcp() {
         assert_eq!(events[0]["operation"], "delete", "{history}");
         assert_eq!(events[0]["caller"], person, "{history}");
 
-        // 14. No secret reached the log or a client. A failure names the kind
+        // 15. No secret reached the log or a client. A failure names the kind
         // of secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(

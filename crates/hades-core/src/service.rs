@@ -301,16 +301,20 @@ impl ConnectionPolicy {
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope, and the caller that a workspace
-/// write or decision is recorded as (g8). Their params skip the field on the
-/// wire, so a request cannot name one, and this overwrites whatever the
-/// command held, so a command built in-process cannot carry one past here
-/// either.
+/// Today that is `db.figure`'s attach scope, the caller that a workspace write
+/// or decision is recorded as (g8), and the client name that `home.apply`
+/// stores (g13 step 1). Their params skip the field on the wire, so a request
+/// cannot name one, and this overwrites whatever the command held, so a command
+/// built in-process cannot carry one past here either.
+///
+/// A skipped field is lost when a command is serialized, so this has to run
+/// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
         DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
         DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
+        DaemonCommand::HomeApply(params) => params.caller = policy.caller.clone(),
         _ => {}
     }
 }
@@ -427,6 +431,20 @@ fn tier_refusal(
             .into();
     }
     format!("{session:?} session cannot invoke {tier:?}-tier command on this endpoint")
+}
+
+/// Why a command that is held to the caller's own database was refused on
+/// `name`. It says nothing about prefixes, which do not apply to such a client.
+fn own_database_refusal(cmd: &DaemonCommand, own: Option<&str>, name: &str) -> String {
+    let command = cmd.wire_name();
+    match own {
+        Some(own) => {
+            format!(
+                "'{command}' runs only in this client's own database '{own}'; '{name}' is not it"
+            )
+        }
+        None => format!("this client holds no database, so '{command}' cannot run in '{name}'"),
+    }
 }
 
 /// Render a prefix list for an error message, saying so when it is empty.
@@ -560,84 +578,82 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
-    // A workspace write lands only in the caller's own database (g8). The scope
-    // is read here and not through `permits_database`, which answers for
-    // provisioning and is false for every policy without it. It covers the two
-    // tiers and not the commands by name, so a later command of either tier
-    // cannot miss it.
-    if matches!(
-        cmd.access_tier(),
-        AccessTier::Workspace | AccessTier::Commit
-    ) && let DatabaseScope::Own(own) = &policy.database_scope
-        && own.as_deref() != Some(pool.database())
-    {
-        let name = pool.database();
-        let message = match own {
-            Some(own) => format!(
-                "workspace writes land only in this credential's own database '{own}'. \
-                 '{name}' is not it."
-            ),
-            None => format!(
-                "this credential holds no database, so no workspace write can land. \
-                 '{name}' was refused."
-            ),
-        };
-        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
-    }
-
-    // Provisioning limits. The tier check above says the connection may
-    // provision; these say what it may name. Enforced here rather than in the
-    // handler because it is authorization, and authorization belongs beside the
-    // policy that granted it, not beside the operation that obeys it.
-    //
-    // A provisioning write may only land in a database this connection could
-    // have created, or for a client with its own account in that client's own
-    // database, which it never creates (s34). Checking only the name
-    // `db.create_database` is given left `ingest.start` and `db.schema.init`
-    // free to write into any database the transport served, including the MCP
-    // default that is exposed only for reading: one `db_schema_init` with no
-    // `db` wiped a production schema (#193). `ingest.start` writes into the config's database and
-    // `db.schema.init` through the pool, so both names are checked.
+    // The home map is one user's own, so only a client with its own database
+    // account reaches one, and an agent of it (g13 step 1). This comes before the
+    // provisioning limits, because their refusal names prefixes: a prefix-scoped
+    // client would read there that a prefix-named database helps, and none does.
     if matches!(
         cmd,
-        DaemonCommand::DbSchemaInit(_)
-            | DaemonCommand::IngestStart(_)
-            | DaemonCommand::KgCreate(_)
-            | DaemonCommand::KgAddNode(_)
-            | DaemonCommand::KgAddEdge(_)
-            | DaemonCommand::ReadingPropose(_)
-    ) {
-        let targets = [Some(pool.database()), config.database.name.as_deref()];
-        if let Some(name) = targets
-            .into_iter()
-            .flatten()
-            .find(|name| !policy.permits_database(name))
+        DaemonCommand::HomeList(_) | DaemonCommand::HomeApply(_)
+    ) && policy.database_scope == DatabaseScope::Transport
+    {
+        return DaemonResponse::err(
+            "ACCESS_DENIED",
+            "the home map is held only for a client with its own database account, and this \
+             connection has none",
+        )
+        .with_request_id(request_id);
+    }
+
+    // Where a write may land. The tier check above says what the connection may
+    // do; this says in which database. Enforced here rather than in the handler
+    // because it is authorization, and authorization belongs beside the policy
+    // that granted it, not beside the operation that obeys it.
+    //
+    // Checking only the name `db.create_database` is given left `ingest.start`
+    // and `db.schema.init` free to write into any database the transport served,
+    // including the MCP default that is exposed only for reading: one
+    // `db_schema_init` with no `db` wiped a production schema (#193).
+    // `ingest.start` writes into the config's database and `db.schema.init`
+    // through the pool, so both names are checked.
+    //
+    // `db.create_database` names its target in the payload and is judged below.
+    let provisions = cmd.access_tier() == AccessTier::Provisioning
+        && !matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+    let targets = [Some(pool.database()), config.database.name.as_deref()];
+    let mut targets = targets.into_iter().flatten();
+    let refusal = match &policy.database_scope {
+        // A client with its own account, or an agent of one: one rule and one
+        // text for every command that is held to the own database (s34, g8,
+        // g13). It goes by tier, so a later command of these tiers cannot miss
+        // it. `home.list` is the one read among them: its tier is Agent, and it
+        // reads one user's own map.
+        DatabaseScope::Own(own)
+            if provisions
+                || matches!(
+                    cmd.access_tier(),
+                    AccessTier::Workspace | AccessTier::Commit
+                )
+                || matches!(cmd, DaemonCommand::HomeList(_)) =>
         {
-            // The refusal states what this connection holds (s34). An account
-            // client is never told about prefixes, which do not apply to it.
-            let message = match &policy.database_scope {
-                DatabaseScope::Own(Some(own)) => format!(
-                    "provisioning writes land only in this client's own database '{own}'; \
-                     '{name}' is not it"
-                ),
-                DatabaseScope::Own(None) => format!(
-                    "this client holds no database, so no provisioning write can land; \
-                     '{name}' was refused"
-                ),
-                // A reserved name may well match a prefix, so the text below
-                // would be false for it. No owner is named (g7, s34).
-                DatabaseScope::Transport if policy.reserves(name) => format!(
-                    "provisioning writes may target only a database this endpoint may \
-                     create; '{name}' is not one"
-                ),
-                DatabaseScope::Transport => format!(
-                    "provisioning writes may target only a database this endpoint may \
-                     create; '{name}' matches no provisioning prefix. Permitted prefixes: {}",
-                    describe_prefixes(&policy.provisioning.database_prefixes),
-                ),
-            };
-            return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+            let stray = targets.find(|name| own.as_deref() != Some(*name));
+            stray.map(|name| own_database_refusal(&cmd, own.as_deref(), name))
         }
+        DatabaseScope::Own(_) => None,
+        // On the shared login a provisioning write may only land in a database
+        // this connection could have created.
+        DatabaseScope::Transport if provisions => targets
+            .find(|name| !policy.permits_database(name))
+            .map(|name| {
+                // A reserved name may well match a prefix, so the second text
+                // would be false for it. No owner is named (g7, s34).
+                if policy.reserves(name) {
+                    format!(
+                        "provisioning writes may target only a database this endpoint may \
+                         create; '{name}' is not one"
+                    )
+                } else {
+                    format!(
+                        "provisioning writes may target only a database this endpoint may \
+                         create; '{name}' matches no provisioning prefix. Permitted prefixes: {}",
+                        describe_prefixes(&policy.provisioning.database_prefixes),
+                    )
+                }
+            }),
+        DatabaseScope::Transport => None,
+    };
+    if let Some(message) = refusal {
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
     match &cmd {
         // Replacing a populated schema is an operator decision, taken at the
@@ -1307,18 +1323,30 @@ mod provisioning_target_tests {
     #[tokio::test]
     async fn an_account_client_writes_only_into_its_own_database() {
         for request in [schema_init(false), ingest_start()] {
-            let error = refused(own(Some("alpha_kb")), Some("fixture"), request).await;
+            let name = request["command"].as_str().unwrap().to_string();
+            let error = refused(own(Some("alpha_kb")), Some("fixture"), request.clone()).await;
             assert_eq!(
                 error,
-                "provisioning writes land only in this client's own database 'alpha_kb'; \
-                 'fixture' is not it"
+                format!(
+                    "'{name}' runs only in this client's own database 'alpha_kb'; \
+                     'fixture' is not it"
+                )
+            );
+            // The pool is on the client's own database, and only the config
+            // names another one.
+            let error = refused(own(Some("fixture")), Some("other"), request.clone()).await;
+            assert_eq!(
+                error,
+                format!(
+                    "'{name}' runs only in this client's own database 'fixture'; 'other' is not it"
+                )
+            );
+            let error = refused(own(None), Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                format!("this client holds no database, so '{name}' cannot run in 'fixture'")
             );
         }
-        let error = refused(own(None), Some("fixture"), schema_init(false)).await;
-        assert!(
-            error.starts_with("this client holds no database"),
-            "{error}"
-        );
     }
 
     #[tokio::test]
@@ -1428,6 +1456,111 @@ mod provisioning_target_tests {
                  'fixture' is not one"
             );
         }
+    }
+
+    // ── The home map (g13 step 1) ───────────────────────────────────────
+
+    const NO_ACCOUNT: &str = "the home map is held only for a client with its own database \
+                              account, and this connection has none";
+
+    fn home_list() -> Value {
+        json!({"command":"home.list","params":{}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command":"home.apply","params":{"revision":0,"ops":[]}})
+    }
+
+    #[tokio::test]
+    async fn home_commands_are_refused_without_an_own_database() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(bident_only(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_socket_cannot_reach_a_home_map() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(ConnectionPolicy::local_admin(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_list_is_refused_to_a_client_that_holds_no_database() {
+        let error = refused(own(None), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "this client holds no database, so 'home.list' cannot run in 'fixture'"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_list_reads_only_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "'home.list' runs only in this client's own database 'other'; 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_lands_only_in_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "'home.apply' runs only in this client's own database 'other'; 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_needs_the_provisioning_tier() {
+        // The database is this client's own, so only the tier refuses.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+        let error = refused(policy, Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_caller_on_home_apply() {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        // A name already on a command built in-process is overwritten too.
+        let mut cmd = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+            revision: 0,
+            ops: Vec::new(),
+            caller: Some("reader".to_string()),
+        });
+        apply_transport_authority(&mut cmd, &policy);
+        let DaemonCommand::HomeApply(params) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(params.caller.as_deref(), Some("laptop"));
+
+        // The same policy and database, so only the extra field refuses.
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let mut request = home_apply();
+        request["params"]["caller"] = json!("reader");
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        assert!(resp.error.unwrap_or_default().contains("caller"));
+        assert!(
+            mock.events.try_recv().is_err(),
+            "a request naming its caller reached the database"
+        );
     }
 }
 
@@ -2895,26 +3028,31 @@ pub(crate) mod workspace_gate_tests {
             policy.database_scope = DatabaseScope::Own(own.map(str::to_string));
             policy
         };
+        let stray = |request: &Value| {
+            format!(
+                "{} runs only in this client's own database 'laptop_kb'; 'fixture' is not it",
+                request["command"].to_string().replace('"', "'")
+            )
+        };
         for request in [create(), delete()] {
             assert_eq!(
                 refused(scoped(Some("laptop_kb")), request.clone()).await,
-                "workspace writes land only in this credential's own database 'laptop_kb'. \
-                 'fixture' is not it."
-            );
-            assert_eq!(
-                refused(scoped(None), request).await,
-                "this credential holds no database, so no workspace write can land. \
-                 'fixture' was refused."
+                stray(&request)
             );
         }
-
-        let mut stray = agent();
-        stray.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
         assert_eq!(
-            refused(stray, create()).await,
-            "workspace writes land only in this credential's own database 'laptop_kb'. \
-             'fixture' is not it."
+            refused(scoped(None), create()).await,
+            "this client holds no database, so 'workspace.write' cannot run in 'fixture'"
         );
+
+        let mut agent = agent();
+        agent.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        for request in [create(), home_list()] {
+            assert_eq!(
+                refused(agent.clone(), request.clone()).await,
+                stray(&request)
+            );
+        }
 
         // The names are compared whole and exactly.
         for near in ["fix", "fixture2", "Fixture", ""] {
@@ -2925,15 +3063,48 @@ pub(crate) mod workspace_gate_tests {
         admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
         for base in [scoped(Some("laptop_kb")), admin] {
             for policy in with_each_other_field(base) {
-                for request in [create(), delete()] {
+                for request in [create(), delete(), home_list()] {
                     assert_eq!(
-                        refused(policy.clone(), request).await,
-                        "workspace writes land only in this credential's own database 'laptop_kb'. \
-                         'fixture' is not it."
+                        refused(policy.clone(), request.clone()).await,
+                        stray(&request)
                     );
                 }
             }
         }
+    }
+
+    fn home_list() -> Value {
+        json!({"command": "home.list", "params": {}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command": "home.apply", "params": {"revision": 0, "ops": []}})
+    }
+
+    /// The map is read by the user and by its agent, and written with the
+    /// user's own credential (g13 design, "MCP operations").
+    #[tokio::test]
+    async fn an_agent_reads_the_home_map_and_only_its_user_writes_it() {
+        for policy in [person(), person_provisioner(), agent(), guided(agent())] {
+            assert_eq!(code(policy, home_list()).await, passed("POST cursor"));
+        }
+        assert_eq!(
+            code(person_provisioner(), home_apply()).await,
+            passed("POST transaction/begin")
+        );
+        assert_eq!(
+            refused(agent(), home_apply()).await,
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+        // An agent on a policy that provisions, which no transport builds: the
+        // scope gate refuses without the tier check.
+        let mut raised = person_provisioner();
+        raised.role = CallerRole::Agent;
+        assert_eq!(
+            refused(raised, home_apply()).await,
+            "an agent credential writes only the workspace collections of database 'fixture'. \
+             'home.apply' writes outside them."
+        );
     }
 
     #[tokio::test]
