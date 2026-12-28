@@ -1278,6 +1278,11 @@ the per-file errors in the run's output for the cause.
 
 ## The viewer on the backend host (interim)
 
+> This section describes the viewer from before g9 step 2. A newer `hades-viewer`
+> does not have the flags this unit passes, and it will not start here. Keep the
+> viewer binary that is installed on this host, and leave the `hades-viewer` line
+> out of an update, until g9's deploy step removes this unit.
+
 `hades-viewer.service` runs the graph viewer as a system unit next to the
 daemon, as user `hades` with the proxy groups. This is a stopgap until the
 viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB

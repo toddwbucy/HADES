@@ -125,6 +125,9 @@ jobs:
           # real docling.rs on the Office and text formats (the Python
           # converter test this job ran until s9), `.json` read as text, and
           # audio and video refused.
+          # The real hades-viewer against a stand-in endpoint, with no hades on
+          # its PATH. Its browser test stays opt-in.
+          cargo test -p hades-frontend --test viewer_without_hades --verbose
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:

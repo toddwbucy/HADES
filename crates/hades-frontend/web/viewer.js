@@ -188,10 +188,15 @@ async function loadNode(id) {
   }
 }
 
-/// Center the camera on a node and select it.
+/// Move the camera to a node. A small map is shown whole: close to one of a few
+/// nodes, the others are outside the view.
+function frame(id) {
+  const dd = graph.order > 30 && renderer.getNodeDisplayData(id);
+  renderer.getCamera().animate(dd ? { x: dd.x, y: dd.y, ratio: 0.3 } : { x: 0.5, y: 0.5, ratio: 1 }, { duration: 400 });
+}
+
 function focusNode(id) {
-  const dd = renderer.getNodeDisplayData(id);
-  if (dd) renderer.getCamera().animate({ x: dd.x, y: dd.y, ratio: 0.3 }, { duration: 400 });
+  frame(id);
   selectNode(id);
 }
 
@@ -353,8 +358,8 @@ async function expandNode(id) {
     const added = mergeDelta(delta, anchor);
     // The endpoint gives no more than this and does not say that it stopped.
     const cut = delta.edges.length >= EXPAND_LIMIT ? ` · the first ${EXPAND_LIMIT} connections` : "";
-    setOverlay((added ? `+${added} nodes` : "no new nodes") + cut);
-    if (added) runLayout();
+    setOverlay((added ? `+${added} nodes` : `nothing new in ${state.graphName || "this database"}`) + cut);
+    if (added) { frame(id); runLayout(); }
     if (state.selected === id && !state.selectedEdge) selectNode(id);
     return added;
   } catch (error) {

@@ -450,8 +450,8 @@ the database and that grant.
 
 #### What this does not cover
 
-HADES checks only the clients of the MCP endpoint. The daemon's Unix socket, the
-`hades` CLI and the viewer are not among them. They run on the shared `hades`
+HADES checks only the clients of the MCP endpoint. The daemon's Unix socket and the
+`hades` CLI are not among them. They run on the shared `hades`
 login, the socket and the CLI can run raw AQL, and HADES does not stop them from
 opening a database that an account client owns. The explicit `none` grant for
 `hades` on that database is the only wall on that side.
@@ -715,6 +715,22 @@ the certificate, with neither it presents none, and one without the other stops 
 Set `client.crt`, `client.key` and `client.token` to mode 0600.
 `endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
 it cannot check these modes.
+
+#### The front end as a client
+
+`hades-viewer` is a client like any other. Give it an entry of its own, for example
+`laptop`, that holds one database, `laptop_kb`. It holds the person's credential, and
+no other process uses that entry: an agent on the same machine gets an entry of its
+own, for example `reader`. Then the daemon's log tells them apart, and one can be
+taken away without the other.
+
+`hades-viewer serve` only reads, and shows the one database that the entry holds. It
+needs no provisioning. `hades-viewer map` writes the map of the home folder and needs
+the tier `provision`. Both use one identity folder.
+
+The page in the browser sees neither the token nor the key. It talks to `hades-viewer`
+on loopback, which talks to this endpoint. See
+[Knowledge workspace](frontend-workspace.md#start-the-workspace).
 
 #### A user for `hades-viewer map`
 

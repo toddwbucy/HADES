@@ -67,6 +67,7 @@ test('a document opens, then grows', async () => {
   assert.deepEqual(nodes(page), ['documents/paper_a', 'chunks/c0']);
   assert.equal(page.run('graph.size'), 1);
   assert.match(page.text('reader-links'), /has_chunk/);
+  assert.equal(page.text('overlay'), 'nothing new in codebase_graph');
   assert.equal(page.location.search, '?db=laptop_kb&graph=codebase_graph&node=documents%2Fpaper_a&expand=1');
 });
 

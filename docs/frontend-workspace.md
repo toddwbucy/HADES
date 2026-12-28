@@ -2,62 +2,103 @@
 
 H.A.D.E.S. stands for **Human Augmented Data Exploration System**.
 
-The `hades-frontend` crate provides a local reading workspace over existing HADES
-graphs. It combines a document outline, glossary, source reader, graph exploration,
-and semantic search. It calls the `hades` CLI and depends on no other HADES crate.
+The `hades-frontend` crate provides a local reading workspace over one HADES
+database. It combines lists of documents and code files, a source reader, graph
+exploration, and semantic search. `hades-viewer` is a client of the
+[MCP endpoint](mcp-deployment.md). It runs on your own machine, and needs no `hades`
+program, no ArangoDB access and no ssh tunnel there.
 
 ## Start the workspace
 
-Build the viewer and provide an explicit database:
+Build the viewer, or install it with `cargo install --path crates/hades-frontend`:
 
 ```bash
 cargo build -p hades-frontend
-hades-viewer serve --db research --hades-bin hades
 ```
 
-Run the built binary from Cargo's configured target directory, or install it with
-`cargo install --path crates/hades-frontend`. The CLI inherits the server process's
-configuration and credentials. Set `HADES_CONFIG` explicitly when using a checkout
-configuration and supply credentials through the existing environment.
+It needs two things from the backend's operator: the endpoint's address, and an
+[identity folder](#the-identity-folder). Then:
 
-Open the address it prints. To open one graph directly, add
-`?db=research&graph=workspace` to that address. Replace the example
-database and graph with existing names. Repeat `--db` to allow additional databases.
-The existing viewer authentication and host restrictions apply to every API route.
-Omitting all `--db` flags discovers the databases accessible to the configured
-credentials at startup. An explicit repeated list keeps a chosen default first
-and limits the picker to those databases. Launch settings stay local.
+```bash
+hades-viewer serve --mcp-endpoint https://<endpoint>/mcp --identity-dir <identity-folder>
+```
+
+`HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR` give the same two settings, for
+`hades-viewer map` too. No option and no variable takes a token or a key.
+
+The viewer connects first. A wrong address, folder or certificate is an error in the
+terminal, and no page is served. Then it prints one line with a link. Open that link
+in a browser on the same machine.
+
+There is no choice of database: the page shows the one that your credential holds.
+The database that you start with is the one the page keeps. After a change on the
+backend the page gets a refusal and no rows. Restart the viewer then.
+
+### The link
+
+The link opens the page **once**, in one browser. The next use of it answers "This
+link was used already". The browser holds two proofs after it, and both end with the
+viewer:
+
+- a cookie, which every request needs. No script can read it.
+- a page key in the browser's storage for this address, which every request for data
+  needs as well.
+
+A second tab in the same browser works without a new link. Another browser, or a
+browser that lost either proof, needs a restart of the viewer. Nothing asks for a
+second link.
+
+The link is printed to stdout and never logged. If stdout is a file, the link is in
+that file. If it cannot be written, the viewer stops.
+
+What this does not stop:
+
+- **A program that runs as you** can read the terminal, the browser's profile and the
+  identity folder. Root can as well.
+- **The cookie alone.** Browsers send a cookie to every port of one host. Another
+  program that listens on a loopback port, and that you open in the same browser,
+  gets the cookie. It cannot read the page key, and without that key it gets the
+  page's own files and no data.
+- **The link before you use it.** Whoever uses it first has the page. If you start a
+  browser with the link on its command line, other users can see it in the process list
+  until it is used. If your own first use is refused, stop the viewer.
 
 ### The address
 
-With no `--bind`, the system picks a free loopback port at each start. The viewer
-prints one line on stdout with the address. The port is new because a browser
-treats one address as one place, whoever serves it. Another user's program cannot
-know the port ahead and put a page there first.
+With no `--bind`, the system picks a free loopback port at each start, and the link
+holds it. The port is new because a browser treats one address as one place, whoever
+serves it. Another user's program cannot know the port ahead and put a page there
+first. `--bind` takes loopback addresses only.
 
 A new port has two effects after a restart:
 
 - A saved or shared view link stops working, because it holds the old port.
-- What the pages keep in the browser starts empty, because a browser keeps it per
-  port. The workspace keeps the **Layout** choice there. The reading desk keeps the
-  reader's name, the wide view, and the retry record of an interrupted save.
-  Saved readings are in the database and stay.
+- What the page keeps in the browser starts empty, because a browser keeps it per
+  port. That is the **Layout** choice.
 
-`--bind 127.0.0.1:<port>` sets a fixed port. Links and browser storage then last
-over a restart. A fixed port is for a machine only you use. On a shared machine
-it leaves this open: another user's program can serve a page on that port while
-the viewer is down. That page can stay in the browser, in an open tab or as a
-service worker. Once the viewer starts, that page can use the viewer as if it were
-the viewer's own page. A viewer password does not close this: the browser sends the
-saved password to whatever program answers on that address, at the workstation's end
-of an ssh tunnel too, and that program can then read through the real viewer.
+`--bind 127.0.0.1:<port>` sets a fixed port. The layout choice then lasts over a
+restart, and so does a saved view link once the new link of that start has been
+opened. A fixed port is for a machine only you use. On a shared machine it leaves
+this open: another user's program can serve a page on that port while the viewer is
+down. That page can stay in the browser, in an open tab or as a service worker. Once
+you open the new link in that browser, the page can use the viewer as if it were the
+viewer's own page.
 
 ## Read, search, and share references
 
-- **Outline** follows `contains` edges between nodes with `attrs.type` equal to
-  `document` or `section`. Source positions order siblings when available.
-- **Glossary** lists `concept` and `unresolved_keyword` nodes. Equal labels do not
-  merge distinct objects. **All objects** also exposes other node types.
+- **The map starts empty.** Open a start point: a row from **Documents** or **Code
+  files**, or a search hit. A list shows at most 200 rows and says when it is cut.
+- **Double-click** a node, or choose **Show what it connects to**, to add its
+  neighbors: up to 100 connections at a time. The graph picker decides which edges
+  count. A change of the graph leaves the map as it is, and nodes can grow again by
+  the other graph's edges. When nothing comes, the map names the graph that was asked.
+- **Read the text** shows the stored text of a whole document or code file. From one
+  passage, **Read the whole document** goes to the document around it. A text that is
+  too long for one reply says that parts are missing, or that it is too large.
+- **On the map** lists what you opened. **Outline** there follows `contains` edges
+  between nodes with `attrs.type` equal to `document` or `section`. Source positions
+  order siblings when available. **Glossary** lists `concept` and `unresolved_keyword`
+  nodes. Equal labels do not merge distinct objects.
 - **Read**, **Split**, and **Graph** change the central view. The reader displays
   stored text literally, including Markdown and equations. It does not execute
   source HTML or fetch referenced illustration files.
@@ -67,13 +108,11 @@ of an ssh tunnel too, and that program can then read through the real viewer.
   and a restart only with a [fixed port](#the-address).
   Smaller windows retain the responsive layout, including when display scaling
   reduces the browser's usable width.
-- **Search** selects the Documents (`default`) or Code (`codebase`) retrieval
-  profile. Search covers that profile in the selected database, not just the
-  displayed graph. It requires completed embeddings and a working embedder.
-  Saving an authored graph node alone does not make it searchable.
-- A search result resolves its actual stored chunk ID. Its connections can lead
-  back to source sections when ingestion created those links. If no unique chunk
-  resolves, the result opens its parent document or file.
+- **Search** covers the documents (`default`) or the code (`codebase`) of the whole
+  database, not just the map. It needs stored embeddings and a working embedder on the
+  backend. An authored graph node is not found by search.
+- A search hit opens the passage that matched. If the backend does not find that
+  passage, the hit opens its document or file.
 - Select an object or inspect a relationship, then add it to the context tray.
   Selecting text in the reader first supplies that exact excerpt. Copy the packet
   into an agent conversation. It includes database, graph, object IDs, edge
@@ -82,27 +121,38 @@ of an ssh tunnel too, and that program can then read through the real viewer.
 The tray holds at most six references, each with an excerpt of up to 1,200
 characters, and caps the serialized packet at 12,000 characters. Truncation is
 explicit. The tray lives only in the tab's memory. A copied view link restores
-the selected node or edge in the workspace, subject to current access and existence.
-It holds the viewer's port, so it works until the viewer restarts on another one.
+the selected node or edge, subject to current access and existence. It works in a
+browser that has opened the viewer, until the viewer restarts on another port. A link
+that names another database is not followed.
 
 ## Guided document reading
 
-The separate `/reading` desk now implements guided reading through a scoped daemon
-connection. See [Guided document reading](guided-reading.md) for setup, controls,
-format fidelity, persistence, and validation. The graph workspace described above
-retains its CLI-backed read-only API. Its copied tray is separate from the reading
-desk's durable focus and pins.
+The viewer serves no reading page now. It comes back with g10. Every saved reading is
+in the database and stays, and the daemon and the two MCP tools work as before. See
+[Guided document reading](guided-reading.md).
 
 ## Current graph-workspace boundaries
 
-This slice is read-only. Editing, embedding submission, job progress, durable
+The page reads and never writes. Editing, embedding submission, job progress, durable
 conversation sessions, automatic agent notifications, and live change subscriptions
-remain future work. Copying a reference does not trigger agent execution. Use
-**Reload** to refresh changes made through MCP or the CLI.
+remain future work. Copying a reference does not trigger agent execution. Reload the
+page to see changes made elsewhere; the map then starts from the address bar's object.
 
-The library and connected-object lists describe the loaded graph slice. Partial
-snapshots remain labeled. Expand nodes or increase the load limit to see more.
-Late search and expansion responses are discarded after database or graph changes.
+A graph cannot be opened as a whole, and the nodes of a graph that is neither
+documents nor code cannot be listed, because no tool of the endpoint does either. Such
+nodes are reached as neighbors. Search hits in code carry the key of their file as a
+title until the list of code files was opened once.
+
+What the page and the viewer hold at most is in [Viewer resource
+limits](viewer-limits.md). The page's texts for a refusal:
+
+| Text | What to do |
+|---|---|
+| This page has no access. | open the link of this start in this browser, or restart the viewer |
+| This page was opened on another database. Reload it. | a link names another database, or the viewer was restarted on another one |
+| The library is busy. Try again. | the endpoint or the viewer has no free slot at this moment |
+| This is too large to show here. | the reply is over the endpoint's limit |
+| a text with a code in brackets, such as `(REFUSED)` | the endpoint's own answer. Ask the backend's operator |
 
 ## Map the home folder
 
@@ -422,22 +472,24 @@ cargo clippy -p hades-frontend --all-targets -- -D warnings
 node crates/hades-frontend/web/tests/workspace.test.cjs
 ```
 
-The optional browser smoke test requires Playwright and Chromium plus a running
-viewer. It intercepts every API request with synthetic fixtures and writes no data.
-Set `WORKSPACE_URL` to the address the viewer printed:
+`cargo test` runs the real program against a stand-in for the endpoint, with no
+`hades` on its `PATH`. The Node tests run the real page against a fake network:
 
 ```bash
-WORKSPACE_URL='http://127.0.0.1:<port>/' \
-  node crates/hades-frontend/web/tests/browser-smoke.cjs
+node crates/hades-frontend/web/tests/viewer-start.test.cjs
+node crates/hades-frontend/web/tests/open.test.cjs
 ```
 
-`PLAYWRIGHT_MODULE` and `CHROMIUM_PATH` can select existing local installations.
-For a password-protected preview, `WORKSPACE_PASSWORD_FILE` supplies a local
-credential file and `WORKSPACE_USERNAME` optionally selects the username.
-Coverage includes literal source rendering, quotations, edge deep links, source
-navigation, database-switch races, failure states, and mobile overflow. Live
-read-only checks should separately verify semantic retrieval and source connections
-against an explicitly selected, already-ingested corpus.
+The browser test is optional and needs Chromium and Node 22 or later, and no package.
+It starts the program, the stand-in and a headless browser with a new profile folder,
+and opens the printed link. It checks the click paths, the page's policy header, the
+layouts, and that every request goes to the viewer. `BROWSER_SHOTS` names an existing
+folder for pictures:
+
+```bash
+CHROMIUM_PATH=/usr/bin/chromium cargo test -p hades-frontend \
+  --test viewer_without_hades the_page_works_in_a_browser -- --ignored --nocapture
+```
 
 ## Adopted direction: guided reading
 
