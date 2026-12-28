@@ -68,13 +68,10 @@ pub(crate) async fn remove<B: UserBackend>(
     name: &str,
 ) -> Result<RemoveOutcome> {
     let mut removal = Removal::check(admin, name).map_err(|e| refusal(format!("{e:#}")))?;
-    removal.run().await.with_context(|| {
-        format!(
-            "the removal of user '{name}' stopped. Run the same `hades user remove` again to \
-             finish it"
-        )
-    })?;
-    Ok(removal.outcome)
+    match removal.run().await {
+        Ok(()) => Ok(removal.outcome),
+        Err(e) => Err(e.context(removal.stopped())),
+    }
 }
 
 /// One run of `remove`.
@@ -144,6 +141,36 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         Ok(())
     }
 
+    /// What to do after an error. A save can fail after its rename, and then a
+    /// second run may find no user. No report follows, so this says what is left.
+    fn stopped(&self) -> String {
+        let (admin, name) = (self.admin, self.name);
+        let gone = ClientsDoc::load_or_new(&admin.clients_file)
+            .is_ok_and(|doc| doc.entry(name).is_none())
+            && matches!(admin.users.record(name), Ok(None));
+        if !gone {
+            return format!(
+                "the removal of user '{name}' stopped. Run the same `hades user remove` again to \
+                 finish it"
+            );
+        }
+        let mut what = format!(
+            "user '{name}' is removed. Restart the daemon: until then it still knows this client"
+        );
+        let outcome = &self.outcome;
+        if !outcome.agents_removed.is_empty() {
+            let agents = outcome.agents_removed.join("', '");
+            what += &format!(". The agents of '{name}' are removed too: '{agents}'");
+        }
+        if let Some(database) = &outcome.database_left {
+            what += &format!(". Database '{database}' stays, without an owner");
+        }
+        for left in outcome.left() {
+            what += &format!(". Left as it is, check it by hand: {left}");
+        }
+        what
+    }
+
     async fn remove_client(&mut self, account: &str, database: Option<&str>) -> Result<()> {
         let admin = self.admin;
         self.outcome.account_deleted = admin.arango.delete_account(account).await?;
@@ -177,8 +204,8 @@ impl<'a, B: UserBackend> Removal<'a, B> {
             self.doc.remove(agent)?;
         }
         self.doc.remove(self.name)?;
-        self.doc.save(admin.users.gid())?;
         self.outcome.agents_removed = agents;
+        self.doc.save(admin.users.gid())?;
         Ok(())
     }
 

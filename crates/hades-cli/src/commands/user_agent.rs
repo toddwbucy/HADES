@@ -219,11 +219,21 @@ pub(crate) fn agent_remove(users: &UsersDir, clients_file: &Path, name: &str) ->
     // Before the entry: without it a second run finds no agent (g9).
     users.remove_rotation_record(name)?;
     doc.remove(name)?;
-    doc.save(users.gid()).with_context(|| {
-        format!(
-            "the removal of agent '{name}' stopped. Run the same `hades user agent remove` again \
-             to finish it"
-        )
+    doc.save(users.gid()).map_err(|e| {
+        // A save can also fail after its rename, and then a second run finds no
+        // agent.
+        let gone = ClientsDoc::load(clients_file).is_ok_and(|doc| doc.entry(name).is_none());
+        e.context(if gone {
+            format!(
+                "agent '{name}' is removed from the clients file. Restart the daemon: until then \
+                 the agent's token works"
+            )
+        } else {
+            format!(
+                "the removal of agent '{name}' stopped. Run the same `hades user agent remove` \
+                 again to finish it"
+            )
+        })
     })?;
     Ok(user)
 }
@@ -279,7 +289,7 @@ pub(crate) fn agent_remove_envelope(name: &str, result: &Result<String>) -> (boo
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
     use chrono::NaiveDate;
@@ -322,6 +332,16 @@ mod tests {
 
     fn token_file(fx: &Fx, name: &str) -> PathBuf {
         fx.token_dir().join(format!("{name}.token"))
+    }
+
+    /// The folder of the clients file takes a rename and cannot be synced, so
+    /// each save fails after its rename. False for root, whom no mode stops.
+    fn sync_fails(fx: &Fx, fails: bool) -> bool {
+        let file = fx.clients_file();
+        let etc = file.parent().unwrap();
+        let mode = if fails { 0o300 } else { 0o700 };
+        std::fs::set_permissions(etc, PermissionsExt::from_mode(mode)).unwrap();
+        std::fs::metadata(etc).unwrap().uid() != 0
     }
 
     /// The record of an identity rotation of `name` that stopped.
@@ -591,6 +611,42 @@ mod tests {
         assert!(fx.arango.calls().is_empty());
     }
 
+    /// A second run would find no agent, so the first one must not ask for it.
+    #[tokio::test]
+    async fn an_agent_whose_removal_is_saved_and_not_synced_is_said_to_be_removed() {
+        let fx = with_agent().await;
+        let runs = sync_fails(&fx, true);
+        let result = agent_remove(&fx.admin().users, &fx.clients_file(), "reader");
+        sync_fails(&fx, false);
+        if !runs {
+            return;
+        }
+        let m = format!("{:#}", result.unwrap_err());
+        assert_eq!(names(&fx), ["laptop"]);
+        assert!(m.contains("agent 'reader' is removed"), "{m}");
+        assert!(m.contains("Restart the daemon"), "{m}");
+        assert!(m.contains("a power loss may undo it"), "{m}");
+        assert!(!m.contains("again"), "{m}");
+    }
+
+    /// The entry is still there, so the second run finds it.
+    #[tokio::test]
+    async fn an_agent_removal_that_is_not_saved_is_run_again() {
+        let fx = with_agent().await;
+        let file = fx.clients_file();
+        let etc = file.parent().unwrap();
+        let mode = |mode| std::fs::set_permissions(etc, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o500);
+        let result = agent_remove(&fx.admin().users, &file, "reader");
+        mode(0o700);
+        if std::fs::metadata(etc).unwrap().uid() == 0 {
+            return;
+        }
+        let m = format!("{:#}", result.unwrap_err());
+        assert!(m.contains("same `hades user agent remove` again"), "{m}");
+        agent_remove(&fx.admin().users, &file, "reader").unwrap();
+    }
+
     #[tokio::test]
     async fn agent_remove_refuses_what_is_no_agent() {
         let fx = with_agent().await;
@@ -770,6 +826,31 @@ mod tests {
         }
     }
 
+    /// As for an agent: a second run would find no user. What the lost report
+    /// would have said is in the error.
+    #[tokio::test]
+    async fn a_user_whose_removal_is_saved_and_not_synced_is_said_to_be_removed() {
+        let fx = with_agent().await;
+        let runs = sync_fails(&fx, true);
+        let result = fx.remove("laptop").await;
+        sync_fails(&fx, false);
+        if !runs {
+            return;
+        }
+        let m = format!("{:#}", result.unwrap_err());
+        assert!(names(&fx).is_empty());
+        for want in [
+            "user 'laptop' is removed",
+            "Restart the daemon",
+            "'reader'",
+            "Database 'laptop_kb' stays",
+            "a power loss may undo it",
+        ] {
+            assert!(m.contains(want), "{want}: {m}");
+        }
+        assert!(!m.contains("again"), "{m}");
+    }
+
     #[tokio::test]
     async fn user_remove_and_user_add_refuse_the_name_of_an_agent() {
         let fx = with_agent().await;
@@ -790,6 +871,51 @@ mod tests {
         }
         assert!(files(&fx) == before);
         assert!(fx.arango.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_stops_names_the_agents_of_the_old_owner_in_one_of_two_runs() {
+        const LEFT: &str = "hold no database now: 'reader', 'second'";
+        let start = async || {
+            let fx = with_agent().await;
+            fx.add_agent("second", "laptop").unwrap();
+            fx.add_without_database("desk").await.unwrap();
+            fx.arango.clear();
+            fx
+        };
+        let clean = start().await;
+        clean.transfer("laptop_kb", "desk").await.unwrap();
+        let mut after_the_save = 0;
+        for lost in [false, true] {
+            for stop in 1..=clean.arango.calls().len() {
+                let fx = start().await;
+                if lost {
+                    fx.arango.lose_answer_on(stop);
+                } else {
+                    fx.arango.fail_on(stop);
+                }
+                let e = fx.transfer("laptop_kb", "desk").await.unwrap_err();
+                let m = format!("{e:#}");
+                let saved = doc(&fx).entry("desk").unwrap().default_db.is_some();
+                after_the_save += usize::from(saved);
+                // Before the save they still hold it by the clients file.
+                assert_eq!(m.contains(LEFT), saved, "stop {stop}: {m}");
+                let second = fx.transfer("laptop_kb", "desk").await.unwrap();
+                let named = second.agents_without_database == ["reader", "second"];
+                assert_eq!(named, !saved, "stop {stop}");
+            }
+        }
+        assert!(after_the_save > 0, "no run stopped after the save");
+
+        // A save that fails after its rename is one too.
+        let fx = start().await;
+        let runs = sync_fails(&fx, true);
+        let result = fx.transfer("laptop_kb", "desk").await;
+        sync_fails(&fx, false);
+        if runs {
+            let m = format!("{:#}", result.unwrap_err());
+            assert!(m.contains(LEFT), "{m}");
+        }
     }
 
     #[tokio::test]

@@ -77,7 +77,8 @@ pub(crate) async fn transfer<B: UserBackend>(
         steps(admin, request, &plan).await.with_context(|| {
             format!(
                 "the transfer of database '{database}' to user '{to}' stopped. Run the same \
-                 `hades user transfer` again to finish it"
+                 `hades user transfer` again to finish it{}",
+                agents_left_behind(admin, request, &plan)
             )
         })?;
     }
@@ -88,7 +89,8 @@ pub(crate) async fn transfer<B: UserBackend>(
     removed.with_context(|| {
         format!(
             "database '{database}' belongs to user '{to}' now, and only the record that it had no \
-             owner is left. Run the same `hades user transfer` again to remove it"
+             owner is left. Run the same `hades user transfer` again to remove it{}",
+            agents_left_behind(admin, request, &plan)
         )
     })?;
     Ok(TransferOutcome {
@@ -99,6 +101,28 @@ pub(crate) async fn transfer<B: UserBackend>(
         agents_without_database: plan.agents_of_from,
         agents_with_access: plan.agents_of_to,
     })
+}
+
+/// The agents of the old owner, for the error of a run that stopped after the
+/// clients file gave the database to the new one. The next run finds no old
+/// owner there, so it cannot name them (g8).
+fn agents_left_behind<B: UserBackend>(
+    admin: &Admin<'_, B>,
+    request: &TransferRequest,
+    plan: &Plan,
+) -> String {
+    let moved = ClientsDoc::load(&admin.clients_file).is_ok_and(|doc| {
+        let owner = doc.owner_of(&request.database);
+        owner.is_some_and(|owner| owner.name == request.to)
+    });
+    match &plan.from {
+        Some(from) if moved && !plan.agents_of_from.is_empty() => format!(
+            ". The agents of '{from}' keep their entries and tokens, and hold no database now: \
+             '{}'. `hades user agent remove <agent>` ends one",
+            plan.agents_of_from.join("', '")
+        ),
+        _ => String::new(),
+    }
 }
 
 /// The rules for `--db` and `--to`. A value that breaks one is not repeated: a

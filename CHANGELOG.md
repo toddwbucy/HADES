@@ -33,7 +33,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   checks are the only wall between an agent and its user's graph. A pointer whose
   collection or key cannot be part of a request path is refused when it is written.
   A `hades` from before this change does not start with an `agent_of` in the
-  clients file: remove the whole agent entry before a rollback. See
+  clients file: remove the whole agent entry before a rollback. The `move-desk` step
+  of the ThinkPad installer carries the four workspace collections too. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - `hades user agent add <name> --of <user>` and `hades user agent remove <name>` (g8)
   make and remove the entry of a user's agent, with a token file or an identity folder
@@ -43,9 +44,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `hades user remove` takes a user's agents out with it (`agents_removed`).
   `hades user transfer` leaves each agent with its user, and reports which agents hold
   no database now and which reach the moved one (`agents_without_database`,
-  `agents_with_access`). `hades user list` has the names in each user's `agents` and one
-  row for each agent in its own `agents`, and exits non-zero for an agent's certificate
-  past its stated end date. The runbook is in `deploy/systemd/README.md`.
+  `agents_with_access`). A transfer that stops after the clients file is saved names
+  the old owner's agents in its error. `hades user list` has the names in each user's
+  `agents` and one row for each agent in its own `agents`, and exits non-zero for an
+  agent's certificate past its stated end date. The runbook is in `deploy/systemd/README.md`.
 - `hades user` hands out client certificates (g9). `hades user add --identity-dir`
   makes a folder with a new token, a new certificate, its private key and a copy of the
   endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the
