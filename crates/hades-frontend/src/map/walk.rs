@@ -22,7 +22,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ignore::gitignore::Gitignore;
 
 use super::rules::{Dialect, Global, Level, global_rules, ignored, in_repo, parse_rules};
-use super::settings::{Identity, Marked, Settings, identity};
+use super::settings::{GIT_FOLDER, Identity, Marked, Settings, identity};
 use super::{SKIP_DIRS, read_capped};
 
 /// The longest name the map takes, in bytes.
@@ -127,6 +127,10 @@ pub enum NoticeKind {
     /// A git config file includes others. They are not read, so an
     /// `excludesFile` that is set in one of them is not seen.
     IncludeNotFollowed,
+    /// An entry that this user may not look at, such as another user's mount.
+    /// The folder that holds it was closed, because a map without the entry
+    /// would report it as gone.
+    EntryRefused,
 }
 
 /// Why a rule file closed its folder.
@@ -199,12 +203,28 @@ type Open<'a> = &'a mut dyn FnMut(&Path) -> io::Result<File>;
 /// under another name: no file system here ignores letter case.
 type Mark<'a> = &'a mut dyn FnMut(&Path) -> anyhow::Result<Marked>;
 
+/// Looks at one entry of a folder. A parameter of the walk, so that a test
+/// refuses one: only another user's mount does that on a real system.
+type Look<'a> = &'a mut dyn FnMut(&Path) -> io::Result<Metadata>;
+
 fn walk_with(
     root: &Path,
     settings: &Settings,
     global: Global,
     open: Open<'_>,
     mark: Mark<'_>,
+) -> anyhow::Result<Walk> {
+    let look = &mut |path: &Path| path.symlink_metadata();
+    walk_through(root, settings, global, open, mark, look)
+}
+
+fn walk_through(
+    root: &Path,
+    settings: &Settings,
+    global: Global,
+    open: Open<'_>,
+    mark: Mark<'_>,
+    look: Look<'_>,
 ) -> anyhow::Result<Walk> {
     let named = root;
     // The user named the root, so a link there is followed. Nothing below it is.
@@ -244,6 +264,7 @@ fn walk_with(
         marked,
         global: global.matcher,
         open,
+        look,
     };
     let mut entries: Vec<Entry> = Vec::new();
     let mut skipped = Skipped::default();
@@ -291,16 +312,23 @@ fn walk_with(
             Err(Stop::Vanished) if entries.is_empty() => {
                 anyhow::bail!("the folder to map went away while it was read")
             }
-            Err(Stop::Unreadable { error, .. }) if entries.is_empty() => {
-                return Err(error.context("the folder to map cannot be read"));
+            Err(Stop::Settings(error)) => return Err(error),
+            Err(Stop::Unreadable { error, because }) if entries.is_empty() => {
+                // The folder itself can be read, and the error names the entry.
+                let refused = because.is_some_and(|b| b.kind == NoticeKind::EntryRefused);
+                return Err(error.context(if refused {
+                    "the folder to map cannot be mapped whole"
+                } else {
+                    "the folder to map cannot be read"
+                }));
             }
             Err(Stop::Vanished) => {
                 skipped.vanished += 1;
                 continue;
             }
             Err(Stop::Unreadable { because, .. }) => {
-                if let Some(Because { place, line, why }) = because {
-                    told.add(&place, line, NoticeKind::FolderClosed(why));
+                if let Some(Because { place, line, kind }) = because {
+                    told.add(&place, line, kind);
                 }
                 entry.kind = Kind::Folder {
                     closed: Some("unreadable"),
@@ -385,9 +413,12 @@ enum Stop {
     /// The folder is closed, and the walk goes on.
     Unreadable {
         error: anyhow::Error,
-        /// The rule file that closed it, if one did.
+        /// The rule file or the entry that closed it, if one did.
         because: Option<Because>,
     },
+    /// The run stops, because the settings and the folder do not agree. The
+    /// error says all of it.
+    Settings(anyhow::Error),
     /// The run stops.
     Failed(anyhow::Error),
 }
@@ -395,14 +426,15 @@ enum Stop {
 struct Because {
     place: String,
     line: Option<u64>,
-    why: Why,
+    kind: NoticeKind,
 }
 
 impl Because {
     fn stop(place: String, line: Option<u64>, why: Why, error: anyhow::Error) -> Stop {
+        let kind = NoticeKind::FolderClosed(why);
         Stop::Unreadable {
             error: error.context(place.clone()),
-            because: Some(Self { place, line, why }),
+            because: Some(Self { place, line, kind }),
         }
     }
 }
@@ -431,6 +463,7 @@ struct Walker<'a> {
     marked: Marked,
     global: Gitignore,
     open: Open<'a>,
+    look: Look<'a>,
 }
 
 impl Walker<'_> {
@@ -465,7 +498,7 @@ impl Walker<'_> {
             {
                 continue;
             }
-            let meta = match read_metadata(&path.join(name), &mut skipped) {
+            let meta = match read_metadata((self.look)(&path.join(name)), &mut skipped) {
                 Ok(Some(meta)) => meta,
                 Ok(None) => continue,
                 Err(Stop::Failed(error)) => {
@@ -473,6 +506,22 @@ impl Walker<'_> {
                     return Err(Stop::Failed(
                         error.context(format!("'{name}' in it cannot be read")),
                     ));
+                }
+                Err(Stop::Unreadable { error, .. }) => {
+                    let name = name.to_string_lossy();
+                    let because = Because {
+                        place: join(&folder.rel, &name),
+                        line: None,
+                        kind: NoticeKind::EntryRefused,
+                    };
+                    return Err(Stop::Unreadable {
+                        error: error.context(format!(
+                            "'{name}' in it may not be looked at. A mount of another \
+                             user is like that. To map the rest, list it under private \
+                             in the settings"
+                        )),
+                        because: Some(because),
+                    });
                 }
                 Err(stop) => return Err(stop),
             };
@@ -583,13 +632,24 @@ impl Walker<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        // The settings refuse an entry for a `.git`. One that is a private
-        // folder all the same, by a bind mount, leaves no trace: the folder is
-        // not marked as a repository and nothing in it is read. The
-        // `.gitignore` beside it still holds, because more would leave the
-        // machine without it.
-        let is_private = |meta: &Metadata| is_marked(&self.marked.private, meta);
-        let private = git.as_ref().is_some_and(is_private);
+        // The settings refuse an entry for a `.git` by its text. One that is a
+        // private folder all the same, by a bind mount or in other letters, is
+        // refused here for the same reason.
+        let check = |private: &[Identity], meta: &Metadata| {
+            if !is_marked(private, meta) {
+                return Ok(());
+            }
+            let folder = match rel {
+                "" => "the folder to map".to_owned(),
+                rel => format!("the folder '{rel}'"),
+            };
+            Err(Stop::Settings(anyhow::anyhow!(
+                "the settings make the .git of {folder} private under another name: {GIT_FOLDER}"
+            )))
+        };
+        if let Some(git) = &git {
+            check(&self.marked.private, git)?;
+        }
 
         let mut gitignore = Gitignore::empty();
         let mut exclude = Gitignore::empty();
@@ -598,10 +658,10 @@ impl Walker<'_> {
         }
         // A worktree's `.git` is a file that points at another folder, which
         // can be outside the root. It is neither opened nor followed.
-        if !private && git.as_ref().is_some_and(Metadata::is_dir) {
+        if git.as_ref().is_some_and(Metadata::is_dir) {
             match path.join(".git/info").symlink_metadata() {
-                Ok(info) if is_marked(&self.marked.private, &info) => {}
                 Ok(info) if info.is_dir() => {
+                    check(&self.marked.private, &info)?;
                     let name = ".git/info/exclude";
                     exclude = self.read_rules(path, rel, name, Dialect::Git, left_out)?;
                 }
@@ -639,7 +699,7 @@ impl Walker<'_> {
         } else {
             folder.rules.clone()
         };
-        Ok((rules, repo && !private))
+        Ok((rules, repo))
     }
 
     /// The rules of the ignore file `name` in the folder `path`, which is `rel`
@@ -753,8 +813,11 @@ fn recheck(path: &Path, dev: u64, ino: u64) -> Result<(), Stop> {
 /// The metadata of an entry itself, never of a link's target. An entry that is
 /// gone is counted and gives `None`. Any other error is about the folder that
 /// is listed.
-fn read_metadata(path: &Path, skipped: &mut Skipped) -> Result<Option<Metadata>, Stop> {
-    match path.symlink_metadata().map_err(Stop::from) {
+fn read_metadata(
+    looked: io::Result<Metadata>,
+    skipped: &mut Skipped,
+) -> Result<Option<Metadata>, Stop> {
+    match looked.map_err(Stop::from) {
         Ok(meta) => Ok(Some(meta)),
         Err(Stop::Vanished) => {
             skipped.vanished += 1;
@@ -1570,28 +1633,92 @@ mod tests {
         put(root, "Secret/file", "");
         put(root, "Big/file", "");
         put(root, "other/file", "");
-        put(root, "repo/.git/info/exclude", "*.x\n");
-        put(root, "repo/a.x", "");
         let odd = root.join(OsStr::from_bytes(b"odd\xff"));
         fs::create_dir(&odd).unwrap();
         let marked = Marked {
-            private: vec![
-                identity_of(&root.join("Secret")),
-                identity_of(&root.join("repo/.git")),
-                identity_of(&odd),
-            ],
+            private: vec![identity_of(&root.join("Secret")), identity_of(&odd)],
             closed: vec![identity_of(&root.join("Big"))],
         };
         // A rule does not turn the private folder into a closed row.
         put(root, ".hadesignore", "Secret\n");
         let walk = map_marked(root, &marked);
-        assert_eq!(
-            paths(&walk),
-            ["Big", "other", "other/file", "repo", "repo/a.x"]
-        );
+        assert_eq!(paths(&walk), ["Big", "other", "other/file"]);
         assert_eq!(closed(&walk, "Big"), Some("settings"));
-        assert!(!is_repo(&walk, "repo"));
         assert_eq!(walk.skipped, Skipped::default());
+    }
+
+    /// The settings refuse `repo/.git` by its text. A file system that ignores
+    /// letter case, or a bind mount, brings one in under another name.
+    #[test]
+    fn a_git_folder_that_is_private_under_another_name_stops_the_run() {
+        for private in ["repo/.git", "repo/.git/info"] {
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), "repo/.git/info/exclude", "*.x\n");
+            put(dir.path(), "repo/a.x", "");
+            let marked = Marked {
+                private: vec![identity_of(&dir.path().join(private))],
+                closed: Vec::new(),
+            };
+            let mark = &mut |_: &Path| Ok(marked.clone());
+            let settings = Settings::default();
+            let global = Global::none();
+            let walk = walk_with(dir.path(), &settings, global, &mut open_ignore_file, mark);
+            let error = format!("{:#}", walk.expect_err(private));
+            assert!(error.contains("the folder that holds it"), "{error}");
+            assert!(error.contains("'repo'"), "{error}");
+        }
+    }
+
+    /// The walk when the system refuses to show the entry `refused`, as it does
+    /// for a mount of another user. No test here can make such a mount.
+    fn walk_refused(root: &Path, settings: &Settings, refused: &str) -> anyhow::Result<Walk> {
+        let refused = root.canonicalize().unwrap().join(refused);
+        let look = &mut |path: &Path| {
+            if path == refused {
+                return Err(io::Error::from_raw_os_error(libc::EACCES));
+            }
+            path.symlink_metadata()
+        };
+        let mark = &mut |_: &Path| Ok(Marked::default());
+        let open = &mut open_ignore_file;
+        walk_through(root, settings, Global::none(), open, mark, look)
+    }
+
+    #[test]
+    fn an_entry_that_may_not_be_looked_at_closes_its_folder_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/mount/x", "");
+        put(dir.path(), "a/file", "");
+        put(dir.path(), "b", "");
+        let walk = walk_refused(dir.path(), &Settings::default(), "a/mount").unwrap();
+        assert_eq!(paths(&walk), ["a", "b"]);
+        assert_eq!(closed(&walk, "a"), Some("unreadable"));
+        let expected = [notice("a/mount", None, NoticeKind::EntryRefused)];
+        assert_eq!(walk.notices, expected);
+    }
+
+    #[test]
+    fn a_refused_entry_directly_in_the_home_folder_stops_the_run_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "mount/x", "");
+        put(dir.path(), "b", "");
+        let settings = Settings::default();
+        let error = walk_refused(dir.path(), &settings, "mount").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("'mount' in it may not be looked at"),
+            "{error}"
+        );
+        assert!(error.contains("private"), "it says what to do: {error}");
+        assert!(!error.contains("cannot be read:"), "{error}");
+        // What the message says to do works.
+        let settings = Settings {
+            private: list(&["mount"]),
+            ..Settings::default()
+        };
+        let walk = walk_refused(dir.path(), &settings, "mount").unwrap();
+        assert_eq!(paths(&walk), ["b"]);
+        assert!(walk.notices.is_empty());
     }
 
     #[test]
@@ -1660,7 +1787,7 @@ mod tests {
     fn an_error_on_the_metadata_of_an_entry_stops_the_run() {
         let mut skipped = Skipped::default();
         let long = PathBuf::from("/").join("d".repeat(300));
-        let result = read_metadata(&long, &mut skipped);
+        let result = read_metadata(long.symlink_metadata(), &mut skipped);
         assert!(matches!(result, Err(Stop::Failed(_))));
         assert_eq!(skipped, Skipped::default());
     }
@@ -2087,7 +2214,7 @@ mod tests {
     fn a_file_that_vanished_is_counted_and_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let mut skipped = Skipped::default();
-        let result = read_metadata(&dir.path().join("gone"), &mut skipped);
+        let result = read_metadata(dir.path().join("gone").symlink_metadata(), &mut skipped);
         assert!(matches!(result, Ok(None)));
         let expected = Skipped {
             vanished: 1,
