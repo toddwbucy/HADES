@@ -1931,6 +1931,32 @@ mod user_parse_tests {
     }
 
     #[test]
+    fn user_add_takes_a_token_file_or_an_identity_folder_and_not_both() {
+        use clap::error::ErrorKind;
+        let with = |more: &[&str]| {
+            parse_user(&[&["add", "laptop", "--db", "laptop_kb"][..], more].concat())
+        };
+        for (more, kind) in [
+            (&[][..], ErrorKind::MissingRequiredArgument),
+            (
+                &["--identity-dir", "/d", "--token-file", "/t"],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let e = with(more).err().expect("a usage error");
+            assert_eq!(e.kind(), kind, "{e}");
+        }
+        let cli = with(&["--identity-dir", "/d", "--endpoint-cert", "/e"]).unwrap();
+        let Commands::User(UserCmd::Add(args)) = cli.command else {
+            panic!("expected user add");
+        };
+        let path = std::path::Path::new;
+        assert_eq!(args.identity_dir.as_deref(), Some(path("/d")));
+        assert_eq!(args.common.endpoint_cert.as_deref(), Some(path("/e")));
+        assert_eq!(args.token_file, None);
+    }
+
+    #[test]
     fn user_transfer_needs_the_token_file_of_a_new_user_and_only_then() {
         let transfer = ["transfer", "--db", "laptop_kb", "--to", "desk"];
         let with = |more: &[&str]| parse_user(&[&transfer[..], more].concat());
@@ -1975,10 +2001,18 @@ mod user_parse_tests {
             clap::error::ErrorKind::MissingRequiredArgument,
             "{e}"
         );
-        for (flags, password, token) in [
-            (&["--password"][..], true, false),
-            (&["--token-file", "/t"], false, true),
-            (&["--password", "--token-file", "/t"], true, true),
+        // A new token of its own beside a new pair would be two answers to one
+        // question (g9).
+        let both = ["--identity-dir", "/d", "--token-file", "/t"];
+        let e = parse_user(&[&["rotate", "laptop"][..], &both].concat());
+        let e = e.err().expect("a usage error");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+        for (flags, password, token, identity) in [
+            (&["--password"][..], true, false, false),
+            (&["--token-file", "/t"], false, true, false),
+            (&["--password", "--token-file", "/t"], true, true, false),
+            (&["--identity-dir", "/d"], false, false, true),
+            (&["--password", "--identity-dir", "/d"], true, false, true),
         ] {
             let cli = parse_user(&[&["rotate", "laptop"][..], flags].concat()).unwrap();
             let Commands::User(UserCmd::Rotate(args)) = cli.command else {
@@ -1986,8 +2020,12 @@ mod user_parse_tests {
             };
             assert_eq!(args.name, "laptop");
             assert_eq!(
-                (args.password, args.token_file.is_some()),
-                (password, token)
+                (
+                    args.password,
+                    args.token_file.is_some(),
+                    args.identity_dir.is_some()
+                ),
+                (password, token, identity)
             );
         }
     }
@@ -2016,6 +2054,8 @@ mod user_parse_tests {
         for (long, env) in [
             ("clients-file", Some("HADES_MCP_CLIENTS_FILE")),
             ("users-dir", Some("HADES_MCP_USERS_DIR")),
+            // The one that the daemon reads its own certificate from.
+            ("endpoint-cert", Some("HADES_MCP_TLS_CERT")),
             ("root-password", None),
             ("root-password-file", None),
         ] {

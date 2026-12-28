@@ -619,9 +619,15 @@ read as "lists none". To list no certificate, leave the key out.
 
 #### Make a client certificate
 
-Each certificate signs itself. There is no certificate authority. These commands
-make one for the entry `laptop` and print its fingerprint (they were run with
-OpenSSL 4.1.1):
+Each certificate signs itself. There is no certificate authority.
+
+For a client with its own ArangoDB account, `hades user add --identity-dir` and
+`hades user rotate --identity-dir` make the certificate, its key, a token and the
+identity folder below, and write the entry. The steps are in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+
+For an entry that is written by hand, these commands make one for the entry
+`laptop` and print its fingerprint (they were run with OpenSSL 4.1.1):
 
 ```bash
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -688,8 +694,9 @@ and the endpoint does not compare it with the date inside the certificate. From
 with the client's name, the fingerprint and the days left. The endpoint keeps
 accepting a certificate past its date until you rotate it. An entry with no
 `cert_not_after` gets no warning. A daemon that keeps running logs nothing when
-the date passes. To revoke a certificate, remove its entry from the clients file,
-or list a new certificate in its place, and restart the daemon.
+the date passes. For a client with an account, `hades user list` shows the days left,
+and exits non-zero once the date is past. To revoke a certificate, remove its entry
+from the clients file, or list a new certificate in its place, and restart the daemon.
 
 #### The three modes
 
@@ -710,9 +717,10 @@ have been made for HADES: a Claude Code that already carries one can offer it he
 too. List that certificate on the client's entry, or stop the client presenting it.
 
 With `--mcp-require-client-certs`, an entry without a `cert_sha256` stops startup,
-and the error names the client. `hades user add` writes an entry without one, so add
-the `cert_sha256` by hand before the restart. `HADES_MCP_REQUIRE_CLIENT_CERTS` sets
-the flag from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
+and the error names the client. `hades user add --token-file` and
+`hades user transfer --new` write an entry without one. Before the restart, give that
+user a certificate with `hades user rotate --identity-dir`.
+`HADES_MCP_REQUIRE_CLIENT_CERTS` sets the flag from the environment. It takes the same values as `HADES_MCP_REQUIRE_ACCOUNTS`:
 `y`, `yes`, `t`, `true`, `on` and `1` turn it on, `n`, `no`, `f`, `false`, `off`
 and `0` turn it off, case does not matter, and any other value stops startup. It
 also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
@@ -802,7 +810,10 @@ because its token and certificate work until that restart.
 passed on the spare entry. For the entry `laptop`:
 
 1. Make its certificate and carry the identity folder to the client. Do not set
-   the client up to present it yet.
+   the client up to present it yet. For a client with an account, one command makes
+   the folder and does the listing of step 2:
+   `hades user rotate laptop --identity-dir <folder>`. It also makes a new token, so
+   from the restart the client needs the token in that folder too.
 2. List its `cert_sha256` on its entry and restart the daemon. The startup line
    reads `optional, N listed`, and N is one higher than before. From this restart
    the client is refused until it presents the certificate.
@@ -841,7 +852,10 @@ form, `HADES_MCP_REQUIRE_CLIENT_CERTS`.
 
 #### Rotate or revoke
 
-To rotate by hand:
+For a client with an account, `hades user rotate --identity-dir` does steps 1 and 2
+in one save ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
+It refuses a new token alone for an entry that lists a certificate. To rotate by
+hand:
 
 1. Make a new certificate and a new token, in a new identity folder.
 2. Replace `token_sha256`, `cert_sha256` and `cert_not_after` in the entry.

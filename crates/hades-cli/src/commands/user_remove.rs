@@ -162,6 +162,8 @@ impl<'a, B: UserBackend> Removal<'a, B> {
             }
         }
         admin.users.remove_password(account)?;
+        // Before the entry: without it a second run finds no user (g9).
+        admin.users.remove_rotation_record(self.name)?;
         self.doc.remove(self.name)?;
         self.doc.save(admin.users.gid())
     }
@@ -193,6 +195,7 @@ impl<'a, B: UserBackend> Removal<'a, B> {
             // Without the account no step of the setup wrote the file.
             admin.users.remove_password(name)?;
         }
+        admin.users.remove_rotation_record(name)?;
         admin.users.remove_record(name)?;
         Ok(())
     }
