@@ -538,6 +538,20 @@ impl ClientsDoc {
             .find(|e| e.arango_user.is_some() && e.default_db.as_deref() == Some(database))
     }
 
+    /// The entries of the agents of `user`, in file order (g8).
+    pub fn agents_of(&self, user: &str) -> Vec<&FileEntry> {
+        let entries = self.entries.iter();
+        entries
+            .filter(|e| e.agent_of.as_deref() == Some(user))
+            .collect()
+    }
+
+    /// The names of [`Self::agents_of`].
+    pub fn agent_names(&self, user: &str) -> Vec<String> {
+        let agents = self.agents_of(user);
+        agents.iter().map(|e| e.name.clone()).collect()
+    }
+
     /// Append `entry`. The rules of the file are checked by `save`.
     pub fn add(&mut self, entry: FileEntry) -> Result<()> {
         anyhow::ensure!(
@@ -1754,6 +1768,27 @@ mod tests {
         let after = std::fs::metadata(&path).unwrap();
         assert_eq!(after.permissions().mode(), before.permissions().mode());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A rewrite that dropped `agent_of` would make the agent an ordinary
+    /// client on the shared login (g8).
+    #[test]
+    fn a_rewrite_keeps_an_agent_an_agent() {
+        let (_dir, path) = write(&with_agent(""));
+        let mut doc = ClientsDoc::load(&path).unwrap();
+        let before = doc.entry("reader").unwrap().clone();
+        assert_eq!(doc.agent_names("alpha"), ["reader"]);
+        assert!(doc.agent_names("reader").is_empty());
+        doc.add(file_entry("desk", &"c".repeat(64), true, Some("desk_kb")))
+            .unwrap();
+        doc.save(0).unwrap();
+        let after = ClientsDoc::load(&path).unwrap();
+        assert_eq!(after.entry("reader"), Some(&before));
+        let set = ClientSet::load(&path).unwrap();
+        assert_eq!(set.clients()[1].user(), Some("alpha"));
+        // The two other kinds of entry get no such key.
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.matches("agent_of").count(), 1, "{body}");
     }
 
     #[test]

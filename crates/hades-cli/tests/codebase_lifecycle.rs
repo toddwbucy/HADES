@@ -1743,7 +1743,7 @@ impl UserCli {
             .map(|(name, tier, database)| {
                 json!({"name":name, "tier":tier, "arango_user":name, "database":database,
                     "cert_sha256":null, "cert_not_after":null, "cert_days_left":null,
-                    "differs":[]})
+                    "agents":[], "differs":[]})
             })
             .collect();
         self.assert_fields(
@@ -1751,6 +1751,7 @@ impl UserCli {
             &[
                 ("users", json!(rows)),
                 ("arango_checked", json!(true)),
+                ("agents", json!([])),
                 ("other_clients", json!([])),
                 ("unfinished_setups", json!([])),
                 // One of these leaves `success` true.

@@ -11,9 +11,12 @@ use anyhow::{Context, Result, ensure};
 use hades_core::config::{HadesConfig, Password};
 use serde_json::{Value, json};
 
-use super::mcp_clients::{ClientTier, ClientsDoc, valid_name};
+use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
 use super::output::{self, OutputFormat};
 use super::user_add::{AddOutcome, AddRequest, Credentials, Delivered, add, refusal};
+use super::user_agent::{
+    AgentCmd, agent_add, agent_add_envelope, agent_remove, agent_remove_envelope,
+};
 use super::user_arango::{
     MARK_COLLECTION, Reach, RootArango, UserBackend, reach, refuse_proxy_socket,
 };
@@ -42,8 +45,9 @@ pub enum UserCmd {
     /// database that this command did not make is never moved.
     Transfer(TransferArgs),
 
-    /// Delete a user's ArangoDB account, password file and client entry. Its
-    /// database stays, without an owner, until `transfer` gives it to one.
+    /// Delete a user's ArangoDB account, password file and client entry, and the
+    /// entries of its agents. Its database stays, without an owner, until
+    /// `transfer` gives it to one.
     ///
     /// This also clears a `user add` that stopped. What that setup cannot be
     /// shown to have made is named and left.
@@ -55,6 +59,10 @@ pub enum UserCmd {
     ///
     /// The old password stops working at once, the old credentials when the
     /// daemon restarts. A run that stopped is finished by the same command.
+    ///
+    /// An agent gets new credentials the same way, and has no password. A user
+    /// that has agents gets none before they are removed, because their own
+    /// would stay in force.
     Rotate(RotateArgs),
 
     /// Show every user with its account and its database, and what differs from
@@ -62,6 +70,11 @@ pub enum UserCmd {
     ///
     /// It changes nothing. It opens no database but the users' own.
     List(ListArgs),
+
+    /// Make or remove an agent of a user: a client of its own, that reads its
+    /// user's database and writes workspaces in it.
+    #[command(subcommand)]
+    Agent(AgentCmd),
 }
 
 /// What every subcommand takes.
@@ -215,6 +228,16 @@ pub(crate) fn may_be_a_users_account(name: &str, service: &str) -> bool {
     valid_name(name) && !["root", "hades", service].contains(&name)
 }
 
+/// Why a command that acts on a user refuses `entry`: it is an agent's. `None`
+/// for any other entry (g8).
+pub(crate) fn acts_on_a_user(entry: &FileEntry) -> Option<String> {
+    let user = entry.agent_of.as_ref()?;
+    let name = &entry.name;
+    Some(format!(
+        "'{name}' is an agent of '{user}', and this command acts on a user"
+    ))
+}
+
 /// Refuse a clients file in which an account is not its user's own: these
 /// commands delete accounts, change their grants and give them new passwords
 /// (s35). The daemon's loader refuses most of this too. It does not know
@@ -365,6 +388,9 @@ pub async fn run(
             output::print_output_with_success("user.transfer", report, &format, success);
             let outcome = result?;
             eprintln!("Restart the daemon to load the new owner of '{database}'.");
+            for notice in transfer_notices(&request, &outcome) {
+                eprintln!("{notice}");
+            }
             if outcome.entry_kept {
                 eprintln!("{}", entry_kept_notice(&args.to));
             }
@@ -400,8 +426,14 @@ pub async fn run(
             let result = async {
                 let (file, service) = (&common.clients_file, &common.service_account);
                 // Before the login, so that a refusal sends no request at all.
-                let mut rotation =
-                    Rotation::check(&users, file, service, &args.name, credentials.as_ref())?;
+                let mut rotation = Rotation::check(
+                    &users,
+                    file,
+                    service,
+                    &args.name,
+                    args.password,
+                    credentials.as_ref(),
+                )?;
                 // The credentials alone need no ArangoDB, and so no root password.
                 let arango = if args.password {
                     Some(connect(config, common).await?)
@@ -449,6 +481,45 @@ pub async fn run(
             ensure!(
                 success,
                 "something is not as it must be: see `differs` and `problems` in the report"
+            );
+            Ok(())
+        }
+        UserCmd::Agent(AgentCmd::Add(args)) => {
+            let (common, name, user) = (&args.common, &args.name, &args.of);
+            check_common(config, common)?;
+            // Before the report repeats them.
+            check_name(name)?;
+            check_name(user)?;
+            let credentials = credentials(
+                args.token_file.as_deref(),
+                args.identity_dir.as_deref(),
+                common,
+            )?
+            .context("user agent add needs --token-file or --identity-dir")?;
+            let users = UsersDir::open(&common.users_dir)?;
+            let (file, service) = (&common.clients_file, &common.service_account);
+            let result = agent_add(&users, file, service, name, user, &credentials);
+            let (success, report) = agent_add_envelope(name, user, file, &result);
+            output::print_output_with_success("user.agent.add", report, &format, success);
+            result?;
+            eprintln!("Restart the daemon to load client '{name}'.");
+            if let Some(notice) = token_only_notice(file, name) {
+                eprintln!("{notice}");
+            }
+            Ok(())
+        }
+        UserCmd::Agent(AgentCmd::Remove(args)) => {
+            let (common, name) = (&args.common, &args.name);
+            check_common(config, common)?;
+            check_name(name)?;
+            let users = UsersDir::open(&common.users_dir)?;
+            let result = agent_remove(&users, &common.clients_file, name);
+            let (success, report) = agent_remove_envelope(name, &result);
+            output::print_output_with_success("user.agent.remove", report, &format, success);
+            result?;
+            eprintln!(
+                "Restart the daemon. Until then the token of '{name}' still works. The token \
+                 file or the identity folder that this agent was given can be deleted."
             );
             Ok(())
         }
@@ -563,6 +634,32 @@ async fn connect(config: &HadesConfig, args: &UserArgs) -> Result<RootArango> {
     RootArango::connect(config, &args.arango_socket, password).await
 }
 
+/// The token file, the identity folder, and the fingerprint and end date of the
+/// certificate, as the reports of `user add` and `user agent add` show them.
+pub(crate) fn delivery(
+    delivered: &Delivered,
+) -> (Option<String>, Option<String>, Option<&str>, Option<&str>) {
+    let shown = |path: &Path| Some(path.display().to_string());
+    match delivered {
+        Delivered::TokenFile(path) => (shown(path), None, None, None),
+        Delivered::IdentityDir {
+            dir,
+            cert_sha256,
+            cert_not_after,
+        } => (None, shown(dir), Some(cert_sha256), Some(cert_not_after)),
+        // The entry's own, so that the report agrees with the file.
+        Delivered::EntryKept {
+            cert_sha256,
+            cert_not_after,
+        } => (
+            None,
+            None,
+            cert_sha256.as_deref(),
+            cert_not_after.as_deref(),
+        ),
+    }
+}
+
 /// The `success` and the data of the `user.add` envelope. It names files and
 /// holds no secret.
 ///
@@ -576,24 +673,7 @@ fn add_envelope<B: UserBackend>(
     let shown = |path: &Path| path.display().to_string();
     let report = match result {
         Ok(outcome) => {
-            let (token_file, identity_dir, cert, not_after) = match &outcome.delivered {
-                Delivered::TokenFile(path) => (Some(shown(path)), None, None, None),
-                Delivered::IdentityDir {
-                    dir,
-                    cert_sha256,
-                    cert_not_after,
-                } => (
-                    None,
-                    Some(shown(dir)),
-                    Some(cert_sha256),
-                    Some(cert_not_after),
-                ),
-                // The entry's own, so that the report agrees with the file.
-                Delivered::EntryKept {
-                    cert_sha256,
-                    cert_not_after,
-                } => (None, None, cert_sha256.as_ref(), cert_not_after.as_ref()),
-            };
+            let (token_file, identity_dir, cert, not_after) = delivery(&outcome.delivered);
             json!({
                 "name": request.name,
                 "arango_user": request.name,
@@ -658,6 +738,8 @@ fn transfer_envelope(request: &TransferRequest, result: &Result<TransferOutcome>
             "to": request.to,
             "made_user": outcome.made_user,
             "changed": outcome.changed,
+            "agents_without_database": outcome.agents_without_database,
+            "agents_with_access": outcome.agents_with_access,
             // Without a change too: a run that stopped after it saved the
             // clients file did not say it.
             "restart_required": true,
@@ -669,6 +751,29 @@ fn transfer_envelope(request: &TransferRequest, result: &Result<TransferOutcome>
         }),
     };
     (result.is_ok(), report)
+}
+
+/// What a finished `user transfer` says of the agents of both users: the move
+/// changed what each of them reaches (g8).
+fn transfer_notices(request: &TransferRequest, outcome: &TransferOutcome) -> Vec<String> {
+    let (database, to) = (&request.database, &request.to);
+    let mut notices = Vec::new();
+    if let Some(from) = &outcome.from {
+        for agent in &outcome.agents_without_database {
+            notices.push(format!(
+                "Agent '{agent}' of '{from}' keeps its entry and its token, and holds no database \
+                 now, as '{from}' holds none. It would reach the next database that '{from}' \
+                 gets. To end it: hades user agent remove {agent}"
+            ));
+        }
+    }
+    for agent in &outcome.agents_with_access {
+        notices.push(format!(
+            "Agent '{agent}' of '{to}' reads database '{database}' from the restart on, and writes \
+             workspaces in it."
+        ));
+    }
+    notices
 }
 
 /// As [`add_envelope`], for `user.remove`.
@@ -683,6 +788,7 @@ fn remove_envelope(name: &str, result: &Result<RemoveOutcome>) -> (bool, Value) 
             "mark_write_unknown": outcome.mark_write_unknown,
             "named_by_no_file": outcome.named_by_no_file,
             "left_for_the_operator": outcome.left(),
+            "agents_removed": outcome.agents_removed,
             "clients_left": outcome.clients_left,
             "restart_required": true,
         }),
@@ -737,6 +843,12 @@ fn remove_notices(name: &str, outcome: &RemoveOutcome) -> Vec<String> {
         "Restart the daemon, and it no longer knows client '{name}'. The token file or the \
          identity folder that this user was given can be deleted."
     ));
+    for agent in &outcome.agents_removed {
+        notices.push(format!(
+            "Client '{agent}' was an agent of '{name}', and its entry is removed too. Its token \
+             file or identity folder can be deleted."
+        ));
+    }
     if outcome.clients_left == 0 {
         notices.push(
             "The clients file names no client now. The daemon will not start until one is added."
@@ -786,6 +898,13 @@ fn rotate_notices(name: &str, rotated: &Rotated) -> Vec<String> {
              '{name}' fail."
         )),
         Change::Unknown => notices.push(may_be_locked_out(name, "password") + "."),
+    }
+    if rotated.password != Change::No && !rotated.agents.is_empty() {
+        notices.push(format!(
+            "The same holds for the agents of '{name}', whose calls log in with that password: \
+             '{}'.",
+            rotated.agents.join("', '")
+        ));
     }
     let identity = rotated.identity.as_ref();
     if let Some(made) = identity.filter(|made| made.origin != Origin::New) {
@@ -1000,6 +1119,22 @@ pub(crate) mod testing {
             remove(&self.admin(), name).await
         }
 
+        /// An agent of `user`, with its token in `<name>.token` (g8).
+        pub(crate) fn add_agent(&self, name: &str, user: &str) -> Result<Delivered> {
+            let token = self.token_dir().join(format!("{name}.token"));
+            self.add_agent_with(name, user, &Credentials::TokenFile(token))
+        }
+
+        pub(crate) fn add_agent_with(
+            &self,
+            name: &str,
+            user: &str,
+            credentials: &Credentials,
+        ) -> Result<Delivered> {
+            let (users, file) = (self.admin().users, self.clients_file());
+            agent_add(&users, &file, &self.service, name, user, credentials)
+        }
+
         /// What the run finished, and its result, as `run` in this file does it.
         pub(crate) async fn rotate(
             &self,
@@ -1037,8 +1172,14 @@ pub(crate) mod testing {
             let mut rotated = Rotated::default();
             let result = async {
                 let file = self.clients_file();
-                let mut rotation =
-                    Rotation::check(&users, &file, &self.service, name, credentials.as_ref())?;
+                let mut rotation = Rotation::check(
+                    &users,
+                    &file,
+                    &self.service,
+                    name,
+                    password,
+                    credentials.as_ref(),
+                )?;
                 let arango = password.then_some(&self.arango);
                 rotation.run(arango, &mut rotated).await
             }
@@ -1128,6 +1269,20 @@ pub(crate) mod testing {
             assert_eq!(mode_of(&admin.users.password_path(name)), 0o640);
             let accounts = AccountSet::load(&clients, Some(admin.users.path()), true).unwrap();
             accounts.for_client(name).unwrap().password.clone()
+        }
+    }
+
+    /// The arguments of a command over the files of `fx`. Its root password
+    /// file is missing, so a run that gets as far as the login stops there.
+    pub(crate) fn common_of(fx: &Fx) -> UserArgs {
+        UserArgs {
+            clients_file: fx.clients_file(),
+            users_dir: fx.users_dir(),
+            arango_socket: fx.users_dir().join("absent.sock"),
+            root_password_file: Some(fx.users_dir().join("absent.pw")),
+            service_account: "hades".into(),
+            endpoint_cert: None,
+            root_password: None,
         }
     }
 
@@ -1274,7 +1429,7 @@ mod tests {
 
     use chrono::NaiveDate;
 
-    use super::testing::Fx;
+    use super::testing::{Fx, common_of};
     use super::*;
     use crate::commands::user_arango::Grant;
     use crate::commands::user_arango::testing::FakeArango;
@@ -1597,6 +1752,8 @@ mod tests {
                 // The run that stopped made it.
                 "made_user": false,
                 "changed": true,
+                "agents_without_database": [],
+                "agents_with_access": [],
                 "restart_required": true,
             })
         );
@@ -1630,6 +1787,7 @@ mod tests {
                 "mark_write_unknown": null,
                 "named_by_no_file": null,
                 "left_for_the_operator": [],
+                "agents_removed": [],
                 "clients_left": 0,
                 "restart_required": true,
             })
@@ -1643,6 +1801,51 @@ mod tests {
             "{notices}"
         );
         assert!(notices.contains("The token file") && notices.contains("can be deleted"));
+    }
+
+    /// Each command that touches a user says what became of its agents (g8).
+    #[tokio::test]
+    async fn the_notices_name_the_agents_of_the_user() {
+        let fx = Fx::new();
+        fx.add("laptop", "laptop_kb").await.unwrap();
+        fx.add_agent("reader", "laptop").unwrap();
+        fx.add_without_database("desk").await.unwrap();
+        fx.add_agent("other", "desk").unwrap();
+
+        let (rotated, result) = fx.rotate("laptop", true, None).await;
+        result.unwrap();
+        let notices = rotate_notices("laptop", &rotated);
+        assert_eq!(notices.len(), 2);
+        assert!(notices[1].contains("the agents of 'laptop'"), "{notices:?}");
+        assert!(notices[1].ends_with("'reader'."), "{notices:?}");
+
+        let request = TransferRequest {
+            database: "laptop_kb".into(),
+            to: "desk".into(),
+            new_user: None,
+        };
+        let result = transfer(&fx.admin(), &request).await;
+        let (_, report) = transfer_envelope(&request, &result);
+        assert_eq!(report["agents_without_database"], json!(["reader"]));
+        assert_eq!(report["agents_with_access"], json!(["other"]));
+        let notices = transfer_notices(&request, &result.unwrap());
+        assert_eq!(notices.len(), 2);
+        assert!(
+            notices[0].starts_with("Agent 'reader' of 'laptop' keeps its entry and its token")
+                && notices[0].ends_with("hades user agent remove reader"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1].starts_with("Agent 'other' of 'desk' reads database 'laptop_kb'"),
+            "{notices:?}"
+        );
+
+        let (report, notices) = removal_of_laptop(&fx).await;
+        assert_eq!(report["agents_removed"], json!(["reader"]));
+        assert!(
+            notices.contains("Client 'reader' was an agent of 'laptop'"),
+            "{notices}"
+        );
     }
 
     #[test]
@@ -1904,20 +2107,6 @@ mod tests {
         assert!(m.ends_with(want), "{m}");
     }
 
-    /// The arguments of a command over the files of `fx`. Its root password
-    /// file is missing, so a run that gets as far as the login stops there.
-    fn common_of(fx: &Fx) -> UserArgs {
-        UserArgs {
-            clients_file: fx.clients_file(),
-            users_dir: fx.users_dir(),
-            arango_socket: fx.users_dir().join("absent.sock"),
-            root_password_file: Some(fx.users_dir().join("absent.pw")),
-            service_account: "hades".into(),
-            endpoint_cert: None,
-            root_password: None,
-        }
-    }
-
     #[tokio::test]
     async fn rotate_logs_in_only_for_a_password_and_after_the_checks() {
         let fx = Fx::new();
@@ -2005,7 +2194,7 @@ mod tests {
             let rotated = Rotated {
                 password,
                 token,
-                identity: None,
+                ..Rotated::default()
             };
             let (_, report) = rotate_envelope("laptop", None, &rotated, &result);
             assert_eq!(report["password_rotated"], shown[0]);

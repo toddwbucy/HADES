@@ -2031,6 +2031,44 @@ mod user_parse_tests {
     }
 
     #[test]
+    fn user_agent_add_and_remove_parse() {
+        use clap::error::ErrorKind;
+        use commands::user_agent::AgentCmd;
+        let add = ["agent", "add", "reader", "--of", "laptop"];
+        for (flags, token, identity) in [
+            (["--token-file", "/t"], true, false),
+            (["--identity-dir", "/d"], false, true),
+        ] {
+            let cli = parse_user(&[&add[..], &flags[..]].concat()).unwrap();
+            let Commands::User(UserCmd::Agent(AgentCmd::Add(args))) = cli.command else {
+                panic!("expected user agent add");
+            };
+            assert_eq!((args.name.as_str(), args.of.as_str()), ("reader", "laptop"));
+            assert_eq!(
+                (args.token_file.is_some(), args.identity_dir.is_some()),
+                (token, identity)
+            );
+        }
+        let both = ["--token-file", "/t", "--identity-dir", "/d"];
+        for (more, kind) in [
+            (&[][..], ErrorKind::MissingRequiredArgument),
+            (&both[..], ErrorKind::ArgumentConflict),
+        ] {
+            let refused = parse_user(&[&add[..], more].concat()).err().unwrap();
+            assert_eq!(refused.kind(), kind);
+        }
+        let without_user = parse_user(&["agent", "add", "reader", "--token-file", "/t"]);
+        let kind = without_user.err().unwrap().kind();
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument);
+
+        let cli = parse_user(&["agent", "remove", "reader"]).unwrap();
+        let Commands::User(UserCmd::Agent(AgentCmd::Remove(args))) = cli.command else {
+            panic!("expected user agent remove");
+        };
+        assert_eq!(args.name, "reader");
+    }
+
+    #[test]
     fn user_list_takes_files_only() {
         for (flags, files_only) in [(&["list"][..], false), (&["list", "--files-only"], true)] {
             let cli = parse_user(flags).unwrap();

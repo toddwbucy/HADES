@@ -18,7 +18,7 @@ use hades_core::config::Password;
 use hades_core::schema_apply::{self, SchemaFile};
 
 use super::mcp_clients::{ClientTier, ClientsDoc, FileEntry, valid_name};
-use super::user::Admin;
+use super::user::{Admin, acts_on_a_user};
 use super::user_arango::{Grant, Mark, UserBackend, grant_differences, name_is_taken};
 use super::user_certs::{
     EndpointCert, check_parent, identity_dir_hashes, issue, update_endpoint_cert,
@@ -411,6 +411,9 @@ impl<'a, B: UserBackend> Setup<'a, B> {
         if let Some(entry) = doc.entry(name)
             && !self.wrote(entry)
         {
+            if let Some(why) = acts_on_a_user(entry) {
+                return Err(refusal(format!("{why}. Name another user")));
+            }
             return Err(refusal(format!("user '{name}' is already in {path}")));
         }
         // The account that every user's database is closed to is not a user's

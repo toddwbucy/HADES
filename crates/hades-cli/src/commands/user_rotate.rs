@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::mcp_client_certs::CertFingerprint;
 use super::mcp_clients::{ClientsDoc, FileEntry};
-use super::user::check_entries;
+use super::user::{acts_on_a_user, check_entries};
 use super::user_add::{Credentials, check_place, refusal};
 use super::user_arango::{UserBackend, may_have_been_sent};
 use super::user_certs::{
@@ -62,6 +62,8 @@ pub(crate) struct Rotated {
     /// There once the identity folder is, whether or not its pair got into the
     /// clients file.
     pub identity: Option<Identity>,
+    /// The user's agents, whose calls log in with its password (g8).
+    pub agents: Vec<String>,
 }
 
 /// The identity folder of one rotation (g9). It holds no secret.
@@ -105,8 +107,9 @@ pub(crate) struct Rotation<'a> {
     clients_file: &'a Path,
     doc: ClientsDoc,
     name: &'a str,
-    /// The entry's, which need not be the user's name.
-    account: String,
+    /// The entry's, which need not be the user's name. `None` for an agent,
+    /// which has none of its own (g8).
+    account: Option<String>,
     credentials: Option<&'a Credentials>,
     /// What an earlier identity rotation of this user left, whatever became of
     /// it since.
@@ -133,9 +136,10 @@ impl<'a> Rotation<'a> {
         clients_file: &'a Path,
         service: &str,
         name: &'a str,
+        password: bool,
         credentials: Option<&'a Credentials>,
     ) -> Result<Self> {
-        Self::find(users, clients_file, service, name, credentials)
+        Self::find(users, clients_file, service, name, password, credentials)
             .map_err(|e| refusal(format!("{e:#}")))
     }
 
@@ -144,6 +148,7 @@ impl<'a> Rotation<'a> {
         clients_file: &'a Path,
         service: &str,
         name: &'a str,
+        password: bool,
         credentials: Option<&'a Credentials>,
     ) -> Result<Self> {
         // The record holds the hash of the token that the setup made. With
@@ -160,15 +165,33 @@ impl<'a> Rotation<'a> {
         let entry = doc
             .entry(name)
             .with_context(|| format!("there is no user '{name}' in {file}"))?;
-        let account = entry.arango_user.clone().with_context(|| {
-            format!("client '{name}' has no arango_user, so it is not a user this command manages")
-        })?;
+        let account = match acts_on_a_user(entry) {
+            // Its token and certificate are its own, and its password is not (g8).
+            Some(_) if !password => None,
+            Some(why) => bail!("{why}. An agent has no ArangoDB password of its own"),
+            None => Some(entry.arango_user.clone().with_context(|| {
+                format!(
+                    "client '{name}' has no arango_user, so it is not a user this command \
+                     manages"
+                )
+            })?),
+        };
         check_entries(&doc, clients_file, service)?;
         // Read whatever the flags are: a run that finishes leaves no record that
         // is out of date.
         let record = users.rotation_record(name)?;
         let mut made = None;
         if let Some(credentials) = credentials {
+            // An operator who takes a user's old token out of force would leave
+            // these in force, and may have lost them with it (g8).
+            let agents = doc.agent_names(name);
+            ensure!(
+                agents.is_empty(),
+                "user '{name}' has agents, and their tokens would stay in force beside its new \
+                 one: '{}'. Remove each with `hades user agent remove`, rotate, and add them \
+                 again",
+                agents.join("', '")
+            );
             if matches!(credentials, Credentials::TokenFile(_)) {
                 // The new token would be beside the certificate of another issue,
                 // and with the old one the token in the old folder would be dead.
@@ -206,6 +229,7 @@ impl<'a> Rotation<'a> {
         rotated: &mut Rotated,
     ) -> Result<()> {
         if let Some(arango) = arango {
+            rotated.agents = self.doc.agent_names(self.name);
             self.password(arango, &mut rotated.password).await?;
         }
         // The pair of a rotation that stopped is still wanted after a new
@@ -239,7 +263,9 @@ impl<'a> Rotation<'a> {
     /// ArangoDB first: the new password is on disk only when it is the one that
     /// works. The old one stops at once.
     async fn password<B: UserBackend>(&self, arango: &B, change: &mut Change) -> Result<()> {
-        let (name, account) = (self.name, &self.account);
+        let name = self.name;
+        let account = self.account.as_ref();
+        let account = account.context("an agent has no ArangoDB account of its own")?;
         let exists = arango.account_exists(account).await;
         if !exists.map_err(|e| refusal(format!("{e:#}")))? {
             return Err(refusal(format!(
@@ -849,8 +875,15 @@ mod tests {
         let unwritable = fx.unwritable_clients_file();
         let to_file = Credentials::TokenFile(next.clone());
         let users = UsersDir::open(&fx.users_dir()).unwrap();
-        let mut rotation =
-            Rotation::check(&users, &unwritable, "hades", "laptop", Some(&to_file)).unwrap();
+        let mut rotation = Rotation::check(
+            &users,
+            &unwritable,
+            "hades",
+            "laptop",
+            false,
+            Some(&to_file),
+        )
+        .unwrap();
         let mut rotated = Rotated::default();
         let result = rotation.run(Some(&fx.arango), &mut rotated).await;
         let m = format!("{:#}", result.unwrap_err());
@@ -911,7 +944,7 @@ mod tests {
 
         // A file that cannot be read shows nothing about the old token.
         let users = UsersDir::open(&fx.users_dir()).unwrap();
-        let rotation = Rotation::check(&users, &file, "hades", "laptop", None).unwrap();
+        let rotation = Rotation::check(&users, &file, "hades", "laptop", true, None).unwrap();
         assert!(!rotation.may_be_in_the_clients_file("another hash"));
         std::fs::write(&file, "fake").unwrap();
         assert!(rotation.may_be_in_the_clients_file("another hash"));
@@ -1022,8 +1055,15 @@ mod tests {
             today: day(25),
         };
         let mut rotated = Rotated::default();
-        let mut rotation =
-            Rotation::check(&users, &unwritable, "hades", "laptop", Some(&credentials)).unwrap();
+        let mut rotation = Rotation::check(
+            &users,
+            &unwritable,
+            "hades",
+            "laptop",
+            false,
+            Some(&credentials),
+        )
+        .unwrap();
         let none: Option<&crate::commands::user_arango::testing::Counted<FakeArango>> = None;
         let m = format!("{:#}", rotation.run(none, &mut rotated).await.unwrap_err());
         std::fs::remove_file(&unwritable).unwrap();
@@ -1195,7 +1235,7 @@ mod tests {
             today: day(25),
         };
         let mut rotation =
-            Rotation::check(&users, &file, "hades", "laptop", Some(&credentials)).unwrap();
+            Rotation::check(&users, &file, "hades", "laptop", false, Some(&credentials)).unwrap();
         // After the check, so the write of the folder fails.
         std::fs::create_dir(&next).unwrap();
         let mut rotated = Rotated::default();
@@ -1241,7 +1281,7 @@ mod tests {
         };
         let mut rotated = Rotated::default();
         let mut rotation =
-            Rotation::check(&users, &file, "hades", "laptop", Some(&credentials)).unwrap();
+            Rotation::check(&users, &file, "hades", "laptop", false, Some(&credentials)).unwrap();
         rotation.run(Some(&fx.arango), &mut rotated).await.unwrap();
         drop(rotation);
         drop(users);
