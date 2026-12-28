@@ -437,7 +437,8 @@ pub async fn run(
                 Some(connect(config, common).await?)
             };
             let (file, service) = (&common.clients_file, &common.service_account);
-            let result = list(arango.as_ref(), &users, file, service).await;
+            let today = chrono::Utc::now().date_naive();
+            let result = list(arango.as_ref(), &users, file, service, today).await;
             let (success, report) = list_envelope(&result);
             let notices = list_notices(&report);
             output::print_output_with_success("user.list", report, &format, success);
@@ -1045,10 +1046,16 @@ pub(crate) mod testing {
             (rotated, result)
         }
 
+        /// On the day that the tests issue their certificates.
         pub(crate) async fn list(&self) -> Result<(Value, bool)> {
+            self.list_on(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap())
+                .await
+        }
+
+        pub(crate) async fn list_on(&self, today: NaiveDate) -> Result<(Value, bool)> {
             let users = UsersDir::read_only(&self.users_dir()).unwrap();
             let file = self.clients_file();
-            list(Some(&self.arango), &users, &file, &self.service).await
+            list(Some(&self.arango), &users, &file, &self.service, today).await
         }
 
         /// An entry as an operator writes one by hand.
