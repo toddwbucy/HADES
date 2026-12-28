@@ -91,7 +91,7 @@ pub struct Walk {
     /// to hide something.
     pub rules_left_out: u64,
     /// What the person must know about their rule files, at most
-    /// [`MAX_NOTICES`]. It never leaves the machine: Task 9 prints it on the
+    /// [`MAX_NOTICES`]. It never leaves the machine: `report.rs` prints it on the
     /// person's own screen before anything is sent, and never puts it in a
     /// request.
     pub notices: Vec<Notice>,
@@ -192,6 +192,14 @@ pub fn walk(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
     let global = global_rules(home.as_deref(), xdg.as_deref(), config.as_deref())?;
     let mark = &mut |root: &Path| settings.check_folders(root);
     walk_with(root, settings, global, &mut open_ignore_file, mark)
+}
+
+/// [`walk()`] without git's configuration, which a test must not read from the
+/// machine it runs on.
+#[cfg(test)]
+pub(super) fn walk_for_tests(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
+    let mark = &mut |root: &Path| settings.check_folders(root);
+    walk_with(root, settings, Global::none(), &mut open_ignore_file, mark)
 }
 
 /// Opens one ignore file. A parameter of the walk, so that a test sees every
@@ -946,7 +954,7 @@ mod tests {
     /// global git ignore file left out. So no test reads `HOME` or a file
     /// outside its temporary folder.
     fn try_map(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
-        walk_from(root, settings, Global::none())
+        walk_for_tests(root, settings)
     }
 
     fn walk_from(root: &Path, settings: &Settings, global: Global) -> anyhow::Result<Walk> {

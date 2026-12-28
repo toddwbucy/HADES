@@ -1,0 +1,967 @@
+//! The comparison of a walk with the stored map (g13 step 1, design section 1).
+//!
+//! A row's place is the key of its folder and its name. So the comparison goes
+//! from the home folder down and builds no path.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use serde_json::Value;
+
+use super::walk::{Entry, Kind, Walk};
+use super::wire::{
+    ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
+};
+
+/// What makes the stored map the same as the walk.
+#[derive(Debug)]
+pub struct Plan {
+    /// In an order in which every first part of it leaves a valid map.
+    pub ops: Vec<Value>,
+    /// How many rows are present once all of it is applied.
+    pub present_after: u64,
+}
+
+/// Two walked folders are one folder on disk.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WalkChanged;
+
+impl fmt::Display for WalkChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "one folder was met at two places, so nothing was sent. Either the tree changed \
+             during the walk, and another run is right, or the folder is mounted at both \
+             places, and one of them has to be unmounted",
+        )
+    }
+}
+
+impl std::error::Error for WalkChanged {}
+
+/// Device, inode and birth time. They prove a move on one machine.
+type Identity<'a> = (u64, u64, Option<&'a str>);
+
+fn walked(entry: &Entry) -> Identity<'_> {
+    (entry.dev, entry.ino, entry.btime.as_deref())
+}
+
+/// `None` for a row whose numbers are none, which then never moves.
+fn stored_identity(row: &StoredRow) -> Option<Identity<'_>> {
+    let (dev, ino) = (row.dev.parse().ok()?, row.ino.parse().ok()?);
+    Some((dev, ino, row.btime.as_deref()))
+}
+
+/// How a walked entry gets its row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// The row at the same place.
+    Same(usize),
+    /// A gone row whose last place this is.
+    Back(usize),
+    /// A row from another place.
+    Moved(usize),
+    New,
+}
+
+/// The rows by place and by identity, and what the comparison has settled.
+struct Rows<'a> {
+    rows: &'a [StoredRow],
+    by_key: HashMap<&'a str, usize>,
+    present: HashMap<(&'a str, &'a str, RowKind), usize>,
+    /// `None` when more than one gone row has the place.
+    gone: HashMap<(&'a str, &'a str, RowKind), Option<usize>>,
+    /// Of the present rows, with how many share the identity.
+    identities: HashMap<Identity<'a>, (usize, usize)>,
+    matched: Vec<bool>,
+    /// The rows that something of the other kind took the place of.
+    replaced: HashSet<usize>,
+}
+
+impl<'a> Rows<'a> {
+    fn new(rows: &'a [StoredRow]) -> Self {
+        let mut index = Self {
+            rows,
+            by_key: HashMap::with_capacity(rows.len()),
+            present: HashMap::with_capacity(rows.len()),
+            gone: HashMap::new(),
+            identities: HashMap::with_capacity(rows.len()),
+            matched: vec![false; rows.len()],
+            replaced: HashSet::new(),
+        };
+        for (at, row) in rows.iter().enumerate() {
+            index.by_key.insert(&row.key, at);
+            let place = (row.parent.as_str(), row.name.as_str(), row.kind);
+            if row.present {
+                index.present.insert(place, at);
+                if let Some(identity) = stored_identity(row) {
+                    index.identities.entry(identity).or_insert((at, 0)).1 += 1;
+                }
+            } else {
+                let only = index.gone.entry(place).or_insert(Some(at));
+                if *only != Some(at) {
+                    *only = None;
+                }
+            }
+        }
+        index
+    }
+
+    /// The row at the place of `entry`. One of the other kind there is marked
+    /// as replaced.
+    fn at_place(&mut self, parent: &str, entry: &Entry) -> Option<Match> {
+        let kind = RowKind::of(entry);
+        let other = match kind {
+            RowKind::Folder => RowKind::File,
+            RowKind::File => RowKind::Folder,
+        };
+        if let Some(&at) = self.present.get(&(parent, entry.name.as_str(), other)) {
+            // It may have moved away from here already, as a folder one level
+            // up or higher.
+            if !self.matched[at] {
+                self.replaced.insert(at);
+            }
+        }
+        let place = (parent, entry.name.as_str(), kind);
+        // A folder that has moved away left its place to this one.
+        let same = self.present.get(&place).filter(|at| !self.matched[**at]);
+        let found = match (same, self.gone.get(&place)) {
+            (Some(at), _) => Match::Same(*at),
+            (None, Some(Some(at))) => Match::Back(*at),
+            _ => return None,
+        };
+        self.take(found);
+        Some(found)
+    }
+
+    /// The present row that is the same file or folder at another place.
+    fn moved(&mut self, entry: &Entry, walk: &HashMap<Identity<'_>, usize>) -> Option<Match> {
+        let identity = walked(entry);
+        let &(at, count) = self.identities.get(&identity)?;
+        let row = &self.rows[at];
+        let certain = match &entry.kind {
+            Kind::Folder { .. } => entry.btime.is_some(),
+            Kind::File { size, mtime, .. } => {
+                entry.btime.is_some()
+                    || (row.size == Some(*size) && row.mtime.as_ref() == Some(mtime))
+            }
+        };
+        let alone = count == 1 && walk.get(&identity) == Some(&1);
+        if !certain
+            || !alone
+            || row.kind != RowKind::of(entry)
+            || self.matched[at]
+            || self.below_replaced(at)
+        {
+            return None;
+        }
+        self.take(Match::Moved(at));
+        Some(Match::Moved(at))
+    }
+
+    fn take(&mut self, found: Match) {
+        if let Match::Same(at) | Match::Back(at) | Match::Moved(at) = found {
+            self.matched[at] = true;
+        }
+    }
+
+    /// Whether the row, or a folder above it, had its place taken by the other
+    /// kind. A folder that is matched is out of that, with all it holds.
+    fn below_replaced(&self, row: usize) -> bool {
+        let mut at = row;
+        // A map with a ring in it is not walked for ever.
+        for _ in 0..=self.rows.len() {
+            if self.replaced.contains(&at) {
+                return true;
+            }
+            match self.by_key.get(self.rows[at].parent.as_str()) {
+                Some(&above) if !self.matched[above] => at = above,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// How many folders are above each row, for the rows of `of`.
+    fn depths(&self, of: &[usize]) -> HashMap<usize, usize> {
+        let mut depths: HashMap<usize, usize> = HashMap::new();
+        for &row in of {
+            let mut way = Vec::new();
+            let mut at = Some(row);
+            let mut depth = 0;
+            while let Some(row) = at {
+                if let Some(known) = depths.get(&row) {
+                    depth = known + 1;
+                    break;
+                }
+                if way.len() > self.rows.len() {
+                    break;
+                }
+                way.push(row);
+                at = self.by_key.get(self.rows[row].parent.as_str()).copied();
+            }
+            for row in way.into_iter().rev() {
+                depths.insert(row, depth);
+                depth += 1;
+            }
+        }
+        depths
+    }
+}
+
+/// The ops that take `stored` to `walk`. The same two always give the same
+/// ops, but for the keys that `new_key` draws.
+pub fn diff(
+    walk: &Walk,
+    stored: &Stored,
+    new_key: &mut dyn FnMut() -> String,
+) -> Result<Plan, WalkChanged> {
+    let entries = &walk.entries;
+    let mut identities: HashMap<Identity<'_>, usize> = HashMap::with_capacity(entries.len());
+    let mut folders = HashSet::new();
+    for entry in entries {
+        *identities.entry(walked(entry)).or_default() += 1;
+        let folder = matches!(entry.kind, Kind::Folder { .. });
+        if folder && !folders.insert((entry.dev, entry.ino)) {
+            return Err(WalkChanged);
+        }
+    }
+
+    let mut rows = Rows::new(&stored.rows);
+    let mut keys = vec![String::new(); entries.len()];
+    let mut matches = vec![Match::New; entries.len()];
+    if let Some(root) = keys.first_mut() {
+        *root = ROOT_KEY.to_owned();
+    }
+
+    // Folders from the top down. A whole depth is looked at by place first, the
+    // files too, because a file can have taken the place of a folder.
+    let depths = by_depth(entries);
+    for level in &depths {
+        let mut open = Vec::new();
+        for &at in level {
+            let Some(parent) = entries[at].parent else {
+                continue;
+            };
+            match rows.at_place(&keys[parent], &entries[at]) {
+                Some(found) => matches[at] = found,
+                None => open.push(at),
+            }
+        }
+        for at in open {
+            if matches!(entries[at].kind, Kind::Folder { .. })
+                && let Some(found) = rows.moved(&entries[at], &identities)
+            {
+                matches[at] = found;
+            }
+        }
+        for &at in level {
+            if entries[at].parent.is_some() {
+                keys[at] = match matches[at] {
+                    Match::Same(row) | Match::Back(row) | Match::Moved(row) => {
+                        stored.rows[row].key.clone()
+                    }
+                    Match::New => new_key(),
+                };
+            }
+        }
+    }
+    // Files by identity, now that every folder is settled and every file was
+    // compared by place. A key that was drawn for one is given up.
+    for &at in depths.iter().flatten() {
+        if matches[at] == Match::New
+            && matches!(entries[at].kind, Kind::File { .. })
+            && let Some(found @ Match::Moved(row)) = rows.moved(&entries[at], &identities)
+        {
+            matches[at] = found;
+            keys[at] = stored.rows[row].key.clone();
+        }
+    }
+    Ok(order(entries, stored, &rows, &matches, &keys, &depths))
+}
+
+/// The entries at each depth, in the byte order of their names.
+fn by_depth(entries: &[Entry]) -> Vec<Vec<usize>> {
+    let mut depth = vec![0; entries.len()];
+    let mut depths: Vec<Vec<usize>> = Vec::new();
+    for (at, entry) in entries.iter().enumerate() {
+        if let Some(parent) = entry.parent {
+            depth[at] = depth[parent] + 1;
+        }
+        if depths.len() <= depth[at] {
+            depths.resize_with(depth[at] + 1, Vec::new);
+        }
+        depths[depth[at]].push(at);
+    }
+    for level in &mut depths {
+        // Stable, so equal names keep the order of the walk.
+        level.sort_by(|a, b| entries[*a].name.as_bytes().cmp(entries[*b].name.as_bytes()));
+    }
+    depths
+}
+
+/// Puts the ops in an order in which each finds its place free and its parent
+/// open, so a run that is cut short leaves a valid map for the next one.
+fn order(
+    entries: &[Entry],
+    stored: &Stored,
+    rows: &Rows<'_>,
+    matches: &[Match],
+    keys: &[String],
+    depths: &[Vec<usize>],
+) -> Plan {
+    let mut ops = Vec::new();
+    let mut added = 0;
+
+    let mut left: Vec<usize> = (0..stored.rows.len())
+        .filter(|row| stored.rows[*row].present && !rows.matched[*row])
+        .collect();
+    let below = rows.depths(&left);
+    left.sort_by_key(|row| (std::cmp::Reverse(below[row]), *row));
+    let goes = |ops: &mut Vec<Value>, some: &dyn Fn(usize) -> bool| {
+        for &row in left.iter().filter(|row| some(**row)) {
+            ops.push(gone_op(&stored.rows[row].key));
+        }
+    };
+    let replaced: Vec<bool> = (0..stored.rows.len())
+        .map(|row| stored.rows[row].present && !rows.matched[row] && rows.below_replaced(row))
+        .collect();
+    let file_replaced =
+        |row: usize| stored.rows[row].kind == RowKind::File && rows.replaced.contains(&row);
+
+    // 1. A file whose place a folder takes. Nothing has to leave it first.
+    goes(&mut ops, &file_replaced);
+
+    let mut closing = Vec::new();
+    let mut settle = |ops: &mut Vec<Value>, kind: RowKind| {
+        for &at in depths.iter().flatten() {
+            let entry = &entries[at];
+            let Some(parent) = entry.parent.filter(|_| RowKind::of(entry) == kind) else {
+                continue;
+            };
+            let (key, parent) = (keys[at].as_str(), keys[parent].as_str());
+            let row = match matches[at] {
+                Match::New => {
+                    ops.push(add_op(key, parent, entry));
+                    added += 1;
+                    continue;
+                }
+                Match::Back(_) => {
+                    ops.push(back_op(key, entry));
+                    added += 1;
+                    continue;
+                }
+                Match::Moved(row) => {
+                    ops.push(move_op(key, parent, &entry.name));
+                    row
+                }
+                Match::Same(row) => row,
+            };
+            if !stored.rows[row].is_as(entry) {
+                let change = change_op(key, entry);
+                match entry.kind {
+                    Kind::Folder {
+                        closed: Some(_), ..
+                    } => closing.push(change),
+                    _ => ops.push(change),
+                }
+            }
+        }
+    };
+    // 2. Folders, a parent before what it holds. They come before the files, so
+    //    a folder can leave one that is gone or that a file takes the place of.
+    settle(&mut ops, RowKind::Folder);
+    // 3. A folder whose place a file takes, with all it still holds.
+    goes(&mut ops, &|row| replaced[row] && !file_replaced(row));
+    // 4. Files.
+    settle(&mut ops, RowKind::File);
+    // 5. Everything else that is gone, the deepest first.
+    goes(&mut ops, &|row| !replaced[row]);
+    // 6. Folders that are closed now. The backend closes only an empty one.
+    ops.append(&mut closing);
+
+    let before = stored.rows.iter().filter(|row| row.present).count();
+    Plan {
+        ops,
+        present_after: (before - left.len() + added) as u64,
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::model::Model;
+    use super::super::walk::Skipped;
+    use super::*;
+
+    pub fn walk_of(entries: Vec<Entry>) -> Walk {
+        Walk {
+            entries,
+            skipped: Skipped::default(),
+            rules_left_out: 0,
+            notices: Vec::new(),
+            notices_left_out: 0,
+        }
+    }
+
+    /// Keys in the order they are drawn, starting from `from`.
+    fn keys_from(from: u128) -> impl FnMut() -> String {
+        let mut next = from;
+        move || {
+            next += 1;
+            format!("{next:032x}")
+        }
+    }
+
+    /// A tree that a test builds by path. An inode of its own is a file's or
+    /// folder's identity, and its birth time follows from it.
+    #[derive(Clone)]
+    struct Tree(Vec<(String, Entry)>);
+
+    impl Tree {
+        fn new() -> Self {
+            let root = Entry {
+                parent: None,
+                name: String::new(),
+                dev: 1,
+                ino: 1,
+                btime: Some(time(1)),
+                kind: FOLDER,
+            };
+            Self(vec![(String::new(), root)])
+        }
+
+        fn put(mut self, path: &str, ino: u64, kind: Kind) -> Self {
+            let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent = self.0.iter().position(|(path, _)| path == above);
+            let entry = Entry {
+                parent: Some(parent.unwrap_or_else(|| panic!("no folder {above}"))),
+                name: name.to_owned(),
+                dev: 1,
+                ino,
+                btime: Some(time(ino)),
+                kind,
+            };
+            self.0.push((path.to_owned(), entry));
+            self
+        }
+
+        fn folder(self, path: &str, ino: u64) -> Self {
+            self.put(path, ino, FOLDER)
+        }
+
+        fn closed(self, path: &str, ino: u64) -> Self {
+            let closed = Some("settings");
+            self.put(
+                path,
+                ino,
+                Kind::Folder {
+                    closed,
+                    repo: false,
+                },
+            )
+        }
+
+        fn file(self, path: &str, ino: u64) -> Self {
+            self.put(path, ino, file(1))
+        }
+
+        fn edit(mut self, path: &str, change: impl FnOnce(&mut Entry)) -> Self {
+            let found = self.0.iter_mut().find(|(at, _)| at == path).unwrap();
+            change(&mut found.1);
+            self
+        }
+
+        fn walk(&self) -> Walk {
+            walk_of(self.0.iter().map(|(_, entry)| entry.clone()).collect())
+        }
+    }
+
+    const FOLDER: Kind = Kind::Folder {
+        closed: None,
+        repo: false,
+    };
+
+    fn file(size: u64) -> Kind {
+        Kind::File {
+            size,
+            mtime: time(size),
+            link: false,
+        }
+    }
+
+    fn time(n: u64) -> String {
+        format!("2026-12-24T10:11:12.{n:09}Z")
+    }
+
+    /// The map after a first run over this tree.
+    fn mapped(tree: &Tree) -> Model {
+        let mut model = Model::default();
+        run(&mut model, tree, 0);
+        model
+    }
+
+    /// Applies the plan one op at a time, so every first part of it is seen to
+    /// leave a map that the rules accept. Checks what the whole plan promises.
+    fn run(model: &mut Model, tree: &Tree, from: u128) -> Vec<Value> {
+        let walk = tree.walk();
+        let plan = diff(&walk, &model.stored(), &mut keys_from(from)).unwrap();
+        for op in &plan.ops {
+            let changed = model.apply(op).unwrap_or_else(|why| {
+                panic!("{op} was refused: {why}\nin {:#?}", plan.ops);
+            });
+            assert!(changed, "{op} had nothing to do");
+        }
+        assert_eq!(model.present() as u64, plan.present_after);
+        assert_eq!(plan.present_after, walk.entries.len() as u64 - 1);
+        assert_eq!(model.paths(), paths(tree));
+        let again = diff(&walk, &model.stored(), &mut keys_from(1 << 100)).unwrap();
+        assert!(again.ops.is_empty(), "a second run sends {:#?}", again.ops);
+        plan.ops
+    }
+
+    fn paths(tree: &Tree) -> Vec<String> {
+        let mut paths: Vec<String> = tree.0[1..].iter().map(|(path, _)| path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// The word of each op, and the path its key had before or has after.
+    fn told(ops: &[Value]) -> Vec<&str> {
+        ops.iter().map(|op| op["op"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn an_empty_map_gets_one_add_for_each_entry_parents_first() {
+        let tree = Tree::new()
+            .folder("b", 2)
+            .file("b/x", 3)
+            .folder("a", 4)
+            .closed("a/shut", 5);
+        let ops = run(&mut Model::default(), &tree, 0);
+        assert_eq!(told(&ops), ["add"; 4]);
+        let names: Vec<_> = ops.iter().map(|op| op["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a", "b", "shut", "x"]);
+        // The same two always give the same plan.
+        assert_eq!(ops, run(&mut Model::default(), &tree, 0));
+    }
+
+    #[test]
+    fn a_second_run_sends_nothing() {
+        // `run` checks it after every plan of these tests as well.
+        let tree = Tree::new().folder("a", 2).file("a/x", 3);
+        let mut model = mapped(&tree);
+        assert!(run(&mut model, &tree, 100).is_empty());
+    }
+
+    #[test]
+    fn an_edited_file_is_a_change() {
+        let tree = Tree::new().file("x", 2);
+        let mut model = mapped(&tree);
+        let key = model.key("x");
+        let ops = run(&mut model, &tree.edit("x", |x| x.kind = file(9)), 100);
+        assert_eq!(told(&ops), ["change"]);
+        assert_eq!(model.key("x"), key);
+    }
+
+    #[test]
+    fn a_deleted_file_is_gone() {
+        let mut model = mapped(&Tree::new().file("x", 2).file("y", 3));
+        assert_eq!(
+            told(&run(&mut model, &Tree::new().file("y", 3), 100)),
+            ["gone"]
+        );
+    }
+
+    #[test]
+    fn a_renamed_file_is_a_move_and_keeps_its_key() {
+        let mut model = mapped(&Tree::new().file("x", 2));
+        let key = model.key("x");
+        let ops = run(&mut model, &Tree::new().file("y", 2), 100);
+        assert_eq!(told(&ops), ["move"]);
+        assert_eq!(model.key("y"), key);
+    }
+
+    #[test]
+    fn a_moved_folder_is_one_move_and_nothing_below_it_is_sent() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/b", 3)
+            .folder("a/b/c", 4)
+            .file("a/b/c/x", 5)
+            .folder("z", 6);
+        let after = Tree::new()
+            .folder("a", 2)
+            .folder("z", 6)
+            .folder("z/b", 3)
+            .folder("z/b/c", 4)
+            .file("z/b/c/x", 5);
+        let mut model = mapped(&before);
+        assert_eq!(told(&run(&mut model, &after, 100)), ["move"]);
+    }
+
+    /// The step's own check, without a server: a top folder is renamed, and the
+    /// next run sends one change however much is below it.
+    #[test]
+    fn a_renamed_top_folder_is_one_op() {
+        let tree = |top: &str| {
+            let mut entries = Tree::new().folder(top, 2).walk().entries;
+            for n in 0..20_000 {
+                entries.push(Entry {
+                    parent: Some(1),
+                    name: format!("f{n:05}"),
+                    dev: 1,
+                    ino: 10 + n,
+                    btime: Some(time(10 + n)),
+                    kind: file(1),
+                });
+            }
+            walk_of(entries)
+        };
+        let mut model = Model::default();
+        let first = diff(&tree("old"), &model.stored(), &mut keys_from(0)).unwrap();
+        for op in &first.ops {
+            model.apply(op).unwrap();
+        }
+        let plan = diff(&tree("new"), &model.stored(), &mut keys_from(1 << 100)).unwrap();
+        assert_eq!(told(&plan.ops), ["move"]);
+        assert_eq!(plan.present_after, 20_001);
+    }
+
+    #[test]
+    fn what_is_inside_a_moved_folder_is_matched_by_its_key() {
+        let mut model = mapped(&Tree::new().folder("a", 2).file("a/x", 3).file("a/y", 4));
+        let after = Tree::new()
+            .folder("b", 2)
+            .file("b/x", 3)
+            .file("b/y", 4)
+            .edit("b/x", |x| x.kind = file(9));
+        assert_eq!(told(&run(&mut model, &after, 100)), ["move", "change"]);
+    }
+
+    #[test]
+    fn a_moved_and_edited_file_keeps_its_key() {
+        let mut model = mapped(&Tree::new().file("x", 2));
+        let key = model.key("x");
+        let after = Tree::new().file("y", 2).edit("y", |y| y.kind = file(9));
+        assert_eq!(told(&run(&mut model, &after, 100)), ["move", "change"]);
+        assert_eq!(model.key("y"), key);
+    }
+
+    #[test]
+    fn a_file_saved_by_moving_the_old_one_aside_keeps_its_key() {
+        let mut model = mapped(&Tree::new().file("a.pdf", 5));
+        let key = model.key("a.pdf");
+        let after = Tree::new().file("a.pdf", 9).file("a.pdf.bak", 5);
+        assert_eq!(told(&run(&mut model, &after, 100)), ["change", "add"]);
+        assert_eq!(model.key("a.pdf"), key);
+    }
+
+    #[test]
+    fn a_file_moved_out_of_a_deleted_folder_keeps_its_key() {
+        let mut model = mapped(&Tree::new().folder("a", 2).file("a/x", 3));
+        let key = model.key("a/x");
+        let ops = run(&mut model, &Tree::new().file("x", 3), 100);
+        assert_eq!(told(&ops), ["move", "gone"]);
+        assert_eq!(model.key("x"), key);
+    }
+
+    #[test]
+    fn a_file_moved_into_a_new_folder_follows_that_folders_add() {
+        let mut model = mapped(&Tree::new().file("x", 3));
+        let ops = run(&mut model, &Tree::new().folder("z", 2).file("z/x", 3), 100);
+        assert_eq!(told(&ops), ["add", "move"]);
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_folder_of_the_same_name_is_gone_then_add() {
+        let mut model = mapped(&Tree::new().file("x", 3));
+        let after = Tree::new().folder("x", 4).file("x/y", 5);
+        assert_eq!(told(&run(&mut model, &after, 100)), ["gone", "add", "add"]);
+    }
+
+    /// The moves out of it come before the folder is gone, and the file comes
+    /// after it.
+    #[test]
+    fn a_folder_replaced_by_a_file_lets_its_folders_leave_first() {
+        let before = Tree::new()
+            .folder("m", 2)
+            .folder("m/z", 3)
+            .folder("m/z/y", 4)
+            .file("m/z/y/f", 5)
+            .file("m/z/old", 6);
+        let after = Tree::new()
+            .folder("m", 2)
+            .file("m/z", 7)
+            .folder("y", 4)
+            .file("y/f", 5);
+        let ops = run(&mut mapped(&before), &after, 100);
+        assert_eq!(told(&ops), ["move", "gone", "gone", "add"]);
+    }
+
+    /// A file of the replaced folder is never matched. Here it took the
+    /// folder's own place, and neither could go first.
+    #[test]
+    fn a_file_that_took_the_place_of_its_own_folder_is_new() {
+        let mut model = mapped(&Tree::new().folder("z", 2).file("z/x", 3));
+        let ops = run(&mut model, &Tree::new().file("z", 3), 100);
+        assert_eq!(told(&ops), ["gone", "gone", "add"]);
+    }
+
+    #[test]
+    fn a_gone_row_whose_place_fills_again_is_back() {
+        let tree = Tree::new().folder("a", 2).file("a/x", 3);
+        let mut model = mapped(&tree);
+        // Something was read from it, so its row is kept when it goes.
+        model.set_read("a/x");
+        let key = model.key("a/x");
+        run(&mut model, &Tree::new(), 100);
+        let after = Tree::new().folder("a", 8).file("a/x", 9);
+        assert_eq!(told(&run(&mut model, &after, 200)), ["back", "back"]);
+        assert_eq!(model.key("a/x"), key);
+    }
+
+    #[test]
+    fn two_gone_rows_at_one_place_are_an_add() {
+        let mut model = mapped(&Tree::new().file("x", 2));
+        model.set_read("x");
+        run(&mut model, &Tree::new(), 100);
+        model.copy_gone_row("x", "f".repeat(32));
+        let ops = run(&mut model, &Tree::new().file("x", 5), 200);
+        assert_eq!(told(&ops), ["add"]);
+    }
+
+    #[test]
+    fn two_hard_links_are_two_rows_and_never_a_move() {
+        let mut model = mapped(&Tree::new().file("x", 2));
+        let after = Tree::new().file("y", 2).file("z", 2);
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add", "add", "gone"]);
+        // One of the two goes, and the other is no move either.
+        let ops = run(&mut model, &Tree::new().file("w", 2), 200);
+        assert_eq!(told(&ops), ["add", "gone", "gone"]);
+    }
+
+    #[test]
+    fn a_reused_inode_with_another_birth_time_is_gone_and_add() {
+        let mut model = mapped(&Tree::new().file("x", 2));
+        let after = Tree::new()
+            .file("y", 2)
+            .edit("y", |y| y.btime = Some(time(77)));
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add", "gone"]);
+    }
+
+    #[test]
+    fn without_a_birth_time_a_file_needs_size_and_time_and_a_folder_never_moves() {
+        let no_birth = |tree: Tree, path| tree.edit(path, |entry| entry.btime = None);
+        let before = no_birth(Tree::new().file("x", 2), "x");
+        let same = no_birth(Tree::new().file("y", 2), "y");
+        assert_eq!(told(&run(&mut mapped(&before), &same, 100)), ["move"]);
+        let other = same.edit("y", |y| y.kind = file(9));
+        assert_eq!(
+            told(&run(&mut mapped(&before), &other, 100)),
+            ["add", "gone"]
+        );
+        let before = no_birth(Tree::new().folder("a", 2), "a");
+        let after = no_birth(Tree::new().folder("b", 2), "b");
+        assert_eq!(
+            told(&run(&mut mapped(&before), &after, 100)),
+            ["add", "gone"]
+        );
+    }
+
+    #[test]
+    fn two_folders_with_one_identity_stop_the_run() {
+        let walk = Tree::new().folder("a", 2).folder("b", 2).walk();
+        let result = diff(&walk, &Stored::default(), &mut keys_from(0));
+        assert_eq!(result.unwrap_err(), WalkChanged);
+    }
+
+    /// S21: the row of a folder that became private is taken off the map by the
+    /// next run, as for a folder that was deleted. The walk has no entry for it.
+    #[test]
+    fn a_folder_made_private_takes_its_rows_off_the_map() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("diary", 3)
+            .folder("diary/2026", 4)
+            .file("diary/2026/may", 5);
+        let mut model = mapped(&before);
+        let ops = run(&mut model, &Tree::new().folder("a", 2), 100);
+        assert_eq!(told(&ops), ["gone"; 3]);
+        // No row is kept, not even one that is gone.
+        let names: Vec<_> = model.stored().rows.into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["a"]);
+        for op in &ops {
+            assert_eq!(op.as_object().unwrap().len(), 2, "no name is sent: {op}");
+        }
+    }
+
+    /// The backend refuses to close a folder that still holds present rows.
+    #[test]
+    fn a_folder_that_is_closed_now_is_emptied_first() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .folder("a/b", 3)
+            .file("a/b/x", 4)
+            .file("a/keep", 5);
+        let after = Tree::new().closed("a", 2).file("keep", 5);
+        let mut model = mapped(&before);
+        let ops = run(&mut model, &after, 100);
+        assert_eq!(told(&ops), ["move", "gone", "gone", "change"]);
+        // And opened again: the change comes before what is inside.
+        let ops = run(&mut model, &before, 200);
+        assert_eq!(told(&ops), ["change", "add", "move", "add"]);
+    }
+
+    #[test]
+    fn two_folders_that_changed_places_with_what_holds_them() {
+        let before = Tree::new().folder("a", 2).folder("a/b", 3).file("a/b/x", 4);
+        let after = Tree::new().folder("b", 3).folder("b/a", 2).file("b/x", 4);
+        let ops = run(&mut mapped(&before), &after, 100);
+        assert_eq!(told(&ops), ["move", "move"]);
+    }
+
+    /// Random trees, each made from the one before by a few changes. [`run`]
+    /// applies each plan op by op to the backend's rules.
+    #[test]
+    fn every_prefix_of_the_ops_leaves_a_valid_map() {
+        let mut seed = 0x2026_1228_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for round in 0..400_u128 {
+            let mut model = Model::default();
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut next_ino = 2;
+            for step in 0..6_u128 {
+                for _ in 0..1 + random(6) {
+                    mutate(&mut nodes, &mut next_ino, &mut random);
+                }
+                let tree = tree_of(&nodes);
+                run(&mut model, &tree, (round + 1) * 1_000 * (step + 1));
+                if random(3) == 0 {
+                    model.set_read_at(random(8));
+                }
+            }
+        }
+    }
+
+    /// A folder or file of the random disk.
+    struct Node {
+        ino: u64,
+        /// The inode of its folder, 1 for the root.
+        parent: u64,
+        name: &'static str,
+        folder: bool,
+        closed: bool,
+        size: u64,
+    }
+
+    fn mutate(nodes: &mut Vec<Node>, ino: &mut u64, random: &mut impl FnMut(usize) -> usize) {
+        const NAMES: [&str; 4] = ["p", "q", "r", "s"];
+        let folders: Vec<u64> = std::iter::once(1)
+            .chain(nodes.iter().filter(|n| n.folder).map(|n| n.ino))
+            .collect();
+        let parent = folders[random(folders.len())];
+        let name = NAMES[random(NAMES.len())];
+        let what = random(6);
+        // Whatever holds the place makes room, with all it holds.
+        let clear = |nodes: &mut Vec<Node>, keep: u64| {
+            nodes.retain(|n| n.ino == keep || n.parent != parent || n.name != name);
+            loop {
+                let held: Vec<u64> = nodes.iter().map(|n| n.ino).chain([1]).collect();
+                let before = nodes.len();
+                nodes.retain(|n| held.contains(&n.parent));
+                if nodes.len() == before {
+                    return;
+                }
+            }
+        };
+        if what < 3 || nodes.is_empty() {
+            clear(nodes, 0);
+            if parent != 1 && !nodes.iter().any(|n| n.ino == parent) {
+                return;
+            }
+            *ino += 1;
+            nodes.push(Node {
+                ino: *ino,
+                parent,
+                name,
+                folder: random(2) == 0,
+                closed: false,
+                size: 1,
+            });
+            return;
+        }
+        let at = random(nodes.len());
+        match what {
+            3 => {
+                nodes[at].size += 1;
+                nodes[at].closed = !nodes[at].closed;
+            }
+            4 => {
+                nodes.remove(at);
+                let nowhere = |nodes: &mut Vec<Node>| {
+                    let held: Vec<u64> = nodes.iter().map(|n| n.ino).chain([1]).collect();
+                    let before = nodes.len();
+                    nodes.retain(|n| held.contains(&n.parent));
+                    nodes.len() != before
+                };
+                while nowhere(nodes) {}
+            }
+            _ => {
+                // A move, when it is not into itself and not onto what holds it.
+                let moved = nodes[at].ino;
+                let mut above = parent;
+                let mut chain = vec![above];
+                while above != 1 {
+                    above = nodes.iter().find(|n| n.ino == above).unwrap().parent;
+                    chain.push(above);
+                }
+                let holder = nodes
+                    .iter()
+                    .find(|n| n.parent == parent && n.name == name && n.ino != moved)
+                    .map(|n| n.ino);
+                let mut above = nodes[at].parent;
+                let mut own = vec![above];
+                while above != 1 {
+                    above = nodes.iter().find(|n| n.ino == above).unwrap().parent;
+                    own.push(above);
+                }
+                if chain.contains(&moved) || holder.is_some_and(|ino| own.contains(&ino)) {
+                    // `mv z/x z` is done in two steps: the file takes the place
+                    // of the folder that held it.
+                    return;
+                }
+                clear(nodes, moved);
+                if let Some(node) = nodes.iter_mut().find(|n| n.ino == moved) {
+                    (node.parent, node.name) = (parent, name);
+                }
+            }
+        }
+    }
+
+    /// The tree as a walk sees it: nothing below a closed folder.
+    fn tree_of(nodes: &[Node]) -> Tree {
+        let mut tree = Tree::new();
+        let mut open = vec![(1, String::new())];
+        while let Some((ino, path)) = open.pop() {
+            for node in nodes.iter().filter(|n| n.parent == ino) {
+                let at = match path.as_str() {
+                    "" => node.name.to_owned(),
+                    path => format!("{path}/{}", node.name),
+                };
+                tree = match (node.folder, node.closed) {
+                    (true, true) => tree.closed(&at, node.ino),
+                    (true, false) => {
+                        open.push((node.ino, at.clone()));
+                        tree.folder(&at, node.ino)
+                    }
+                    (false, _) => tree.put(&at, node.ino, file(node.size)),
+                };
+            }
+        }
+        tree
+    }
+}

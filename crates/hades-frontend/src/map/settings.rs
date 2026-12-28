@@ -73,7 +73,12 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
         Some((line, Doubt::Mark(mark))) => anyhow::bail!(
             "the settings file {at}: line {line} has a {mark} where a value begins, and \
              YAML would take the word behind it off the name. A name that begins with \
-             {mark} is written in quotes"
+             {mark} is written in quotes{}",
+            if mark == '*' {
+                ", with a backslash before it"
+            } else {
+                ""
+            }
         ),
         Some((line, Doubt::GoesOn)) => anyhow::bail!(
             "the settings file {at}: line {line} goes on from the line before it. Each \

@@ -1,0 +1,381 @@
+//! What `hades-viewer map` tells the person on stderr (g13 step 1).
+//!
+//! These lines are the command's own report and no log lines. None of them goes
+//! into a request, and none enters the summary on stdout.
+//!
+//! A private name is in one place only: the list of a dry run, on a terminal.
+//! Everywhere else stderr can be a file or a timer's log.
+
+use std::path::{Path, PathBuf};
+
+use super::run::{Ops, Summary, Walked};
+use super::settings::Settings;
+use super::walk::{Kind, Notice, NoticeKind, Walk, Why};
+
+/// Where the settings came from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Source {
+    Read(PathBuf),
+    /// No flag named a file, and there is none at the default place.
+    Absent(PathBuf),
+}
+
+/// What is told before anything is sent: which settings are in force, what the
+/// walk met, and every rule file that the person has to know about.
+pub fn before_sending(source: &Source, settings: &Settings, walk: &Walk) -> Vec<String> {
+    let mut lines = Vec::new();
+    let lists = [&settings.private, &settings.closed, &settings.open].map(Vec::len);
+    match source {
+        Source::Absent(path) => {
+            lines.push(format!("Settings: no file at {}.", plain_path(path)));
+            lines.push("  No folder is private, and none is closed or opened by you.".into());
+        }
+        Source::Read(path) => {
+            lines.push(format!("Settings: read from {}.", plain_path(path)));
+            lines.push(if lists == [0; 3] {
+                "  The file lists nothing: no folder is private, and none is closed or opened \
+                 by you."
+                    .into()
+            } else {
+                let [private, closed, open] = lists;
+                format!("  Entries: {private} private, {closed} closed, {open} open.")
+            });
+        }
+    }
+
+    let walked = Walked::of(walk);
+    lines.push(format!(
+        "Walked: {} ({} closed), {} ({}).",
+        count(walked.folders, "folder"),
+        walked.closed,
+        count(walked.files, "file"),
+        count(walked.links, "link"),
+    ));
+    let skipped = &walk.skipped;
+    for (number, what) in [
+        (skipped.not_utf8, "a name that is not UTF-8"),
+        (skipped.name_too_long, "a name of more than 255 bytes"),
+        (skipped.special, "neither a file, a folder nor a link"),
+        (skipped.vanished, "gone before it was read"),
+    ] {
+        if number > 0 {
+            lines.push(format!("  Not on the map: {number}, {what}."));
+        }
+    }
+
+    if !walk.notices.is_empty() {
+        lines.push("Rule files that do not do what they may be meant to do:".into());
+        lines.extend(walk.notices.iter().map(notice));
+    }
+    if walk.notices_left_out > 0 {
+        lines.push(format!("  And {} more.", walk.notices_left_out));
+    }
+    if walk.rules_left_out > 0 {
+        lines.push(format!(
+            "  Lines not read as a rule: {}. What must not be sent goes under private in the \
+             settings.",
+            walk.rules_left_out
+        ));
+    }
+    lines
+}
+
+fn notice(notice: &Notice) -> String {
+    let place = plain(&notice.place);
+    let line = notice
+        .line
+        .map_or(String::new(), |line| format!(", line {line}"));
+    let text = match notice.kind {
+        NoticeKind::LineLeftOut => "not read as a rule, so it hides nothing",
+        NoticeKind::GitignoreOutsideRepository => "lies in no repository, so it hides nothing",
+        NoticeKind::IncludeNotFollowed => "includes other files, and those are not read",
+        NoticeKind::EntryRefused => {
+            "may not be looked at, so the folder that holds it is closed. List it under private \
+             to map the rest"
+        }
+        NoticeKind::FolderClosed(why) => match why {
+            Why::Link => "is a link, so the folder that holds it is closed",
+            Why::NotAFile => "is no regular file, so the folder that holds it is closed",
+            Why::TooLarge => "is too large, so the folder that holds it is closed",
+            Why::CannotBeRead => "cannot be read, so the folder that holds it is closed",
+            Why::LineNotParsed => {
+                "it is not certain what this line hides, so the folder that holds the file is \
+                 closed"
+            }
+        },
+    };
+    format!("  {place}{line}: {text}.")
+}
+
+/// The list of a dry run: each folder directly in the mapped one, and what a
+/// run sends of it. The private folders follow, by name only when `terminal`
+/// says that a person reads it and no file does.
+pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> {
+    let entries = &walk.entries;
+    // What is below each folder of the first level. A parent comes first.
+    let mut top = vec![0; entries.len()];
+    let mut below = vec![(0_u64, 0_u64); entries.len()];
+    let mut names = Vec::new();
+    let mut files = 0;
+    for (at, entry) in entries.iter().enumerate() {
+        let Some(parent) = entry.parent else {
+            continue;
+        };
+        let folder = matches!(entry.kind, Kind::Folder { .. });
+        if parent == 0 {
+            top[at] = at;
+            match folder {
+                true => names.push(at),
+                false => files += 1,
+            }
+            continue;
+        }
+        top[at] = top[parent];
+        let (folders, files) = &mut below[top[at]];
+        *(if folder { folders } else { files }) += 1;
+    }
+
+    let mut rows = Vec::new();
+    for at in names {
+        let Kind::Folder { closed, .. } = entries[at].kind else {
+            continue;
+        };
+        let (folders, files) = below[at];
+        let (word, what) = match closed {
+            None => (
+                "open",
+                format!(
+                    "its name, and {} and {} below it",
+                    count(folders, "folder"),
+                    count(files, "file")
+                ),
+            ),
+            Some(reason) => ("closed", format!("its name only: {}", in_words(reason))),
+        };
+        rows.push((word, plain(&entries[at].name), what));
+    }
+    const PRIVATE: &str = "nothing, not even its name";
+    match terminal {
+        true => {
+            let private = settings.private.iter();
+            rows.extend(private.map(|path| ("private", plain(path), PRIVATE.to_owned())));
+        }
+        false if settings.private.is_empty() => {}
+        false => rows.push((
+            "private",
+            format!("({} listed)", settings.private.len()),
+            format!("{PRIVATE}. The names are shown on a terminal only"),
+        )),
+    }
+
+    let width = rows
+        .iter()
+        .map(|(_, name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0)
+        // One long name must not push every other line off the screen.
+        .min(40);
+    let mut lines = vec!["What a run sends of each folder directly in the mapped one:".to_owned()];
+    for (word, name, what) in rows {
+        lines.push(format!("  {word:<8} {name:<width$}  {what}"));
+    }
+    lines.push(format!(
+        "  And the names of {} directly in it.",
+        count(files, "file")
+    ));
+    lines.push(
+        "With a name go its size, its times and its device and inode numbers. No file content \
+         is sent."
+            .into(),
+    );
+    lines
+}
+
+/// What a dry run found when it compared the walk with the stored map.
+pub fn compared(summary: &Summary) -> Option<String> {
+    let Ops {
+        add,
+        moves,
+        change,
+        gone,
+        back,
+    } = summary.would_send.as_ref()?;
+    Some(format!(
+        "Against the stored map ({} present, revision {}), a run would send {add} new, {moves} \
+         moved, {change} changed, {gone} gone and {back} returned. This was a dry run, and \
+         nothing was sent.",
+        summary.stored, summary.revision
+    ))
+}
+
+fn in_words(reason: &str) -> &str {
+    match reason {
+        "hidden" => "a hidden folder",
+        "skip_dir" => "a folder of build output or caches",
+        "ignored" => "an ignore rule matches it",
+        "other_filesystem" => "another file system is mounted there",
+        "unreadable" => "it, or a rule file in it, cannot be read",
+        "settings" => "closed in your settings",
+        other => other,
+    }
+}
+
+fn count(number: u64, what: &str) -> String {
+    match number {
+        1 => format!("1 {what}"),
+        _ => format!("{number} {what}s"),
+    }
+}
+
+fn plain_path(path: &Path) -> String {
+    plain(&path.to_string_lossy())
+}
+
+/// A name as it can be put on a terminal. A downloaded folder can hold one that
+/// moves the cursor or writes over the line above.
+pub fn plain(name: &str) -> String {
+    name.escape_debug()
+        .to_string()
+        .replace("\\'", "'")
+        .replace("\\\"", "\"")
+}
+
+/// Takes the path of every private folder out of a message. Git's
+/// configuration or the identity folder can lie in one, and an error about such
+/// a file names its path.
+pub fn without_private(message: &str, roots: &[&Path], settings: &Settings) -> String {
+    let mut message = message.to_owned();
+    for root in roots {
+        for entry in &settings.private {
+            let path = root.join(entry);
+            if let Some(path) = path.to_str() {
+                message = message.replace(path, "(a private folder)");
+            }
+        }
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::put;
+    use super::super::walk::walk_for_tests;
+    use super::*;
+
+    fn settings(private: &[&str], closed: &[&str]) -> Settings {
+        let list = |entries: &[&str]| entries.iter().map(|entry| entry.to_string()).collect();
+        Settings {
+            private: list(private),
+            closed: list(closed),
+            open: Vec::new(),
+        }
+    }
+
+    fn tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Documents/a.md", "");
+        put(root, "Documents/letters/b.md", "");
+        put(root, "Documents/papers/c.pdf", "");
+        put(root, "Diary/may.txt", "");
+        put(root, "Photos/1.jpg", "");
+        put(root, "build/out.o", "");
+        put(root, ".cache/x", "");
+        put(root, "notes.txt", "");
+        dir
+    }
+
+    #[test]
+    fn a_dry_run_lists_open_closed_and_private_folders() {
+        let dir = tree();
+        let settings = settings(&["Diary", "Documents/letters"], &["Photos"]);
+        let walk = walk_for_tests(dir.path(), &settings).unwrap();
+        assert_eq!(
+            folders(&settings, &walk, true),
+            [
+                "What a run sends of each folder directly in the mapped one:",
+                "  closed   .cache             its name only: a hidden folder",
+                "  open     Documents          its name, and 1 folder and 2 files below it",
+                "  closed   Photos             its name only: closed in your settings",
+                "  closed   build              its name only: a folder of build output or caches",
+                "  private  Diary              nothing, not even its name",
+                "  private  Documents/letters  nothing, not even its name",
+                "  And the names of 1 file directly in it.",
+                "With a name go its size, its times and its device and inode numbers. No file \
+                 content is sent.",
+            ]
+        );
+        // A file or a log gets no private name.
+        let lines = folders(&settings, &walk, false).join("\n");
+        assert!(!lines.contains("Diary") && !lines.contains("letters"));
+        assert!(lines.contains("private  (2 listed)"), "{lines}");
+    }
+
+    /// Rows S6 and S7: an empty settings file and a wrong default path are told.
+    #[test]
+    fn the_person_is_told_which_settings_were_read() {
+        let dir = tree();
+        let none = Settings::default();
+        let walk = walk_for_tests(dir.path(), &none).unwrap();
+        let first = |source: Source, settings: &Settings| {
+            before_sending(&source, settings, &walk)[..2].join("\n")
+        };
+        let at = || PathBuf::from("/home/reader/.config/hades/map.yaml");
+        assert_eq!(
+            first(Source::Absent(at()), &none),
+            "Settings: no file at /home/reader/.config/hades/map.yaml.\n  No folder is \
+             private, and none is closed or opened by you."
+        );
+        assert_eq!(
+            first(Source::Read(at()), &none),
+            "Settings: read from /home/reader/.config/hades/map.yaml.\n  The file lists \
+             nothing: no folder is private, and none is closed or opened by you."
+        );
+        let two = settings(&["Diary"], &["Photos"]);
+        let told = first(Source::Read(at()), &two);
+        assert!(told.ends_with("Entries: 1 private, 1 closed, 0 open."));
+        assert!(!told.contains("Diary"), "{told}");
+    }
+
+    #[test]
+    fn every_notice_is_told_without_the_text_of_a_line() {
+        let dir = tree();
+        put(dir.path(), "Documents/.gitignore", "x\n");
+        put(dir.path(), "Photos/.hadesignore", "./marker\n");
+        put(dir.path(), "proj/.ignore", "[z-a]marker\n");
+        let none = Settings::default();
+        let mut walk = walk_for_tests(dir.path(), &none).unwrap();
+        walk.notices_left_out = 3;
+        let source = Source::Absent("/none".into());
+        let lines = before_sending(&source, &none, &walk)[2..].join("\n");
+        assert_eq!(
+            lines,
+            "Walked: 8 folders (3 closed), 5 files (0 links).\n\
+             Rule files that do not do what they may be meant to do:\n  \
+             Documents/.gitignore: lies in no repository, so it hides nothing.\n  \
+             Photos/.hadesignore, line 1: it is not certain what this line hides, so the \
+             folder that holds the file is closed.\n  \
+             proj/.ignore, line 1: not read as a rule, so it hides nothing.\n  \
+             And 3 more.\n  \
+             Lines not read as a rule: 1. What must not be sent goes under private in the \
+             settings."
+        );
+    }
+
+    #[test]
+    fn a_name_cannot_write_to_the_terminal() {
+        assert_eq!(plain("caf\u{e9} Todd's \"x\""), "caf\u{e9} Todd's \"x\"");
+        assert_eq!(plain("a\u{1b}[2Kb\nc\u{202e}"), "a\\u{1b}[2Kb\\nc\\u{202e}");
+    }
+
+    #[test]
+    fn a_path_in_a_private_folder_is_taken_out_of_a_message() {
+        let settings = settings(&["Diary"], &[]);
+        let roots = [Path::new("/home/reader"), Path::new("/data/reader")];
+        let message = "/home/reader/Diary/ignore and /data/reader/Diary cannot be read";
+        assert_eq!(
+            without_private(message, &roots, &settings),
+            "(a private folder)/ignore and (a private folder) cannot be read"
+        );
+    }
+}

@@ -5,17 +5,117 @@
 //! file is opened for its content but the ignore files, the settings file and
 //! git's configuration files, because those decide what leaves the machine.
 
+mod diff;
+#[cfg(test)]
+mod model;
+mod report;
 mod rules;
+mod run;
 mod settings;
 mod walk;
+mod wire;
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+
+use crate::mcp_client::{McpClient, load_identity};
+use report::Source;
+use settings::{Settings, load_settings};
+
+/// The options of `hades-viewer map`. None of them takes a token or a key.
+#[derive(clap::Args)]
+pub struct MapArgs {
+    /// Address of the MCP endpoint, its path included.
+    // Its value is not shown in the help: a credential can be pasted into it.
+    #[arg(long, env = "HADES_MCP_ENDPOINT", hide_env_values = true)]
+    mcp_endpoint: String,
+    /// Folder that holds client.token and endpoint.crt.
+    #[arg(long, env = "HADES_IDENTITY_DIR", hide_env_values = true)]
+    identity_dir: PathBuf,
+    /// Folder to map (defaults to the home folder).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Settings file with the lists private, closed and open (defaults to
+    /// ~/.config/hades/map.yaml, which may be absent).
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Show what a run would send, and change nothing. It still reads the
+    /// stored map.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// Maps the home folder: one pass, and then it ends.
+///
+/// The person is told what is in force and what the walk met before the first
+/// connection. The summary goes to stdout as one JSON object.
+pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> {
+    let (source, settings) = find_settings(args.settings.as_deref(), home)?;
+    let root = home_root(args.root.as_deref(), home)?;
+    let real = root.canonicalize().unwrap_or_else(|_| root.clone());
+    // On every way out below, because an error can name a file that lies in a
+    // private folder, or a folder with a name that is made for a terminal.
+    let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
+    let told = mapped(&args, &source, &settings, &root, &safe).await;
+    told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
+}
+
+async fn mapped(
+    args: &MapArgs,
+    source: &Source,
+    settings: &Settings,
+    root: &Path,
+    safe: &dyn Fn(&str) -> String,
+) -> anyhow::Result<()> {
+    // Before the walk, so a missing token is told at once.
+    let identity = load_identity(&args.identity_dir)?;
+    let walk = walk::walk(root, settings)?;
+    for line in report::before_sending(source, settings, &walk) {
+        eprintln!("{}", safe(&line));
+    }
+    if args.dry_run {
+        let terminal = io::stderr().is_terminal();
+        for line in report::folders(settings, &walk, terminal) {
+            eprintln!("{line}");
+        }
+    }
+    let client = McpClient::connect(&args.mcp_endpoint, identity).await?;
+    eprintln!("Database: {}.", report::plain(client.database()));
+    let summary = run::run(&client, walk, args.dry_run).await?;
+    if let Some(line) = report::compared(&summary) {
+        eprintln!("{line}");
+    }
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
+/// The settings that are in force, and where they came from.
+///
+/// Only the default place may be empty. Whatever is there is read or stops the
+/// run, a link that leads nowhere among it.
+fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(Source, Settings)> {
+    if let Some(path) = flag {
+        return Ok((Source::Read(path.into()), load_settings(Some(path))?));
+    }
+    let home = home.filter(|home| !home.is_empty()).context(
+        "HOME is not set, so the settings file cannot be found. Name it with --settings",
+    )?;
+    let path = Path::new(home).join(".config/hades/map.yaml");
+    match path.symlink_metadata() {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok((Source::Absent(path), Settings::default()))
+        }
+        _ => {
+            let settings = load_settings(Some(&path))?;
+            Ok((Source::Read(path), settings))
+        }
+    }
+}
 
 /// Folder names that are closed wherever they are: the ingest walker's list,
 /// so the map and an ingest of one tree skip the same folders.
@@ -160,6 +260,37 @@ mod tests {
     #[test]
     fn the_skip_list_is_the_ingest_walkers() {
         assert_eq!(SKIP_DIRS, hades_core::ingest_routing::discovery::SKIP_DIRS);
+    }
+
+    /// Rows S6 and S7 of the review: what is in force is known to the person.
+    #[test]
+    fn the_default_settings_file_may_be_absent_and_nothing_else_may() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Some(dir.path().as_os_str());
+        let path = dir.path().join(".config/hades/map.yaml");
+        let (source, settings) = find_settings(None, home).unwrap();
+        assert_eq!(source, Source::Absent(path.clone()));
+        assert!(settings.private.is_empty());
+
+        testing::put(dir.path(), ".config/hades/map.yaml", "private: [diary]\n");
+        let (source, settings) = find_settings(None, home).unwrap();
+        assert_eq!(source, Source::Read(path.clone()));
+        assert_eq!(settings.private, ["diary"]);
+
+        // The flag wins, and the file that it names must be there.
+        testing::put(dir.path(), "other.yaml", "");
+        let other = dir.path().join("other.yaml");
+        let (source, settings) = find_settings(Some(&other), home).unwrap();
+        assert_eq!(source, Source::Read(other));
+        assert!(settings.private.is_empty());
+        assert!(find_settings(Some(&dir.path().join("missing")), home).is_err());
+
+        // A link that leads nowhere is no absent file.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        assert!(find_settings(None, home).is_err());
+        assert!(find_settings(None, None).is_err());
+        assert!(find_settings(None, Some(OsStr::new(""))).is_err());
     }
 
     #[test]
