@@ -154,11 +154,12 @@ class BackupUnitsTest(unittest.TestCase):
                 # A fixed message: a failure must not print the line.
                 self.assertFalse(re.search(r"PASSWORD=\s*\S", line), f"{name} line {number}")
 
-    def test_the_units_run_these_three_commands_and_nothing_else(self):
+    def test_the_units_run_these_four_commands_and_nothing_else(self):
         commands = [line for name in UNITS for line in lines(name) if line.startswith("Exec")]
         self.assertEqual(commands, ["ExecStart=/usr/local/bin/hades-backup run",
                                     "ExecStart=/usr/local/bin/hades-backup check",
-                                    "ExecStart=/usr/local/bin/hades-backup alert %i"])
+                                    "ExecStart=/usr/local/bin/hades-backup alert %i",
+                                    "ExecStart=/usr/local/bin/hades-backup-metrics"])
 
 
 if __name__ == "__main__":
