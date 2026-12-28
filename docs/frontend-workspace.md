@@ -96,17 +96,26 @@ A dry run connects to the endpoint too, because it reads the stored map.
 |---|---|
 | `--mcp-endpoint` | the endpoint's address, its path included. `HADES_MCP_ENDPOINT` gives it too |
 | `--identity-dir` | the folder with your token and the endpoint's certificate. `HADES_IDENTITY_DIR` gives it too |
-| `--root` | the folder to map. The default is the home folder |
-| `--settings` | the settings file. The default is `~/.config/hades/map.yaml`, which may be absent |
+| `--root` | the folder to map. The default is the home folder. A database holds one map, so another folder here **replaces** the map of the one before |
+| `--settings` | the settings file. The default is `~/.config/hades/map.yaml`, which may be absent. A file that this option names must be there |
 | `--dry-run` | show, and change nothing |
+| `--allow-large-removal` | go on when the run takes [more than half of the map](#when-a-run-stops) off it |
 
 No option and no variable takes a token or a key. The backend needs an entry with
 the tier `provision` and its own database account, and a database that holds the
 collections of `config/schemas/home.yaml`. See
 [MCP deployment](mcp-deployment.md#the-home-map).
 
-To map once a day, a timer of your system can start the same command. For cron, with
-the two variables set in the crontab: `0 7 * * * hades-viewer map`.
+To map once a day, a timer of your system can start the same command. Name the
+settings file there: the run then stops when the file is missing, and does not map
+with nothing private. For cron, with the two variables set in the crontab:
+
+```text
+0 7 * * * hades-viewer map --settings "$HOME/.config/hades/map.yaml"
+```
+
+The default place is always below `$HOME`. `XDG_CONFIG_HOME` is not followed for the
+settings file.
 
 ### What is private: the settings file
 
@@ -132,6 +141,10 @@ open:
 **Only `private` hides a name.** A closed, hidden, ignored or skipped folder is sent
 as one closed row with its own name and the reason.
 
+The file belongs to you or to root, and nobody else can write it (mode 0644 or
+stricter). Others may read it. An empty file and a list without a value stop the run.
+If no folder is private, write `private: []`.
+
 How an entry is written:
 
 - It is the path of one folder below the mapped folder, with `/` between the parts.
@@ -152,7 +165,7 @@ How an entry is written:
   in them hide other names. List the folder that holds the `.git`.
 - When a name exists in two Unicode forms on disk, an entry hides the one it spells.
 
-A message about an entry of `private` gives its number and not its name. A private
+A message about an entry gives its list and its number, and not its name. A private
 name is shown in one place: the list of a dry run on a terminal. When that output
 goes to a file, it gives the number of private folders only.
 
@@ -188,7 +201,8 @@ entry included. So can an operator with root on the backend host.
   `.config` is mapped too and shows nothing but `app`.
 - `__pycache__`, `node_modules`, `target`, `venv`, `dist` and `build` are closed.
 - A folder on another file system is closed. A btrfs subvolume counts as one.
-- A folder that cannot be read is closed.
+- A folder that cannot be read is closed. If the map holds something of it from an
+  earlier run, [that stays](#a-folder-that-cannot-be-read-this-time).
 - A link is one row and is not followed.
 - A name that is not UTF-8 or is longer than 255 bytes, a pipe, a socket and a
   device are counted and not mapped.
@@ -250,6 +264,17 @@ Where the map differs from git:
 As in git, `Secret/*` leaves `Secret` open and sends the names of the folders in it.
 `Secret/` closes it.
 
+### A folder that cannot be read this time
+
+A missing right, or a doubtful line in a `.hadesignore`, can keep a run out of a folder
+that an earlier run mapped. The map then keeps what it holds of that folder, nothing is
+sent about it, and a line on stderr says so. The next run that can read it brings it up
+to date. If the folder itself was renamed, its new name is sent.
+
+Privacy goes first. What the settings now list as private inside such a folder leaves
+the map all the same, and so does what is inside a folder that is closed now. The run
+decides that by the names in the map, because it cannot look into the folder.
+
 ### Files that the command opens
 
 The map needs names and metadata only. The command opens these files for their
@@ -276,7 +301,7 @@ A dry run adds the folders directly in the mapped folder:
 Settings: read from /home/reader/.config/hades/map.yaml.
   Entries: 2 private, 1 closed, 0 open.
 Walked: 8 folders (4 closed), 4 files (0 links).
-What a run sends of each folder directly in the mapped one:
+What the map holds of each top folder once a run is through:
   closed   .config            its name only: a hidden folder
   open     Documents          its name, and 1 folder and 2 files below it
   closed   Photos             its name only: closed in your settings
@@ -284,10 +309,16 @@ What a run sends of each folder directly in the mapped one:
   open     old                its name, and 1 folder and 0 files below it
   private  Diary              nothing, not even its name
   private  Documents/letters  nothing, not even its name
-  And the names of 1 file directly in it.
-With a name go its size, its times and its device and inode numbers. No file content is sent.
+  And the names of 1 file beside these folders.
+With each name the map holds size, times and the two numbers by which the disk knows the file. What is in a file is never sent.
 Database: laptop.
-Against the stored map (18 present, revision 1), a run would send 0 new, 0 moved, 1 changed, 6 gone and 0 returned. This was a dry run, and nothing was sent.
+The stored map holds 18 entries now. A run would make these changes to it:
+        0 new       not on the map yet
+        0 moved     renamed, or in another folder now
+        1 changed   edited, or closed or opened since
+        6 gone      taken off the map: no longer found, or no longer allowed on it
+        0 returned  was gone, and is there again
+This was a dry run. Nothing was sent, and no run changes a file on this computer.
 ```
 
 ### When a run stops
@@ -295,9 +326,18 @@ Against the stored map (18 present, revision 1), a run would send 0 new, 0 moved
 The exit code is 0 only when the run finished. A run that is cut short leaves a valid
 map, and the next run sends the rest.
 
+- **The run would take more than half of the entries off the map**, and at least five,
+  or the mapped folder is empty and the map is not. Likely causes are a disk or network
+  folder that is not mounted, a `--root` that is not the folder mapped before, or a large
+  folder that is now private, closed or ignored. Nothing is sent. Look with `--dry-run`,
+  which says that a real run would stop. If it is meant, add `--allow-large-removal`. A
+  wrong folder that holds half of the old map or more is not noticed.
+- **A folder of the map went away during the walk**, because it was moved, replaced or
+  deleted. Start the run again. A temporary folder that is not on the map stops nothing.
 - **The system refuses to show an entry**, for example another user's mount. In the
   mapped folder itself this stops the run, and the message names the entry. Deeper, it
-  closes the folder that holds the entry, and a notice says so. List the mount under
+  closes the folder that holds the entry, and a notice says so. What the map holds of that
+  folder stays as it is. List the mount under
   `private` to map the rest.
 - **A folder gives another error**, for example a dead mount or a path that is too
   long. The run stops, because a map without that folder would report as gone what is

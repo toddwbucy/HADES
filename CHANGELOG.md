@@ -34,10 +34,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - `hades-viewer map` (g13 step 1) walks the home folder, compares it with the stored
   map and sends the difference over MCP: names, sizes and times, and no file content.
-  A second run sends only what changed, and a renamed folder is one change. The
+  A second run sends only what changed, and a renamed folder is one change, also when a
+  link stays at its old place. A run that would take more than half of the map off it
+  stops before it sends anything, unless `--allow-large-removal` is given. A folder that
+  cannot be read this time keeps what the map holds of it. The
   settings file, `~/.config/hades/map.yaml` by default, lists folders as `private`
   (not even the name is sent), `closed` or `open`. It is the one place that promises
-  privacy, and an unclear line in it stops the run. `.hadesignore`, `.ignore` and
+  privacy, and an unclear line in it, an empty file, or a file that others can write
+  stops the run. `.hadesignore`, `.ignore` and
   git's ignore files hide things as well, as a help to keep noise out. A folder made
   private later is taken off the map by the next run. `--dry-run` lists what would be
   sent. The command reads its token and the endpoint's certificate from the identity
