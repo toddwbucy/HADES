@@ -187,8 +187,8 @@ SHA-256 of its bearer token. The file never holds a token, so a copy of it
 grants nothing.
 
 [`hades user`](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
-writes the entry of a client that has its own ArangoDB account. An entry
-without one is written by hand, as here.
+writes the entry of a client that has its own ArangoDB account, and the entry of an
+[agent](#agent-entries) of one. An entry of neither kind is written by hand, as here.
 
 ```yaml
 clients:
@@ -278,8 +278,9 @@ folder that holds it, or when the group or others can write either. So
 example above names, and leaves it as it is. The layout it takes is in
 [the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
 
-To revoke a user that has agents by hand, delete the entries of its agents too,
-or the daemon does not start ([Agent entries](#agent-entries)).
+`hades user remove` takes the entries of a user's agents out too. When you revoke a
+user by hand, delete them yourself, or the daemon does not start
+([Agent entries](#agent-entries)).
 
 #### Agent entries
 
@@ -302,8 +303,19 @@ clients:
 
 An agent has a name and a token of its own, and it may list a
 [certificate](#client-certificates) of its own. A user may have more than one
-agent. The order of the entries does not matter. No command adds an agent entry:
-write it by hand, with a token and a hash made as above, and restart the daemon.
+agent. The order of the entries does not matter.
+
+One command makes the entry and the agent's token, and one takes the entry out. Restart
+the daemon after each:
+
+```bash
+hades user agent add reader --of laptop --token-file ./reader.token
+hades user agent remove reader
+```
+
+`--identity-dir <folder>` in place of `--token-file` makes a certificate with the token.
+The steps, and what `hades user rotate`, `transfer`, `remove` and `list` do with agents,
+are in [the runbook](../deploy/systemd/README.md#an-agent-of-a-user).
 
 **An agent's calls log in to ArangoDB as its user**, whose account can write the
 whole database. So HADES's own checks are the only wall between an agent and its
@@ -346,8 +358,9 @@ Every workspace write is recorded with the name of the entry that made it, its r
 and the user it acts for, so `workspace_history` tells a user's own writes from
 those of each agent.
 
-**To remove an agent**, remove its entry and restart. **To remove a user**, remove
-its entry and the entry of every agent that names it, then restart. With an agent
+**To remove an agent**, use `hades user agent remove` and restart. **To remove a user**,
+use `hades user remove`, which takes the entries of its agents out as well, and restart.
+By hand, remove the user's entry and the entry of every agent that names it. With an agent
 entry left behind, its `agent_of` names no entry and the daemon does not start. Do
 not take only the `agent_of` line out of an entry: without it the entry is an
 ordinary client on the shared login, and its token still works. (With
@@ -509,7 +522,7 @@ of its agents (the daemon does not start while one is left), and restart, and
 HADES serves the database again to clients on the shared login if it is listed in
 `--mcp-dbs`, matches a prefix, is `HADES_DATABASE` or is another entry's
 `default_db`. Only the ArangoDB grant then stands. Give a client's database a name
-that is in none of those places. `hades user remove` removes the entry and leaves
+that is in none of those places. `hades user remove` removes these entries and leaves
 the database and that grant.
 
 #### What this does not cover
@@ -751,7 +764,8 @@ Each certificate signs itself. There is no certificate authority.
 
 For a client with its own ArangoDB account, `hades user add --identity-dir` and
 `hades user rotate --identity-dir` make the certificate, its key, a token and the
-identity folder below, and write the entry. The steps are in
+identity folder below, and write the entry. For an agent, `hades user agent add
+--identity-dir` and the same `rotate` do. The steps are in
 [the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
 
 For an entry that is written by hand, these commands make one for the entry
@@ -988,8 +1002,9 @@ opens the databases that login serves.
 #### Rotate or revoke
 
 For a client with an account, `hades user rotate --identity-dir` does steps 1 and 2
-in one save ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)).
-It refuses a new token alone for an entry that lists a certificate. To rotate by
+in one save ([the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)),
+and for an agent too. It refuses a new token alone for an entry that lists a certificate,
+and new credentials for a user that has agents, whose tokens would stay in force. To rotate by
 hand:
 
 1. Make a new certificate and a new token, in a new identity folder.

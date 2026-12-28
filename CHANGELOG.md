@@ -35,6 +35,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   A `hades` from before this change does not start with an `agent_of` in the
   clients file: remove the whole agent entry before a rollback. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades user agent add <name> --of <user>` and `hades user agent remove <name>` (g8)
+  make and remove the entry of a user's agent, with a token file or an identity folder
+  of its own. They need no root password. `hades user rotate` gives an agent new
+  credentials. It refuses new credentials for a user that has agents, and names them,
+  because their tokens would stay in force. `--password` alone is not refused.
+  `hades user remove` takes a user's agents out with it (`agents_removed`).
+  `hades user transfer` leaves each agent with its user, and reports which agents hold
+  no database now and which reach the moved one (`agents_without_database`,
+  `agents_with_access`). `hades user list` has the names in each user's `agents` and one
+  row for each agent in its own `agents`, and exits non-zero for an agent's certificate
+  past its stated end date. The runbook is in `deploy/systemd/README.md`.
 - `hades user` hands out client certificates (g9). `hades user add --identity-dir`
   makes a folder with a new token, a new certificate, its private key and a copy of the
   endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the
