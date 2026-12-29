@@ -140,7 +140,7 @@ mod home_read_outcomes {
                     .await
                     .unwrap();
             });
-            let embedder = Embedder::for_task("mixed").await;
+            let embedder = Embedder::for_task("pictures").await;
 
             let mut config = HadesConfig::default();
             let server = std::env::var("ARANGO_SOCKET").unwrap();
@@ -382,6 +382,12 @@ mod home_read_outcomes {
         code_id(&key(root), &names)
     }
 
+    /// A picture of 3 by 2 pixels.
+    fn picture() -> Vec<u8> {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGPgEomCIAY4CwAaVALRmygVXwAAAABJRU5ErkJggg==";
+        base64::engine::general_purpose::STANDARD.decode(png).unwrap()
+    }
+
     const A: &[u8] = b"def quartz_a():\n    return 'quartz'\n";
     const B: &[u8] = b"from a import quartz_a\nfrom c import opal_c\n\n\ndef use():\n    return quartz_a() + opal_c()\n";
     const C: &[u8] = b"def opal_c():\n    return 'opal'\n";
@@ -406,7 +412,7 @@ mod home_read_outcomes {
                 (11, &app, "b.py", B),
                 (12, &app, "Makefile", b"all:\n"),
                 (20, &papers, "notes.md", b"A note about sapphire."),
-                (21, &papers, "scan.png", b"\x89PNG\r\n\x1a\n\xff\xfe"),
+                (21, &papers, "scan.png", &picture()),
             ])
             .await;
             let told = home.read().await;

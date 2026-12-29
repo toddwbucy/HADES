@@ -72,6 +72,11 @@ impl Embedder {
         let hold_on = Arc::new(std::sync::Mutex::new(None::<String>));
         let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hold_request = hold.clone();
+        // `pictures` takes images too, and every task of a read and of a search.
+        let modalities: &[&str] = match expected_task {
+            "pictures" => &["text", "image"],
+            _ => &["text"],
+        };
         let (held_word, seen_texts) = (hold_on.clone(), texts.clone());
         let entered_request = entered.clone();
         let release_request = release.clone();
@@ -85,7 +90,8 @@ impl Embedder {
                             Json(json!({"error":"model metadata unavailable after preflight"})));
                     }
                     (axum::http::StatusCode::OK,
-                        Json(json!({"data":[{"id":MODEL,"dimension":2048,"max_seq_length":8192,"device":"cpu"}]})))
+                        Json(json!({"data":[{"id":MODEL,"dimension":2048,"max_seq_length":8192,"device":"cpu",
+                            "modalities":modalities}]})))
                 }
             }))
             .route("/v1/embeddings", post(move |Json(body): Json<Value>| {
@@ -106,6 +112,9 @@ impl Embedder {
                 if fault.load(Ordering::SeqCst) { return Json(json!({"error":"injected embedding failure"})); }
                 if expected_task == "mixed" {
                     assert!(matches!(body["task"].as_str(), Some("code" | "retrieval.passage")));
+                } else if expected_task == "pictures" {
+                    assert!(matches!(body["task"].as_str(),
+                        Some("code" | "retrieval.passage" | "retrieval.query")));
                 } else { assert_eq!(body["task"], expected_task, "ingest/query must agree on the adapter"); }
                 let inputs = body["input"].as_array().unwrap();
                 let mut data = Vec::new();
