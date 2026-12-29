@@ -8,13 +8,19 @@ pub(super) async fn revision(
     client: &ArangoClient,
     key: &str,
 ) -> Result<Option<String>, ArangoError> {
+    Ok(stored(client, key).await?.map(|(revision, _)| revision))
+}
+
+/// The revision of a stored file, and whether its relationships are known to be
+/// complete.
+async fn stored(client: &ArangoClient, key: &str) -> Result<Option<(String, bool)>, ArangoError> {
     match client
         .get(&format!("document/{}/{key}", CODEBASE.files))
         .await
     {
         Ok(doc) => doc["_rev"]
             .as_str()
-            .map(|s| Some(s.to_owned()))
+            .map(|s| Some((s.to_owned(), doc["relationships_pending"] == false)))
             .ok_or_else(|| ArangoError::Request("stored file has no revision".into())),
         Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error),
@@ -135,11 +141,19 @@ pub(super) async fn store_relationships(
         .map(|(name, _)| name.to_string())
         .collect();
     transaction::run(pool, collections, move |client| async move {
+        let mut pending = Vec::new();
         for (key, expected) in &revisions {
-            if revision(&client, key).await?.as_deref() != Some(expected.as_str()) {
-                return Err(ArangoError::Request(
-                    "file changed during relationship preparation; retry ingestion".into(),
-                ));
+            match stored(&client, key).await? {
+                Some((found, complete)) if found == *expected => {
+                    if !complete {
+                        pending.push(key);
+                    }
+                }
+                _ => {
+                    return Err(ArangoError::Request(
+                        "file changed during relationship preparation; retry ingestion".into(),
+                    ));
+                }
             }
         }
         // Inside the same transaction as the new edges, so a failed stage
@@ -225,7 +239,10 @@ pub(super) async fn store_relationships(
         }
         // A failed or cancelled stage leaves this marker true. A later ingest
         // must rebuild relationships even when the source digest is unchanged.
-        for key in revisions.keys() {
+        // A file that has it false already is only a target here and is not
+        // written: the transaction holds the collections exclusively, so its
+        // row needs no new revision to keep others out (g13).
+        for key in pending {
             client
                 .patch(
                     &format!("document/{}/{key}", CODEBASE.files),
@@ -541,6 +558,60 @@ mod tests {
             peer.abort();
             let _ = peer.await;
         }
+    }
+
+    /// A read of one named file of a home map brings the other files of its project
+    /// along as targets, and changes no row of theirs (g13).
+    #[tokio::test]
+    async fn only_a_file_that_waits_for_its_relationships_is_written() {
+        use axum::{Json, Router, extract::Request};
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("db.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let captured = written.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let written = captured.clone();
+            async move {
+                let method = request.method().as_str();
+                let path = request.uri().path().split("/_api/").nth(1).unwrap();
+                Json(match (method, path) {
+                    ("POST", "transaction/begin") => json!({"result":{"id":"1"}}),
+                    ("PUT", "transaction/1") => json!({"result":{"status":"committed"}}),
+                    ("GET", "document/codebase_files/linked") => {
+                        json!({"_rev":"r1","relationships_pending":false})
+                    }
+                    ("GET", "document/codebase_files/waits") => {
+                        json!({"_rev":"r1","relationships_pending":true})
+                    }
+                    // Written before there was such a marker.
+                    ("GET", "document/codebase_files/old") => json!({"_rev":"r1"}),
+                    ("PATCH", path) => {
+                        written.lock().unwrap().push(path.to_owned());
+                        json!({"_rev":"r2"})
+                    }
+                    _ => panic!("unexpected request {method} {path}"),
+                })
+            }
+        });
+        let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ArangoClient::with_socket(socket, "fixture", "fixture", "fixture");
+        let pool = ArangoPool::new(client.clone(), client);
+        let revisions = ["linked", "waits", "old"].map(|key| (key.to_owned(), "r1".to_owned()));
+        store_relationships(&pool, revisions.into(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let mut written = written.lock().unwrap().clone();
+        written.sort_unstable();
+        assert_eq!(
+            written,
+            [
+                "document/codebase_files/old",
+                "document/codebase_files/waits"
+            ]
+        );
+        peer.abort();
     }
 
     #[tokio::test]

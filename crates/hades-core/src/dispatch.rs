@@ -6467,6 +6467,7 @@ mod handlers {
                          total_chunks: chunk.total_chunks, \
                          title: meta.title, \
                          external_id: meta.external_id, \
+                         home_file: meta.home_file, \
                          score: item.score \
                      }}"
             );
@@ -6619,7 +6620,8 @@ mod handlers {
         };
 
         // 8. Where the files of the home map are now (g13 step 3). It never costs the
-        //    search anything but these fields.
+        //    search anything but these fields, and without a hit of a home map it
+        //    reads nothing.
         let budget = figure_budget(
             super::REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
             tokio::time::Instant::now(),

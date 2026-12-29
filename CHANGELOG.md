@@ -49,7 +49,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the optional fields `parent` and `name`, for a file that returns at another place.
 - A search hit and a figure that were read from the home map say where their file is
   now: `home_file` and `source_rel`, with `places_state` for the whole reply (g13 step
-  3). `db_figure` makes such a picture from the kept copy in the user's own folder.
+  3). A search with no hit from a home map makes no query for places. `db_figure` makes
+  such a picture from the kept copy in the user's own folder.
+- A code ingest no longer writes the row of a file that it did not change and whose
+  relationships are complete (g13 step 3). Until now each run gave it a new revision.
 - `hades-viewer map` takes back what was read of a folder that the settings make private
   or closed now (g13 step 3). It sends the keys of the rows with that reason, and the
   backend removes their names, copies, text, chunks, vectors, symbols, edges and

@@ -359,7 +359,8 @@ A hit or a figure that was read from a file of the home map also has `home_file`
 row key of that file, and `source_rel`, its place in the home folder now. A rename
 changes `source_rel` and nothing else. All places of one reply hold at most 256 KiB.
 After that `places_state` is `cut`, and a later row has `source_rel: null`. `absent`
-means that the database has no home map. The search never fails for a place.
+means that no hit was read from a home map, and then nothing was looked up, or that the
+database has no home map. The search never fails for a place.
 
 `figures_state` takes one of five values:
 

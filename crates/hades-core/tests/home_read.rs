@@ -1009,7 +1009,9 @@ async fn places_stop_at_their_budget_and_follow_a_move() {
         assert_eq!(hits[199]["source_rel"], Value::Null);
         assert_eq!(hits[200], json!({"parent_key": "a_paper"}));
 
-        let hit = json!({"parent_key": of_code.to.split_once('/').unwrap().1});
+        let code_key = of_code.to.split_once('/').unwrap().1;
+        // The search brings `home_file` along from the row of the code file.
+        let hit = json!({"parent_key": code_key, "home_file": key(3_000)});
         for folder in [long.as_str(), "Renamed"] {
             if folder == "Renamed" {
                 let moved = json!({"op": "move", "key": key(1), "parent": "root", "name": folder});
@@ -1027,7 +1029,11 @@ async fn places_stop_at_their_budget_and_follow_a_move() {
 #[tokio::test]
 async fn a_database_without_a_map_has_no_places() {
     with_temp_db("read_no_map", Fixtures::Empty, |pool| async move {
-        for hits in [vec![], vec![json!({"parent_key": "paper"})]] {
+        for hits in [
+            vec![],
+            vec![json!({"parent_key": "paper"})],
+            vec![json!({"parent_key": key(20)})],
+        ] {
             let mut rows = hits.clone();
             let state = home::place::add_places_for_test(&pool, &mut rows, "documents").await;
             assert_eq!((state, rows), ("absent", hits));

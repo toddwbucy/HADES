@@ -12,6 +12,8 @@ use super::choose::choices;
 use super::covered::{Upload, above, upload_of};
 use super::files::{MapKey, UserFiles};
 use super::list::{SERVER_BYTES, read_error};
+use super::reading::DOCUMENTS;
+use super::rules::valid_key;
 use super::view::NamedCopy;
 use super::{COLLECTION_NOT_FOUND, FILES, MAX_NAME_BYTES, READING};
 use crate::db::query::{self, FoldLimits};
@@ -142,17 +144,33 @@ impl Source {
     }
 }
 
+/// Whether the row can have been read from a file of a home map. Most databases have
+/// no map, and a search there makes no query for one.
+///
+/// Such a document has the key of its file. A code file has a key that tells nothing,
+/// but its row names the file in `home_file`, and the search brings that along. The
+/// name is taken off the row here: only the map says which file it is now.
+fn may_be_mapped(row: &mut Value, collection: &str) -> bool {
+    let named = row.as_object_mut().and_then(|row| row.remove("home_file"));
+    let is_key = |value: Option<&Value>| value.and_then(Value::as_str).is_some_and(valid_key);
+    is_key(named.as_ref()) || (collection == DOCUMENTS && is_key(row.get("parent_key")))
+}
+
 /// Add `home_file` and `source_rel` to the rows whose `parent_key` is a reading in
 /// `collection`, best first, until [`PLACE_BYTES`] are used. A later row keeps its
 /// `home_file` and has `source_rel: null`.
 ///
-/// The answer is `ok`, `cut` when the budget ended it, `absent` for a database without
-/// a map, or `failed`. A search never fails for its places.
+/// The answer is `ok`, `cut` when the budget ended it, `absent` when no row can be of a
+/// home map or the database has none, or `failed`. A search never fails for its places.
 pub(crate) async fn add_places(
     pool: &ArangoPool,
-    rows: Vec<&mut Value>,
+    mut rows: Vec<&mut Value>,
     collection: &str,
 ) -> &'static str {
+    rows.retain_mut(|row| may_be_mapped(row, collection));
+    if rows.is_empty() {
+        return "absent";
+    }
     match places(pool, rows, collection).await {
         Ok(false) => "ok",
         Ok(true) => "cut",
@@ -184,9 +202,8 @@ async fn places(
         })
         .collect();
     let wanted: BTreeSet<&str> = ids.iter().flatten().map(String::as_str).collect();
-    // Also without a hit, so that the answer always says whether there is a map. A
-    // reading has one file, and two only while a place changes hands.
-    let most = (wanted.len() * 2).max(1);
+    // A reading has one file, and two only while a place changes hands.
+    let most = wanted.len() * 2;
     let found = files_of(pool, &wanted, most).await.map_err(read_error)?;
     let mut files: HashMap<&str, &Value> = HashMap::new();
     for file in &found {
@@ -246,4 +263,59 @@ pub async fn add_places_for_test(
     collection: &str,
 ) -> &'static str {
     add_places(pool, rows.iter_mut().collect(), collection).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cursor_mock::{Mock, Reply};
+
+    /// A search in a database without a map makes no query for its places.
+    #[tokio::test]
+    async fn rows_that_no_map_file_can_have_cost_no_query() {
+        let mock = Mock::new(vec![]).await;
+        let paper = json!({"parent_key": "2501_12345", "score": 1.0});
+        let code = json!({"parent_key": format!("f2_a_py__{}", "0a".repeat(32))});
+        for (collection, row) in [(DOCUMENTS, paper), ("codebase_files", code)] {
+            // As the search brings it: the row of the hit names no file.
+            let mut hit = row.clone();
+            hit["home_file"] = Value::Null;
+            assert_eq!(
+                add_places(&mock.pool, vec![&mut hit], collection).await,
+                "absent"
+            );
+            assert_eq!(hit, row);
+        }
+        assert_eq!(add_places(&mock.pool, vec![], DOCUMENTS).await, "absent");
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_leaves_the_rows_as_they_are() {
+        let key = "0a".repeat(16);
+        for (status, number, state) in [(404, 1203, "absent"), (500, 4, "failed")] {
+            let body = json!({"error": true, "code": status, "errorNum": number,
+                "errorMessage": "x"});
+            let reply = Reply {
+                status,
+                ..Reply::page(body)
+            };
+            let mut mock = Mock::new(vec![reply]).await;
+            let paper = json!({"parent_key": "2501_12345"});
+            // One of another row's file, and that file is not in the answer.
+            let mut hits = [json!({"parent_key": key}), paper.clone()];
+            let told = add_places(&mock.pool, hits.iter_mut().collect(), DOCUMENTS).await;
+            assert_eq!(told, state);
+            assert_eq!(hits, [json!({"parent_key": key}), paper]);
+            // Only the row that can be of a map is asked for.
+            let sent = mock.event("POST cursor").await;
+            assert_eq!(sent["bindVars"]["ids"], json!([format!("documents/{key}")]));
+        }
+    }
+
+    #[test]
+    fn a_code_hit_is_known_by_the_file_that_its_row_names() {
+        let mut hit = json!({"parent_key": "f2_a", "home_file": "0a".repeat(16)});
+        assert!(may_be_mapped(&mut hit, "codebase_files"));
+        assert_eq!(hit, json!({"parent_key": "f2_a"}));
+    }
 }
