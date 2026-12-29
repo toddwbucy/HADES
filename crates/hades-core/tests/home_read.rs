@@ -675,14 +675,14 @@ async fn a_dead_read_is_closed_and_does_not_block() {
             .await
             .unwrap();
         drop(files.open_view(&dead).unwrap());
-        let user = files.home().parent().unwrap().to_owned();
-        let trees = || std::fs::read_dir(&user).unwrap().count();
-        assert_eq!(trees(), 1);
+        // By its name: the empty file of the read lock lies beside it and stays.
+        let tree = files.home().with_file_name(format!("view-{dead}"));
+        assert!(tree.is_dir());
         let reply = ask(&pool, &files, json!({})).await.unwrap();
         assert!(reply["job_id"].is_string(), "{reply}");
         let closed = get(&pool, "hades_ingest_jobs", &dead).await;
         assert_eq!(closed["status"], "failed", "{closed}");
-        assert_eq!(trees(), 0);
+        assert!(!tree.exists());
         assert_eq!(jobs(&pool).await, 2);
     })
     .await;

@@ -865,6 +865,13 @@ mod tests {
         // Without a folder nothing is made.
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        // One that never had a copy: a dead read's tree goes and the lock stays.
+        let bare = UserFiles::for_database(dir.path(), "bare_kb", LIMITS).unwrap();
+        bare.open_view("dead").unwrap();
+        drop(bare.read_lock().unwrap().unwrap());
+        bare.remove_view("dead").unwrap();
+        assert_eq!(names(&user_dir(&bare)), [READ_LOCK]);
+        fs::remove_dir_all(user_dir(&bare)).unwrap();
         let none = UserFiles::for_database(dir.path(), DATABASE, LIMITS).unwrap();
         assert_eq!(none.clear_views(None).unwrap(), 0);
         none.remove_view("j").unwrap();
