@@ -77,8 +77,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the folder of a link to it, stops the run. `.hadesignore`, `.ignore` and
   git's ignore files hide things as well, as a help to keep noise out. A folder made
   private later is taken off the map by the next run. `--dry-run` lists what would be
-  sent. The command reads its token and the endpoint's certificate from the identity
-  folder. See "Map the home folder" in `docs/frontend-workspace.md`.
+  sent. The command reads its token, its client certificate and
+  the endpoint's certificate from the identity folder. See "Map the home folder" in `docs/frontend-workspace.md`.
+
 - `hades user` hands out client certificates (g9). `hades user add --identity-dir`
   makes a folder with a new token, a new certificate, its private key and a copy of the
   endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the
@@ -190,6 +191,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   with no certificate, and refuses to start while an entry lists none. Startup
   warns from 30 days before `cert_not_after`, and nothing enforces that date. See
   `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -690,6 +696,36 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `hades-viewer serve` is a client of the MCP endpoint (g9 step 2). It
+  runs on the user's own machine, with no `hades` binary, no ArangoDB access and no
+  ssh tunnel, and reads that user's one database. It takes `--mcp-endpoint` and
+  `--identity-dir`, or `HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR`, the same two
+  settings as `hades-viewer map`. It connects before it opens its port, so a wrong
+  address or folder is an error in the terminal. Each run prints one link on stdout,
+  which opens the page once. After it, every file needs a cookie and every `/api/`
+  route a page key as well, and both end with the process. The page sees neither the
+  token nor the key of the certificate. A new viewer does not start from the
+  `hades-viewer.service` unit of the backend host: see `deploy/systemd/README.md`.
+
+- The viewer's page starts empty (g9 step 2). A person opens a document, a code file
+  or a search hit, and the map grows from there by the chosen graph. The page can show
+  the whole text of a document or a file, with what its passages share shown once. It
+  says when a list or a text is cut, and what to do on a refusal. The briefing that it copies holds facts and no command. A
+  link for another database is not followed.
+
+- **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
+  each start, where it took `127.0.0.1:8088`, and `--bind` takes loopback addresses
+  only (g9 step 2). Another user's program can no longer know the
+  port ahead and leave a page there that acts as the viewer's own. After a restart,
+  old view links stop working and what the page keeps in the browser starts empty.
+  `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
+  `docs/frontend-workspace.md`.
+
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
 - `vector_index.probe_percent` is 40 by default, not 25 (s32). On the backend host
   two of five questions missed one row in the top five at 25 percent, and all five
   matched the exact scan at 40. Over ten verification probes on 5,752 vectors, the
@@ -733,9 +769,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
-  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
-  `scripts/test_reading_chat.cjs` stops with that reason.
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
@@ -905,6 +939,39 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** what tied `hades-viewer` to the backend host (g9 step 2): the `dump`
+  command, `--db`, `--hades-bin`, `--limit`, `--password`, `--password-file`,
+  `--reading-socket` and `--reading-db`, the bind to a private network address, the
+  database picker and the load of a whole graph. The guided reading page is not
+  served until g10 brings it back. The daemon's reading commands and the two MCP
+  reading tools stay, and so does every stored reading. With them go
+  `scripts/test_guided_reading.py` and `.cjs`, `scripts/benchmark_viewer.py`, and the
+  `--reading-*` flags of `scripts/test_isolated_database.py`, which all drove the old
+  viewer.
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 27 tools, the two of
+  the home map included), the `reading_chat` config block and
+  `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
 - **Breaking:** `--dimension` and `--metric` of `hades db create-index`, and
   `dimension` and `metric` of `db.create_index` (s32). A call that still sends one is
   refused. The dimension is read from the stored rows and the metric is cosine.

@@ -801,10 +801,6 @@ pub struct CodebaseStatsParams {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", content = "params")]
 pub enum DaemonCommand {
-    #[serde(rename = "reading.chat")]
-    ReadingChat(crate::reading::chat::Request),
-    #[serde(rename = "reading.exchange_context")]
-    ReadingExchangeContext { exchange_id: String },
     #[serde(rename = "reading.read")]
     ReadingRead(crate::reading::ReadRequest),
     #[serde(rename = "reading.capabilities")]
@@ -1182,10 +1178,7 @@ impl DaemonCommand {
     )]
     pub fn access_tier(&self) -> AccessTier {
         match self {
-            Self::ReadingRead(_)
-            | Self::ReadingCapabilities {}
-            | Self::ReadingExchangeContext { .. } => AccessTier::Agent,
-            Self::ReadingChat(_) => AccessTier::Admin,
+            Self::ReadingRead(_) | Self::ReadingCapabilities {} => AccessTier::Agent,
             Self::ReadingPropose(_) => AccessTier::Provisioning,
             Self::ReadingOpen(_)
             | Self::ReadingOpenOrResume(_)
@@ -1322,8 +1315,7 @@ impl DaemonCommand {
             Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
 
             // ── Reading desk ──────────────────────────────────────
-            Self::ReadingChat(_)
-            | Self::ReadingOpen(_)
+            Self::ReadingOpen(_)
             | Self::ReadingOpenOrResume(_)
             | Self::ReadingUpload(_)
             | Self::ReadingExtract { .. }
@@ -1379,8 +1371,7 @@ impl DaemonCommand {
             | Self::SmellReport(_) => WriteScope::Other,
 
             // ── Reads ─────────────────────────────────────────────
-            Self::ReadingExchangeContext { .. }
-            | Self::ReadingRead(_)
+            Self::ReadingRead(_)
             | Self::ReadingCapabilities {}
             | Self::WorkspaceRead(_)
             | Self::HomeList(_)
@@ -1480,16 +1471,6 @@ pub async fn dispatch(
             crate::workspace::decide(pool, p).await.map_err(Into::into)
         }
 
-        DaemonCommand::ReadingChat(p) => {
-            crate::reading::chat::handle(pool, &config.reading_chat, p)
-                .await
-                .map_err(Into::into)
-        }
-        DaemonCommand::ReadingExchangeContext { exchange_id } => {
-            crate::reading::chat::exchange_context(pool, &exchange_id)
-                .await
-                .map_err(Into::into)
-        }
         DaemonCommand::ReadingRead(p) => crate::reading::read(pool, p).await.map_err(Into::into),
         DaemonCommand::ReadingCapabilities {} => crate::reading::capabilities(config)
             .await
@@ -9051,6 +9032,23 @@ mod tests {
     fn test_response_with_request_id() {
         let resp = DaemonResponse::ok(serde_json::json!({})).with_request_id(Some("req-1".into()));
         assert_eq!(resp.request_id.as_deref(), Some("req-1"));
+    }
+
+    /// The chat left in g9 step 2. Its commands are unknown on the wire, not
+    /// commands that parse and then refuse.
+    #[test]
+    fn the_chat_commands_do_not_parse() {
+        for frame in [
+            serde_json::json!({"command": "reading.chat", "params": {}}),
+            // The shape the chat accepted. The empty params above never parsed.
+            serde_json::json!({"command": "reading.chat", "params": {"action": "config"}}),
+            serde_json::json!({"command": "reading.exchange_context", "params": {"exchange_id": "x"}}),
+        ] {
+            let error = serde_json::from_value::<DaemonCommand>(frame.clone())
+                .expect_err(&frame.to_string())
+                .to_string();
+            assert!(error.contains("unknown variant"), "{frame}: {error}");
+        }
     }
 
     #[test]

@@ -23,18 +23,6 @@ type Row = (&'static str, &'static str, AccessTier, WriteScope);
 /// its tier and where it writes.
 const TABLE: &[Row] = &[
     // Reading desk
-    (
-        "reading.chat",
-        r#"{"action":"config"}"#,
-        AccessTier::Admin,
-        WriteScope::Other,
-    ),
-    (
-        "reading.exchange_context",
-        r#"{"exchange_id":"e"}"#,
-        AccessTier::Agent,
-        WriteScope::None,
-    ),
     ("reading.read", "{}", AccessTier::Agent, WriteScope::None),
     (
         "reading.capabilities",
@@ -465,7 +453,6 @@ const AGENT_TIER_WRITES: &[&str] = &[
 /// nothing: it only reads, or the handler refuses it. A scope belongs to the
 /// command and not to its params, so these are refused as the row is.
 const WRITING_FORMS: &[(&str, &str)] = &[
-    ("reading.chat", r#"{"action":"open","id":"b"}"#),
     (
         "reading.propose",
         r#"{"session":"s","request_id":"r","expected_revision":0,"actor":"a","action":{"action":"propose","id":"p","draft":{"title":"t","note":"n","standing":"s","highlight":"h","basis":"b","inferred":false}}}"#,
@@ -529,7 +516,7 @@ fn every_command_has_a_row() {
     // Review Focus 1.
     let names = every_wire_name();
     assert!(
-        names.len() >= 79,
+        names.len() >= 77,
         "serde listed only {} commands",
         names.len()
     );

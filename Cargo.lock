@@ -1783,10 +1783,8 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
  "chrono",
  "clap",
- "hades-core",
  "http-body-util",
  "hyper",
  "hyper-util",

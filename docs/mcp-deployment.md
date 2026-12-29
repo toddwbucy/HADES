@@ -242,6 +242,14 @@ them opens a database that an [account client owns](#a-database-a-client-owns-is
 
 - A call runs against the database it names, else its client's `default_db`,
   else the endpoint's `HADES_DATABASE`.
+- The two reading tools, `reading_context` and `reading_propose`, never fall
+  back to `HADES_DATABASE`. A client with no `default_db` names the database in
+  `db`, or the call is refused with ``this credential has no database of its own,
+  and a reading call runs only against a named one: `db` was empty (served:
+  ...)``. The list is the one the rules below describe, followed by the
+  provisionable prefixes on an endpoint that has them. A reading call that names
+  `HADES_DATABASE` reaches it like any other call. An empty or blank `db` is not
+  "no database": it is refused as an invalid name.
 - A client may read the endpoint's set (`HADES_DATABASE`, `--mcp-dbs`, and on a
   provisioned endpoint any name under a prefix) plus its own `default_db`. A
   default adds a database for its own client and removes nothing, so
@@ -574,8 +582,8 @@ the database and that grant.
 
 #### What this does not cover
 
-HADES checks only the clients of the MCP endpoint. The daemon's Unix socket, the
-`hades` CLI and the viewer are not among them. They run on the shared `hades`
+HADES checks only the clients of the MCP endpoint. The daemon's Unix socket and the
+`hades` CLI are not among them. They run on the shared `hades`
 login, the socket and the CLI can run raw AQL, and HADES does not stop them from
 opening a database that an account client owns. The explicit `none` grant for
 `hades` on that database is the only wall on that side.
@@ -844,48 +852,57 @@ Keep one folder for each client, its identity folder:
 | `client.token` | its bearer token |
 | `endpoint.crt` | a copy of the endpoint's certificate |
 
-These are the names the front end is designed to read. `hades-viewer map` reads
-`client.token` and `endpoint.crt`, and it does not read `client.crt` and
-`client.key` yet. Set `client.crt`, `client.key` and `client.token` to mode 0600.
+These are the names the front end reads, `hades-viewer map` and `hades-viewer serve`
+alike. `client.crt` and `client.key` belong together: with both, the front end presents
+the certificate, with neither it presents none, and one without the other stops it.
+Set `client.crt`, `client.key` and `client.token` to mode 0600.
 `endpoint.crt` is public. The daemon sees only the hashes in the clients file, so
 it cannot check these modes.
 
+#### The front end as a client
+
+`hades-viewer` is a client like any other. Give it an entry of its own, for example
+`laptop`, that holds one database, `laptop_kb`. It holds the person's credential, and
+no other process uses that entry: an agent on the same machine gets an entry of its
+own, for example `reader`. Then the daemon's log tells them apart, and one can be
+taken away without the other.
+
+`hades-viewer serve` only reads, and shows the one database that the entry holds. It
+needs no provisioning. `hades-viewer map` writes the map of the home folder and needs
+the tier `provision`. Both use one identity folder.
+
+The page in the browser sees neither the token nor the key. It talks to `hades-viewer`
+on loopback, which talks to this endpoint. See
+[Knowledge workspace](frontend-workspace.md#start-the-workspace).
+
 #### A user for `hades-viewer map`
 
-`hades-viewer map` presents no client certificate yet. A user made with
-`--identity-dir` has one in its entry, so its token alone gets a 401. Until the mapper
-can present it, make the mapper's user with `--token-file` and put its folder together
-by hand:
+The mapper presents the certificate in its identity folder. So its user is made as any
+other user with a certificate is:
 
-1. On the backend host, in a folder that only root can write, and with the variables of
+1. On the backend host, with the variables of
    [the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client)
    set, add the user with the schema file of the map. The path is from a checkout of this
    repository:
 
    ```sh
    hades user add laptop --db laptop_kb --tier provision \
-     --schema <checkout>/config/schemas/home.yaml --token-file ./laptop.token
+     --schema <checkout>/config/schemas/home.yaml \
+     --identity-dir /var/lib/hades-identities/laptop
    ```
 
-2. Restart the daemon. It needs provisioning on, and `--mcp-require-client-certs` off,
-   because that flag refuses to start with an entry without a certificate.
-3. On the client, make the folder and put two files in it: the token as `client.token`,
-   and a copy of the endpoint's certificate, the file that `--mcp-tls-cert` names, as
-   `endpoint.crt`. Never copy its key. Carry both over a connection that nobody else can
-   read. They must belong to the user who runs the mapper, or to root:
-
-   ```sh
-   install -d -m 0700 <identity-folder>
-   install -m 0600 <carried-token> <identity-folder>/client.token
-   install -m 0644 <carried-certificate> <identity-folder>/endpoint.crt
-   ```
-
-4. Delete the carried copies and the token file on the backend host.
-5. Run `hades-viewer map` with `--identity-dir <identity-folder>` and `--dry-run`
+2. Restart the daemon. It needs provisioning on.
+3. Carry the folder to the client over a connection that nobody else can read, with its
+   modes, and give it to the user who runs the mapper. Then delete it on the backend
+   host. The runbook has the details.
+4. Run `hades-viewer map` with `--identity-dir <identity-folder>` and `--dry-run`
    ([Map the home folder](frontend-workspace.md#map-the-home-folder)).
 
-A user that already has a certificate cannot run the mapper until then: no command takes
-the certificate away, and `hades user rotate --token-file` is refused for it.
+A user made with `--token-file` works too, while `--mcp-require-client-certs` is off. Its
+entry lists no certificate, so its folder holds no `client.crt` and no `client.key`: the
+token as `client.token`, mode 0600, and a copy of the endpoint's certificate as
+`endpoint.crt`, mode 0644. The folder has mode 0700. When such a user gets a certificate
+with `hades user rotate --identity-dir`, the new folder takes the place of the old one.
 
 #### What the endpoint checks
 
@@ -1316,7 +1333,7 @@ Origin gets 401, not 403.
 
 The list is **empty and enforced by default**: any request that carries an
 `Origin` header is refused with 403. Requests with no `Origin` (Claude Code,
-Codex, the checker script, curl) are unaffected and still need the token. Sources,
+the checker script, curl) are unaffected and still need the token. Sources,
 highest first; the first non-empty one replaces the others, they are not merged:
 
 1. `--mcp-allowed-origin ORIGIN`, repeatable or comma-delimited (needs `--mcp-bind`).
@@ -1448,7 +1465,8 @@ server is reachable too, so choose a prefix nothing else uses.
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
 check) for the seven commands other than `home.apply`, against the database each
-one would actually write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
+one would actually write, including the default a call without `db` gets (for
+`reading_propose` that is never the endpoint's own). An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
 (#193). It is not read-only, though: `task_create` and `task_update` are Agent
 tier and still write Persephone tasks into any served database. An

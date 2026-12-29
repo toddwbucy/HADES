@@ -1,917 +1,637 @@
-//! Local HTTP server: serves the viewer assets and a graph-data API.
+//! The local HTTP server: the page's files, and seven read-only routes.
 //!
-//! The viewer (a WebGL single-page app) fetches `/api/graphs` to populate a
-//! graph picker, `/api/graph-data?graph=<name>&limit=<n>` to load a (optionally
-//! capped) snapshot, and `/api/expand?graph=&node=` to grow a node's
-//! neighborhood on demand. Every route delegates to the [`Backend`] assembler,
-//! so the server is a thin shell over the same coupling layer the `dump`
-//! subcommand uses.
+//! Each route is one method of [`Calls`], so what a page can ask of the endpoint
+//! is the list in `calls.rs`. Who may ask at all is decided in `access.rs`:
+//! [`router`] puts every route and every file behind its guard, and nothing is
+//! added after it. No route writes.
 //!
-//! Binding is restricted to loopback or RFC1918/ULA private addresses. Non-loopback
-//! binds require HTTP Basic authentication; configured authentication and Host
-//! validation cover every route. Graph APIs are read-only; guided-reading writes
-//! also require the browser-origin gate and execute through the scoped daemon.
-//! Clients select only databases in the startup allowlist: explicit `--db` values,
-//! or the databases accessible to the configured credentials when none are given.
+//! The process connects to the endpoint before it opens its port. A wrong
+//! folder or address is then an error in the terminal, and not a page that
+//! shows nothing (g9 step 2).
 
-use crate::assemble::{Backend, discover_databases};
-use anyhow::{Context, Result, anyhow};
-use axum::{
-    Router,
-    extract::{Query, Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use base64::Engine;
-use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-#[derive(Clone)]
-struct AppState {
-    bin: String,
-    limit: Option<u32>,
-    request_timeout: std::time::Duration,
-    /// Databases the client may select. Exact-match validated per request, so the
-    /// UI's database picker can never reach a database outside this set.
-    databases: Arc<Vec<String>>,
-    /// When set, every request must present HTTP Basic credentials whose password
-    /// matches. Protects the viewer when it's exposed on a LAN address.
-    password: Option<Arc<String>>,
-    /// Host header values this server will answer to. A browser enforces
-    /// same-origin by *name*, not address, so without this an attacker page can
-    /// point a short-TTL hostname at 127.0.0.1 (DNS rebinding), reach an
-    /// unauthenticated loopback bind as a same-origin request, and read every
-    /// served database. Checking Host closes that: the rebound name never matches.
-    allowed_hosts: Arc<Vec<String>>,
-    reading: Option<crate::reading::ReadingBackend>,
-}
+use anyhow::{Context, Result, anyhow, bail};
+use axum::Router;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-impl AppState {
-    /// Resolve a request's target database to a [`Backend`], defaulting to the
-    /// first allowlisted database and rejecting anything outside the allowlist.
-    #[allow(clippy::result_large_err)] // Err is an axum Response by design (one call site each)
-    fn backend_for(&self, db: Option<&str>) -> std::result::Result<Backend, Response> {
-        let db = db.unwrap_or(&self.databases[0]);
-        if !self.databases.iter().any(|d| d == db) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                crate::payload::BoundedJson(serde_json::json!({ "error": format!("database `{db}` is not in the allowlist") })),
-            )
-                .into_response());
-        }
-        Ok(Backend {
-            bin: self.bin.clone(),
-            database: db.to_string(),
-            limit: self.limit,
-        })
-    }
-}
+use crate::access::{Access, guard};
+use crate::calls::{CallError, Calls, Endpoint, seen_text};
+use crate::mcp_client::{McpClient, load_identity};
+use crate::payload::BoundedJson;
+use crate::shutdown::shutdown_requested;
+use crate::transport_limits::AdmittedListener;
 
-pub async fn serve(
-    bin: String,
-    limit: Option<u32>,
-    databases: Vec<String>,
-    password: Option<String>,
-    reading: Option<(std::path::PathBuf, String)>,
-    bind: &str,
-) -> Result<()> {
-    // No explicit --db list => serve every database the hades user can access.
-    let databases = if databases.is_empty() {
-        let all = discover_databases(&bin)
-            .await
-            .context("failed to discover databases (pass --db to list them explicitly)")?;
-        tracing::info!(count = all.len(), "serving all accessible databases");
-        all
-    } else {
-        databases
-    };
-    if databases.is_empty() {
-        return Err(anyhow!("no databases to serve"));
-    }
+/// How long one route may take. The endpoint ends a call at 60 s and the client
+/// at 70 s, so the page gets their answer and not a cut line.
+const ROUTE_TIME: Duration = Duration::from_secs(75);
 
-    let addr = ensure_private(bind)?;
-    // Loud refusal to expose an unauthenticated viewer beyond loopback: with no
-    // password, anyone on the LAN could read every served database.
-    if password.is_none() && !addr.ip().is_loopback() {
-        return Err(anyhow!(
-            "refusing to serve {} databases unauthenticated on {} — pass --password-file <PATH> \
-             (browser prompts once), or bind loopback (127.0.0.1)",
-            databases.len(),
-            addr.ip()
-        ));
-    }
+/// How long answers that are under way may still take after a signal. They are
+/// reads, so nothing is lost with one that is cut.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 
-    let reading =
-        reading.map(|(socket, database)| crate::reading::ReadingBackend { socket, database });
-    if let Some(r) = &reading {
-        if !databases.contains(&r.database) {
-            return Err(anyhow!("reading database must be in the viewer allowlist"));
-        }
-        r.verify().await.map_err(|e| anyhow!(e))?;
-    }
-    let state = AppState {
-        reading,
-        bin,
-        limit,
-        request_timeout: std::time::Duration::from_secs(60),
-        databases: Arc::new(databases),
-        password: password.map(Arc::new),
-        allowed_hosts: Arc::new(allowed_hosts_for(&addr)),
-    };
-    let app = build_router(state);
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
-    tracing::info!(%addr, "hades-viewer serving");
-    axum::serve(crate::transport_limits::AdmittedListener(listener), app)
-        .with_graceful_shutdown(crate::backend_process::shutdown_requested())
-        .await
-        .context("server error")?;
-    Ok(())
-}
-
-fn build_router(state: AppState) -> Router {
-    let reading = crate::reading::router(state.reading.clone());
-    Router::new()
-        .merge(reading)
-        .route(
-            "/",
-            get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
-        )
-        .route(
-            "/workspace-chat.js",
-            get(|| async { asset(include_str!("../web/workspace-chat.js"), JS) }),
-        )
-        .route("/viewer.js", get(|| async { asset(VIEWER_JS, JS) }))
-        .route(
-            "/hades-logo.png",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/png")],
-                    &include_bytes!("../web/hades-logo.png")[..],
-                )
-            }),
-        )
-        .route(
-            "/workspace.js",
-            get(|| async { asset(include_str!("../web/workspace.js"), JS) }),
-        )
-        .route(
-            "/workspace-model.js",
-            get(|| async { asset(include_str!("../web/workspace-model.js"), JS) }),
-        )
-        .route(
-            "/workspace.css",
-            get(|| async {
-                asset(
-                    include_str!("../web/workspace.css"),
-                    "text/css; charset=utf-8",
-                )
-            }),
-        )
-        .route(
-            "/vendor/graphology.min.js",
-            get(|| async { asset(GRAPHOLOGY_JS, JS) }),
-        )
-        .route(
-            "/vendor/sigma.min.js",
-            get(|| async { asset(SIGMA_JS, JS) }),
-        )
-        .route(
-            "/vendor/fa2.bundle.min.js",
-            get(|| async { asset(FA2_JS, JS) }),
-        )
-        .route("/api/databases", get(list_databases))
-        .route("/api/graphs", get(list_graphs))
-        .route("/api/graph-data", get(graph_data))
-        .route("/api/expand", get(expand))
-        .route("/api/node", get(node))
-        .route("/api/content", get(content))
-        .route("/api/search", get(search))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            request_deadline,
-        ))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_known_host,
-        ))
-        .with_state(state)
-}
-
-/// The Host header values this server answers to: the literal bind address, plus
-/// the loopback spellings when bound to loopback.
-fn allowed_hosts_for(addr: &SocketAddr) -> Vec<String> {
-    let port = addr.port();
-    let mut hosts = vec![addr.to_string(), format!("{}:{}", addr.ip(), port)];
-    if addr.ip().is_loopback() {
-        hosts.push(format!("localhost:{port}"));
-        hosts.push(format!("127.0.0.1:{port}"));
-        hosts.push(format!("[::1]:{port}"));
-    }
-    hosts.sort();
-    hosts.dedup();
-    hosts
-}
-
-/// Reject requests whose Host header isn't one this server was bound as, which
-/// defeats DNS rebinding against the unauthenticated loopback bind.
-async fn require_known_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    if state.allowed_hosts.iter().any(|h| h == host) {
-        return next.run(req).await;
-    }
-    tracing::warn!(%host, "rejected request with unrecognized Host header");
-    (
-        StatusCode::MISDIRECTED_REQUEST,
-        crate::payload::BoundedJson(serde_json::json!({ "error": "unrecognized Host header" })),
-    )
-        .into_response()
-}
-
-/// HTTP Basic auth gate (no-op when no password is configured). The username is
-/// ignored; only the password must match, compared in constant time.
-async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(expected) = state.password.as_ref() else {
-        return next.run(req).await; // auth disabled
-    };
-    let supplied = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Basic "))
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|creds| creds.split_once(':').map(|(_, p)| p.to_string()));
-
-    if supplied.map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes())) == Some(true) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"hades-viewer\"")],
-            "authentication required",
-        )
-            .into_response()
-    }
-}
-
-/// Length-independent, content-constant-time byte comparison for the password.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Parse and gate the bind address: loopback or a private LAN range only. The
-/// viewer is unauthenticated, so a public bind is refused outright rather than
-/// silently exposing a database to the internet.
-fn ensure_private(bind: &str) -> Result<SocketAddr> {
-    let addr: SocketAddr = bind
-        .parse()
-        .with_context(|| format!("invalid bind address `{bind}` (want IP:PORT)"))?;
-    let private = match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        // Stable-Rust equivalents of ULA (fc00::/7) and link-local (fe80::/10),
-        // since Ipv6Addr::is_unique_local / is_unicast_link_local are unstable.
-        IpAddr::V6(v6) => {
-            let o = v6.octets();
-            v6.is_loopback() || (o[0] & 0xfe) == 0xfc || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
-        }
-    };
-    if !private {
-        return Err(anyhow!(
-            "refusing to bind non-private address {} — use loopback or a private LAN IP \
-             (10/8, 172.16/12, 192.168/16)",
-            addr.ip()
-        ));
-    }
-    Ok(addr)
-}
-
-// Frontend assets, embedded at compile time so the binary is self-contained
-// (no CDN, no external files at runtime). Vendored libs are pinned; see
-// web/vendor/PROVENANCE.md.
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const VIEWER_JS: &str = include_str!("../web/viewer.js");
-const GRAPHOLOGY_JS: &str = include_str!("../web/vendor/graphology.min.js");
-const SIGMA_JS: &str = include_str!("../web/vendor/sigma.min.js");
-const FA2_JS: &str = include_str!("../web/vendor/fa2.bundle.min.js");
+const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
 
-fn asset(body: &'static str, content_type: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
-}
+/// Every file the page loads, with the path it is served at. They are in the
+/// binary, so the page needs no other host. The vendored libraries are pinned:
+/// see `web/vendor/PROVENANCE.md`.
+///
+/// The reading page's files stay in `web/` for g10, and are not in this list.
+const ASSETS: &[(&str, &str, &[u8])] = &[
+    ("/", HTML, include_bytes!("../web/index.html")),
+    ("/viewer.js", JS, include_bytes!("../web/viewer.js")),
+    ("/workspace.js", JS, include_bytes!("../web/workspace.js")),
+    (
+        "/workspace-model.js",
+        JS,
+        include_bytes!("../web/workspace-model.js"),
+    ),
+    (
+        "/workspace.css",
+        CSS,
+        include_bytes!("../web/workspace.css"),
+    ),
+    (
+        "/hades-logo.png",
+        "image/png",
+        include_bytes!("../web/hades-logo.png"),
+    ),
+    (
+        "/vendor/graphology.min.js",
+        JS,
+        include_bytes!("../web/vendor/graphology.min.js"),
+    ),
+    (
+        "/vendor/sigma.min.js",
+        JS,
+        include_bytes!("../web/vendor/sigma.min.js"),
+    ),
+    (
+        "/vendor/fa2.bundle.min.js",
+        JS,
+        include_bytes!("../web/vendor/fa2.bundle.min.js"),
+    ),
+];
 
-/// The databases this server may serve; the first is the client default.
-async fn list_databases(State(state): State<AppState>) -> Response {
-    crate::payload::BoundedJson(serde_json::json!({ "databases": &*state.databases }))
-        .into_response()
-}
-
-#[derive(Deserialize)]
-struct DbQuery {
-    db: Option<String>,
-}
-
-async fn list_graphs(State(state): State<AppState>, Query(q): Query<DbQuery>) -> Response {
-    let backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    match backend.list_graphs().await {
-        Ok(graphs) => {
-            let names: Vec<&str> = graphs.iter().map(|g| g.name.as_str()).collect();
-            crate::payload::BoundedJson(serde_json::json!({ "graphs": names })).into_response()
+/// Serves the viewer until a signal ends it. Nothing listens before the
+/// endpoint has answered.
+pub async fn serve(endpoint: &str, identity_dir: &Path, bind: &str) -> Result<()> {
+    let requested = Access::loopback(bind)?;
+    let identity = load_identity(identity_dir)?;
+    let client = tokio::select! {
+        // The error can hold the endpoint's own words, and goes to a terminal.
+        client = McpClient::connect(endpoint, identity) => {
+            client.map_err(|error| anyhow!(seen_text(&format!("{error:#}"))))?
         }
-        Err(e) => error_response(e),
-    }
-}
-
-#[derive(Deserialize)]
-struct GraphQuery {
-    db: Option<String>,
-    graph: String,
-    /// Optional per-collection cap for server-side slicing of large graphs.
-    limit: Option<u32>,
-}
-
-async fn graph_data(State(state): State<AppState>, Query(q): Query<GraphQuery>) -> Response {
-    let mut backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
+        () = shutdown_requested() => bail!("stopped before the viewer was ready"),
     };
-    // Per-request limit may only narrow the operator's cap, never widen it.
-    // An unclamped override would let any client erase `--limit` and force a
-    // full in-memory export of every collection.
-    backend.limit = match (state.limit, q.limit) {
-        (Some(op), Some(client)) => Some(op.min(client)),
-        (Some(op), None) => Some(op),
-        (None, client) => client,
-    };
-    match backend.assemble(&q.graph).await {
-        Ok(snapshot) => crate::payload::BoundedJson(snapshot).into_response(),
-        Err(e) => error_response(e),
-    }
+    run(Calls::new(client), requested, print_ready).await
 }
 
-#[derive(Deserialize)]
-struct ExpandQuery {
-    db: Option<String>,
-    graph: String,
-    node: String,
-    #[serde(default = "default_direction")]
-    direction: String,
-    #[serde(default = "default_expand_limit")]
-    limit: u32,
-}
-
-fn default_direction() -> String {
-    "any".to_string()
-}
-fn default_expand_limit() -> u32 {
-    50
-}
-
-/// Grow one node's immediate neighborhood — the interactive click-to-expand path
-/// for graphs too large to load whole.
-async fn expand(State(state): State<AppState>, Query(q): Query<ExpandQuery>) -> Response {
-    let backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    match backend
-        .neighbors(&q.graph, &q.node, &q.direction, q.limit)
+/// The part of [`serve`] after the connection. `announce` gets the one line that
+/// holds the link, once the port is open.
+async fn run<E: Endpoint>(
+    calls: Calls<E>,
+    requested: SocketAddr,
+    announce: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(requested)
         .await
-    {
-        Ok(delta) => crate::payload::BoundedJson(delta).into_response(),
-        Err(e) => error_response(e),
+        .with_context(|| format!("failed to bind {requested}"))?;
+    // With port 0 the system has picked the port here. The link, the cookie's
+    // name and the Host check all take it from this address.
+    let addr = listener
+        .local_addr()
+        .context("failed to read the bound address")?;
+    let access = Arc::new(Access::new(addr, calls.database().to_owned()));
+    let app = router(Arc::new(calls), access.clone());
+    tracing::info!(%addr, "hades-viewer serving");
+    announce(&format!(
+        "hades-viewer is ready. Open this link once: {}",
+        access.link()
+    ))?;
+    let server =
+        axum::serve(AdmittedListener(listener), app).with_graceful_shutdown(shutdown_requested());
+    tokio::select! {
+        ended = server => ended.context("server error"),
+        () = async {
+            shutdown_requested().await;
+            tokio::time::sleep(STOP_GRACE).await;
+        } => Ok(()),
     }
 }
 
-#[derive(Deserialize)]
-struct NodeQuery {
-    db: Option<String>,
-    /// Full ArangoDB `_id` (`collection/key`).
-    id: String,
+/// The ready line is the command's output, so it goes to stdout. It holds the
+/// link, so a stdout that cannot be written ends the start: without the link the
+/// viewer is of no use, and the log must not get it instead. The error does not
+/// repeat the line.
+fn print_ready(line: &str) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .context("the link could not be written to stdout, so the viewer stops")
 }
 
-/// Fetch one node by `_id` — lets a deep link resolve a node that isn't part of
-/// the currently loaded slice.
-async fn node(State(state): State<AppState>, Query(q): Query<NodeQuery>) -> Response {
-    let backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    match backend.fetch_node(&q.id).await {
-        Ok(Some(n)) => crate::payload::BoundedJson(n).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            crate::payload::BoundedJson(
-                serde_json::json!({ "error": format!("node `{}` not found", q.id) }),
-            ),
-        )
-            .into_response(),
-        Err(e) => error_response(e),
+/// Every route and every file, behind the guard.
+pub fn router<E: Endpoint>(calls: Arc<Calls<E>>, access: Arc<Access>) -> Router {
+    let mut routes = Router::new()
+        .route("/api/start", get(start::<E>))
+        .route("/api/list", get(list::<E>))
+        .route("/api/search", get(search::<E>))
+        .route("/api/passage", get(passage::<E>))
+        .route("/api/node", get(node::<E>))
+        .route("/api/neighbors", get(neighbors::<E>))
+        .route("/api/text", get(text::<E>))
+        .route_layer(middleware::from_fn(route_deadline))
+        .with_state(calls);
+    for &(path, kind, body) in ASSETS {
+        routes = routes.route(
+            path,
+            get(move || async move { ([(header::CONTENT_TYPE, kind)], body) }),
+        );
+    }
+    guard(routes, access)
+}
+
+fn refused(status: StatusCode, code: &str, error: &str) -> Response {
+    (status, BoundedJson(json!({"code": code, "error": error}))).into_response()
+}
+
+fn answer<T: Serialize>(result: Result<T, CallError>) -> Response {
+    match result {
+        Ok(value) => BoundedJson(value).into_response(),
+        Err(error) => refused(error.status, &error.code, &error.message),
     }
 }
 
+/// When it ends the route, the route's future is dropped, and its slot is free.
+async fn route_deadline(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(ROUTE_TIME, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => refused(
+            StatusCode::GATEWAY_TIMEOUT,
+            "VIEWER_TIMEOUT",
+            "the library did not answer in time",
+        ),
+    }
+}
+
+type Held<E> = State<Arc<Calls<E>>>;
+/// A query that cannot be read is an answer of ours. axum's own text repeats
+/// parts of it.
+type Asked<T> = Result<Query<T>, QueryRejection>;
+
+fn read<T>(asked: Asked<T>) -> Result<T, CallError> {
+    asked
+        .map(|Query(query)| query)
+        .map_err(|_| CallError::invalid("the request lacks a value, or holds one twice".into()))
+}
+
+async fn start<E: Endpoint>(State(calls): Held<E>) -> Response {
+    answer(calls.start().await)
+}
+
 #[derive(Deserialize)]
-struct ContentQuery {
-    db: Option<String>,
-    /// The `file_key` whose source chunks to fetch (codebase-schema graphs).
-    file_key: String,
+struct ListQuery {
+    corpus: String,
+}
+
+async fn list<E: Endpoint>(State(calls): Held<E>, asked: Asked<ListQuery>) -> Response {
+    let work = async { calls.list(read(asked)?.corpus.parse()?).await };
+    answer(work.await)
 }
 
 #[derive(Deserialize)]
 struct SearchQuery {
-    db: Option<String>,
+    corpus: String,
     text: String,
-    profile: String,
 }
 
-async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
-    let backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
+async fn search<E: Endpoint>(State(calls): Held<E>, asked: Asked<SearchQuery>) -> Response {
+    let work = async {
+        let query = read(asked)?;
+        let hits = calls.search(query.corpus.parse()?, &query.text).await?;
+        Ok(json!({ "hits": hits }))
     };
-    if q.text.trim().is_empty()
-        || q.text.len() > 4096
-        || !matches!(q.profile.as_str(), "default" | "codebase")
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            "Provide search text (up to 4096 bytes) and a valid profile",
-        )
-            .into_response();
-    }
-    match backend.search(&q.text, &q.profile, 10).await {
-        Ok(result) => crate::payload::BoundedJson(result).into_response(),
-        Err(e) => error_response(e),
-    }
+    answer(work.await)
 }
 
-/// Fetch a node's associated source text (ordered chunks). Codebase-schema-aware;
-/// returns an empty list for graphs without a `codebase_chunks` collection.
-async fn content(State(state): State<AppState>, Query(q): Query<ContentQuery>) -> Response {
-    let backend = match state.backend_for(q.db.as_deref()) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    match backend.file_content(&q.file_key).await {
-        Ok(chunks) => {
-            crate::payload::BoundedJson(serde_json::json!({ "chunks": chunks })).into_response()
-        }
-        Err(e) => error_response(e),
-    }
+#[derive(Deserialize)]
+struct PassageQuery {
+    corpus: String,
+    parent: String,
+    index: u32,
 }
 
-fn error_response(e: anyhow::Error) -> Response {
-    tracing::error!(error = %e, "request failed");
-    let status = if e.is::<crate::backend_process::Overloaded>() {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::BAD_GATEWAY
+async fn passage<E: Endpoint>(State(calls): Held<E>, asked: Asked<PassageQuery>) -> Response {
+    let work = async {
+        let query = read(asked)?;
+        let corpus = query.corpus.parse()?;
+        let id = calls.passage(corpus, &query.parent, query.index).await?;
+        Ok(json!({ "id": id }))
     };
-    (
-        status,
-        crate::payload::BoundedJson(serde_json::json!({ "error": e.to_string() })),
-    )
-        .into_response()
+    answer(work.await)
 }
 
-/// Bound the whole assembly, including sequences of individually bounded children.
-async fn request_deadline(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let deadline = if req.uri().path() == "/api/reading/extract" {
-        std::time::Duration::from_secs(620)
-    } else {
-        state.request_timeout
+#[derive(Deserialize)]
+struct NodeQuery {
+    id: String,
+}
+
+async fn node<E: Endpoint>(State(calls): Held<E>, asked: Asked<NodeQuery>) -> Response {
+    let work = async { calls.node(&read(asked)?.id).await };
+    answer(work.await)
+}
+
+#[derive(Deserialize)]
+struct NeighborsQuery {
+    id: String,
+    graph: Option<String>,
+}
+
+async fn neighbors<E: Endpoint>(State(calls): Held<E>, asked: Asked<NeighborsQuery>) -> Response {
+    let work = async {
+        let query = read(asked)?;
+        calls.neighbors(&query.id, query.graph.as_deref()).await
     };
-    match tokio::time::timeout(deadline, next.run(req)).await {
-        Ok(response) => response,
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            "viewer request deadline exceeded",
-        )
-            .into_response(),
-    }
+    answer(work.await)
+}
+
+#[derive(Deserialize)]
+struct TextQuery {
+    corpus: String,
+    parent: String,
+}
+
+async fn text<E: Endpoint>(State(calls): Held<E>, asked: Asked<TextQuery>) -> Response {
+    let work = async {
+        let query = read(asked)?;
+        calls.text(query.corpus.parse()?, &query.parent).await
+    };
+    answer(work.await)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Mutex;
+
     use axum::body::{Body, to_bytes};
-    use std::os::unix::fs::PermissionsExt;
+    use axum::http::Method;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn router_enforces_host_auth_database_and_bounded_backend_errors() {
-        let _fixture = crate::backend_process::SCRIPT_FIXTURE.lock().await;
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("backend");
-        let marker = root.path().join("called");
-        let script = format!(
-            "#!/usr/bin/python3\nimport pathlib\npathlib.Path({}).touch()\nprint('{{\"data\":{{\"graphs\":[{{\"name\":\"fixture\",\"edge_definitions\":[]}}]}}}}')\n",
-            serde_json::to_string(marker.to_str().unwrap()).unwrap()
-        );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let router = build_router(AppState {
-            reading: None,
-            bin: bin.to_str().unwrap().into(),
-            limit: Some(1),
-            request_timeout: std::time::Duration::from_secs(60),
-            databases: Arc::new(vec!["fixture".into()]),
-            password: Some(Arc::new("fixture-password".into())),
-            allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
-        });
-        let authorization = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("u:fixture-password")
-        );
-        for (uri, host, auth, expected) in [
-            (
-                "/api/graphs",
-                "rebound.invalid",
-                authorization.as_str(),
-                StatusCode::MISDIRECTED_REQUEST,
-            ),
-            ("/", "localhost:12345", "", StatusCode::UNAUTHORIZED),
-            (
-                "/api/graphs",
-                "localhost:12345",
-                "Basic bad",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                "/api/graphs?db=outside",
-                "localhost:12345",
-                authorization.as_str(),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "/api/search?db=outside&text=evidence&profile=default",
-                "localhost:12345",
-                authorization.as_str(),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "/api/search?text=evidence&profile=arbitrary_collection",
-                "localhost:12345",
-                authorization.as_str(),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "/api/search?text=%20&profile=default",
-                "localhost:12345",
-                authorization.as_str(),
-                StatusCode::BAD_REQUEST,
-            ),
-        ] {
-            let request = Request::builder()
-                .uri(uri)
-                .header(header::HOST, host)
-                .header(header::AUTHORIZATION, auth)
-                .body(Body::empty())
-                .unwrap();
-            assert_eq!(
-                router.clone().oneshot(request).await.unwrap().status(),
-                expected
-            );
-            assert!(!marker.exists(), "rejected route launched a backend");
-        }
-        for db in ["", "?db=fixture"] {
-            let request = Request::builder()
-                .uri(format!("/api/graphs{db}"))
-                .header(header::HOST, "localhost:12345")
-                .header(header::AUTHORIZATION, &authorization)
-                .body(Body::empty())
-                .unwrap();
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                serde_json::json!({"graphs":["fixture"]})
-            );
-        }
-        assert!(marker.exists());
-        for script in [
-            "#!/usr/bin/python3\nprint('not json')\n",
-            "#!/usr/bin/python3\nimport sys\nsys.stderr.write('synthetic-private-diagnostic')\nsys.exit(1)\n",
-        ] {
-            std::fs::write(&bin, script).unwrap();
-            let request = Request::builder()
-                .uri("/api/graphs")
-                .header(header::HOST, "localhost:12345")
-                .header(header::AUTHORIZATION, &authorization)
-                .body(Body::empty())
-                .unwrap();
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-            assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-private-diagnostic"));
-        }
+    use super::*;
+    use crate::calls::tests::{Fake, fails, fake, healthy};
+
+    /// One request for each route, as the page sends it.
+    const ROUTES: [&str; 7] = [
+        "/api/start",
+        "/api/list?corpus=default",
+        "/api/search?corpus=default&text=how%20late%20chunking%20works",
+        "/api/passage?corpus=default&parent=paper_a&index=0",
+        "/api/node?id=documents/paper_a",
+        "/api/neighbors?id=documents/paper_a&graph=papers",
+        "/api/text?corpus=default&parent=paper_a",
+    ];
+
+    /// Answers `passage` too: the shared reply of `db_lookup` holds a text and
+    /// no id.
+    fn answers_all() -> Arc<Calls<Fake>> {
+        fake(1000, |tool, arguments| {
+            if tool == "db_lookup" && arguments["fields"][0] == "_id" {
+                let row = json!({"_id": "chunks/paper_a_chunk_0", "chunk_index": 0});
+                return Ok(json!({"documents": [row]}));
+            }
+            crate::calls::tests::from_files(tool, arguments)
+        })
     }
-    #[tokio::test]
-    async fn graph_route_rejects_cumulative_collection_document_and_byte_overflow() {
-        let _fixture = crate::backend_process::SCRIPT_FIXTURE.lock().await;
-        for (mode, expected) in [
-            ("collections", "32-collection"),
-            ("documents", "document budget"),
-            ("bytes", "aggregate byte budget"),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let bin = root.path().join("backend");
-            let script = format!(
-                r#"#!/usr/bin/python3
-import json, pathlib, sys
-mode = {mode:?}
-args = sys.argv[1:]
-with pathlib.Path(__file__).with_name('calls').open('a') as f:
-    f.write(json.dumps(args) + '\n')
-if 'graph' in args:
-    names = ['n' + str(i) for i in range(33)] if mode == 'collections' else ['left', 'right']
-    print(json.dumps({{'data':{{'graphs':[{{'name':'fixture','edge_definitions':[{{'collection':'edges','from':names,'to':[]}}]}}]}}}}))
-elif 'export' in args:
-    col = args[args.index('export') + 1]
-    if mode == 'documents':
-        for i in range(30000): print(json.dumps({{'_id': col + '/' + str(i)}}))
-    elif mode == 'bytes':
-        print(json.dumps({{'_id': col + '/one', 'text':'X' * (4 * 1024 * 1024 + 1024)}}))
-else:
-    sys.exit(9)
-"#
-            );
-            std::fs::write(&bin, script).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let router = build_router(AppState {
-                reading: None,
-                bin: bin.to_str().unwrap().into(),
-                limit: None,
-                request_timeout: std::time::Duration::from_secs(60),
-                databases: Arc::new(vec!["fixture".into()]),
-                password: None,
-                allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
-            });
-            let request = Request::builder()
-                .uri("/api/graph-data?graph=fixture")
-                .header(header::HOST, "localhost:12345")
-                .body(Body::empty())
-                .unwrap();
-            let response =
-                tokio::time::timeout(std::time::Duration::from_secs(10), router.oneshot(request))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{mode}");
-            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-            assert!(
-                String::from_utf8_lossy(&bytes).contains(expected),
-                "{mode}: {bytes:?}"
-            );
-            let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
-            let count = calls.lines().count();
-            assert_eq!(
-                count,
-                if mode == "collections" { 1 } else { 3 },
-                "{mode}: {calls}"
-            );
-            assert!(
-                !calls.contains("collections"),
-                "overflow must stop before count lookup"
-            );
-        }
+
+    struct Viewer {
+        app: Router,
+        calls: Arc<Calls<Fake>>,
+        cookie: String,
+        page_key: String,
     }
-    #[tokio::test]
-    async fn concurrent_routes_cap_actual_children_and_readmit_after_completion() {
-        let _fixture = crate::backend_process::SCRIPT_FIXTURE.lock().await;
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("backend");
-        std::fs::write(
-            &bin,
-            r#"#!/usr/bin/python3
-import os, pathlib, time
-root = pathlib.Path(__file__).parent
-(root / ('started-' + str(os.getpid()))).touch()
-deadline = time.monotonic() + 10
-while not (root / 'release').exists():
-    if time.monotonic() > deadline: raise SystemExit(9)
-    time.sleep(0.01)
-print('{"data":{"graphs":[]}}')
-"#,
+
+    const HOST: &str = "127.0.0.1:4321";
+
+    async fn ask(app: &Router, method: Method, uri: &str, headers: &[(&str, &str)]) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, HOST);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn body(response: Response) -> String {
+        let bytes = to_bytes(response.into_body(), 1 << 24).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn between<'a>(text: &'a str, before: &str, after: &str) -> &'a str {
+        let (_, rest) = text.split_once(before).unwrap();
+        rest.split_once(after).unwrap().0
+    }
+
+    /// The whole router, opened by its link as a person does.
+    async fn viewer(calls: Arc<Calls<Fake>>) -> Viewer {
+        let access = Access::new(HOST.parse().unwrap(), calls.database().to_owned());
+        let link = access.link();
+        let app = router(calls.clone(), Arc::new(access));
+        let opened = ask(
+            &app,
+            Method::GET,
+            link.strip_prefix("http://127.0.0.1:4321").unwrap(),
+            &[],
         )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let router = build_router(AppState {
-            reading: None,
-            bin: bin.to_str().unwrap().into(),
-            limit: Some(1),
-            request_timeout: std::time::Duration::from_secs(60),
-            databases: Arc::new(vec!["fixture".into()]),
-            password: None,
-            allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
+        .await;
+        assert_eq!(opened.status(), StatusCode::OK);
+        let cookie = opened.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let page_key = between(&body(opened).await, "page-key\" content=\"", "\"").to_owned();
+        Viewer {
+            app,
+            calls,
+            cookie,
+            page_key,
+        }
+    }
+
+    impl Viewer {
+        /// A request as the page makes it.
+        async fn get(&self, uri: &str) -> (StatusCode, Value) {
+            let headers = [
+                ("cookie", self.cookie.as_str()),
+                ("x-hades-page-key", &self.page_key),
+                ("x-hades-database", "laptop_kb"),
+            ];
+            let response = ask(&self.app, Method::GET, uri, &headers).await;
+            let status = response.status();
+            let text = body(response).await;
+            (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_api_routes_are_exactly_these() {
+        let viewer = viewer(answers_all()).await;
+        for (uri, keys) in ROUTES.into_iter().zip([
+            &["collections", "database", "graphs"][..],
+            &["rows", "total"],
+            &["hits"],
+            &["id"],
+            &["attrs", "collection", "degree", "id", "label"],
+            &["edges", "nodes", "rows"],
+            &["gap", "overlap", "spacing", "text", "whole"],
+        ]) {
+            let (status, value) = viewer.get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {value}");
+            let mut found: Vec<_> = value.as_object().unwrap().keys().collect();
+            found.sort();
+            assert_eq!(found, keys, "{uri}");
+        }
+        for uri in [
+            "/api/databases",
+            "/api/graphs?db=laptop_kb",
+            "/api/graph-data?graph=papers",
+            "/api/expand?graph=papers&node=documents/paper_a",
+            "/api/content?file_key=a",
+            "/api/reading/state",
+            "/api/reading/chat",
+            "/api",
+            "/api/",
+            "/reading",
+            "/reading.js",
+            "/reading.css",
+            "/reading-chat.js",
+            "/workspace-chat.js",
+            "/vendor/pdf.mjs",
+        ] {
+            let (status, value) = viewer.get(uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {value}");
+        }
+    }
+
+    /// The second half fails if a route is added outside `guard`, the first if
+    /// the cookie alone opens the API.
+    #[tokio::test]
+    async fn no_route_runs_without_the_cookie() {
+        let viewer = viewer(answers_all()).await;
+        let page = [
+            ("x-hades-page-key", viewer.page_key.as_str()),
+            ("x-hades-database", "laptop_kb"),
+        ];
+        let cookie = [("cookie", viewer.cookie.as_str()), page[1]];
+        for uri in ROUTES {
+            let status = ask(&viewer.app, Method::GET, uri, &cookie).await.status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} by cookie alone");
+        }
+        let files = ASSETS.iter().map(|(path, ..)| *path);
+        for uri in ROUTES.into_iter().chain(files).chain(["/open.js", "/x"]) {
+            for method in [Method::GET, Method::HEAD, Method::POST] {
+                let status = ask(&viewer.app, method.clone(), uri, &page).await.status();
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            }
+        }
+        assert!(viewer.calls.seen().is_empty());
+        for (path, kind, bytes) in ASSETS {
+            let response = ask(&viewer.app, Method::GET, path, &cookie).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], *kind);
+            let served = to_bytes(response.into_body(), 1 << 24).await.unwrap();
+            assert_eq!(served, *bytes, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_name_from_the_page_goes_nowhere() {
+        let plain = viewer(answers_all()).await;
+        plain.get("/api/node?id=documents/a").await;
+        let odd = viewer(answers_all()).await;
+        let (status, _) = odd
+            .get("/api/node?id=documents/a&tool=db_purge&db=other&collection=x&fields=y")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(odd.calls.seen(), plain.calls.seen());
+        assert_eq!(odd.calls.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_read_sends_nothing_and_is_not_repeated() {
+        let viewer = viewer(answers_all()).await;
+        for uri in [
+            "/api/list",
+            "/api/list?corpus=marker",
+            "/api/search?corpus=default",
+            "/api/passage?corpus=default&parent=a&index=marker",
+            "/api/node?id=marker",
+            "/api/node?id=documents/a&id=marker",
+            "/api/neighbors?graph=marker",
+            "/api/neighbors?id=documents/a&graph=",
+            "/api/text?parent=marker",
+        ] {
+            let (status, value) = viewer.get(uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(value["code"], "INVALID_PARAMS", "{uri}");
+            assert!(!value.to_string().contains("marker"), "{uri}: {value}");
+        }
+        assert!(viewer.calls.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_error_is_a_code_and_a_text() {
+        let viewer = viewer(fails("REFUSED", "not for you")).await;
+        let (status, value) = viewer.get(ROUTES[1]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(value, json!({"code": "REFUSED", "error": "not for you"}));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_database_changed_shows_no_rows() {
+        let text = "database 'laptop_kb' is not held for this client (held: reader_kb)";
+        let viewer = viewer(fails("REFUSED", text)).await;
+        for uri in ROUTES {
+            let (status, value) = viewer.get(uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(value, json!({"code": "REFUSED", "error": text}), "{uri}");
+        }
+    }
+
+    /// The clock is paused, so it jumps to the deadline once nothing else runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_endpoint_ends_at_the_route_deadline() {
+        // No permit: no call is ever answered.
+        let viewer = viewer(fake(0, |_, _| Ok(Value::Null))).await;
+        let before = tokio::time::Instant::now();
+        // More than there are slots, one after the other.
+        for _ in 0..5 {
+            let (status, value) = viewer.get(ROUTES[1]).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(value["code"], "VIEWER_TIMEOUT");
+        }
+        assert_eq!(before.elapsed().as_secs(), 5 * 75);
+    }
+
+    // --- over real connections ---
+
+    async fn raw(addr: SocketAddr, host: &str, target: &str, headers: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    fn status(reply: &str) -> &str {
+        reply.split(' ').nth(1).unwrap_or_default()
+    }
+
+    /// The owner's choice of the default bind (hub choice c-my280hyo): with port
+    /// 0 the system picks, and everything that names a port names the real one.
+    #[tokio::test]
+    async fn on_port_0_the_link_opens_the_viewer_on_the_real_port() {
+        let _admission = crate::transport_limits::ADMISSION_FIXTURE.lock().await;
+        let (send, printed) = tokio::sync::oneshot::channel::<String>();
+        let calls = Arc::into_inner(healthy()).unwrap();
+        let server = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+            send.send(line.to_owned()).unwrap();
+            Ok(())
         });
-        let request = || {
-            Request::builder()
-                .uri("/api/graphs")
-                .header(header::HOST, "localhost:12345")
-                .body(Body::empty())
-                .unwrap()
+        let client = async {
+            let line = printed.await.unwrap();
+            let link = line
+                .strip_prefix("hades-viewer is ready. Open this link once: http://")
+                .unwrap_or_else(|| panic!("not the ready line: {line}"));
+            let (host, open) = link.split_at(link.find('/').unwrap());
+            let addr: SocketAddr = host.parse().unwrap();
+            assert!(addr.ip().is_loopback());
+            assert_ne!(addr.port(), 0, "the printed port is the bound one");
+
+            // No other name reaches the link, so none of these uses it up.
+            let other = if addr.port() == 1 { 2 } else { addr.port() - 1 };
+            for name in [format!("127.0.0.1:{other}"), "127.0.0.1:0".into()] {
+                assert_eq!(status(&raw(addr, &name, open, "").await), "421", "{name}");
+            }
+            assert_eq!(status(&raw(addr, host, "/api/start", "").await), "401");
+
+            let opened = raw(addr, host, open, "").await;
+            assert_eq!(status(&opened), "200", "{opened}");
+            let cookie = between(&opened, "set-cookie: ", ";");
+            assert!(cookie.starts_with(&format!("hades_viewer_{}=", addr.port())));
+            let key = between(&opened, "page-key\" content=\"", "\"");
+            assert_eq!(status(&raw(addr, host, open, "").await), "401", "once only");
+
+            let cookie = format!("Cookie: {cookie}\r\n");
+            assert_eq!(status(&raw(addr, host, "/", &cookie).await), "200");
+            assert_eq!(status(&raw(addr, host, "/api/start", &cookie).await), "401");
+            let page = format!("{cookie}x-hades-page-key: {key}\r\n");
+            let started = raw(addr, host, "/api/start", &page).await;
+            assert_eq!(status(&started), "200");
+            assert!(started.contains("\"database\":\"laptop_kb\""), "{started}");
+            // The same proofs under another spelling of the host.
+            let local = format!("localhost:{}", addr.port());
+            assert_eq!(status(&raw(addr, &local, "/api/start", &page).await), "200");
         };
-        let mut calls = tokio::task::JoinSet::new();
-        for _ in 0..8 {
-            calls.spawn(router.clone().oneshot(request()));
-        }
-        // Four admitted children are held by the fixture gate. The remaining
-        // requests must fail promptly without launching additional processes.
-        for _ in 0..4 {
-            let response =
-                tokio::time::timeout(std::time::Duration::from_secs(3), calls.join_next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let pids = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let pids: Vec<u32> = std::fs::read_dir(root.path())
-                    .unwrap()
-                    .filter_map(|entry| {
-                        entry
-                            .unwrap()
-                            .file_name()
-                            .to_str()?
-                            .strip_prefix("started-")?
-                            .parse()
-                            .ok()
-                    })
-                    .collect();
-                if pids.len() == 4 {
-                    break pids;
-                }
-                assert!(pids.len() < 4, "admission launched too many children");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            // The client's end drops the server, and its listener with it.
+            tokio::select! {
+                result = server => panic!("the server ended first: {result:?}"),
+                () = client => {}
             }
+            // Its connections run as tasks of their own, so wait for those too.
+            crate::transport_limits::all_connections_closed().await;
         })
         .await
-        .unwrap();
-        assert!(
-            pids.iter()
-                .all(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
-        );
-        std::fs::write(root.path().join("release"), "").unwrap();
-        while let Some(result) = calls.join_next().await {
-            assert_eq!(result.unwrap().unwrap().status(), StatusCode::OK);
-        }
-        assert!(
-            pids.iter()
-                .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists()),
-            "responses returned before direct children were reaped"
-        );
-        assert_eq!(
-            router.oneshot(request()).await.unwrap().status(),
-            StatusCode::OK
-        );
+        .expect("the server answers and ends in time");
     }
+
     #[tokio::test]
-    async fn whole_request_deadline_spans_multiple_backend_calls() {
-        let _fixture = crate::backend_process::SCRIPT_FIXTURE.lock().await;
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("backend");
-        std::fs::write(&bin, r#"#!/usr/bin/python3
-import json, os, pathlib, sys, time
-root = pathlib.Path(__file__).parent
-(root / ('pid-' + str(os.getpid()))).touch()
-time.sleep(0.1)
-if 'graph' in sys.argv:
-    print(json.dumps({'data':{'graphs':[{'name':'fixture','edge_definitions':[{'collection':'edges','from':['left'],'to':['right']}]}]}}))
-elif 'export' in sys.argv:
-    col = sys.argv[sys.argv.index('export') + 1]
-    print(json.dumps({'_id':col + '/one'}))
-else:
-    print(json.dumps({'data':{'collections':[]}}))
-"#).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let router = build_router(AppState {
-            reading: None,
-            bin: bin.to_str().unwrap().into(),
-            limit: None,
-            request_timeout: std::time::Duration::from_millis(350),
-            databases: Arc::new(vec!["fixture".into()]),
-            password: None,
-            allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
-        });
-        let request = Request::builder()
-            .uri("/api/graph-data?graph=fixture")
-            .header(header::HOST, "localhost:12345")
-            .body(Body::empty())
-            .unwrap();
-        let response = router.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        let pids: Vec<u32> = std::fs::read_dir(root.path())
-            .unwrap()
-            .filter_map(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_str()?
-                    .strip_prefix("pid-")?
-                    .parse()
-                    .ok()
-            })
-            .collect();
-        assert!(
-            pids.len() >= 2,
-            "deadline did not exercise multiple children"
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while pids
-                .iter()
-                .any(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+    async fn a_link_that_cannot_be_printed_ends_the_start_and_is_not_repeated() {
+        let link = Mutex::new(String::new());
+        let calls = Arc::into_inner(healthy()).unwrap();
+        let ended = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+            *link.lock().unwrap() = line.rsplit_once("key=").unwrap().1.to_owned();
+            Err(anyhow!("stdout is closed"))
         })
         .await
-        .expect("request deadline left an unreaped direct child");
+        .unwrap_err();
+        let link = link.into_inner().unwrap();
+        assert_eq!(link.len(), 64);
+        assert!(!format!("{ended:?}").contains(&link));
     }
-}
 
-#[cfg(test)]
-mod envelope_route_tests {
-    use super::*;
-    use axum::body::{Body, to_bytes};
-    use std::os::unix::fs::PermissionsExt;
-    use tower::ServiceExt;
-
+    /// The bind is the first check, then the folder. Neither needs an endpoint,
+    /// and with neither right nothing is contacted.
     #[tokio::test]
-    async fn private_backend_failure_envelope_is_rejected() {
-        let _fixture = crate::backend_process::SCRIPT_FIXTURE.lock().await;
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("backend");
-        for success in [true, false] {
-            let envelope = serde_json::json!({
-                "success": success,
-                "data": {"graphs":[{"name":"synthetic-graph","edge_definitions":[]}]},
-                "error": if success { None } else { Some("synthetic backend failure") }
-            });
-            let script = format!("#!/usr/bin/python3\nprint({:?})\n", envelope.to_string());
-            std::fs::write(&bin, script).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let router = build_router(AppState {
-                reading: None,
-                bin: bin.to_str().unwrap().into(),
-                limit: None,
-                request_timeout: std::time::Duration::from_secs(5),
-                databases: Arc::new(vec!["fixture".into()]),
-                password: None,
-                allowed_hosts: Arc::new(vec!["localhost:12345".into()]),
-            });
-            let response = router
-                .oneshot(
-                    Request::builder()
-                        .uri("/api/graphs")
-                        .header(header::HOST, "localhost:12345")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                if success {
-                    StatusCode::OK
-                } else {
-                    StatusCode::BAD_GATEWAY
-                }
-            );
-            let body = to_bytes(response.into_body(), 1024).await.unwrap();
-            let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            if success {
-                assert_eq!(data, serde_json::json!({"graphs":["synthetic-graph"]}));
-            } else {
-                assert!(
-                    data["error"]
-                        .as_str()
-                        .unwrap()
-                        .contains("backend reported failure")
-                );
-                assert!(!String::from_utf8_lossy(&body).contains("synthetic backend failure"));
-                assert!(!String::from_utf8_lossy(&body).contains("synthetic-graph"));
-            }
-        }
+    async fn a_refused_start_names_its_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = async |bind: &str| {
+            let error = serve("https://127.0.0.1:1/mcp", dir.path(), bind).await;
+            format!("{:#}", error.unwrap_err())
+        };
+        let error = start("0.0.0.0:0").await;
+        assert!(error.contains("binds loopback only"), "{error}");
+        let error = start("127.0.0.1:0").await;
+        assert!(error.contains("client.token is missing"), "{error}");
     }
 }

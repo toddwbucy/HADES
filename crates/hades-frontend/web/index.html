@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/hades-logo.png">
 <title>HADES · Human Augmented Data Exploration System</title>
 <style>
   :root {
@@ -33,7 +34,6 @@
   .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
   #stats { color: var(--muted); font-size: 11px; }
   #stats b { color: var(--fg); }
-  #partial { color: #d29922; }
   .sublabel { color: var(--muted); font-size: 10px; text-transform: uppercase;
     letter-spacing: .5px; margin: 8px 0 3px; }
   #legend, #edge-legend { display: flex; flex-direction: column; gap: 3px; }
@@ -42,12 +42,6 @@
   #inspector .k { color: var(--accent); font-size: 11px; word-break: break-all; }
   #inspector .v { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
   #inspector .empty { color: var(--muted); margin-top: 20px; }
-  #inspector .source { white-space: pre; overflow: auto; max-height: 45vh; margin-top: 8px;
-    background: var(--bg); border: 1px solid var(--edge); border-radius: 6px; padding: 8px;
-    font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.45; }
-  #load-source { width: 100%; margin-top: 10px; cursor: pointer; background: var(--bg);
-    color: var(--fg); border: 1px solid var(--edge); border-radius: 6px; padding: 6px; font: inherit; }
-  #load-source:hover { border-color: var(--accent); }
   #overlay { position: absolute; top: 10px; left: 10px; background: #000a;
     padding: 4px 10px; border-radius: 6px; font-size: 11px; color: var(--muted); }
   .hint { color: var(--muted); font-size: 10px; margin-top: 2px; }
@@ -75,23 +69,25 @@
 <body>
 <header id="workspace-header">
   <div class="brand"><img class="brand-logo" src="/hades-logo.png" alt="HADES — Human Augmented Data Exploration System"><span class="header-divider">/</span><span class="brand-caption">Knowledge workspace</span></div>
-  <div class="header-actions"><a href="/reading">Guided reading</a><label for="workspace-layout">Layout</label><select id="workspace-layout"><option value="auto">Auto</option><option value="wide">Wide</option><option value="compact">Compact</option></select></div>
+  <div class="header-actions"><label for="workspace-layout">Layout</label><select id="workspace-layout"><option value="auto">Auto</option><option value="wide">Wide</option><option value="compact">Compact</option></select></div>
 </header>
 <div id="app">
   <aside id="controls">
     <div class="eyebrow">Workspace</div>
-    <div id="stats">no graph loaded</div>
+    <div id="stats">connecting…</div>
 
     <h2>Database</h2>
-    <select id="db-picker"></select>
+    <div id="db-name"></div>
+    <details id="db-collections"><summary>Collections</summary><div id="collections" class="hint"></div></details>
 
     <h2>Graph</h2>
-    <select id="graph-picker"></select>
-    <label>Max nodes per collection (0 = all)</label>
-    <input id="load-limit" type="number" min="0" value="0" step="100">
-    <button id="reload">Reload snapshot</button>
-    <div class="hint">Cap the initial load for large graphs, then double-click any
-      node to pull its real neighborhood from the backend and grow outward.</div>
+    <select id="graph-picker" aria-label="Graph"></select>
+    <div class="hint">The map starts empty. Double-click a node to add what it
+      connects to in this graph, up to 100 connections.</div>
+
+    <h2>Start from a list</h2>
+    <div class="tab-row" id="start-tabs"><button data-list="default" disabled>Documents</button><button data-list="codebase" disabled>Code files</button></div>
+    <div id="start-status" class="hint" role="status"></div><div id="start-list"></div>
 
     <h2>Find knowledge</h2>
     <form id="search-form">
@@ -100,10 +96,10 @@
       <div class="search-row"><select id="search-profile" aria-label="Search corpus"><option value="default">Documents</option><option value="codebase">Code</option></select><button type="submit" id="search-submit">Search</button></div>
     </form>
     <div id="search-status" class="hint" role="status"></div><div id="search-results"></div>
-    <h2>Library <span id="library-count"></span></h2>
-    <input id="library-filter" type="search" placeholder="Filter titles and terms…" aria-label="Filter library">
-    <div class="tab-row" id="library-tabs"><button class="active" data-library="outline">Outline</button><button data-library="concepts">Glossary</button><button data-library="all">All objects</button></div>
-    <nav id="library" aria-label="Knowledge library"></nav>
+    <h2>On the map <span id="library-count"></span></h2>
+    <input id="library-filter" type="search" placeholder="Filter titles and terms…" aria-label="Filter the map">
+    <div class="tab-row" id="library-tabs"><button class="active" data-library="all">All</button><button data-library="outline">Outline</button><button data-library="concepts">Glossary</button></div>
+    <nav id="library" aria-label="Objects on the map"></nav>
     <details id="graph-settings"><summary>Graph appearance</summary>
     <h2>Styling</h2>
     <label>Color nodes by</label>
@@ -140,13 +136,12 @@
   <main id="stage" class="split-mode">
     <div id="stage-toolbar"><span id="view-title">Explore your knowledge</span><div class="tab-row" id="view-tabs"><button data-view="reading">Read</button><button data-view="split" class="active">Split</button><button data-view="graph">Graph</button></div></div>
     <div id="stage-content">
-      <article id="reader"><div id="reader-kind" class="eyebrow">A shared point of reference</div><h1 id="reader-title">Knowledge, in context.</h1><div id="reader-meta"></div><div id="reader-body">Choose a document or a concept from the library. Follow its relationships, inspect the source, and collect references for your conversation.</div><div id="reader-links"></div></article>
+      <article id="reader"><div id="reader-kind" class="eyebrow">A shared point of reference</div><h1 id="reader-title">Knowledge, in context.</h1><div id="reader-meta"></div><div id="notice" role="alert" hidden></div><div id="reader-body">Connecting…</div><div id="reader-note"></div><div id="reader-actions"></div><div id="reader-links"></div></article>
       <div id="canvas"><div id="graph"></div><div id="overlay">Select a node to read · double-click to expand</div><div class="canvas-label">RELATIONSHIP MAP</div></div>
     </div>
   </main>
 
   <aside id="inspector">
-    <section id="chat" aria-label="Knowledge conversation"><h2>Explore with Codex</h2><p id="chat-status" role="status">Connecting to Codex…</p><a id="chat-reading-link" hidden>Return to guided reading</a><div id="chat-controls" hidden><div class="controls"><button id="chat-new">New conversation</button><button id="chat-find">Find a conversation</button><button id="chat-history">Conversation history</button></div><label>Saved conversations<select id="chat-bindings"></select></label><div class="controls"><button id="chat-resume">Resume</button><button id="chat-release">Release to another client</button></div><div id="chat-browser"></div><button id="chat-older" hidden>Earlier exchanges</button><div id="chat-messages" role="log" aria-label="Conversation messages"></div><div id="chat-approvals"></div><details open><summary>Context for the next message</summary><p id="chat-context-note" class="muted"></p><label hidden>Passages (saved highlights)<select id="chat-passages" multiple size="4"></select></label><label hidden>Accepted knowledge<select id="chat-knowledge" multiple size="3"></select></label><p id="chat-reference-note" class="muted"></p><button id="chat-reference-clear">Clear conversation references</button></details><label>Your message<textarea id="chat-message" rows="4" maxlength="8000"></textarea></label><div class="controls"><button id="chat-send">Send</button><button id="chat-stop">Stop response</button><button id="chat-reconcile">Reconcile history</button><button id="chat-recover">Recover saved submission</button></div></div></section>
     <details id="workspace-references" open><summary>Reference tray</summary>
     <div class="eyebrow">Conversation context</div><h1 class="context-title">A common reference</h1>
     <p class="muted">Collect exact objects and passages to discuss with your agent.</p>
@@ -154,7 +149,7 @@
     <div class="hint">Select text in the reader to include a passage.</div>
     <div id="context-items"></div>
     <button id="copy-context" disabled>Copy context for agent</button><button id="clear-context" disabled>Clear context</button>
-    <p id="context-status" class="hint" role="status">Objects in this tray will be included with your next chat message.</p>
+    <p id="context-status" class="hint" role="status">References in this tray can be copied as text.</p>
     </details>
     <button id="share-view">Copy link to this view</button>
     <details id="object-details"><summary>Object details &amp; provenance</summary><div id="inspect-body"><div class="empty">Select a node or edge.</div></div></details>
@@ -165,12 +160,12 @@
 <div id="ctxmenu" class="ctx" hidden>
   <button data-act="agent">Copy node briefing</button>
   <button data-act="link">Copy deep link</button>
-  <button data-act="source">Show source</button>
+  <button data-act="source">Read the text</button>
   <button data-act="expand">Expand neighborhood</button>
   <button data-act="focus">Focus</button>
 </div>
 
-<!-- Fallback when the clipboard API is unavailable (plain-HTTP LAN access). -->
+<!-- Fallback when the clipboard API is unavailable. -->
 <div id="copy-modal" hidden>
   <div class="modal-box">
     <div id="modal-title"></div>
@@ -185,6 +180,5 @@
 <script src="/workspace-model.js"></script>
 <script src="/viewer.js"></script>
 <script src="/workspace.js"></script>
-<script type="module" src="/workspace-chat.js"></script>
 </body>
 </html>

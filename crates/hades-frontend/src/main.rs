@@ -1,34 +1,47 @@
-//! `hades-viewer` — a local, WebGL graph-visualization frontend for HADES graphs.
+//! `hades-viewer` — the local front end of HADES.
 //!
-//! Graph reads consume the CLI JSON contract. Guided reading uses the shared
-//! core contracts over the daemon Unix socket; the daemon owns all mutations.
+//! It runs on the user's own machine and is a client of the MCP endpoint. It
+//! starts no other program and opens no database connection, and the crate
+//! depends on no other HADES crate (g9 step 2). The credential is in the
+//! identity folder, stays in this process, and is never an argument.
 //!
-//! Three modes:
-//!   * `hades-viewer dump  --db <db> --graph <g>`  -> print the graph-JSON to stdout
-//!     (proves the coupling contract with no frontend involved).
-//!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
+//! Two modes:
+//!   * `hades-viewer serve --mcp-endpoint <url> --identity-dir <dir>` -> serve the page
+//!     on loopback, and print the link that opens it.
 //!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
 //!     home folder in the user's own database in step with the disk (g13 step 1).
 
-mod assemble;
-mod backend_process;
+mod access;
+mod calls;
 mod contract;
 mod map;
 mod mcp_client;
+mod passages;
 mod payload;
-mod reading;
 mod server;
+mod shutdown;
 mod transport_limits;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
-use assemble::Backend;
 use clap::{Args, Parser, Subcommand};
+
+/// Where `serve` binds with no `--bind`: loopback, on a port that the system
+/// picks at each start.
+///
+/// A browser treats `http://127.0.0.1:<port>` as one place, whoever serves it.
+/// On a known port another user's program can serve a page while the viewer is
+/// down, and that page, in an open tab or as a service worker, then acts on the
+/// viewer as the viewer's own. Nobody can know a port ahead that is picked at the
+/// start (g9 step 2, hub choice c-my280hyo).
+const DEFAULT_BIND: &str = "127.0.0.1:0";
 
 #[derive(Parser)]
 #[command(
     name = "hades-viewer",
     version,
-    about = "WebGL graph viewer for HADES graphs"
+    about = "The local HADES front end: a viewer and a home folder mapper over MCP"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,79 +50,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Assemble a graph snapshot and print it as JSON (no server, no frontend).
-    Dump(DumpArgs),
-    /// Serve the interactive viewer over loopback.
+    /// Serve the viewer on this machine, and print the link that opens it.
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
     /// names, sizes and times, and no file content.
     Map(map::MapArgs),
 }
 
-/// Shared backend-invocation options.
-#[derive(Args, Clone)]
-struct BackendArgs {
-    /// Source database (passed to `hades --db`).
-    #[arg(long)]
-    db: String,
-    /// Path to the `hades` binary (defaults to `hades` on PATH).
-    #[arg(long, default_value = "hades")]
-    hades_bin: String,
-    /// Cap documents per collection; marks the snapshot partial when hit.
-    #[arg(long)]
-    limit: Option<u32>,
-}
-
-impl BackendArgs {
-    fn backend(&self) -> Backend {
-        Backend {
-            bin: self.hades_bin.clone(),
-            database: self.db.clone(),
-            limit: self.limit,
-        }
-    }
-}
-
+/// How this machine reaches the endpoint, the same for `serve` and for `map`.
+/// Neither takes a token or a key.
 #[derive(Args)]
-struct DumpArgs {
-    #[command(flatten)]
-    backend: BackendArgs,
-    /// Named graph to assemble.
-    #[arg(long)]
-    graph: String,
-    /// Pretty-print the JSON.
-    #[arg(long)]
-    pretty: bool,
+struct EndpointArgs {
+    /// Address of the MCP endpoint, its path included.
+    // Its value is not shown in the help: a credential can be pasted into it.
+    #[arg(long, env = "HADES_MCP_ENDPOINT", hide_env_values = true)]
+    mcp_endpoint: String,
+    /// Folder that holds client.token and endpoint.crt, and client.crt with
+    /// client.key when the backend's entry lists a certificate.
+    #[arg(long, env = "HADES_IDENTITY_DIR", hide_env_values = true)]
+    identity_dir: PathBuf,
 }
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Databases the viewer may serve — repeat `--db` to restrict to a specific
-    /// set (first is the default). Omit entirely to serve EVERY database the
-    /// hades user can access (ArangoDB ACLs are the gate).
-    #[arg(long = "db")]
-    databases: Vec<String>,
-    /// Path to the `hades` binary (defaults to `hades` on PATH).
-    #[arg(long, default_value = "hades")]
-    hades_bin: String,
-    /// Cap documents per collection; marks the snapshot partial when hit.
-    #[arg(long)]
-    limit: Option<u32>,
-    /// Require HTTP Basic auth with this password (any username). Mandatory when
-    /// binding to a non-loopback address, since the viewer reads whole databases.
-    #[arg(long)]
-    password: Option<String>,
-    /// Read authentication password from a local file. Required for LAN reading writes.
-    #[arg(long, conflicts_with = "password")]
-    password_file: Option<std::path::PathBuf>,
-    /// Unix daemon serving the guided-reading database.
-    #[arg(long, requires = "reading_db")]
-    reading_socket: Option<std::path::PathBuf>,
-    /// Explicit database served by the reading daemon.
-    #[arg(long, requires = "reading_socket")]
-    reading_db: Option<String>,
-    /// Address to bind (loopback or a private LAN IP only).
-    #[arg(long, default_value = "127.0.0.1:8088")]
+    #[command(flatten)]
+    endpoint: EndpointArgs,
+    /// Address to bind, as IP:PORT. Loopback only.
+    ///
+    /// With no --bind, the system picks a free port at each start. The link that
+    /// the viewer prints holds it.
+    ///
+    /// --bind 127.0.0.1:<port> sets a fixed port, for a machine only you use. On
+    /// a shared machine a fixed port leaves this open: a page that another user's
+    /// program served on that port while the viewer was down, in an open tab or
+    /// as a service worker, can use the viewer as its own page once it starts.
+    #[arg(long, default_value = DEFAULT_BIND)]
     bind: String,
 }
 
@@ -143,95 +118,127 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "hades_viewer=info".into());
     log_to(filter, std::io::stderr).init();
 
-    let cli = Cli::parse();
-    let command = match cli.command {
-        // Before the signal handlers, which only end the child processes of the
-        // other modes. A map run is ended by the signal itself, and the next run
-        // sends what is left.
-        Command::Map(args) => return map::command(args, std::env::var_os("HOME").as_deref()).await,
-        command => command,
-    };
-    backend_process::install_shutdown_signals()?;
-    let result = async {
-        match command {
-            Command::Map(_) => unreachable!("it has returned above"),
-            Command::Dump(args) => {
-                let snapshot = args.backend.backend().assemble(&args.graph).await?;
-                let json = if args.pretty {
-                    serde_json::to_string_pretty(&snapshot)?
-                } else {
-                    serde_json::to_string(&snapshot)?
-                };
-                println!("{json}");
-                Ok(())
-            }
-            Command::Serve(args) => {
-                if args.reading_socket.is_some() && args.password.is_some() {
-                    anyhow::bail!("guided reading requires --password-file rather than a command-line password");
-                }
-                let password = load_password(args.password_file, args.password)?;
-                server::serve(
-                    args.hades_bin,
-                    args.limit,
-                    args.databases,
-                    password,
-                    args.reading_socket.zip(args.reading_db),
-                    &args.bind,
-                )
-                .await
-            }
+    match Cli::parse().command {
+        Command::Serve(args) => {
+            shutdown::install_shutdown_signals()?;
+            let to = args.endpoint;
+            server::serve(&to.mcp_endpoint, &to.identity_dir, &args.bind).await
         }
+        // With no signal handler: a run is ended by the signal itself, and the
+        // next run sends what is left.
+        Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
     }
-    .await;
-    backend_process::shutdown_and_wait().await;
-    result
-}
-
-/// Read a file-backed credential without treating an empty file as authentication.
-fn load_password(
-    file: Option<std::path::PathBuf>,
-    inline: Option<String>,
-) -> anyhow::Result<Option<String>> {
-    let password = match file {
-        Some(path) => Some(
-            std::fs::read_to_string(path)?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
-        ),
-        None => inline,
-    };
-    anyhow::ensure!(
-        password.as_deref() != Some(""),
-        "password must not be empty"
-    );
-    Ok(password)
 }
 
 #[cfg(test)]
-mod password_tests {
-    use super::load_password;
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::net::SocketAddr;
+
+    const TWO: [&str; 4] = ["--mcp-endpoint", "https://e/mcp", "--identity-dir", "id"];
+
+    fn parse(mode: &str, more: &[&str]) -> Result<Command, clap::Error> {
+        let args = ["hades-viewer", mode].into_iter().chain(TWO);
+        Cli::try_parse_from(args.chain(more.iter().copied())).map(|cli| cli.command)
+    }
+
+    fn bind_of(more: &[&str]) -> SocketAddr {
+        match parse("serve", more).unwrap() {
+            Command::Serve(serve) => serve.bind.parse().unwrap(),
+            Command::Map(_) => panic!("not a serve command"),
+        }
+    }
+
+    /// The two settings are all that `serve` needs, and `map` takes the same.
+    #[test]
+    fn serve_and_map_read_the_same_two_settings() {
+        for mode in ["serve", "map"] {
+            let endpoint = match parse(mode, &[]).unwrap() {
+                Command::Serve(serve) => serve.endpoint,
+                Command::Map(map) => map.endpoint,
+            };
+            assert_eq!(endpoint.mcp_endpoint, "https://e/mcp");
+            assert_eq!(endpoint.identity_dir, PathBuf::from("id"));
+            let mut cli = Cli::command();
+            let command = cli.find_subcommand_mut(mode).unwrap();
+            for (id, variable) in [
+                ("mcp_endpoint", "HADES_MCP_ENDPOINT"),
+                ("identity_dir", "HADES_IDENTITY_DIR"),
+            ] {
+                let arg = command.get_arguments().find(|arg| arg.get_id() == id);
+                let arg = arg.unwrap_or_else(|| panic!("{mode} has no {id}"));
+                assert_eq!(arg.get_env().unwrap(), variable);
+                assert!(arg.is_hide_env_values_set() && arg.is_required_set());
+            }
+        }
+    }
 
     #[test]
-    fn empty_credentials_fail_without_requiring_reading_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("password");
-        for value in ["", "\n", "\r\n"] {
-            std::fs::write(&path, value).unwrap();
-            assert!(load_password(Some(path.clone()), None).is_err());
+    fn serve_takes_no_secret_and_no_old_flag() {
+        for (flag, value) in [
+            ("--db", Some("a")),
+            ("--hades-bin", Some("hades")),
+            ("--limit", Some("5")),
+            ("--password", Some("x")),
+            ("--password-file", Some("x")),
+            ("--reading-socket", Some("x")),
+            ("--reading-db", Some("x")),
+            ("--token", Some("x")),
+            ("--key", Some("x")),
+        ] {
+            let more: Vec<_> = std::iter::once(flag).chain(value).collect();
+            let error = parse("serve", &more).err().map(|error| error.kind());
+            assert_eq!(
+                error,
+                Some(clap::error::ErrorKind::UnknownArgument),
+                "{flag}"
+            );
         }
-        assert!(load_password(None, Some(String::new())).is_err());
-        assert_eq!(load_password(None, None).unwrap(), None);
-        std::fs::write(&path, " fixture password \r\n").unwrap();
-        assert_eq!(
-            load_password(Some(path), None).unwrap().as_deref(),
-            Some(" fixture password ")
-        );
-        assert_eq!(
-            load_password(None, Some("nonempty".into()))
-                .unwrap()
-                .as_deref(),
-            Some("nonempty")
-        );
+        let gone = parse("dump", &[]).err().map(|error| error.kind());
+        assert_eq!(gone, Some(clap::error::ErrorKind::InvalidSubcommand));
+
+        for command in Cli::command().get_subcommands() {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                for word in ["token", "key", "password", "secret"] {
+                    assert!(!id.contains(word), "{} takes {id}", command.get_name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn serve_asks_the_system_for_a_loopback_port_unless_told_one() {
+        let default = bind_of(&[]);
+        assert!(default.ip().is_loopback(), "{default}");
+        assert_eq!(default.port(), 0, "a known port can be served by another");
+
+        let fixed = ["--bind", "127.0.0.1:4321"];
+        assert_eq!(bind_of(&fixed), "127.0.0.1:4321".parse().unwrap());
+    }
+
+    /// The person who fixes the port learns there what that needs and what it
+    /// leaves open.
+    #[test]
+    fn the_bind_help_states_the_condition_for_a_fixed_port() {
+        let mut cli = Cli::command();
+        let serve = cli.find_subcommand_mut("serve").unwrap();
+        let bind = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "bind")
+            .unwrap();
+        let help = bind.get_long_help().unwrap().to_string();
+        for part in [
+            "the system picks a free port at each start",
+            "The link that the viewer prints holds it",
+            "--bind 127.0.0.1:<port>",
+            "for a machine only you use",
+            "while the viewer was down",
+            "in an open tab or as a service worker",
+        ] {
+            assert!(help.contains(part), "missing {part:?} in: {help}");
+        }
     }
 }
 

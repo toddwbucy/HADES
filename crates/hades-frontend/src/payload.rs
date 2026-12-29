@@ -43,35 +43,12 @@ fn encode(value: &impl Serialize, cap: usize) -> serde_json::Result<Vec<u8>> {
     Ok(output.bytes)
 }
 
-/// Account serialized document bytes without allocating a second representation.
-pub fn charge(value: &impl Serialize, remaining: &mut usize) -> serde_json::Result<()> {
-    struct Counter<'a>(&'a mut usize);
-    impl Write for Counter<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > *self.0 {
-                return Err(io::Error::other("graph byte budget exceeded"));
-            }
-            *self.0 -= bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Counter(remaining), value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn serialization_and_cumulative_budget_enforce_exact_boundaries() {
+    fn serialization_enforces_its_exact_boundary() {
         assert_eq!(encode(&"abc", 5).unwrap(), b"\"abc\"");
         assert!(encode(&"abc", 4).is_err());
-        let mut remaining = 7;
-        charge(&"a", &mut remaining).unwrap();
-        charge(&"b", &mut remaining).unwrap();
-        assert_eq!(remaining, 1);
-        assert!(charge(&"c", &mut remaining).is_err());
     }
 }
