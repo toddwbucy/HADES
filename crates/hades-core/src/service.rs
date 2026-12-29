@@ -304,7 +304,8 @@ impl ConnectionPolicy {
 ///
 /// Today that is `db.figure`'s attach scope, the caller of `home.apply` (g13
 /// step 1) and `home.choose`, and the user's folder of kept copies on
-/// `home.put` and `home.apply` (g13 step 2). Their params skip the field on the
+/// `home.put` and `home.apply`, with its limit for one file on `home.list` (g13
+/// step 2). Their params skip the field on the
 /// wire, so a request cannot name one, and this overwrites whatever the command
 /// held, so a command built in-process cannot carry one past here either.
 ///
@@ -319,6 +320,10 @@ pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPol
         }
         DaemonCommand::HomeChoose(params) => params.caller = policy.caller.clone(),
         DaemonCommand::HomePut(params) => params.files = policy.user_files.clone(),
+        DaemonCommand::HomeList(params) => {
+            let files = policy.user_files.as_ref();
+            params.max_file = files.map(|files| files.limits().max_file);
+        }
         _ => {}
     }
 }
@@ -1754,6 +1759,14 @@ mod provisioning_target_tests {
             let mut put = DaemonCommand::HomePut(params);
             apply_transport_authority(&mut put, &policy);
             assert!(matches!(&put, DaemonCommand::HomePut(p) if p.files == given));
+
+            let mut list = DaemonCommand::HomeList(crate::home::model::ListParams {
+                max_file: Some(7),
+                ..Default::default()
+            });
+            apply_transport_authority(&mut list, &policy);
+            let max = given.as_ref().map(|files| files.limits().max_file);
+            assert!(matches!(&list, DaemonCommand::HomeList(p) if p.max_file == max));
 
             let mut apply = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
                 revision: 0,

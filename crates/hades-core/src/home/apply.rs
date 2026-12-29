@@ -19,7 +19,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::files::UserFiles;
 use super::model::{ApplyParams, Node, Op};
-use super::put::{SWEEP_BUDGET, sweep};
+use super::put::{SWEEP_BUDGET, sweep_within};
+use super::reconcile::ReconcileLater;
 use super::rules::{
     entry_of, ext_of, kept_when_gone, name_refusal, now_stamp, route_of, state_after_back,
     state_after_change, valid_key, valid_number, valid_time,
@@ -213,7 +214,14 @@ async fn apply_in_turn(
     let revision = params.revision;
     let copies = params.files.map(|files| (files, gone_keys(&ops)));
 
-    let reply = in_transaction(
+    // Armed before the commit. A batch whose outcome gets lost, and one whose request
+    // is cut off, can be stored too, and its copies must not stay for that.
+    let later = copies
+        .as_ref()
+        .filter(|(_, gone)| !gone.is_empty())
+        .map(|(files, _)| ReconcileLater::new(pool, files));
+
+    let applied = in_transaction(
         pool,
         &WRITTEN,
         &[],
@@ -225,12 +233,26 @@ async fn apply_in_turn(
             in_turn(turns, wait, run_batch(&db, revision, &ops, &caller)).await
         },
     )
-    .await?;
+    .await;
+    let mut reply = match applied {
+        Ok(reply) => reply,
+        Err(error) => {
+            // Any other error is a refusal, and then nothing was stored.
+            if let Some(later) = later
+                && !matches!(error, HandlerError::Query { .. })
+            {
+                later.not_needed();
+            }
+            return Err(error);
+        }
+    };
     // The turn is free again: what follows holds little (see above).
-    if let Some((files, gone)) = copies
-        && !gone.is_empty()
-    {
-        remove_copies(pool, &files, &gone).await;
+    if let (Some((files, gone)), Some(later)) = (copies, later) {
+        if remove_copies(pool, &files, &gone).await {
+            later.not_needed();
+        } else {
+            reply["copies_left"] = json!(true);
+        }
     }
     Ok(reply)
 }
@@ -244,13 +266,14 @@ fn gone_keys(ops: &[Op]) -> Vec<String> {
 }
 
 /// Remove the kept copies of files that a batch took off the map, once it is
-/// committed (g13 step 2). What is not removed here is for the next full sweep.
+/// committed (g13 step 2), and say whether that was done. What is not removed here
+/// is left to [`ReconcileLater`].
 ///
 /// The batch is stored whatever happens here, so a failure is only logged, and a
 /// slow disk or database is left behind when the time is up: a call that is cut
 /// off would tell the mapper that its batch failed. The text of the error names
 /// no path.
-async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) {
+async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) -> bool {
     // The batch is stored. Its request must not run out of time here, which would
     // tell the caller that it failed. Outside the service there is no deadline.
     let budget = REQUEST_DEADLINE
@@ -258,14 +281,17 @@ async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) {
         .map_or(SWEEP_BUDGET, |left| {
             left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
         });
-    let sweep = sweep(pool, files, Some(gone), Some(budget));
-    match tokio::time::timeout(budget, sweep).await {
-        Ok(Ok(removed)) => tracing::debug!(removed, "removed the copies of files that are gone"),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "the copies of files that are gone were not all removed");
+    let sweep = sweep_within(pool, files, Some(gone), Some(budget));
+    let why = match tokio::time::timeout(budget, sweep).await {
+        Ok(Ok(swept)) if swept.finished => {
+            tracing::debug!(swept.removed, "removed the copies of files that are gone");
+            return true;
         }
-        Err(_) => tracing::warn!("removing the copies of files that are gone took too long"),
-    }
+        Ok(Err(error)) => error.to_string(),
+        Ok(Ok(_)) | Err(_) => "it took too long".into(),
+    };
+    tracing::warn!(%why, "the copies of files that are gone were not all removed");
+    false
 }
 
 fn refused(reason: String) -> HandlerError {

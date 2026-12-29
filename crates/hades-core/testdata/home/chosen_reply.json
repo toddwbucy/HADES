@@ -66,6 +66,7 @@
   "next": "files:a41f0c6e8d7b4532908c1fe2b3d4a596",
   "limits": {
     "batch_ops": 2000,
-    "list_limit": 2000
+    "list_limit": 2000,
+    "max_file": 268435456
   }
 }

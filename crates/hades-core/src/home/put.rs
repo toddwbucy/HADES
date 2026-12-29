@@ -16,7 +16,7 @@
 //! replaces or removes a copy first moves the row to another, also when the row
 //! says nothing of a copy. A stamp that comes too late then finds no row.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -502,6 +502,25 @@ pub async fn sweep(
     only: Option<&[String]>,
     budget: Option<Duration>,
 ) -> Result<u64, HandlerError> {
+    let swept = sweep_within(pool, files, only, budget).await?;
+    Ok(swept.removed)
+}
+
+/// What a sweep did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Swept {
+    pub removed: u64,
+    /// Whether every key was looked at. Not when the budget ran out before.
+    pub finished: bool,
+}
+
+/// [`sweep`], which also says whether it came to its end.
+pub(super) async fn sweep_within(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    only: Option<&[String]>,
+    budget: Option<Duration>,
+) -> Result<Swept, HandlerError> {
     paired(pool, files)?;
     let start = Instant::now();
     let left = || budget.map(|budget| budget.saturating_sub(start.elapsed()));
@@ -514,7 +533,10 @@ pub async fn sweep(
         }
         None => {
             let Some(home) = files.open_in_turn(false, wait()).await? else {
-                return Ok(0);
+                return Ok(Swept {
+                    removed: 0,
+                    finished: true,
+                });
             };
             let (_, keys) = home
                 .run(|home| {
@@ -534,7 +556,10 @@ pub async fn sweep(
     let mut removed = 0;
     for group in keys.chunks(SWEEP_KEYS) {
         if left().is_some_and(|left| left.is_zero()) {
-            break;
+            return Ok(Swept {
+                removed,
+                finished: false,
+            });
         }
         let Some(home) = files.open_in_turn(false, wait()).await? else {
             break;
@@ -563,7 +588,141 @@ pub async fn sweep(
             .await?;
         removed += count?;
     }
-    Ok(removed)
+    Ok(Swept {
+        removed,
+        finished: true,
+    })
+}
+
+/// Take the stamp off every row whose copy is not in the folder with the size that
+/// the row names, and count these rows in `cleared`. An upload then sends the file
+/// again, where the stamp would have it held (g13 step 2).
+///
+/// A folder that is not there holds no copy. One that cannot be opened or looked
+/// at is an error, and so is a read of the rows that fails. Nothing is taken off on
+/// what such a read gave.
+///
+/// The rows are read first and the folder is looked at after them. A copy that is
+/// put in place in between moves its row to another revision, and only a row at the
+/// revision that was read is written.
+///
+/// It holds one group of rows at a time, under 1 MiB.
+pub(super) async fn clear_lost_stamps(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    cleared: &mut u64,
+) -> Result<(), HandlerError> {
+    paired(pool, files)?;
+    let mut after = String::new();
+    loop {
+        let rows = stamped_after(pool, &after).await?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        after = last.key.clone();
+        let more = rows.len() == SWEEP_KEYS;
+        // The folder stays locked until the rows are written, so no upload decides
+        // on a stamp that is about to go.
+        let (_home, lost) = match files.open_in_turn(false, LOCK_WAIT).await? {
+            Some(home) => {
+                let (home, lost) = home.run(move |home| lost_among(Some(home), rows)).await?;
+                (Some(home), lost?)
+            }
+            None => (None, lost_among(None, rows)?),
+        };
+        if !lost.is_empty() {
+            *cleared += clear_read_stamps(pool, &lost).await?;
+        }
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+/// A row that says that its copy is held.
+struct Stamped {
+    key: String,
+    rev: String,
+    /// The size of the copy, `None` when the row does not name one.
+    size: Option<u64>,
+}
+
+/// Those of `rows` whose copy is not in the folder, `None` being a folder that is
+/// not there. A key that no copy can have was put there by hand and is passed over.
+fn lost_among(home: Option<&OpenHome>, rows: Vec<Stamped>) -> Result<Vec<Stamped>, Refusal> {
+    let mut lost = Vec::new();
+    for row in rows {
+        let Some(key) = MapKey::parse(&row.key) else {
+            continue;
+        };
+        let there = match (home, row.size) {
+            (Some(home), Some(size)) => home.has_copy(&key, size)?,
+            _ => false,
+        };
+        if !there {
+            lost.push(row);
+        }
+    }
+    Ok(lost)
+}
+
+/// The next [`SWEEP_KEYS`] rows with a stamp, in the order of their keys.
+async fn stamped_after(pool: &ArangoPool, after: &str) -> Result<Vec<Stamped>, HandlerError> {
+    let aql = format!(
+        "FOR d IN {FILES} FILTER d._key > @after AND d.kept_at != null \
+           SORT d._key LIMIT {SWEEP_KEYS} \
+           RETURN {{ key: d._key, rev: d._rev, \
+             size: IS_NUMBER(d.hashed_size) ? d.hashed_size : null }}"
+    );
+    let limits = FoldLimits {
+        batch_size: ROWS_AT_ONCE,
+        response_bytes: ROWS_BYTES,
+        max_rows: SWEEP_KEYS as u64,
+        server_memory_bytes: SERVER_BYTES,
+    };
+    let keep = |rows: &mut Vec<Stamped>, row: Value| {
+        let text = |field: &str| row[field].as_str().map(str::to_owned);
+        let (Some(key), Some(rev)) = (text("key"), text("rev")) else {
+            let error = "a kept copy was listed without its key";
+            return Err(crate::db::ArangoError::Request(error.into()));
+        };
+        let size = row["size"].as_u64();
+        rows.push(Stamped { key, rev, size });
+        Ok(())
+    };
+    query::query_fold(
+        pool,
+        &aql,
+        json!({"after": after}),
+        limits,
+        Vec::new(),
+        keep,
+        (),
+    )
+    .await
+    .map_err(read_error)
+}
+
+/// Take the stamp off these rows, where they are still as they were read, and give
+/// the number of them.
+async fn clear_read_stamps(pool: &ArangoPool, lost: &[Stamped]) -> Result<u64, HandlerError> {
+    let aql = format!(
+        "LET cleared = (FOR d IN {FILES} \
+           FILTER d._key IN @keys AND d._rev == @revs[d._key] \
+           UPDATE d WITH {{ kept_at: null }} IN {FILES} \
+           OPTIONS {{ keepNull: false }} RETURN 1) \
+         RETURN LENGTH(cleared)"
+    );
+    let keys: Vec<&str> = lost.iter().map(|row| row.key.as_str()).collect();
+    let revs: BTreeMap<&str, &str> = lost
+        .iter()
+        .map(|row| (row.key.as_str(), row.rev.as_str()))
+        .collect();
+    let bind = json!({"keys": keys, "revs": revs});
+    let cleared = statement_within(pool, &aql, bind, WRITE_SECONDS)
+        .await
+        .map_err(write_error)?;
+    Ok(cleared.as_u64().unwrap_or(0))
 }
 
 /// Those of `group` that have no row, or a row that is not chosen or not taken.
@@ -632,6 +791,7 @@ mod tests {
     use crate::home::files::FileLimits;
     use crate::home::list::CLIMBS_AT_ONCE;
     use crate::home::model::ApplyParams;
+    use crate::home::reconcile::will_be_tried_again;
     use crate::service::handler_error_code;
 
     const T1: &str = "2026-12-24T10:11:12.123456789Z";
@@ -1433,6 +1593,7 @@ mod tests {
             let work = apply(&mock.pool, batch(&files));
             let reply = REQUEST_DEADLINE.scope(deadline, work).await.unwrap();
             assert_eq!(reply["applied"]["gone"], 1);
+            assert_eq!(reply["copies_left"], true);
             assert!(tokio::time::Instant::now() < deadline);
             assert_eq!(names(&files), [key(1)]);
 
@@ -1445,6 +1606,31 @@ mod tests {
                 sent(&mut mock).await;
             }
             nothing_more_was_sent(&mut mock);
+        }
+    }
+
+    /// The commit is sent and its answer never comes, or comes to nobody. The rows
+    /// can be gone then, and their copies must go too.
+    #[tokio::test]
+    async fn a_batch_of_unknown_outcome_leaves_its_copies_to_the_background() {
+        for (sent, again) in [(true, true), (false, false)] {
+            let dir = files_dir();
+            let files = user(&dir, LIMITS);
+            lay(&files, 1, b"hello");
+            let mut replies = batch_replies();
+            let commit = replies.pop().unwrap();
+            replies.push(Reply::blocked(commit.body, Arc::new(Notify::new())));
+            let mut mock = Mock::new(replies).await;
+            let mut params = batch(&files);
+            if !sent {
+                // Refused: nothing was stored, and nothing has to be done.
+                params.revision = 7;
+            }
+            let call = apply(&mock.pool, params);
+            let told = tokio::time::timeout(Duration::from_millis(300), call).await;
+            assert_eq!(told.is_err(), sent);
+            assert_eq!(will_be_tried_again(&files), again);
+            mock.event("POST transaction/begin").await;
         }
     }
 
@@ -1467,6 +1653,10 @@ mod tests {
             let mut mock = Mock::new(replies).await;
             let reply = apply(&mock.pool, batch(&files)).await.unwrap();
             assert_eq!(reply["applied"]["gone"], 1);
+            // Said only when it is so.
+            let left = (!usable).then_some(Value::Bool(true));
+            assert_eq!(reply.get("copies_left"), left.as_ref());
+            assert_eq!(will_be_tried_again(&files), !usable);
             // Only the copy that the batch is about is looked at.
             let left = if usable {
                 vec![key(2)]

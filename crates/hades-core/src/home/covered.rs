@@ -355,7 +355,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::choice::{Choice, Rule};
-    use super::super::list::{CLIMB_STEP, list, row};
+    use super::super::list::{CLIMB_STEP, limits, list, row};
     use super::super::model::ListParams;
     use super::super::rules::entry_of;
     use super::*;
@@ -536,6 +536,8 @@ mod tests {
             |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
         assert_eq!(fields(&reply), fields(&plain));
         assert_eq!(reply["limits"], plain["limits"]);
+        assert_eq!(reply["limits"], limits(Some(256 << 20)));
+        assert_eq!(limits(None).get("max_file"), None);
 
         let choices = include([ROOT_KEY.to_owned()]);
         let above = way(&[ROOT_KEY], false);

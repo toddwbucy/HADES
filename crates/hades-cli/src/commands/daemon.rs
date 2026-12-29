@@ -302,6 +302,8 @@ struct PreparedMcp {
     /// Each client's folder for uploaded files, to be cleared of unfinished ones
     /// when the address is bound (g13 step 2).
     user_files: Vec<(String, UserFiles)>,
+    /// The same folders, each with a pool on its user's database.
+    user_pools: Vec<(ArangoPool, UserFiles)>,
 }
 
 /// The folder for the files that users upload, checked against every shared
@@ -382,6 +384,7 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let files = user_files_root(&opts)?;
     let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy, files.as_ref())?;
     let user_files = clients.user_files();
+    let user_pools = clients.user_pools(config);
     if files.is_some() {
         tracing::info!(
             users = user_files.len(),
@@ -414,6 +417,7 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         tls,
         shutdown,
         user_files,
+        user_pools,
     })
 }
 
@@ -459,6 +463,7 @@ async fn run_inner(
                 tls,
                 shutdown,
                 user_files,
+                user_pools,
             } = prepare_mcp(&config, opts)?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
@@ -476,6 +481,12 @@ async fn run_inner(
                 app,
                 shutdown.listener_token(),
             ));
+            // g13 step 2: what a stop, a changed folder or a restored database
+            // left apart. In the background, so an unreachable database holds up
+            // neither the start nor a call.
+            for (pool, files) in user_pools {
+                hades_core::home::reconcile_in_background(pool, files);
+            }
             // Refuse new calls from the moment shutdown is requested, not from
             // when `serve_unix` returns: that waits on reading chats without a
             // bound, and a call admitted meanwhile would lengthen the drain.
@@ -976,6 +987,28 @@ mod tests {
 
         let mut config = HadesConfig::default();
         config.database.name = Some("fixture".to_string());
+        // A database server that answers nothing and keeps the first line of each
+        // request. No other route is tried.
+        let (heard, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        config.database.sockets.fallback = false;
+        let sockets = &mut config.database.sockets;
+        for (name, socket) in [
+            ("ro", &mut sockets.readonly),
+            ("rw", &mut sockets.readwrite),
+        ] {
+            let path = dir.path().join(name);
+            *socket = Some(path.to_str().unwrap().to_owned());
+            let listener = UnixListener::bind(&path).unwrap();
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut line = String::new();
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+                    let _ = heard.send(line);
+                }
+            });
+        }
         let mut opts = cert_opts(free_port(), &clients, &cert, &key, false);
         opts.users_dir = Some(users);
         opts.user_files = Some(UserFilesOptions {
@@ -1008,6 +1041,19 @@ mod tests {
         let error = format!("{:#}", start(opts.clone()).await.unwrap_err());
         assert!(error.contains("not a Unix socket"), "{error}");
         assert!(!beta.join(&part).exists());
+        assert!(beta.join(&copy).exists());
+        // It also began to compare each user's copies with that user's rows, and
+        // the database that does not answer held up nothing. The copy stays.
+        let compares = async {
+            loop {
+                let line = asked.recv().await.unwrap();
+                if line.starts_with("POST /_db/alpha_kb/") {
+                    break;
+                }
+            }
+        };
+        let compares = tokio::time::timeout(std::time::Duration::from_secs(5), compares);
+        assert!(compares.await.is_ok(), "nothing was compared");
         assert!(beta.join(&copy).exists());
 
         // A folder that breaks a rule stops the start.

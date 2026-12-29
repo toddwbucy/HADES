@@ -40,7 +40,7 @@ use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use sha2::{Digest, Sha256};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
 
 use super::rules::valid_key;
@@ -66,6 +66,9 @@ pub const MAX_COPIES: usize = 250_000;
 /// What is kept free on the disk, when the operator names no other.
 pub const DEFAULT_RESERVE_MIB: u64 = 10 * 1024;
 
+/// How many calls of one user wait for their folder. A waiting call holds one of
+/// the call slots that all users share, so the next one is refused at once.
+const CALLS_THAT_WAIT: usize = 2;
 /// How often a call that waits for the lock tries again.
 const LOCK_RETRY: Duration = Duration::from_millis(50);
 /// What is read at a time to hash or copy a file.
@@ -143,7 +146,21 @@ fn held_table() -> MutexGuard<'static, BTreeMap<PathBuf, Held>> {
 /// One small entry for each folder: it grows with the users, not with files.
 static TURNS: Mutex<BTreeMap<PathBuf, Arc<Turn>>> = Mutex::new(BTreeMap::new());
 
-type Turn = tokio::sync::Mutex<()>;
+struct Turn {
+    /// Held by the call that works in the folder.
+    works: Arc<tokio::sync::Mutex<()>>,
+    /// The places of the calls that wait for it.
+    waits: Semaphore,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self {
+            works: Arc::default(),
+            waits: Semaphore::new(CALLS_THAT_WAIT),
+        }
+    }
+}
 
 /// A name a copy may have. The only way to make one is `parse`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -282,7 +299,7 @@ impl UserFiles {
 
     /// Open and lock the folder from async code, waiting for at most `wait`. With
     /// `make` a folder that is not there is made, and without it the answer is
-    /// `None`.
+    /// `None`. Behind [`CALLS_THAT_WAIT`] others it is refused without a wait.
     ///
     /// A caller that is dropped leaves the queue. When its turn had come already,
     /// the blocking thread ends its work first, and then lets go of the folder.
@@ -300,9 +317,16 @@ impl UserFiles {
             .entry(folder.clone())
             .or_default()
             .clone();
-        let turn = tokio::time::timeout(wait, turn.lock_owned())
-            .await
-            .map_err(|_| busy())?;
+        let works = turn.works.clone();
+        let turn = match works.clone().try_lock_owned() {
+            Ok(works) => works,
+            Err(_) => {
+                let _place = turn.waits.try_acquire().map_err(|_| busy())?;
+                tokio::time::timeout(wait, works.lock_owned())
+                    .await
+                    .map_err(|_| busy())?
+            }
+        };
         let files = self.clone();
         let opened = spawn_blocking(move || {
             // Only another process can hold the lock now. The turn goes along, so
@@ -616,6 +640,17 @@ impl OpenHome {
         found
             .map(|stat| stat.is_some())
             .map_err(|error| self.failed("looking at a file", error))
+    }
+
+    /// Whether a copy of this size lies under `key`. It reads no content. What
+    /// [`holds`](Self::holds) would not take as a copy is none here either.
+    pub fn has_copy(&self, key: &MapKey, size: u64) -> Result<bool, Refusal> {
+        let found = self
+            .stat(key.as_str())
+            .map_err(|error| self.failed("looking at a copy", error))?;
+        Ok(found.is_some_and(|stat| {
+            kind(&stat).is_file() && stat.st_nlink == 1 && u64::try_from(stat.st_size) == Ok(size)
+        }))
     }
 
     /// Make the copy `key` from the copy `from`, when that still hashes to
@@ -1752,6 +1787,37 @@ mod tests {
             drop(home);
             assert!(waiting.await.unwrap());
         });
+    }
+
+    /// One user's calls would otherwise take every call slot of the endpoint, each
+    /// for as long as it waits.
+    #[tokio::test]
+    async fn a_call_behind_two_that_wait_is_refused_at_once() {
+        let dir = files_dir();
+        let files = user(&dir, LIMITS);
+        let home = files.open_in_turn(true, LOCK_WAIT).await.unwrap().unwrap();
+        let wait = |files: &UserFiles| {
+            let files = files.clone();
+            tokio::spawn(async move { files.open_in_turn(true, LOCK_WAIT).await.map(drop) })
+        };
+        let gives_up = wait(&files);
+        let waits = wait(&files);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let start = Instant::now();
+        assert_eq!(wait(&files).await.unwrap(), Err(busy()));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // Another user is not counted with them.
+        let other = UserFiles::for_database(dir.path(), "reader_kb", LIMITS).unwrap();
+        assert_eq!(wait(&other).await.unwrap(), Ok(()));
+
+        // One that gives up leaves its place to the next.
+        gives_up.abort();
+        assert!(gives_up.await.is_err());
+        let next = wait(&files);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(home);
+        assert_eq!(waits.await.unwrap(), Ok(()));
+        assert_eq!(next.await.unwrap(), Ok(()));
     }
 
     #[tokio::test]

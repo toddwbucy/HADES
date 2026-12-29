@@ -504,6 +504,16 @@ impl Climbs {
     }
 }
 
+/// The limits that a client has to know. `max_file` is there only for a client whose
+/// chosen files are kept, so that it need not hash a file that is then refused.
+pub(super) fn limits(max_file: Option<u64>) -> Value {
+    let mut limits = json!({"batch_ops": MAX_BATCH_OPS, "list_limit": LIST_MAX_LIMIT});
+    if let Some(max_file) = max_file {
+        limits["max_file"] = json!(max_file);
+    }
+    limits
+}
+
 /// The revision that an answer was read at, 0 before the first batch.
 fn revision_in(answer: &Value) -> u64 {
     answer["revision"].as_u64().unwrap_or(0)
@@ -1076,7 +1086,7 @@ async fn reply(
     let mut reply = json!({
         "revision": revision,
         "next": next,
-        "limits": {"batch_ops": MAX_BATCH_OPS, "list_limit": LIST_MAX_LIMIT},
+        "limits": limits(params.max_file),
     });
     // Moved in. `json!` would copy the rows, and hold the page twice.
     reply["rows"] = Value::Array(page.rows);

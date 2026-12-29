@@ -279,11 +279,46 @@ impl ClientPolicies {
             .collect()
     }
 
+    /// Each folder of [`user_files`](Self::user_files) with a pool on its user's
+    /// database, under that user's own login (g13 step 2). Which rows belong to
+    /// which folder comes from one entry, as it does for a call.
+    ///
+    /// An entry whose pool cannot be built is left out, and the log names it.
+    pub fn user_pools(&self, config: &HadesConfig) -> Vec<(ArangoPool, UserFiles)> {
+        let pool = |(client, files): (String, UserFiles)| {
+            let authority = self.authorities.get(&client)?;
+            let account = authority.account.as_deref()?;
+            let config = config_for(config, authority.default_db.as_deref()?, Some(account));
+            match ArangoPool::from_config(&config) {
+                Ok(pool) => Some((pool, files)),
+                Err(error) => {
+                    tracing::warn!(
+                        %client, %error,
+                        "the client's kept copies are not compared with its home map"
+                    );
+                    None
+                }
+            }
+        };
+        self.user_files().into_iter().filter_map(pool).collect()
+    }
+
     /// The endpoint policy the clients were resolved against, which also
     /// scopes the databases the endpoint serves.
     pub fn endpoint(&self) -> &ConnectionPolicy {
         &self.endpoint
     }
+}
+
+/// `base` for the database `name`, under the login of `account` when there is one.
+fn config_for(base: &HadesConfig, name: &str, account: Option<&Account>) -> HadesConfig {
+    let mut config = base.clone();
+    config.apply_cli_overrides(Some(name), None);
+    if let Some(account) = account {
+        config.database.username = account.user.clone();
+        config.database.password = Some(account.password.clone());
+    }
+    config
 }
 
 /// The `default_db` of every client that has an account: the databases that are
@@ -543,12 +578,7 @@ impl PoolCache {
         if let Some(entry) = pools.get(&key) {
             return Ok(entry.clone());
         }
-        let mut config = self.base_config.clone();
-        config.apply_cli_overrides(Some(name), None);
-        if let Some(account) = account {
-            config.database.username = account.user.clone();
-            config.database.password = Some(account.password.clone());
-        }
+        let config = config_for(&self.base_config, name, account);
         let pool = ArangoPool::from_config(&config)
             .map_err(|e| format!("failed to open database '{name}': {e}"))?;
         let entry = (Arc::new(config), Arc::new(pool));
@@ -2338,6 +2368,8 @@ impl HadesMcpServer {
                 chosen: a.chosen,
                 limit: a.limit,
                 cursor: a.cursor,
+                // The service sets it.
+                max_file: None,
             }),
         )
         .await
@@ -3821,6 +3853,10 @@ mod tests {
             policies.user_files(),
             [("alpha".to_string(), files.for_database("alpha_kb").unwrap())]
         );
+        let pools = policies.user_pools(&test_config());
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].0.database(), "alpha_kb");
+        assert_eq!(pools[0].1, files.for_database("alpha_kb").unwrap());
     }
 
     #[test]

@@ -157,6 +157,10 @@ pub struct ListParams {
     pub chosen: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
+    /// The largest file that the endpoint keeps for this client, for the reply. Set
+    /// by the service from the transport, never read from a request.
+    #[serde(skip)]
+    pub max_file: Option<u64>,
 }
 
 /// The arguments of one `home_choose` call (g13 step 2). With neither list it

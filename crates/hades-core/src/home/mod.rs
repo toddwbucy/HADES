@@ -7,6 +7,7 @@
 //! [`choose()`] is the only writer of the choices of what is read, and
 //! [`choices()`] reads them (g13 step 2). [`put()`] takes the content of a chosen
 //! file and stamps its row, [`sweep()`] removes the copies that no choice covers,
+//! [`reconcile_in_background()`] brings rows and copies in step after a start,
 //! and [`files`] is the only code that touches their folder on disk. The
 //! collections come from `config/schemas/home.yaml`, and the JSON in
 //! `testdata/home/` is the wire contract that the writer, the reader and the
@@ -20,6 +21,7 @@ pub mod files;
 mod list;
 pub mod model;
 mod put;
+mod reconcile;
 pub mod rules;
 
 pub use apply::apply;
@@ -29,6 +31,10 @@ pub use choose::{choices, choose};
 pub use list::list_with_below_limit_for_test;
 pub use list::{list, paths, revision};
 pub use put::{SWEEP_BUDGET, put, sweep};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use reconcile::reconcile as reconcile_for_test;
+pub use reconcile::reconcile_in_background;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

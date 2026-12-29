@@ -1815,3 +1815,61 @@ async fn a_folder_of_another_database_is_left_alone() {
     })
     .await;
 }
+
+/// What a start of the daemon does after a stop at a bad moment, a changed folder or
+/// a restored database.
+#[tokio::test]
+async fn rows_and_copies_are_brought_in_step_again() {
+    with_home("put_reconcile", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        // No map yet, so nothing is certain and the copy stays.
+        fs::create_dir_all(files.home()).unwrap();
+        for folder in [files.home(), files.home().parent().unwrap().to_owned()] {
+            fs::set_permissions(folder, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        fs::write(files.home().join(key(99)), b"hello").unwrap();
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert_eq!(copies(&files), [key(99)]);
+
+        chosen_folder(&pool, &[(10, 5), (11, 5), (12, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        kept(&pool, &files, 11, b"world").await;
+        kept(&pool, &files, 12, b"third").await;
+        // More stamped rows than are read at a time, none of them with a copy.
+        let many = format!(
+            "FOR n IN 1..2001 INSERT {{ _key: CONCAT('f', SUBSTRING(CONCAT( \
+               '0000000000000000000000000000000', n), LENGTH(TO_STRING(n)))), \
+               hashed_size: 5, kept_at: '{T1}' }} INTO {FILES}"
+        );
+        query::query(&pool, &many, None, None, false, ExecutionTarget::Writer)
+            .await
+            .unwrap();
+        fs::remove_file(files.home().join(key(11))).unwrap();
+        fs::write(files.home().join(key(12)), b"cut").unwrap();
+        let mut rows = Vec::new();
+        for n in [10, 11, 12] {
+            rows.push(file_row(&pool, n).await);
+        }
+
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert_eq!(copies(&files), [key(10), key(12)]);
+        assert_eq!(file_row(&pool, 10).await, rows[0]);
+        for (n, row) in [(11, &rows[1]), (12, &rows[2])] {
+            let after = file_row(&pool, n).await;
+            assert_eq!(without(after, &[]), without(row.clone(), &["kept_at"]));
+        }
+        let stamped = all(&pool, FILES).await;
+        let stamped = stamped.iter().filter(|row| row.get("kept_at").is_some());
+        assert_eq!(stamped.count(), 1);
+
+        // Another folder is set, in which the user has nothing.
+        let empty = files_dir();
+        let files = user(&pool, &empty, LIMITS);
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert_eq!(file_row(&pool, 10).await.get("kept_at"), None);
+        assert!(fs::read_dir(empty.path()).unwrap().next().is_none());
+        kept(&pool, &files, 10, b"hello").await;
+    })
+    .await;
+}
