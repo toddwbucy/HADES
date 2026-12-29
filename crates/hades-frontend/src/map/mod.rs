@@ -20,6 +20,7 @@ mod upload;
 mod walk;
 mod wire;
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read};
@@ -224,27 +225,32 @@ async fn uploaded<B: run::MapBackend>(
     (flag, home, began): (Option<&Path>, Option<&OsStr>, &Source),
     map: run::Summary,
 ) -> (upload::UploadSummary, anyhow::Result<()>) {
-    let now = || settings_now(flag, home, began);
+    let read = Cell::new(matches!(began, Source::Read(_)));
+    let now = || settings_now(flag, home, &read);
     let mut summary = upload::UploadSummary::after(map);
     let told = upload::upload(backend, root, walk, &now, &mut summary).await;
     (summary, told)
 }
 
-/// The settings as they are now, for a run that began with those from `began`.
+/// The settings as they are now. `read` says whether this run has read a settings
+/// file before, at its start or since.
 ///
 /// A file that is gone now can be one that is being replaced, and "no file" would
-/// send with nothing private. So that stops the run, where at its start it is a
-/// first run.
+/// send with nothing private. So that stops the run, where before the first read
+/// it is a first run.
 fn settings_now(
     flag: Option<&Path>,
     home: Option<&OsStr>,
-    began: &Source,
+    read: &Cell<bool>,
 ) -> anyhow::Result<Settings> {
     let (source, settings) = find_settings(flag, home)?;
-    anyhow::ensure!(
-        !matches!((began, &source), (Source::Read(_), Source::Absent(_))),
-        "the settings file went away while the run went on"
-    );
+    match source {
+        Source::Read(_) => read.set(true),
+        Source::Absent(_) => anyhow::ensure!(
+            !read.get(),
+            "the settings file went away while the run went on"
+        ),
+    }
     Ok(settings)
 }
 
@@ -526,14 +532,13 @@ mod tests {
     fn a_settings_file_that_goes_away_during_a_run_stops_it() {
         let dir = tempfile::tempdir().unwrap();
         let home = Some(dir.path().as_os_str());
-        let (absent, _) = find_settings(None, home).unwrap();
-        assert!(settings_now(None, home, &absent).is_ok());
+        let read = Cell::new(false);
+        assert!(settings_now(None, home, &read).is_ok());
 
         testing::put(dir.path(), ".config/hades/map.yaml", "private: [diary]\n");
         // One that is written while the run goes on counts from then on.
-        let now = settings_now(None, home, &absent).unwrap();
+        let now = settings_now(None, home, &read).unwrap();
         assert_eq!(now.private, ["diary"]);
-        let (read, _) = find_settings(None, home).unwrap();
         testing::put(dir.path(), ".config/hades/map.yaml", "private: [letters]\n");
         assert_eq!(
             settings_now(None, home, &read).unwrap().private,
@@ -576,6 +581,40 @@ mod tests {
             assert_eq!((summary.sent.files, summary.withheld), (1, u64::from(ends)));
             assert_eq!(backend.puts.borrow().len(), 1);
         }
+    }
+
+    /// Absent, read, and absent again: the defaults would send what the file named
+    /// private while it was there.
+    #[tokio::test]
+    async fn a_settings_file_that_came_and_went_during_an_upload_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        for name in ["a/x.md", "b/x.md", "c/x.md"] {
+            testing::put(&root, name, "text");
+        }
+        let (began, settings) = find_settings(None, Some(home.as_os_str())).unwrap();
+        let backend = run::tests::InMemory::new();
+        let map = run::tests::map_with(&backend, &root, &settings).await;
+        for name in ["a/x.md", "b/x.md", "c/x.md"] {
+            backend.set_upload(name, "wanted");
+        }
+        let (place, puts) = (home.clone(), Cell::new(0));
+        backend.on_put(move |_| {
+            puts.set(puts.get() + 1);
+            match puts.get() {
+                1 => testing::put(&place, ".config/hades/map.yaml", "private: []\n"),
+                2 => std::fs::remove_file(place.join(".config/hades/map.yaml")).unwrap(),
+                _ => {}
+            }
+        });
+        let walk = walk::walk_for_tests(&root, &settings).unwrap();
+        let from = (None, Some(home.as_os_str()), &began);
+        let (summary, told) = uploaded(&backend, &root, &walk, from, map).await;
+        let told = format!("{:#}", told.unwrap_err());
+        assert!(told.contains("went away while the run went on"), "{told}");
+        assert_eq!((summary.sent.files, backend.puts.borrow().len()), (2, 2));
     }
 
     /// Whoever can write the folder can take the settings file away, and "no file"

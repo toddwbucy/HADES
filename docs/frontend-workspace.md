@@ -536,8 +536,8 @@ second run sends only what is new or changed. It takes the options of `map`.
 each file is opened and before each part is sent. When a folder has become private,
 closed or hidden since the file was chosen, nothing more of its files is sent, and the
 run says how many it kept back. When the settings are in doubt then, or the file is
-gone, the run stops. What the run had sent already of such a folder is on the backend
-until the next `hades-viewer map`. That takes its rows off the map, and the backend
+gone after the run has read it once, the run stops. What the run had sent already of
+such a folder is on the backend until the next `hades-viewer map`. That takes its rows off the map, and the backend
 removes the copies right after. When it could not remove them all, the run says so on
 stderr and its summary has `copies_left: true`. The backend then tries again by itself,
 for about seven hours, and at each of its starts. The ignore files count only for the

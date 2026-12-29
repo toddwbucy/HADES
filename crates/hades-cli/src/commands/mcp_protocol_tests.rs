@@ -779,6 +779,107 @@ async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
     assert!(!logged.contains("c2Vjc"), "{logged}");
 }
 
+/// Whatever the shape of a call, what it carries never reaches the log, also not
+/// at `debug`. The people who read the log may not read the users' files (g13 step
+/// 2). A part of a file is in `arguments` here, and the method is a word.
+#[tokio::test]
+async fn no_shape_of_a_call_gets_its_content_logged() {
+    const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
+    let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // As in the test above.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    // Text and not `Value`, which cannot hold a field twice.
+    let call = |head: &str, arguments: &str| {
+        format!(
+            r#"{{{head}"method":"tools/call","params":{{"name":"home_put","arguments":{arguments}}}}}"#
+        )
+    };
+    let (v2, one) = (r#""jsonrpc":"2.0","#, r#""jsonrpc":"2.0","id":1,"#);
+    let text = format!(r#""{PART}""#);
+    let object = format!(r#"{{"data":"{PART}"}}"#);
+    let twice = format!(r#"{{}},"arguments":{text}"#);
+    let params = |params: &str| format!(r#"{{{one}"method":"tools/call","params":{params}}}"#);
+    let mut shapes: Vec<(String, u16)> = Vec::new();
+    for arguments in [&object, &text] {
+        // A notification gets no reply, only that it was accepted, and rmcp does
+        // not see it.
+        assert!(answered_before_rmcp(call(v2, arguments).as_bytes()).is_some());
+        shapes.push((call(v2, arguments), 202));
+        // A batch is no message here.
+        shapes.push((format!("[{}]", call(one, arguments)), 400));
+        shapes.push((format!("[{}]", call(v2, arguments)), 400));
+        // Cut off.
+        shapes.push((call(one, arguments).trim_end_matches('}').into(), 400));
+    }
+    for head in [
+        r#""id":1,"#,
+        r#""jsonrpc":"1.0","id":1,"#,
+        r#""jsonrpc":"2.0","id":null,"#,
+        r#""jsonrpc":"2.0","id":true,"#,
+        &format!(r#""jsonrpc":{text},"id":1,"#),
+        r#""jsonrpc":"2.0","id":1,"id":2,"#,
+        r#""jsonrpc":"2.0","id":1,"params":{},"#,
+    ] {
+        shapes.push((call(head, &object), 400));
+    }
+    // The last one of a field given twice counts, for the library too.
+    shapes.push((call(one, &twice), 200));
+    shapes.push((
+        params(&format!(r#"{{"name":{object},"arguments":{{}}}}"#)),
+        200,
+    ));
+    shapes.push((params(&text), 400));
+    shapes.push((params(&format!("[{text}]")), 400));
+    let unknown = call(one, &object).replace("tools/call", "tools/called");
+    shapes.push((unknown.clone(), 200));
+    shapes.push((unknown.replace(r#""id":1,"#, ""), 202));
+    shapes.push((format!(r#"{{{one}"result":{object}}}"#), 400));
+    shapes.push((
+        format!(r#"{{{v2}"error":{{"code":1,"message":{text}}}}}"#),
+        400,
+    ));
+
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (body, expected) in shapes {
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", "Bearer tok")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let reply = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, expected, "{body}: {reply}");
+        assert_eq!(bytes.is_empty(), expected == 202, "{body}: {reply}");
+        assert!(!reply.contains("c2Vjc"), "{body}: {reply}");
+    }
+    // Another tool, whose refusal may repeat a value to the one who sent it.
+    let arguments = json!({"revision": PART, "ops": [PART]});
+    call_tool(&router, 48, "home_apply", arguments).await;
+
+    assert!(fake.calls().is_empty(), "one of them was dispatched");
+    let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the log was not captured");
+    assert!(!logged.contains("c2Vjc"), "{logged}");
+}
+
 #[tokio::test]
 async fn an_upload_part_of_8_mib_fits_one_request() {
     use base64::Engine as _;

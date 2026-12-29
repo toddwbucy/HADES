@@ -231,7 +231,8 @@ daemon's Unix user and have mode 0700, or the daemon refuses to start.
 - System unit (`services/systemd/hades-daemon.service`): use
   `/var/lib/hades/user-files`. The unit's `StateDirectory` makes it with that owner
   and mode. The unit's `ProtectSystem=strict` leaves other places read-only for the
-  daemon.
+  daemon, so another folder needs a `ReadWritePaths=` override:
+  [docs/mcp-deployment.md](../../docs/mcp-deployment.md) has the steps.
 - User unit: make `~/.local/share/hades/user-files` by hand, and write its path out
   in full in `daemon.env`, where neither `~` nor `%h` is expanded:
 

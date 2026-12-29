@@ -470,9 +470,11 @@ async fn run_inner(
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
             // g13 step 2: only now. A second daemon that is started by mistake
-            // fails at the bind, and before it the uploads of the running one
-            // would be taken for left over. Nothing is served until this is done,
+            // fails at the bind or, with another address, at the socket. Before
+            // these the uploads of the running one would be taken for left over.
+            // Nothing is served until this is done,
             // so no upload of this daemon can be under way.
+            refuse_a_running_daemon(socket)?;
             tokio::task::spawn_blocking(move || clear_unfinished_uploads(user_files))
                 .await
                 .context("removing unfinished uploads failed")?;
@@ -525,6 +527,14 @@ async fn run_inner(
     unix_result.and(serve_result)
 }
 
+/// Fail when another daemon answers on the socket.
+fn refuse_a_running_daemon(socket: &str) -> Result<()> {
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        anyhow::bail!("{socket} is in use — another daemon is already running");
+    }
+    Ok(())
+}
+
 /// The Unix-socket half of the daemon: stale-socket checks, bind, and the
 /// accept loop until shutdown is requested. Split out of [`run_inner`] so any
 /// error here returns to the caller, which still stops and drains the MCP
@@ -537,10 +547,7 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
         if !meta.file_type().is_socket() {
             anyhow::bail!("{socket} exists but is not a Unix socket — refusing to overwrite");
         }
-        // Probe for a live daemon.
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            anyhow::bail!("{socket} is in use — another daemon is already running");
-        }
+        refuse_a_running_daemon(socket)?;
         // Stale socket from a previous unclean shutdown.
         std::fs::remove_file(socket).context("failed to remove stale socket")?;
     }
@@ -1035,6 +1042,13 @@ mod tests {
         taken.bind = other.local_addr().unwrap().to_string();
         let error = format!("{:#}", start(taken).await.unwrap_err());
         assert!(error.contains("failed to bind MCP endpoint"), "{error}");
+        assert!(beta.join(&part).exists());
+        // So does one that has another address and finds the socket in use.
+        let live = dir.path().join("live.sock");
+        let _running = UnixListener::bind(&live).unwrap();
+        let second = run_inner(&config, live.to_str(), Some(opts.clone())).await;
+        let error = format!("{:#}", second.unwrap_err());
+        assert!(error.contains("already running"), "{error}");
         assert!(beta.join(&part).exists());
         // With an address of its own it clears them.
         let error = format!("{:#}", start(opts.clone()).await.unwrap_err());

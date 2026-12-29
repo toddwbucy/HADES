@@ -594,7 +594,7 @@ when:
 
 Startup also removes the unfinished uploads of each account client, once the endpoint
 holds its address and before it serves a request. A second daemon that is started on
-the same address fails before that.
+the same address or the same Unix socket fails before that.
 
 An upload past a limit is refused with `UPLOAD_REFUSED` and a reason: `too_large` for
 the file, `quota` for the user, `no_space` for the reserve. Toward the user's limit a
@@ -646,10 +646,22 @@ upload without being sent.
 
 1. Stop the daemon.
 2. Make the new folder as the first one was made: the daemon's user, mode 0700.
-3. Move each user's folder into it, for example with `cp -a`, which keeps owner and
+3. For the system unit, let the daemon write there. Its `ProtectSystem=strict` leaves
+   every folder that the unit does not name read-only. Run
+   `systemctl edit hades-daemon` and add the new folder, which must exist by now. The
+   line adds to the folders of the unit and takes none away:
+
+   ```ini
+   [Service]
+   ReadWritePaths=/srv/hades-user-files
+   ```
+
+   Then run `systemctl daemon-reload`. The user unit has no such protection and needs
+   no override.
+4. Move each user's folder into it, for example with `cp -a`, which keeps owner and
    mode. Or leave them, and each user sends all files again.
-4. Change the setting and start the daemon.
-5. Remove the old folder. It still holds the users' files, and nothing cleans it any
+5. Change the setting and start the daemon.
+6. Remove the old folder. It still holds the users' files, and nothing cleans it any
    more.
 
 #### A database a client owns is closed to the others
@@ -1513,6 +1525,7 @@ long.
 - SSE resume is gone. A dropped response loses the request; resend it under a new
   id. For `ingest_start` that can start a second job over the same tree, and the
   client does not learn the first job id.
+- A `tools/call` without an `id` is a notification: it gets 202, and no tool runs.
 - `notifications/cancelled` stops nothing. Started work runs to its end.
 - An unsupported protocol version gets 400 with -32022 and the supported list; a
   modern request with a missing or mismatched `Mcp-Method`, `Mcp-Name` or

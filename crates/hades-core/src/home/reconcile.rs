@@ -369,6 +369,36 @@ mod tests {
         assert!(aql.contains("keepNull: false"), "{aql}");
     }
 
+    /// As after a removal that ran out of time: a file is gone, and all there is of
+    /// it is an upload that began a moment ago.
+    #[tokio::test]
+    async fn a_fresh_unfinished_upload_goes_when_no_choice_covers_its_file() {
+        let dir = files_dir();
+        let files = user(&dir);
+        let home = files.open().unwrap();
+        for n in [1, 2] {
+            let key = MapKey::parse(&key(n)).unwrap();
+            home.write_part(&key, 0, b"he", 5, &"a".repeat(64)).unwrap();
+        }
+        drop(home);
+        let mut mock = Mock::new(vec![
+            at_revision(4),
+            chosen(),
+            page(vec![row(1)]),
+            chosen(),
+            page(vec![]),
+            page(vec![Value::Null]),
+            page(vec![]),
+        ])
+        .await;
+        reconcile(&mock.pool, &files).await.unwrap();
+        let part = |n| files.home().join(format!("{}.part", key(n))).exists();
+        assert!(part(1), "an upload under way was cut off");
+        assert!(!part(2));
+        let sent = queries(&mut mock, 7).await;
+        assert_eq!(sent[5]["bindVars"]["keys"], json!([key(2)]));
+    }
+
     /// The setting names another folder now, and the user has none in it.
     #[tokio::test]
     async fn a_folder_that_is_not_there_holds_no_copy_and_is_not_made() {
