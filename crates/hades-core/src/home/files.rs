@@ -26,7 +26,7 @@
 //! [`PART_BYTES`]), and one buffer of [`BUFFER_BYTES`]. No file is ever held
 //! whole. Only [`OpenHome::keys`] holds more, and says how much.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -737,25 +737,24 @@ impl OpenHome {
     /// The reading stops at the limit then, and a later sweep finds the rest when
     /// this one has removed some.
     ///
-    /// The largest list: 250,000 keys with 24 bytes in the list and 48 on the
-    /// heap for each are 18 MB, and 3 MB more while the list last grows.
+    /// The largest list is 250,000 keys, each with 24 bytes in the set, 24 in the
+    /// list and 48 on the heap. With the space that a set leaves free that is under
+    /// 40 MB.
     pub fn keys(&self) -> Result<Vec<MapKey>, Refusal> {
-        let mut keys = Vec::new();
+        // A file can have both, and is then one key of the limit.
+        let mut keys = BTreeSet::new();
         self.walk(|name, stat| {
             if !kind(stat).is_dir()
                 && let Some(key) = MapKey::parse(name.strip_suffix(UNFINISHED).unwrap_or(name))
             {
-                if keys.len() >= self.max_copies {
+                if keys.len() >= self.max_copies && !keys.contains(&key) {
                     return Ok(Next::Stop);
                 }
-                keys.push(key);
+                keys.insert(key);
             }
             Ok(Next::Stays)
         })?;
-        keys.sort_unstable();
-        // A file can have both.
-        keys.dedup();
-        Ok(keys)
+        Ok(keys.into_iter().collect())
     }
 
     /// Remove the unfinished uploads that were last written `older_than` ago or
@@ -1633,6 +1632,18 @@ mod tests {
             refusal.detail,
             "this user's copies are 3 files, and the most held for one user is 2"
         );
+    }
+
+    #[test]
+    fn a_copy_and_its_unfinished_replacement_are_one_key_of_the_limit() {
+        let (_dir, files, home) = opened_for(20);
+        let all: Vec<_> = (10..30).map(|n| key(&format!("{n:032x}"))).collect();
+        for one in &all {
+            fs::write(files.home().join(one.as_str()), b"copy").unwrap();
+            fs::write(files.home().join(one.unfinished()), b"part").unwrap();
+        }
+        // None is missed, in whatever order the folder gives its names.
+        assert_eq!(home.keys(), Ok(all));
     }
 
     #[test]
