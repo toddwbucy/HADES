@@ -46,6 +46,8 @@ const CUT: usize = 65;
 /// Where an id is cut. The longest is a code key: 101 characters, and the
 /// collection.
 const CUT_ID: usize = 200;
+/// Edges that are marked with one statement.
+const MARKS_AT_ONCE: usize = 1_000;
 /// Old readings that one edge may name. Each is one move of a code file whose old
 /// row could not be removed.
 pub const MAX_OLD: usize = 16;
@@ -297,6 +299,9 @@ fn judge(
 
 /// The reason of a file at which a read died.
 const STOPPED: &str = "stopped";
+const STOPPED_LINKING: &str = "a read ended while it made the links between the files of its \
+     project. The project is tried again when one of them has other bytes, with --again, and \
+     when a request names one";
 const STOPPED_DETAIL: &str = "the read of it ended the whole job. It is tried again when it \
      has other bytes, with --again, and when a request names it";
 
@@ -1145,13 +1150,14 @@ pub async fn record(pool: &ArangoPool, reading: Reading) -> Result<Recorded, Han
     .await
 }
 
-/// What is written of the file at which a read died.
-fn stopped_note() -> Value {
-    json!({"reason": STOPPED, "detail": STOPPED_DETAIL, "at": now_stamp(), "doubt": false})
+/// What is written of the files at which a read died. `doubt`: it did not die by itself.
+fn stopped_note(doubt: bool) -> Value {
+    json!({"reason": STOPPED, "detail": STOPPED_DETAIL, "at": now_stamp(), "doubt": doubt})
 }
 
 /// Write to the edges of the files of `filter` what `with` says, an AQL object. A field
-/// that is null goes.
+/// that is null goes. The object has a name in the statement, because AQL reads the `IN`
+/// after a `a ? b : c` as the operator.
 async fn mark(
     pool: &ArangoPool,
     filter: &str,
@@ -1159,7 +1165,7 @@ async fn mark(
     bind: Value,
 ) -> Result<(), HandlerError> {
     let aql = format!(
-        "FOR e IN {READING} FILTER {filter} UPDATE e WITH {with} IN {READING} \
+        "FOR e IN {READING} FILTER {filter} LET marked = {with} UPDATE e WITH marked IN {READING} \
            OPTIONS {{mergeObjects: false, keepNull: false}}"
     );
     statement(pool, &aql, bind).await.map_err(read_error)?;
@@ -1214,6 +1220,26 @@ pub async fn trying(
     .await
 }
 
+/// Say on the edges of these files, with their hashes, that the links between them are
+/// made now. That step works on a project as a whole, so when the process dies there, all
+/// of them are named and the next read goes on with other projects.
+pub async fn linking(
+    pool: &ArangoPool,
+    files: &[(&str, &str)],
+    job: &str,
+) -> Result<(), HandlerError> {
+    let aql = format!(
+        "FOR f IN @files FOR e IN {READING} FILTER e._key == f[0] \
+           UPDATE e WITH {{trying: {{hash: f[1], job: @job, linking: true}}}} IN {READING} \
+           OPTIONS {{mergeObjects: false}}"
+    );
+    for group in files.chunks(MARKS_AT_ONCE) {
+        let bind = json!({"files": group, "job": job});
+        statement(pool, &aql, bind).await.map_err(read_error)?;
+    }
+    Ok(())
+}
+
 /// This file is not worked on any more, and the read of it did not die.
 pub async fn untry(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
     let with = "{trying: null, lost: null}";
@@ -1231,35 +1257,43 @@ pub async fn ended(pool: &ArangoPool, job: &str) -> Result<(), HandlerError> {
 fn judged(blamed: &str) -> String {
     format!(
         "({blamed}) \
-           ? {{failed: MERGE(@stopped, {{hash: e.trying.hash}}), trying: null, lost: null}} \
+           ? {{failed: MERGE(@stopped, {{hash: e.trying.hash}}, \
+               e.trying.linking == true ? {{detail: @linking}} : {{}}), trying: null, lost: null}} \
            : {{lost: e.trying.hash, trying: null}}"
     )
 }
 
 /// A read that somebody ended from outside: the backend stopped, or the time of the job
-/// was over. The files it was at are not blamed, but for one at which a read has died
-/// before.
+/// was over. The files it was at are not blamed. One at which a read was ended before is
+/// in doubt now: perhaps it takes too long each time. It is tried again after a day.
 pub async fn ended_from_outside(pool: &ArangoPool, job: &str) -> Result<(), HandlerError> {
     let with = judged("e.lost == e.trying.hash");
-    let bind = json!({"job": job, "stopped": stopped_note()});
+    let bind = json!({"job": job, "stopped": stopped_note(true), "linking": STOPPED_LINKING});
     mark(pool, "e.trying.job == @job", &with, bind).await
 }
 
 /// Blame the file at which the last read died. When that read was at several files, no
-/// one can tell which it was, and each is read alone now. For whoever holds the read
-/// lock, at the start.
+/// one can tell which it was, and each is read alone now. When it made the links of a
+/// project, that is all files of the project. For whoever holds the read lock, at the
+/// start.
 pub async fn blame_the_last(pool: &ArangoPool) -> Result<(), HandlerError> {
     let found = rows(
         pool,
-        &format!("FOR e IN {READING} FILTER e.trying != null LIMIT 2 RETURN e._key"),
+        &format!(
+            "FOR e IN {READING} FILTER e.trying != null \
+               COLLECT linking = e.trying.linking == true WITH COUNT INTO n \
+               RETURN {{linking, n}}"
+        ),
         json!({}),
     )
     .await?;
     if found.is_empty() {
         return Ok(());
     }
-    let with = judged("@one OR e.lost == e.trying.hash");
-    let bind = json!({"one": found.len() == 1, "stopped": stopped_note()});
+    let at_files = found.iter().find(|one| one["linking"] == false);
+    let one = at_files.is_some_and(|one| one["n"] == 1);
+    let with = judged("@one OR e.trying.linking == true OR e.lost == e.trying.hash");
+    let bind = json!({"one": one, "stopped": stopped_note(false), "linking": STOPPED_LINKING});
     mark(pool, "e.trying != null", &with, bind).await
 }
 

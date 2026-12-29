@@ -159,6 +159,18 @@ impl HomeSource {
         }
         *last = Some(file.key.clone());
     }
+
+    /// Say on all edges that the links between the files are made now.
+    async fn linking(&self, db: &ArangoPool) {
+        let files: Vec<(&str, &str)> = self
+            .files
+            .iter()
+            .map(|file| (file.key.as_str(), file.hash.as_str()))
+            .collect();
+        if let Err(error) = reading::linking(db, &files, &self.job).await {
+            warn!(%error, "the project whose links are made is not marked");
+        }
+    }
 }
 
 pub struct HomeFile {
@@ -666,11 +678,9 @@ pub async fn run_phase(
         }
     }
 
-    // What follows is about all files together, so no one of them is to blame.
-    if let Some(file) = &marked
-        && let Err(error) = reading::untry(&db, file).await
-    {
-        warn!(%file, %error, "the mark of the last file stays until the job ends");
+    // What follows is about all files together, so the mark is on each of them.
+    if let Some(home) = home {
+        home.linking(&db).await;
     }
 
     // Resolve Python import graph edges (file→symbol where possible, file→file fallback).
