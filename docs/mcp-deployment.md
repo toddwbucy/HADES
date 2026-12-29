@@ -332,7 +332,7 @@ Five rules are checked at startup. Each error begins
 | It has no `default_db`, not even its user's | `an agent entry has no default_db: its calls run in its user's database` |
 | It has `tier: read` | `an agent entry has tier read: provisioning is held for its user` |
 | `agent_of` is text in the form of a client name. A blank value or a number is refused too | `agent_of is not a client name: 1 to 32 characters of a-z, 0-9, '-' and '_', starting with a letter or digit` |
-| `agent_of` names an entry that has an `arango_user`, so not another agent and not itself | `agent_of '{user}' names no entry with an arango_user` |
+| `agent_of` names an entry that has an `arango_user`, so not another agent and not itself | `agent_of names no entry with an arango_user` |
 
 What each kind of entry holds:
 

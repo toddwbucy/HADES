@@ -338,8 +338,9 @@ impl ClientSet {
                 .find(|c| c.name == *user && c.arango_user.is_some())
                 .map(|c| c.default_db.clone())
                 .with_context(|| {
+                    // Without the value: a pasted password can look like a name.
                     format!(
-                        "MCP client '{}' in {}: agent_of '{user}' names no entry with an \
+                        "MCP client '{}' in {}: agent_of names no entry with an \
                          arango_user",
                         clients[i].name,
                         path.display()
@@ -1452,7 +1453,7 @@ mod tests {
             &renamed(with_agent("")).replace("agent_of: alpha\n", "agent_of: alpha-login\n"),
         );
         assert!(
-            m.ends_with("agent_of 'alpha-login' names no entry with an arango_user"),
+            m.ends_with("agent_of names no entry with an arango_user"),
             "{m}"
         );
     }
@@ -1490,6 +1491,7 @@ mod tests {
     #[test]
     fn each_agent_rule_stops_the_load() {
         const PASTED: &str = "Pasted-S3cret-Value!";
+        const NAME_SHAPED: &str = "pasted-s3cret-value";
         let not_a_name = "agent_of is not a client name: 1 to 32 characters of a-z, 0-9, '-' \
                           and '_', starting with a letter or digit";
         let agent_of = |value: &str| {
@@ -1524,7 +1526,12 @@ mod tests {
             (agent_of(&format!("['{PASTED}']")), not_a_name),
             (
                 agent_of("nobody"),
-                "agent_of 'nobody' names no entry with an arango_user",
+                "agent_of names no entry with an arango_user",
+            ),
+            // A password can have the form of a name.
+            (
+                agent_of(NAME_SHAPED),
+                "agent_of names no entry with an arango_user",
             ),
         ] {
             let (_dir, path) = write(&body);
@@ -1534,7 +1541,7 @@ mod tests {
                 format!("MCP client 'reader' in {}: {want}", path.display()),
                 "{body}"
             );
-            for secret in [PASTED, "90210777", ALPHA, BETA] {
+            for secret in [PASTED, NAME_SHAPED, "90210777", ALPHA, BETA] {
                 assert!(!m.contains(secret), "{m}");
             }
         }
@@ -1548,7 +1555,7 @@ mod tests {
         )));
         assert!(
             m.contains("MCP client 'second' in")
-                && m.ends_with("agent_of 'reader' names no entry with an arango_user"),
+                && m.ends_with("agent_of names no entry with an arango_user"),
             "{m}"
         );
     }
@@ -1558,7 +1565,7 @@ mod tests {
         let m = load_err(&with_agent("").replace("agent_of: alpha\n", "agent_of: reader\n"));
         assert!(
             m.contains("MCP client 'reader' in")
-                && m.ends_with("agent_of 'reader' names no entry with an arango_user"),
+                && m.ends_with("agent_of names no entry with an arango_user"),
             "{m}"
         );
     }
