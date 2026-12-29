@@ -680,16 +680,13 @@ systemctl --user is-active hades-arangodb hades-extractor hades-embedder \
   hades-daemon hades-viewer
 python3 .local-install/check-installed-services.py
 node .local-install/check-installed-reading-desk.cjs
-node .local-install/check-installed-workspace-chat.cjs
 snapshot > "$BACKUP/after.json" && cmp "$BACKUP/before.json" "$BACKUP/after.json"
 ```
 
 The hashes must match the table above. Each `readlink` must print the
 `~/.local/bin` path without `(deleted)`, and all five units must be active. `cmp`
 must print nothing, which confirms that readings, conversation identities,
-permissions and saved exchanges are unchanged. `check-installed-workspace-chat.cjs`
-chooses its conversation from `.local-install/preflight-224.json` (2026-10-19), and
-fails if that conversation has since been removed. Do not use
+permissions and saved exchanges are unchanged. Do not use
 `check-installed-reading-chat.py` for this deployment: it compares the installed
 executables with `~/Projects/HADES/target/release`, which still holds the `f930fbc`
 build. The first two commands above replace its executable check.
@@ -908,9 +905,9 @@ The step checks the build's hashes and refuses unless `~/.local/bin` holds eithe
 the old executables, `hades.yaml` and a `before.json` snapshot; the preflight, which
 must report zero active conversations; the viewer and the daemon stopped; a staged
 install; the daemon's readiness check; and the
-[post-install checks](#post-install-checks-for-52d04d4) with the new hashes, except
-`check-installed-workspace-chat.cjs`: the `09df08f` build still contains the reading
-chat, and since g9 step 2 the step no longer checks it. The step records the backup
+[post-install checks](#post-install-checks-for-52d04d4) with the new hashes.
+The `09df08f` build still contains the reading chat, and since g9 step 2 no step
+checks it. The step records the backup
 directory as the marker `install-main.backup` before stopping anything, and
 `install-main.checked` once the checks pass. A re-run after a failure finds the new
 executables and the backup marker, starts the daemon and the viewer if they are

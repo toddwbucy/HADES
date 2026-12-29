@@ -38,6 +38,9 @@ pub struct Edge {
 pub struct GraphDelta {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// The rows of the endpoint's reply, those with no document included. At the
+    /// limit of one request there may be more.
+    pub rows: usize,
 }
 
 /// Internal ArangoDB fields we strip from `attrs` (kept only where they carry

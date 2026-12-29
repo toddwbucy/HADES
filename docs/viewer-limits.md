@@ -14,13 +14,15 @@ smaller one counts.
 | Lifetime of one connection | 120 seconds, stalled writes included |
 | A list | 200 rows, with the full number beside it |
 | A search | 10 hits, and a text of at most 2,048 bytes |
-| The neighbors of a node | 100 connections |
+| The neighbors of a node | 100 connections, counted as the endpoint sends them |
 | The text of a document or file | 1,000 passages |
 | Embedding vectors | never sent to the page |
 | After SIGINT or SIGTERM | answers under way get 3 seconds, then the process ends with code 0 |
 
-A list, a text or a neighborhood that is cut says so in the page. A slot is free again
-when its answer is there, when the route's time is over, and when the browser goes away.
+A list or a text that is cut says so in the page. A neighborhood that reached 100
+connections says that there may be more, because the endpoint does not tell whether it
+stopped there. A slot is free again when its answer is there, when the route's time is
+over, and when the browser goes away.
 
 Connection admission stays with the socket through response writes. It does not end
 when a handler returns. These are limits of this program and no promise about its

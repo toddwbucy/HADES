@@ -20,7 +20,7 @@ const library = (more = {}) => (path, query) => {
       : {rows:[{id:'codebase_files/f1', label:'src/search.rs'}], total:1};
     case '/api/node': return query.id.startsWith('chunks/')
       ? node(query.id, {parent_key:'paper_a', chunk_index:0, text:'Late chunking.'}) : node(query.id, {status:'PROCESSED'}, 'Pooling');
-    case '/api/neighbors': return {nodes:[node('chunks/c0', {parent_key:'paper_a'})], edges:[edge('links/e0', 'documents/paper_a', 'chunks/c0')]};
+    case '/api/neighbors': return {nodes:[node('chunks/c0', {parent_key:'paper_a'})], edges:[edge('links/e0', 'documents/paper_a', 'chunks/c0')], rows:1};
     case '/api/search': return {hits:[HIT]};
     case '/api/passage': return {id:'chunks/c0'};
     case '/api/text': return {...EXACT, text:'Late chunking.\n\nThen pooling.'};
@@ -163,7 +163,8 @@ test('a cut list and an empty database say so', async () => {
 
 test('each refusal has its text', async () => {
   for (const [status, body, text] of [
-    [401, 'Open the link', 'This page has no access. Open the link that hades-viewer printed when it started.'],
+    [401, 'Open the link', 'This page has no access. Open the link that hades-viewer printed when it started.'
+      + ' If that link was used already, restart hades-viewer and open its new link.'],
     [409, {error:'x'}, 'This page was opened on another database. Reload it.'],
     [413, {code:'MCP_RESPONSE_TOO_LARGE', error:'x'}, 'This is too large to show here.'],
     [503, {code:'MCP_BUSY', error:'x'}, 'The library is busy. Try again.'],
@@ -221,6 +222,80 @@ test('a late answer does not replace what the person picked since', async () => 
   await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');
   release(); await page.settle();
   assert.equal(page.text('reader-title'), 'documents/paper_b');
+});
+
+test('a refresh of the selected node does not stop the opening of another one', async () => {
+  const held = {}, hold = id => new Promise(resolve => { held[id] = resolve; });
+  const neighbors = {nodes:[node('chunks/c0')], edges:[edge('links/e0', 'documents/paper_a', 'chunks/c0')], rows:1};
+  const page = await load({answer:library({
+    '/api/neighbors':async () => { if (page.run('grown.size')) await hold('neighbors'); return neighbors; },
+    '/api/node':async ({id}) => { if (id !== 'documents/paper_a') await hold(id); return node(id, {}, id); }})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.doubleClick('documents/paper_a');
+  // The details of a node that was picked on the map come after the click on a row.
+  page.run('selectNode("chunks/c0")'); await page.button('start-list', 'paper_b');
+  held['chunks/c0'](); await page.settle();
+  assert.equal(page.text('reader-title'), 'chunks/c0');
+  held['documents/paper_b'](); await page.settle();
+  assert.equal(page.text('reader-title'), 'documents/paper_b');
+  // The same with an expansion, and a node that the person picks still wins.
+  for (const picked of [null, 'documents/paper_b']) {
+    page.run('full.delete("chunks/c0"); selectNode("documents/paper_a"); expandNode("documents/paper_a")');
+    page.run('window.workspace.open("chunks/c0")'); await page.settle();
+    held.neighbors(); await page.settle();
+    if (picked) page.run(`selectNode("${picked}")`);
+    held['chunks/c0'](); await page.settle();
+    assert.equal(page.text('reader-title'), picked || 'chunks/c0');
+  }
+});
+
+test('an expansion in the graph before does not count in the new one', async () => {
+  let release; const waiting = new Promise(resolve => { release = resolve; });
+  const page = await load({answer:library({'/api/neighbors':async () => { await waiting; return {nodes:[node('chunks/c0')], edges:[], rows:0}; }})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.button('reader-actions', 'Show what it connects to');
+  page.$('graph-picker').onchange({target:{value:'codebase_graph'}});
+  release(); await page.settle();
+  assert.deepEqual(nodes(page), ['documents/paper_a', 'chunks/c0']);
+  assert.match(page.text('reader-actions'), /Show what it connects to/);
+  await page.button('reader-actions', 'Show what it connects to');
+  assert.doesNotMatch(page.text('reader-actions'), /Show what it connects to/);
+});
+
+test('a change of the graph leaves an edge for its node', async () => {
+  for (const from of ['documents/paper_a', null]) {
+    const page = await load({answer:library()});
+    await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+    await page.doubleClick('documents/paper_a');
+    page.run(`selectNode(${JSON.stringify(from)}); inspectEdge("links/e0")`);
+    assert.equal(page.text('reader-kind'), 'Relationship');
+    page.$('graph-picker').onchange({target:{value:'codebase_graph'}});
+    assert.equal(page.text('reader-title'), 'Pooling');
+    page.run('copyText = link => { copied = link; }; var copied');
+    page.$('share-view').onclick();
+    assert.equal(page.run('copied'), 'http://127.0.0.1:4321/?db=laptop_kb&graph=codebase_graph&node=documents%2Fpaper_a');
+    assert.equal(page.location.search, '?db=laptop_kb&graph=codebase_graph&node=documents%2Fpaper_a');
+  }
+});
+
+test('a document with no stored text says so', async () => {
+  const page = await load({answer:library({'/api/text':() => ({...EXACT, text:''})})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  assert.equal(page.text('reader-body'), 'The text is not loaded yet.');
+  await page.button('reader-actions', 'Read the text');
+  assert.equal(page.text('reader-body'), 'No text is stored for this one.');
+  page.run('selectNode(null); selectNode("documents/paper_a")');
+  assert.equal(page.text('reader-body'), 'No text is stored for this one.');
+});
+
+test('a neighborhood that reached the limit says that there may be more', async () => {
+  for (const [rows, told] of [[99, false], [100, true]]) {
+    // One row of the reply led to a document that is gone.
+    const page = await load({answer:library({'/api/neighbors':() => ({nodes:[node('chunks/c0')], edges:[], rows})})});
+    await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+    await page.doubleClick('documents/paper_a');
+    assert.equal(page.text('overlay'), '+1 nodes' + (told ? ' · one request loads at most 100 connections. There may be more.' : ''));
+  }
 });
 
 test('text from the database stays text', async () => {

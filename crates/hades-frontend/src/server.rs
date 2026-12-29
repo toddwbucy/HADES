@@ -399,7 +399,7 @@ mod tests {
             &["hits"],
             &["id"],
             &["attrs", "collection", "degree", "id", "label"],
-            &["edges", "nodes"],
+            &["edges", "nodes", "rows"],
             &["gap", "overlap", "spacing", "text", "whole"],
         ]) {
             let (status, value) = viewer.get(uri).await;
