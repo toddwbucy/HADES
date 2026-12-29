@@ -119,6 +119,7 @@
     $("reader-body").classList.toggle("derived-text", !body);
     $("reader-body").textContent = body || (kind === "edge"
       ? `${item.source}\n${M.relation(item)}\n${item.target}`
+      : texts.has(item.id) ? "No text is stored for this one."
       : corpusOf(item.id) ? "The text is not loaded yet."
       : "This object has no text of its own. Its fields are under Object details.");
     renderActions(kind, item);
@@ -290,7 +291,7 @@
       if (!total) $("reader-body").textContent = "This database holds no documents and no code files yet.";
     },
     changed() { renderLibrary(); },
-    node(id) { selectionSequence++; notice(); if (id) show("node",{id,...graph.getNodeAttributes(id)}); else nothingOpened(); },
+    node(id, again) { if (!again) selectionSequence++; notice(); if (id) show("node",{id,...graph.getNodeAttributes(id)}); else nothingOpened(); },
     edge(id) { selectionSequence++; notice(); show("edge",{id,source:graph.source(id),target:graph.target(id),...graph.getEdgeAttributes(id)}); },
   };
   renderContext();

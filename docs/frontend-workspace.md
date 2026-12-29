@@ -91,9 +91,10 @@ viewer's own page.
 - **The map starts empty.** Open a start point: a row from **Documents** or **Code
   files**, or a search hit. A list shows at most 200 rows and says when it is cut.
 - **Double-click** a node, or choose **Show what it connects to**, to add its
-  neighbors: up to 100 connections at a time. The graph picker decides which edges
-  count. A change of the graph leaves the map as it is, and nodes can grow again by
-  the other graph's edges. When nothing comes, the map names the graph that was asked.
+  neighbors: up to 100 connections at a time. At 100 the map says that there may be
+  more. The graph picker decides which edges count. A change of the graph leaves the
+  map as it is, and nodes can grow again by the other graph's edges. When nothing
+  comes, the map names the graph that was asked.
 - **Read the text** shows the stored text of a whole document or code file. From one
   passage, **Read the whole document** goes to the document around it. A text that is
   too long for one reply says that parts are missing, or that it is too large. The
