@@ -58,7 +58,7 @@
     "name": "db_count"
   },
   {
-    "description": "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large.",
+    "description": "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large. For a file of the home map, `source_rel` is its place in the home folder now.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -217,7 +217,7 @@
     "name": "db_lookup"
   },
   {
-    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise.",
+    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -581,6 +581,94 @@
     "name": "home_choose"
   },
   {
+    "description": "Remove what was read from files that are no longer chosen or are gone from the home folder. A chosen file is never touched. `dry_run: true` changes nothing and lists each reading with the authored links that end at it, counted by collection. A reading with such links is kept and named, unless `with_links` is true. The links themselves are never removed, and point at nothing once their reading is gone. `gone_only: true` limits the call to files that are gone. One call handles at most 50 readings, and `next` is the cursor for the rest. The removal is final: the text and vectors come back only when the file is chosen and read again. READ_REFUSED with the reason busy means that a read is running. Requires provisioning, and writes only into the client's own database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "The `next` value of the call before",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dry_run": {
+          "description": "True lists the readings and removes nothing. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "gone_only": {
+          "description": "True leaves out the files that are present and only not chosen. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "with_links": {
+          "description": "True also removes a reading that authored links end at. The links stay. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "home_forget"
+  },
+  {
+    "description": "Start a read of the chosen files of the home folder, and return a job id. The job reads each chosen file whose copy the backend holds and that has no reading yet, or that changed since it was read. A document is stored under its file's row key, and a code file under a key made from its project folder, so a renamed folder leaves both in place. An edge in `home_reading_edges` runs from each file to what was read from it. Code is analyzed by parsers alone: no build tool or language server runs. `dry_run: true` starts nothing and changes nothing. Its reply counts the chosen files, those that are current, those to read, those whose copy has not arrived, and by extension those that nothing here can read. `older_than` is a time, and a reading made before it is made again. The backend's copies of files that are no longer chosen are deleted first, and what was read from them stays. One job reads at most 20000 files, and `left` counts the rest. `files` names 1 to 20 files by row key and limits the job to them: no other file is read, no copy is deleted, and `left` counts named files alone. A named file that is not read comes back in `not_read` with a reason: not_mapped, gone, not_chosen, not_taken, unrouted, needs_bytes or current. When none is left to read, no job starts and `job_id` is null. ingest_status reports the job, and names each failed file by its row key. A refusal comes back as READ_REFUSED with a reason first: off, busy, model_bound or unavailable. Requires provisioning, and writes only into the client's own database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dry_run": {
+          "description": "True counts what a read would do and starts nothing. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "files": {
+          "description": "1 to 20 row keys of files in the home map. The job then reads these and no other file.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "older_than": {
+          "description": "UTC time in the shape `2026-12-24T10:11:12.123456789Z`. A reading made before it is made again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "home_ingest"
+  },
+  {
     "description": "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. `chosen: true` gives only the present files that a choice covers, each with `upload`: kept, wanted, or not_taken with the reason in `why`. Such a page can be empty while `next` is set. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account, and for an agent of one.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -756,7 +844,7 @@
     "name": "home_put"
   },
   {
-    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix.",
+    "description": "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix. A client with its own database account is refused: its files are read through home_ingest.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -794,7 +882,7 @@
     "name": "ingest_start"
   },
   {
-    "description": "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null.",
+    "description": "Progress and outcome of an ingest job started by ingest_start or home_ingest. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

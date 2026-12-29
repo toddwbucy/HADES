@@ -126,7 +126,7 @@ request content can elevate a connection above what its transport grants.
 | **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. `home.list` is one of them, and it reads only the map in the client's own database. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`. Creating and filling a graph, writing the home map, choosing what is read from it, and sending the chosen files. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`. Creating and filling a graph, writing the home map, choosing what is read from it, sending and reading the chosen files, and forgetting what was read. |
 | **Workspace** | `workspace.write`. Writes that land only in the four workspace collections (g8). |
 | **Commit** | `workspace.decide`. Erasing a workspace (g8). |
 
@@ -140,7 +140,7 @@ file (see [MCP deployment](mcp-deployment.md#agent-entries)):
 
 | Caller | Agent tier | Workspace tier | Commit tier | Provisioning tier |
 |--------|------------|----------------|-------------|-------------------|
-| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision`, except `db.create_database` |
+| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision`, except `db.create_database` and `ingest.start` |
 | Agent: an entry with `agent_of` | yes, except the commands that write | yes | no | no |
 | Shared: an entry with neither | yes | no | no | with `tier: provision` |
 | Unix socket | yes | yes | yes | yes |
@@ -189,10 +189,14 @@ bounds:
   database instead of the prefixes and creates none, and a database such a client
   owns is refused to every other network client except its own agents (s34, g8).
   An agent entry holds no provisioning at all
-- `home.apply`, `home.choose` and `home.put` are held to the same own database, and
-  no prefix opens them: see [Commands — Home map](#commands--home-map) (g13)
+- `home.apply`, `home.choose`, `home.put`, `home.ingest` and `home.forget` are held
+  to the same own database, and no prefix opens them: see [Commands — Home map](#commands--home-map) (g13)
 - an ingest path must exist and canonicalize to somewhere inside one of the
-  permitted roots, so `..` and symlinks cannot walk out
+  permitted roots, so `..` and symlinks cannot walk out. A client with its own
+  database account ingests by no path (g13 step 3), and the refusal comes before the
+  path is looked at: `a client with its own database account reads its files through
+  the home map, and holds no ingest by path. home_ingest starts a read of the chosen
+  files`
 
 Empty bounds mean nothing is permitted rather than everything, so a transport
 that grants the tier and forgets the bounds has granted no reach. Both refusals
@@ -268,7 +272,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
-| `READ_REFUSED`         | A read of the chosen files was not started. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
+| `READ_REFUSED`         | `home.ingest` started no read, or `home.forget` removed nothing. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -1026,14 +1030,15 @@ them, the commands fail with `NOT_FOUND` and a message that starts with
 
 **Who reaches a map.** Only a network client with its own database account, and
 an agent of one, and only in that account's one database. An agent reads the map and
-the choices on it with `home.list`. It is refused `home.apply`, `home.choose` and
-`home.put` by its tier, and by the rule that its credential writes only workspaces:
-the map is written, and files are chosen and sent, with the person's credential. The
-access tier is checked first, so a connection without provisioning gets the tier
-refusal for these three. The other refusals are `ACCESS_DENIED` too. None of them
+the choices on it with `home.list`. It is refused `home.apply`, `home.choose`,
+`home.put`, `home.ingest` and `home.forget` by its tier, and by the rule that its
+credential writes only workspaces: the map is written, files are chosen, sent and
+read, and readings are forgotten, with the person's credential. The access tier is
+checked first, so a connection without provisioning gets the tier refusal for these
+five, for a dry run too. The other refusals are `ACCESS_DENIED` too. None of them
 reads the database or touches the disk:
 
-| The connection | `home.list` | `home.apply`, `home.choose`, `home.put` |
+| The connection | `home.list` | `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget` |
 |----------------|-------------|--------------|
 | No database account of its own, the local socket included | `the home map is held only for a client with its own database account, and this connection has none` | the same text |
 | An account that holds no database | `this client holds no database, so 'home.list' cannot run in '{name}'` | the same text, with `'home.apply'` |
@@ -1043,7 +1048,7 @@ The MCP endpoint finds the database of an account client before this check, and
 refuses the last two cases there in its own words, which
 [mcp-deployment.md](mcp-deployment.md) gives.
 
-On a guided-reading endpoint those three are refused with `guided reading permits
+On a guided-reading endpoint those five are refused with `guided reading permits
 proposals, not direct graph or ingestion writes`.
 
 A field in `params` that is not listed below, or a value of another type, fails
@@ -1398,8 +1403,8 @@ passes 1 MiB. A choice whose row has left the map covers nothing. It is not list
 and the next call that changes something drops it.
 
 This command removes no kept copy. The copy of a file that is no longer chosen is
-removed later: by a sweep of `home.put`, by a `gone` op of `home.apply`, or by the
-comparison that the daemon makes after each start. So is the
+removed later: by a sweep of `home.put`, by a `gone` op of `home.apply`, by the next
+`home.ingest`, or by the comparison that the daemon makes after each start. So is the
 copy of a chosen file that is no longer taken, for example because it was renamed to
 another extension. An unfinished upload of the same file goes with it.
 
@@ -1497,6 +1502,107 @@ A call can also fail with `CONFLICT`, when the map changed under each of three r
 of the folders above the file, and with `SERVICE_ERROR`, when a stored choice breaks
 the rules of `home.choose`.
 
+### `home.ingest` (Provisioning)
+
+Start a read of the chosen files whose copies are held, or count them (g13 step 3).
+The text of the documents and of the code goes into this client's own database,
+under keys of the home map. So a file that is moved or renamed keeps its reading.
+
+| Param        | Type       | Default | Description |
+|--------------|------------|---------|-------------|
+| `dry_run`    | `bool`     | false   | Count, and start and change nothing |
+| `older_than` | `string`   | null    | A time. A reading that was made before it is made again |
+| `files`      | `string[]` | null    | 1 to 20 row keys of `home_files`, each once. The job reads these and no other file |
+
+The reply is that of `ingest.start`, with `job_id`, `status` and `database`, and
+`ingest.status` reports the job. A dry run answers `{dry_run, database, counts}`.
+`counts` holds `chosen`, `current`, `documents`, `code_files` and `code_roots` (what
+waits), `needs_bytes`, `not_taken`, `cannot_read`, `left`, `unrouted` by extension, and
+`complete`, which is false when the time ran out before the whole map was looked at.
+One job reads at most 20,000 files.
+
+With `files` the reply also has `not_read`, a list of `{key, reason}`. When no file is
+left to read, no job starts: `job_id` is `null` and `status` is `nothing_to_read`. The
+reasons:
+
+| `reason`      | Meaning |
+|---------------|---------|
+| `not_mapped`  | no file with this key is in the map. A key of another user's map gives the same answer |
+| `gone`        | the file is gone from the home folder |
+| `not_chosen`  | no choice covers it |
+| `not_taken`   | it is chosen, and no upload takes it, for example a link or a file that is too large |
+| `unrouted`    | nothing here reads such a file |
+| `needs_bytes` | the backend holds no copy of the file as the map has it. An upload brings it |
+| `current`     | it is read already |
+
+A read without `files` first removes the copies of files that are no longer chosen.
+What was read from them stays.
+
+`READ_REFUSED` has these reasons:
+
+| Reason        | Meaning |
+|---------------|---------|
+| `off`         | the endpoint keeps no copies of chosen files |
+| `model_bound` | the database is bound to a model profile and holds no home map |
+| `busy`        | a read of this user's files is running, or the backend runs as many jobs as it takes |
+| `unavailable` | this user's folder on the backend is not usable |
+
+When a read is cut off, or a file changes meanwhile:
+
+| What happens | What is left | What the next read does |
+| --- | --- | --- |
+| The job dies during a document | The old reading, or the new one without its hash. The store is one transaction | Reads it, or records it by its hash with nothing embedded |
+| The job dies during a code project | Whole files. No file of it is marked as read | Runs the project again. Unchanged files are skipped by hash |
+| The daemon dies | The job runs on under its lock, or dies with it. Its row says `running` | Closes the row and removes the job's names for the copies |
+| A new upload during the read | The job goes on with the old bytes, and the state is `drifted` | Reads the new bytes |
+| The file is edited at home and not mapped yet | `current`, for the bytes that the map knows | The next map run makes it `drifted` |
+| The file leaves the map during the read | No reading, and a failed file `left_map` | Nothing |
+| The choice is taken back during the read | The reading, and the copy until the next read | Removes the copy. The reading stays |
+
+### `home.forget` (Provisioning)
+
+Remove what was read from files that are gone from the home folder, or that no choice
+covers (g13 step 3). Nothing else does: a file that is deleted, or moved to where the
+map does not look, keeps its text in the graph until this call. A chosen file is never
+touched, and no param names a file.
+
+| Param        | Type     | Default | Description |
+|--------------|----------|---------|-------------|
+| `dry_run`    | `bool`   | false   | List the readings, and remove nothing |
+| `with_links` | `bool`   | false   | Also remove a reading that authored links end at |
+| `gone_only`  | `bool`   | false   | Only files that are gone, and not those that are only not chosen |
+| `cursor`     | `string` | null    | The `next` of the call before |
+
+```json
+{
+  "dry_run": true,
+  "removed": 0,
+  "kept_for_links": 1,
+  "next": null,
+  "readings": [
+    {
+      "file": "e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "reading": "documents/e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "name": "a.pdf",
+      "why": "gone",
+      "links": {"notes_edges": 2},
+      "done": false
+    }
+  ]
+}
+```
+
+`why` is `gone` or `not_chosen`. `links` counts the links that somebody made to the
+reading or to a part of it, by collection. Without `with_links` such a reading stays.
+The links themselves are never removed, and point at nothing once their reading is
+gone. One call handles at most 50 readings and starts none after 30 seconds. `next` is
+set while more may follow, also after fewer than 50.
+
+With its reading, a gone file leaves the map, and so does each gone folder that then
+holds nothing. That raises the map's `revision`. A present file stays with the state
+`mapped`. The call holds the lock of a read, so it is refused with `READ_REFUSED` and
+`busy` while one runs. Its other reasons are `off` and `unavailable`.
+
 ### What the map stores
 
 | Collection            | One row for |
@@ -1504,6 +1610,7 @@ the rules of `home.choose`.
 | `home_folders`        | each folder, and the home folder itself under the key `root` |
 | `home_files`          | each file, links included |
 | `home_contains_edges` | each folder or file, under the same key: the edge from its folder to it |
+| `home_reading_edges`  | each file that was read, under the key of its row: the edge from it to its row in `documents` or `codebase_files`, with `hash`, `read_at` and `job` |
 | `home_choices`        | each choice, under the key `<node>-<rule>`, with `node`, `rule`, `patterns`, `set_at` and `set_by` |
 
 The fields of a folder or file row:

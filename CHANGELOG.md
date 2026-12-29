@@ -27,6 +27,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   runs for each user. A read of named files reads those alone. Code is read as text: no
   build, no language server and no program of the project is started. A read that was
   cut off is finished by the next one. New error code: `READ_REFUSED`.
+- `home_ingest` and `home_forget`, two MCP tools and daemon commands (g13 step 3). The
+  first starts a read of the chosen files, all of them or 1 to 20 by key, and counts
+  them with `dry_run`. The second removes what was read from files that are gone or not
+  chosen, 50 at a time, and first says what hangs on them. Both need the user's own
+  login: an agent of the user is refused, a dry run too.
+- A search hit and a figure that were read from the home map say where their file is
+  now: `home_file` and `source_rel`, with `places_state` for the whole reply (g13 step
+  3). `db_figure` makes such a picture from the kept copy in the user's own folder.
 - `hades-viewer map` takes back what was read of a folder that the settings make private
   or closed now (g13 step 3). It sends the keys of the rows with that reason, and the
   backend removes their names, copies, text, chunks, vectors, symbols, edges and
@@ -756,6 +764,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **A client with its own database account ingests by no path** (g13 step 3).
+  `ingest_start` is refused to it, and `db_figure` shows it only the pictures in its own
+  folder. The ingest and attach folders of the endpoint are shared by all clients, so
+  one user could read what another put there. Its files come through `home_ingest`.
 - **Breaking:** `hades-viewer serve` is a client of the MCP endpoint (g9 step 2). It
   runs on the user's own machine, with no `hades` binary, no ArangoDB access and no
   ssh tunnel, and reads that user's one database. It takes `--mcp-endpoint` and

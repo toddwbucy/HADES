@@ -47,6 +47,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
 | `home_choices` (g13 step 2, the same databases) | `home_choose` with no change, `db_lookup` on `node` | ROUTE |
+| `home_reading_edges` (g13 step 3, the same databases) | `graph_neighbors` and `graph_traverse` on the graph `home_map`, `db_get` by the file's key | ROUTE |
 | The kept copies of chosen files (g13 step 2, files and not rows) | `db_figure` for a stored picture | PARTIAL |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
@@ -86,20 +87,20 @@ Every daemon command is classified into exactly one tier:
 | **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 43 |
 | **Workspace** | A client with its own database account, and an agent of one | Writes that land only in the four workspace collections | 1 |
 | **Commit** | A client with its own database account | Erasing a workspace | 1 |
-| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals, writing the home map, choosing and sending its files | 10 |
+| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals, writing the home map, choosing, sending and reading its files, and forgetting what was read | 12 |
 | **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 18 |
 | **Internal** | Admin sessions on the daemon socket | System diagnostics, health checks — not part of model vocabulary | 6 |
 
-The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose` and `home.put`. `home.apply` applies one batch of changes to the home map, `home.choose` changes which of its files are chosen, and `home.put` takes the copy of a chosen file. Only a client with its own database account reaches these three.
+The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest` and `home.forget`. `home.apply` applies one batch of changes to the home map, `home.choose` changes which of its files are chosen, `home.put` takes the copy of a chosen file, `home.ingest` starts a read of the chosen files, and `home.forget` removes what was read from files that are gone or not chosen. Only a client with its own database account reaches these five. `ingest.start` is refused to such a client: it reads by path from folders that all clients share.
 
-The counts are the code's, 79 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
+The counts are the code's, 81 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects a command whose tier the connection does not hold with `ACCESS_DENIED`.
 
-**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 40 MCP tools, thirteen are refused to it:
+**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 42 MCP tools, fifteen are refused to it:
 
 - `workspace_delete`, which is `Commit` tier.
-- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start`, `reading_propose`, `home_apply`, `home_choose` and `home_put`, which are `Provisioning` tier.
+- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start`, `reading_propose`, `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget`, which are `Provisioning` tier. That holds for a dry run of the last two as well.
 - `task_create` and `task_update`, which are `Agent` tier and write the task board.
 
 ---

@@ -879,4 +879,293 @@ mod home_read_outcomes {
         })
         .await;
     }
+
+    /// Every row of a user's database, and every file of the user's folder with its
+    /// size.
+    async fn all_of(pool: &ArangoPool, folder: &Path) -> (Value, Vec<String>) {
+        let ask = async |aql: &str, bind: Value| {
+            query::query(pool, aql, Some(&bind), Some(10_000), false, ExecutionTarget::Reader)
+                .await
+                .unwrap()
+                .results
+        };
+        let names = "FOR c IN COLLECTIONS() FILTER !STARTS_WITH(c.name, \"_\") \
+                     SORT c.name RETURN c.name";
+        let mut rows = serde_json::Map::new();
+        for name in ask(names, json!({})).await {
+            let all = ask("FOR d IN @@c SORT d._key RETURN d", json!({"@c": name})).await;
+            rows.insert(name.as_str().unwrap().into(), json!(all));
+        }
+        let mut files = Vec::new();
+        let mut folders = vec![folder.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten() {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                files.push(format!("{} {}", entry.path().display(), meta.len()));
+                if meta.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        files.sort();
+        (Value::Object(rows), files)
+    }
+
+    /// The check of g13 step 3, with logins on: a user has its chosen files read, a
+    /// renamed folder costs nothing, and only that user's own login starts a read or a
+    /// forget. Only `--accounts` runs it.
+    #[tokio::test]
+    async fn account_wall_home_read() {
+        const WORK: u32 = 1;
+        const APP: u32 = 2;
+        let files: [(u32, u32, &str, Vec<u8>); 4] = [
+            (10, APP, "a.py", A.to_vec()),
+            (11, APP, "b.py", B.to_vec()),
+            (20, WORK, "notes.md", b"A note about sapphire.".to_vec()),
+            (21, WORK, "scan.png", picture()),
+        ];
+        with_temp_accounts("homeread", |fx| async move {
+            let embedder = Embedder::for_task("pictures").await;
+            // The daemon was told of an extractor at this place.
+            let socket = embedder._directory.path().join("absent-extractor.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let incoming = futures::stream::unfold(listener, |listener| async {
+                Some((listener.accept().await.map(|(peer, _)| peer), listener))
+            });
+            let extractor = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(ExtractionServiceServer::new(Extractor))
+                    .serve_with_incoming(incoming)
+                    .await
+                    .unwrap();
+            });
+            let tree = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(dir.path(), mode).unwrap();
+            let schema = include_str!("../../../../config/schemas/home.yaml");
+            let schema = schema_apply::parse(schema).unwrap();
+            let mut pools = Vec::new();
+            for account in [&fx.a, &fx.b] {
+                let client = || fx.client(account, &account.database);
+                let pool = ArangoPool::new(client(), client());
+                schema_apply::apply(&pool, &schema, ApplyOptions::default())
+                    .await
+                    .unwrap();
+                pools.push(pool);
+            }
+            let folders = [&fx.a, &fx.b].map(|account| dir.path().join(&account.database));
+            let extra = [
+                "--mcp-user-files-dir",
+                dir.path().to_str().unwrap(),
+                "--mcp-user-files-reserve-mib",
+                "0",
+            ];
+            let wall = start_wall_daemon(&fx, "provision", &embedder, tree.path(), &extra).await;
+            let alpha = PrivateMcp::connect_as(wall.address, ALPHA_TOKEN).await;
+            let beta = PrivateMcp::connect_as(wall.address, BETA_TOKEN).await;
+            let agent = PrivateMcp::connect_as(wall.address, AGENT_TOKEN).await;
+            let mut seen = Vec::new();
+            async fn done(
+                mcp: &PrivateMcp,
+                seen: &mut Vec<String>,
+                tool: &str,
+                args: Value,
+            ) -> Value {
+                let answer = tool_envelope(&call_seen(mcp, seen, tool, args).await);
+                assert_eq!(answer["success"], true, "{tool}: {answer}");
+                answer["data"].clone()
+            }
+            /// The keys of the best hits, and the place of the first.
+            async fn hits(
+                mcp: &PrivateMcp,
+                seen: &mut Vec<String>,
+                word: &str,
+                profile: &str,
+            ) -> (Vec<String>, String) {
+                let args = json!({"text": word, "collection": profile, "limit": 1});
+                let found = done(mcp, seen, "db_query", args).await;
+                let results = found["results"].as_array().unwrap();
+                let keys = results.iter().map(|hit| hit["parent_key"].to_string());
+                let place = &found["results"][0]["source_rel"];
+                (keys.collect(), place.as_str().unwrap_or("none").into())
+            }
+
+            // 1. Alpha maps a project and two files, chooses and uploads them.
+            let mut ops = vec![
+                folder(WORK, "root", "Work", false),
+                folder(APP, &key(WORK), "app", true),
+            ];
+            ops.extend(files.iter().map(|(n, parent, name, bytes)| {
+                json!({"op": "add", "key": key(*n), "parent": key(*parent), "name": name,
+                    "node": file_node(*n, bytes, 1)})
+            }));
+            let map = json!({"revision": 0, "ops": ops});
+            done(&alpha, &mut seen, "home_apply", map.clone()).await;
+            let choice = json!({"set": [{"node": key(WORK), "rule": "include"}]});
+            done(&alpha, &mut seen, "home_choose", choice.clone()).await;
+            for (n, _, _, bytes) in &files {
+                let put = json!({"key": key(*n), "sha256": sha(bytes), "size": bytes.len(),
+                    "mtime": file_node(*n, bytes, 1)["mtime"],
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes)});
+                let put = done(&alpha, &mut seen, "home_put", put).await;
+                assert_eq!(put["held"], true, "{put}");
+            }
+            let counted = done(&alpha, &mut seen, "home_ingest", json!({"dry_run": true})).await;
+            let counts = &counted["counts"];
+            assert_eq!(counts["chosen"], 4, "{counted}");
+            assert_eq!(counts["documents"], 2, "{counted}");
+            assert_eq!(counts["code_files"], 2, "{counted}");
+
+            // 2. It has them read, and each file leads to its reading.
+            let started = done(&alpha, &mut seen, "home_ingest", json!({})).await;
+            let ended = ended_job(&alpha, &mut seen, started["job_id"].as_str().unwrap()).await;
+            assert_eq!(ended["data"]["status"], "completed", "{ended}");
+            for (n, _, _, _) in &files {
+                let edge = hades_core::db::crud::get_document(
+                    &pools[0],
+                    "home_reading_edges",
+                    &key(*n),
+                )
+                .await
+                .unwrap();
+                let half = if *n < 20 { "codebase_files/" } else { "documents/" };
+                assert!(edge["_to"].as_str().unwrap().starts_with(half), "{edge}");
+            }
+            let listed = done(&alpha, &mut seen, "home_list", json!({"kind": "file"})).await;
+            let rows = listed["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 4, "{listed}");
+            assert!(rows.iter().all(|row| row["state"] == "current"), "{listed}");
+
+            // 3. Both halves are found, and the picture opens.
+            let figure = json!({"figure_key": format!("{}_fig_0", key(21))});
+            let note = hits(&alpha, &mut seen, "sapphire", "default").await;
+            assert_eq!(note, (vec![json!(key(20)).to_string()], "Work/notes.md".into()));
+            let code = hits(&alpha, &mut seen, "quartz", "codebase").await;
+            assert_eq!(code.0.len(), 1);
+            assert!(code.1.starts_with("Work/app/"), "{code:?}");
+            let picture = call_seen(&alpha, &mut seen, "db_figure", figure.clone()).await;
+            assert_eq!(picture["content"][1]["type"], "image", "{picture}");
+
+            // 4. A renamed folder changes the places and nothing else.
+            let renamed = json!({"revision": 1, "ops": [moved(WORK, "root", "Archive")]});
+            done(&alpha, &mut seen, "home_apply", renamed).await;
+            let again = hits(&alpha, &mut seen, "sapphire", "default").await;
+            assert_eq!(again, (note.0.clone(), "Archive/notes.md".into()));
+            let again = hits(&alpha, &mut seen, "quartz", "codebase").await;
+            assert_eq!(again, (code.0.clone(), code.1.replace("Work", "Archive")));
+            let same = call_seen(&alpha, &mut seen, "db_figure", figure.clone()).await;
+            assert_eq!(same["content"][1], picture["content"][1]);
+
+            // 5. A second read has nothing to do.
+            let sent = embedder.texts.lock().unwrap().len();
+            let started = done(&alpha, &mut seen, "home_ingest", json!({})).await;
+            let ended = ended_job(&alpha, &mut seen, started["job_id"].as_str().unwrap()).await;
+            assert_eq!(ended["data"]["status"], "completed", "{ended}");
+            assert_eq!(embedder.texts.lock().unwrap().len(), sent);
+            assert!(ended.to_string().contains("\"read\":0"), "{ended}");
+
+            // 6. Alpha's agent starts none of it, a dry run neither, and changes
+            // nothing. It searches and sees as before.
+            let before = all_of(&pools[0], &folders[0]).await;
+            let bytes = &files[0].3;
+            for (tool, args) in [
+                ("home_ingest", json!({})),
+                ("home_ingest", json!({"dry_run": true})),
+                ("home_ingest", json!({"files": [key(10)]})),
+                ("home_forget", json!({})),
+                ("home_forget", json!({"dry_run": true})),
+                ("home_choose", json!({"remove": [{"node": key(WORK)}]})),
+                (
+                    "home_put",
+                    json!({"key": key(10), "sha256": sha(bytes), "size": bytes.len(),
+                        "mtime": file_node(10, bytes, 1)["mtime"]}),
+                ),
+            ] {
+                let answer = tool_envelope(&call_seen(&agent, &mut seen, tool, args).await);
+                assert_eq!(answer["success"], false, "{tool}: {answer}");
+                assert_eq!(answer["error_code"], "ACCESS_DENIED", "{tool}: {answer}");
+                assert_eq!(
+                    answer["error"],
+                    "Agent session cannot invoke Provisioning-tier command on this endpoint"
+                );
+            }
+            assert!(all_of(&pools[0], &folders[0]).await == before);
+            let found = hits(&agent, &mut seen, "sapphire", "default").await;
+            assert_eq!(found.0, note.0);
+            let seen_too = call_seen(&agent, &mut seen, "db_figure", figure.clone()).await;
+            assert_eq!(seen_too["content"][1], picture["content"][1]);
+
+            // 7. A key of another user's map is not mapped, as one that nobody has.
+            let before = (
+                all_of(&pools[0], &folders[0]).await,
+                all_of(&pools[1], &folders[1]).await,
+            );
+            for n in [10, 99] {
+                let named = json!({"files": [key(n)]});
+                let answer = done(&beta, &mut seen, "home_ingest", named).await;
+                assert_eq!(answer["status"], "nothing_to_read", "{answer}");
+                assert_eq!(answer["job_id"], Value::Null, "{answer}");
+                assert_eq!(
+                    answer["not_read"],
+                    json!([{"key": key(n), "reason": "not_mapped"}])
+                );
+            }
+            let none = done(&beta, &mut seen, "home_forget", json!({"dry_run": true})).await;
+            assert_eq!(none["readings"], json!([]), "{none}");
+            let none = tool_envelope(&call_seen(&beta, &mut seen, "db_figure", figure.clone()).await);
+            assert_eq!(none["error_code"], "NOT_FOUND", "{none}");
+            let after = (
+                all_of(&pools[0], &folders[0]).await,
+                all_of(&pools[1], &folders[1]).await,
+            );
+            assert!(after == before);
+
+            // 8. A choice taken back takes the copies and leaves what was read.
+            let back = json!({"remove": [{"node": key(WORK)}]});
+            done(&alpha, &mut seen, "home_choose", back).await;
+            let started = done(&alpha, &mut seen, "home_ingest", json!({})).await;
+            let ended = ended_job(&alpha, &mut seen, started["job_id"].as_str().unwrap()).await;
+            assert_eq!(ended["data"]["status"], "completed", "{ended}");
+            let copies = std::fs::read_dir(folders[0].join("home")).unwrap().count();
+            assert_eq!(copies, 0);
+            assert_eq!(hits(&alpha, &mut seen, "sapphire", "default").await.0, note.0);
+            assert_eq!(hits(&alpha, &mut seen, "quartz", "codebase").await.0, code.0);
+            let gone = tool_envelope(&call_seen(&alpha, &mut seen, "db_figure", figure).await);
+            assert_eq!(gone["error_code"], "FIGURE_REFUSED", "{gone}");
+            let text = gone["error"].as_str().unwrap();
+            assert!(text.contains("because no choice covers its file"), "{text}");
+
+            // 9. Then alpha forgets it, looking first.
+            let look = done(&alpha, &mut seen, "home_forget", json!({"dry_run": true})).await;
+            assert_eq!(look["readings"].as_array().unwrap().len(), 4, "{look}");
+            assert_eq!(look["removed"], 0, "{look}");
+            let took = done(&alpha, &mut seen, "home_forget", json!({})).await;
+            assert_eq!(took["removed"], 4, "{took}");
+            for (word, profile) in [("sapphire", "default"), ("quartz", "codebase")] {
+                let left = hits(&alpha, &mut seen, word, profile).await;
+                assert!(left.0.is_empty(), "{left:?}");
+            }
+
+            // 10. No secret, and no place of the backend, got out.
+            assert_wall_kept_its_secrets(&fx, &wall.log, &seen);
+            let (rows, _) = all_of(&pools[0], &folders[0]).await;
+            let log = std::fs::read_to_string(&wall.log).unwrap();
+            for place in [dir.path().to_owned(), dir.path().canonicalize().unwrap()] {
+                let place = place.to_str().unwrap();
+                assert!(!seen.iter().any(|answer| answer.contains(place)));
+                assert!(!rows.to_string().contains(place));
+                // The start names the folder once, for the operator.
+                let told = log.lines().filter(|line| line.contains(place));
+                let told: Vec<&str> = told.filter(|line| line.contains("request{")).collect();
+                assert!(told.is_empty(), "{told:?}");
+            }
+            for secret in [&fx.a.password, &fx.b.password] {
+                assert!(!rows.to_string().contains(secret.as_str()));
+            }
+            extractor.abort();
+        })
+        .await;
+    }
 }

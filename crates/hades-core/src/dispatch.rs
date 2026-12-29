@@ -1095,6 +1095,14 @@ pub enum DaemonCommand {
     /// 2). Provisioning tier.
     #[serde(rename = "home.put")]
     HomePut(crate::home::model::PutParams),
+    /// Read the chosen files whose copies are held, or count them (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.ingest")]
+    HomeIngest(crate::home::model::IngestParams),
+    /// Remove what was read from files that are gone or not chosen (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.forget")]
+    HomeForget(crate::home::model::ForgetParams),
 
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
@@ -1297,6 +1305,9 @@ impl DaemonCommand {
             // `home.choose` with nothing to change only lists, and stays here: an
             // agent reads the choices as rows.
             Self::HomeChoose(_) | Self::HomePut(_) => AccessTier::Provisioning,
+            // When the files are read, and what is forgotten, is the person's too. A
+            // dry run names files and what hangs on them, for the same person only.
+            Self::HomeIngest(_) | Self::HomeForget(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1385,7 +1396,11 @@ impl DaemonCommand {
             // ── Home map (g13 step 1) ─────────────────────────────
             // The mapper sends it with the person's credential. An agent only
             // reads the map (g13 design, "MCP operations").
-            Self::HomeApply(_) | Self::HomeChoose(_) | Self::HomePut(_) => WriteScope::Other,
+            Self::HomeApply(_)
+            | Self::HomeChoose(_)
+            | Self::HomePut(_)
+            | Self::HomeIngest(_)
+            | Self::HomeForget(_) => WriteScope::Other,
 
             // ── Task board ────────────────────────────────────────
             // `task.dep` only shows blockers when it names neither `add` nor
@@ -1538,6 +1553,10 @@ pub async fn dispatch(
         DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
         DaemonCommand::HomeChoose(p) => crate::home::choose(pool, p).await.map_err(Into::into),
         DaemonCommand::HomePut(p) => crate::home::put(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeIngest(p) => crate::home::ingest(pool, config, p)
+            .await
+            .map_err(Into::into),
+        DaemonCommand::HomeForget(p) => crate::home::forget(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -8788,16 +8807,24 @@ mod tests {
         );
     }
 
-    /// Both write, so an agent's entry, which has no provisioning, gets neither
-    /// (g13 step 2).
+    /// They write, so an agent's entry, which has no provisioning, gets none of them
+    /// (g13 steps 2 and 3).
     #[test]
-    fn the_choose_and_put_commands_have_their_wire_names_and_tiers() {
+    fn the_writing_home_commands_have_their_wire_names_and_tiers() {
         for (name, call) in [
             (
                 "home.choose",
                 include_str!("../testdata/home/choose_call.json"),
             ),
             ("home.put", include_str!("../testdata/home/put_call.json")),
+            (
+                "home.ingest",
+                include_str!("../testdata/home/ingest_call.json"),
+            ),
+            (
+                "home.forget",
+                include_str!("../testdata/home/forget_call.json"),
+            ),
         ] {
             let params: Value = serde_json::from_str(call).unwrap();
             let wire = serde_json::json!({"command": name, "params": params});
@@ -8806,6 +8833,8 @@ mod tests {
                 (name, &cmd),
                 ("home.choose", DaemonCommand::HomeChoose(_))
                     | ("home.put", DaemonCommand::HomePut(_))
+                    | ("home.ingest", DaemonCommand::HomeIngest(_))
+                    | ("home.forget", DaemonCommand::HomeForget(_))
             ));
             assert_eq!(cmd.access_tier(), AccessTier::Provisioning);
             assert_eq!(serde_json::to_value(&cmd).unwrap()["command"], name);
