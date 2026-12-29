@@ -1287,9 +1287,10 @@ async fn account_wall_user_files() {
             schema_apply::apply(&pool, &schema, schema_apply::ApplyOptions::default())
                 .await
                 .expect("home.yaml must apply with the user's own login");
-            for name in ["documents", "figures"] {
-                crud::create_collection(&pool, name, Some(2)).await.unwrap();
-            }
+            // home.yaml makes `documents`. Only an ingest makes `figures`.
+            crud::create_collection(&pool, "figures", Some(2))
+                .await
+                .unwrap();
             pools.push(pool);
         }
         let alpha_db = &pools[0];
@@ -1429,8 +1430,8 @@ async fn account_wall_user_files() {
         let others = call_seen(&alpha, &mut seen, "db_figure", others).await;
         refused(&others, "FIGURE_REFUSED", "outside_attach_root: ");
 
-        // 8. The choice is taken back. The copy stays until the next change of the
-        // map, and no new upload is taken.
+        // 8. The choice is taken back. That alone removes no copy, and no new upload
+        // is taken.
         let choice = json!({"remove": [{"node": CHOSEN}]});
         let chose = call_seen(&alpha, &mut seen, "home_choose", choice).await;
         let chose = tool_envelope(&chose);
