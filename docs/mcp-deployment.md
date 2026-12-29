@@ -653,7 +653,7 @@ upload without being sent.
    Without that every file is sent again, and the old folder stays until you remove it.
 3. Start the daemon. It removes the copies of files that the restored map does not
    hold.
-4. Each user runs `hades-viewer map` and then `hades-viewer map upload`.
+4. Each user runs `hades-viewer map` and then `hades-viewer map ingest`.
 
 **When `--mcp-user-files-dir` is to name another folder.**
 

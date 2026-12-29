@@ -9,6 +9,8 @@
 
 mod choose;
 mod diff;
+mod forget;
+mod ingest;
 #[cfg(test)]
 mod model;
 mod open;
@@ -27,6 +29,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use serde_json::json;
 
 use crate::EndpointArgs;
 use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
@@ -67,11 +70,41 @@ enum Task {
     /// The settings file is read again before each file, so a folder that became
     /// private is not sent. With --dry-run no file is opened.
     Upload,
+    /// Bring the map in step, send the chosen files, and read them into the graph.
+    ///
+    /// The backend reads them in a job of its own, which goes on when this program
+    /// ends. With --dry-run nothing is sent and no job starts.
+    Ingest(IngestArgs),
+    /// List the files that were read and are gone, or remove what was read of them.
+    ///
+    /// Gone is a file that was deleted, or moved or hidden to where the map does not
+    /// look. Nothing is removed without --yes.
+    Forget(ForgetArgs),
     /// Choose folders and files of the map to be read, or list the choices.
     ///
     /// It sends no file. A path goes to the endpoint as the key of its row, and
     /// never as text.
     Choose(ChooseArgs),
+}
+
+#[derive(clap::Args)]
+struct IngestArgs {
+    /// Read every chosen file again, also one that did not change.
+    #[arg(long)]
+    again: bool,
+}
+
+#[derive(clap::Args)]
+struct ForgetArgs {
+    /// Remove what is listed without it. That is final.
+    #[arg(long)]
+    yes: bool,
+    /// Also remove what a person or an agent has made a link to.
+    #[arg(long)]
+    with_links: bool,
+    /// Also take files that are still there and that no choice covers any more.
+    #[arg(long)]
+    not_chosen: bool,
 }
 
 #[derive(clap::Args)]
@@ -94,6 +127,7 @@ struct ChooseArgs {
 /// The person is told what is in force and what the walk met before the first
 /// connection. The summary goes to stdout as one JSON object.
 pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> {
+    args.check()?;
     let (source, settings) = find_settings(args.settings.as_deref(), home)?;
     let root = home_root(args.root.as_deref(), home)?;
     let real = root.canonicalize().unwrap_or_else(|_| root.clone());
@@ -101,10 +135,31 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     // private folder, or a folder with a name that is made for a terminal.
     let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
     let told = match &args.task {
-        None | Some(Task::Upload) => mapped(&args, &source, &settings, home, &root, &safe).await,
+        None | Some(Task::Upload | Task::Ingest(_)) => {
+            mapped(&args, &source, &settings, home, &root, &safe).await
+        }
+        Some(Task::Forget(asked)) => forgotten(&args, asked, &safe).await,
         Some(Task::Choose(asked)) => chosen(&args, asked, &settings, &root).await,
     };
     told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
+}
+
+impl MapArgs {
+    /// Refuses options that contradict each other. Not left to clap: it does not see
+    /// that a global option before the task and one of the task exclude each other.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if let Some(Task::Forget(asked)) = &self.task {
+            anyhow::ensure!(
+                !(asked.yes && self.dry_run),
+                "`map forget` takes --yes or --dry-run, and not both"
+            );
+            anyhow::ensure!(
+                !self.allow_large_removal,
+                "`map forget` takes no --allow-large-removal"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +216,35 @@ async fn chosen(
     Ok(())
 }
 
+/// `map forget`. The files are named on stderr and on stdout, for the person's eyes: a
+/// file that is gone can be told by its name alone.
+async fn forgotten(
+    args: &MapArgs,
+    asked: &ForgetArgs,
+    safe: &dyn Fn(&str) -> String,
+) -> anyhow::Result<()> {
+    let (endpoint, folder) = args.endpoint.named()?;
+    let identity = load_identity(&absolute(folder)?)?;
+    let client = McpClient::connect(endpoint, identity).await?;
+    eprintln!("Database: {}.", report::plain(client.database()));
+    let asked = forget::Asked {
+        yes: asked.yes,
+        with_links: asked.with_links,
+        not_chosen: asked.not_chosen,
+    };
+    let mut summary = forget::Forgotten::default();
+    let told = forget::forget(&client, asked, &mut summary).await;
+    // Also when it stopped on the way: what is removed is named nowhere else.
+    if told.is_ok() || summary.removed > 0 {
+        for line in report::forgotten(&summary) {
+            eprintln!("{}", safe(&line));
+        }
+    }
+    told?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
 async fn mapped(
     args: &MapArgs,
     source: &Source,
@@ -169,6 +253,7 @@ async fn mapped(
     root: &Path,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
+    let started = walk::stamp(std::time::SystemTime::now());
     // Before the walk, so a missing token is told at once.
     let (endpoint, folder) = args.endpoint.named()?;
     let identity = load_identity(&absolute(folder)?)?;
@@ -199,18 +284,52 @@ async fn mapped(
         println!("{}", serde_json::to_string(&summary)?);
         return Ok(());
     }
-    let settings = (args.settings.as_deref(), home, source);
-    let (summary, told) = uploaded(&client, root, &walk, settings, summary).await;
+    let from = (args.settings.as_deref(), home, source);
+    let (summary, told) = uploaded(&client, root, &walk, from, summary).await;
     // Also when the run stopped: what it left until then is named nowhere else.
     for line in report::uploaded(&summary) {
         eprintln!("{}", safe(&line));
     }
+    // A read starts only after an upload that came to its end. One that stopped for a
+    // full disk or a full folder would leave the job without the files it is for.
     told?;
-    println!("{}", serde_json::to_string(&summary)?);
+    let left = summary.left();
+    let Some(Task::Ingest(asked)) = &args.task else {
+        println!("{}", serde_json::to_string(&summary)?);
+        anyhow::ensure!(
+            left == 0,
+            "the run finished, and {left} of the chosen files were not sent"
+        );
+        return Ok(());
+    };
+    let again = asked.again.then_some(started.as_str());
+    if args.dry_run {
+        let counts = ingest::would_read(&client, again).await?;
+        for line in report::would_read(&counts) {
+            eprintln!("{line}");
+        }
+        println!("{}", json!({"upload": summary, "would_read": counts}));
+        return Ok(());
+    }
+    let mut read = ingest::ReadSummary::default();
+    let told = ingest::read(&client, again, &|line| eprintln!("{line}"), &mut read).await;
+    let now = || settings_now(from.0, from.1, from.2);
+    // Without their places the files are still told by their keys.
+    if let Err(error) = ingest::name_the_failed(&client, root, &walk, &now, &mut read).await {
+        let why = report::plain(&safe(&format!("{error:#}")));
+        eprintln!("The files that were not read are told by their keys: {why}");
+    }
+    for line in report::read(&read) {
+        eprintln!("{}", safe(&line));
+    }
+    told?;
+    println!("{}", json!({"upload": summary, "read": read}));
     anyhow::ensure!(
-        summary.left() == 0,
-        "the run finished, and {} of the chosen files were not sent",
-        summary.left()
+        left == 0 && read.is_whole(),
+        "the run finished. Of the chosen files, {left} were not sent, {} could not be read and \
+         {} still wait",
+        read.failed_total,
+        read.left
     );
     Ok(())
 }

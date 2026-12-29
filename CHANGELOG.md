@@ -32,6 +32,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   them with `dry_run`. The second removes what was read from files that are gone or not
   chosen, 50 at a time, and first says what hangs on them. Both need the user's own
   login: an agent of the user is refused, a dry run too.
+- `hades-viewer map ingest` (g13 step 3): map, upload and read the chosen files into the
+  user's own graph, one job after the other until none is left. It has a dry run, reads
+  everything again with `--again`, and names each file that could not be read by its
+  place. The job goes on when the program ends.
+- `hades-viewer map forget` (g13 step 3): list the files that were read and are gone, by
+  their last place, and remove what was read of them with `--yes`. Gone is a file that
+  was deleted, or moved or hidden to where the map does not look. `--with-links` and
+  `--not-chosen` take more. `hades-viewer map` says at the end of each run how many such
+  files there are, because their text is still in the graph, and counts them in
+  `gone_and_read`.
 - `hades-viewer map` knows a file again by its bytes (g13 step 3). A new file of the size
   of a missing one that the backend has read is hashed on the user's machine. With the
   same hash it keeps its row, its reading and its links, on a new computer too. The hash

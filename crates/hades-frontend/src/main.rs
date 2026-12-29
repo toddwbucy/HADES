@@ -182,6 +182,10 @@ mod map_tests {
             format!("hades-viewer map choose {FLAGS}"),
             format!("hades-viewer map {FLAGS} --dry-run upload"),
             format!("hades-viewer map upload --dry-run {FLAGS} --allow-large-removal"),
+            format!("hades-viewer map ingest {FLAGS} --again"),
+            format!("hades-viewer map ingest {FLAGS} --dry-run"),
+            format!("hades-viewer map forget --with-links --not-chosen {FLAGS} --dry-run"),
+            format!("hades-viewer map {FLAGS} forget --yes"),
         ] {
             let cli = parse(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
             let super::Command::Map(args) = cli.command else {
@@ -190,6 +194,26 @@ mod map_tests {
             assert_eq!(args.named(), ["https://e/mcp", "id", "r", "s"], "{line}");
             // Lost on the way, a dry run would be a real one.
             assert_eq!(args.dry_run, line.contains("--dry-run"), "{line}");
+        }
+    }
+
+    /// One of the two would win without a word, and the wrong one removes for good.
+    #[test]
+    fn yes_and_a_dry_run_exclude_each_other() {
+        for (line, taken) in [
+            ("forget --yes --dry-run", false),
+            ("--dry-run forget --yes", false),
+            ("--allow-large-removal forget", false),
+            ("forget --yes", true),
+            ("forget --dry-run", true),
+        ] {
+            let Ok(cli) = parse(&format!("hades-viewer map {line}")) else {
+                panic!("{line} is not parsed")
+            };
+            let super::Command::Map(args) = cli.command else {
+                panic!("not a map command")
+            };
+            assert_eq!(args.check().is_ok(), taken, "{line}");
         }
     }
 

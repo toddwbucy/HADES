@@ -64,6 +64,12 @@ pub(crate) trait MapBackend {
     async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError>;
     /// The arguments of one `home_put`.
     async fn put(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_ingest`.
+    async fn ingest(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The state of a job, from `ingest_status`.
+    async fn job(&self, job_id: &str) -> Result<Value, ToolError>;
+    /// The arguments of one `home_forget`.
+    async fn forget(&self, arguments: Value) -> Result<Value, ToolError>;
 }
 
 impl MapBackend for McpClient {
@@ -89,6 +95,18 @@ impl MapBackend for McpClient {
 
     async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
         self.call("home_put", arguments).await
+    }
+
+    async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_ingest", arguments).await
+    }
+
+    async fn job(&self, job_id: &str) -> Result<Value, ToolError> {
+        self.call("ingest_status", json!({"job_id": job_id})).await
+    }
+
+    async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_forget", arguments).await
     }
 }
 
@@ -126,6 +144,10 @@ pub struct Summary {
     pub copies_left: bool,
     /// What the backend removed because the settings make it private or closed now.
     pub taken_back: TakenBack,
+    /// How many files the backend has read that are gone for the map: deleted, or moved
+    /// or hidden to where it does not look. What was read of them stays in the graph
+    /// until the person runs `map forget`.
+    pub gone_and_read: u64,
     /// Whether it may still hold something that it read from such a file. It goes on
     /// removing it by itself.
     pub readings_left: bool,
@@ -333,6 +355,7 @@ async fn passes<B: MapBackend>(
         let stop_text = large_removal(gone, others, by_settings);
         summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
         summary.kept_in = plan.kept;
+        summary.gone_and_read = plan.gone_and_read;
         if asked.dry_run {
             summary.would_stop = Some(stops);
             summary.stop_text = stop_text;
@@ -544,6 +567,16 @@ pub(super) mod tests {
         pub(in crate::map) taken_back: Option<Value>,
         pub(in crate::map) max_file: Option<u64>,
         pub(in crate::map) page_rows: usize,
+        /// The bodies of `home_ingest` and `home_forget`, the jobs that were asked
+        /// for, and the next answer of each.
+        pub(in crate::map) ingests: RefCell<Vec<Value>>,
+        pub(in crate::map) forgets: RefCell<Vec<Value>>,
+        pub(in crate::map) asked: RefCell<Vec<String>>,
+        pub(in crate::map) ingest_replies: RefCell<VecDeque<Result<Value, ToolError>>>,
+        pub(in crate::map) jobs: RefCell<VecDeque<Result<Value, ToolError>>>,
+        pub(in crate::map) forget_replies: RefCell<VecDeque<Result<Value, ToolError>>>,
+        /// The names of the calls, in their order.
+        pub(in crate::map) log: RefCell<Vec<&'static str>>,
     }
 
     type OnPut = Box<dyn FnMut(&Value)>;
@@ -638,13 +671,21 @@ pub(super) mod tests {
         }
 
         pub(in crate::map) fn bodies(&self) -> Vec<Value> {
-            let all = [&self.lists, &self.applies, &self.chooses, &self.puts];
+            let all = [
+                &self.lists,
+                &self.applies,
+                &self.chooses,
+                &self.puts,
+                &self.ingests,
+                &self.forgets,
+            ];
             all.iter().flat_map(|sent| sent.borrow().clone()).collect()
         }
     }
 
     impl MapBackend for InMemory {
         async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_list");
             self.lists.borrow_mut().push(arguments.clone());
             if *self.lists_fail.borrow() {
                 return Err(ToolError {
@@ -689,6 +730,7 @@ pub(super) mod tests {
         }
 
         async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_apply");
             self.applies.borrow_mut().push(arguments.clone());
             let refused = |code: &str, message: &str| {
                 Err(ToolError {
@@ -730,6 +772,7 @@ pub(super) mod tests {
 
         /// Pages over all rows, as the backend does, so one can hold no chosen file.
         async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_list chosen");
             let from: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
             let stored = self.model.borrow().stored();
             let uploads = self.uploads.borrow();
@@ -749,6 +792,7 @@ pub(super) mod tests {
         }
 
         async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_put");
             self.puts.borrow_mut().push(arguments.clone());
             if let Some(Some(error)) = self.answers.borrow_mut().pop_front() {
                 return Err(error);
@@ -758,6 +802,27 @@ pub(super) mod tests {
                 then(&arguments);
             }
             Ok(answer)
+        }
+
+        async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_ingest");
+            self.ingests.borrow_mut().push(arguments);
+            let reply = self.ingest_replies.borrow_mut().pop_front();
+            reply.expect("no other job is started")
+        }
+
+        async fn job(&self, job_id: &str) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("ingest_status");
+            self.asked.borrow_mut().push(job_id.into());
+            let reply = self.jobs.borrow_mut().pop_front();
+            reply.expect("no other answer is asked for")
+        }
+
+        async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_forget");
+            self.forgets.borrow_mut().push(arguments);
+            let reply = self.forget_replies.borrow_mut().pop_front();
+            reply.expect("no other page is asked for")
         }
     }
 
@@ -884,6 +949,15 @@ pub(super) mod tests {
             }
             async fn put(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("a map run sends no file")
+            }
+            async fn ingest(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run reads nothing")
+            }
+            async fn job(&self, _: &str) -> Result<Value, ToolError> {
+                unreachable!("a map run reads nothing")
+            }
+            async fn forget(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run forgets nothing")
             }
             async fn apply(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("nothing is sent after a refused read")
@@ -1230,6 +1304,50 @@ pub(super) mod tests {
         }
     }
 
+    /// What a person does to make a file private: they move it to where the map does not
+    /// look. Then its name and its text are still in the graph, and they are told.
+    #[tokio::test]
+    async fn files_that_were_read_and_left_the_map_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in ["moved.md", "ignored.md", "deleted.md", "never read.md"] {
+            put(root, path, path);
+        }
+        for path in ["diary/x.md", "stays/y.md", "shut/z.md"] {
+            put(root, path, path);
+        }
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        for path in [
+            "moved.md",
+            "ignored.md",
+            "deleted.md",
+            "diary/x.md",
+            "stays/y.md",
+        ] {
+            backend.model.borrow_mut().set_read(path);
+        }
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("Safe")).unwrap();
+        std::fs::rename(root.join("moved.md"), root.join("Safe/moved.md")).unwrap();
+        std::fs::remove_file(root.join("deleted.md")).unwrap();
+        std::fs::remove_file(root.join("never read.md")).unwrap();
+        put(root, ".hadesignore", "ignored.md\n");
+        // The settings take back what was read below the diary, so it is not counted.
+        let settings = Settings {
+            private: vec!["Safe".into(), "diary".into()],
+            ..Settings::default()
+        };
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.gone_and_read, 3);
+        // It is told until the person has decided, and a file that is back is not.
+        put(root, "deleted.md", "back");
+        let dry = run(&backend, &walk(root, &settings), &settings, DRY).await;
+        assert_eq!(dry.unwrap().gone_and_read, 2);
+        assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
+        assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
+    }
+
     /// Two batches, and the numbers of both are told (g13 step 3).
     #[tokio::test]
     async fn what_the_backend_took_back_is_counted() {
@@ -1268,7 +1386,8 @@ pub(super) mod tests {
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
             "stored": 6, "kept": 0, "hashed": {"files": 0, "bytes": 0}, "copies_left": false,
-            "taken_back": {"readings": 0, "links_cut": 0}, "readings_left": false,
+            "taken_back": {"readings": 0, "links_cut": 0}, "gone_and_read": 0,
+            "readings_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},
             "content_bytes_sent": 0, "revision": 1, "dry_run": false,

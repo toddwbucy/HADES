@@ -26,6 +26,9 @@ pub struct Plan {
     /// How many of the rows that go are listed as private in the settings now,
     /// or are inside a folder that is private or closed there.
     pub by_settings: u64,
+    /// How many files that were read are gone once the plan is applied, and not
+    /// because of the settings: those keep their reading.
+    pub gone_and_read: u64,
     /// The files of the walk that got a new key.
     new_files: Vec<usize>,
     /// The rows of files that were read and that nothing in the walk is, as far as
@@ -411,6 +414,10 @@ pub fn diff(
     let mut plan = order(entries, stored, &rows, &matches, &keys, &depths, &judged);
     plan.kept = judged.kept_in;
     plan.by_settings = judged.by_settings;
+    plan.gone_and_read = (0..stored.rows.len())
+        .filter(|at| !rows.matched[*at] && stored.rows[*at].is_read())
+        .filter(|at| !judged.kept.contains(at) && !judged.withheld.contains_key(at))
+        .count() as u64;
     plan.missing = missing;
     plan.new_files = (0..entries.len())
         .filter(|at| matches[*at] == Match::New && matches!(entries[*at].kind, Kind::File { .. }))
@@ -737,6 +744,7 @@ fn order(
         present_after: (before + gone_before - left.len() + added) as u64,
         kept: Vec::new(),
         by_settings: 0,
+        gone_and_read: 0,
         new_files: Vec::new(),
         missing: Vec::new(),
         gone_before: gone_before as u64,

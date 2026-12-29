@@ -163,16 +163,22 @@ impl<'a> Gate<'a> {
     ///
     /// Settings in doubt are an error, and the run stops.
     pub(crate) fn open(&self, entry: usize) -> anyhow::Result<Result<File, NotOpened>> {
-        // An error on the way leaves the settings in doubt.
-        self.last.replace(None);
-        let changed = "the settings, which are read again before a file is sent";
-        let settings = (self.settings)().context(changed)?;
-        let marked = settings.check_folders(&self.root).context(changed)?;
-        self.last.replace(Some((settings, marked)));
+        self.read_settings()?;
         if !self.may_be_named(entry) {
             return Ok(Err(NotOpened::Withheld));
         }
         Ok(open_entry(&self.folder, self.walk, entry))
+    }
+
+    /// Reads the settings again, for [`Gate::may_be_named`].
+    pub(crate) fn read_settings(&self) -> anyhow::Result<()> {
+        // An error on the way leaves the settings in doubt.
+        self.last.replace(None);
+        let changed = "the settings, which are read again as the run goes on";
+        let settings = (self.settings)().context(changed)?;
+        let marked = settings.check_folders(&self.root).context(changed)?;
+        self.last.replace(Some((settings, marked)));
+        Ok(())
     }
 
     /// Whether the settings as they were last read let this entry leave the machine.
