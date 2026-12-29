@@ -561,9 +561,13 @@ fn mark_source_macros(source: &str, symbols: &mut [Value]) {
             }
         }
     }
-    if let Ok(parsed) = syn::parse_file(source) {
+    let macros = crate::code::parsed_deep(source, || {
+        let parsed = syn::parse_file(source).ok()?;
         let mut macros = Macros::default();
         macros.visit_file(&parsed);
+        Some(macros)
+    });
+    if let Some(macros) = macros {
         mark(symbols, &macros, source);
     }
 }

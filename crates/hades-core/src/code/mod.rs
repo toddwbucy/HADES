@@ -92,14 +92,90 @@ pub enum AnalyzerOutcome {
     },
 }
 
+/// Brackets open at one place in a file that is parsed. CPython takes 200 and clang
+/// 256 by default, so a file with more was made by a program or to do harm.
+const MAX_NESTING: usize = 1_000;
+/// The stack of a parse. syn and the walks over a tree call themselves for each level:
+/// up to 13 KB in a release build and 85 KB in a debug build. Only what is used of it
+/// takes memory.
+const PARSE_STACK: usize = 512 * 1024 * 1024;
+
+/// Why this text is not parsed, when its brackets are nested too deep.
+///
+/// Brackets in texts and comments count too: the look costs less than a lexer for each
+/// language, and a file that is refused by mistake is still read as text. Nesting
+/// without brackets, as in a chain of signs, is left to [`on_deep_stack`].
+fn too_nested(source: &str) -> Option<CodeAnalysisError> {
+    let (mut open, mut deepest) = (0_usize, 0_usize);
+    for byte in source.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b')' | b']' | b'}' => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (deepest > MAX_NESTING).then(|| {
+        CodeAnalysisError::ParseError(format!(
+            "brackets are nested more than {MAX_NESTING} deep, and no parser is given such a file"
+        ))
+    })
+}
+
+/// Run `work`, which parses source text, on a thread with room for deep nesting. A
+/// stack that is used up ends the whole process, and no caller can catch it (g13).
+///
+/// `None` when the thread could not be started, or `work` panicked.
+fn on_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("parse".into())
+            .stack_size(PARSE_STACK)
+            .spawn_scoped(scope, work);
+        thread.ok()?.join().ok()
+    })
+}
+
+/// `work` on a deep stack, for a text that is not nested too deep.
+fn parsed_deep<T: Send>(source: &str, work: impl FnOnce() -> Option<T> + Send) -> Option<T> {
+    if too_nested(source).is_some() {
+        return None;
+    }
+    on_deep_stack(work).flatten()
+}
+
 /// Select the highest-fidelity available analyzer for one file.
+///
+/// A file that is nested too deep, or whose parser panics, is `Failed`, and the caller
+/// can still take it as text.
 pub fn analyze_with_fallback(
     source: &str,
     lang: Language,
     file_path: &str,
     options: &AnalysisOptions,
 ) -> AnalyzerOutcome {
-    let semantic = analyze_semantic(source, lang, file_path, options);
+    on_deep_stack(|| analyze_here(source, lang, file_path, options)).unwrap_or_else(|| {
+        AnalyzerOutcome::Failed {
+            analyzer: semantic_analyzer(lang),
+            reason: "the parser ended early".into(),
+        }
+    })
+}
+
+fn analyze_here(
+    source: &str,
+    lang: Language,
+    file_path: &str,
+    options: &AnalysisOptions,
+) -> AnalyzerOutcome {
+    // libclang has a limit of its own.
+    let own_limit = lang == Language::Cpp && !options.text_only;
+    let semantic = match too_nested(source).filter(|_| !own_limit) {
+        Some(why) => Err(why),
+        None => analyze_semantic(source, lang, file_path, options),
+    };
     match semantic {
         Ok(mut analysis) => {
             annotate(
@@ -112,7 +188,11 @@ pub fn analyze_with_fallback(
         }
         Err(semantic_failure) => {
             let fallback_reason = semantic_failure.to_string();
-            match tree_sitter::analyze(source, lang) {
+            let structural = match too_nested(source) {
+                Some(why) => Err(why.to_string()),
+                None => tree_sitter::analyze(source, lang),
+            };
+            match structural {
                 Ok(mut analysis) => {
                     annotate(
                         &mut analysis,
@@ -270,6 +350,57 @@ mod tests {
         };
         assert_eq!(analysis.analysis_tier, AnalysisTier::Structural);
         assert!(analysis.symbols.iter().any(|symbol| symbol.name == "one"));
+    }
+
+    /// Each of these ended the whole process: a stack that is used up cannot be caught.
+    #[test]
+    fn a_deeply_nested_file_ends_no_process() {
+        let of = |n: usize, open: &str, close: &str| (open.repeat(n), close.repeat(n));
+        let analyzed = |source: &str, lang| {
+            let options = AnalysisOptions {
+                text_only: true,
+                ..AnalysisOptions::default()
+            };
+            analyze_with_fallback(source, lang, "a", &options)
+        };
+        for (n, taken) in [(MAX_NESTING - 1, true), (3_000, false), (500_000, false)] {
+            let (open, close) = of(n, "(", ")");
+            for (source, lang) in [
+                (
+                    format!("fn f() {{ let a = {open}1{close}; }}"),
+                    Language::Rust,
+                ),
+                (format!("a = {open}1{close}\n"), Language::Python),
+                (format!("package m\nvar a = {open}1{close}\n"), Language::Go),
+                (format!("int a = {open}1{close};\n"), Language::Cpp),
+            ] {
+                match analyzed(&source, lang) {
+                    AnalyzerOutcome::Success(_) => assert!(taken, "{lang:?} {n}"),
+                    AnalyzerOutcome::Failed { reason, .. } => {
+                        assert!(!taken, "{lang:?} {n}: {reason}");
+                        assert!(reason.contains("nested more than 1000"), "{reason}");
+                    }
+                }
+            }
+        }
+        // Nested without a bracket: the room of the stack is what holds.
+        for source in [
+            format!("fn f() {{ let a = {}1; }}", "!".repeat(5_000)),
+            format!("fn f(a: {}u8) {{}}", "&".repeat(5_000)),
+            format!("fn f() {{ let a = 1{}; }}", "+1".repeat(20_000)),
+        ] {
+            let outcome = analyzed(&source, Language::Rust);
+            assert!(matches!(outcome, AnalyzerOutcome::Success(_)));
+        }
+    }
+
+    #[test]
+    fn a_parser_that_panics_ends_no_process() {
+        assert_eq!(on_deep_stack(|| 7), Some(7));
+        assert_eq!(
+            on_deep_stack(|| -> u8 { panic!("made for this test") }),
+            None
+        );
     }
 
     #[test]
