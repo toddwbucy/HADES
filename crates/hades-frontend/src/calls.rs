@@ -656,6 +656,7 @@ impl<E: Endpoint> Calls<E> {
         let mut delta = GraphDelta {
             nodes: Vec::new(),
             edges: Vec::new(),
+            rows: reply.results.len(),
         };
         let mut held = BTreeSet::new();
         for row in reply.results {
@@ -1144,7 +1145,8 @@ pub(crate) mod tests {
                                 "source": "documents/paper_a",
                                 "target": "chunks/paper_a_chunk_0",
                                 "collection": "paper_chunk_edges",
-                                "attrs": {"relation": "has_chunk"}}]
+                                "attrs": {"relation": "has_chunk"}}],
+                            "rows": 1
                         })
                     );
                 }
@@ -1242,6 +1244,8 @@ pub(crate) mod tests {
         let edges: Vec<_> = delta.edges.iter().map(|e| &e.id).collect();
         assert_eq!(nodes, ["chunks/x"]);
         assert_eq!(edges, ["has/1", "cites/3"]);
+        // The lost one still counts towards the endpoint's limit.
+        assert_eq!(delta.rows, 3);
     }
 
     #[tokio::test]

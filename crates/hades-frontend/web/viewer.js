@@ -55,7 +55,7 @@ const asking = new Map();
 const PAGE_KEY = "hades.viewer.pageKey";
 const STALE = "This page was opened on another database. Reload it.";
 const TEXTS = {
-  401: "This page has no access. Open the link that hades-viewer printed when it started.",
+  401: "This page has no access. Open the link that hades-viewer printed when it started. If that link was used already, restart hades-viewer and open its new link.",
   409: STALE,
   413: "This is too large to show here.",
   503: "The library is busy. Try again.",
@@ -348,19 +348,20 @@ const EXPAND_LIMIT = 100;
 /// Pull a node's neighbors in the chosen graph onto the map. Gives how many came.
 async function expandNode(id) {
   if (!graph.hasNode(id)) return 0;
-  const params = { id };
-  if (state.graphName) params.graph = state.graphName;
+  const params = { id }, asked = state.graphName;
+  if (asked) params.graph = asked;
   setOverlay("expanding…");
   try {
     const delta = await api("/api/neighbors", params);
-    grown.add(id);
+    // The person can change the graph while the answer is on its way.
+    if (state.graphName === asked) grown.add(id);
     const anchor = { x: graph.getNodeAttribute(id, "x"), y: graph.getNodeAttribute(id, "y") };
     const added = mergeDelta(delta, anchor);
-    // The endpoint gives no more than this and does not say that it stopped.
-    const cut = delta.edges.length >= EXPAND_LIMIT ? ` · the first ${EXPAND_LIMIT} connections` : "";
-    setOverlay((added ? `+${added} nodes` : `nothing new in ${state.graphName || "this database"}`) + cut);
+    // The endpoint gives no more than this and does not say whether it stopped.
+    const cut = delta.rows >= EXPAND_LIMIT ? ` · one request loads at most ${EXPAND_LIMIT} connections. There may be more.` : "";
+    setOverlay((added ? `+${added} nodes` : `nothing new in ${asked || "this database"}`) + cut);
     if (added) { frame(id); runLayout(); }
-    if (state.selected === id && !state.selectedEdge) selectNode(id);
+    if (state.selected === id && !state.selectedEdge) selectNode(id, true);
     return added;
   } catch (error) {
     setOverlay(error.message);
@@ -688,7 +689,9 @@ function wireInteraction() {
   renderer.getContainer().addEventListener("contextmenu", (ev) => ev.preventDefault());
 }
 
-function selectNode(id) {
+/// `again` is for showing the selected node anew, when no person picked it: an
+/// object that the person is opening meanwhile still opens.
+function selectNode(id, again = false) {
   if (!renderer || (id && !graph.hasNode(id))) return;
   state.selected = id;
   state.selectedEdge = null;
@@ -701,11 +704,11 @@ function selectNode(id) {
   }
   syncUrl(id); // the address bar always holds a link to what you're looking at
   renderer.refresh();
-  window.workspace?.node(id);
+  window.workspace?.node(id, again);
   // A neighbor came without its text, so it is asked for when a person picks it.
   if (id && !full.has(id)) {
     loadNode(id).then(
-      () => { if (state.selected === id && !state.selectedEdge) selectNode(id); },
+      () => { if (state.selected === id && !state.selectedEdge) selectNode(id, true); },
       (error) => { if (state.selected === id) window.workspace?.notice(error.message); }
     );
   }
@@ -800,8 +803,9 @@ function wireStaticControls() {
     state.graphName = v || null;
     grown.clear();
     reportStats();
-    syncUrl(state.selected);
-    if (state.selected) window.workspace?.node(state.selected);
+    // An edge belongs to the graph before, so the reader goes to its node.
+    const id = state.selected || (state.selectedEdge && graph.source(state.selectedEdge));
+    if (id) selectNode(id, true); else syncUrl();
   });
   document.getElementById("layout-toggle").onclick = () => {
     if (layout && layout.isRunning()) stopLayout();

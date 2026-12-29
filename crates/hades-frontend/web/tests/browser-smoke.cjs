@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path');
 const {spawn} = require('node:child_process');
 const {CHROMIUM_PATH, VIEWER_LINK, BROWSER_PROFILE, BROWSER_SHOTS} = process.env;
+const COMMAND_MS = 20000, UNTIL_MS = 15000;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function devtools(child) {
@@ -31,13 +32,19 @@ function devtools(child) {
     const socket = new WebSocket(await devtools(child));
     await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
     let next = 0; const waiting = new Map(), problems = [], requests = [];
+    /// Ends one command, once: by its answer, by its time limit or by the end of
+    /// the connection.
+    const settle = (id, error, result) => {
+      const command = waiting.get(id); if (!command) return;
+      waiting.delete(id); clearTimeout(command.timer);
+      if (error) command.reject(error); else command.resolve(result);
+    };
+    const open = () => socket.readyState === WebSocket.OPEN;
+    const closed = () => new Error('the connection to the browser is closed');
+    socket.onclose = socket.onerror = () => { for (const id of [...waiting.keys()]) settle(id, closed()); };
     socket.onmessage = ({data}) => {
       const {id, result, error, method, params} = JSON.parse(data);
-      if (id) {
-        const {resolve, reject} = waiting.get(id); waiting.delete(id);
-        if (error) reject(new Error(error.message)); else resolve(result);
-        return;
-      }
+      if (id) { settle(id, error && new Error(error.message), result); return; }
       if (method === 'Runtime.exceptionThrown') problems.push(params.exceptionDetails.exception?.description || params.exceptionDetails.text);
       if (method === 'Runtime.consoleAPICalled' && params.type === 'error') problems.push(params.args.map(a => a.value ?? a.description).join(' '));
       // What the page's policy blocks is an entry here.
@@ -45,11 +52,13 @@ function devtools(child) {
       if (method === 'Network.requestWillBeSent') requests.push(params.request);
     };
     const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-      const id = ++next; waiting.set(id, {resolve, reject}); socket.send(JSON.stringify({id, method, params, sessionId}));
+      if (!open()) { reject(closed()); return; }
+      const id = ++next, timer = setTimeout(() => settle(id, new Error(`the browser did not answer ${method}`)), COMMAND_MS);
+      waiting.set(id, {resolve, reject, timer}); socket.send(JSON.stringify({id, method, params, sessionId}));
     });
     /// A tab of the one browser: two tabs share the cookie and the storage.
-    async function tab(url) {
-      const {targetId} = await send('Target.createTarget', {url:'about:blank'});
+    async function tab(url, where = {}) {
+      const {targetId} = await send('Target.createTarget', {url:'about:blank', ...where});
       const {sessionId} = await send('Target.attachToTarget', {targetId, flatten:true});
       const ask = (method, params) => send(method, params, sessionId);
       for (const domain of ['Runtime', 'Log', 'Network', 'Page']) await ask(`${domain}.enable`);
@@ -59,7 +68,9 @@ function devtools(child) {
         return result.value;
       };
       const until = async (expression, what = expression) => {
-        for (let i = 0; i < 200; i++) { if (await run(`!!(${expression})`).catch(() => false)) return; await wait(50); }
+        for (const end = Date.now() + UNTIL_MS; Date.now() < end; await wait(50)) {
+          if (await run(`!!(${expression})`).catch(error => { if (open()) return false; throw error; })) return;
+        }
         throw new Error(`never came: ${what}\n${await run('document.body.innerText').catch(() => '')}`);
       };
       const press = async ({x, y}, clickCount = 1) => {
@@ -159,14 +170,14 @@ function devtools(child) {
 
     // --- a browser that never opened the link ---
     const {browserContextId} = await send('Target.createBrowserContext');
-    const {targetId} = await send('Target.createTarget', {url:`${origin}/`, browserContextId});
-    const {sessionId} = await send('Target.attachToTarget', {targetId, flatten:true});
-    await wait(500);
-    const {result} = await send('Runtime.evaluate', {expression:'document.body.innerText', returnByValue:true}, sessionId);
-    assert.equal(result.value, 'Open the link that hades-viewer printed when it started.');
+    const stranger = await tab(`${origin}/`, {browserContextId});
+    await stranger.until("location.href !== 'about:blank' && document.body.innerText", 'the refusal page');
+    assert.equal(await stranger.run('document.body.innerText'), 'Open the link that hades-viewer printed when it started.');
     console.log('Browser checks passed: link, empty start, list, double click, layout worker, text, quotation, search, deep link, one origin, layouts, no page errors.');
   } finally {
     child.kill();
+    // A browser that hangs does not end on the first signal.
+    setTimeout(() => child.kill('SIGKILL'), 5000).unref();
     await new Promise(resolve => (child.exitCode === null && child.signalCode === null ? child.on('exit', resolve) : resolve()));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
