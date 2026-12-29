@@ -294,6 +294,10 @@ pub struct DbFigureParams {
     /// dispatch. Its default permits nothing.
     #[serde(skip)]
     pub scope: crate::figures::AttachScope,
+    /// The caller's folder of kept copies, where the source of a home map file is.
+    /// Set by the service from the transport, like `scope` (g13 step 3).
+    #[serde(skip)]
+    pub files: Option<crate::home::files::UserFiles>,
 }
 
 /// Indexed equality lookup; keys remain storage identities (#173).
@@ -1563,11 +1567,9 @@ pub async fn dispatch(
         )
         .await
         .map_err(DispatchError::Handler),
-        DaemonCommand::DbFigure(params) => {
-            handlers::db_figure(pool, config, &params.figure_key, &params.scope)
-                .await
-                .map_err(DispatchError::Handler)
-        }
+        DaemonCommand::DbFigure(params) => handlers::db_figure(pool, config, &params)
+            .await
+            .map_err(DispatchError::Handler),
         DaemonCommand::DbCount(params) => handlers::db_count(pool, &params.collection)
             .await
             .map_err(DispatchError::Handler),
@@ -2113,14 +2115,18 @@ mod handlers {
     /// [`crate::figures::fetch_document_figure`]. A refusal names its reason, the
     /// figure key and `source_rel`. The absolute path goes to the server log
     /// only: the response and the refusal reach network agents.
+    ///
+    /// The document of a home map file has no path. Its file is found through the map,
+    /// and the kept copy gets a name for this one call. That name's folder is then all
+    /// that the call may read (g13 step 3).
     pub async fn db_figure(
         pool: &ArangoPool,
         config: &crate::config::HadesConfig,
-        figure_key: &str,
-        scope: &crate::figures::AttachScope,
+        params: &super::DbFigureParams,
     ) -> Result<Value, HandlerError> {
-        use crate::figures::{FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
+        use crate::figures::{AttachScope, FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
         use base64::Engine as _;
+        let figure_key = params.figure_key.as_str();
 
         if figure_key.is_empty() || figure_key.contains('/') {
             return Err(HandlerError::InvalidParameter {
@@ -2143,7 +2149,7 @@ mod handlers {
                    LET d = DOCUMENT(CONCAT(@metadata, '/', f[@fk])) \
                    RETURN { figure_key: f._key, parent_key: f[@fk], kind: f.kind, \
                             image_sha256: f.image_sha256, page_no: f.page_no, bbox: f.bbox, \
-                            content_hash: d.content_hash, \
+                            content_hash: d.content_hash, source: d.source, \
                             source_path: d.source_path, source_rel: d.source_rel }";
         let bind = json!({
             "@figures": figures_col,
@@ -2175,13 +2181,38 @@ mod handlers {
             .ok_or_else(not_found)?;
 
         let text = |field: &str| found.get(field).and_then(Value::as_str);
-        let source_rel = safe_source_rel(&found["source_rel"]);
+        let mut source_rel = safe_source_rel(&found["source_rel"]);
+        let mut home = None;
+        if text("source") == Some(crate::home::HOME_SOURCE) {
+            let document = format!(
+                "{}/{}",
+                profile.metadata,
+                text("parent_key").unwrap_or_default()
+            );
+            let source = crate::home::place::source_of(pool, &document).await?;
+            source_rel = json!(source.as_ref().and_then(|source| source.place.as_ref()));
+            home = Some(source);
+        }
         let refuse = |refusal: FigureRefusal| {
             let place = match source_rel.as_str() {
                 Some(rel) => format!("figure '{figure_key}' (source_rel '{rel}')"),
                 None => format!("figure '{figure_key}'"),
             };
             let detail = match &refusal {
+                FigureRefusal::Missing if let Some(source) = &home => {
+                    let gone = "its file is no longer on the home map";
+                    let why = source.as_ref().map_or(gone, |source| source.why_no_copy());
+                    format!("{place}: {why}")
+                }
+                FigureRefusal::Changed if home.is_some() => format!(
+                    "{place}: the file changed since it was read, and the next home_ingest \
+                     reads it again"
+                ),
+                FigureRefusal::PictureNotYielded if home.is_some() => format!(
+                    "{place}: the file is unchanged since it was read but no longer yields \
+                     this picture, as after an extractor upgrade; a home_ingest with \
+                     older_than stores its figures again"
+                ),
                 FigureRefusal::OutsideAttachRoot => format!(
                     "{place} is not under a folder this endpoint may read pictures from \
                      (--mcp-attach-root)"
@@ -2210,9 +2241,35 @@ mod handlers {
             }
         };
 
+        // Held until the picture is made: dropping it takes the name off the disk.
+        let mut copy = None;
+        if let Some(source) = &home {
+            let Some(source) = source else {
+                return Err(refuse(FigureRefusal::Missing));
+            };
+            copy = match source.copy(pool, params.files.as_ref()).await {
+                Ok(Some(copy)) => Some(copy),
+                Ok(None) => return Err(refuse(FigureRefusal::Missing)),
+                Err(()) => {
+                    return Err(refuse(FigureRefusal::Unavailable(
+                        "this endpoint cannot open the copies of this database's home map".into(),
+                    )));
+                }
+            };
+        }
+        let (source_path, scope) = match &copy {
+            Some(copy) => {
+                let folder = copy.path().parent().map(std::path::Path::to_owned);
+                let scope = AttachScope::Roots(folder.into_iter().collect());
+                (copy.path().to_str(), scope)
+            }
+            None => (text("source_path"), params.scope.clone()),
+        };
+        let scope = &scope;
+
         let fetched = match text("kind") {
             Some("file") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     // Its document is gone, or predates `source_path` being
                     // recorded: there is no file to read.
                     return Err(refuse(FigureRefusal::Missing));
@@ -2233,7 +2290,7 @@ mod handlers {
                 .map_err(|refusal| (source_path, refusal))
             }
             Some("figure") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     return Err(refuse(FigureRefusal::Missing));
                 };
                 render_pdf_figure(config, &found, source_path, scope)
@@ -2250,7 +2307,9 @@ mod handlers {
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err((source_path, refusal)) => {
-                // The absolute path is for the operator, not the agent.
+                // The absolute path is for the operator, not the agent. The name of a
+                // copy is gone in a moment and tells nothing.
+                let source_path = home.is_none().then_some(source_path);
                 tracing::info!(
                     figure_key,
                     source_path,
@@ -6523,7 +6582,7 @@ mod handlers {
             }
         };
         let mut figures_ranking = None;
-        let (figures, figures_state, figures_error) = match scanned {
+        let (mut figures, figures_state, figures_error) = match scanned {
             FigureOutcome::Off => (Vec::new(), "off", None),
             FigureOutcome::Absent => (Vec::new(), "absent", None),
             FigureOutcome::Ok(ranked) => {
@@ -6539,6 +6598,19 @@ mod handlers {
                 (Vec::new(), "failed", Some(error))
             }
         };
+
+        // 8. Where the files of the home map are now (g13 step 3). It never costs the
+        //    search anything but these fields.
+        let budget = figure_budget(
+            super::REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
+            tokio::time::Instant::now(),
+        );
+        let budget = budget.map_or(PLACES_WAIT, |left| left.min(PLACES_WAIT));
+        let hits = results.iter_mut().chain(&mut figures).collect();
+        let places = crate::home::place::add_places(pool, hits, profile.metadata);
+        let places_state = tokio::time::timeout(budget, places)
+            .await
+            .unwrap_or("failed");
 
         let mut response = json!({
             "query": text,
@@ -6556,6 +6628,7 @@ mod handlers {
             "figure_count": figures.len(),
             "figures": figures,
             "figures_state": figures_state,
+            "places_state": places_state,
         });
         // The figure vectors have their own index, so neither value can be
         // read off the passages' (s32).
@@ -6568,6 +6641,9 @@ mod handlers {
         }
         Ok(response)
     }
+
+    /// How long a finished search waits for the places of its hits.
+    const PLACES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// How long the figure phase may run: what is left before `deadline`, less
     /// [`super::FIGURE_DEADLINE_MARGIN`] for building the response. `None`

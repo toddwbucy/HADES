@@ -1085,6 +1085,7 @@ async fn db_figure_returns_the_ingested_image() {
             DaemonCommand::DbFigure(DbFigureParams {
                 figure_key: "lake_fig_0".into(),
                 scope: AttachScope::Roots(vec![h.dir.path().to_path_buf()]),
+                files: None,
             }),
         )
         .await
@@ -2799,6 +2800,342 @@ async fn a_source_hash_waits_for_a_fetch_slot() {
             before,
             "nothing was converted"
         );
+    })
+    .await;
+}
+
+// ── The figures of the home map (g13 step 3) ──────────────────────────
+
+use base64::Engine as _;
+use hades_core::home::{
+    self, HOME_SOURCE,
+    choice::{Choice, Rule},
+    files::{FileLimits, UserFiles},
+    model::{ApplyParams, ChooseParams, PutParams, Unchoose},
+    reading::{self, Reading},
+};
+
+const MTIME: &str = "2026-12-24T10:11:12.000000000Z";
+
+fn map_key(n: u32) -> String {
+    format!("{n:032x}")
+}
+
+/// One user's map, folder of copies and pipeline.
+struct Home {
+    pool: ArangoPool,
+    h: Harness,
+    files: UserFiles,
+}
+
+impl Home {
+    async fn new(pool: ArangoPool) -> Self {
+        let schema = include_str!("../../../config/schemas/home.yaml");
+        let schema = hades_core::schema_apply::parse(schema).unwrap();
+        hades_core::schema_apply::apply(&pool, &schema, Default::default())
+            .await
+            .unwrap();
+        for name in [
+            "documents",
+            "chunks",
+            "embeddings",
+            "figures",
+            "figure_embeddings",
+        ] {
+            // Some of them come with the schema.
+            let _ = crud::create_collection(&pool, name, Some(2)).await;
+        }
+        let config = PipelineConfig {
+            origin: Some(HOME_SOURCE),
+            ..Default::default()
+        };
+        let modalities = &["text", "image"];
+        let h = harness_with(
+            pool.clone(),
+            PDF_TEXT,
+            vec![],
+            modalities,
+            config,
+            None,
+            &[],
+        )
+        .await;
+        let users = h.dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::set_permissions(&users, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let limits = FileLimits {
+            max_file: 1 << 20,
+            max_user: 8 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(&users, pool.database(), limits).unwrap();
+        let home = Self { pool, h, files };
+        home.map(vec![
+            json!({"op": "add", "key": map_key(1), "parent": "root", "name": "Work",
+            "node": {"kind": "folder", "dev": "1", "ino": "1", "repo": false}}),
+        ])
+        .await;
+        let choice = Choice {
+            node: map_key(1),
+            rule: Rule::Include,
+            patterns: vec![],
+        };
+        let params = ChooseParams {
+            set: vec![choice],
+            ..Default::default()
+        };
+        home::choose(&home.pool, params).await.unwrap();
+        home
+    }
+
+    async fn map(&self, ops: Vec<Value>) {
+        let revision = home::revision(&self.pool).await.unwrap();
+        let mut params: ApplyParams =
+            serde_json::from_value(json!({"revision": revision, "ops": ops})).unwrap();
+        params.files = Some(self.files.clone());
+        let reply = home::apply(&self.pool, params).await.unwrap();
+        assert_eq!(reply["unchanged"], 0, "{reply}");
+    }
+
+    async fn put(&self, n: u32, bytes: &[u8]) {
+        let params = PutParams {
+            key: map_key(n),
+            sha256: sha256(bytes),
+            size: bytes.len() as u64,
+            mtime: MTIME.into(),
+            offset: None,
+            data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            files: Some(self.files.clone()),
+        };
+        home::put(&self.pool, params).await.unwrap();
+    }
+
+    fn node(n: u32, bytes: &[u8]) -> Value {
+        json!({"kind": "file", "dev": "1", "ino": n.to_string(), "size": bytes.len(),
+            "mtime": MTIME, "link": false})
+    }
+
+    /// Map, send and read one file, whose source yields these pictures.
+    async fn read(&self, n: u32, name: &str, bytes: &[u8], images: Vec<ImageRef>) {
+        let key = map_key(n);
+        self.map(vec![
+            json!({"op": "add", "key": key, "parent": map_key(1), "name": name,
+            "node": Self::node(n, bytes)}),
+        ])
+        .await;
+        self.put(n, bytes).await;
+        *self.h.images.lock().unwrap() = images;
+        let reading = Reading {
+            file: key.clone(),
+            to: reading::document_id(&key),
+            hash: sha256(bytes),
+            root: None,
+            job: "j".into(),
+        };
+        let one = std::slice::from_ref(&reading);
+        assert!(reading::intend(&self.pool, one).await.unwrap().is_empty());
+        let path = write(self.h.dir.path(), name, bytes);
+        self.h
+            .pipeline
+            .process_keyed(&path, &key, &OneChunk)
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let stamp = json!({"content_hash": sha256(bytes)});
+        crud::update_document(&self.pool, "documents", &key, &stamp)
+            .await
+            .unwrap();
+        reading::record(&self.pool, reading).await.unwrap();
+    }
+
+    async fn figure(&self, key: &str) -> DaemonResponse {
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.user_files = Some(self.files.clone());
+        fetch_pdf(&self.pool, &config_for(&self.pool, &self.h), policy, key).await
+    }
+
+    /// The key of the one figure of a document.
+    async fn figure_of(&self, n: u32) -> String {
+        let rows = rows(&self.pool, "figures", &map_key(n)).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows[0]["_key"].as_str().unwrap().into()
+    }
+
+    /// What lies in the user's folder beside the copies.
+    fn beside(&self) -> Vec<String> {
+        let user = self.files.home().parent().unwrap().to_owned();
+        let names = std::fs::read_dir(user).unwrap();
+        names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("figure-"))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_renamed_folder_keeps_the_figure() {
+    with_temp_db("figures_home", Fixtures::Empty, |pool| async move {
+        let home = Home::new(pool).await;
+        let png = image_bytes(image::ImageFormat::Png, 120);
+        let jpeg = |shade| image_bytes(image::ImageFormat::Jpeg, shade);
+        home.read(10, "photo.png", &png, vec![]).await;
+        home.read(
+            11,
+            "paper.pdf",
+            b"%PDF-1.7 one",
+            vec![crop(0, jpeg(30), -1, "")],
+        )
+        .await;
+        home.read(12, "report.docx", b"PK two", vec![embedded(0, jpeg(220))])
+            .await;
+        let mut pictures = Vec::new();
+        for (folder, new) in [("Work", None), ("Archive", Some("Archive"))] {
+            if let Some(name) = new {
+                home.map(vec![
+                    json!({"op": "move", "key": map_key(1), "parent": "root",
+                    "name": name}),
+                ])
+                .await;
+            }
+            for (n, name) in [(10, "photo.png"), (11, "paper.pdf"), (12, "report.docx")] {
+                let got = home.figure(&home.figure_of(n).await).await;
+                assert!(got.success, "{got:?}");
+                let data = got.data.unwrap();
+                assert_eq!(data["source_rel"], format!("{folder}/{name}"));
+                pictures.push(data["data_base64"].clone());
+            }
+        }
+        assert_eq!(pictures[..3], pictures[3..]);
+        // The extractor tells a file's kind by its extension.
+        let asked = home.h.extracts.lock().unwrap().last().unwrap().clone();
+        assert!(asked.file_path.ends_with(".docx"), "{}", asked.file_path);
+        assert!(home.beside().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renamed_folder_keeps_the_search_hit() {
+    with_temp_db("figures_home_hit", Fixtures::Empty, |pool| async move {
+        let home = Home::new(pool.clone()).await;
+        let png = image_bytes(image::ImageFormat::Png, 120);
+        home.read(10, "photo.png", &png, vec![]).await;
+        home.read(11, "notes.md", b"Some notes.", vec![]).await;
+        // One that no home map leads to, with no new field.
+        ingest(&pool, &home.h, "other.md", "other", b"Another text.").await;
+        let query = json!({"text": query_for(&png), "limit": 10});
+        let mut answers = Vec::new();
+        for folder in ["Work", "Archive"] {
+            if folder == "Archive" {
+                home.map(vec![
+                    json!({"op": "move", "key": map_key(1), "parent": "root",
+                    "name": folder}),
+                ])
+                .await;
+            }
+            let got = search(&pool, &home.h, query.clone()).await;
+            assert!(got.success, "{got:?}");
+            let data = got.data.unwrap();
+            assert_eq!(data["places_state"], "ok", "{data}");
+            let mut keys = Vec::new();
+            for list in ["results", "figures"] {
+                for hit in data[list].as_array().unwrap() {
+                    let parent = hit["parent_key"].as_str().unwrap();
+                    keys.push(format!("{list} {parent}"));
+                    if parent == "other" {
+                        assert!(hit.get("home_file").is_none(), "{hit}");
+                        continue;
+                    }
+                    let name = if parent == map_key(10) {
+                        "photo.png"
+                    } else {
+                        "notes.md"
+                    };
+                    assert_eq!(hit["home_file"], parent, "{hit}");
+                    assert_eq!(hit["source_rel"], format!("{folder}/{name}"), "{hit}");
+                }
+            }
+            assert!(
+                keys.contains(&format!("figures {}", map_key(10))),
+                "{keys:?}"
+            );
+            assert!(
+                keys.contains(&format!("results {}", map_key(11))),
+                "{keys:?}"
+            );
+            answers.push(keys);
+        }
+        assert_eq!(answers[0], answers[1]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_missing_or_new_copy_says_why() {
+    with_temp_db("figures_home_missing", Fixtures::Empty, |pool| async move {
+        let home = Home::new(pool.clone()).await;
+        let png = image_bytes(image::ImageFormat::Png, 120);
+        home.read(10, "photo.png", &png, vec![]).await;
+        let figure = home.figure_of(10).await;
+        let place = format!("figure '{figure}' (source_rel 'Work/photo.png'): ");
+        let refused = async |reason: &str, detail: &str| {
+            let got = home.figure(&figure).await;
+            assert!(!got.success, "{got:?}");
+            let text = got.error.unwrap();
+            assert!(text.contains(&format!("{place}{detail}")), "{text}");
+            assert!(text.contains(reason), "{text}");
+            assert!(
+                !text.contains(home.h.dir.path().to_str().unwrap()),
+                "{text}"
+            );
+            assert!(home.beside().is_empty());
+        };
+
+        let new = image_bytes(image::ImageFormat::Png, 10);
+        home.map(vec![
+            json!({"op": "change", "key": map_key(10), "node": Home::node(10, &new)}),
+        ])
+        .await;
+        home.put(10, &new).await;
+        refused(
+            "changed",
+            "the file changed since it was read, and the next home_ingest reads it again",
+        )
+        .await;
+
+        std::fs::remove_file(home.files.home().join(map_key(10))).unwrap();
+        refused(
+            "missing",
+            "the backend holds no copy, and the file is chosen, so the next upload brings one",
+        )
+        .await;
+        let params = ChooseParams {
+            remove: vec![Unchoose {
+                node: map_key(1),
+                rule: None,
+            }],
+            ..Default::default()
+        };
+        home::choose(&pool, params).await.unwrap();
+        refused(
+            "missing",
+            "the backend holds no copy, because no choice covers its file",
+        )
+        .await;
+        home.map(vec![json!({"op": "gone", "key": map_key(10)})])
+            .await;
+        refused(
+            "missing",
+            "the backend holds no copy, because its file is gone from the home folder",
+        )
+        .await;
+
+        // An endpoint without the folder opens nothing, whatever it may read else.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.attach_roots = vec![home.h.dir.path().to_path_buf()];
+        let got = fetch_pdf(&pool, &config_for(&pool, &home.h), policy, &figure).await;
+        assert!(got.error.unwrap().contains("unavailable"));
     })
     .await;
 }

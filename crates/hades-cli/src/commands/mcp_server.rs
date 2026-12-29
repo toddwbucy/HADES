@@ -2408,6 +2408,7 @@ impl HadesMcpServer {
             // Not sent: the field is skipped on the wire, and the service sets
             // it from this request's transport authority.
             scope: Default::default(),
+            files: None,
         });
         match self.call("db_figure", &parts, a.db, cmd).await? {
             Ok(resp) => figure_result(resp),

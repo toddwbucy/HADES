@@ -899,3 +899,85 @@ async fn a_row_that_is_not_of_this_map_is_never_removed() {
     })
     .await;
 }
+
+// Where a reading's file is now
+
+#[tokio::test]
+async fn places_stop_at_their_budget_and_follow_a_move() {
+    with_home("read_places", |pool| async move {
+        // Sixteen folders with long names, and 200 folders with one file each in them.
+        let long = "n".repeat(250);
+        let mut ops: Vec<Value> = (1..=16)
+            .map(|n| {
+                let parent = if n == 1 { "root".into() } else { key(n - 1) };
+                add(n, &parent, &long, folder(n, n == 1))
+            })
+            .collect();
+        let name = |n: u32, ext: &str| format!("{n}.{ext}");
+        for n in 0..200 {
+            ops.push(add(
+                1_000 + n,
+                &key(16),
+                &n.to_string(),
+                folder(1_000 + n, false),
+            ));
+            ops.push(add(
+                2_000 + n,
+                &key(1_000 + n),
+                &name(n, "md"),
+                file(2_000 + n),
+            ));
+        }
+        ops.push(add(3_000, &key(1), "a.py", file(3_000)));
+        applied(&pool, ops).await;
+        choose(&pool, &[&key(1)]).await;
+        for n in 0..200 {
+            read(&pool, document(2_000 + n, n)).await;
+        }
+        let of_code = code(3_000, 1, 1, &["a.py"]);
+        read(&pool, of_code.clone()).await;
+
+        let mut hits: Vec<Value> = (0..200)
+            .map(|n| json!({"parent_key": key(2_000 + n)}))
+            .collect();
+        hits.push(json!({"parent_key": "a_paper"}));
+        let state = home::place::add_places_for_test(&pool, &mut hits, "documents").await;
+        assert_eq!(state, "cut");
+        let held: Vec<usize> = hits
+            .iter()
+            .map(|hit| hit["source_rel"].as_str().map_or(0, str::len))
+            .collect();
+        assert!(held.iter().sum::<usize>() <= home::place::PLACE_BYTES);
+        assert!(held[..60].iter().all(|bytes| *bytes > 4_000), "{held:?}");
+        for (n, hit) in hits[..200].iter().enumerate() {
+            assert_eq!(hit["home_file"], key(2_000 + n as u32));
+        }
+        assert_eq!(hits[199]["source_rel"], Value::Null);
+        assert_eq!(hits[200], json!({"parent_key": "a_paper"}));
+
+        let hit = json!({"parent_key": of_code.to.split_once('/').unwrap().1});
+        for folder in [long.as_str(), "Renamed"] {
+            if folder == "Renamed" {
+                let moved = json!({"op": "move", "key": key(1), "parent": "root", "name": folder});
+                applied(&pool, vec![moved]).await;
+            }
+            let mut hits = [hit.clone()];
+            let state = home::place::add_places_for_test(&pool, &mut hits, "codebase_files").await;
+            assert_eq!(state, "ok");
+            assert_eq!(hits[0]["source_rel"], format!("{folder}/a.py"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_database_without_a_map_has_no_places() {
+    with_temp_db("read_no_map", Fixtures::Empty, |pool| async move {
+        for hits in [vec![], vec![json!({"parent_key": "paper"})]] {
+            let mut rows = hits.clone();
+            let state = home::place::add_places_for_test(&pool, &mut rows, "documents").await;
+            assert_eq!((state, rows), ("absent", hits));
+        }
+    })
+    .await;
+}

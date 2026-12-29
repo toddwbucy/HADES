@@ -1,0 +1,249 @@
+//! From a reading back to its file in the home folder (g13 step 3).
+//!
+//! A reading is keyed by the map and stores no place, so a renamed folder changes no
+//! reading. Whoever shows one, a picture or a hit of a search, asks here where its
+//! file is now.
+
+use std::collections::{BTreeSet, HashMap};
+
+use serde_json::{Value, json};
+
+use super::choose::choices;
+use super::covered::{Upload, above, upload_of};
+use super::files::{MapKey, UserFiles};
+use super::list::{SERVER_BYTES, read_error};
+use super::view::NamedCopy;
+use super::{COLLECTION_NOT_FOUND, FILES, MAX_NAME_BYTES, READING};
+use crate::db::query::{self, FoldLimits};
+use crate::db::{ArangoError, ArangoPool};
+use crate::dispatch::HandlerError;
+
+/// The text of all places in one reply of a search.
+pub const PLACE_BYTES: usize = 256 * 1024;
+/// The folders whose paths are asked for together: 256 KiB at the most.
+const FOLDERS_AT_ONCE: usize = 64;
+
+/// The mapped file behind one reading, found by the id of the reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub file: String,
+    pub name: String,
+    pub ext: String,
+    pub present: bool,
+    /// Whether a choice covers it and an upload would take it.
+    pub chosen: bool,
+    /// The place in the home folder. A file that is gone has its last one.
+    pub place: Option<String>,
+}
+
+/// The files that lead to these readings, at most `most` of them. Where two files name
+/// one reading, the present one comes first.
+async fn files_of(
+    pool: &ArangoPool,
+    readings: &BTreeSet<&str>,
+    most: usize,
+) -> Result<Vec<Value>, ArangoError> {
+    let aql = format!(
+        "FOR e IN {READING} FILTER e._to IN @ids AND e.leaving != true \
+           LET d = DOCUMENT(e._from) FILTER d != null AND IS_SAME_COLLECTION(\"{FILES}\", d) \
+           SORT d.present DESC, d._key LIMIT @most \
+           RETURN {{reading: e._to, _key: d._key, \
+             name: IS_STRING(d.name) ? LEFT(d.name, {}) : null, \
+             parent: IS_STRING(d.parent) ? LEFT(d.parent, 33) : null, \
+             ext: IS_STRING(d.ext) ? LEFT(d.ext, 33) : null, \
+             route: IS_STRING(d.route) ? LEFT(d.route, 33) : null, \
+             size: IS_NUMBER(d.size) ? d.size : null, link: d.link != false, \
+             present: d.present == true}}",
+        MAX_NAME_BYTES + 1
+    );
+    let limits = FoldLimits {
+        batch_size: 100,
+        response_bytes: 1024 * 1024,
+        max_rows: most as u64,
+        server_memory_bytes: SERVER_BYTES,
+    };
+    let keep = |rows: &mut Vec<Value>, row| {
+        rows.push(row);
+        Ok(())
+    };
+    let bind = json!({"ids": readings, "most": most});
+    query::query_fold(pool, &aql, bind, limits, Vec::new(), keep, ()).await
+}
+
+fn joined(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.into()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// The file that the document `document` was read from. `None` when no file of the map
+/// leads to it.
+pub async fn source_of(pool: &ArangoPool, document: &str) -> Result<Option<Source>, HandlerError> {
+    let found = files_of(pool, &BTreeSet::from([document]), 1).await;
+    let Some(row) = found.map_err(read_error)?.pop() else {
+        return Ok(None);
+    };
+    let text = |field: &str| row[field].as_str().unwrap_or_default().to_owned();
+    let (parent, name) = (text("parent"), text("name"));
+    let folders = BTreeSet::from([parent.clone()]);
+    let choices = choices(pool).await?;
+    let ways = above(pool, &folders, &choices).await?;
+    let chosen = matches!(
+        upload_of(&row, ways.get(&parent), &choices),
+        Upload::Wanted | Upload::Kept
+    );
+    let paths = super::paths(pool, std::slice::from_ref(&parent)).await?;
+    Ok(Some(Source {
+        file: text("_key"),
+        ext: text("ext"),
+        present: row["present"] == true,
+        chosen,
+        place: paths.get(&parent).map(|folder| joined(folder, &name)),
+        name,
+    }))
+}
+
+impl Source {
+    /// Why the backend has no copy of this file.
+    pub(crate) fn why_no_copy(&self) -> &'static str {
+        if !self.present {
+            "the backend holds no copy, because its file is gone from the home folder"
+        } else if self.chosen {
+            "the backend holds no copy, and the file is chosen, so the next upload brings one"
+        } else {
+            "the backend holds no copy, because no choice covers its file"
+        }
+    }
+
+    /// The kept copy under a name with the file's extension, by which the extractor
+    /// tells what it is. The name goes when the answer is dropped. `Err` when the
+    /// user's folder cannot be used, or is not the one of this database.
+    pub(crate) async fn copy(
+        &self,
+        pool: &ArangoPool,
+        files: Option<&UserFiles>,
+    ) -> Result<Option<NamedCopy>, ()> {
+        let files = files.filter(|files| files.belongs_to(pool.database()));
+        let (Some(files), Some(key)) = (files.cloned(), MapKey::parse(&self.file)) else {
+            return Err(());
+        };
+        let ext = self.ext.clone();
+        let named = tokio::task::spawn_blocking(move || files.named_copy(&key, &ext)).await;
+        match named {
+            Ok(Ok(copy)) => Ok(copy),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "a kept copy could not be opened for a picture");
+                Err(())
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// Add `home_file` and `source_rel` to the rows whose `parent_key` is a reading in
+/// `collection`, best first, until [`PLACE_BYTES`] are used. A later row keeps its
+/// `home_file` and has `source_rel: null`.
+///
+/// The answer is `ok`, `cut` when the budget ended it, `absent` for a database without
+/// a map, or `failed`. A search never fails for its places.
+pub(crate) async fn add_places(
+    pool: &ArangoPool,
+    rows: Vec<&mut Value>,
+    collection: &str,
+) -> &'static str {
+    match places(pool, rows, collection).await {
+        Ok(false) => "ok",
+        Ok(true) => "cut",
+        Err(HandlerError::Query {
+            source:
+                ArangoError::Api {
+                    error_num: COLLECTION_NOT_FOUND,
+                    ..
+                },
+            ..
+        }) => "absent",
+        Err(error) => {
+            tracing::warn!(%error, "the places of search hits could not be read");
+            "failed"
+        }
+    }
+}
+
+async fn places(
+    pool: &ArangoPool,
+    mut rows: Vec<&mut Value>,
+    collection: &str,
+) -> Result<bool, HandlerError> {
+    let ids: Vec<Option<String>> = rows
+        .iter()
+        .map(|row| {
+            let key = row["parent_key"].as_str()?;
+            Some(format!("{collection}/{key}"))
+        })
+        .collect();
+    let wanted: BTreeSet<&str> = ids.iter().flatten().map(String::as_str).collect();
+    // Also without a hit, so that the answer always says whether there is a map. A
+    // reading has one file, and two only while a place changes hands.
+    let most = (wanted.len() * 2).max(1);
+    let found = files_of(pool, &wanted, most).await.map_err(read_error)?;
+    let mut files: HashMap<&str, &Value> = HashMap::new();
+    for file in &found {
+        files
+            .entry(file["reading"].as_str().unwrap_or_default())
+            .or_insert(file);
+    }
+    let file_of = |i: usize| ids[i].as_deref().and_then(|id| files.get(id).copied());
+    let parent_of = |file: &Value| file["parent"].as_str().unwrap_or_default().to_owned();
+
+    let (mut held, mut cut) = (0, false);
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    for i in 0..rows.len() {
+        let Some(file) = file_of(i) else { continue };
+        let parent = parent_of(file);
+        if !known.contains_key(&parent) && !cut {
+            // The folders of the next rows, so that one group serves many of them.
+            let mut group = BTreeSet::new();
+            for next in (i..rows.len()).filter_map(file_of) {
+                let folder = parent_of(next);
+                if !known.contains_key(&folder) {
+                    group.insert(folder);
+                }
+                if group.len() == FOLDERS_AT_ONCE {
+                    break;
+                }
+            }
+            let group: Vec<String> = group.into_iter().collect();
+            let mut paths = super::paths(pool, &group).await?;
+            for folder in group {
+                let path = paths.remove(&folder);
+                known.insert(folder, path);
+            }
+        }
+        let name = file["name"].as_str().unwrap_or_default();
+        let folder = known.get(&parent).cloned().flatten();
+        let mut place = folder.filter(|_| !cut).map(|path| joined(&path, name));
+        if let Some(text) = &place {
+            if held + text.len() > PLACE_BYTES {
+                (place, cut) = (None, true);
+            } else {
+                held += text.len();
+            }
+        }
+        rows[i]["home_file"] = file["_key"].clone();
+        rows[i]["source_rel"] = json!(place);
+    }
+    Ok(cut)
+}
+
+/// [`add_places`] for the tests against a real server.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn add_places_for_test(
+    pool: &ArangoPool,
+    rows: &mut [Value],
+    collection: &str,
+) -> &'static str {
+    add_places(pool, rows.iter_mut().collect(), collection).await
+}

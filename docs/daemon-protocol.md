@@ -349,6 +349,13 @@ change `results` only.
 | `figure_count`  | `int`    | Length of `figures` |
 | `figures_state` | `string` | Why `figures` holds what it holds. See below |
 | `figures_error` | `string` | Present only when `figures_state` is `failed`. Names the cause |
+| `places_state`  | `string` | Whether the places of home map files are in the rows: `ok`, `cut`, `absent` or `failed` (g13 step 3) |
+
+A hit or a figure that was read from a file of the home map also has `home_file`, the
+row key of that file, and `source_rel`, its place in the home folder now. A rename
+changes `source_rel` and nothing else. All places of one reply hold at most 256 KiB.
+After that `places_state` is `cut`, and a later row has `source_rel: null`. `absent`
+means that the database has no home map. The search never fails for a place.
 
 `figures_state` takes one of five values:
 
@@ -418,6 +425,12 @@ The checks run in that order of reading: resolve the path, check the root,
 check the file exists, read and hash it, then decode, scale and encode. Nothing
 outside the roots is read. A figure key that matches no stored figure, or a
 database without a `figures` collection, gives `NOT_FOUND`.
+
+**A figure of a home map file** has no source path (g13 step 3). Its file is found
+through the map, and `source_rel` is its place in the home folder now. The picture is
+made from the kept copy in this client's own folder. `missing` says why there is no
+copy: no choice covers the file, the file is gone from the home folder, or the next
+upload brings one. `changed` means that a newer copy is there and was not read yet.
 
 **A figure inside a PDF** (`kind: "figure"`, s16) is rendered on request. The
 database holds its `page_no` and `bbox`, and the extractor renders that region

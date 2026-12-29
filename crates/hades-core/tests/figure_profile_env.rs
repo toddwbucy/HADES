@@ -29,6 +29,7 @@ async fn db_figure_uses_the_default_profile_when_the_env_names_codebase() {
         DaemonCommand::DbFigure(DbFigureParams {
             figure_key: "lake_fig_0".into(),
             scope: Default::default(),
+            files: None,
         }),
     )
     .await

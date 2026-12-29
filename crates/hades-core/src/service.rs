@@ -355,7 +355,10 @@ impl ConnectionPolicy {
 /// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
-        DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
+        DaemonCommand::DbFigure(params) => {
+            params.scope = policy.attach_scope();
+            params.files.clone_from(&policy.user_files);
+        }
         DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::HomeApply(params) => {
@@ -3042,6 +3045,7 @@ mod db_figure_tests {
         let mut cmd = DaemonCommand::DbFigure(dispatch::DbFigureParams {
             figure_key: "k".into(),
             scope: AttachScope::Unrestricted,
+            files: None,
         });
         apply_transport_authority(&mut cmd, &ConnectionPolicy::agent_only());
         let DaemonCommand::DbFigure(params) = cmd else {
