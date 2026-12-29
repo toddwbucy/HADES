@@ -250,7 +250,11 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
     stamps?;
     taken?;
     unrecorded?;
-    if out.finished && lost.finished {
+    if out.names_left || lost.names_left {
+        Err(HandlerError::Conflict(
+            "the names of files that are out are still in rows that others wrote".into(),
+        ))
+    } else if out.finished && lost.finished {
         Ok(())
     } else {
         Err(HandlerError::Conflict(

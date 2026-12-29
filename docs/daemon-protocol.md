@@ -1251,7 +1251,8 @@ What follows from an op:
   row or a symbol holds readable parts of the file's path, so that end gets a new key,
   `removed_` with 32 random hex characters, which leads to nothing. Several links to one
   row keep one common end. The same is done in workspaces, their proposals and their
-  history, and in saved guided readings. An event that was changed for it has
+  history, and in saved guided readings. A link whose own key was made from that end, as
+  `hades link` makes it, gets a new key too. An event that was changed for it has
   `names_removed: true`, and the hashes of its log are made again from there, so a hash
   noted before then no longer matches. What somebody wrote in free text, for example in
   a note, can still name the file: the daemon cannot know that.
@@ -1268,6 +1269,11 @@ that were on the map until now. `readings` counts the files whose reading is out
 or a read of the user's files runs, the batch stands and the reply also has
 `"readings_left": true`. The rest has its mark in the database. It is removed at the
 end of that read, at the start of the next one, and by the tries for `copies_left`.
+The text of all files goes first, and then the names. When a name could not be taken
+out of a row that somebody wrote, the reply has `"names_left": true`, and it is tried
+again in the same way. One history of a workspace or a saved reading is rewritten in one
+transaction of at most 32 MiB of changes and 60 seconds. A longer one is left as it was,
+keeps the name, and is reported so each time.
 Those tries also remove what a cut off first read had stored of a file that is gone
 since, once no read runs.
 
@@ -1555,7 +1561,9 @@ that was away, or the time ran out, nothing is noted and the next read tries aga
 the cause is in doubt, it is tried again after a day.
 
 The `reason` `stopped` means that the reading process itself ended while it was at this
-file, for example for lack of memory. When it was at several files at once, the next
+file, for example for lack of memory. When it ended while it made the links between the
+files of a project, all waiting files of that project have this reason. When a read was
+stopped from outside twice at one file, that file is tried again after a day. When it was at several files at once, the next
 read takes each of them alone, and only the one that ends it again is named.
 
 The job row of a read holds no text of its process, because such a text can name a file.
@@ -1623,7 +1631,9 @@ touched, and no param names a file.
 `why` is `gone` or `not_chosen`. `links` counts the links that somebody made to the
 reading or to a part of it, by collection. Without `with_links` such a reading stays.
 The links themselves are never removed. Once their reading is gone they lead to
-nothing, and for a gone file that end loses its name, as for a `gone` op with a reason. One call handles at most 50 readings and starts none after 30 seconds. `next` is
+nothing, and that end loses the name of the file, as for a `gone` op with a reason. When
+that could not be done everywhere, the reply has `"names_left": true`, and the file is
+listed again by the next call. One call handles at most 50 readings and starts none after 30 seconds. `next` is
 set while more may follow, also after fewer than 50.
 
 With its reading, a gone file leaves the map, and so does each gone folder that then

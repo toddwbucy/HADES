@@ -275,6 +275,10 @@ async fn apply_in_turn(
             reply["readings_left"] = json!(true);
             all_removed = false;
         }
+        if out.names_left {
+            reply["names_left"] = json!(true);
+            all_removed = false;
+        }
     }
     if let Some(later) = later
         && all_removed

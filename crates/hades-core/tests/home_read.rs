@@ -909,13 +909,16 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
         let (_dir, files) = user_files(&pool);
         let code_key = code_id.split_once('/').unwrap().1;
         let symbol = db_keys::symbol_key(code_key, "Payroll::next", 3);
+        let link_key = db_keys::compliance_edge_key("codebase_symbols", &symbol, "CS_01");
+        assert!(link_key.contains("main_py") && !link_key.contains(code_key));
         // Gone since an edit, so no row tells of it.
         let earlier = db_keys::symbol_key(code_key, "Payroll::first", 9);
         for (collection, kind, row) in [
             (
                 "compliance_edges",
                 3,
-                json!({"_key": format!("codebase_symbols__{symbol}__CS_01__ab"),
+                // As `hades link` makes it, which cuts the key of the end in the middle.
+                json!({"_key": link_key,
                     "_from": format!("codebase_symbols/{symbol}"), "_to": "smell_specs/CS_01",
                     "summary": "kept"}),
             ),
@@ -924,6 +927,19 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
                 3,
                 json!({"_key": "to_earlier", "_from": "documents/paper",
                     "_to": format!("codebase_symbols/{earlier}")}),
+            ),
+            // An agent can write any field, also one that is named like the file.
+            (
+                "cites",
+                3,
+                json!({"_key": "by_field", "_from": "documents/paper", "_to": "documents/paper",
+                    code_key: "kept"}),
+            ),
+            (
+                "hades_ws_entries",
+                2,
+                json!({"_key": "of_link", "workspace": "w",
+                    "target": format!("compliance_edges/{link_key}")}),
             ),
             (
                 "codebase_calls_edges",
@@ -1014,7 +1030,11 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
         assert_eq!(compliance.len(), 1);
         assert_eq!(compliance[0]["summary"], "kept");
         assert_eq!(compliance[0]["_to"], "smell_specs/CS_01");
-        assert_eq!(all(&pool, "cites").await.len(), 4);
+        let entry = get(&pool, "hades_ws_entries", "of_link").await;
+        assert_eq!(entry["target"], compliance[0]["_id"]);
+        assert_eq!(all(&pool, "cites").await.len(), 5);
+        let by_field = get(&pool, "cites", "by_field").await;
+        assert_eq!(by_field.as_object().unwrap().len(), 6, "{by_field}");
         let calls = all(&pool, "codebase_calls_edges").await;
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0]["_key"], "elsewhere");
@@ -1048,6 +1068,124 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
             assert_eq!(head.pointer(last), Some(&before), "{head}");
             assert!(head.to_string().contains("kept"), "{head}");
         }
+    })
+    .await;
+}
+
+/// A row that cannot be rewritten: an event of a log says of which log it is, and this one
+/// does not.
+async fn stuck_event(pool: &ArangoPool, target: &str) {
+    for (name, kind) in [("hades_ws_events", 2), ("hades_ws_workspaces", 2)] {
+        drop(crud::create_collection(pool, name, Some(kind)).await);
+    }
+    let event = json!({"_key": "stuck", "sequence": 1, "request": {"target": target}});
+    crud::insert_document(pool, "hades_ws_events", &event)
+        .await
+        .unwrap();
+}
+
+/// As the pipeline stores code rows, so that they count as rows of the map.
+async fn rooted(pool: &ArangoPool) {
+    let aql = "FOR f IN codebase_files UPDATE f WITH {ingest_root: @root} IN codebase_files";
+    rows(pool, aql, json!({"root": key(1)})).await;
+}
+
+/// The text of every private file is out also when the name of one cannot be. Only that
+/// file is tried again, and it says so until it went well.
+#[tokio::test]
+async fn a_name_that_cannot_go_keeps_no_text_and_no_other_name() {
+    with_home("read_private_stuck", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        read(&pool, code(11, 11, 1, &["src", "lib.py"])).await;
+        rooted(&pool).await;
+        let other = code(11, 11, 1, &["src", "lib.py"]).to;
+        let link = json!({"_key": "to_other", "_from": "documents/paper", "_to": other});
+        crud::insert_document(&pool, "cites", &link).await.unwrap();
+        let (_dir, files) = user_files(&pool);
+        stuck_event(&pool, &code_id).await;
+
+        let reply = sent(&pool, &files, [10, 11, 20].map(taken_back).to_vec()).await;
+        assert_eq!(reply["withheld"]["readings"], 3, "{reply}");
+        assert_eq!(reply["names_left"], true, "{reply}");
+        assert!(reply.get("readings_left").is_none(), "{reply}");
+        for collection in ["codebase_files", "codebase_symbols", "codebase_chunks"] {
+            assert!(all(&pool, collection).await.is_empty(), "{collection}");
+        }
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        let cites = json!(all(&pool, "cites").await).to_string();
+        assert!(
+            !cites.contains("main_py") && !cites.contains("lib_py"),
+            "{cites}"
+        );
+        let edges = all(&pool, READING).await;
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(
+            (&edges[0]["_key"], &edges[0]["leaving"]),
+            (&json!(key(10)), &json!(true))
+        );
+
+        assert!(home::reconcile_for_test(&pool, &files).await.is_err());
+        rows(
+            &pool,
+            "UPDATE \"stuck\" WITH {workspace: \"w\"} IN hades_ws_events",
+            json!({}),
+        )
+        .await;
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert!(all(&pool, READING).await.is_empty());
+        assert_no_name(&pool, &["lib_py"]).await;
+    })
+    .await;
+}
+
+/// After a move the edge does not know the old place, so its name goes with the old row.
+#[tokio::test]
+async fn an_old_place_leaves_no_name_when_its_row_goes() {
+    with_home("read_moved_name", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let old = code(10, 10, 1, &["main.py"]);
+        read(&pool, old.clone()).await;
+        let entry = json!({"_key": "e", "target": old.to, "note": "kept"});
+        drop(crud::create_collection(&pool, "hades_ws_entries", Some(2)).await);
+        crud::insert_document(&pool, "hades_ws_entries", &entry)
+            .await
+            .unwrap();
+        stuck_event(&pool, &old.to).await;
+        let moved = json!({"op": "move", "key": key(10), "parent": key(1), "name": "new.py"});
+        applied(&pool, vec![moved]).await;
+        read(&pool, code(10, 10, 1, &["new.py"])).await;
+
+        rooted(&pool).await;
+        // While the name is somewhere, the edge knows it.
+        let left = links::purge_old(&pool, None).await.unwrap();
+        assert!(left.names_left && left.kept_for_links == 0);
+        assert_eq!(get(&pool, READING, &key(10)).await["old"], json!([old.to]));
+        rows(&pool, "REMOVE \"stuck\" IN hades_ws_events", json!({})).await;
+        let left = links::purge_old(&pool, None).await.unwrap();
+        assert!(!left.names_left);
+        assert_eq!(get(&pool, READING, &key(10)).await["old"], json!([]));
+        assert_no_name(&pool, &[]).await;
+        let entry = get(&pool, "hades_ws_entries", "e").await;
+        assert_eq!(entry["note"], "kept");
+    })
+    .await;
+}
+
+/// The same for a file that is there and not chosen: its edge goes, and nothing knows the
+/// old key when the file is made private later.
+#[tokio::test]
+async fn a_forgotten_file_that_is_not_chosen_leaves_no_name_in_links() {
+    with_home("forget_not_chosen_name", |pool| async move {
+        read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        unchoose(&pool, &key(1)).await;
+        let told = forget(&pool, &files, json!({"with_links": true})).await;
+        assert_eq!(told["removed"], 1, "{told}");
+        assert!(told.get("names_left").is_none(), "{told}");
+        let cites = all(&pool, "cites").await;
+        assert_eq!(cites.len(), 3);
+        assert!(!json!(cites).to_string().contains("main_py"), "{cites:?}");
+        assert_eq!(state(&pool, 10).await, "mapped");
     })
     .await;
 }
@@ -1172,6 +1310,61 @@ async fn the_file_at_which_a_read_died_is_blamed() {
         tried(&pool, None, 10, "j3").await;
         reading::ended_from_outside(&pool, "j3").await.unwrap();
         assert!(plan(&pool, None, 100).await.code.is_empty());
+        // Twice from outside proves nothing, so a day later it is tried again.
+        let failed = get(&pool, READING, &key(10)).await["failed"].clone();
+        assert_eq!(
+            (&failed["reason"], &failed["doubt"]),
+            (&json!("stopped"), &json!(true))
+        );
+    })
+    .await;
+}
+
+/// The links are made for a project as a whole, so a read that dies there names all its
+/// files, and the next one reads the others.
+#[tokio::test]
+async fn a_project_at_whose_links_a_read_died_is_named_and_the_others_are_read() {
+    with_home("read_died_linking", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        for one in [
+            document(20, 20),
+            code(10, 10, 1, &["main.py"]),
+            code(11, 11, 1, &["src", "lib.py"]),
+        ] {
+            reading::intend(&pool, &[one]).await.unwrap();
+        }
+        let (keys_of, hashes) = ([key(10), key(11)], [hash(10), hash(11)]);
+        let project: Vec<(&str, &str)> = keys_of
+            .iter()
+            .zip(&hashes)
+            .map(|(key, hash)| (key.as_str(), hash.as_str()))
+            .collect();
+        reading::linking(&pool, &project, "j1").await.unwrap();
+        // Stopped from outside: it is tried again.
+        reading::ended_from_outside(&pool, "j1").await.unwrap();
+        reading::blame_the_last(&pool).await.unwrap();
+        assert_eq!(keys(&plan(&pool, None, 100).await.code[0].files), [10, 11]);
+
+        reading::linking(&pool, &project, "j2").await.unwrap();
+        reading::blame_the_last(&pool).await.unwrap();
+        let next = plan(&pool, None, 100).await;
+        assert!(next.code.is_empty(), "{next:?}");
+        assert_eq!(keys(&next.documents), [20]);
+        assert_eq!((next.counts.cannot_read, next.counts.left), (2, 0));
+        for one in &next.failed {
+            assert_eq!(one.reason, "stopped");
+            assert!(
+                one.detail.contains("the links between the files"),
+                "{}",
+                one.detail
+            );
+        }
+        let failed = get(&pool, READING, &key(10)).await["failed"].clone();
+        assert_eq!(failed["doubt"], false);
+        assert_eq!(
+            keys(&plan(&pool, Some(&[10]), 100).await.code[0].files),
+            [10]
+        );
     })
     .await;
 }

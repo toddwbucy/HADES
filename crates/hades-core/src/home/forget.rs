@@ -16,7 +16,7 @@ use super::covered::{Upload, above, upload_of};
 use super::links::{Purged, READINGS_AT_ONCE, links_to, purge_reading};
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
 use super::model::ForgetParams;
-use super::names::forget_names;
+use super::names::names_left;
 use super::put::paired;
 use super::rules::valid_key;
 use super::{CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, in_transaction};
@@ -85,6 +85,7 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     }
 
     let (mut removed, mut kept_for_links) = (0_u64, 0_u64);
+    let mut some_names_left = false;
     let mut readings = Vec::with_capacity(loose.len());
     let mut forgotten = Vec::new();
     let mut last = after;
@@ -115,12 +116,12 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         kept_for_links += u64::from(kept);
         let done = !params.dry_run && !kept;
         if done {
-            // A file that is there keeps its name in the map, and a link to its old
-            // reading ends at the new one when it is chosen again.
-            if one.why == "gone" {
-                forget_names(pool, &out_of_graph).await?;
+            // The edge is all that knows the old names, so it stays until they are out.
+            if removed_names(pool, &one.key, out_of_graph).await {
+                let_go(pool, &one.key).await?;
+            } else {
+                some_names_left = true;
             }
-            let_go(pool, &one.key).await?;
             removed += 1;
             forgotten.push(one.key.clone());
         }
@@ -136,10 +137,21 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     {
         tracing::warn!(%error, "the copies of forgotten files go with the next read");
     }
-    Ok(json!({
+    let mut reply = json!({
         "dry_run": params.dry_run, "removed": removed, "kept_for_links": kept_for_links,
         "next": next, "readings": readings,
-    }))
+    });
+    if some_names_left {
+        reply["names_left"] = json!(true);
+    }
+    Ok(reply)
+}
+
+/// Take the names of a file's removed readings out of other rows, and say whether that
+/// was done.
+async fn removed_names(pool: &ArangoPool, file: &str, ids: Vec<String>) -> bool {
+    let removed = [(file.to_owned(), ids)];
+    names_left(pool, &removed).await.is_empty()
 }
 
 /// The first [`FORGET_PAGE`] files after the key `after`, and where to go on.

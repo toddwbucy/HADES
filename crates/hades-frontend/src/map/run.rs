@@ -164,6 +164,9 @@ pub struct Summary {
     /// Whether it may still hold something that it read from such a file. It goes on
     /// removing it by itself.
     pub readings_left: bool,
+    /// Whether what somebody wrote about such a file may still hold a part of its name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_left: bool,
     /// Bytes of file content. The map pass sends none, so nothing adds to it. An
     /// upload has a count of its own.
     pub content_bytes_sent: u64,
@@ -317,6 +320,9 @@ pub async fn run<B: MapBackend>(
             if summary.readings_left {
                 error = error.context(READINGS_LEFT);
             }
+            if summary.names_left {
+                error = error.context(NAMES_LEFT);
+            }
             Err(error)
         }
         Ok(()) => Ok(summary),
@@ -332,6 +338,12 @@ pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copie
 pub(crate) const READINGS_LEFT: &str = "the backend could not yet remove everything that it read \
      from files that your settings make private or closed now. It tries again by itself, at the \
      next read and at its next start";
+
+/// The same for a name.
+pub(crate) const NAMES_LEFT: &str = "the text of the files is out of the graph, and links, \
+     workspaces or saved readings can still hold a part of the name of one. The backend tries \
+     again by itself, at the next read and at its next start. When this comes back each time, a \
+     history there is too long to be rewritten at once, and keeps the name";
 
 /// The work of [`run`]: again from the start whenever another run was faster.
 async fn passes<B: MapBackend>(
@@ -528,6 +540,7 @@ async fn send<B: MapBackend>(
         sent.ops.count(batch);
         summary.copies_left |= reply["copies_left"] == true;
         summary.readings_left |= reply["readings_left"] == true;
+        summary.names_left |= reply["names_left"] == true;
         let count = |field: &str| reply["withheld"][field].as_u64().unwrap_or(0);
         summary.taken_back.readings += count("readings");
         summary.taken_back.links_cut += count("links_cut");
@@ -785,6 +798,7 @@ pub(super) mod tests {
                     if let Some(taken) = &self.taken_back {
                         reply["withheld"] = taken.clone();
                         reply["readings_left"] = json!(true);
+                        reply["names_left"] = json!(true);
                     }
                     reply
                 })
@@ -1442,7 +1456,7 @@ pub(super) mod tests {
             links_cut: 2,
         };
         assert_eq!(summary.taken_back, told);
-        assert!(summary.readings_left);
+        assert!(summary.readings_left && summary.names_left);
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ mod covered;
 pub mod fault;
 pub mod files;
 mod forget;
+mod history;
 mod ingest;
 pub mod links;
 mod list;

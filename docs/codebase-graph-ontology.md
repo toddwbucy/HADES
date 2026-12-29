@@ -654,7 +654,8 @@ Ingest owns the code collections (`codebase_files`, `codebase_symbols`,
   readings that this one replaced and that are not removed yet) and `next` (the
   id that a read is about to store). After a read that did not go well it also holds
   `failed` (`hash`, `reason`, `detail`, `at` and `doubt`: these bytes are not tried
-  again by themselves), `trying` (`hash` and `job`, set before a file is parsed) or
+  again by themselves), `trying` (`hash`, `job`, and `linking` for a project whose links are made; set
+  before the work) or
   `lost` (a read ended while it was at this file and others). A reading that is stored
   clears all three. Such a document has the file's key as its own
   and `source: "home_map"`. Such a code file has a **folder key** as its

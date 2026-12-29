@@ -245,6 +245,7 @@ pub fn kept(summary: &Summary) -> Vec<String> {
         )
     });
     let readings = summary.readings_left.then(|| sentence(run::READINGS_LEFT));
+    let names = summary.names_left.then(names_left);
     let gone = (summary.gone_and_read > 0).then(|| {
         format!(
             "{} that the backend has read: deleted, or moved or hidden to where the map does not \
@@ -257,7 +258,7 @@ pub fn kept(summary: &Summary) -> Vec<String> {
         )
     });
     let lines = summary.kept_in.iter().map(line);
-    let lines = lines.chain(back).chain(copies).chain(readings);
+    let lines = lines.chain(back).chain(copies).chain(readings).chain(names);
     lines.chain(gone).collect()
 }
 
@@ -327,6 +328,7 @@ pub fn read(summary: &ReadSummary) -> Vec<String> {
     };
     let mut lines: Vec<String> = summary.failed.iter().take(MAX_FAILED).map(line).collect();
     let more = summary.failed_total.saturating_sub(lines.len() as u64);
+    lines.extend(summary.names_left.then(names_left));
     if more > 0 {
         lines.push(format!("Not read: {}.", count(more, "more file")));
     }
@@ -393,6 +395,9 @@ pub fn forgotten(told: &Forgotten) -> Vec<String> {
             count(told.kept_for_links, "file")
         ));
     }
+    if told.names_left {
+        lines.push(names_left());
+    }
     if told.dry_run {
         lines.push(
             "Nothing was removed. Add --yes to remove it. That is final: the text comes back \
@@ -401,6 +406,10 @@ pub fn forgotten(told: &Forgotten) -> Vec<String> {
         );
     }
     lines
+}
+
+fn names_left() -> String {
+    format!("T{}.", &run::NAMES_LEFT[1..])
 }
 
 /// Whether a reading that was not removed stays for its links.
@@ -617,6 +626,8 @@ mod tests {
         assert!(kept(&summary)[1].starts_with("1 file is gone that"));
         summary.gone_and_read = 0;
         assert_eq!(kept(&summary).len(), 1);
+        summary.names_left = true;
+        assert!(kept(&summary)[1].starts_with("The text of the files is out of the graph"));
     }
 
     #[test]
@@ -663,6 +674,7 @@ mod tests {
             done,
         };
         let mut told = Forgotten {
+            names_left: false,
             dry_run: true,
             removed: 0,
             kept_for_links: 1,

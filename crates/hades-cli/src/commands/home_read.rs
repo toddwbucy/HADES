@@ -111,6 +111,8 @@ struct Report {
     failed_total: u64,
     /// Readings that the user's settings took back, removed on the way.
     withheld: TakenOut,
+    /// Whether rows that somebody wrote still hold the name of a removed file.
+    names_left: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +173,7 @@ impl Report {
             "not_read": self.not_read,
             "failed": self.failed,
             "failed_total": self.failed_total,
+            "names_left": self.names_left,
         })
     }
 }
@@ -241,7 +244,7 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
     }
     take_back(pool, read, &lock, report).await?;
     reading::settle(pool, only).await?;
-    links::purge_old(pool, only).await?;
+    report.names_left |= links::purge_old(pool, only).await?.names_left;
 
     let plan = reading::plan(pool, &read.which, None).await?;
     report.needs_bytes = plan.counts.needs_bytes;
@@ -275,7 +278,9 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
 
     // What left the map meanwhile, and the old places of what moved.
     take_back(pool, read, &lock, report).await?;
-    report.kept_for_links = links::purge_old(pool, only).await?;
+    let old = links::purge_old(pool, only).await?;
+    report.kept_for_links = old.kept_for_links;
+    report.names_left |= old.names_left;
     links::drop_empty(pool).await?;
     Ok(())
 }
@@ -298,6 +303,7 @@ async fn take_back(
         out,
     )
     .await?;
+    let names_left = out.names_left;
     let mut unrecorded = TakenOut::default();
     links::take_out(
         pool,
@@ -308,6 +314,7 @@ async fn take_back(
         &mut unrecorded,
     )
     .await?;
+    report.names_left |= names_left || unrecorded.names_left;
     Ok(())
 }
 
@@ -613,6 +620,9 @@ impl Work<'_> {
             let recorded = keep(self.pool, reading).await?;
             count(report, half, key, result["skipped"] == true, Some(recorded));
         }
+        // Those that were stored or failed have no mark now. One that did neither, because
+        // it left the map, must not be blamed for what comes next.
+        reading::ended(self.pool, &self.read.job).await?;
         Ok(())
     }
 

@@ -63,7 +63,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   backend removes their names, copies, text, chunks, vectors, symbols, edges and
   pictures. A link that somebody made to such a reading stays, its end gets a key without
   the file's name, and the run says how many. Workspaces and guided readings lose the
-  name too. A dry run says how many files would lose their text, and a real run says it
+  name too, and `names_left` says when that is not done yet. A dry run says how many files would lose their text, and a real run says it
   first when they are many. A file that was only deleted keeps its reading. `gone` in
   `home.apply` has the optional field `reason`, and the reply `withheld` and
   `readings_left`. See `docs/daemon-protocol.md`.

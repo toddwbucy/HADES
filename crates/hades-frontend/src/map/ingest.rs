@@ -42,6 +42,10 @@ pub struct ReadSummary {
     pub drifted: u64,
     /// What the settings had made private or closed, and a job removed at its end.
     pub withheld: Withheld,
+    /// Of the last job: whether what somebody wrote about a removed file may still hold a
+    /// part of its name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_left: bool,
     /// Of the last job: files whose copy the backend does not hold.
     pub needs_bytes: u64,
     /// Of the last job: files that still wait to be read.
@@ -94,6 +98,8 @@ struct Report {
     left: u64,
     drifted: u64,
     withheld: Withheld,
+    #[serde(default)]
+    names_left: bool,
     #[serde(default)]
     not_read: Vec<Value>,
     failed: Vec<Failed>,
@@ -165,6 +171,7 @@ pub async fn read<B: MapBackend>(
         }
         summary.withheld.readings += report.withheld.readings;
         summary.withheld.links_cut += report.withheld.links_cut;
+        summary.names_left = report.names_left;
         summary.drifted += report.drifted;
         summary.not_read += report.not_read.len() as u64;
         summary.needs_bytes = report.needs_bytes;

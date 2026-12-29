@@ -434,6 +434,9 @@ leads to nothing. Workspaces and guided readings lose the name in the same way. 
 or an agent wrote yourselves can still name the file or quote it**, for example the text of
 a link, a note or a node. HADES cannot know that, so look there yourself. `readings_left` is true when the backend could not
 remove everything yet, for example because it was reading. It goes on by itself.
+`names_left` is there and true when the text is out and a part of a file's name is still
+in something that you or an agent wrote. That is tried again too. A very long history of a
+workspace cannot be rewritten at once, and keeps the name.
 
 A slip in the settings can take back a lot. A dry run says how many files that were read
 would lose their text (`would_take_back`). A real run says it before it sends, when it is

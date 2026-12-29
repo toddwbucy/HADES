@@ -31,6 +31,9 @@ pub struct Forgotten {
     pub removed: u64,
     /// How many stay because somebody made a link to them.
     pub kept_for_links: u64,
+    /// Whether what somebody wrote about a removed file may still hold a part of its name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_left: bool,
     pub readings: Vec<Reading>,
 }
 
@@ -62,6 +65,8 @@ pub async fn forget<B: MapBackend>(
     struct Page {
         removed: u64,
         kept_for_links: u64,
+        #[serde(default)]
+        names_left: bool,
         next: Option<String>,
         readings: Vec<Reading>,
     }
@@ -80,6 +85,7 @@ pub async fn forget<B: MapBackend>(
             .context("the answer of home_forget has another shape than this program reads")?;
         forgotten.removed += page.removed;
         forgotten.kept_for_links += page.kept_for_links;
+        forgotten.names_left |= page.names_left;
         // A page can hold nothing while more follow.
         forgotten
             .readings

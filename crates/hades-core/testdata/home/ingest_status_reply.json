@@ -5,7 +5,7 @@
   "database": "alpha_kb",
   "older_than": null,
   "files": null,
-  "detail": "exit status exit status: 1",
+  "detail": "exit status: 1",
   "error_code": null,
   "result": {
     "success": false,
@@ -29,7 +29,8 @@
           "detail": "it is not text in UTF-8"
         }
       ],
-      "failed_total": 1
+      "failed_total": 1,
+      "names_left": false
     }
   }
 }

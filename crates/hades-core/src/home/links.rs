@@ -6,9 +6,10 @@
 //! cannot prove to be of this map stays, and it is an ingest's or a person's.
 //!
 //! A person or an agent can have linked something to a reading. Such a link is
-//! theirs, so it is never removed: when its reading goes it points at nothing, and
-//! `names` takes the name of the file out of it. So the links are counted first. What a reading loses to the user's own privacy
-//! settings goes with links or without, and the count is reported.
+//! theirs, so it is never removed: when its reading goes it leads to nothing, and
+//! `names` takes the name of the file out of it. So the links are counted first. What a
+//! reading loses to the user's own privacy settings goes with links or without, and the
+//! count is reported.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use super::choose::statement;
 use super::files::UserFiles;
 use super::list::{SERVER_BYTES, read_error};
-use super::names::forget_names;
+use super::names::names_left;
 use super::reading::{DOCUMENTS, document_id};
 use super::rules::valid_key;
 use super::view::ReadLock;
@@ -151,7 +152,7 @@ async fn small_rows(
 /// What became of a reading that was to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purged {
-    /// It was removed. Its number of authored links, which point at nothing now.
+    /// It was removed. Its number of authored links, which lead to nothing now.
     Removed(u64),
     /// There was none.
     Absent,
@@ -216,12 +217,25 @@ async fn whose(pool: &ArangoPool, file: &str, id: &str) -> Result<Whose, Handler
     Ok(if ours { Whose::Ours } else { Whose::Anothers })
 }
 
-/// Purge what the edges name as old, and give how many stay for authored links.
-/// `only`: the edges of these files and no other.
+/// What [`purge_old`] left.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OldLeft {
+    /// Old readings that stay for the links that end at them.
+    pub kept_for_links: u64,
+    /// Whether other rows still hold a name of one that is out. It is tried again.
+    pub names_left: bool,
+}
+
+/// Purge what the edges name as old, and take the names of it out of other rows: after
+/// this the edge does not know them any more. `only`: the edges of these files and no
+/// other.
 ///
 /// For whoever holds the read lock.
-pub async fn purge_old(pool: &ArangoPool, only: Option<&[String]>) -> Result<u64, HandlerError> {
-    let mut kept = 0;
+pub async fn purge_old(
+    pool: &ArangoPool,
+    only: Option<&[String]>,
+) -> Result<OldLeft, HandlerError> {
+    let mut out = OldLeft::default();
     let mut after = String::new();
     let named = if only.is_some() {
         " AND e._key IN @only"
@@ -240,17 +254,32 @@ pub async fn purge_old(pool: &ArangoPool, only: Option<&[String]>) -> Result<u64
         let rows = small_rows(pool, &aql, bind, READINGS_AT_ONCE)
             .await
             .map_err(read_error)?;
+        // By file: what is out, and what another file has.
+        let mut removed: Vec<(String, Vec<String>)> = Vec::new();
+        let mut anothers: Vec<Vec<&str>> = Vec::new();
         for row in &rows {
             let file = row[0].as_str().unwrap_or_default();
             after = file.into();
-            let mut gone = Vec::new();
+            let (mut gone, mut not_ours) = (Vec::new(), Vec::new());
             for id in row[1].as_array().into_iter().flatten() {
                 let Some(id) = id.as_str() else { continue };
                 match purge_reading(pool, file, id, false).await? {
-                    Purged::Linked(_) => kept += 1,
-                    Purged::Removed(_) | Purged::Absent | Purged::NotOurs => gone.push(id),
+                    Purged::Linked(_) => out.kept_for_links += 1,
+                    Purged::Removed(_) | Purged::Absent => gone.push(id.to_owned()),
+                    Purged::NotOurs => not_ours.push(id),
                 }
             }
+            removed.push((file.into(), gone));
+            anothers.push(not_ours);
+        }
+        let left = names_left(pool, &removed).await;
+        out.names_left |= !left.is_empty();
+        for ((file, gone), not_ours) in removed.iter().zip(anothers) {
+            let mut gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+            if left.contains(file.as_str()) {
+                gone.clear();
+            }
+            gone.extend(not_ours);
             if !gone.is_empty() {
                 let aql = format!(
                     "FOR e IN {READING} FILTER e._key == @key \
@@ -262,7 +291,7 @@ pub async fn purge_old(pool: &ArangoPool, only: Option<&[String]>) -> Result<u64
             }
         }
         if rows.len() < READINGS_AT_ONCE {
-            return Ok(kept);
+            return Ok(out);
         }
     }
 }
@@ -285,13 +314,19 @@ pub enum Leaving<'a> {
 pub struct TakenOut {
     /// Files whose reading is out.
     pub readings: u64,
-    /// Authored links that ended at them, and point at nothing now.
+    /// Authored links that ended at them, and lead to nothing now.
     pub links_cut: u64,
-    /// Whether nothing is left to do.
+    /// Whether all that was read is out.
     pub finished: bool,
+    /// Whether other rows still hold a name of what is out. The edges of these files
+    /// stay, and it is tried again with them.
+    pub names_left: bool,
 }
 
 /// Take the readings of these edges out of the graph, and then the edges.
+///
+/// The text of all files goes first, and then their names out of what others wrote: a
+/// row there that cannot be written must not keep the text of the files behind it.
 ///
 /// The edge goes last, and only while no read runs. A read that runs can be about to
 /// store what this has just removed, and then the edge is what leads to it.
@@ -306,8 +341,7 @@ pub async fn take_out(
     out: &mut TakenOut,
 ) -> Result<(), HandlerError> {
     let start = Instant::now();
-    out.finished = false;
-    let mut quiet_all = true;
+    (out.finished, out.names_left) = (false, false);
     let filter = match which {
         Leaving::Marked(_) => "e.leaving == true AND e._key IN @files",
         Leaving::AllMarked => "e.leaving == true",
@@ -321,68 +355,95 @@ pub async fn take_out(
            SORT e._key LIMIT {READINGS_AT_ONCE} \
            RETURN [e._key, UNIQUE(REMOVE_VALUE(UNION([e._to, e.next], NOT_NULL(e.old, [])), null))]"
     );
-    let mut after = String::new();
-    loop {
-        if budget.is_some_and(|budget| start.elapsed() >= budget) {
-            return Ok(());
-        }
-        let mut bind = json!({"after": after});
-        if let Leaving::Marked(files) = which {
-            bind["files"] = json!(files);
-        }
-        let rows = small_rows(pool, &aql, bind, READINGS_AT_ONCE)
-            .await
-            .map_err(read_error)?;
-        if rows.is_empty() {
-            out.finished = quiet_all;
-            return Ok(());
-        }
-        // One group at a time, so that a read waits for one at most.
-        let lock = match (held, files) {
-            // No folder, so no read can run.
-            (Some(_), _) | (None, None) => None,
-            (None, Some(files)) => {
-                let files = files.clone();
-                let lock = tokio::task::spawn_blocking(move || files.read_lock()).await;
-                lock.ok().and_then(Result::ok).flatten()
+    let mut quiet_all = true;
+    for with_names in [false, true] {
+        let mut after = String::new();
+        loop {
+            if budget.is_some_and(|budget| start.elapsed() >= budget) {
+                return Ok(());
             }
-        };
-        let quiet = held.is_some() || files.is_none() || lock.is_some();
-        quiet_all &= quiet;
-        if !quiet && matches!(which, Leaving::Unrecorded) {
-            return Ok(());
-        }
-        let (mut done, mut out_of_graph) = (Vec::new(), Vec::new());
-        for row in &rows {
-            let file = row[0].as_str().unwrap_or_default();
-            after = file.into();
-            let mut removed = false;
-            for id in row[1].as_array().into_iter().flatten() {
-                let Some(id) = id.as_str() else { continue };
-                match purge_reading(pool, file, id, true).await? {
-                    Purged::Removed(links) => {
-                        out.links_cut += links;
-                        removed = true;
-                    }
-                    // Perhaps a try before this one removed it, and stopped then.
-                    Purged::Absent => {}
-                    Purged::NotOurs | Purged::Linked(_) => continue,
-                }
-                out_of_graph.push(id.to_owned());
+            let mut bind = json!({"after": after});
+            if let Leaving::Marked(files) = which {
+                bind["files"] = json!(files);
             }
-            out.readings += u64::from(removed);
-            done.push(file);
-        }
-        forget_names(pool, &out_of_graph).await?;
-        if quiet {
-            let aql =
-                format!("FOR k IN @keys REMOVE k IN {READING} OPTIONS {{ignoreErrors: true}}");
-            statement(pool, &aql, json!({"keys": done}))
+            let rows = small_rows(pool, &aql, bind, READINGS_AT_ONCE)
                 .await
                 .map_err(read_error)?;
+            if rows.is_empty() {
+                if after.is_empty() {
+                    out.finished = quiet_all;
+                    return Ok(());
+                }
+                break;
+            }
+            // One group at a time, so that a read waits for one at most.
+            let lock = match (held, files) {
+                // No folder, so no read can run.
+                (Some(_), _) | (None, None) => None,
+                (None, Some(files)) => {
+                    let files = files.clone();
+                    let lock = tokio::task::spawn_blocking(move || files.read_lock()).await;
+                    lock.ok().and_then(Result::ok).flatten()
+                }
+            };
+            let quiet = held.is_some() || files.is_none() || lock.is_some();
+            if !quiet && matches!(which, Leaving::Unrecorded) {
+                return Ok(());
+            }
+            // Also in the second round: a read that ran since can have stored it again.
+            let mut removed: Vec<(String, Vec<String>)> = Vec::new();
+            for row in &rows {
+                let file = row[0].as_str().unwrap_or_default();
+                after = file.into();
+                let (gone, taken) = purge_all(pool, file, &row[1], out).await?;
+                out.readings += u64::from(taken);
+                removed.push((file.into(), gone));
+            }
+            if with_names {
+                quiet_all &= quiet;
+                let left = names_left(pool, &removed).await;
+                out.names_left |= !left.is_empty();
+                let mut done: Vec<&str> = removed.iter().map(|(file, _)| file.as_str()).collect();
+                done.retain(|file| !left.contains(file));
+                if quiet && !done.is_empty() {
+                    let aql = format!(
+                        "FOR k IN @keys REMOVE k IN {READING} OPTIONS {{ignoreErrors: true}}"
+                    );
+                    statement(pool, &aql, json!({"keys": done}))
+                        .await
+                        .map_err(read_error)?;
+                }
+            }
+            drop(lock);
         }
-        drop(lock);
     }
+    out.finished = quiet_all;
+    Ok(())
+}
+
+/// Purge all readings of one file, whatever ends at them. It gives the ids that no row
+/// has now, and whether there was one.
+async fn purge_all(
+    pool: &ArangoPool,
+    file: &str,
+    ids: &Value,
+    out: &mut TakenOut,
+) -> Result<(Vec<String>, bool), HandlerError> {
+    let (mut gone, mut taken) = (Vec::new(), false);
+    for id in ids.as_array().into_iter().flatten() {
+        let Some(id) = id.as_str() else { continue };
+        match purge_reading(pool, file, id, true).await? {
+            Purged::Removed(links) => {
+                out.links_cut += links;
+                taken = true;
+            }
+            // Perhaps a try before this one removed it, and stopped then.
+            Purged::Absent => {}
+            Purged::NotOurs | Purged::Linked(_) => continue,
+        }
+        gone.push(id.to_owned());
+    }
+    Ok((gone, taken))
 }
 
 /// Remove the edges that lead to nothing: a read said on them what it was about to

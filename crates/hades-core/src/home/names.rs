@@ -12,14 +12,17 @@
 //! links that ended at one symbol still end at one place.
 //!
 //! The key of a code file ends with a whole SHA-256, so a text that holds it is about
-//! that file and no other. Free text that names the file in another way is not found.
-//! The documents of the map have random keys, which say nothing.
+//! that file and no other. The key of a link can hold a part of it that was cut off: see
+//! [`Names::cut_key`]. Free text that names the file in another way is not found. The
+//! documents of the map have random keys, which say nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::choose::statement;
+use super::fault::{Fault, fixed_text};
+use super::history;
 use super::links::{EDGES, GONE, is_authored};
 use super::list::{SERVER_BYTES, read_error};
 use super::{Stop, in_transaction};
@@ -27,43 +30,22 @@ use crate::db::collections::CODEBASE;
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool, crud};
 use crate::dispatch::HandlerError;
-use crate::reading;
-use crate::workspace::{self, event_hash};
+use crate::workspace;
 
-/// Rows that are rewritten together.
-const ROWS_AT_ONCE: usize = 50;
-/// The most that one page of rows holds.
-const PAGE_BYTES: usize = 16 * 1024 * 1024;
-
-/// A log in which each event holds the hash of the one before it, and the row that holds
-/// the hash of the last one.
-struct Log {
-    events: &'static str,
-    heads: &'static str,
-    /// The field of an event that names its log.
-    of: &'static str,
-    /// Where the head holds the hash of the last event, as a JSON pointer.
-    last: &'static str,
-}
-
-const LOGS: [Log; 2] = [
-    Log {
-        events: workspace::EVENTS,
-        heads: workspace::WORKSPACES,
-        of: "workspace",
-        last: "/last_event_hash",
-    },
-    Log {
-        events: reading::EVENTS,
-        heads: reading::SESSIONS,
-        of: "session",
-        last: "/state/last_event_hash",
-    },
-];
+/// Rows that are read and written together. One request stores rows of up to 2 MiB, and
+/// a transaction holds 32 MiB of changes, the old rows and the new ones.
+pub(super) const ROWS_AT_ONCE: usize = 4;
+const ROWS_BYTES: usize = 16 * 1024 * 1024;
+/// Keys that one look at a collection gives.
+const KEYS_AT_ONCE: usize = 1_000;
+/// Files whose names are looked for together.
+const FILES_AT_ONCE: usize = 50;
+/// What each key of a code file begins with.
+const CODE_KEY: &str = "f2_";
 
 /// The keys of removed code files, and what stands for each key that was found.
 #[derive(Debug, Clone, Default)]
-struct Names {
+pub(super) struct Names {
     files: Vec<String>,
     new: HashMap<String, String>,
 }
@@ -111,38 +93,69 @@ impl Names {
         }
     }
 
-    /// The fields of a row that these names are in, without them. `None` for a row that
-    /// has none.
-    fn changes(&mut self, row: &Value) -> Option<Map<String, Value>> {
-        let mut clean = row.clone();
-        // It is made from the key.
-        clean.as_object_mut()?.remove("_id");
-        self.clean(&mut clean);
-        let changed = differs(row, &clean);
-        (!changed.is_empty()).then_some(changed)
+    /// The row without these names, as it is stored. `None` for a row that has none.
+    pub(super) fn cleaned(&mut self, row: &Value) -> Option<Value> {
+        let mut old = row.clone();
+        // One is made from the key, and the other is the database's.
+        let fields = old.as_object_mut()?;
+        fields.remove("_id");
+        fields.remove("_rev");
+        let mut new = old.clone();
+        self.clean(&mut new);
+        for end in ["_from", "_to"] {
+            if new[end] != old[end]
+                && let (Some(key), Some(end)) = (new["_key"].as_str(), old[end].as_str())
+                && let Some(key) = self.cut_key(key, end)
+            {
+                new["_key"] = json!(key);
+            }
+        }
+        (new != old).then_some(new)
+    }
+
+    /// Another key for a link whose own key holds the start of the key of its end `end`,
+    /// as `keys::compliance_edge_key` makes them: it cuts what can be read at 40
+    /// characters. The short hash behind it goes too, because it is of the same names.
+    ///
+    /// Such a key is looked for from now on, because an entry of a workspace can point at
+    /// the link.
+    fn cut_key(&mut self, key: &str, end: &str) -> Option<String> {
+        let (_, end) = end.split_once('/')?;
+        let shared = |at: usize| {
+            let both = key[at..].bytes().zip(end.bytes());
+            both.take_while(|(a, b)| a == b).count()
+        };
+        let (at, _) = key
+            .match_indices(CODE_KEY)
+            .find(|(at, _)| shared(*at) > CODE_KEY.len())?;
+        let cut = key[at..].to_owned();
+        let new = format!("{}{}", &key[..at], self.stand_in(&cut));
+        self.files.push(cut);
+        Some(new)
+    }
+
+    /// For [`HOLDS`]. The keys have letters, digits, `_` and `-`, and those cut from them
+    /// what a key can have beside.
+    pub(super) fn pattern(&self) -> String {
+        let mut pattern = String::new();
+        for (n, key) in self.files.iter().enumerate() {
+            if n > 0 {
+                pattern.push('|');
+            }
+            for c in key.chars() {
+                if !c.is_ascii_alphanumeric() && c != '_' && c != '-' {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+        }
+        pattern
     }
 }
 
-/// The fields of `new` that are not as in `old`.
-fn differs(old: &Value, new: &Value) -> Map<String, Value> {
-    new.as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(name, value)| old.get(name.as_str()) != Some(value))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
-
-fn with(row: &Value, changes: &Map<String, Value>) -> Value {
-    let mut new = row.clone();
-    if let Some(fields) = new.as_object_mut() {
-        fields.extend(changes.clone());
-    }
-    new
-}
-
-/// Whether the row `d` with the text `t` holds one of `@files` anywhere.
-const HOLDS: &str = "LENGTH(FOR k IN @files FILTER CONTAINS(t, k) LIMIT 1 RETURN 1) > 0";
+/// Whether the row `d` holds one of the names anywhere. One expression over the row
+/// alone, so that the server tests each row while it scans, and collects no large rows.
+pub(super) const HOLDS: &str = "REGEX_TEST(JSON_STRINGIFY(d), @names)";
 
 /// Take the names of these removed code files out of every row that HADES wrote for
 /// somebody. Ids of other collections are left out: their keys say nothing.
@@ -150,63 +163,89 @@ const HOLDS: &str = "LENGTH(FOR k IN @files FILTER CONTAINS(t, k) LIMIT 1 RETURN
 /// For ids whose rows are gone: another file can have the place of a removed one, and
 /// then its links are its own.
 ///
-/// It can be called again for the same files. So it comes before the edges that lead to
-/// them go, and a stop in between leaves nothing behind.
+/// It can be called again for the same files. So whoever removes a row keeps its id on
+/// the edge of its file until this went well. An error at one row does not keep it from
+/// the others, and the first one is given back.
 pub async fn forget_names(pool: &ArangoPool, ids: &[String]) -> Result<(), HandlerError> {
     let code = format!("{}/", CODEBASE.files);
-    let files: Vec<String> = ids
+    let files: Vec<&str> = ids
         .iter()
         .filter_map(|id| id.strip_prefix(&code))
         // Never an empty text or a short one, which would be in every row.
         .filter(|key| key.len() > 64)
-        .map(String::from)
         .collect();
     if files.is_empty() {
         return Ok(());
     }
-    let mut names = Names {
-        files,
-        new: HashMap::new(),
-    };
     let collections = crud::list_collections(pool, true)
         .await
         .map_err(read_error)?;
     let exists = |name: &str| collections.iter().any(|one| one.name == name);
-
-    // Edges of other files to a symbol that was gone before this file was. A purge finds
-    // only those to the symbols that are there.
-    for edges in [
-        CODEBASE.imports_edges,
-        CODEBASE.calls_edges,
-        CODEBASE.implements_edges,
-        CODEBASE.defines_edges,
-    ] {
-        if exists(edges) {
-            remove_derived(pool, edges, &names.files).await?;
-        }
-    }
-    let links = collections
+    let entries = [workspace::ENTRIES, workspace::PROPOSALS];
+    let rows: Vec<&str> = collections
         .iter()
         .filter(|one| one.collection_type == EDGES && is_authored(&one.name))
-        .map(|one| one.name.as_str());
-    let entries = [workspace::ENTRIES, workspace::PROPOSALS];
-    for collection in links.chain(entries.into_iter().filter(|name| exists(name))) {
-        while holds(pool, collection, &names.files).await? {
-            names = rewrite(pool, collection, names).await?;
+        .map(|one| one.name.as_str())
+        .chain(entries.into_iter().filter(|name| exists(name)))
+        .collect();
+
+    let mut first = Ok(());
+    for files in files.chunks(FILES_AT_ONCE) {
+        let mut names = Names {
+            files: files.iter().map(|key| (*key).to_owned()).collect(),
+            new: HashMap::new(),
+        };
+        // Edges of other files to a symbol that was gone before this file was. A purge
+        // finds only those to the symbols that are there.
+        for edges in [
+            CODEBASE.imports_edges,
+            CODEBASE.calls_edges,
+            CODEBASE.implements_edges,
+            CODEBASE.defines_edges,
+        ] {
+            if exists(edges) {
+                first = first.and(remove_derived(pool, edges, files).await);
+            }
+        }
+        for collection in &rows {
+            first = first.and(clean_collection(pool, collection, &mut names).await);
+        }
+        // The history of workspaces and saved readings. This call is all there is of it.
+        first = first.and(history::clean(pool, &exists, &mut names).await);
+    }
+    first
+}
+
+/// [`forget_names`] for whoever goes on when it fails: the files, of those given with
+/// their removed ids, whose names are still somewhere.
+pub(super) async fn names_left<'a>(
+    pool: &ArangoPool,
+    removed: &'a [(String, Vec<String>)],
+) -> HashSet<&'a str> {
+    let all: Vec<String> = removed.iter().flat_map(|(_, ids)| ids.clone()).collect();
+    let every = || removed.iter().map(|(file, _)| file.as_str()).collect();
+    let Err(error) = forget_names(pool, &all).await else {
+        return HashSet::new();
+    };
+    let error = anyhow::Error::from(error);
+    // No text of the database: it can hold a key.
+    tracing::warn!(why = %fixed_text(&error), "the names of removed files are still in other rows");
+    if removed.len() < 2 || Fault::of(&error) == Fault::Outside {
+        return every();
+    }
+    let mut left = HashSet::new();
+    for (file, ids) in removed {
+        if forget_names(pool, ids).await.is_err() {
+            left.insert(file.as_str());
         }
     }
-    for log in &LOGS {
-        if exists(log.events) && exists(log.heads) {
-            names = rewrite_log(pool, log, names).await?;
-        }
-    }
-    Ok(())
+    left
 }
 
 async fn remove_derived(
     pool: &ArangoPool,
     edges: &str,
-    files: &[String],
+    files: &[&str],
 ) -> Result<(), HandlerError> {
     let starts: Vec<String> = [CODEBASE.symbols, CODEBASE.files]
         .iter()
@@ -222,62 +261,130 @@ async fn remove_derived(
     Ok(())
 }
 
-async fn holds(
-    pool: &ArangoPool,
-    collection: &str,
-    files: &[String],
-) -> Result<bool, HandlerError> {
-    let aql =
-        format!("FOR d IN @@rows LET t = JSON_STRINGIFY(d) FILTER {HOLDS} LIMIT 1 RETURN true");
-    match statement(pool, &aql, json!({"@rows": collection, "files": files})).await {
-        Ok(found) => Ok(found == true),
-        // It went meanwhile, and its rows with it.
-        Err(ArangoError::Api {
-            error_num: GONE, ..
-        }) => Ok(false),
-        Err(error) => Err(read_error(error)),
-    }
-}
-
-async fn page(db: &ArangoPool, aql: &str, bind: Value) -> Result<Vec<Value>, ArangoError> {
+/// Rows of up to 2 MiB, [`ROWS_AT_ONCE`] of them, or short values.
+pub(super) async fn page(
+    db: &ArangoPool,
+    aql: &str,
+    bind: Value,
+    most: usize,
+) -> Result<Vec<Value>, ArangoError> {
     let keep = |rows: &mut Vec<Value>, row| {
         rows.push(row);
         Ok(())
     };
     let limits = FoldLimits {
-        batch_size: 10,
-        response_bytes: PAGE_BYTES,
-        max_rows: ROWS_AT_ONCE as u64,
+        batch_size: 1_000,
+        response_bytes: ROWS_BYTES,
+        max_rows: most as u64,
         server_memory_bytes: SERVER_BYTES,
     };
     query::query_fold(db, aql, bind, limits, Vec::new(), keep, ()).await
 }
 
-/// Write changed fields. A row whose key changes is stored again under the new one.
-async fn write(
+/// The rows with these keys.
+pub(super) async fn rows_of(
     db: &ArangoPool,
     collection: &str,
-    rows: &[(Value, Map<String, Value>)],
-) -> Result<(), ArangoError> {
-    let (mut kept, mut inserted, mut removed) = (Vec::new(), Vec::new(), Vec::new());
-    for (row, changes) in rows {
-        if !changes.contains_key("_key") {
-            kept.push(json!({"key": row["_key"], "changes": changes}));
-            continue;
+    keys: &[String],
+) -> Result<Vec<Value>, ArangoError> {
+    let aql = "FOR d IN @@rows FILTER d._key IN @keys RETURN d";
+    let bind = json!({"@rows": collection, "keys": keys});
+    page(db, aql, bind, keys.len()).await
+}
+
+/// Nothing that was tried changed this row, and trying again would not end.
+pub(super) fn unchanged(collection: &str) -> HandlerError {
+    HandlerError::Conflict(format!(
+        "a row of {collection} still holds the name of a removed file after it was rewritten"
+    ))
+}
+
+async fn clean_collection(
+    pool: &ArangoPool,
+    collection: &str,
+    names: &mut Names,
+) -> Result<(), HandlerError> {
+    let aql = format!("FOR d IN @@rows FILTER {HOLDS} LIMIT {KEYS_AT_ONCE} RETURN d._key");
+    let mut seen = HashSet::new();
+    loop {
+        let bind = json!({"@rows": collection, "names": names.pattern()});
+        let found = match page(pool, &aql, bind, KEYS_AT_ONCE).await {
+            Ok(found) => found,
+            // It went meanwhile, and its rows with it.
+            Err(ArangoError::Api {
+                error_num: GONE, ..
+            }) => return Ok(()),
+            Err(error) => return Err(read_error(error)),
+        };
+        if found.is_empty() {
+            return Ok(());
         }
-        let mut new = with(row, changes);
-        if let Some(new) = new.as_object_mut() {
-            new.remove("_id");
-            new.remove("_rev");
+        let keys: Vec<String> = found
+            .iter()
+            .filter_map(|key| key.as_str().map(String::from))
+            .collect();
+        for key in &keys {
+            if !seen.insert(key.clone()) {
+                return Err(unchanged(collection));
+            }
         }
-        inserted.push(new);
-        removed.push(row["_key"].clone());
+        let mut first = Ok(());
+        for group in keys.chunks(ROWS_AT_ONCE) {
+            let written = rewrite(pool, collection, group, names).await;
+            if written.is_ok() || group.len() == 1 {
+                first = first.and(written);
+                continue;
+            }
+            // One that cannot be written does not keep the others.
+            for key in group {
+                let one = std::slice::from_ref(key);
+                first = first.and(rewrite(pool, collection, one, names).await);
+            }
+        }
+        first?;
     }
+}
+
+/// Rewrite the rows with these keys.
+async fn rewrite(
+    pool: &ArangoPool,
+    collection: &str,
+    keys: &[String],
+    names: &mut Names,
+) -> Result<(), HandlerError> {
+    let (name, keys, mut new) = (collection.to_owned(), keys.to_vec(), names.clone());
+    *names = in_transaction(
+        pool,
+        &[collection],
+        &[],
+        "taking the name of a removed file out of other rows",
+        move |db| async move {
+            let rows = rows_of(&db, &name, &keys).await?;
+            let changed: Vec<(Value, Value)> = rows
+                .into_iter()
+                .filter_map(|row| new.cleaned(&row).map(|clean| (row["_key"].clone(), clean)))
+                .collect();
+            write(&db, &name, changed).await?;
+            Ok::<_, Stop>(new)
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Store these rows in place of those with the old keys. A whole row and not its new
+/// fields, because a field whose name held a key must go. One whose key changes is stored
+/// under the new one.
+pub(super) async fn write(
+    db: &ArangoPool,
+    collection: &str,
+    rows: Vec<(Value, Value)>,
+) -> Result<(), ArangoError> {
+    let (moved, kept): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(key, r)| r["_key"] != *key);
+    let (removed, inserted): (Vec<Value>, Vec<Value>) = moved.into_iter().unzip();
+    let kept: Vec<Value> = kept.into_iter().map(|(_, row)| row).collect();
     for (aql, rows) in [
-        (
-            "FOR r IN @rows UPDATE r.key WITH r.changes IN @@c OPTIONS {mergeObjects: false}",
-            kept,
-        ),
+        ("FOR r IN @rows REPLACE r._key WITH r IN @@c", kept),
         ("FOR r IN @rows INSERT r INTO @@c", inserted),
         ("FOR k IN @rows REMOVE k IN @@c", removed),
     ] {
@@ -288,150 +395,13 @@ async fn write(
     Ok(())
 }
 
-/// Rewrite one page of the rows of a collection that hold a name.
-async fn rewrite(
-    pool: &ArangoPool,
-    collection: &str,
-    mut names: Names,
-) -> Result<Names, HandlerError> {
-    let name = collection.to_owned();
-    in_transaction(
-        pool,
-        &[collection],
-        &[],
-        "taking the name of a removed file out of other rows",
-        move |db| async move {
-            let aql = format!(
-                "FOR d IN @@rows LET t = JSON_STRINGIFY(d) FILTER {HOLDS} \
-                   LIMIT {ROWS_AT_ONCE} RETURN d"
-            );
-            let found = page(&db, &aql, json!({"@rows": name, "files": names.files})).await?;
-            let changed: Vec<_> = found
-                .into_iter()
-                .filter_map(|row| names.changes(&row).map(|changes| (row, changes)))
-                .collect();
-            write(&db, &name, &changed).await?;
-            Ok::<_, Stop>(names)
-        },
-    )
-    .await
-}
-
-/// Rewrite the events that hold a name, and seal their log again from the first of them
-/// on. Such an event says `names_removed`, which its new hash covers. So a log checks as
-/// whole, and a hash of its end that somebody noted before shows that it was changed.
-async fn rewrite_log(
-    pool: &ArangoPool,
-    log: &'static Log,
-    mut names: Names,
-) -> Result<Names, HandlerError> {
-    // Only heads: an event without its head belongs to nothing that can be read.
-    let aql = format!(
-        "LET events = (FOR d IN {events} LET t = JSON_STRINGIFY(d) FILTER {HOLDS} \
-           FILTER DOCUMENT(CONCAT(\"{heads}/\", d.{of})) != null LIMIT 1 RETURN d.{of}) \
-         LET heads = (FOR d IN {heads} LET t = JSON_STRINGIFY(d) FILTER {HOLDS} \
-           LIMIT 1 RETURN d._key) \
-         RETURN FIRST(APPEND(events, heads))",
-        events = log.events,
-        heads = log.heads,
-        of = log.of,
-    );
-    loop {
-        let found = statement(pool, &aql, json!({"files": names.files}))
-            .await
-            .map_err(read_error)?;
-        let Some(which) = found.as_str().map(String::from) else {
-            break;
-        };
-        names = in_transaction(
-            pool,
-            &[log.events, log.heads],
-            &[],
-            "taking the name of a removed file out of a log",
-            move |db| async move {
-                seal_again(&db, log, &which, &mut names).await?;
-                Ok::<_, Stop>(names)
-            },
-        )
-        .await?;
-    }
-    // The events of a workspace that was deleted.
-    while holds(pool, log.events, &names.files).await? {
-        names = rewrite(pool, log.events, names).await?;
-    }
-    Ok(names)
-}
-
-async fn seal_again(
-    db: &ArangoPool,
-    log: &Log,
-    which: &str,
-    names: &mut Names,
-) -> Result<(), ArangoError> {
-    let aql = format!(
-        "FOR d IN {} FILTER d.{} == @which AND d.sequence > @after \
-           SORT d.sequence LIMIT {ROWS_AT_ONCE} RETURN d",
-        log.events, log.of
-    );
-    // The new hash of the last event, once one was changed.
-    let mut last: Option<String> = None;
-    let mut after = json!(0);
-    loop {
-        let events = page(db, &aql, json!({"which": which, "after": after})).await?;
-        let count = events.len();
-        let mut changed = Vec::new();
-        for event in events {
-            after = event["sequence"].clone();
-            if let Some(changes) = sealed(&event, last.as_deref(), names) {
-                last = changes["event_hash"].as_str().map(String::from);
-                changed.push((event, changes));
-            }
-        }
-        write(db, log.events, &changed).await?;
-        if count < ROWS_AT_ONCE {
-            break;
-        }
-    }
-    let aql = format!("FOR d IN {} FILTER d._key == @which RETURN d", log.heads);
-    for head in page(db, &aql, json!({"which": which})).await? {
-        let mut new = with(&head, &names.changes(&head).unwrap_or_default());
-        if let (Some(hash), Some(place)) = (&last, new.pointer_mut(log.last)) {
-            *place = json!(hash);
-        }
-        let changes = differs(&head, &new);
-        if !changes.is_empty() {
-            write(db, log.heads, &[(head, changes)]).await?;
-        }
-    }
-    Ok(())
-}
-
-/// What changes in an event that holds a name, or that comes after one that did.
-fn sealed(event: &Value, before: Option<&str>, names: &mut Names) -> Option<Map<String, Value>> {
-    let own = names.changes(event);
-    if own.is_none() && before.is_none() {
-        return None;
-    }
-    let held = own.is_some();
-    let mut changes = own.unwrap_or_default();
-    if held {
-        changes.insert("names_removed".into(), json!(true));
-    }
-    if let Some(before) = before {
-        changes.insert("previous_hash".into(), json!(before));
-    }
-    let hash = event_hash(&with(event, &changes));
-    changes.insert("event_hash".into(), json!(hash));
-    Some(changes)
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::cursor_mock::Mock;
-    use crate::db::keys::{chunk_key, scoped_file_key, symbol_key};
+    use crate::cursor_mock::{Mock, Reply};
+    use crate::db::keys::{chunk_key, compliance_edge_key, scoped_file_key, symbol_key};
 
-    fn names_of(place: &str) -> (Names, String) {
+    pub(in crate::home) fn names_of(place: &str) -> (Names, String) {
         let key = scoped_file_key(&"0a".repeat(16), place);
         let names = Names {
             files: vec![key.clone()],
@@ -449,71 +419,93 @@ mod tests {
             "_rev": "r", "_from": "documents/paper", "_to": format!("codebase_symbols/{symbol}"),
             "note": "mine", "at": 1.5, "seen": [{"id": format!("see {key}, and more")}],
         });
-        let changes = names.changes(&link).unwrap();
-        let text = json!(changes).to_string();
+        let new = names.cleaned(&link).unwrap();
+        let text = new.to_string();
         assert!(
             !text.contains("salary") && !text.contains("Raise"),
             "{text}"
         );
-        for kept in ["_from", "note", "at", "_rev", "_id"] {
-            assert!(!changes.contains_key(kept), "{kept}");
+        for kept in ["_from", "note", "at"] {
+            assert_eq!(new[kept], link[kept], "{kept}");
         }
-        let to = changes["_to"].as_str().unwrap();
-        let new = to.strip_prefix("codebase_symbols/removed_").unwrap();
-        assert!(new.len() == 32 && new.bytes().all(|b| b.is_ascii_hexdigit()));
-        let seen = changes["seen"][0]["id"].as_str().unwrap();
+        assert!(new.get("_rev").is_none() && new.get("_id").is_none());
+        let to = new["_to"].as_str().unwrap();
+        let end = to.strip_prefix("codebase_symbols/removed_").unwrap();
+        assert!(end.len() == 32 && end.bytes().all(|b| b.is_ascii_hexdigit()));
+        let seen = new["seen"][0]["id"].as_str().unwrap();
         assert!(seen.starts_with("see removed_") && seen.ends_with(", and more"));
-        let own = changes["_key"].as_str().unwrap();
+        let own = new["_key"].as_str().unwrap();
         assert!(own.starts_with("codebase_symbols__removed_"));
 
         // Another link to the same symbol ends at the same place, and one to a chunk at
         // another.
         let again = json!({"_from": format!("codebase_symbols/{symbol}")});
-        assert_eq!(names.changes(&again).unwrap()["_from"], to);
+        assert_eq!(names.cleaned(&again).unwrap()["_from"], to);
         let chunk = json!({"_to": format!("codebase_chunks/{}", chunk_key(&key, 0))});
-        assert_ne!(names.changes(&chunk).unwrap()["_to"], to);
+        assert_ne!(names.cleaned(&chunk).unwrap()["_to"], to);
         // Each call makes its own ones, so nobody can compute them.
         let (mut other, _) = names_of("salary/main.py");
-        assert_ne!(other.changes(&again).unwrap()["_from"], to);
+        assert_ne!(other.cleaned(&again).unwrap()["_from"], to);
         // A file whose place begins in the same way.
         let near = scoped_file_key(&"0a".repeat(16), "salary/main.py2");
-        assert_eq!(names.changes(&json!({"_to": near})), None);
+        assert_eq!(names.cleaned(&json!({"_to": near})), None);
     }
 
+    /// `keys::compliance_edge_key` cuts the key of the end, so the whole key of the file is
+    /// not in it, and the start of its place is.
     #[test]
-    fn a_log_checks_as_whole_after_a_name_went() {
-        let (mut names, key) = names_of("salary.py");
-        let targets = [
-            "documents/a".to_owned(),
-            format!("codebase_files/{key}"),
-            "documents/b".to_owned(),
-        ];
-        let mut before = String::new();
-        let mut events = Vec::new();
-        for (n, target) in targets.iter().enumerate() {
-            let mut event = json!({"_key": n.to_string(), "_rev": "r", "sequence": n + 1,
-                "request": {"target": target}, "request_hash": "h", "previous_hash": before});
-            before = event_hash(&event);
-            event["event_hash"] = json!(before);
-            events.push(event);
-        }
-        let mut last: Option<String> = None;
-        let mut before = json!("");
-        for (n, event) in events.iter().enumerate() {
-            let changes = sealed(event, last.as_deref(), &mut names);
-            assert_eq!(changes.is_some(), n > 0);
-            let new = with(event, &changes.unwrap_or_default());
-            if n > 0 {
-                last = new["event_hash"].as_str().map(String::from);
-            }
-            assert_eq!(new["names_removed"] == true, n == 1);
-            assert_eq!(new["previous_hash"], before);
-            assert_eq!(new["event_hash"], event_hash(&new));
+    fn a_link_whose_own_key_was_cut_from_its_end_gets_another_one() {
+        let (mut names, key) = names_of("salary/raise 2026.py");
+        let symbol = symbol_key(&key, "next", 3);
+        for (collection, end) in [("codebase_files", &key), ("codebase_symbols", &symbol)] {
+            let own = compliance_edge_key(collection, end, "CS_01");
+            assert!(own.contains("f2_salary") && !own.contains(&key), "{own}");
+            let link = json!({"_key": own, "_from": format!("{collection}/{end}"),
+                "_to": "smell_specs/CS_01", "summary": "kept"});
+            let new = names.cleaned(&link).unwrap();
             assert!(!new.to_string().contains("salary"), "{new}");
-            // So a request that is sent again is still known.
-            assert_eq!(new["request_hash"], "h");
-            before = new["event_hash"].clone();
+            let hash = own.rsplit("__").next().unwrap();
+            assert!(!new.to_string().contains(hash), "{new}");
+            assert_eq!(
+                (&new["_to"], &new["summary"]),
+                (&link["_to"], &link["summary"])
+            );
+            // An entry of a workspace that points at the link follows it.
+            let entry = json!({"target": format!("compliance_edges/{own}")});
+            let moved = names.cleaned(&entry).unwrap();
+            let id = format!("compliance_edges/{}", new["_key"].as_str().unwrap());
+            assert_eq!(moved["target"], id);
         }
+        // Keys that somebody chose, and that say nothing of the file.
+        for own in ["f2_x", "mine", "f2_"] {
+            let link = json!({"_key": own, "_to": format!("codebase_files/{key}")});
+            assert_eq!(names.cleaned(&link).unwrap()["_key"], own);
+        }
+    }
+
+    /// A name can be in the name of a field, at any depth. The old field goes.
+    #[test]
+    fn a_field_that_is_named_by_a_file_gets_another_name() {
+        let (mut names, key) = names_of("salary.py");
+        let row = json!({"_key": "k", &*key: 1, "attrs": {&*key: {"a": 2}}});
+        let new = names.cleaned(&row).unwrap();
+        assert!(!new.to_string().contains("salary"), "{new}");
+        assert_eq!(new.as_object().unwrap().len(), 3);
+        assert_eq!(names.cleaned(&new), None);
+    }
+
+    /// A row that a pass did not change would be found for ever.
+    #[tokio::test]
+    async fn a_row_that_stays_as_it_is_ends_with_an_error() {
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        let step = || Reply::page(json!({"result": {"id": "1", "status": "running"}}));
+        let found = || page(json!(["a"]));
+        let ended = Reply::page(json!({"result": {"id": "1", "status": "committed"}}));
+        let answers = vec![found(), step(), page(json!([])), ended, found()];
+        let mock = Mock::new(answers).await;
+        let (mut names, _) = names_of("salary.py");
+        let error = clean_collection(&mock.pool, "cites", &mut names).await;
+        assert!(matches!(error, Err(HandlerError::Conflict(_))), "{error:?}");
     }
 
     /// A document has a random key, and a short text would be in every row.
