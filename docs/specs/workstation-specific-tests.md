@@ -52,6 +52,10 @@ are visible skips outside strict mode and failures under `ARANGO_TESTS=1`. The
 runner also proves the missing-socket failure path. Vector-index unavailability
 is a strict failure, not a passing skip.
 
+A failed stage does not end the run: the next stages still run, and the runner then
+fails with the names of all that failed. A stage that runs out of time does end it,
+because the server may still be busy with it.
+
 Server caches and thread counts are capped. Local server/test commands have one
 CPU affinity, reduced priority, an 8 GiB address-space ceiling, and timeouts. The
 CI server container additionally has a 1 GiB memory ceiling, PID limit, read-only
