@@ -28,6 +28,7 @@ use hades_core::db::ArangoPool;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::keys;
 use hades_core::db::vector_index;
+use hades_core::home::{HOME_SOURCE, reading::Recorded};
 use hades_core::persephone::embedding::EmbeddingClient;
 use hades_core::persephone::extraction::ExtractionClient;
 use hades_core::pipeline::{Pipeline, PipelineConfig, PipelineError};
@@ -983,8 +984,11 @@ async fn ingest_file(
 
 // ── Documents under a given key ──────────────────────────────────────────
 
-/// Where a document that is read through a home map says it comes from (g13).
-pub(crate) const HOME_MAP: &str = "home_map";
+/// The collections of the home map's documents, whatever the process has for its
+/// default: the edge of a file names them (g13).
+fn keyed_profile() -> &'static CollectionProfile {
+    CollectionProfile::find_by_metadata("documents").expect("the default profile is compiled in")
+}
 
 /// A document whose key is given, and the file to read. The key belongs to one file
 /// for good, so nothing is derived from the path and nothing is compared with it.
@@ -1002,6 +1006,8 @@ pub(crate) struct KeyedResult {
     pub hash: Option<String>,
     /// The stored document has these bytes already.
     pub unchanged: bool,
+    /// What the caller's `on_done` recorded of it.
+    pub recorded: Option<Recorded>,
     pub error: Option<KeyedError>,
 }
 
@@ -1014,7 +1020,7 @@ pub(crate) struct KeyedError {
 }
 
 impl KeyedError {
-    fn new(reason: &'static str, detail: impl ToString) -> Self {
+    pub fn new(reason: &'static str, detail: impl ToString) -> Self {
         Self {
             reason,
             detail: detail.to_string(),
@@ -1046,11 +1052,15 @@ pub(crate) struct KeyedIngest {
 }
 
 impl KeyedIngest {
+    pub fn pool(&self) -> &ArangoPool {
+        &self.db
+    }
+
     pub async fn connect(config: &HadesConfig, force: bool) -> Result<Self> {
         let db = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
-        let profile = CollectionProfile::default_profile();
+        let profile = keyed_profile();
         let task = determine_embed_task(None, profile);
-        let origin = Some(HOME_MAP);
+        let origin = Some(HOME_SOURCE);
         let (pipeline, chunker) = connect(config, &db, profile, task, force, origin).await?;
         Ok(Self {
             db,
@@ -1063,7 +1073,7 @@ impl KeyedIngest {
     /// Read these documents. `on_done` runs after each one, and what it gives back is
     /// that document's result (g13).
     pub async fn run<F, Fut>(
-        self,
+        &self,
         documents: Vec<KeyedDocument>,
         force: bool,
         on_done: F,
@@ -1077,41 +1087,48 @@ impl KeyedIngest {
         let items = documents.into_iter().map(|one| (one.key, one.path));
         let done = Arc::new(Mutex::new(HashMap::new()));
         let (all, on_done) = (done.clone(), Arc::new(on_done));
-        let (db, pipeline, chunker) = (self.db, self.pipeline, self.chunker);
-        BatchProcessor::new(self.batch)
-            .process(items.collect(), move |key, path| {
-                let (db, pipeline, chunker) = (db.clone(), pipeline.clone(), chunker.clone());
-                let (all, on_done) = (all.clone(), on_done.clone());
-                async move {
-                    let read = ingest_keyed(&pipeline, &chunker, &db, &key, &path, force).await;
-                    let (hash, unchanged, error) = match read {
-                        Ok((hash, unchanged)) => (Some(hash), unchanged, None),
-                        Err(error) => (None, false, Some(error)),
-                    };
-                    let result = on_done(KeyedResult {
-                        key: key.clone(),
-                        hash,
-                        unchanged,
-                        error,
-                    })
-                    .await;
-                    let failed = result.error.as_ref().map(|error| error.reason);
-                    all.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(key, result);
-                    match failed {
-                        // The text goes into the result alone: it can hold a path.
-                        Some(reason) => bail!("{reason}"),
-                        None => Ok(Value::Null),
-                    }
+        let (db, pipeline, chunker) =
+            (self.db.clone(), self.pipeline.clone(), self.chunker.clone());
+        BatchProcessor::new(BatchProcessorConfig {
+            rate_limiter: self.batch.rate_limiter.clone(),
+            state_file: None,
+            ..self.batch
+        })
+        .process(items.collect(), move |key, path| {
+            let (db, pipeline, chunker) = (db.clone(), pipeline.clone(), chunker.clone());
+            let (all, on_done) = (all.clone(), on_done.clone());
+            async move {
+                let read = ingest_keyed(&pipeline, &chunker, &db, &key, &path, force).await;
+                let (hash, unchanged, error) = match read {
+                    Ok((hash, unchanged)) => (Some(hash), unchanged, None),
+                    Err(error) => (None, false, Some(error)),
+                };
+                let result = on_done(KeyedResult {
+                    key: key.clone(),
+                    hash,
+                    unchanged,
+                    recorded: None,
+                    error,
+                })
+                .await;
+                let failed = result.error.as_ref().map(|error| error.reason);
+                all.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, result);
+                match failed {
+                    // The text goes into the result alone: it can hold a path.
+                    Some(reason) => bail!("{reason}"),
+                    None => Ok(Value::Null),
                 }
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("batch processing error: {e}"))?;
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("batch processing error: {e}"))?;
         let mut done = std::mem::take(&mut *done.lock().unwrap_or_else(PoisonError::into_inner));
         let ended = |key: String| KeyedResult {
             hash: None,
             unchanged: false,
+            recorded: None,
             error: Some(KeyedError::new(
                 "store",
                 "the read of this file ended early",
@@ -1135,7 +1152,7 @@ async fn ingest_keyed(
     path: &Path,
     force: bool,
 ) -> std::result::Result<(String, bool), KeyedError> {
-    let profile = CollectionProfile::default_profile();
+    let profile = keyed_profile();
     let hash_of = || async {
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || file_content_hash(&path))
@@ -1151,7 +1168,7 @@ async fn ingest_keyed(
         Err(error) => return Err(KeyedError::new("store", error)),
     };
     // A row that a home read did not make is somebody else's, whatever its key is.
-    if !stored.is_null() && stored["source"] != HOME_MAP {
+    if !stored.is_null() && stored["source"] != HOME_SOURCE {
         return Err(KeyedError::new(
             "store",
             "a document that was not read through the home map has this file's key",
@@ -1179,7 +1196,7 @@ async fn ingest_keyed(
 /// file moves and the document stays, so its place comes from the map.
 fn keyed_metadata(hash: &str) -> Value {
     json!({
-        "source": HOME_MAP,
+        "source": HOME_SOURCE,
         "content_hash": hash,
         "ingested_at": chrono::Utc::now().to_rfc3339(),
         "status": "PROCESSED",

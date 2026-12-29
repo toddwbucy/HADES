@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 use super::files::UserFiles;
+use super::links::{Leaving, TakenOut, take_out};
 use super::put::{clear_lost_stamps, sweep_within};
 use super::{COLLECTION_NOT_FOUND, revision};
 use crate::db::{ArangoError, ArangoPool};
@@ -177,8 +178,9 @@ async fn tries(
     }
 }
 
-/// One comparison: remove the copies that no choice covers, and take the stamps off
-/// the rows whose copy is not there.
+/// One comparison: remove the copies that no choice covers, take the stamps off the
+/// rows whose copy is not there, and remove the readings that the user's settings took
+/// back (g13 step 3).
 ///
 /// A database without a map, or with one that was never written, is in doubt: it can
 /// be one that is only being restored. Then nothing is done. The same holds for all
@@ -215,8 +217,26 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
              files. The next upload sends them again. Is the disk of that folder mounted?"
         );
     }
+    // What the user's settings took back, and could not be removed at once.
+    let mut out = TakenOut::default();
+    let taken = take_out(pool, Some(files), None, Leaving::AllMarked, None, &mut out).await;
+    if out.readings > 0 {
+        tracing::info!(
+            out.readings,
+            out.links_cut,
+            "removed readings of files that were made private or closed"
+        );
+    }
     swept?;
-    stamps
+    stamps?;
+    taken?;
+    if out.finished {
+        Ok(())
+    } else {
+        Err(HandlerError::Conflict(
+            "a read of this user runs, and can still store what is to go".into(),
+        ))
+    }
 }
 
 /// Whether a task runs for this folder.
@@ -351,11 +371,12 @@ mod tests {
             page(vec![Value::Null]),
             page(vec![stamped(1, 5), stamped(3, 5), stamped(4, 5)]),
             page(vec![json!(2)]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
         assert!(holds(&files, 1) && !holds(&files, 2) && holds(&files, 3));
-        let sent = queries(&mut mock, 8).await;
+        let sent = queries(&mut mock, 9).await;
         assert_eq!(sent[5]["bindVars"]["keys"], json!([key(2)]));
         assert_eq!(sent[6]["bindVars"], json!({"after": ""}));
         // Only the rows whose copy is not there, and only as they were read.
@@ -378,10 +399,11 @@ mod tests {
             at_revision(4),
             page(vec![stamped(1, 5)]),
             page(vec![json!(1)]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
-        let sent = queries(&mut mock, 3).await;
+        let sent = queries(&mut mock, 4).await;
         assert_eq!(sent[2]["bindVars"]["keys"], json!([key(1)]));
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }

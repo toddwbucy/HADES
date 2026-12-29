@@ -142,7 +142,7 @@ pub async fn put(pool: &ArangoPool, params: PutParams) -> Result<Value, HandlerE
 
 /// Refuse a folder that belongs to another database than `pool`. No row there
 /// knows its copies, so a sweep would remove every one of them.
-fn paired(pool: &ArangoPool, files: &UserFiles) -> Result<(), HandlerError> {
+pub(super) fn paired(pool: &ArangoPool, files: &UserFiles) -> Result<(), HandlerError> {
     if files.belongs_to(pool.database()) {
         return Ok(());
     }

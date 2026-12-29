@@ -26,6 +26,10 @@ pub struct HadesConfig {
     /// Not a worker marker; ordinary configuration cannot populate this guard.
     #[serde(skip)]
     pub ingest_binding: Option<crate::ingest_jobs::Binding>,
+    /// What the child of a home read is to read (g13 step 3). Like the field above,
+    /// only a sealed worker envelope sets it.
+    #[serde(skip)]
+    pub home_read: Option<crate::home::HomeRead>,
     pub chunking: crate::chunking::prechunk::ChunkingPolicy,
     pub database: DatabaseConfig,
     pub embedding: EmbeddingConfig,

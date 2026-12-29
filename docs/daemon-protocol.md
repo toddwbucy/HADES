@@ -268,6 +268,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
+| `READ_REFUSED`         | A read of the chosen files was not started. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -1178,7 +1179,7 @@ A `caller` in `params` is a field that is not listed, so it is refused.
 | `add`    | `key`, `parent`, `name`, `node` | Makes a row in the folder `parent`. A key that is already in the map at that place with that kind changes nothing, also when its row is gone: the row stays gone |
 | `move`   | `key`, `parent`, `name` | Gives a present row another folder, another name or both. The key stays, and what is below a folder moves with it. The place it already has changes nothing |
 | `change` | `key`, `node` | Replaces what was seen of a present row. The values it already has change nothing |
-| `gone`   | `key` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing |
+| `gone`   | `key`, `reason` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing. `reason` can be left out. It is `private` or `closed` when the user's own settings take the row off, and then the row and all that was read from it go |
 | `back`   | `key`, `node` | Returns a gone row to its last place. A present row changes nothing |
 
 `key` is 32 characters of `0-9` and `a-f`, chosen by the client. `parent` is a
@@ -1218,6 +1219,29 @@ What follows from an op:
   could be removed in time, the batch stands and the reply also has `"copies_left":
   true`. The daemon then tries again in the background, up to five times within
   about seven hours, and after its next start.
+- A `gone` op with a `reason` removes the row in every state, also one that was gone
+  already, so its name is in the database no more. A folder must hold no rows at all
+  then, so what is below it goes first, the rows that are gone too. After the batch is
+  stored, the copy of the file goes whatever the choices say, and so does what was read
+  from it: the document or code row with its chunks, vectors, pictures, symbols and
+  code relations, and the edge that led to it (g13 step 3). An op without a reason
+  keeps what was read. The daemon cannot tell a deleted file from one that was made
+  private, so the caller says it.
+- A link that a person or an agent made to such a reading does not hold it back. The
+  link stays, ends at nothing, and is counted.
+
+A batch with a reason has `withheld` in its reply:
+
+```json
+{"revision": 5, "applied": {"gone": 3}, "unchanged": 0, "withheld": {"rows": 4, "readings": 2, "links_cut": 1}}
+```
+
+`rows` counts all rows that went for a reason. `applied.gone` counts of them those
+that were on the map until now. `readings` counts the files whose reading is out, and
+`links_cut` the links that ended there. When not everything could be removed in time,
+or a read of the user's files runs, the batch stands and the reply also has
+`"readings_left": true`. The rest has its mark in the database. It is removed at the
+end of that read, at the start of the next one, and by the tries for `copies_left`.
 
 ```json
 {"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
@@ -1277,6 +1301,7 @@ checked:
 | `move` | `a folder cannot move into itself` |
 | `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |
 | `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
+| `gone` with a `reason` | `folder {key} still holds rows` |
 
 At most two batches are applied at once in the daemon, for all clients and all
 databases together. A call takes its turn once it has the locks of its database,

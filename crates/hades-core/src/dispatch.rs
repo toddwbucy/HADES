@@ -192,6 +192,16 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// `home::ingest` starts no read, for the named reason (g13 step 3).
+    ///
+    /// One stable code, `READ_REFUSED`. The message starts with the reason: `off`,
+    /// `model_bound`, `busy` or `unavailable`.
+    #[error("{reason}: {detail}")]
+    ReadRefused {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1910,6 +1920,12 @@ pub async fn dispatch(
 // ---------------------------------------------------------------------------
 // Native handlers
 // ---------------------------------------------------------------------------
+
+/// The handler behind `db.purge`, for the readings of the home map (g13 step 3): one
+/// document or code file with everything that was made from it.
+pub(crate) async fn purge_document(pool: &ArangoPool, id: &str) -> Result<Value, HandlerError> {
+    handlers::db_purge(pool, id).await
+}
 
 mod handlers {
     use serde_json::{Value, json};

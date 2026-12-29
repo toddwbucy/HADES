@@ -19,6 +19,21 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Reading the chosen files of a home map into the user's own database (g13 step 3).
+  One detached job reads the documents and the code of the kept copies, under keys of
+  the home map, so a file that is moved or renamed is not embedded again. Each file has
+  an edge from its row to what was read from it, and its state says whether that is
+  still what is on the disk. At most 20,000 files are read in one job and one job
+  runs for each user. A read of named files reads those alone. Code is read as text: no
+  build, no language server and no program of the project is started. A read that was
+  cut off is finished by the next one. New error code: `READ_REFUSED`.
+- `hades-viewer map` takes back what was read of a folder that the settings make private
+  or closed now (g13 step 3). It sends the keys of the rows with that reason, and the
+  backend removes their names, copies, text, chunks, vectors, symbols, edges and
+  pictures. A link that somebody made to such a reading stays and ends at nothing, and
+  the run says how many. A file that was only deleted keeps its reading. `gone` in
+  `home.apply` has the optional field `reason`, and the reply `withheld` and
+  `readings_left`. See `docs/daemon-protocol.md`.
 - Choosing what is read from the home folder, and taking the chosen files (g13 step
   2). The daemon command `home.choose` sets, removes and lists choices on folders and
   files, with file name patterns. `home.put` takes a chosen file in parts of at most

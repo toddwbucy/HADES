@@ -18,6 +18,7 @@ use serde_json::{Map as Fields, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::files::UserFiles;
+use super::links::{Leaving, TakenOut, take_out};
 use super::model::{ApplyParams, Node, Op};
 use super::put::{SWEEP_BUDGET, sweep_within};
 use super::reconcile::ReconcileLater;
@@ -27,7 +28,7 @@ use super::rules::{
 };
 use super::{
     APPLIES_AT_ONCE, APPLY_HELD_BYTES, APPLY_TURN_WAIT, CLOSED_REASONS, CONTAINS, FILES, FOLDERS,
-    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, Stop,
+    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, READING, ROOT_KEY, Stop,
     TIME_BYTES, in_transaction,
 };
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
@@ -36,6 +37,8 @@ use crate::dispatch::{HandlerError, REQUEST_DEADLINE};
 
 /// The collections a batch writes, and so the ones it locks.
 const WRITTEN: [&str; 3] = [FOLDERS, FILES, CONTAINS];
+/// Those of a batch with something that the user's settings take back (g13 step 3).
+const WRITTEN_WITH_READINGS: [&str; 4] = [FOLDERS, FILES, CONTAINS, READING];
 
 /// What the removal of copies leaves of a request's time, for the reply. Making
 /// and sending it takes milliseconds.
@@ -212,18 +215,25 @@ async fn apply_in_turn(
     }
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
-    let copies = params.files.map(|files| (files, gone_keys(&ops)));
+    let gone = gone_keys(&ops, false);
+    let withheld = gone_keys(&ops, true);
+    let files = params.files;
 
     // Armed before the commit. A batch whose outcome gets lost, and one whose request
     // is cut off, can be stored too, and its copies must not stay for that.
-    let later = copies
+    let later = files
         .as_ref()
-        .filter(|(_, gone)| !gone.is_empty())
-        .map(|(files, _)| ReconcileLater::new(pool, files));
+        .filter(|_| !gone.is_empty())
+        .map(|files| ReconcileLater::new(pool, files));
+    let written: &[&str] = if withheld.is_empty() {
+        &WRITTEN
+    } else {
+        &WRITTEN_WITH_READINGS
+    };
 
     let applied = in_transaction(
         pool,
-        &WRITTEN,
+        written,
         &[],
         "applying a batch to the home map",
         // A call that waits, for its locks or then for its turn, holds its parsed
@@ -247,22 +257,75 @@ async fn apply_in_turn(
         }
     };
     // The turn is free again: what follows holds little (see above).
-    if let (Some((files, gone)), Some(later)) = (copies, later) {
-        if remove_copies(pool, &files, &gone).await {
-            later.not_needed();
-        } else {
-            reply["copies_left"] = json!(true);
+    let start = tokio::time::Instant::now();
+    let budget = time_left();
+    let mut all_removed = true;
+    if let Some(files) = files.as_ref().filter(|_| !gone.is_empty())
+        && !remove_copies(pool, files, &gone, budget).await
+    {
+        reply["copies_left"] = json!(true);
+        all_removed = false;
+    }
+    if !withheld.is_empty() {
+        let budget = budget.saturating_sub(start.elapsed());
+        let out = remove_readings(pool, files.as_ref(), &withheld, budget).await;
+        reply["withheld"]["readings"] = json!(out.readings);
+        reply["withheld"]["links_cut"] = json!(out.links_cut);
+        if !out.finished {
+            reply["readings_left"] = json!(true);
+            all_removed = false;
         }
+    }
+    if let Some(later) = later
+        && all_removed
+    {
+        later.not_needed();
     }
     Ok(reply)
 }
 
-fn gone_keys(ops: &[Op]) -> Vec<String> {
+/// The keys that the batch takes off, or those of them that the user's settings do.
+fn gone_keys(ops: &[Op], only_withheld: bool) -> Vec<String> {
     let gone = ops.iter().filter_map(|op| match op {
-        Op::Gone { key } => Some(key.clone()),
+        Op::Gone { key, reason } if reason.is_some() || !only_withheld => Some(key.clone()),
         _ => None,
     });
     gone.collect()
+}
+
+/// What the removals after a commit may take. The batch is stored, so its request must
+/// not run out of time here, which would tell the caller that it failed. Outside the
+/// service there is no deadline.
+fn time_left() -> Duration {
+    REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .map_or(SWEEP_BUDGET, |left| {
+            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
+        })
+}
+
+/// Take the readings of files out of the graph that the batch marked (g13 step 3). As
+/// for the copies, the batch is stored whatever happens here, and what is left has its
+/// mark and is finished by [`ReconcileLater`] or by the next read.
+///
+/// Links that a person or an agent made to them do not hold them back: the user's own
+/// settings are the one promise of privacy, and the number of cut links is reported.
+async fn remove_readings(
+    pool: &ArangoPool,
+    files: Option<&UserFiles>,
+    keys: &[String],
+    budget: Duration,
+) -> TakenOut {
+    let mut out = TakenOut::default();
+    let marked = Leaving::Marked(keys);
+    let work = take_out(pool, files, None, marked, Some(budget), &mut out);
+    let why = match tokio::time::timeout(budget, work).await {
+        Ok(Ok(())) => return out,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "it took too long".into(),
+    };
+    tracing::warn!(%why, "the readings of files that were made private were not all removed");
+    out
 }
 
 /// Remove the kept copies of files that a batch took off the map, once it is
@@ -273,14 +336,12 @@ fn gone_keys(ops: &[Op]) -> Vec<String> {
 /// slow disk or database is left behind when the time is up: a call that is cut
 /// off would tell the mapper that its batch failed. The text of the error names
 /// no path.
-async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) -> bool {
-    // The batch is stored. Its request must not run out of time here, which would
-    // tell the caller that it failed. Outside the service there is no deadline.
-    let budget = REQUEST_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-        .map_or(SWEEP_BUDGET, |left| {
-            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
-        });
+async fn remove_copies(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    gone: &[String],
+    budget: Duration,
+) -> bool {
     let sweep = sweep_within(pool, files, Some(gone), Some(budget));
     let why = match tokio::time::timeout(budget, sweep).await {
         Ok(Ok(swept)) if swept.finished => {
@@ -349,11 +410,25 @@ async fn run_batch(
 
     let mut applied = json!({"add": 0, "move": 0, "change": 0, "gone": 0, "back": 0});
     let mut unchanged = 0_u64;
+    let mut withheld = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let kind = op_name(op);
+        let was_gone = map.rows.get(op_key(op)).is_some_and(|row| !row.present());
         match map.step(op, &now) {
             Ok(true) => {
                 changed = true;
+                if let Op::Gone {
+                    key,
+                    reason: Some(_),
+                } = op
+                {
+                    withheld.push(key);
+                    // `gone` counts the rows that were present until now, so that a
+                    // caller can add up how many are.
+                    if was_gone {
+                        continue;
+                    }
+                }
                 applied[kind] = json!(applied[kind].as_u64().unwrap_or(0) + 1);
             }
             Ok(false) => unchanged += 1,
@@ -372,8 +447,22 @@ async fn run_batch(
             root.set("applied_by", json!(caller));
         }
         write(db, &stored, &map.rows).await?;
+        if !withheld.is_empty() {
+            // In the same transaction, so there is no moment at which the row is gone
+            // and nothing says that its reading must go.
+            let aql = format!(
+                "FOR e IN {READING} FILTER e._key IN @keys \
+                   UPDATE e WITH {{leaving: true}} IN {READING}"
+            );
+            let bind = json!({"keys": withheld});
+            query::query(db, &aql, Some(&bind), None, false, ExecutionTarget::Writer).await?;
+        }
     }
-    Ok(json!({"revision": current, "applied": applied, "unchanged": unchanged}))
+    let mut reply = json!({"revision": current, "applied": applied, "unchanged": unchanged});
+    if !withheld.is_empty() {
+        reply["withheld"] = json!({"rows": withheld.len()});
+    }
+    Ok(reply)
 }
 
 fn op_name(op: &Op) -> &'static str {
@@ -391,7 +480,7 @@ fn op_key(op: &Op) -> &str {
         Op::Add { key, .. }
         | Op::Move { key, .. }
         | Op::Change { key, .. }
-        | Op::Gone { key }
+        | Op::Gone { key, .. }
         | Op::Back { key, .. } => key,
     }
 }
@@ -754,7 +843,19 @@ impl Map {
                 }
                 self.put(key, Some(row));
             }
-            Op::Gone { .. } => {
+            Op::Gone {
+                reason: Some(_), ..
+            } => {
+                let Some(old) = self.rows.get(key) else {
+                    return Ok(false);
+                };
+                // No row stays for later here, present or gone: it holds the name.
+                if old.kind == Kind::Folder && self.inside(key).rows > 0 {
+                    return Err(format!("folder {key} still holds rows"));
+                }
+                self.put(key, None);
+            }
+            Op::Gone { reason: None, .. } => {
                 let Some(old) = self.rows.get(key).filter(|row| row.present()) else {
                     return Ok(false);
                 };
@@ -1036,7 +1137,7 @@ async fn read_around(
                     closing.insert(key.as_str());
                 }
             }
-            Op::Gone { key } => {
+            Op::Gone { key, .. } => {
                 if is_folder(key) {
                     closing.insert(key.as_str());
                 }
@@ -1323,6 +1424,7 @@ mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::transaction;
+    use crate::home::model::Withheld;
 
     const NOW: &str = "2026-12-24T10:11:12.123456789Z";
     const LATER: &str = "2026-12-24T10:11:13.000000000Z";
@@ -1370,7 +1472,58 @@ mod tests {
     }
 
     fn gone(n: u32) -> Op {
-        Op::Gone { key: key(n) }
+        Op::Gone {
+            key: key(n),
+            reason: None,
+        }
+    }
+
+    fn withheld(n: u32) -> Op {
+        Op::Gone {
+            key: key(n),
+            reason: Some(Withheld::Private),
+        }
+    }
+
+    /// What the user makes private leaves no row, whatever was read of it and also
+    /// when the disk lost it before: a row holds the name (g13 step 3).
+    #[test]
+    fn what_is_withheld_leaves_no_row() {
+        let ops = [
+            add(1, "root", "Work", folder(None)),
+            add(2, &key(1), "a.md", file(5)),
+            add(3, &key(1), "b.md", file(5)),
+        ];
+        let mut map = map(&ops);
+        for n in [2, 3] {
+            let row = map.rows.get_mut(&key(n)).unwrap();
+            row.set("state", json!("current"));
+        }
+        // A deleted file that was read keeps its row.
+        assert_eq!(map.step(&gone(2), NOW), Ok(true));
+        assert!(map.rows.contains_key(&key(2)));
+
+        let refused = map.step(&withheld(1), NOW).unwrap_err();
+        assert_eq!(refused, format!("folder {} still holds rows", key(1)));
+        assert_eq!(map.step(&withheld(3), NOW), Ok(true));
+        // A row that is gone and stays is a row that holds a name too.
+        assert!(map.step(&withheld(1), NOW).is_err());
+        assert_eq!(map.step(&withheld(2), NOW), Ok(true));
+        assert_eq!(map.step(&withheld(1), NOW), Ok(true));
+        assert_eq!(map.step(&withheld(1), NOW), Ok(false));
+        assert_eq!(map.rows.keys().collect::<Vec<_>>(), ["root"]);
+    }
+
+    /// Only the two reasons are known, and an op without one is sent as before.
+    #[test]
+    fn a_reason_is_private_or_closed() {
+        let op = |reason: Value| json!({"op": "gone", "key": key(1), "reason": reason});
+        for reason in ["private", "closed"] {
+            let read: Op = serde_json::from_value(op(json!(reason))).unwrap();
+            assert_eq!(json!(read), op(json!(reason)));
+        }
+        assert!(serde_json::from_value::<Op>(op(json!("deleted"))).is_err());
+        assert_eq!(json!(gone(1)), json!({"op": "gone", "key": key(1)}));
     }
 
     /// A map with the root and what `ops` add, every op having applied.
@@ -1989,6 +2142,7 @@ mod tests {
             (
                 Op::Gone {
                     key: "0".repeat(33),
+                    reason: None,
                 },
                 KEY,
             ),
@@ -2515,7 +2669,10 @@ mod tests {
         };
         for (op, reason) in [
             (
-                Op::Gone { key: "root".into() },
+                Op::Gone {
+                    key: "root".into(),
+                    reason: None,
+                },
                 "the key is not 32 lowercase hex characters",
             ),
             (

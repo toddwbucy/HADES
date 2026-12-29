@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
@@ -187,7 +188,7 @@ impl MapKey {
 ///
 /// `max_file` is for the caller, which knows the file's size before it opens the
 /// folder. This module holds to the other two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLimits {
     pub max_file: u64,
     pub max_user: u64,
@@ -196,7 +197,10 @@ pub struct FileLimits {
 
 /// One user's folder. The fields are private: the transport makes it from a
 /// client entry.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// It is written and read as text for one purpose, the sealed snapshot of a read's
+/// child (g13 step 3). Every request type skips its field of this type.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserFiles {
     files_dir: PathBuf,
     database: String,
@@ -409,7 +413,7 @@ impl UserFiles {
 
     /// The path of [`user_folder`](Self::user_folder), for a program that is given
     /// one. This module and `view.rs` open nothing by it.
-    pub(super) fn user_path(&self) -> PathBuf {
+    pub(crate) fn user_path(&self) -> PathBuf {
         self.files_dir.join(&self.database)
     }
 

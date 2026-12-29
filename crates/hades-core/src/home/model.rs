@@ -38,6 +38,16 @@ pub enum Node {
     },
 }
 
+/// Why the user's own settings take something off the map (g13 step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withheld {
+    /// It is private: nothing of it may be known here, not even its name.
+    Private,
+    /// It is in a closed folder, of which only the name may be known.
+    Closed,
+}
+
 /// One change to the map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -59,6 +69,11 @@ pub enum Op {
     },
     Gone {
         key: String,
+        /// Left out when the thing is only not there any more. With it, what the
+        /// database holds of it goes: the row, and for a file its reading. That is
+        /// also so for a thing that is gone already (g13 step 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<Withheld>,
     },
     Back {
         key: String,
@@ -126,6 +141,26 @@ impl fmt::Debug for PutParams {
             .field("data_characters", &data)
             .finish_non_exhaustive()
     }
+}
+
+/// The most files that one read may name.
+pub const MAX_NAMED_FILES: usize = 20;
+
+/// The arguments of one `home_ingest` call (g13 step 3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestParams {
+    /// Count, and start and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// A time. A reading that was made before it is made again.
+    pub older_than: Option<String>,
+    /// 1 to [`MAX_NAMED_FILES`] row keys of `home_files`: read these and no other.
+    pub files: Option<Vec<String>>,
+    /// The caller's folder of kept copies, set by the service from the transport,
+    /// never read from a request. It has a name of its own, because `files` is taken.
+    #[serde(skip)]
+    pub user_files: Option<UserFiles>,
 }
 
 /// The arguments of one `home_list` call.

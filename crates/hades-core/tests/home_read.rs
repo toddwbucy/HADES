@@ -2,13 +2,17 @@
 //! fresh database per test (g13 step 3). Use a separate ArangoDB server;
 //! ARANGO_TESTS=1 makes prerequisites strict.
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 
+use hades_core::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud};
+use hades_core::dispatch::HandlerError;
 use hades_core::home::{
     self,
     choice::{Choice, Rule},
-    model::{ApplyParams, ChooseParams},
+    files::{FileLimits, UserFiles},
+    model::{ApplyParams, ChooseParams, IngestParams},
     reading::{self, NotRead, ReadPlan, Reading, Recorded, ToRead, Which},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -472,6 +476,426 @@ async fn a_gone_file_that_is_read_stays_gone() {
         // The map itself is untouched by all of it.
         assert_eq!(all(&pool, FOLDERS).await.len(), 4);
         assert_eq!(all(&pool, CONTAINS).await.len(), 7);
+    })
+    .await;
+}
+
+/// The user's folder for these databases, in a files dir of the test's own.
+fn user_files(pool: &ArangoPool) -> (tempfile::TempDir, UserFiles) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let limits = FileLimits {
+        max_file: 1 << 20,
+        max_user: 1 << 20,
+        reserve: 0,
+    };
+    let files = UserFiles::for_database(dir.path(), pool.database(), limits).unwrap();
+    (dir, files)
+}
+
+/// Ask for a read. A child that this starts is this test program with an option it
+/// does not know, so it ends at once and reads nothing.
+async fn ask(pool: &ArangoPool, files: &UserFiles, params: Value) -> Result<Value, HandlerError> {
+    let mut config = HadesConfig::default();
+    config.database.name = Some(pool.database().into());
+    let mut params: IngestParams = serde_json::from_value(params).unwrap();
+    params.user_files = Some(files.clone());
+    home::ingest(pool, &config, params).await
+}
+
+/// Every row of every collection of the user's.
+async fn dump(pool: &ArangoPool) -> Vec<(String, Vec<Value>)> {
+    let names = "FOR c IN COLLECTIONS() FILTER !STARTS_WITH(c.name, \"_\") \
+                   SORT c.name RETURN c.name";
+    let mut dump = Vec::new();
+    for name in rows(pool, names, json!({})).await {
+        let name = name.as_str().unwrap().to_owned();
+        let held = all(pool, &name).await;
+        dump.push((name, held));
+    }
+    dump
+}
+
+async fn jobs(pool: &ArangoPool) -> usize {
+    let there = "RETURN LENGTH(FOR c IN COLLECTIONS() FILTER c.name == \"hades_ingest_jobs\" \
+                   RETURN 1)";
+    if rows(pool, there, json!({})).await == [json!(0)] {
+        return 0;
+    }
+    all(pool, "hades_ingest_jobs").await.len()
+}
+
+#[tokio::test]
+async fn a_dry_run_writes_nothing() {
+    with_home("read_dry", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (dir, files) = user_files(&pool);
+        let before = dump(&pool).await;
+        let all_files = ask(&pool, &files, json!({"dry_run": true})).await.unwrap();
+        assert_eq!(all_files["counts"]["documents"], 1, "{all_files}");
+        assert_eq!(all_files["counts"]["code_files"], 2, "{all_files}");
+        assert_eq!(all_files["counts"]["complete"], true, "{all_files}");
+        assert!(all_files.get("not_read").is_none(), "{all_files}");
+        let params = json!({"dry_run": true, "files": [key(20), key(12)]});
+        let named = ask(&pool, &files, params).await.unwrap();
+        assert_eq!(named["counts"]["documents"], 1, "{named}");
+        assert_eq!(named["counts"]["code_files"], 0, "{named}");
+        assert_eq!(
+            named["not_read"],
+            json!([{"key": key(12), "reason": "unrouted"}])
+        );
+        assert_eq!(dump(&pool).await, before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_file_that_is_not_read_is_named() {
+    with_home("read_reasons", |pool| async move {
+        let mut link = file(12);
+        link["link"] = json!(true);
+        applied(
+            &pool,
+            vec![
+                add(1, "root", "Papers", folder(1, false)),
+                add(10, &key(1), "read.md", file(10)),
+                add(11, &key(1), "gone.md", file(11)),
+                add(12, &key(1), "link.md", link),
+                add(13, &key(1), "data.xyz", file(13)),
+                add(14, &key(1), "new.md", file(14)),
+                add(15, &key(1), "current.md", file(15)),
+                add(16, "root", "other.md", file(16)),
+            ],
+        )
+        .await;
+        choose(&pool, &[&key(1)]).await;
+        kept(&pool, [10, 11, 15]).await;
+        for n in [11, 15] {
+            read(&pool, document(n, n)).await;
+        }
+        applied(&pool, vec![json!({"op": "gone", "key": key(11)})]).await;
+        let (_dir, files) = user_files(&pool);
+        let asked: Vec<String> = [99, 11, 16, 12, 13, 14, 15, 10].map(key).to_vec();
+        let reply = ask(&pool, &files, json!({"files": asked})).await.unwrap();
+        assert!(reply["job_id"].is_string(), "{reply}");
+        let not = |n, reason| json!({"key": key(n), "reason": reason});
+        assert_eq!(
+            reply["not_read"],
+            json!([
+                not(99, "not_mapped"),
+                not(11, "gone"),
+                not(16, "not_chosen"),
+                not(12, "not_taken"),
+                not(13, "unrouted"),
+                not(14, "needs_bytes"),
+                not(15, "current"),
+            ])
+        );
+        let job = get(
+            &pool,
+            "hades_ingest_jobs",
+            reply["job_id"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(job["files"], json!([key(10)]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn nothing_to_read_starts_no_job() {
+    with_home("read_nothing", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        read(&pool, document(20, 20)).await;
+        let (_dir, files) = user_files(&pool);
+        // Also while another read runs, which this one does not have to wait for.
+        let running = files.read_lock().unwrap().expect("nothing reads");
+        let named = json!({"files": [key(20)]});
+        let reply = ask(&pool, &files, named.clone()).await.unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "job_id": null, "status": "nothing_to_read", "database": pool.database(),
+                "not_read": [{"key": key(20), "reason": "current"}],
+            })
+        );
+        assert_eq!(jobs(&pool).await, 0);
+        let refused = ask(&pool, &files, json!({})).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "busy: a read of this user's chosen files is running"
+        );
+        assert_eq!(jobs(&pool).await, 0);
+        drop(running);
+
+        // With a time, a reading that is older is made again.
+        let mut again = named;
+        again["older_than"] = json!("2999-01-01T00:00:00.000000000Z");
+        let reply = ask(&pool, &files, again).await.unwrap();
+        assert!(reply["job_id"].is_string(), "{reply}");
+        assert_eq!(reply["not_read"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_counts_name_100_extensions_and_other() {
+    with_home("read_extensions", |pool| async move {
+        let mut ops = vec![add(1, "root", "app", folder(1, true))];
+        for n in 0..103 {
+            ops.push(add(100 + n, &key(1), &format!("f.x{n:03}"), file(100 + n)));
+        }
+        applied(&pool, ops).await;
+        choose(&pool, &[&key(1)]).await;
+        let (_dir, files) = user_files(&pool);
+        let reply = ask(&pool, &files, json!({"dry_run": true})).await.unwrap();
+        let unrouted = reply["counts"]["unrouted"].as_object().unwrap();
+        assert_eq!(unrouted.len(), 101, "{reply}");
+        let told: u64 = unrouted.values().map(|n| n.as_u64().unwrap()).sum();
+        assert_eq!((told, &unrouted["other"]), (103, &json!(3)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dead_read_is_closed_and_does_not_block() {
+    with_home("read_dead", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let dead = "0d".repeat(16);
+        let row = json!({
+            "_key": dead, "kind": "home", "status": "running", "owner_instance": "another",
+            "database": pool.database(),
+        });
+        crud::create_collection(&pool, "hades_ingest_jobs", Some(2))
+            .await
+            .unwrap();
+        crud::insert_document(&pool, "hades_ingest_jobs", &row)
+            .await
+            .unwrap();
+        drop(files.open_view(&dead).unwrap());
+        let user = files.home().parent().unwrap().to_owned();
+        let trees = || std::fs::read_dir(&user).unwrap().count();
+        assert_eq!(trees(), 1);
+        let reply = ask(&pool, &files, json!({})).await.unwrap();
+        assert!(reply["job_id"].is_string(), "{reply}");
+        let closed = get(&pool, "hades_ingest_jobs", &dead).await;
+        assert_eq!(closed["status"], "failed", "{closed}");
+        assert_eq!(trees(), 0);
+        assert_eq!(jobs(&pool).await, 2);
+    })
+    .await;
+}
+
+// What the user's settings take back
+
+/// Send a batch with the user's folder, as the endpoint does.
+async fn sent(pool: &ArangoPool, files: &UserFiles, ops: Vec<Value>) -> Value {
+    let revision = home::revision(pool).await.unwrap();
+    let mut params: ApplyParams =
+        serde_json::from_value(json!({"revision": revision, "ops": ops})).unwrap();
+    params.files = Some(files.clone());
+    home::apply(pool, params).await.unwrap()
+}
+
+fn taken_back(n: u32) -> Value {
+    json!({"op": "gone", "key": key(n), "reason": "private"})
+}
+
+/// The document and the code file as the pipelines leave them, with their parts, and
+/// a document of somebody else.
+async fn store_with_parts(pool: &ArangoPool) -> String {
+    let code_id = code(10, 10, 1, &["main.py"]).to;
+    let code_key = code_id.split_once('/').unwrap().1.to_owned();
+    for (collection, row) in [
+        ("documents", json!({"_key": key(20), "source": "home_map"})),
+        ("documents", json!({"_key": "paper", "title": "Mine"})),
+        (
+            "codebase_files",
+            json!({"_key": code_key, "ingest_root": key(1), "home_file": key(10)}),
+        ),
+        (
+            "chunks",
+            json!({"_key": "c20", "parent_key": key(20), "text": "secret"}),
+        ),
+        (
+            "chunks",
+            json!({"_key": "c_paper", "parent_key": "paper", "text": "mine"}),
+        ),
+        (
+            "embeddings",
+            json!({"_key": "e20", "parent_key": key(20), "chunk_key": "c20"}),
+        ),
+        (
+            "codebase_symbols",
+            json!({"_key": "s10", "file_key": code_key}),
+        ),
+        (
+            "codebase_chunks",
+            json!({"_key": "k10", "file_key": code_key}),
+        ),
+        (
+            "codebase_embeddings",
+            json!({"_key": "v10", "file_key": code_key, "chunk_key": "k10"}),
+        ),
+    ] {
+        let kind = crud::create_collection(pool, collection, Some(2)).await;
+        drop(kind);
+        crud::insert_documents(pool, collection, &[row], true)
+            .await
+            .unwrap();
+    }
+    crud::create_collection(pool, "cites", Some(3))
+        .await
+        .unwrap();
+    let links = [
+        json!({"_key": "to_document", "_from": "documents/paper", "_to": format!("documents/{}", key(20))}),
+        json!({"_key": "to_symbol", "_from": "documents/paper", "_to": "codebase_symbols/s10"}),
+        json!({"_key": "elsewhere", "_from": "documents/paper", "_to": "documents/paper"}),
+    ];
+    crud::insert_documents(pool, "cites", &links, false)
+        .await
+        .unwrap();
+    code_id
+}
+
+/// The rows and readings of `app` (1) and `Papers` (3), one of them deleted before.
+async fn read_with_parts(pool: &ArangoPool) -> String {
+    home_with_code_and_papers(pool).await;
+    for one in [document(20, 20), code(10, 10, 1, &["main.py"])] {
+        assert!(
+            reading::intend(pool, std::slice::from_ref(&one))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store(pool, &one.to).await;
+        reading::record(pool, one).await.unwrap();
+    }
+    store_with_parts(pool).await
+}
+
+#[tokio::test]
+async fn what_the_settings_take_back_leaves_no_row_and_no_text() {
+    with_home("read_private", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        // Deleted first: the reading stays, and so does the name.
+        let gone = json!({"op": "gone", "key": key(20)});
+        let reply = sent(&pool, &files, vec![gone]).await;
+        assert!(reply.get("withheld").is_none(), "{reply}");
+        assert_eq!(state(&pool, 20).await, "gone");
+        assert_ne!(get(&pool, "documents", &key(20)).await, Value::Null);
+
+        let ops = [20, 3, 10, 11, 2, 12, 1].map(taken_back).to_vec();
+        let reply = sent(&pool, &files, ops).await;
+        assert_eq!(
+            reply["withheld"],
+            json!({"rows": 7, "readings": 2, "links_cut": 2})
+        );
+        // The one that was gone before is not counted as going now.
+        assert_eq!(reply["applied"]["gone"], 6, "{reply}");
+        assert!(reply.get("readings_left").is_none(), "{reply}");
+
+        assert!(all(&pool, FILES).await.is_empty());
+        assert!(all(&pool, READING).await.is_empty());
+        assert!(all(&pool, CONTAINS).await.is_empty());
+        for collection in [
+            "embeddings",
+            "codebase_files",
+            "codebase_symbols",
+            "codebase_chunks",
+            "codebase_embeddings",
+        ] {
+            assert!(all(&pool, collection).await.is_empty(), "{collection}");
+        }
+        let left = |rows: Vec<Value>| -> Vec<Value> {
+            rows.into_iter().map(|row| row["_key"].clone()).collect()
+        };
+        // Somebody's own rows, and the links that were made by hand.
+        assert_eq!(left(all(&pool, "documents").await), ["paper"]);
+        assert_eq!(left(all(&pool, "chunks").await), ["c_paper"]);
+        assert_eq!(all(&pool, "cites").await.len(), 3);
+        for (name, rows) in dump(&pool).await {
+            let text = json!(rows).to_string();
+            for hidden in ["Papers", "main.py", "a.md", "secret"] {
+                assert!(!text.contains(hidden), "{name}: {text}");
+            }
+            if name != "cites" {
+                assert!(!text.contains(&code_id), "{name}: {text}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reading_that_is_taken_back_during_a_read_goes_when_the_read_ends() {
+    with_home("read_private_busy", |pool| async move {
+        read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let running = files.read_lock().unwrap().expect("nothing reads");
+        let reply = sent(&pool, &files, vec![taken_back(20)]).await;
+        assert_eq!(reply["withheld"]["readings"], 1, "{reply}");
+        assert_eq!(reply["readings_left"], true, "{reply}");
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        // The edge stays with its mark, because the read may store the file once more.
+        let edge = get(&pool, READING, &key(20)).await;
+        assert_eq!(edge["leaving"], true, "{edge}");
+        crud::insert_documents(
+            &pool,
+            "documents",
+            &[json!({"_key": key(20), "source": "home_map"})],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(home::reconcile_for_test(&pool, &files).await.is_err());
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        drop(running);
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert_eq!(get(&pool, READING, &key(20)).await, Value::Null);
+        // The other file's reading is as it was.
+        assert_eq!(all(&pool, "codebase_symbols").await.len(), 1);
+        assert_eq!(all(&pool, READING).await.len(), 1);
+    })
+    .await;
+}
+
+/// An edge can be put there by hand. What it ends at goes only when that row says
+/// itself that it was read from this file.
+#[tokio::test]
+async fn a_row_that_is_not_of_this_map_is_never_removed() {
+    with_home("read_foreign", |pool| async move {
+        read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let foreign = [
+            json!({"_key": "ingested", "ingest_root": "/srv/tree", "path": "main.py"}),
+            json!({"_key": "of_another", "ingest_root": key(1), "home_file": key(11)}),
+        ];
+        crud::insert_documents(&pool, "codebase_files", &foreign, false)
+            .await
+            .unwrap();
+        let aql = format!("UPDATE @key WITH {{_to: @to, old: @old}} IN {READING}");
+        let bind = json!({
+            "key": key(10), "to": "codebase_files/ingested",
+            "old": ["codebase_files/of_another", "documents/paper"],
+        });
+        rows(&pool, &aql, bind).await;
+        // This document was there before, and an ingest wrote it.
+        let aql = "UPDATE @key WITH {source: \"/srv/tree/a.md\"} IN documents";
+        rows(&pool, aql, json!({"key": key(20)})).await;
+        let before = all(&pool, "documents").await;
+
+        let reply = sent(&pool, &files, vec![taken_back(10), taken_back(20)]).await;
+        assert_eq!(
+            reply["withheld"],
+            json!({"rows": 2, "readings": 0, "links_cut": 0})
+        );
+        assert_eq!(all(&pool, "documents").await, before);
+        assert_eq!(all(&pool, "codebase_files").await.len(), 3);
+        assert_eq!(all(&pool, "chunks").await.len(), 2);
     })
     .await;
 }

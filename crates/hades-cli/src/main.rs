@@ -623,6 +623,24 @@ fn run() -> anyhow::Result<()> {
         } => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
+            // Only the daemon's sealed handoff sets it, and it names all there is to
+            // read (g13 step 3).
+            if let Some(read) = config.home_read.take() {
+                anyhow::ensure!(
+                    inputs.is_empty(),
+                    "a read of chosen files takes no input path"
+                );
+                return match rt.block_on(commands::home_read::run(&config, read)) {
+                    Err(error)
+                        if error
+                            .downcast_ref::<commands::ingest::IngestFailure>()
+                            .is_some() =>
+                    {
+                        process::exit(1)
+                    }
+                    done => done,
+                };
+            }
             let input_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
 
             // One directory means one tree, and a tree is ingested whole: the

@@ -844,6 +844,7 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::Conflict(_) => "CONFLICT",
         HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
         HandlerError::UploadRefused { .. } => "UPLOAD_REFUSED",
+        HandlerError::ReadRefused { .. } => "READ_REFUSED",
     }
 }
 

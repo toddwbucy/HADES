@@ -29,12 +29,17 @@ include!("fixtures/lsp_request_outcomes.rs");
 include!("fixtures/libclang_edge_ownership_outcomes.rs");
 include!("fixtures/drift_unparsed_outcomes.rs");
 include!("fixtures/provisioning_scope_outcomes.rs");
+include!("fixtures/home_read_outcomes.rs");
 
 struct Embedder {
     fail: Arc<AtomicBool>,
     models_calls: Arc<AtomicUsize>,
     fail_repeated_models: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
+    /// Hold only the requests with this word in a text.
+    hold_on: Arc<std::sync::Mutex<Option<String>>>,
+    /// Every text that was sent to be embedded.
+    texts: Arc<std::sync::Mutex<Vec<String>>>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     socket: PathBuf,
@@ -64,7 +69,10 @@ impl Embedder {
         let hold = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let hold_on = Arc::new(std::sync::Mutex::new(None::<String>));
+        let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hold_request = hold.clone();
+        let (held_word, seen_texts) = (hold_on.clone(), texts.clone());
         let entered_request = entered.clone();
         let release_request = release.clone();
         let app = Router::new()
@@ -82,11 +90,16 @@ impl Embedder {
             }))
             .route("/v1/embeddings", post(move |Json(body): Json<Value>| {
                 let fault = fault.clone();
+                let sent: Vec<String> = body["input"].as_array().into_iter().flatten()
+                    .filter_map(|text| text.as_str().map(String::from)).collect();
+                let held = held_word.lock().unwrap().as_ref()
+                    .is_some_and(|word| sent.iter().any(|text| text.contains(word)));
+                seen_texts.lock().unwrap().extend(sent);
                 let hold = hold_request.clone();
                 let entered = entered_request.clone();
                 let release = release_request.clone();
                 async move {
-                if hold.load(Ordering::SeqCst) {
+                if held || hold.load(Ordering::SeqCst) {
                     entered.notify_one();
                     release.notified().await;
                 }
@@ -120,6 +133,8 @@ impl Embedder {
             models_calls,
             fail_repeated_models,
             hold,
+            hold_on,
+            texts,
             entered,
             release,
             socket,

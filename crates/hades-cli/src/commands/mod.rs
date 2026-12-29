@@ -26,6 +26,7 @@ pub mod graph_embed_query;
 pub mod graph_embed_train;
 pub mod graph_embed_update;
 pub mod graphable;
+pub mod home_read;
 pub mod ingest;
 pub mod mcp_accounts;
 pub mod mcp_client_certs;

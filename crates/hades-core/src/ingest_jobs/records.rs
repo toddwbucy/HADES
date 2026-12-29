@@ -1,8 +1,11 @@
 //! Persisted phases and detached ownership of ingestion startup/completion.
-use super::{COLLECTION, Reservation, process::Process};
+use super::{COLLECTION, NotAdmitted, Reservation, process::Process};
 use crate::config::HadesConfig;
 use crate::db::{ArangoPool, crud, query};
 use crate::dispatch::HandlerError;
+use crate::home::HomeRead;
+use crate::home::files::UserFiles;
+use crate::home::reading::Which;
 use futures::FutureExt;
 use serde_json::{Value, json};
 use std::panic::AssertUnwindSafe;
@@ -216,12 +219,220 @@ async fn start_with(
         row,
         command,
         reservation,
-        state_file,
+        Leftovers::Checkpoint(state_file),
         reply,
     ));
     receive
         .await
         .map_err(|_| service("ingest startup owner stopped"))?
+}
+
+/// Start the child that reads one user's chosen files (g13 step 3).
+///
+/// The row names no path and no file but by key: a job row stays when a file is made
+/// private later.
+pub(crate) async fn start_home(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    files: UserFiles,
+    which: Which,
+) -> Result<Value, HandlerError> {
+    let exe = std::env::current_exe().map_err(service)?;
+    start_home_with(
+        pool,
+        config,
+        files,
+        which,
+        tokio::process::Command::new(exe),
+    )
+    .await
+}
+
+async fn start_home_with(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    files: UserFiles,
+    which: Which,
+    mut command: tokio::process::Command,
+) -> Result<Value, HandlerError> {
+    let database = config.effective_database().map_err(service)?.to_owned();
+    if database != pool.database() {
+        return Err(service(
+            "ingestion configuration and selected database differ",
+        ));
+    }
+    let reservation = super::reserve(&files.user_path()).map_err(|why| match why {
+        NotAdmitted::Overlap => read_runs(),
+        NotAdmitted::Full(limit) => HandlerError::ReadRefused {
+            reason: "busy",
+            detail: format!(
+                "{limit} ingest jobs are running on this backend, and it runs {limit} at a time"
+            ),
+        },
+        NotAdmitted::Unavailable | NotAdmitted::Closing => service(why),
+    })?;
+    if let Err(error) = crud::create_collection(pool, COLLECTION, Some(2)).await
+        && error.kind() != crate::db::ArangoErrorKind::Conflict
+    {
+        return Err(service(format!("cannot prepare ingest records: {error}")));
+    }
+
+    let job = format!("{:032x}", rand::random::<u128>());
+    let row = json!({"_key":job,"kind":HOME,"status":"starting","owner_instance":super::instance(),
+        "database":database,"older_than":which.older_than,"files":which.only,
+        "started_at":chrono::Utc::now().to_rfc3339()});
+    let mut child_config = config.clone();
+    child_config.ingest_binding = Some(super::Binding::Legacy);
+    child_config.home_read = Some(HomeRead {
+        files: files.clone(),
+        job: job.clone(),
+        which,
+    });
+    let snapshot = crate::config::snapshot::Snapshot::new(&child_config).map_err(service)?;
+    let fd = snapshot.inherit(&mut command);
+    command.arg("--resolved-config-fd").arg(fd.to_string());
+    command.arg("ingest");
+    match &config.gpu.cuda_visible_devices {
+        Some(mask) => command.env("CUDA_VISIBLE_DEVICES", mask),
+        None => command.env_remove("CUDA_VISIBLE_DEVICES"),
+    };
+    reservation.identify(&database, &job).map_err(service)?;
+    let (reply, receive) = oneshot::channel();
+    // As above: the owner is there before the first write of the row.
+    tokio::spawn(own_start(
+        pool.clone(),
+        row,
+        command,
+        reservation,
+        Leftovers::Home { files, job },
+        reply,
+    ));
+    receive
+        .await
+        .map_err(|_| service("ingest startup owner stopped"))?
+}
+
+/// The `kind` of a job that reads a user's chosen files.
+const HOME: &str = "home";
+
+pub(crate) fn read_runs() -> HandlerError {
+    HandlerError::ReadRefused {
+        reason: "busy",
+        detail: "a read of this user's chosen files is running".into(),
+    }
+}
+
+/// End the rows of reads whose process has died, and remove their trees. For
+/// whoever holds the user's read lock: no read runs then.
+///
+/// A read that this service still owns is left alone: its outcome is on its way.
+pub(crate) async fn close_dead_reads(
+    pool: &ArangoPool,
+    files: &UserFiles,
+) -> Result<(), HandlerError> {
+    let found = query::query_fold(
+        pool,
+        "FOR j IN hades_ingest_jobs FILTER j.kind == @kind AND j.status IN ['starting','running'] \
+           LIMIT 100 RETURN j._key",
+        json!({"kind": HOME}),
+        query::FoldLimits {
+            batch_size: 100,
+            response_bytes: 64 * 1024,
+            max_rows: 100,
+            server_memory_bytes: 8 * 1024 * 1024,
+        },
+        Vec::new(),
+        |keys, key: Value| {
+            keys.extend(key.as_str().map(String::from));
+            Ok(())
+        },
+        (),
+    )
+    .await;
+    let keys = match found {
+        Ok(keys) => keys,
+        // No job ever ran here.
+        Err(crate::db::ArangoError::Api {
+            error_num: 1203, ..
+        }) => return Ok(()),
+        Err(error) => return Err(service(format!("cannot look for ended reads: {error}"))),
+    };
+    for job in keys {
+        if super::owns(pool.database(), &job) {
+            continue;
+        }
+        let update = failed("the backend stopped while this read was running");
+        if !persist(pool, &job, &update).await {
+            return Err(service("an ended read could not be closed"));
+        }
+        remove_tree(files, &job).await;
+    }
+    Ok(())
+}
+
+async fn remove_tree(files: &UserFiles, job: &str) {
+    let (files, name) = (files.clone(), job.to_owned());
+    let removed = tokio::task::spawn_blocking(move || files.remove_view(&name)).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        // The next read and the next start of the daemon remove it.
+        tracing::warn!(job, "the named tree of an ended read was not removed");
+    }
+}
+
+/// What a child leaves on the disk. The owner removes it, because a child that is
+/// stopped cannot.
+enum Leftovers {
+    /// A job is never resumed, so its checkpoint has no reader once it ends.
+    Checkpoint(PathBuf),
+    /// The names of the copies that a home read took.
+    Home { files: UserFiles, job: String },
+}
+
+impl Leftovers {
+    async fn remove(&self) {
+        match self {
+            Self::Checkpoint(file) => {
+                let _ = std::fs::remove_file(file);
+            }
+            Self::Home { files, job } => remove_tree(files, job).await,
+        }
+    }
+
+    fn outcome(&self, output: super::process::Output) -> Value {
+        match self {
+            Self::Checkpoint(_) => outcome(output),
+            Self::Home { files, .. } => home_outcome(output, files),
+        }
+    }
+}
+
+/// [`outcome`] of a home read. What the child wrote to stderr is not kept: it names
+/// files, the row stays when one of them is made private, and no one cleans it. The
+/// envelope says what failed, by key.
+fn home_outcome(output: super::process::Output, files: &UserFiles) -> Value {
+    let mut row = outcome(output);
+    if let Some(detail) = row["detail"].as_str() {
+        let first = detail.lines().next().unwrap_or_default().to_owned();
+        let told = row["result"]["data"]["error"].as_str();
+        row["detail"] = match told {
+            Some(told) => json!(format!("{first}\n{told}")),
+            None => json!(first),
+        };
+    }
+    without_folder(&mut row, &files.user_path().to_string_lossy());
+    row
+}
+
+/// Take a user's folder out of every text of `value`.
+fn without_folder(value: &mut Value, folder: &str) {
+    match value {
+        Value::String(text) if text.contains(folder) => *text = text.replace(folder, "<files>"),
+        Value::Array(items) => items.iter_mut().for_each(|one| without_folder(one, folder)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|one| without_folder(one, folder)),
+        _ => {}
+    }
 }
 
 /// Require synchronous, primary-only job history before admitting a managed worker.
@@ -272,7 +483,7 @@ async fn own_start(
     row: Value,
     mut command: tokio::process::Command,
     reservation: Reservation,
-    state_file: PathBuf,
+    leftovers: Leftovers,
     reply: oneshot::Sender<Result<Value, HandlerError>>,
 ) {
     let job = row["_key"]
@@ -329,7 +540,7 @@ async fn own_start(
         Err(()) => {
             // The child may have checkpointed before confirmation failed. It is
             // reaped by now, so it cannot write the file again after this.
-            let _ = std::fs::remove_file(&state_file);
+            leftovers.remove().await;
             reservation.release_tree();
             persist(
                 &pool,
@@ -343,13 +554,20 @@ async fn own_start(
             return;
         }
     };
-    let _ = reply.send(Ok(json!({"job_id":job,"status":"running","database":row["database"],"path":row["path"],"source_git":row["source_git"],"profile_pin":row["profile_pin"],"pid":pid,"poll":"ingest.status"})));
+    let started = match &leftovers {
+        Leftovers::Checkpoint(_) => {
+            json!({"job_id":job,"status":"running","database":row["database"],"path":row["path"],"source_git":row["source_git"],"profile_pin":row["profile_pin"],"pid":pid,"poll":"ingest.status"})
+        }
+        Leftovers::Home { .. } => {
+            json!({"job_id":job,"status":"running","database":row["database"],"poll":"ingest_status"})
+        }
+    };
+    let _ = reply.send(Ok(started));
     let update = match child.finish(shutdown).await {
-        Ok(output) => outcome(output),
+        Ok(output) => leftovers.outcome(output),
         Err(error) => failed(&error.to_string()),
     };
-    // A job is never resumed, so its checkpoint has no reader once it ends.
-    let _ = std::fs::remove_file(&state_file);
+    leftovers.remove().await;
     // The child is reaped. A client may read this outcome and start the next job
     // over the same tree before this write returns, so the tree is freed first; the
     // reservation, dropped on return, still holds shutdown drain over the write.
@@ -524,6 +742,64 @@ mod tests {
 
     fn history_indexes() -> Value {
         json!({"indexes":[{"type":"primary","unique":true,"fields":["_key"]}]})
+    }
+
+    fn users_folder() -> UserFiles {
+        let limits = crate::home::files::FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let root = std::path::Path::new("/srv/hades/files");
+        UserFiles::for_database(root, "alpha_kb", limits).unwrap()
+    }
+
+    fn ended(code: i32, stdout: Value, stderr: &str) -> crate::ingest_jobs::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        crate::ingest_jobs::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_string().into_bytes(),
+            stderr_tail: stderr.as_bytes().to_vec(),
+            stderr_bytes: stderr.len() as u64,
+        }
+    }
+
+    /// The row of a job can be read by the user's agents, and it stays when a file is
+    /// made private later (g13 step 3).
+    #[test]
+    fn the_users_folder_and_the_log_of_a_read_are_in_no_row() {
+        let folder = "/srv/hades/files/alpha_kb";
+        let failed = json!({"key": "k", "reason": "extract",
+            "detail": format!("cannot open {folder}/view-1/x")});
+        let data = json!({"outcome": "partial", "failed": [failed]});
+        let output = ended(
+            1,
+            json!({"success": false, "data": data}),
+            &format!("a tail\nWARN {folder}/view-1/documents/k/salary.pdf is odd\n"),
+        );
+        let row = home_outcome(output, &users_folder());
+        assert_eq!(row["status"], "partial");
+        assert_eq!(row["detail"], "exit status exit status: 1");
+        let told = &row["result"]["data"]["failed"][0]["detail"];
+        assert_eq!(told, "cannot open <files>/view-1/x");
+        let row = row.to_string();
+        assert!(!row.contains(folder) && !row.contains("salary"), "{row}");
+    }
+
+    #[test]
+    fn a_read_that_ended_early_says_why() {
+        let data = json!({"outcome": "failed", "error": "the embedding service is away"});
+        let output = ended(
+            1,
+            json!({"success": false, "data": data}),
+            "error_code: X\n",
+        );
+        let row = home_outcome(output, &users_folder());
+        assert_eq!(row["status"], "failed");
+        assert_eq!(
+            row["detail"],
+            "exit status exit status: 1\nthe embedding service is away"
+        );
     }
 
     /// A losing first creator must validate the winner's collection before using it.

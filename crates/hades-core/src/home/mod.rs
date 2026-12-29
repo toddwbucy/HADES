@@ -18,6 +18,8 @@ pub mod choice;
 mod choose;
 mod covered;
 pub mod files;
+mod ingest;
+pub mod links;
 mod list;
 pub mod model;
 mod put;
@@ -28,6 +30,7 @@ pub mod view;
 
 pub use apply::apply;
 pub use choose::{choices, choose};
+pub use ingest::{HomeRead, ingest};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use list::list_with_below_limit_for_test;
@@ -245,6 +248,9 @@ pub const MAX_PATTERN_BYTES: usize = 64;
 pub const MAX_LOOSE_BYTES: u64 = 1024 * 1024;
 /// The edge from a file to what was read from it (g13 step 3).
 pub const READING: &str = "home_reading_edges";
+/// The `source` of a document that was read from a file of the map (g13 step 3). Only
+/// a home read writes it, so it is what lets a later read or a forget touch the row.
+pub const HOME_SOURCE: &str = "home_map";
 /// The most files that one read takes, the code files that it only links to among
 /// them (g13 step 3).
 pub const READ_MAX_FILES: usize = 20_000;

@@ -31,7 +31,7 @@ use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::HandlerError;
 
 /// Where a document's row is: the default profile's collection.
-const DOCUMENTS: &str = "documents";
+pub(super) const DOCUMENTS: &str = "documents";
 /// Rows of the map that are held at once.
 const PAGE: usize = 2_000;
 /// Rows in one response, and the largest such response. A row is under 5 KB, as in
