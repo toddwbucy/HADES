@@ -21,6 +21,7 @@ pub mod files;
 mod list;
 pub mod model;
 mod put;
+pub mod reading;
 mod reconcile;
 pub mod rules;
 
@@ -241,3 +242,15 @@ pub const MAX_PATTERN_BYTES: usize = 64;
 /// The largest file that no pipeline claims and that is still uploaded from a
 /// repository (g13 step 2).
 pub const MAX_LOOSE_BYTES: u64 = 1024 * 1024;
+/// The edge from a file to what was read from it (g13 step 3).
+pub const READING: &str = "home_reading_edges";
+/// The most files that one read takes, the code files that it only links to among
+/// them (g13 step 3).
+pub const READ_MAX_FILES: usize = 20_000;
+/// The largest code file that is read. A larger one is generated text in practice,
+/// and a parser holds it in memory many times over (g13 step 3).
+pub const MAX_CODE_BYTES: u64 = 4 * 1024 * 1024;
+/// The most folders above a file in the named tree of a read, and the longest place
+/// in it, in bytes (g13 step 3).
+pub const VIEW_MAX_DEPTH: usize = 64;
+pub const VIEW_MAX_PATH: usize = 3_000;

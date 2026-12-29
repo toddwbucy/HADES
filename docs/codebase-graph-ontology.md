@@ -646,6 +646,18 @@ Ingest owns the code collections (`codebase_files`, `codebase_symbols`,
   `hades codebase prune-orphans` sweeps children whose file node is already
   gone (§7.3).
 
+- **A file read through a home map is ingest-owned too (g13).** The edge
+  `home_reading_edges/<file key>` goes from the row in `home_files` to the
+  document or the code file that was read from it, and a read writes it. It holds
+  `hash` (of the bytes that were read, `null` while a reading is being stored),
+  `read_at`, `job`, `root` (the key of the code root, code only), `old` (ids of
+  readings that this one replaced and that are not removed yet) and `next` (the
+  id that a read is about to store). Such a document has the file's key as its own
+  and `source: "home_map"`. Such a code file has a **folder key** as its
+  `ingest_root`, not a path, and the file's key as `home_file`. So
+  `hades codebase drift` does not apply to it: the state of the row in
+  `home_files` says whether the file changed.
+
 Besides ingest, `graph-embed train` and `update` write a `structural_embedding`
 field onto node documents they embed, including `codebase_files` and
 `codebase_symbols`. That field is derived too, and re-ingest discards it as
