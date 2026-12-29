@@ -252,7 +252,7 @@ pub async fn run_unified(
         Some(
             codebase_ingest::run_phase(
                 config,
-                root.clone(),
+                codebase_ingest::CodeSource::Tree(root.clone()),
                 None,
                 false,
                 unparsed_ext,

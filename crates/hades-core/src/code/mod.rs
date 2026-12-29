@@ -35,6 +35,12 @@ pub struct AnalysisOptions {
     /// C/C++/CUDA analysis uses the matching command's include paths,
     /// defines, language standard, and CUDA target flags.
     pub compilation_database: Option<PathBuf>,
+    /// Use only parsers that read the text they are given (g13).
+    ///
+    /// libclang opens every file that an `#include` names, whatever its path is. For
+    /// a project that a user sent, that is any file the backend can read, another
+    /// user's among them. C, C++ and CUDA then get their structural analysis.
+    pub text_only: bool,
 }
 
 /// Analyze a source file, extracting symbols, metrics, and structure.
@@ -134,6 +140,9 @@ fn analyze_semantic(
     match lang {
         Language::Python => python::analyze(source),
         Language::Rust => rust_ast::analyze(source),
+        Language::Cpp if options.text_only => Err(CodeAnalysisError::AnalyzerUnavailable(
+            "libclang opens the files that a source includes, and this read allows none".into(),
+        )),
         Language::Cpp => cpp::analyze(source, file_path, options.compilation_database.as_deref()),
         Language::Go => Err(CodeAnalysisError::AnalyzerUnavailable(
             "gopls integration is tracked by #99".to_string(),
@@ -220,6 +229,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// An include of a pipe with no writer would block whoever opens it (g13).
+    #[test]
+    fn text_only_never_opens_an_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe.h");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let source = format!(
+            "#include \"{}\"\nint one() {{ return 1; }}\n",
+            pipe.display()
+        );
+        let path = dir.path().join("a.cpp").to_string_lossy().into_owned();
+        let options = AnalysisOptions {
+            text_only: true,
+            ..AnalysisOptions::default()
+        };
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(analyze_with_fallback(
+                &source,
+                Language::Cpp,
+                &path,
+                &options,
+            ));
+        });
+        let outcome = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the analysis waits for the included file");
+        let AnalyzerOutcome::Success(analysis) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(analysis.analysis_tier, AnalysisTier::Structural);
+        assert!(analysis.symbols.iter().any(|symbol| symbol.name == "one"));
     }
 
     #[test]
