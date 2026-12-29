@@ -3185,38 +3185,43 @@ async fn enforce_body_limit_with_timeout(
             return (StatusCode::REQUEST_TIMEOUT, "MCP request body timed out").into_response();
         }
     };
-    if let Some(refusal) = refuse_arguments_that_are_no_object(&bytes) {
-        return refusal;
+    if let Some(answer) = answered_before_rmcp(&bytes) {
+        return answer;
     }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
 }
 
-/// Refuse a call whose `arguments` are not an object, before rmcp reads it.
+/// Answer the calls that rmcp must not see, because it could repeat or log what
+/// they carry, and in a `home_put` that can be a part of a file (g13 step 2).
 ///
-/// rmcp answers such a call with the value itself and logs that answer, and in a
-/// `home_put` the value can be a part of a file (g13 step 2). Every other call
-/// goes on as it is, one that cannot be read here too.
-fn refuse_arguments_that_are_no_object(body: &[u8]) -> Option<Response> {
-    #[derive(serde::Deserialize)]
-    struct Call<'a> {
-        id: serde_json::Value,
-        #[serde(borrow)]
-        params: Params<'a>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Params<'a> {
-        #[serde(borrow)]
-        arguments: &'a serde_json::value::RawValue,
-    }
-    let call: Call = serde_json::from_slice(body).ok()?;
-    let arguments = call.params.arguments.get();
+/// - Arguments that are not an object: rmcp answers with the value itself.
+/// - A `tools/call` without an `id`, which is a notification: JSON-RPC gives it no
+///   reply, and nothing is run for it. rmcp drops one too, but how it logs what it
+///   drops is its own matter. This is the transport's answer to any notification.
+///
+/// Every other call goes on as it is, one that cannot be read here too.
+fn answered_before_rmcp(body: &[u8]) -> Option<Response> {
+    use serde_json::value::RawValue;
+    // Of a field that is given twice the last one counts, as for rmcp.
+    type Fields<'a> = std::collections::HashMap<String, &'a RawValue>;
+
+    let message: Fields = serde_json::from_slice(body).ok()?;
+    let is_call = message
+        .get("method")
+        .and_then(|method| serde_json::from_str::<String>(method.get()).ok())
+        .is_some_and(|method| method == "tools/call");
+    let Some(id) = message.get("id") else {
+        return is_call.then(|| StatusCode::ACCEPTED.into_response());
+    };
+    let params: Fields = serde_json::from_str(message.get("params")?.get()).ok()?;
+    let arguments = params.get("arguments")?.get();
     if arguments.starts_with('{') || arguments == "null" {
         return None;
     }
     let refusal = serde_json::json!({
         "jsonrpc": "2.0",
-        "id": call.id,
+        "id": id,
         "error": {"code": -32602, "message": "the arguments of a call are a JSON object"},
     });
     Some(axum::Json(refusal).into_response())

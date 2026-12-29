@@ -97,7 +97,9 @@ fn after_the_commit(error: HandlerError) -> HandlerError {
             context: tell(context),
             source,
         },
-        // `reply` makes no other class: `read` and `home::paths` give these two.
+        // `home::paths`, when the map changed each time it was read.
+        HandlerError::Conflict(text) => HandlerError::Conflict(tell(text)),
+        // `reply` makes no other class: `read` and `home::paths` give these three.
         other => other,
     }
 }
@@ -253,6 +255,9 @@ async fn edit(
     );
     statement(db, &aql, json!({})).await?;
 
+    // Two calls cannot both count 499 here: the exclusive lock is taken before the
+    // snapshot of the transaction, so the second counts what the first committed.
+    //
     // A call that only removes always goes through, so that a map which holds too
     // many can be brought down step by step.
     if set.is_empty() {
@@ -718,6 +723,15 @@ mod tests {
         let mock = Mock::new(vec![cursor(json!([{"key": "bad"}]))]).await;
         let error = choices(&mock.pool).await.unwrap_err();
         assert_eq!(error.to_string(), DAMAGED);
+    }
+
+    /// The paths of a map that keeps changing are refused as a conflict, which
+    /// alone would read as a choice that was not stored.
+    #[test]
+    fn a_conflict_after_a_commit_says_that_the_change_is_stored() {
+        let error = after_the_commit(HandlerError::Conflict("the map changed".into()));
+        assert!(matches!(error, HandlerError::Conflict(_)), "{error:?}");
+        assert_eq!(error.to_string(), format!("{STORED}: the map changed"));
     }
 
     #[tokio::test]

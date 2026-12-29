@@ -373,7 +373,7 @@ async fn store(
         let (same, there) = home.run(move |home| home.has(&asked.key)).await?;
         home = same;
         if there? || stamped {
-            row["_rev"] = clear_stamps(&pool, &[ask.key.as_str()]).await?;
+            row["_rev"] = clear_stamps(&pool, &[ask.key.as_str()], Some(&row["_rev"])).await?;
             if row["_rev"].is_null() {
                 return Err(moved_on(ask.key.as_str()));
             }
@@ -452,17 +452,30 @@ async fn stamp(pool: &ArangoPool, row: &Value, ask: &Ask) -> Result<(), HandlerE
 /// of the first of them, `null` when none has a row. A key without a row is passed
 /// over. The largest body is 2,000 keys, 70 KB.
 ///
+/// With `rev` only a row at that revision is written. The new revision lets a stamp
+/// through, so an upload must not get one for a row it did not decide on.
+///
 /// A row without a stamp is written too, because only its new revision stops a
 /// stamp that is on the way. The write is synced: the bytes change next, and after
 /// a power cut the old stamp must not be back over them.
-async fn clear_stamps(pool: &ArangoPool, keys: &[&str]) -> Result<Value, HandlerError> {
+async fn clear_stamps(
+    pool: &ArangoPool,
+    keys: &[&str],
+    rev: Option<&Value>,
+) -> Result<Value, HandlerError> {
+    let mut bind = json!({"keys": keys});
+    let mut as_decided = "";
+    if let Some(rev) = rev {
+        bind["rev"] = rev.clone();
+        as_decided = "AND d._rev == @rev ";
+    }
     let aql = format!(
-        "LET cleared = (FOR d IN {FILES} FILTER d._key IN @keys \
+        "LET cleared = (FOR d IN {FILES} FILTER d._key IN @keys {as_decided}\
            UPDATE d WITH {{ kept_at: null }} IN {FILES} \
            OPTIONS {{ keepNull: false, waitForSync: true }} RETURN NEW._rev) \
          RETURN FIRST(cleared)"
     );
-    statement_within(pool, &aql, json!({"keys": keys}), WRITE_SECONDS)
+    statement_within(pool, &aql, bind, WRITE_SECONDS)
         .await
         .map_err(write_error)
 }
@@ -474,8 +487,10 @@ fn write_error(source: crate::db::ArangoError) -> HandlerError {
 /// Delete the copies that no choice covers, and give their number. What was read
 /// from them stays.
 ///
-/// `only` limits it to these keys. Without it, unfinished uploads that are older
-/// than [`UNFINISHED_AGE`] go as well. It starts no new group after `budget`, and
+/// An unfinished upload of such a file goes with it, however fresh it is.
+///
+/// `only` limits it to these keys. Without it, every unfinished upload that is older
+/// than [`UNFINISHED_AGE`] goes as well. It starts no new group after `budget`, and
 /// does not wait for the folder beyond it. With a budget it starts at any of the
 /// keys and goes round, so that no copy is always out of its reach.
 ///
@@ -577,7 +592,7 @@ pub(super) async fn sweep_within(
             continue;
         }
         let names: Vec<&str> = gone.iter().map(MapKey::as_str).collect();
-        clear_stamps(pool, &names).await?;
+        clear_stamps(pool, &names, None).await?;
         let (_, count) = home
             .run(move |home| {
                 gone.iter().try_fold(0, |count, key| {
@@ -1195,7 +1210,7 @@ mod tests {
         }
         // The stamp of the old bytes goes before the bytes do.
         let clear = cleared(&mut mock).await;
-        assert_eq!(clear["bindVars"]["keys"], json!([key(1)]));
+        assert_eq!(clear["bindVars"], json!({"keys": [key(1)], "rev": "_read"}));
         assert_eq!(fs::read(&copy).unwrap(), b"older");
 
         call.abort();
@@ -1230,9 +1245,13 @@ mod tests {
             for _ in 0..4 {
                 sent(&mut mock).await;
             }
-            cleared(&mut mock).await;
+            // Only the row that was decided on: it can be private by now.
+            let clear = cleared(&mut mock).await;
+            assert_eq!(clear["bindVars"]["rev"], "_read");
+            let aql = clear["query"].as_str().unwrap();
+            assert!(aql.contains("AND d._rev == @rev "), "{aql}");
             if revision.is_null() {
-                // The row went, so nothing is written over the copy.
+                // The row went or changed, so nothing is written over the copy.
                 assert_eq!(result.unwrap_err().to_string(), row_changed());
             } else {
                 assert_eq!(result.unwrap()["held"], true);

@@ -1424,7 +1424,8 @@ This command removes no kept copy. The copy of a file that is no longer chosen i
 removed later: by a sweep of `home.put`, by a `gone` op of `home.apply`, by the next
 `home.ingest`, or by the comparison that the daemon makes after each start. So is the
 copy of a chosen file that is no longer taken, for example because it was renamed to
-another extension. An unfinished upload of the same file goes with it.
+another extension. An unfinished upload of the same file goes with it, and goes as
+well when there is no finished copy yet.
 
 A refusal has the code `INVALID_PARAMS` and the message `invalid parameter '{list}':
 {reason}. Nothing was changed`, where `{list}` is `set` or `remove`:

@@ -810,8 +810,11 @@ impl OpenHome {
         super::view::remove_document(&self.user, key)
     }
 
-    /// The keys of the copies, sorted, and at most [`MAX_COPIES`] of them. This
-    /// also counts the folder again.
+    /// The keys of the copies and of the unfinished uploads, sorted, and at most
+    /// [`MAX_COPIES`] of them. This also counts the folder again.
+    ///
+    /// The unfinished ones are among them, so that a sweep takes one away as soon
+    /// as no choice covers its file, however fresh it is.
     ///
     /// A link under a key is listed, because [`remove`](Self::remove) can take
     /// it away. A folder there is not, because it cannot.
@@ -826,7 +829,7 @@ impl OpenHome {
         let mut keys = Vec::new();
         self.walk(|name, stat| {
             if !kind(stat).is_dir()
-                && let Some(key) = MapKey::parse(name)
+                && let Some(key) = MapKey::parse(name.strip_suffix(UNFINISHED).unwrap_or(name))
             {
                 if keys.len() >= self.max_copies {
                     return Ok(Next::Stop);
@@ -836,6 +839,8 @@ impl OpenHome {
             Ok(Next::Stays)
         })?;
         keys.sort_unstable();
+        // A file can have both.
+        keys.dedup();
         Ok(keys)
     }
 
@@ -1355,7 +1360,6 @@ mod tests {
         let hash = sha(b"abcdef");
         home.write_part(&key(KEY), 0, b"abc", 6, &hash).unwrap();
         assert_eq!(names(&files.home()), [part(KEY)]);
-        assert_eq!(home.keys(), Ok(vec![]));
         home.write_part(&key(KEY), 3, b"def", 6, &hash).unwrap();
         assert_eq!(home.keys(), Ok(vec![key(KEY)]));
     }
@@ -1701,6 +1705,13 @@ mod tests {
             fs::write(files.home().join(text), b"by hand").unwrap();
         }
         assert_eq!(home.keys(), Ok(vec![key(KEY), key(OTHER)]));
+        // An unfinished upload is listed by its key, and a key once.
+        fs::rename(files.home().join(OTHER), files.home().join(part(OTHER))).unwrap();
+        assert_eq!(home.keys(), Ok(vec![key(KEY), key(OTHER)]));
+        fs::rename(files.home().join(KEY), files.home().join(OTHER)).unwrap();
+        assert_eq!(home.keys(), Ok(vec![key(OTHER)]));
+        fs::write(files.home().join(KEY), b"by hand").unwrap();
+        fs::remove_file(files.home().join(part(OTHER))).unwrap();
         fs::write(files.home().join(THIRD), b"by hand").unwrap();
         assert_eq!(home.keys().unwrap().len(), 2);
         // The count is of the whole folder all the same.

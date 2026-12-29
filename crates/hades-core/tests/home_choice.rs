@@ -547,6 +547,51 @@ async fn the_501st_choice_is_refused() {
     .await;
 }
 
+/// Two calls that would each be the last to fit. The second waits for the lock of
+/// the first, and only then is what it counts fixed.
+#[tokio::test]
+async fn two_calls_at_once_never_pass_the_limit() {
+    with_home("choice_race", |pool| async move {
+        let max = MAX_CHOICES as u32;
+        let ops = (1..=max + 1)
+            .map(|n| add(n, "root", &format!("{n}.md"), file(n)))
+            .collect();
+        applied(&pool, 0, ops).await;
+        let docs: Vec<Value> = (1..max)
+            .map(|n| stored_choice(&key(n), "include", json!([])))
+            .collect();
+        insert(&pool, CHOICES, &docs).await;
+
+        let outside = pool.clone();
+        let second = transaction::run(&pool, vec![CHOICES.into()], move |db| async move {
+            let last = vec![include(&key(max + 1), &[])];
+            let second = tokio::spawn(async move { edit(&outside, last, vec![]).await });
+            // Time to begin its transaction, which waits up to 5 seconds.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!second.is_finished(), "it did not wait");
+            query::query(
+                &ArangoPool::new(db.clone(), db),
+                &format!("INSERT @doc INTO {CHOICES}"),
+                Some(&json!({"doc": stored_choice(&key(max), "include", json!([]))})),
+                None,
+                false,
+                ExecutionTarget::Writer,
+            )
+            .await?;
+            Ok(second)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            second.await.unwrap().unwrap_err().to_string(),
+            refusal_text("one map holds at most 500 choices and this one would hold 501")
+        );
+        assert_eq!(all(&pool, CHOICES).await.len(), MAX_CHOICES);
+        home::choices(&pool).await.unwrap();
+    })
+    .await;
+}
+
 /// The error of a call whose change was stored and whose list met a bad row.
 fn stored_text(key: &str) -> String {
     format!(
@@ -1718,7 +1763,8 @@ async fn a_row_written_before_a_late_stamp_gets_none() {
         // gets a new revision, and all else that the stamp asks for stays.
         let upload = transaction::run(&pool, vec![FILES.into()], move |db| async move {
             let upload = tokio::spawn(async move { home::put(&outside, params).await });
-            while !landed.exists() {
+            // An upload that ended shows its error below.
+            while !landed.exists() && !upload.is_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let inside = ArangoPool::new(db.clone(), db);
@@ -1746,6 +1792,43 @@ async fn a_row_written_before_a_late_stamp_gets_none() {
             .unwrap();
         assert_eq!(reply["held"], true, "{reply}");
         assert_eq!(chosen(&pool, json!({})).await, uploads(&[(10, "kept")]));
+    })
+    .await;
+}
+
+/// The row stops being one that is taken after the upload was decided on, and before
+/// its old stamp is taken off. Size and time stay as they were.
+#[tokio::test]
+async fn a_row_that_changed_before_its_stamp_is_cleared_keeps_its_copy() {
+    with_home("put_late_clear", |pool| async move {
+        let dir = files_dir();
+        let files = user(&pool, &dir, LIMITS);
+        chosen_folder(&pool, &[(10, 5)]).await;
+        kept(&pool, &files, 10, b"hello").await;
+        let before = file_row(&pool, 10).await;
+        let outside = pool.clone();
+        let params = part(&files, 10, b"world", 0, 5);
+        let upload = transaction::run(&pool, vec![FILES.into()], move |db| async move {
+            let upload = tokio::spawn(async move { home::put(&outside, params).await });
+            // Its reads do not wait for the lock, and its first write does.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            write_row(&ArangoPool::new(db.clone(), db), 10, "{link: true}").await;
+            Ok(upload)
+        })
+        .await
+        .unwrap();
+        // The second only when the reads took longer than that.
+        let refusal = upload_refusal(upload.await.unwrap());
+        assert!(
+            refusal.starts_with("changed: ") || refusal.starts_with("not_taken: "),
+            "{refusal}"
+        );
+        let after = file_row(&pool, 10).await;
+        assert_eq!(after["link"], true);
+        for field in ["content_hash", "kept_at"] {
+            assert_eq!(after[field], before[field]);
+        }
+        assert_eq!(fs::read(files.home().join(key(10))).unwrap(), b"hello");
     })
     .await;
 }
